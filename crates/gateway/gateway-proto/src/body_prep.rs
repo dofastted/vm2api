@@ -306,11 +306,13 @@ pub fn wire_tool_name(
 /// - Preserves already-valid 3-segment `mcp__<server>__<tool>` identifiers (rewriting known
 ///   third-party harness MCP server prefixes such as `mcp__hermes__*` / `mcp__openclaw__*`
 ///   to `mcp__ext__*`).
-/// - Preserves official PascalCase CC built-in tools (`spec.official_builtin_names`) and
-///   provider server tools ONLY on verified official Claude Code traffic (`official == true`).
-/// - Maps EVERY other tool (including third-party built-ins like `session_search` / `memory`
-///   and non-official tools on `OfficialDirect`) bi-directionally to valid 3-segment
-///   `mcp__ext__<sanitized_name>` so Anthropic never classifies them as third-party built-ins.
+/// - Preserves exact PascalCase CC 2.1.337 built-in tools (`spec.official_builtin_names`, e.g.
+///   `Bash`, `Read`, `Edit`, `Write`, `Glob`, `Grep`) verbatim so outbound `tools[]`,
+///   `x-claude-code-sandy-plover`, and `x-claude-code-prev-tool-durations` never leak `mcp__ext__Bash`;
+///   preserves provider server tools & classifier tools on verified official CC traffic (`official == true`).
+/// - Maps EVERY other tool (including lowercase `bash`, third-party built-ins like `session_search` /
+///   `memory`, and non-official tools like `my_custom_tool` / `FutureCcTool_2027`) bi-directionally
+///   to valid 3-segment `mcp__ext__<sanitized_name>`.
 pub fn wire_tool_name_with_spec(
     name: &str,
     official: bool,
@@ -329,10 +331,16 @@ pub fn wire_tool_name_with_spec(
         }
         return name.to_owned();
     }
-    if official
-        && is_official_claude_tool_name_with_spec(spec, name, tool, allow_classifier_tool, false)
-        && is_valid_anthropic_tool_name(name)
-    {
+    let preserve_official_tool = spec.is_official_builtin_tool(name)
+        || (official
+            && is_official_claude_tool_name_with_spec(
+                spec,
+                name,
+                tool,
+                allow_classifier_tool,
+                false,
+            ));
+    if preserve_official_tool && is_valid_anthropic_tool_name(name) {
         return name.to_owned();
     }
     sanitize_mcp_ext_tool_name(name)

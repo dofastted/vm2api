@@ -399,6 +399,18 @@ fn resolve_unified_scheduler_identity(
     // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
     // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
     let is_explicit_cache = resolved.session_id_source.as_deref() == Some("explicit_cache");
+    let has_auxiliary_class_header = ctx
+        .headers
+        .get("x-claude-code-request-class")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("auxiliary"));
+    let is_builtin_auxiliary_task = matches!(
+        gateway_proto::wire::anthropic::classify_anthropic_builtin_task_kind(
+            inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        ),
+        Some("title" | "auto_mode_classifier")
+    );
     let is_auxiliary_or_side_call = !is_explicit_cache
         && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesWs
         && (matches!(
@@ -407,7 +419,9 @@ fn resolve_unified_scheduler_identity(
                 tier: OfficialCcOriginTier::OfficialAuxiliary,
                 ..
             }
-        ) || resolved.session_id_source.as_deref() == Some("summary_fork")
+        ) || has_auxiliary_class_header
+            || is_builtin_auxiliary_task
+            || resolved.session_id_source.as_deref() == Some("summary_fork")
             || is_official_auxiliary_request(inbound_body_json, None)
             || is_session_side_call(inbound_body_json));
     let is_ephemeral_probe = is_anthropic_count_tokens
@@ -21343,6 +21357,76 @@ mod tests {
         );
         assert!(!main_res.is_ephemeral_probe);
         assert!(main_res.has_stable_session);
+
+        // 4. `x-claude-code-request-class: auxiliary` header OR pure built-in `title` /
+        //    `auto_mode_classifier` prompts MUST mark the request as ephemeral (`is_ephemeral_probe`)
+        //    while following the main session pin.
+        let mut hdr_aux_ctx = aux_ctx.clone();
+        hdr_aux_ctx
+            .headers
+            .insert("x-claude-code-request-class", "auxiliary".parse().unwrap());
+        let hdr_aux_res = resolve_unified_scheduler_identity(
+            &hdr_aux_ctx,
+            &side_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &main_body,
+            None,
+            false,
+        );
+        assert!(hdr_aux_res.is_ephemeral_probe);
+        assert_eq!(
+            hdr_aux_res.effective_pre_session_id.as_deref(),
+            Some(main_sid)
+        );
+
+        let title_body = json!({
+            "model": "claude-haiku-4-5",
+            "metadata": { "user_id": format!("user_{}_account_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee_session_{main_sid}", "a".repeat(64)) },
+            "system": [{
+                "type": "text",
+                "text": "Generate a short kebab-case name (2-4 words) for this session. Return JSON with a \"name\" field."
+            }],
+            "messages": [{"role": "user", "content": "Help refactor this large Rust workspace scheduler module across multiple crates."}]
+        });
+        let title_res = resolve_unified_scheduler_identity(
+            &aux_ctx,
+            &side_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &title_body,
+            None,
+            false,
+        );
+        assert!(title_res.is_ephemeral_probe);
+        assert_eq!(
+            title_res.effective_pre_session_id.as_deref(),
+            Some(main_sid)
+        );
+
+        let sec_prompt = format!(
+            "{} {} {}",
+            gateway_proto::inbound::CLAUDE_CODE_SECURITY_MONITOR_PREFIX,
+            gateway_proto::inbound::CLAUDE_CODE_SECURITY_MONITOR_MARKERS.join(" "),
+            "x".repeat(gateway_proto::inbound::CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN)
+        );
+        let classifier_body = json!({
+            "model": "claude-haiku-4-5",
+            "metadata": { "user_id": format!("user_{}_account_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee_session_{main_sid}", "a".repeat(64)) },
+            "system": [{"type": "text", "text": sec_prompt}],
+            "messages": [{"role": "user", "content": "<transcript>\nuser: ls\nassistant: Bash({\"command\":\"ls\"})\n</transcript>"}]
+        });
+        let clf_res = resolve_unified_scheduler_identity(
+            &aux_ctx,
+            &side_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &classifier_body,
+            None,
+            false,
+        );
+        assert!(clf_res.is_ephemeral_probe);
+        assert_eq!(clf_res.effective_pre_session_id.as_deref(), Some(main_sid));
     }
 
     #[test]

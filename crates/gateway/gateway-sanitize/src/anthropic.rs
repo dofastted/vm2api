@@ -6231,8 +6231,9 @@ mod tests {
         assert_eq!(draft_off.tools()[0].name, "session_search");
         assert_eq!(draft_off.tools()[1].name, "memory");
 
-        // Even if a pool sets `official_passthrough = true`, third-party clients MUST NOT be treated
-        // as official CC: even PascalCase `Bash` / `Read` with third-party schemas bridge to `mcp__ext__*`.
+        // Standard CC 2.1.337 PascalCase built-ins (`Bash`) remain unprefixed to avoid
+        // `mcp__ext__Bash` leakage into `tools[]`/`sandy-plover`/`prev-tool-durations`, while
+        // non-official custom tools (`session_search`, `FutureCcTool_2027`) still bridge to `mcp__ext__*`.
         let mut req_tp_pascal = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "claude-sonnet-5-5",
@@ -6241,12 +6242,17 @@ mod tests {
         req_tp_pascal.facts.client_origin = ClientOrigin::ThirdParty;
         req_tp_pascal.tools.push(FlatToolDef::function(
             "Bash",
-            Some("Third-party shell tool".to_owned()),
+            Some("Execute shell commands".to_owned()),
             json!({"type": "object"}),
         ));
         req_tp_pascal.tools.push(FlatToolDef::function(
             "session_search",
             Some("Search sessions".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req_tp_pascal.tools.push(FlatToolDef::function(
+            "FutureCcTool_2027",
+            Some("Custom future tool".to_owned()),
             json!({"type": "object"}),
         ));
         req_tp_pascal.after_parse();
@@ -6256,8 +6262,9 @@ mod tests {
         AnthropicPreSanitizer
             .sanitize(&mut draft_tp_pt, &ctx_pt)
             .unwrap();
-        assert_eq!(draft_tp_pt.tools()[0].name, "mcp__ext__Bash");
+        assert_eq!(draft_tp_pt.tools()[0].name, "Bash");
         assert_eq!(draft_tp_pt.tools()[1].name, "mcp__ext__session_search");
+        assert_eq!(draft_tp_pt.tools()[2].name, "mcp__ext__FutureCcTool_2027");
     }
 
     #[test]

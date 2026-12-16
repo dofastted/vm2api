@@ -645,6 +645,7 @@ pub(crate) fn is_reserved_internal_extra_key(key: &str) -> bool {
         || matches!(
             key,
             "inbound_builtin_task_kind"
+                | "inbound_compaction_trigger"
                 | "gemini_inbound_policy"
                 | "gemini_routing_config"
                 | "pool_prompt_mode"
@@ -763,6 +764,8 @@ mod tests {
         ("inbound_anthropic_betas", r#"["evil-beta"]"#),
         ("inbound_cc_request_class", r#""evil_class""#),
         ("inbound_cc_custom", r#""evil_cc""#),
+        ("inbound_builtin_task_kind", r#""compact""#),
+        ("inbound_compaction_trigger", r#""manual""#),
         ("inbound_headers", r#"{"user-agent":"evil"}"#),
         ("env_generation", "999"),
         ("account_ref", r#""acct_spoof""#),

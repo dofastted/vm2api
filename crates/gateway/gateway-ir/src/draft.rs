@@ -953,6 +953,11 @@ fn append_normalized_path_tail(
     i
 }
 
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 fn apply_compiled_path_ac(
     text: &str,
     table: &CompiledPathAcTable,
@@ -967,6 +972,43 @@ fn apply_compiled_path_ac(
         let start = m.start();
         let end = m.end();
         if start < last {
+            continue;
+        }
+        let before = &text[..start];
+        let matched = &text[start..end];
+        let prev_byte = before.as_bytes().last().copied();
+        let is_url_or_mid_word =
+            if matched.len() >= 7 && matched.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+                prev_byte.is_some_and(|b| b.is_ascii_alphanumeric())
+            } else {
+                prev_byte.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+                    || ends_with_ignore_ascii_case(before, "http://")
+                    || ends_with_ignore_ascii_case(before, "https://")
+                    || ends_with_ignore_ascii_case(before, "ws://")
+                    || ends_with_ignore_ascii_case(before, "wss://")
+            };
+        let boundary_after_ok = text.as_bytes().get(end).is_none_or(|&b| {
+            matches!(
+                b,
+                b'/' | b'\\'
+                    | b' '
+                    | b'\t'
+                    | b'\r'
+                    | b'\n'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b':'
+                    | b','
+                    | b';'
+                    | b')'
+                    | b']'
+                    | b'>'
+                    | b'}'
+                    | b'@'
+            )
+        });
+        if is_url_or_mid_word || !boundary_after_ok {
             continue;
         }
         let pat = m.pattern().as_usize();

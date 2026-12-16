@@ -1288,3 +1288,37 @@ fn cross_os_caller_cwd_detection_derivation_and_json_safe_restoration() {
         r#"{"text":"Read /home/carol/app/main.rs\nNext"}"#
     );
 }
+
+#[test]
+fn restore_virtual_paths_enforces_token_boundaries_without_corrupting_sibling_prefixes() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping("/Users/alice/app", "/home/slot/app");
+
+    // Sibling prefix `/home/slot/apple/src/main.rs` MUST remain intact while
+    // `/home/slot/app/src/main.rs` restores cleanly in the same string.
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(
+            "Compare /home/slot/apple/src/main.rs and /home/slot/app/src/main.rs"
+        ),
+        "Compare /home/slot/apple/src/main.rs and /Users/alice/app/src/main.rs"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("/home/slot/apple/src/main.rs"),
+        "/home/slot/apple/src/main.rs"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json(
+            r#"{"sibling":"/home/slot/apple/src/main.rs","target":"/home/slot/app/src/main.rs"}"#
+        ),
+        r#"{"sibling":"/home/slot/apple/src/main.rs","target":"/Users/alice/app/src/main.rs"}"#
+    );
+    // Preceding identifier / URL scheme guards stay intact too.
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("https:///home/slot/app/src/main.rs"),
+        "https:///home/slot/app/src/main.rs"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("prefix_/home/slot/app/src/main.rs"),
+        "prefix_/home/slot/app/src/main.rs"
+    );
+}
