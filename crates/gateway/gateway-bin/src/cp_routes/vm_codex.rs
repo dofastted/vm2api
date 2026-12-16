@@ -319,15 +319,20 @@ pub fn has_codex_credential(project_root: &Path, vm: &Value) -> bool {
     has_token || has_refresh
 }
 
-pub fn write_codex_accounts(project_root: &Path, vm_id: &str, accounts: &[Value]) {
+/// Atomically replace `codex-credentials.json` (0600). Only for slots whose credential file has
+/// no shared-kernel owner; in shared mode the kernel is the single writer.
+pub fn write_codex_accounts(
+    project_root: &Path,
+    vm_id: &str,
+    accounts: &[Value],
+) -> std::io::Result<()> {
     let path = codex_credentials_path(project_root, vm_id);
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     let payload = json!({ "accounts": accounts });
-    if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
-        let _ = vm2_core::routing::atomic_write(&path, &bytes, 0o600);
-    }
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)?;
+    vm2_core::routing::atomic_write(&path, &bytes, 0o600)
 }
 
 /// Extract `chatgpt_account_id` and `email` from an OpenAI JWT payload without signature check.
@@ -638,7 +643,10 @@ pub fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: 
     } else {
         accounts[0] = Value::Object(first);
     }
-    write_codex_accounts(&cp.project_root, vm_id, &accounts);
+    if let Err(e) = write_codex_accounts(&cp.project_root, vm_id, &accounts) {
+        tracing::error!(vm_id = %vm_id, error = %e, "persisting refreshed codex tokens failed");
+        return;
+    }
 
     let _ = cp.vm_store.patch(vm_id, |rec| {
         let mut codex = match rec.get("codex") {
@@ -2886,7 +2894,8 @@ mod tests {
             root,
             "vm-cx1",
             &[json!({ "id": "acc1", "access_token": "tok-access" })],
-        );
+        )
+        .unwrap();
         assert!(has_codex_credential(root, &stub_vm));
 
         // codex-credentials.json accounts[0] with refresh_token only -> true
@@ -2894,7 +2903,8 @@ mod tests {
             root,
             "vm-cx1",
             &[json!({ "id": "acc1", "access_token": "", "refresh_token": "rt-123" })],
-        );
+        )
+        .unwrap();
         assert!(has_codex_credential(root, &stub_vm));
 
         // Empty tokens in codex-credentials.json -> false
@@ -2902,7 +2912,8 @@ mod tests {
             root,
             "vm-cx1",
             &[json!({ "id": "acc1", "access_token": "   ", "refresh_token": "" })],
-        );
+        )
+        .unwrap();
         assert!(!has_codex_credential(root, &stub_vm));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -243,6 +243,7 @@ fn live_access_ttl_ms(vm: &Value, worker: Option<&Value>, expires_at: Option<&Va
         expires_at,
         at(worker, "expires_at"),
         path(Some(vm), &["claude", "expires_at"]),
+        path(Some(vm), &["codex", "expires_at"]),
         vm.get("expires_at"),
     ] {
         let ms = expires_at_to_ms_num(v);
@@ -257,6 +258,7 @@ fn current_refresh_error<'a>(vm: &'a Value, refresh_error: Option<&'a Value>) ->
     let v = or(&[
         refresh_error,
         path(Some(vm), &["claude", "refresh_error"]),
+        path(Some(vm), &["codex", "refresh_error"]),
         vm.get("refresh_error"),
     ]);
     if truthy(v) { v } else { None }
@@ -272,6 +274,7 @@ fn is_access_expired_everywhere(
         expires_at,
         at(worker, "expires_at"),
         path(Some(vm), &["claude", "expires_at"]),
+        path(Some(vm), &["codex", "expires_at"]),
         vm.get("expires_at"),
     ]
     .iter()
@@ -299,6 +302,7 @@ fn is_live_refreshed_access(
     }
     truthy(at(worker, "has_access"))
         || truthy(path(Some(vm), &["claude", "has_access"]))
+        || truthy(path(Some(vm), &["codex", "has_access"]))
         || truthy(vm.get("has_token"))
 }
 
@@ -368,11 +372,13 @@ fn is_credential_refresh_failed(
     let has_token_ex = truthy(vm.get("has_token"))
         || truthy(vm.get("has_access"))
         || truthy(path(Some(vm), &["claude", "has_access"]))
+        || truthy(path(Some(vm), &["codex", "has_access"]))
         || truthy(at(worker, "has_access"));
     let exp_ex = or(&[
         expires_at,
         vm.get("expires_at"),
         path(Some(vm), &["claude", "expires_at"]),
+        path(Some(vm), &["codex", "expires_at"]),
         at(worker, "expires_at"),
     ])
     .cloned();
@@ -390,6 +396,7 @@ fn is_credential_refresh_failed(
         or(&[
             refreshed_at,
             path(Some(vm), &["claude", "refreshed_at"]),
+            path(Some(vm), &["codex", "refreshed_at"]),
             vm.get("refreshed_at"),
         ])
         .filter(|v| truthy(Some(v)))

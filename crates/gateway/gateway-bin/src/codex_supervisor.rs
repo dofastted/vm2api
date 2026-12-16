@@ -495,15 +495,236 @@ fn telemetry_runtime_for_vm(vm: &Value) -> Option<Value> {
     }))
 }
 
-fn build_shared_kernel_config_doc(sock_path: &Path, token: &str) -> Value {
-    let test_endpoints = std::env::var("KIN_CODEX_TEST_ENDPOINTS").ok().as_deref() == Some("1");
-    json!({
+/// The error code of a `kin-codex-kernel` answer: `{"error":{"code":...}}` (0.5.9 `ErrorBody`),
+/// falling back to a top-level `code`.
+pub fn kernel_error_code(resp: &CodexUdsJsonResponse) -> Option<String> {
+    let json = resp.json.as_ref()?;
+    json.get("error")
+        .and_then(|e| e.get("code"))
+        .or_else(|| json.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn kernel_error_message(resp: &CodexUdsJsonResponse) -> String {
+    resp.json
+        .as_ref()
+        .and_then(|j| {
+            j.get("error")
+                .and_then(|e| e.get("message"))
+                .or_else(|| j.get("error").filter(|e| e.is_string()))
+                .or_else(|| j.get("message"))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| resp.error.clone())
+        .unwrap_or_else(|| format!("codex kernel HTTP {}", resp.status))
+}
+
+/// A failed `kin-codex-kernel` account command (credential import / forced refresh).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexKernelOpError {
+    /// Kernel HTTP status; `0` = transport failure (result unknown).
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+}
+
+impl CodexKernelOpError {
+    fn new(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    fn from_resp(resp: &CodexUdsJsonResponse, fallback: &str) -> Self {
+        Self {
+            status: resp.status,
+            code: kernel_error_code(resp).unwrap_or_else(|| {
+                if resp.status == 0 {
+                    "codex_kernel_unreachable".to_owned()
+                } else {
+                    fallback.to_owned()
+                }
+            }),
+            message: kernel_error_message(resp),
+        }
+    }
+}
+
+impl std::fmt::Display for CodexKernelOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (HTTP {}): {}", self.code, self.status, self.message)
+    }
+}
+
+/// `CredentialAck` of `PUT /internal/v1/accounts/{ref}/credential`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialPushAck {
+    pub env_generation: u64,
+    pub credential_generation: u64,
+}
+
+/// `RefreshAck` of `POST /internal/v1/accounts/{ref}/ops/refresh` (no token is returned).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefreshPushAck {
+    pub env_generation: u64,
+    pub credential_generation: u64,
+    /// Unix milliseconds of the new access token, when the kernel could read it.
+    pub expires_at: Option<u64>,
+}
+
+/// `credential.expires_at` for `CredentialPut`: the kernel only takes integer Unix milliseconds
+/// (`crates/credentials/src/stored.rs` `import`); seconds are scaled, ISO strings parsed, anything
+/// else dropped (the kernel then derives it from the JWT `exp`).
+pub fn normalize_credential_expires_at_ms(raw: Option<&Value>) -> Option<u64> {
+    let scale = |n: f64| -> Option<u64> {
+        (n.is_finite() && n > 0.0).then_some(if n > 1e11 {
+            n as u64
+        } else {
+            (n * 1000.0) as u64
+        })
+    };
+    match raw? {
+        Value::Number(n) => scale(n.as_f64()?),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if let Ok(n) = t.parse::<f64>() {
+                return scale(n);
+            }
+            vm2_core::jscompat_local::time::date_parse(t)
+                .filter(|ms| ms.is_finite() && *ms > 0.0)
+                .map(|ms| ms as u64)
+        }
+        _ => None,
+    }
+}
+
+/// Build the `CredentialPut.credential` map (the kernel's `accounts[0]`) from a flat account row:
+/// token / identity fields only, `expires_at` as integer milliseconds.
+pub fn credential_put_payload(account: &Map<String, Value>) -> Map<String, Value> {
+    const KEYS: [&str; 9] = [
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "chatgpt_account_id",
+        "email",
+        "account_id",
+        "chatgpt_plan_type",
+        "chatgpt_subscription_active_until",
+        "id",
+    ];
+    let mut out = Map::new();
+    for k in KEYS {
+        if let Some(v) = account.get(k).filter(|v| match v {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Null => false,
+            _ => true,
+        }) {
+            out.insert(k.to_owned(), v.clone());
+        }
+    }
+    if let Some(ms) = normalize_credential_expires_at_ms(account.get("expires_at")) {
+        out.insert("expires_at".to_owned(), json!(ms));
+    }
+    out
+}
+
+/// Slot statuses that do not keep a registration in the shared daemon (`HARD_DOWN_CODEX`,
+/// `src/server.mjs` startup reconcile).
+const HARD_DOWN_CODEX: [&str; 4] = ["stopped", "dead", "error", "disabled"];
+
+/// Local (non-node) Codex slot records under `<project_root>/vms`, optionally without the
+/// hard-down ones (startup / registry-empty reconcile, `server.mjs:3761`).
+pub fn local_codex_vm_records(project_root: &Path, include_down: bool) -> Vec<Value> {
+    let dir = project_root.join("vms");
+    vm2_slot::vm_file::scan_vm_records(&dir.to_string_lossy())
+        .0
+        .into_iter()
+        .filter_map(|(_, vm)| {
+            let js = vm2_slot::jscompat_local::json::JsValue::Object(vm);
+            if !vm2_slot::kind::is_codex_vm(&js) {
+                return None;
+            }
+            let val = vm2_slot::json_bridge::to_serde(&js);
+            let remote = val
+                .get("node_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let status = val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let down = HARD_DOWN_CODEX.contains(&status.as_str());
+            (!remote && (include_down || !down)).then_some(val)
+        })
+        .collect()
+}
+
+/// Deployment proxy behind a host-local egress slot (`localEgressProxyUrl`): the kernel runs
+/// with ambient proxy variables stripped (`codex_kernel_env`), so the slot's exit must be passed
+/// explicitly as its `proxy_url`.
+fn local_egress_proxy_url_from(lookup: impl Fn(&str) -> Option<String>) -> String {
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Some(v) = lookup(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            return match v.get(..9) {
+                Some(head) if head.eq_ignore_ascii_case("socks5://") => {
+                    format!("socks5h://{}", &v[9..])
+                }
+                _ => v,
+            };
+        }
+    }
+    String::new()
+}
+
+/// `resolveSlotProxy` for a local Codex slot: `(proxy_url, proxy_required)`.
+///
+/// A host-local egress binding exits through the deployment proxy and requires it when one is
+/// configured; a bound proxy is the slot's exit and is always required (fail closed instead of
+/// going direct). No binding at all registers a direct account — callers unbinding a running
+/// slot remove its account instead (`rebind_exit`).
+pub fn resolve_slot_proxy(vm: &Value) -> (String, bool) {
+    if crate::cp_routes::vm_codex::is_local_egress_proxy(vm.get("proxy")) {
+        let url = local_egress_proxy_url_from(|k| std::env::var(k).ok());
+        let required = !url.is_empty();
+        return (url, required);
+    }
+    let url = crate::cp_routes::vm_codex::host_proxy_url_for_vm(vm).unwrap_or_default();
+    let required = !url.is_empty();
+    (url, required)
+}
+
+/// `SharedConfig`. `oauth_token_url` is the contract-test token endpoint (Node `oauthTokenUrl`);
+/// the kernel honours it only with `test_endpoints` on, which also forces it here.
+fn build_shared_kernel_config_doc(
+    sock_path: &Path,
+    token: &str,
+    oauth_token_url: Option<&str>,
+) -> Value {
+    let test_endpoints = oauth_token_url.is_some()
+        || std::env::var("KIN_CODEX_TEST_ENDPOINTS").ok().as_deref() == Some("1");
+    let mut doc = json!({
         "socket_path": sock_path.to_string_lossy(),
         "internal_token": token,
         "max_accounts": DEFAULT_SHARED_MAX_ACCOUNTS,
         "breaker_cooldown_ms": DEFAULT_BREAKER_COOLDOWN_MS,
         "test_endpoints": test_endpoints,
-    })
+    });
+    if let Some(url) = oauth_token_url {
+        doc["oauth_token_url"] = json!(url);
+    }
+    doc
 }
 
 /// Build clean environment for `kin-codex-kernel` (strips ambient proxy env vars so outbound
@@ -698,10 +919,16 @@ pub struct CodexKernelSupervisor {
     digest_cache: Mutex<HashMap<FileFingerprint, String>>,
     abi2_cap_cache: Mutex<HashMap<FileFingerprint, bool>>,
     account_generations: Mutex<HashMap<String, u64>>,
+    /// Lowest `env_generation` a future `PUT` for a ref may use: a `DELETE` leaves a tombstone at
+    /// its generation and 0.5.9 refuses any `PUT` at or below it (`stale_generation`), while
+    /// `GET /internal/v1/accounts` no longer lists idle tombstones.
+    generation_floors: Mutex<HashMap<String, u64>>,
     shutting_down: AtomicBool,
     stats: SupervisorStats,
     #[cfg(test)]
     bin_override: Option<PathBuf>,
+    #[cfg(test)]
+    oauth_token_url: Option<String>,
 }
 
 impl CodexKernelSupervisor {
@@ -715,10 +942,24 @@ impl CodexKernelSupervisor {
             digest_cache: Mutex::new(HashMap::new()),
             abi2_cap_cache: Mutex::new(HashMap::new()),
             account_generations: Mutex::new(HashMap::new()),
+            generation_floors: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
             stats: SupervisorStats::default(),
             #[cfg(test)]
             bin_override: None,
+            #[cfg(test)]
+            oauth_token_url: None,
+        }
+    }
+
+    fn test_oauth_token_url(&self) -> Option<&str> {
+        #[cfg(test)]
+        {
+            self.oauth_token_url.as_deref()
+        }
+        #[cfg(not(test))]
+        {
+            None
         }
     }
 
@@ -901,43 +1142,269 @@ impl CodexKernelSupervisor {
             .await
     }
 
-    /// Push updated credential to shared daemon (`PUT /internal/v1/accounts/:ref/credential`).
-    pub async fn push_shared_credential(
-        &self,
-        vm_id: &str,
-        payload: &Value,
-    ) -> CodexUdsJsonResponse {
-        let shared = self.shared_paths();
-        let tok = read_codex_token_file(&shared.token_path);
-        let encoded = encode_path_segment(vm_id);
-        let path = format!("/internal/v1/accounts/{encoded}/credential");
-        codex_uds_json_request(
-            &shared.sock_path,
-            Method::PUT,
-            &path,
-            tok.as_deref(),
-            Some(payload),
-            Duration::from_millis(ADMIN_TIMEOUT_MS),
-        )
-        .await
+    /// The live `env_generation` of `vm_id` in the shared daemon (`GET /internal/v1/accounts`),
+    /// `None` when the ref is unknown or only a draining tombstone.
+    async fn live_shared_generation(&self, vm_id: &str) -> Option<u64> {
+        let accounts = self.list_shared_accounts().await.ok()?;
+        accounts.iter().find_map(|item| {
+            let same = item.get("ref").and_then(Value::as_str).map(str::trim) == Some(vm_id);
+            let draining = item.get("state").and_then(Value::as_str) == Some("draining");
+            (same && !draining)
+                .then(|| item.get("env_generation").and_then(Value::as_u64))
+                .flatten()
+                .filter(|&g| g >= 1)
+        })
     }
 
-    /// Trigger an OAuth refresh inside the shared daemon (`POST /internal/v1/accounts/:ref/ops/refresh`).
-    pub async fn refresh_shared_account(&self, vm_id: &str, force: bool) -> CodexUdsJsonResponse {
-        let shared = self.shared_paths();
-        let tok = read_codex_token_file(&shared.token_path);
-        let encoded = encode_path_segment(vm_id);
-        let path = format!("/internal/v1/accounts/{encoded}/ops/refresh");
-        let body = json!({ "force": force });
-        codex_uds_json_request(
-            &shared.sock_path,
-            Method::POST,
+    /// The registered generation of `vm`'s account, registering it first (`upsert`) when the
+    /// shared daemon does not know it yet (Node `tryUpsertSharedCodex` before every account op).
+    async fn registered_generation(
+        &self,
+        vm: &Value,
+        routing: &Value,
+    ) -> Result<u64, CodexKernelOpError> {
+        let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("").trim();
+        if vm_id.is_empty() {
+            return Err(CodexKernelOpError::new(
+                400,
+                "invalid_request",
+                "vm_id required",
+            ));
+        }
+        if let Some(g) = self.live_shared_generation(vm_id).await {
+            return Ok(g);
+        }
+        self.upsert_shared_codex_account(vm, routing)
+            .await
+            .map_err(|e| CodexKernelOpError::new(502, "codex_account_upsert_failed", e))
+    }
+
+    /// `credential_generation` of the account's credential file as the kernel sees it
+    /// (`GET /internal/v1/accounts/{ref}/health`): `null` (no file yet) is generation 0.
+    async fn shared_credential_generation(
+        &self,
+        handle: &CodexKernelHandle,
+        vm_id: &str,
+    ) -> Result<u64, CodexKernelOpError> {
+        let path = format!(
+            "/internal/v1/accounts/{}/health",
+            encode_path_segment(vm_id)
+        );
+        let resp = codex_uds_json_request(
+            &handle.socket_path,
+            Method::GET,
             &path,
-            tok.as_deref(),
-            Some(&body),
-            Duration::from_secs(30),
+            handle.token.as_deref(),
+            None,
+            Duration::from_millis(ADMIN_TIMEOUT_MS),
         )
-        .await
+        .await;
+        if !(200..300).contains(&resp.status) {
+            return Err(CodexKernelOpError::from_resp(
+                &resp,
+                "account_health_failed",
+            ));
+        }
+        match resp
+            .json
+            .as_ref()
+            .and_then(|j| j.as_object())
+            .and_then(|o| o.get("credential_generation"))
+        {
+            Some(Value::Null) => Ok(0),
+            Some(v) => v.as_u64().ok_or_else(|| {
+                CodexKernelOpError::new(
+                    502,
+                    "invalid_health_response",
+                    "codex kernel health response has an invalid credential_generation",
+                )
+            }),
+            None => Err(CodexKernelOpError::new(
+                502,
+                "invalid_health_response",
+                "codex kernel health response missing credential_generation",
+            )),
+        }
+    }
+
+    /// Import or replace `vm`'s credential through the shared daemon, the single writer of
+    /// `codex-credentials.json` (`PUT /internal/v1/accounts/{ref}/credential`, 0.5.9
+    /// `CredentialPut { env_generation, credential, expected_credential_generation }`).
+    ///
+    /// The account is registered first when the daemon does not know it. `expected_credential_
+    /// generation` is read from the account health; one `409` (`generation_conflict` on the
+    /// credential CAS, `account_generation_mismatch` on the environment) re-reads the generations
+    /// and retries once, like Node `importCodexAccountCredential`.
+    pub async fn push_shared_credential(
+        &self,
+        vm: &Value,
+        routing: &Value,
+        account: &Map<String, Value>,
+    ) -> Result<CredentialPushAck, CodexKernelOpError> {
+        let vm_id = vm
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let credential = credential_put_payload(account);
+        if credential
+            .get("access_token")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            // 0.5.9 `stored::import`: "credential needs an access_token".
+            return Err(CodexKernelOpError::new(
+                400,
+                "invalid_request",
+                "credential needs an access_token",
+            ));
+        }
+        let handle = self
+            .ensure_shared_codex_kernel()
+            .await
+            .map_err(|e| CodexKernelOpError::new(503, "codex_kernel_unavailable", e))?;
+        let mut env_generation = self.registered_generation(vm, routing).await?;
+        let path = format!(
+            "/internal/v1/accounts/{}/credential",
+            encode_path_segment(&vm_id)
+        );
+        let mut last: Option<CodexKernelOpError> = None;
+        for attempt in 0..2u32 {
+            let expected = self.shared_credential_generation(&handle, &vm_id).await?;
+            let body = json!({
+                "env_generation": env_generation,
+                "credential": Value::Object(credential.clone()),
+                "expected_credential_generation": expected,
+            });
+            let resp = codex_uds_json_request(
+                &handle.socket_path,
+                Method::PUT,
+                &path,
+                handle.token.as_deref(),
+                Some(&body),
+                Duration::from_millis(ADMIN_TIMEOUT_MS),
+            )
+            .await;
+            if resp.ok {
+                let generation = resp
+                    .json
+                    .as_ref()
+                    .and_then(|j| j.get("credential_generation"))
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        CodexKernelOpError::new(
+                            502,
+                            "invalid_credential_ack",
+                            "codex kernel CredentialAck missing credential_generation",
+                        )
+                    })?;
+                return Ok(CredentialPushAck {
+                    env_generation,
+                    credential_generation: generation,
+                });
+            }
+            let err = CodexKernelOpError::from_resp(&resp, "codex_credential_import_failed");
+            if attempt == 0 && resp.status == 409 {
+                match err.code.as_str() {
+                    "generation_conflict" => {
+                        last = Some(err);
+                        continue;
+                    }
+                    "account_generation_mismatch" => {
+                        env_generation = self.registered_generation(vm, routing).await?;
+                        last = Some(err);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            if attempt == 0 && resp.status == 404 && err.code == "account_unknown" {
+                env_generation = self
+                    .upsert_shared_codex_account(vm, routing)
+                    .await
+                    .map_err(|e| CodexKernelOpError::new(502, "codex_account_upsert_failed", e))?;
+                last = Some(err);
+                continue;
+            }
+            return Err(err);
+        }
+        Err(last.unwrap_or_else(|| {
+            CodexKernelOpError::new(502, "codex_credential_import_failed", "retry exhausted")
+        }))
+    }
+
+    /// Force an OAuth refresh inside the shared daemon (`POST /internal/v1/accounts/{ref}/ops/refresh`,
+    /// 0.5.9 `OperationRequest { env_generation }`). The kernel rotates and writes the credential
+    /// itself and answers `RefreshAck` without any token.
+    ///
+    /// Only a `409 account_generation_mismatch` (always `x-kin-upstream-sent: 0`) or a
+    /// `404 account_unknown` is retried, once, after re-reading / re-registering the account. A
+    /// `refresh_failed` / transport failure is never re-sent: the refresh may have reached the
+    /// token endpoint and a second one would burn the rotated refresh token (ABI2.md §4.4).
+    pub async fn refresh_shared_account(
+        &self,
+        vm: &Value,
+        routing: &Value,
+    ) -> Result<RefreshPushAck, CodexKernelOpError> {
+        let vm_id = vm
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let handle = self
+            .ensure_shared_codex_kernel()
+            .await
+            .map_err(|e| CodexKernelOpError::new(503, "codex_kernel_unavailable", e))?;
+        let mut env_generation = self.registered_generation(vm, routing).await?;
+        let path = format!(
+            "/internal/v1/accounts/{}/ops/refresh",
+            encode_path_segment(&vm_id)
+        );
+        for attempt in 0..2u32 {
+            let body = json!({ "env_generation": env_generation });
+            let resp = codex_uds_json_request(
+                &handle.socket_path,
+                Method::POST,
+                &path,
+                handle.token.as_deref(),
+                Some(&body),
+                Duration::from_secs(60),
+            )
+            .await;
+            if resp.ok {
+                let j = resp.json.as_ref();
+                return Ok(RefreshPushAck {
+                    env_generation,
+                    credential_generation: j
+                        .and_then(|j| j.get("credential_generation"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    expires_at: j.and_then(|j| j.get("expires_at")).and_then(Value::as_u64),
+                });
+            }
+            let err = CodexKernelOpError::from_resp(&resp, "refresh_failed");
+            if attempt == 0 && resp.status == 409 && err.code == "account_generation_mismatch" {
+                if let Some(g) = self.live_shared_generation(&vm_id).await {
+                    env_generation = g;
+                    continue;
+                }
+            }
+            if attempt == 0 && resp.status == 404 && err.code == "account_unknown" {
+                env_generation = self
+                    .upsert_shared_codex_account(vm, routing)
+                    .await
+                    .map_err(|e| CodexKernelOpError::new(502, "codex_account_upsert_failed", e))?;
+                continue;
+            }
+            return Err(err);
+        }
+        Err(CodexKernelOpError::new(
+            502,
+            "refresh_failed",
+            "codex kernel refresh retry exhausted",
+        ))
     }
 
     // ------------------------------------------------------------------------
@@ -1164,7 +1631,8 @@ impl CodexKernelSupervisor {
         // 4. Write shared daemon config JSON and spawn detached process.
         fs::create_dir_all(&paths.run_dir)
             .map_err(|e| format!("create shared run dir failed: {e}"))?;
-        let cfg_doc = build_shared_kernel_config_doc(&paths.sock_path, &token);
+        let cfg_doc =
+            build_shared_kernel_config_doc(&paths.sock_path, &token, self.test_oauth_token_url());
         let cfg_bytes = serde_json::to_vec_pretty(&cfg_doc)
             .map_err(|e| format!("serialize shared codex config failed: {e}"))?;
         atomic_write_file(&paths.cfg_path, &cfg_bytes, 0o600)
@@ -1304,8 +1772,7 @@ impl CodexKernelSupervisor {
             .to_owned();
         let ps = self.per_slot_paths(&vm_id);
         let device_id = resolve_device_id(vm, &ps.installation_id_path);
-        let proxy_url = crate::cp_routes::vm_codex::host_proxy_url_for_vm(vm).unwrap_or_default();
-        let proxy_required = !proxy_url.is_empty();
+        let (proxy_url, proxy_required) = resolve_slot_proxy(vm);
         let enabled = vm.get("enabled").and_then(Value::as_bool) != Some(false);
         let max_request_bytes = max_request_bytes_for_routing(routing);
         let max_concurrency = vm
@@ -1389,8 +1856,14 @@ impl CodexKernelSupervisor {
     }
 
     /// Upsert one Codex slot into the shared ABI 2 host daemon (`upsertSharedCodexAccount`).
-    /// Handles `503 registry_not_ready` (triggers initial reconcile) and `409 generation_conflict`
-    /// retries cleanly.
+    ///
+    /// * `503 registry_not_ready` (fresh / restarted daemon): reconcile the full local Codex list
+    ///   plus this slot — a reconcile replaces the whole registry, so sending only this slot
+    ///   would tombstone every other account.
+    /// * `409 generation_conflict` / `stale_generation`: re-read the live generation and bump past
+    ///   it. When the ref is not listed the conflict comes from a tombstone left by an earlier
+    ///   `DELETE` (0.5.9 hides idle tombstones from the list), so the next generation goes past
+    ///   the recorded floor and, across gateway restarts, past a wall-clock base.
     pub async fn upsert_shared_codex_account(
         &self,
         vm: &Value,
@@ -1408,16 +1881,19 @@ impl CodexKernelSupervisor {
         self.ensure_per_slot_stopped_before_shared(&vm_id).await?;
         let handle = self.ensure_shared_codex_kernel().await?;
         let mut spec = self.build_shared_account_spec(vm, routing);
-        if let Some(prev_gen) = self.account_generations.lock().get(&vm_id).copied() {
-            if let Some(obj) = spec.as_object_mut() {
-                let next_gen = obj
-                    .get("env_generation")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1)
-                    .max(prev_gen.saturating_add(1));
-                obj.insert("env_generation".into(), json!(next_gen));
-                obj.insert("expected_env_generation".into(), json!(prev_gen));
-            }
+        let floor = self.generation_floors.lock().get(&vm_id).copied();
+        if let Some(obj) = spec.as_object_mut() {
+            let base = obj
+                .get("env_generation")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let cached = self.account_generations.lock().get(&vm_id).copied();
+            let next_gen = base
+                .max(cached.map_or(0, |g| g.saturating_add(1)))
+                .max(floor.map_or(0, |g| g.saturating_add(1)))
+                .max(1);
+            obj.insert("env_generation".into(), json!(next_gen));
+            obj.insert("expected_env_generation".into(), json!(cached.unwrap_or(0)));
         }
         let encoded = encode_path_segment(&vm_id);
         let path = format!("/internal/v1/accounts/{encoded}");
@@ -1441,92 +1917,97 @@ impl CodexKernelSupervisor {
                     .or_else(|| spec.get("env_generation").and_then(Value::as_u64))
                     .unwrap_or(1)
                     .max(1);
-                self.account_generations.lock().insert(vm_id, env_gen);
+                self.account_generations
+                    .lock()
+                    .insert(vm_id.clone(), env_gen);
+                self.generation_floors.lock().remove(&vm_id);
                 return Ok(env_gen);
             }
+            let code = kernel_error_code(&resp).unwrap_or_default();
             if resp.status == 503 && attempt < 2 {
                 // ABI 2 shared daemon starts with `registry_state == "empty"` and requires an
-                // initial reconcile before single-account PUT is accepted.
-                let body = json!({ "accounts": [&spec] });
-                let rec = codex_uds_json_request(
-                    &handle.socket_path,
-                    Method::POST,
-                    "/internal/v1/accounts/reconcile",
-                    handle.token.as_deref(),
-                    Some(&body),
-                    Duration::from_millis(RECONCILE_TIMEOUT_MS),
-                )
-                .await;
-                if rec.ok {
-                    let env_gen = spec
-                        .get("env_generation")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(1)
-                        .max(1);
-                    self.account_generations.lock().insert(vm_id, env_gen);
-                    return Ok(env_gen);
+                // initial full reconcile before single-account PUT is accepted.
+                let mut vms: Vec<Value> = local_codex_vm_records(&self.project_root, false)
+                    .into_iter()
+                    .filter(|other| {
+                        other.get("id").and_then(Value::as_str).map(str::trim)
+                            != Some(vm_id.as_str())
+                    })
+                    .collect();
+                vms.push(vm.clone());
+                let outcome = self.reconcile_shared_codex_accounts(&vms, routing).await;
+                if outcome.ok {
+                    if let Some(g) = self.live_shared_generation(&vm_id).await {
+                        self.generation_floors.lock().remove(&vm_id);
+                        return Ok(g);
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(200 * u64::from(attempt + 1))).await;
                 continue;
             }
-            if resp.status == 409 && attempt < 2 {
-                let current_gen = resp
-                    .json
-                    .as_ref()
-                    .and_then(|v| {
-                        v.get("current_generation")
-                            .or_else(|| v.get("env_generation"))
-                            .or_else(|| v.get("error").and_then(|e| e.get("env_generation")))
-                    })
-                    .and_then(Value::as_u64);
-                let kernel_gen = match current_gen {
-                    Some(g) => Some(g),
-                    None => self
-                        .fetch_shared_registry_snapshot(
-                            &handle.socket_path,
-                            handle.token.as_deref(),
-                        )
-                        .await
-                        .and_then(|(_, _, gens)| gens.get(&vm_id).copied()),
-                };
-                if let Some(current_gen) = kernel_gen {
-                    let next_gen = current_gen.saturating_add(1).max(1);
-                    if let Some(obj) = spec.as_object_mut() {
-                        obj.insert("expected_env_generation".into(), json!(current_gen));
-                        obj.insert("env_generation".into(), json!(next_gen));
+            if resp.status == 409
+                && attempt < 2
+                && (code == "generation_conflict" || code == "stale_generation" || code.is_empty())
+            {
+                let listed = self
+                    .fetch_shared_registry_snapshot(&handle.socket_path, handle.token.as_deref())
+                    .await
+                    .and_then(|(_, _, gens)| gens.get(&vm_id).copied());
+                let sent = spec
+                    .get("env_generation")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1);
+                let (next_gen, expected) = match listed {
+                    Some(current) => (current.saturating_add(1).max(1), current),
+                    // Not listed: an idle tombstone at an unknown generation >= `sent`.
+                    None => {
+                        let floor = self.generation_floors.lock().get(&vm_id).copied();
+                        let next = sent
+                            .saturating_add(1)
+                            .max(floor.map_or(0, |g| g.saturating_add(1)))
+                            .max(now_ms());
+                        (next, 0)
                     }
-                    continue;
+                };
+                if let Some(obj) = spec.as_object_mut() {
+                    obj.insert("expected_env_generation".into(), json!(expected));
+                    obj.insert("env_generation".into(), json!(next_gen));
                 }
+                continue;
             }
-            return Err(resp.error.unwrap_or_else(|| {
-                format!(
-                    "upsert_shared_codex_account HTTP {}: {}",
-                    resp.status, resp.raw
-                )
-            }));
+            return Err(
+                CodexKernelOpError::from_resp(&resp, "codex_account_upsert_failed").to_string(),
+            );
         }
         Err(format!(
             "upsert_shared_codex_account exhausted retries for {vm_id}"
         ))
     }
 
-    /// Remove an account from the shared ABI 2 daemon (`removeSharedCodexAccount`).
+    /// Remove an account from the shared ABI 2 daemon (`removeSharedCodexAccount`,
+    /// `DELETE /internal/v1/accounts/{ref}?force=1`).
+    ///
+    /// The tombstone generation from the `DeleteAck` is kept as the floor for the next `PUT` of
+    /// the same ref (stop → start, reset, proxy rebind). A ref the daemon no longer lists is
+    /// already gone. An unreachable daemon serves no account, so there is nothing left to remove.
     pub async fn remove_shared_codex_account(&self, vm_id: &str) -> Result<(), String> {
         let paths = self.shared_paths();
+        let cached_gen = self.account_generations.lock().remove(vm_id);
         if !paths.sock_path.exists() {
-            self.account_generations.lock().remove(vm_id);
             return Ok(());
         }
         let tok = read_codex_token_file(&paths.token_path);
-        let cached_gen = self.account_generations.lock().get(vm_id).copied();
-        let env_gen = match cached_gen {
-            Some(g) if g >= 1 => g,
-            _ => self
-                .fetch_shared_registry_snapshot(&paths.sock_path, tok.as_deref())
-                .await
-                .and_then(|(_, _, gens)| gens.get(vm_id).copied())
-                .unwrap_or(1),
+        let Some((_, _, gens)) = self
+            .fetch_shared_registry_snapshot(&paths.sock_path, tok.as_deref())
+            .await
+        else {
+            warn!(vm_id = %vm_id, "codex shared kernel unreachable while removing account; nothing to remove");
+            return Ok(());
         };
+        let Some(live_gen) = gens.get(vm_id).copied() else {
+            return Ok(());
+        };
+        let env_gen = live_gen.max(cached_gen.unwrap_or(0)).max(1);
         let encoded = encode_path_segment(vm_id);
         let path = format!("/internal/v1/accounts/{encoded}?force=1");
         let body = json!({ "env_generation": env_gen });
@@ -1539,14 +2020,22 @@ impl CodexKernelSupervisor {
             Duration::from_millis(ADMIN_TIMEOUT_MS),
         )
         .await;
-        self.account_generations.lock().remove(vm_id);
-        if resp.ok || resp.status == 404 {
-            Ok(())
-        } else {
-            Err(resp
-                .error
-                .unwrap_or_else(|| format!("remove_shared_codex_account HTTP {}", resp.status)))
+        if resp.ok {
+            let tombstone = resp
+                .json
+                .as_ref()
+                .and_then(|v| v.get("tombstone_generation"))
+                .and_then(Value::as_u64)
+                .unwrap_or(env_gen);
+            let mut floors = self.generation_floors.lock();
+            let floor = floors.entry(vm_id.to_owned()).or_insert(0);
+            *floor = (*floor).max(tombstone);
+            return Ok(());
         }
+        if resp.status == 404 {
+            return Ok(());
+        }
+        Err(CodexKernelOpError::from_resp(&resp, "codex_account_remove_failed").to_string())
     }
 
     /// Reconcile the full set of local Codex VMs into the shared ABI 2 daemon
@@ -1883,8 +2372,7 @@ impl CodexKernelSupervisor {
         fs::create_dir_all(&paths.run_dir)
             .map_err(|e| format!("create per-slot run dir failed: {e}"))?;
         let device_id = resolve_device_id(vm, &paths.installation_id_path);
-        let proxy_url = crate::cp_routes::vm_codex::host_proxy_url_for_vm(vm).unwrap_or_default();
-        let proxy_required = !proxy_url.is_empty();
+        let (proxy_url, proxy_required) = resolve_slot_proxy(vm);
         let max_request_bytes = max_request_bytes_for_routing(routing);
         let upstream_transport = codex_upstream_transport(routing);
         let user_agent = crate::cp_routes::vm_codex::codex_user_agent_override(routing)
@@ -2040,8 +2528,9 @@ impl CodexKernelSupervisor {
     }
 
     pub async fn stop_codex_kernel_and_wait(&self, vm_id: &str) -> Result<(), String> {
-        let _ = self.remove_shared_codex_account(vm_id).await;
-        self.stop_per_slot_codex_kernel(vm_id).await
+        let removed = self.remove_shared_codex_account(vm_id).await;
+        let stopped = self.stop_per_slot_codex_kernel(vm_id).await;
+        removed.and(stopped)
     }
 
     pub async fn stop_shared_codex_kernel(&self) {
@@ -2103,7 +2592,7 @@ impl CodexKernelSupervisor {
         let sock_path = tmp_dir.join("probe.sock");
         let cfg_path = tmp_dir.join("probe.json");
         let token = format!("probe-{}", Uuid::new_v4().simple());
-        let cfg_doc = build_shared_kernel_config_doc(&sock_path, &token);
+        let cfg_doc = build_shared_kernel_config_doc(&sock_path, &token, None);
         let _ = atomic_write_file(
             &cfg_path,
             serde_json::to_string_pretty(&cfg_doc)
@@ -2659,6 +3148,12 @@ state_lock = threading.Lock()
 registry_state = 'empty'
 registry_rev = 1
 accounts = {{}}
+tombstones = {{}}
+ENV_KEYS = ('ref', 'env_generation', 'enabled', 'credential_path', 'device_id', 'telemetry_runtime',
+            'proxy_url', 'proxy_required', 'proxy_max_ws_connections', 'max_request_bytes', 'max_concurrency')
+
+def same_content(a, b):
+    return all(a.get(k) == b.get(k) for k in ENV_KEYS)
 
 def validate_account_env(item):
     if not isinstance(item, dict):
@@ -2666,10 +3161,13 @@ def validate_account_env(item):
     for req in ('ref', 'credential_path', 'device_id'):
         val = item.get(req)
         if not isinstance(val, str) or not val.strip():
-            return f'missing field {{req}}'
+            return f'missing field `{{req}}`'
     gen = item.get('env_generation')
     if not isinstance(gen, int) or gen < 1:
-        return 'invalid env_generation'
+        return 'env_generation must be at least 1'
+    exp = item.get('expected_env_generation', 0)
+    if not isinstance(exp, int) or exp < 0:
+        return 'invalid expected_env_generation'
     mc = item.get('max_concurrency')
     if not isinstance(mc, int) or mc < 1:
         return 'missing or invalid max_concurrency'
@@ -2677,7 +3175,24 @@ def validate_account_env(item):
         return 'proxy_url must be string'
     if 'proxy_required' in item and not isinstance(item['proxy_required'], bool):
         return 'proxy_required must be bool'
+    if item.get('proxy_required') and not item.get('proxy_url', '').strip():
+        return 'proxy required'
     return None
+
+def read_cred(path):
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+def write_cred(path, doc):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(doc, f)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
 
 class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
@@ -2689,20 +3204,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
-    def send_json(self, code, payload):
+    def send_json(self, code, payload, sent=None):
         raw = json.dumps(payload).encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(raw)))
+        if sent is not None:
+            self.send_header('x-kin-upstream-sent', sent)
         self.send_header('Connection', 'close')
         self.end_headers()
         self.wfile.write(raw)
+
+    def send_err(self, status, code, message='', sent='0'):
+        # 0.5.9 error envelope: `{{"error":{{"code","message","type"}}}}` + `x-kin-upstream-sent`.
+        self.send_json(status, {{'error': {{'code': code, 'message': message or code, 'type': 'kin_error'}}}}, sent)
 
     def check_auth(self):
         kin_tok = self.headers.get('X-Kin-Internal-Token', '')
         int_tok = self.headers.get('X-Internal-Token', '')
         if kin_tok != token and int_tok != token:
-            self.send_json(401, {{'ok': False, 'code': 'unauthorized'}})
+            self.send_err(401, 'unauthorized')
             return False
         return True
 
@@ -2710,7 +3231,26 @@ class Handler(http.server.BaseHTTPRequestHandler):
         length = int(self.headers.get('Content-Length', '0') or '0')
         if length <= 0:
             return None
-        return json.loads(self.rfile.read(length).decode('utf-8'))
+        try:
+            return json.loads(self.rfile.read(length).decode('utf-8'))
+        except ValueError:
+            return None
+
+    def account_route(self, path):
+        rest = path[len('/internal/v1/accounts/'):]
+        parts = rest.split('/')
+        return parts[0], '/'.join(parts[1:])
+
+    def managed(self, ref):
+        # `registry.managed`: not ready -> 503, unknown/tombstone -> 404.
+        if registry_state != 'ready':
+            self.send_err(503, 'registry_not_ready')
+            return None
+        acct = accounts.get(ref)
+        if acct is None:
+            self.send_err(404, 'account_unknown', f'unknown account {{ref}}')
+            return None
+        return acct
 
     def do_GET(self):
         if not self.check_auth():
@@ -2757,6 +3297,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == '/internal/v1/accounts' and mode == 'shared':
             with state_lock:
+                # Idle tombstones are not listed (`versioned_list` + `draining(gate)?`).
                 rows = [
                     {{'ref': k, 'env_generation': v['env_generation'], 'state': 'ready'}}
                     for k, v in accounts.items()
@@ -2767,7 +3308,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     'accounts': rows,
                 }})
             return
-        self.send_json(404, {{'ok': False, 'code': 'not_found'}})
+        if path.startswith('/internal/v1/accounts/') and mode == 'shared':
+            ref, sub = self.account_route(path)
+            if sub == 'health':
+                with state_lock:
+                    acct = self.managed(ref)
+                    if acct is None:
+                        return
+                    doc = read_cred(acct['credential_path'])
+                    gen = None if doc is None else doc.get('kin_credential_generation', 0)
+                    self.send_json(200, {{
+                        'ok': True,
+                        'ref': ref,
+                        'env_generation': acct['env_generation'],
+                        'credential_generation': gen,
+                        'state': 'ready',
+                    }})
+                return
+        self.send_err(404, 'not_found')
 
     def do_POST(self):
         global registry_state, registry_rev
@@ -2777,22 +3335,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == '/internal/v1/accounts/reconcile' and mode == 'shared':
             body = self.read_json_body()
             if not isinstance(body, dict) or not isinstance(body.get('accounts'), list):
-                self.send_json(400, {{'ok': False, 'code': 'invalid_body'}})
+                self.send_err(400, 'invalid_request', 'accounts required')
                 return
             for item in body['accounts']:
                 err = validate_account_env(item)
                 if err:
-                    self.send_json(400, {{'ok': False, 'code': 'invalid_body', 'error': err}})
+                    self.send_err(400, 'invalid_request', err)
                     return
             with state_lock:
                 exp = body.get('expected_registry_revision')
                 cur_rev = f'{{registry_rev:016x}}'
-                if registry_state != 'empty' and exp is not None and exp != cur_rev:
-                    self.send_json(409, {{'ok': False, 'code': 'generation_conflict'}})
+                if exp is not None and exp != cur_rev:
+                    self.send_err(409, 'generation_conflict')
                     return
+                listed = {{item['ref'] for item in body['accounts']}}
+                for k, v in list(accounts.items()):
+                    if k not in listed:
+                        tombstones[k] = v['env_generation']
                 accounts.clear()
                 for item in body['accounts']:
                     accounts[item['ref']] = item
+                    tombstones.pop(item['ref'], None)
                 registry_state = 'ready'
                 registry_rev += 1
                 self.send_json(200, {{
@@ -2801,7 +3364,36 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     'accounts': len(accounts),
                 }})
             return
-        self.send_json(404, {{'ok': False, 'code': 'not_found'}})
+        if path.startswith('/internal/v1/accounts/') and mode == 'shared':
+            ref, sub = self.account_route(path)
+            if sub == 'ops/refresh':
+                body = self.read_json_body()
+                # `OperationRequest`: env_generation is required, no default.
+                if not isinstance(body, dict) or not isinstance(body.get('env_generation'), int):
+                    self.send_err(400, 'invalid_request', 'missing field `env_generation`')
+                    return
+                with state_lock:
+                    acct = self.managed(ref)
+                    if acct is None:
+                        return
+                    if acct.get('enabled') is False:
+                        self.send_err(409, 'account_disabled')
+                        return
+                    if body['env_generation'] != acct['env_generation']:
+                        self.send_err(409, 'account_generation_mismatch')
+                        return
+                    doc = read_cred(acct['credential_path'])
+                    first = (doc or {{}}).get('accounts', [{{}}])[0] if doc else {{}}
+                    if not first.get('refresh_token'):
+                        self.send_err(401, 'reauth_required', 'no refresh token', sent='0')
+                        return
+                    gen = int(doc.get('kin_credential_generation', 0)) + 1
+                    first['access_token'] = 'mock-rotated-' + str(gen)
+                    first['expires_at'] = 1900000000000
+                    write_cred(acct['credential_path'], {{'accounts': [first], 'kin_credential_generation': gen}})
+                    self.send_json(200, {{'ok': True, 'ref': ref, 'expires_at': 1900000000000, 'credential_generation': gen}})
+                return
+        self.send_err(404, 'not_found')
 
     def do_PUT(self):
         global registry_rev
@@ -2809,34 +3401,77 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         path = self.path.split('?', 1)[0]
         if path.startswith('/internal/v1/accounts/') and mode == 'shared':
-            ref = path[len('/internal/v1/accounts/'):]
+            ref, sub = self.account_route(path)
             body = self.read_json_body()
+            if sub == 'credential':
+                if not isinstance(body, dict) or not isinstance(body.get('env_generation'), int) \
+                        or not isinstance(body.get('credential'), dict):
+                    self.send_err(400, 'invalid_request', 'CredentialPut requires env_generation and credential')
+                    return
+                expected = body.get('expected_credential_generation', 0)
+                cred = body['credential']
+                if not isinstance(cred.get('access_token'), str) or not cred['access_token'].strip():
+                    self.send_err(400, 'invalid_request', 'credential needs an access_token')
+                    return
+                if 'expires_at' in cred and cred['expires_at'] is not None and not isinstance(cred['expires_at'], int):
+                    self.send_err(400, 'invalid_request', 'expires_at must be integer milliseconds')
+                    return
+                with state_lock:
+                    acct = self.managed(ref)
+                    if acct is None:
+                        return
+                    if body['env_generation'] != acct['env_generation']:
+                        self.send_err(409, 'account_generation_mismatch')
+                        return
+                    doc = read_cred(acct['credential_path'])
+                    current = 0 if doc is None else int(doc.get('kin_credential_generation', 0))
+                    if expected != current:
+                        self.send_err(409, 'generation_conflict')
+                        return
+                    write_cred(acct['credential_path'], {{'accounts': [cred], 'kin_credential_generation': current + 1}})
+                    self.send_json(200, {{'ok': True, 'ref': ref, 'credential_generation': current + 1}})
+                return
+            if sub:
+                self.send_err(404, 'not_found')
+                return
             err = validate_account_env(body)
             if err:
-                self.send_json(400, {{'ok': False, 'code': 'invalid_body', 'error': err}})
+                self.send_err(400, 'invalid_request', err)
                 return
             with state_lock:
-                if registry_state == 'empty':
-                    self.send_json(503, {{'ok': False, 'code': 'registry_not_ready'}})
+                if registry_state != 'ready':
+                    self.send_err(503, 'registry_not_ready')
                     return
+                gen = body['env_generation']
                 existing = accounts.get(ref)
-                if existing and body['env_generation'] <= existing['env_generation']:
-                    self.send_json(409, {{
-                        'ok': False,
-                        'code': 'generation_conflict',
-                        'current_generation': existing['env_generation'],
-                    }})
+                if existing is not None:
+                    cur = existing['env_generation']
+                    if gen < cur:
+                        self.send_err(409, 'stale_generation')
+                        return
+                    if gen == cur:
+                        if same_content(body, existing):
+                            self.send_json(200, {{'ok': True, 'ref': ref, 'env_generation': cur}})
+                        else:
+                            self.send_err(409, 'generation_conflict')
+                        return
+                    if body.get('expected_env_generation', 0) != cur:
+                        self.send_err(409, 'generation_conflict')
+                        return
+                elif ref in tombstones and gen <= tombstones[ref]:
+                    self.send_err(409, 'stale_generation')
                     return
                 accounts[ref] = body
+                tombstones.pop(ref, None)
                 registry_rev += 1
                 status = 200 if existing else 201
                 self.send_json(status, {{
                     'ok': True,
                     'ref': ref,
-                    'env_generation': body['env_generation'],
+                    'env_generation': gen,
                 }})
             return
-        self.send_json(404, {{'ok': False, 'code': 'not_found'}})
+        self.send_err(404, 'not_found')
 
     def do_DELETE(self):
         global registry_rev
@@ -2844,22 +3479,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         path = self.path.split('?', 1)[0]
         if path.startswith('/internal/v1/accounts/') and mode == 'shared':
-            ref = path[len('/internal/v1/accounts/'):]
+            ref, _ = self.account_route(path)
             body = self.read_json_body()
             if not isinstance(body, dict) or not isinstance(body.get('env_generation'), int):
-                self.send_json(400, {{'ok': False, 'code': 'invalid_body', 'error': 'env_generation required'}})
+                self.send_err(400, 'invalid_request', 'missing field `env_generation`')
                 return
+            gen = body['env_generation']
             with state_lock:
+                if registry_state != 'ready':
+                    self.send_err(503, 'registry_not_ready')
+                    return
+                live = accounts.get(ref)
+                if live is not None:
+                    if gen < live['env_generation']:
+                        self.send_err(409, 'stale_generation')
+                        return
+                    tomb = gen
+                elif ref in tombstones:
+                    if gen < tombstones[ref]:
+                        self.send_err(409, 'stale_generation')
+                        return
+                    tomb = max(gen, tombstones[ref])
+                else:
+                    tomb = gen
                 accounts.pop(ref, None)
+                tombstones[ref] = tomb
                 registry_rev += 1
                 self.send_json(200, {{
                     'ok': True,
                     'ref': ref,
-                    'tombstone_generation': body['env_generation'],
+                    'tombstone_generation': tomb,
                     'inflight': 0,
                 }})
             return
-        self.send_json(404, {{'ok': False, 'code': 'not_found'}})
+        self.send_err(404, 'not_found')
 
 server = UnixHTTPServer(sock_path, Handler)
 
@@ -3147,6 +3800,284 @@ finally:
         supervisor.stop_shared_codex_kernel().await;
     }
 
+    fn test_credential(token: &str) -> Map<String, Value> {
+        json!({
+            "access_token": token,
+            "refresh_token": format!("rt-{token}"),
+            "id_token": "",
+            "chatgpt_account_id": "acct-1",
+            "email": "slot@example.invalid",
+            "expires_at": 1_900_000_000u64,
+            "bogus": "dropped",
+        })
+        .as_object()
+        .cloned()
+        .unwrap()
+    }
+
+    /// The shared-mode account protocol against the 0.5.9 contract: unknown account is registered
+    /// before the credential import, `CredentialPut` carries the CAS generation from health, the
+    /// refresh carries `OperationRequest.env_generation`, and DELETE → re-PUT of the same ref
+    /// (stop → start) clears the tombstone, also from a fresh supervisor (gateway restart).
+    #[tokio::test]
+    async fn shared_credential_refresh_and_tombstone_roundtrip_follow_059_contract() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+        let root_guard = short_test_root("proto");
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+
+        let mut supervisor = CodexKernelSupervisor::new(root.clone());
+        supervisor.mode = CodexKernelMode::Shared;
+        supervisor.bin_override = Some(bin.clone());
+        let routing = json!({});
+        let vm = json!({"id": "vm-proto-01", "enabled": true, "proxy": {"url": "socks5h://127.0.0.1:1080"}});
+
+        // Account not registered yet (empty registry): push registers it, then imports.
+        let ack = supervisor
+            .push_shared_credential(&vm, &routing, &test_credential("at-1"))
+            .await
+            .expect("first credential import");
+        assert_eq!(ack.credential_generation, 1);
+        let cred_path = supervisor.per_slot_paths("vm-proto-01").cred_path;
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&cred_path).unwrap()).unwrap();
+        assert_eq!(doc["kin_credential_generation"], json!(1));
+        let first = &doc["accounts"][0];
+        assert_eq!(first["access_token"], json!("at-1"));
+        assert_eq!(
+            first["expires_at"],
+            json!(1_900_000_000_000u64),
+            "seconds normalized to ms"
+        );
+        assert!(first.get("bogus").is_none() && first.get("id_token").is_none());
+
+        // Second import uses the current CAS generation.
+        let ack2 = supervisor
+            .push_shared_credential(&vm, &routing, &test_credential("at-2"))
+            .await
+            .expect("second credential import");
+        assert_eq!(ack2.credential_generation, 2);
+
+        // A credential without access token is refused before reaching the kernel.
+        let mut bad = test_credential("x");
+        bad.remove("access_token");
+        let err = supervisor
+            .push_shared_credential(&vm, &routing, &bad)
+            .await
+            .unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (400, "invalid_request"));
+
+        // Forced refresh: `OperationRequest { env_generation }` is accepted.
+        let refreshed = supervisor
+            .refresh_shared_account(&vm, &routing)
+            .await
+            .expect("refresh with env_generation");
+        assert_eq!(refreshed.credential_generation, 3);
+        assert_eq!(refreshed.expires_at, Some(1_900_000_000_000));
+
+        // A drifted cached generation (another writer bumped the env) is retried once.
+        let live = supervisor
+            .live_shared_generation("vm-proto-01")
+            .await
+            .unwrap();
+        supervisor
+            .account_generations
+            .lock()
+            .insert("vm-proto-01".into(), live + 5);
+        let drift = json!({"id": "vm-proto-01", "enabled": true, "max_concurrency": 2,
+            "proxy": {"url": "socks5h://127.0.0.1:1080"}});
+        let regen = supervisor
+            .upsert_shared_codex_account(&drift, &routing)
+            .await
+            .expect("upsert recovers from a stale cached generation");
+        assert!(regen > live);
+
+        // stop → start: DELETE leaves a tombstone; the same ref must register again.
+        supervisor
+            .stop_codex_kernel_and_wait("vm-proto-01")
+            .await
+            .expect("remove + stop");
+        assert!(
+            supervisor
+                .live_shared_generation("vm-proto-01")
+                .await
+                .is_none()
+        );
+        let floor = *supervisor
+            .generation_floors
+            .lock()
+            .get("vm-proto-01")
+            .unwrap();
+        assert!(floor >= regen);
+        let again = supervisor
+            .upsert_shared_codex_account(&vm, &routing)
+            .await
+            .expect("re-register after tombstone");
+        assert!(again > floor);
+
+        // Gateway restart: a fresh supervisor adopts the daemon with no floor in memory.
+        supervisor
+            .remove_shared_codex_account("vm-proto-01")
+            .await
+            .unwrap();
+        let mut restarted = CodexKernelSupervisor::new(root.clone());
+        restarted.mode = CodexKernelMode::Shared;
+        restarted.bin_override = Some(bin);
+        let after_restart = restarted
+            .upsert_shared_codex_account(&vm, &routing)
+            .await
+            .expect("re-register over an unknown tombstone from a fresh supervisor");
+        assert!(after_restart > again);
+        assert!(
+            restarted
+                .live_shared_generation("vm-proto-01")
+                .await
+                .is_some()
+        );
+
+        supervisor.stop_shared_codex_kernel().await;
+        restarted.stop_shared_codex_kernel().await;
+    }
+
+    /// A refresh without refresh token surfaces the kernel's `reauth_required` instead of retrying.
+    #[tokio::test]
+    async fn shared_refresh_does_not_retry_terminal_errors() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+        let root_guard = short_test_root("reauth");
+        let root = root_guard.0.clone();
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &root.join("argv.log"));
+        let mut supervisor = CodexKernelSupervisor::new(root);
+        supervisor.mode = CodexKernelMode::Shared;
+        supervisor.bin_override = Some(bin);
+        let routing = json!({});
+        let vm = json!({"id": "vm-reauth-01"});
+        let mut cred = test_credential("at-1");
+        cred.remove("refresh_token");
+        supervisor
+            .push_shared_credential(&vm, &routing, &cred)
+            .await
+            .unwrap();
+        let err = supervisor
+            .refresh_shared_account(&vm, &routing)
+            .await
+            .unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (401, "reauth_required"));
+        supervisor.stop_shared_codex_kernel().await;
+    }
+
+    /// The 503 path reconciles every local Codex slot, not only the one being upserted.
+    #[tokio::test]
+    async fn upsert_on_empty_registry_keeps_other_local_codex_slots() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+        let root_guard = short_test_root("full");
+        let root = root_guard.0.clone();
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &root.join("argv.log"));
+        for (id, status) in [("vm-a", "running"), ("vm-b", "stopped")] {
+            // Slot records are flat `vms/<id>.json` files (`vm_file::scan_vm_records`).
+            let dir = root.join("vms");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(
+                dir.join(format!("{id}.json")),
+                json!({"id": id, "platform": "openai", "codex": {}, "status": status}).to_string(),
+            )
+            .unwrap();
+        }
+        let mut supervisor = CodexKernelSupervisor::new(root);
+        supervisor.mode = CodexKernelMode::Shared;
+        supervisor.bin_override = Some(bin);
+        supervisor
+            .upsert_shared_codex_account(&json!({"id": "vm-new"}), &json!({}))
+            .await
+            .unwrap();
+        let mut refs: Vec<String> = supervisor
+            .list_shared_accounts()
+            .await
+            .unwrap()
+            .iter()
+            .filter_map(|a| a.get("ref").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        refs.sort();
+        assert_eq!(refs, vec!["vm-a".to_owned(), "vm-new".to_owned()]);
+        supervisor.stop_shared_codex_kernel().await;
+    }
+
+    #[test]
+    fn credential_payload_keeps_contract_fields_and_ms_expiry() {
+        let mut acc = test_credential("at");
+        acc.insert("expires_at".into(), json!("2030-01-01T00:00:00Z"));
+        let out = credential_put_payload(&acc);
+        assert_eq!(out["expires_at"], json!(1_893_456_000_000u64));
+        assert!(!out.contains_key("bogus") && !out.contains_key("id_token"));
+        acc.insert("expires_at".into(), json!(1_893_456_000_000u64));
+        assert_eq!(
+            credential_put_payload(&acc)["expires_at"],
+            json!(1_893_456_000_000u64)
+        );
+        acc.insert("expires_at".into(), Value::Null);
+        assert!(!credential_put_payload(&acc).contains_key("expires_at"));
+    }
+
+    #[test]
+    fn slot_proxy_follows_resolve_slot_proxy() {
+        let bound = json!({"proxy": {"url": "socks5h://u:p@h:1"}});
+        assert_eq!(
+            resolve_slot_proxy(&bound),
+            ("socks5h://u:p@h:1".into(), true)
+        );
+        assert_eq!(resolve_slot_proxy(&json!({})), (String::new(), false));
+        let env = |k: &str| (k == "ALL_PROXY").then(|| "socks5://10.0.0.1:7".to_owned());
+        assert_eq!(local_egress_proxy_url_from(env), "socks5h://10.0.0.1:7");
+        assert_eq!(local_egress_proxy_url_from(|_| None), "");
+    }
+
+    /// Local OAuth token endpoint for the real-kernel refresh (`test_endpoints` +
+    /// `oauth_token_url`): never reaches auth.openai.com. Answers every POST with a rotated
+    /// token pair and counts the calls.
+    async fn spawn_token_stub() -> (String, Arc<AtomicU64>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&calls);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let _ = sock.read(&mut buf).await;
+                    // The kernel reads the new expiry from the access token's JWT `exp`
+                    // (`RefreshAck.expires_at`), so the stub hands out a JWT.
+                    let exp = now_ms() / 1000 + 3600;
+                    let b64 = |raw: &str| {
+                        use base64::Engine as _;
+                        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw.as_bytes())
+                    };
+                    let jwt = format!(
+                        "{}.{}.sig",
+                        b64(r#"{"alg":"none"}"#),
+                        b64(&json!({"exp": exp, "n": n}).to_string())
+                    );
+                    let body = json!({
+                        "access_token": jwt,
+                        "refresh_token": format!("rt-rotated-{n}"),
+                        "expires_in": 3600,
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/oauth/token"), calls)
+    }
+
     #[tokio::test]
     #[ignore = "requires KIN_CODEX_REAL_KERNEL_TEST_BIN pointing to a real kin-codex-kernel 0.5.9+ binary"]
     async fn real_kin_codex_kernel_binary_end_to_end_smoke() {
@@ -3162,9 +4093,11 @@ finally:
 
         let root_guard = short_test_root("real");
         let root = root_guard.0.clone();
-        let mut supervisor = CodexKernelSupervisor::new(root);
+        let (token_url, token_calls) = spawn_token_stub().await;
+        let mut supervisor = CodexKernelSupervisor::new(root.clone());
         supervisor.mode = CodexKernelMode::Shared;
         supervisor.bin_override = Some(bin.clone());
+        supervisor.oauth_token_url = Some(token_url.clone());
 
         // 1. Probe real binary
         let probe = supervisor.probe_codex_kernel(&bin).await;
@@ -3173,17 +4106,22 @@ finally:
             "real probe failed: {probe:?}"
         );
         assert_eq!(probe.abi_version, 2);
+        eprintln!(
+            "[e2e] probe ok version={:?} abi={}",
+            probe.version, probe.abi_version
+        );
 
-        // 2. Shared start + verified reconcile + PUT upsert + DELETE remove
+        // 2. Shared start + verified reconcile + PUT upsert
         let shared_handle = supervisor
             .ensure_shared_codex_kernel()
             .await
             .expect("real shared start failed");
         assert_eq!(shared_handle.abi_version, 2);
+        eprintln!("[e2e] ensure_shared ok pid={:?}", shared_handle.pid);
 
         let vms = vec![
             json!({"id": "vm-01", "enabled": true}),
-            json!({"id": "vm-codex-01", "enabled": true}),
+            json!({"id": "vm-codex-01", "enabled": true, "proxy": {"url": "socks5h://127.0.0.1:9"}}),
         ];
         let routing = json!({});
         let rec = supervisor
@@ -3191,18 +4129,94 @@ finally:
             .await;
         assert!(rec.ok, "real reconcile failed: {rec:?}");
         assert_eq!(rec.registered, 2);
+        eprintln!("[e2e] reconcile ok registered={}", rec.registered);
 
         let gen_after_put = supervisor
             .upsert_shared_codex_account(&vms[0], &routing)
             .await
             .expect("real PUT upsert failed");
-        assert!(gen_after_put >= 2);
+        assert!(gen_after_put >= 1);
+        eprintln!("[e2e] upsert ok env_generation={gen_after_put}");
 
+        // 3. Credential import (`CredentialPut`) → `CredentialAck`, twice (CAS generation).
+        let ack1 = supervisor
+            .push_shared_credential(&vms[0], &routing, &test_credential("at-real-1"))
+            .await
+            .expect("real CredentialPut #1 failed");
+        assert_eq!(ack1.credential_generation, 1);
+        let ack2 = supervisor
+            .push_shared_credential(&vms[0], &routing, &test_credential("at-real-2"))
+            .await
+            .expect("real CredentialPut #2 failed");
+        assert_eq!(ack2.credential_generation, 2);
+        eprintln!(
+            "[e2e] push_shared_credential ok generations={} -> {}",
+            ack1.credential_generation, ack2.credential_generation
+        );
+        let health = supervisor.account_health("vm-01").await;
+        assert_eq!(
+            health
+                .json
+                .as_ref()
+                .and_then(|j| j.get("credential_generation")),
+            Some(&json!(2)),
+            "health after import: {}",
+            health.raw
+        );
+
+        // 4. Forced refresh (`OperationRequest { env_generation }`) against the local stub.
+        let refreshed = supervisor
+            .refresh_shared_account(&vms[0], &routing)
+            .await
+            .expect("real ops/refresh failed");
+        assert_eq!(refreshed.credential_generation, 3);
+        assert!(refreshed.expires_at.is_some_and(|ms| ms > now_ms()));
+        assert_eq!(token_calls.load(Ordering::SeqCst), 1);
+        let cred_doc: Value = serde_json::from_str(
+            &fs::read_to_string(supervisor.per_slot_paths("vm-01").cred_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cred_doc["accounts"][0]["refresh_token"],
+            json!("rt-rotated-1")
+        );
+        eprintln!(
+            "[e2e] refresh_shared_account ok credential_generation={} expires_at={:?}",
+            refreshed.credential_generation, refreshed.expires_at
+        );
+
+        // 5. remove → same ref re-registers (tombstone), then from a fresh supervisor too.
+        supervisor
+            .stop_codex_kernel_and_wait("vm-codex-01")
+            .await
+            .expect("real DELETE account failed");
+        let floor = *supervisor
+            .generation_floors
+            .lock()
+            .get("vm-codex-01")
+            .unwrap();
+        let regen = supervisor
+            .upsert_shared_codex_account(&vms[1], &routing)
+            .await
+            .expect("real re-PUT after tombstone failed");
+        assert!(regen > floor);
         supervisor
             .remove_shared_codex_account("vm-codex-01")
             .await
-            .expect("real DELETE account failed");
+            .unwrap();
+        let mut restarted = CodexKernelSupervisor::new(root.clone());
+        restarted.mode = CodexKernelMode::Shared;
+        restarted.bin_override = Some(bin.clone());
+        restarted.oauth_token_url = Some(token_url);
+        let regen2 = restarted
+            .upsert_shared_codex_account(&vms[1], &routing)
+            .await
+            .expect("real re-PUT over tombstone from a fresh supervisor failed");
+        assert!(regen2 > regen);
+        eprintln!("[e2e] remove + re-upsert ok floor={floor} regen={regen} after_restart={regen2}");
+
         supervisor.stop_shared_codex_kernel().await;
+        eprintln!("[e2e] stop ok");
 
         // 3. Per-slot ABI 1 start + stop
         let ps_handle = supervisor
@@ -3337,5 +4351,448 @@ finally:
             .stop_per_slot_codex_kernel("vm-slot-socks5")
             .await
             .unwrap();
+    }
+
+    /// End-to-end pure Rust control plane Codex closure:
+    /// create Codex host slot (`SlotLifecycle::create` + `BodyFactory`) -> panel projection
+    /// (`summarize_vm_with_routing`) -> shared `CodexKernelSupervisor` registration + `CredentialPut`
+    /// + `account_health` + `ops/refresh` -> `stop` + `delete` (no `CodexUnsupported` / `invalid_runtime_type`).
+    #[tokio::test]
+    async fn codex_pure_rust_create_project_register_refresh_delete_closure() {
+        use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+        use vm2_slot::json_bridge::to_serde;
+        use vm2_slot::lifecycle::create::{
+            BodyFactory, Caller, CreateDefaults, CreateEnv, CreateSpec,
+        };
+        use vm2_slot::lifecycle::remove::IdentitySource;
+        use vm2_slot::lifecycle::{
+            Boot, BoxFut, CredentialPort, Deps, Destroy, Diagnosis, ExitPort, Halt, LifecycleSink,
+            PanelPort, Reloaded, SchedulerPort, SlotCmd, SlotLifecycle, SlotRuntime, StepError,
+            VmPgMirror, WatchdogPort,
+        };
+        use vm2_slot::machine_spec::{MachineRandom, SystemRandom};
+        use vm2_slot::trash::SlotTrash;
+        use vm2_slot::util::SystemClock;
+        use vm2_slot::vm_file::VmStore;
+
+        struct E2eEnv;
+        impl CreateEnv for E2eEnv {
+            fn probe_kvm<'a>(&'a self) -> BoxFut<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn local_crag_supported(&self) -> bool {
+                false
+            }
+            fn preflight_kernels(&self, _vm: &JsObject) -> Result<(), String> {
+                Ok(())
+            }
+            fn computer_pack(
+                &self,
+                _probe: &JsObject,
+                _live: &[JsObject],
+            ) -> Result<JsObject, (String, String)> {
+                Ok(JsObject::new())
+            }
+            fn ensure_slot(
+                &self,
+                id: &str,
+                display_name: Option<&str>,
+                created_at: &str,
+            ) -> Option<(String, f64)> {
+                self.ensure_slot_for_provider(id, "anthropic", display_name, created_at)
+            }
+            fn ensure_slot_for_provider(
+                &self,
+                _id: &str,
+                provider: &str,
+                _display_name: Option<&str>,
+                _created_at: &str,
+            ) -> Option<(String, f64)> {
+                Some((
+                    if provider == "openai" {
+                        "vm-c-01".into()
+                    } else {
+                        "vm-a-01".into()
+                    },
+                    1.0,
+                ))
+            }
+            fn picked_proxy_state(
+                &self,
+                proxy_id: &str,
+                _owner: Option<&str>,
+                _role: &str,
+            ) -> Option<bool> {
+                Some(proxy_id == "px-e2e")
+            }
+            fn random(&self) -> &dyn MachineRandom {
+                &SystemRandom
+            }
+        }
+
+        struct SupRuntime {
+            sup: Arc<CodexKernelSupervisor>,
+            routing: Value,
+        }
+        impl SlotRuntime for SupRuntime {
+            fn start_ready<'a>(
+                &'a self,
+                vm: &'a JsObject,
+                _opts: vm2_slot::lifecycle::StartOpts,
+            ) -> BoxFut<'a, Boot> {
+                let v = to_serde(&JsValue::Object(vm.clone()));
+                Box::pin(async move {
+                    match self.sup.ensure_codex_kernel(&v, &self.routing).await {
+                        Ok(_) => {
+                            let mut rt = JsObject::new();
+                            rt.set("type", "host");
+                            rt.set("stopped", false);
+                            Boot {
+                                ok: true,
+                                runtime: Some(rt),
+                                ..Boot::default()
+                            }
+                        }
+                        Err(e) => Boot {
+                            ok: false,
+                            code: Some("codex_kernel_start_failed".into()),
+                            error: Some(e),
+                            ..Boot::default()
+                        },
+                    }
+                })
+            }
+            fn stop<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Halt> {
+                let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+                Box::pin(async move {
+                    match self.sup.stop_codex_kernel_and_wait(&id).await {
+                        Ok(()) => {
+                            let mut rt = JsObject::new();
+                            rt.set("type", "host");
+                            rt.set("stopped", true);
+                            Halt {
+                                ok: true,
+                                action: "stopped".into(),
+                                runtime: Some(rt),
+                                ..Halt::default()
+                            }
+                        }
+                        Err(e) => Halt {
+                            ok: false,
+                            error: Some(e),
+                            ..Halt::default()
+                        },
+                    }
+                })
+            }
+            fn reload<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Reloaded> {
+                let v = to_serde(&JsValue::Object(vm.clone()));
+                let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+                Box::pin(async move {
+                    if let Err(e) = self.sup.stop_codex_kernel_and_wait(&id).await {
+                        return Reloaded {
+                            ok: false,
+                            code: Some("codex_kernel_reload_failed".into()),
+                            error: Some(e),
+                            ..Reloaded::default()
+                        };
+                    }
+                    match self.sup.ensure_codex_kernel(&v, &self.routing).await {
+                        Ok(_) => Reloaded {
+                            ok: true,
+                            action: "reloaded".into(),
+                            ..Reloaded::default()
+                        },
+                        Err(e) => Reloaded {
+                            ok: false,
+                            code: Some("codex_kernel_start_failed".into()),
+                            error: Some(e),
+                            ..Reloaded::default()
+                        },
+                    }
+                })
+            }
+            fn destroy<'a>(&'a self, vm: &'a JsObject, _reclaim: bool) -> BoxFut<'a, Destroy> {
+                let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+                Box::pin(async move {
+                    match self.sup.stop_codex_kernel_and_wait(&id).await {
+                        Ok(()) => Destroy {
+                            ok: true,
+                            action: "absent".into(),
+                            ..Destroy::default()
+                        },
+                        Err(e) => Destroy {
+                            ok: false,
+                            http_status: Some(500),
+                            code: Some("codex_kernel_stop_failed".into()),
+                            error: Some(e),
+                            ..Destroy::default()
+                        },
+                    }
+                })
+            }
+            fn diagnose<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
+                Box::pin(async {
+                    Diagnosis {
+                        ok: true,
+                        ..Diagnosis::default()
+                    }
+                })
+            }
+            fn seed_fresh_home<'a>(
+                &'a self,
+                _vm: &'a JsObject,
+            ) -> BoxFut<'a, Result<(), StepError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn check_crag_license(&self, _vm: &JsObject) -> Result<(), StepError> {
+                Ok(())
+            }
+            fn fill_timezone<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, ()> {
+                Box::pin(async {})
+            }
+            fn wait_drained<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        struct E2eExit(Arc<VmStore>);
+        impl ExitPort for E2eExit {
+            fn boot(
+                &self,
+                _vm_id: &str,
+                _kind: vm2_slot::exit_control::BootKind,
+                _owner: Option<&str>,
+            ) -> Result<
+                Option<vm2_slot::exit_control::ExitAudit>,
+                vm2_slot::exit_control::ControlError,
+            > {
+                Ok(None)
+            }
+            fn create_exit(
+                &self,
+                vm_id: &str,
+                _owner: Option<&str>,
+            ) -> Result<
+                Option<vm2_slot::exit_control::ExitAudit>,
+                vm2_slot::exit_control::ControlError,
+            > {
+                self.create_bind(vm_id, "px-e2e")
+            }
+            fn create_bind(
+                &self,
+                vm_id: &str,
+                proxy_id: &str,
+            ) -> Result<
+                Option<vm2_slot::exit_control::ExitAudit>,
+                vm2_slot::exit_control::ControlError,
+            > {
+                let pid = proxy_id.to_owned();
+                if let Ok(Some(mut r)) = self.0.read(vm_id) {
+                    let mut p = JsObject::new();
+                    p.set("id", pid.as_str());
+                    p.set("url", "socks5://127.0.0.1:1080");
+                    r.set("proxy", p);
+                    let _ = self.0.write_exit(vm_id, &r);
+                }
+                Ok(None)
+            }
+            fn slot_deleted(&self, _vm_id: &str) {}
+            fn release_create(&self, _vm_id: &str) {}
+        }
+
+        struct Noop;
+        impl VmPgMirror for Noop {
+            fn upsert<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn delete<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        impl LifecycleSink for Noop {
+            fn record_event(&self, _event: JsObject) {}
+            fn credential_state_change(&self, _event: JsObject) {}
+            fn credential_ended(&self, _event: JsObject) {}
+        }
+        impl SchedulerPort for Noop {
+            fn unrest_node(&self, _node_key: &str) {}
+            fn notify_capacity(&self, _key: &str) {}
+            fn delete_sticky(&self, _node_type: &str, _node_id: &str) {}
+            fn mark_slot_inactive(&self, _vm_id: &str, _provider: &str) {}
+            fn reset_session_state(
+                &self,
+                _vm_id: &str,
+                _account_id: Option<&str>,
+                _epoch: Option<f64>,
+            ) {
+            }
+        }
+        impl WatchdogPort for Noop {
+            fn hold(&self, _vm_id: &str, _tag: &str) {}
+            fn release(&self, _vm_id: &str, _tag: &str) {}
+            fn reset(&self, _vm_id: &str) -> bool {
+                false
+            }
+            fn release_install_hold(&self, _vm_id: &str) {}
+        }
+        impl CredentialPort for Noop {
+            fn has_schedulable_credential(&self, _vm: &JsObject) -> bool {
+                false
+            }
+            fn invalidate_live_cache(&self) {}
+        }
+        impl PanelPort for Noop {
+            fn supplier_tag_remove(&self, _vm_id: &str) {}
+            fn test_schedule_remove(&self, _vm_id: &str) {}
+            fn active_cleared(&self) {}
+        }
+        impl IdentitySource for Noop {
+            fn computer_pack(&self, _prev: &JsObject) -> Result<JsObject, StepError> {
+                Ok(JsObject::new())
+            }
+            fn regenerate_machine(&self, _machine: Option<&JsObject>) -> JsObject {
+                JsObject::new()
+            }
+            fn project_profile(&self, _p: &JsObject, fp: &JsObject) -> JsObject {
+                fp.clone()
+            }
+            fn rotate_machine_profile(
+                &self,
+                _prev: &JsObject,
+                _nonce: &str,
+                _tz: &JsValue,
+                _loc: Option<&JsValue>,
+            ) -> JsObject {
+                JsObject::new()
+            }
+            fn nonce_hex(&self) -> String {
+                "deadbeef01234567".into()
+            }
+        }
+
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+        let root_guard = short_test_root("cp-e2e");
+        let root = root_guard.0.clone();
+        fs::create_dir_all(root.join("vms")).unwrap();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+
+        let mut sup_inner = CodexKernelSupervisor::new(root.clone());
+        sup_inner.mode = CodexKernelMode::Shared;
+        sup_inner.bin_override = Some(bin);
+        let sup = Arc::new(sup_inner);
+
+        let clock = Arc::new(SystemClock);
+        let root_str = root.to_string_lossy().to_string();
+        let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
+        let noop = Arc::new(Noop);
+        let lc = SlotLifecycle::new(Deps {
+            project_root: root_str,
+            store: store.clone(),
+            trash: Arc::new(SlotTrash::new(
+                root.to_string_lossy().to_string(),
+                clock.clone(),
+            )),
+            runtime: Arc::new(SupRuntime {
+                sup: Arc::clone(&sup),
+                routing: json!({}),
+            }),
+            exit: Arc::new(E2eExit(store.clone())),
+            mirror: noop.clone(),
+            events: noop.clone(),
+            scheduler: noop.clone(),
+            watchdog: noop.clone(),
+            credentials: noop.clone(),
+            panel: noop.clone(),
+            identity: noop,
+            clock,
+            env: vm2_slot::env::SlotEnv::empty(),
+            recover_settle_ms: 0,
+            cluster: None,
+        });
+
+        // 1. Create Codex slot via pure-Rust BodyFactory + SlotLifecycle::create.
+        let mut body = JsObject::new();
+        body.set("platform", "openai");
+        body.set("proxy_id", "px-e2e");
+        body.set("max_concurrency", 3.0);
+        body.set("max_sessions", 6.0);
+        let factory = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &E2eEnv,
+            now_ms: now_ms() as i64,
+            defaults: CreateDefaults::default(),
+        };
+        let done = lc
+            .create(CreateSpec::default(), &factory)
+            .await
+            .expect("create codex slot");
+        let vm_obj = done.vm.expect("vm created");
+        let vm_val = to_serde(&JsValue::Object(vm_obj));
+        let vm_id = vm_val["id"].as_str().unwrap().to_owned();
+        assert_eq!(vm_val["status"], json!("running"));
+        assert_eq!(vm_val["slot_code"], json!("vm-c-01"));
+
+        // 2. Project slot summary through vm2-panel `summarize_vm_with_routing`.
+        let summary = vm2_panel::handlers::slots::summary::summarize_vm_with_routing(
+            &vm_val,
+            now_ms() as f64,
+            Some(&json!({})),
+        );
+        assert_eq!(summary["platform"], json!("openai"));
+        assert_eq!(summary["family"], json!("codex"));
+        assert_eq!(summary["codex_kernel"], json!(true));
+        assert_eq!(summary["runtime_type"], json!("host"));
+        assert_eq!(summary["slot_code"], json!("vm-c-01"));
+
+        // 3. Verify the slot was registered in the shared 0.5.9 daemon and push + refresh credentials.
+        let health0 = sup.account_health(&vm_id).await;
+        assert!(health0.ok, "shared daemon account health: {}", health0.raw);
+        let ack = sup
+            .push_shared_credential(&vm_val, &json!({}), &test_credential("at-cp-1"))
+            .await
+            .expect("push credential to shared daemon");
+        assert_eq!(ack.credential_generation, 1);
+        assert!(crate::cp_wire::slotexec::has_schedulable_credential(
+            &root, &vm_val
+        ));
+        let refreshed = sup
+            .refresh_shared_account(&vm_val, &json!({}))
+            .await
+            .expect("refresh via shared daemon");
+        assert_eq!(refreshed.credential_generation, 2);
+
+        // 4. Reload (re-upsert) -> Stop (remove from shared daemon) -> Delete cleanly.
+        lc.execute(&vm_id, SlotCmd::Reload)
+            .await
+            .expect("reload codex slot");
+        lc.execute(
+            &vm_id,
+            SlotCmd::Stop {
+                actor: "admin".into(),
+            },
+        )
+        .await
+        .expect("stop codex slot");
+        let del = lc
+            .execute(
+                &vm_id,
+                SlotCmd::Delete {
+                    force: false,
+                    actor: "admin".into(),
+                },
+            )
+            .await
+            .expect("delete codex slot");
+        assert_eq!(del.status, 200);
+        assert!(!store.exists(&vm_id));
+        sup.stop_shared_codex_kernel().await;
     }
 }

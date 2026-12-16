@@ -20,7 +20,7 @@
 use crate::docker_api::{DockerApi, DockerError, UpdateRequest};
 use crate::interfaces::Destroyed;
 use crate::jscompat_local::json::{JsObject, JsValue};
-use crate::kind::{is_codex_vm, is_kvm_runtime, str_or_empty};
+use crate::kind::{is_host_runtime, is_kvm_runtime, str_or_empty};
 use crate::naming::{InspectInfo, container_name};
 use crate::state::{STOP_GRACE_DOCKER_SECS, STOP_GRACE_KVM_SECS};
 use crate::trash::{SlotTrash, TrashEntry, TrashError, TrashReason};
@@ -63,8 +63,6 @@ pub enum StopOutcome {
 pub enum StopError {
     #[error("vm id required")]
     VmIdRequired,
-    #[error("Codex/GPT slots are not supported by the Rust control plane")]
-    CodexUnsupported,
     #[error("docker inspect failed: {0}")]
     Inspect(DockerError),
     #[error("slot restart policy update failed: {0}")]
@@ -79,8 +77,8 @@ pub async fn stop_slot<D: DockerApi>(api: &D, vm: &JsValue) -> Result<StopOutcom
     if id.is_empty() {
         return Err(StopError::VmIdRequired);
     }
-    if is_codex_vm(vm) {
-        return Err(StopError::CodexUnsupported);
+    if is_host_runtime(vm) {
+        return Ok(StopOutcome::Absent);
     }
     let name = container_name(&id);
     let found = match api.inspect(&name).await {
@@ -130,6 +128,9 @@ pub async fn destroy_slot<D: DockerApi>(api: &D, vm: &JsValue) -> Result<Destroy
     let id = str_or_empty(vm.get("id"));
     if id.is_empty() {
         return Err(TeardownError::VmIdRequired);
+    }
+    if is_host_runtime(vm) {
+        return Ok(Destroyed::Absent);
     }
     let name = container_name(&id);
     let found = match api.inspect(&name).await {

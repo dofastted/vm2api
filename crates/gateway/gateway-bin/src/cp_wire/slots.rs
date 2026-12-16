@@ -320,16 +320,8 @@ pub struct FileCredentials {
 
 impl CredentialPort for FileCredentials {
     fn has_schedulable_credential(&self, vm: &JsObject) -> bool {
-        if vm2_slot::kind::is_codex_vm(&JsValue::Object(vm.clone())) {
-            let val = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
-            return crate::cp_routes::vm_codex::has_codex_credential(&self.project_root, &val);
-        }
-        let Some(id) = js_str(vm, "id") else {
-            return false;
-        };
-        let base = self.project_root.join("vms").join(&id).join("cli-home");
-        base.join(".claude").join(".credentials.json").exists()
-            || base.join(".claude").join("credentials.json").exists()
+        let vm_val = vm2_slot::json_bridge::to_serde(&JsValue::Object(vm.clone()));
+        crate::cp_wire::slotexec::has_schedulable_credential(&self.project_root, &vm_val)
     }
     fn invalidate_live_cache(&self) {
         crate::cp_wire::live_cred_cache::global().invalidate_all();
@@ -488,6 +480,13 @@ impl EgressRunner for HostEgress {
     async fn follows(&self, vm_id: &str, proxy_id: &str) -> Value {
         if self.mock {
             return json!({ "ok": true, "checked": false });
+        }
+        if let Some(lc) = self.lifecycle.get().and_then(std::sync::Weak::upgrade) {
+            if let Ok(Some(vm)) = lc.deps.store.read(vm_id) {
+                if vm2_slot::kind::uses_host_codex_runtime(&JsValue::Object(vm), &lc.deps.env) {
+                    return json!({ "ok": true, "checked": false });
+                }
+            }
         }
         let Some(exec) = self.exec.get() else {
             return json!({ "ok": Value::Null, "checked": false, "error": SLOT_RUNTIME_UNWIRED });
@@ -1272,7 +1271,8 @@ mod tests {
             root,
             "vm-cx-boot",
             &[json!({ "id": "a1", "access_token": "tok" })],
-        );
+        )
+        .unwrap();
         assert!(fc.has_schedulable_credential(&codex_empty_obj));
 
         // Codex vm.codex.has_refresh = true -> true even without file
@@ -1294,7 +1294,11 @@ mod tests {
         assert!(!fc.has_schedulable_credential(&claude_obj));
         let claude_dir = root.join("vms/vm-cl-boot/cli-home/.claude");
         std::fs::create_dir_all(&claude_dir).unwrap();
-        std::fs::write(claude_dir.join(".credentials.json"), "{}").unwrap();
+        std::fs::write(
+            claude_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"tok"}}"#,
+        )
+        .unwrap();
         assert!(fc.has_schedulable_credential(&claude_obj));
         let _ = std::fs::remove_dir_all(&dir);
     }

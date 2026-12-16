@@ -1133,7 +1133,14 @@ fn collect_local_codex_vms(vm_store: &VmStore) -> Vec<Value> {
                 .get("node_id")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
-            (vm2_schedcfg::codex::is_codex_vm(&val) && !is_remote).then_some(val)
+            let status = val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let hard_down = matches!(status.as_str(), "stopped" | "dead" | "error" | "disabled");
+            (vm2_schedcfg::codex::is_codex_vm(&val) && !is_remote && !hard_down).then_some(val)
         })
         .collect()
 }
