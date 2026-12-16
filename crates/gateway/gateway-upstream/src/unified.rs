@@ -31983,7 +31983,10 @@ mod tests {
         let down_uuid = "11111111-2222-4333-8444-555555555555";
         let fleet = Arc::new(AstraFleetStore {
             routing: json!({
-                "codex": { "upstream_transport": "http" }
+                "codex": {
+                    "upstream_transport": "http",
+                    "client_features": { "enabled": true }
+                }
             }),
             vms: vec![gateway_store::VmRuntimeRecord {
                 vm_id: CompactString::const_new("cvm-astra"),
