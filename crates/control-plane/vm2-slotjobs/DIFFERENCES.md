@@ -15,7 +15,7 @@ Node 基准：2.0.148.2（工作树 `src/`）。U1（12-10 用户决定）：Nod
 | S9-7 | 各模块 `setConfig` 重排 `setInterval` | 改配置后立刻按新间隔重排（重排时间点从改配置算起） | 任务以固定细粒度 tick，按「距上次运行 ≥ 配置间隔」决定是否运行 | 不需要重新注册任务；首个运行时刻与之后的间隔与 Node 相同，改配置后的下一次运行时刻可能差一个 tick（≤5 秒） |
 | S9-8 | dead-slot-reaper.mjs `concurrency=2` | 两个 worker 并行，日志顺序在槽之间交错 | 同为 2（`ReaperDeps::concurrency`）；黄金样例两边都用 1 以固定跨槽顺序 | 单槽内动作顺序与 Node 相同；跨槽交错本来就不确定 |
 | S9-9 | catalog-monitor.mjs:358-372 | 启动 5 秒后先 models.dev 再 upstream；之后两个独立 setInterval | 两个 JobRunner 任务，upstream 首次等 models.dev 首次完成（最多 120 秒） | 等价；GPT 目录同步去掉（平台只有 Claude/Gemini） |
-| S9-10 | health-probe.mjs:2172-2195 | anthropic/openai/google 三个定时器 | `health-probe`（anthropic）与 `health-probe:google` 两个任务；openai 去掉 | Codex/GPT 平台删除（6.1 决定） |
+| S9-10 | health-probe.mjs:2172-2195 | anthropic/openai/google 三个定时器 | **已对齐**：`health-probe`（anthropic）、`health-probe:openai`（openai）与 `health-probe:google`（google）三个任务均按 `HealthProbePort` 排期执行 | 恢复 Codex/GPT 后台健康巡检 |
 | S9-11 | vm-test-schedule.mjs:694-720、826 | 每槽一个 croner 任务 + 每 60 秒续窗扫描 | 1 秒任务向端口要「已到点的槽」并各自起任务；60 秒扫描同 Node | cron 计算与时区在 vm2-monitors `cron`（S9c）；这里只负责节拍与单飞 |
 | S9-12 | kernel-watchdog.mjs:388 `healBridgesOffPath` | 桥修复在后台跑，跳过上一轮还没完的 | 相同（`BridgeHealer::heal_off_path`）；探测判死的代理照样按其原绑定重启 kin-egress，不换绑 | 与 D13 一致 |
 | S9-13（SAFEFIX L1） | slot-capacity-reconciler.mjs:115-310 | 扩内存 / pids 只过滤 KVM、Codex 和状态 | Docker 槽另外跳过 PG 待删队列里的、迁移中的、看门狗 hold 中的（`auto_skip_reason`，与复活 / 看门狗 / 收尸同一条规则）；被跳过的槽仍计入本机内存预算 | 硬规矩「后台任务不碰待删、迁移中、被 hold 的槽」。线上全是 KVM 槽（本任务整个跳过 KVM），影响 0 |

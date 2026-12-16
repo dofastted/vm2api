@@ -501,21 +501,13 @@ fn is_allowed_remote_image_content_type(raw_ct: &str) -> bool {
         )
 }
 
-async fn materialize_one_media(
-    media: &mut FlatMedia,
-    _client: &reqwest::Client,
+/// Fetches and validates a single remote HTTP(S) image URL using the SSRF-pinned client,
+/// redirect/timeout/20 MiB caps, and binary dimension checks, returning `(media_type, base64_data)`.
+pub async fn fetch_remote_image_base64(
+    url: &str,
     opts: &RemoteImageMaterializeOptions,
-) -> Result<bool, GatewayError> {
-    if media.kind != MediaKind::Image {
-        return Ok(false);
-    }
-    let initial_url = match &media.source {
-        MediaSource::Url { url } if gateway_ir::is_remote_http_url_str(url) => {
-            url.trim().to_owned()
-        }
-        _ => return Ok(false),
-    };
-
+) -> Result<(&'static str, String), GatewayError> {
+    let initial_url = url.trim().to_owned();
     let deadline = tokio::time::Instant::now() + opts.fetch_timeout;
     let mut current_url = initial_url.clone();
     let mut final_resp = None;
@@ -661,7 +653,34 @@ async fn materialize_one_media(
     })?;
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(&raw);
-    media.media_type = CompactString::const_new(meta.media_type);
+    Ok((meta.media_type, b64))
+}
+
+/// Fetches and validates a remote HTTP(S) image URL and returns a canonical `data:<mime>;base64,...` URI.
+pub async fn fetch_remote_image_as_data_url(
+    url: &str,
+    opts: &RemoteImageMaterializeOptions,
+) -> Result<String, GatewayError> {
+    let (media_type, b64) = fetch_remote_image_base64(url, opts).await?;
+    Ok(format!("data:{media_type};base64,{b64}"))
+}
+
+async fn materialize_one_media(
+    media: &mut FlatMedia,
+    _client: &reqwest::Client,
+    opts: &RemoteImageMaterializeOptions,
+) -> Result<bool, GatewayError> {
+    if media.kind != MediaKind::Image {
+        return Ok(false);
+    }
+    let initial_url = match &media.source {
+        MediaSource::Url { url } if gateway_ir::is_remote_http_url_str(url) => {
+            url.trim().to_owned()
+        }
+        _ => return Ok(false),
+    };
+    let (media_type, b64) = fetch_remote_image_base64(&initial_url, opts).await?;
+    media.media_type = CompactString::const_new(media_type);
     media.source = MediaSource::Base64 { data: b64 };
     Ok(true)
 }

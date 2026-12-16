@@ -40,7 +40,7 @@ use super::{
 };
 
 /// `KEEP_HOME` (vm-recreate.mjs:44).
-pub const KEEP_HOME: [&str; 14] = [
+pub const KEEP_HOME: [&str; 15] = [
     "cli-home/.claude.json",
     "cli-home/.claude/.claude.json",
     "cli-home/.claude/settings.json",
@@ -53,6 +53,7 @@ pub const KEEP_HOME: [&str; 14] = [
     "cli-home/.claude/.credentials.json",
     "cli-home/.codex/auth.json",
     "codex-credentials.json",
+    "run/codex-installation-id",
     "machine-id",
     "kvm/fingerprint",
 ];
@@ -1014,33 +1015,43 @@ impl SlotLifecycle {
                 .and_then(JsValue::as_f64)
                 .map(|e| e + 1.0)
                 .unwrap_or(2.0);
-            if let Ok(ident) = crate::identity::native::init_host_codex_computer_identity(
-                &self.deps.project_root,
+            let profile = match self.deps.identity.ensure_codex_identity(
                 &id,
-                bound_ip.as_deref(),
-                proxy_geo.as_ref(),
+                &vm,
                 None,
-                next_rev,
-                &self.iso_now(),
+                proxy_geo.as_ref(),
+                bound_ip.as_deref(),
             ) {
-                if let Some(iid) = ident
-                    .get("profile")
-                    .and_then(|p| p.get("device"))
-                    .and_then(|d| d.get("installation_id"))
-                    .and_then(JsValue::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    vm.set("device_id", iid);
-                    let mut cx = vm
-                        .get("codex")
-                        .and_then(JsValue::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    cx.set("installation_id", iid);
-                    vm.set("codex", cx);
-                    refreshed_install_id = Some(iid.to_string());
-                }
-            }
+                Ok(Some(p)) => Some(p),
+                _ => crate::identity::native::init_host_codex_computer_identity(
+                    &self.deps.project_root,
+                    &id,
+                    bound_ip.as_deref(),
+                    proxy_geo.as_ref(),
+                    None,
+                    next_rev,
+                    &self.iso_now(),
+                )
+                .ok()
+                .and_then(|ident| ident.get("profile").and_then(JsValue::as_object).cloned()),
+            };
+            let iid = profile
+                .as_ref()
+                .and_then(|p| p.get("device"))
+                .and_then(|d| d.get("installation_id"))
+                .and_then(JsValue::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(super::power::uuid_v4);
+            vm.set("device_id", iid.as_str());
+            let mut cx = vm
+                .get("codex")
+                .and_then(JsValue::as_object)
+                .cloned()
+                .unwrap_or_default();
+            cx.set("installation_id", iid.as_str());
+            vm.set("codex", cx);
+            refreshed_install_id = Some(iid);
         }
         if !keep {
             let account = prev
@@ -1060,8 +1071,20 @@ impl SlotLifecycle {
         if host_runtime {
             let run_dir = slot_dir.join("run");
             let _ = fs::create_dir_all(&run_dir);
-            if let Some(ref iid) = refreshed_install_id {
-                let inst_path = run_dir.join("codex-installation-id");
+            let inst_path = run_dir.join("codex-installation-id");
+            let write_iid = refreshed_install_id.clone().or_else(|| {
+                if keep && !inst_path.exists() {
+                    vm.get("codex")
+                        .and_then(|c| c.get("installation_id"))
+                        .or_else(|| vm.get("device_id"))
+                        .and_then(JsValue::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    None
+                }
+            });
+            if let Some(ref iid) = write_iid {
                 let _ = crate::vm_file::write_atomic_text(
                     &inst_path.to_string_lossy(),
                     &format!("{iid}\n"),

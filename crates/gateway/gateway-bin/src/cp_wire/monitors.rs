@@ -1017,6 +1017,15 @@ impl vm2_monitors::health_probe::HealthWorld for HealthWorldImpl {
     fn policy(&self) -> Arc<ModelPolicy> {
         self.policy.load()
     }
+
+    fn gpt_models(&self) -> Vec<Value> {
+        self.shared
+            .gpt_policy
+            .models()
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 /// Inputs of [`build`].

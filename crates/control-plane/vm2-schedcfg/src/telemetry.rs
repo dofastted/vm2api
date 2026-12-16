@@ -575,6 +575,7 @@ pub fn build_telemetry_batch(input: &crate::TopologyInput, live: &BatchLive<'_>)
                 l.external_in_flight,
                 live.omit_codex_dynamic,
                 &sctx,
+                l.daily_sessions_used,
             ) {
                 out.push(u);
             }

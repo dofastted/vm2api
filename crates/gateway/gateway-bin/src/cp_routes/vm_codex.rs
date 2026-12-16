@@ -2131,6 +2131,30 @@ fn runtime_kind_of(vm: &Value) -> String {
         .unwrap_or_else(|| "docker".to_owned())
 }
 
+/// Stop any companion desktop (best-effort) and the slot's Codex kernel before tearing down
+/// a legacy Docker/KVM Codex container during `migrate-host` (`codex-slot.mjs:813-829`).
+async fn stop_legacy_codex_before_migrate(
+    id: &str,
+    vm: &Value,
+    old_type: &str,
+    had_desktop: bool,
+    desktop: Option<&vm2_hostports::desktop::SlotDesktop>,
+    codex_supervisor: &crate::codex_supervisor::CodexKernelSupervisor,
+) -> Result<(), String> {
+    if had_desktop && old_type == "docker" {
+        if let Some(desk) = desktop {
+            if let Err(e) = desk.stop_vm(vm).await {
+                tracing::warn!(
+                    vm = %id,
+                    error = %e,
+                    "[codex-migrate-host] desktop stop failed"
+                );
+            }
+        }
+    }
+    codex_supervisor.stop_codex_kernel_and_wait(id).await
+}
+
 /// `POST /api/panel/vms/:id/migrate-host`
 async fn migrate_host(
     Extension(cp): Extension<Arc<CpRoutesState>>,
@@ -2181,6 +2205,32 @@ async fn migrate_host(
                 "computer_profile": sanitized,
                 "vm": vm_summary,
             })),
+        );
+    }
+
+    // Align with codex-slot.mjs:813-872:
+    // 1. Best-effort stop companion desktop before dropping its netns (retain profile volume).
+    // 2. Stop any running Codex kernel for this slot before removing the legacy container.
+    let had_desktop = vm.get("desktop").is_some_and(|v| !v.is_null());
+    if let Err(e) = stop_legacy_codex_before_migrate(
+        &id,
+        &vm,
+        &old_type,
+        had_desktop,
+        cp.desktop.as_deref(),
+        &cp.codex_supervisor,
+    )
+    .await
+    {
+        return panel_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &json!({
+                "ok": false,
+                "error": {
+                    "code": "codex_kernel_stop_failed",
+                    "message": e.chars().take(240).collect::<String>(),
+                }
+            }),
         );
     }
 
@@ -2263,7 +2313,6 @@ async fn migrate_host(
         .map(str::to_owned)
         .or(preserved_iid);
     let migrated_at = CpRoutesState::now_iso();
-    let had_desktop = vm.get("desktop").is_some_and(|v| !v.is_null());
 
     let updated = cp
         .vm_store
@@ -3176,5 +3225,86 @@ mod tests {
             shared_refresh_error(&err(0, "refresh_failed")),
             ("refresh_failed".to_owned(), 502)
         );
+    }
+
+    #[tokio::test]
+    async fn stop_legacy_codex_before_migrate_stops_shared_codex_kernel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "kin-migrate-host-uds-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        let sup = crate::codex_supervisor::CodexKernelSupervisor::new(dir.clone());
+        let shared = sup.shared_paths();
+        std::fs::create_dir_all(shared.sock_path.parent().unwrap()).unwrap();
+        std::fs::write(&shared.token_path, "tok-mig").unwrap();
+
+        let listener = UnixListener::bind(&shared.sock_path).unwrap();
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let cap_srv = Arc::clone(&captured);
+        let srv = tokio::spawn(async move {
+            let mut delete_idx = 0usize;
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let first = String::from_utf8_lossy(&buf[..n])
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .to_owned();
+                cap_srv.lock().unwrap().push(first.clone());
+                let (status_line, body) = if first.starts_with("GET /internal/v1/accounts ") {
+                    (
+                        "200 OK",
+                        r#"{"accounts":[{"ref":"vm-cx-mig","env_generation":1,"state":"ready"}]}"#,
+                    )
+                } else {
+                    delete_idx += 1;
+                    if delete_idx == 1 {
+                        ("200 OK", r#"{"ok":true,"tombstone_generation":2}"#)
+                    } else {
+                        ("500 Internal Server Error", r#"{"error":"busy"}"#)
+                    }
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let vm = json!({
+            "id": "vm-cx-mig",
+            "platform": "openai",
+            "runtime": { "type": "docker" },
+        });
+        stop_legacy_codex_before_migrate("vm-cx-mig", &vm, "docker", true, None, &sup)
+            .await
+            .expect("stop_legacy_codex_before_migrate succeeds on 200");
+
+        let err = stop_legacy_codex_before_migrate("vm-cx-mig", &vm, "docker", false, None, &sup)
+            .await
+            .unwrap_err();
+        assert!(!err.is_empty());
+        let _ = srv.await;
+
+        let reqs = captured.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 4, "got {:?}", reqs);
+        assert_eq!(
+            reqs.iter()
+                .filter(|r| r.starts_with("DELETE /internal/v1/accounts/vm-cx-mig"))
+                .count(),
+            2,
+            "got {:?}",
+            reqs
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

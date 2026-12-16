@@ -294,6 +294,19 @@ pub trait ClusterPort: Send + Sync {
     ) -> BoxFut<'a, Result<String, StepError>>;
     /// `manager.dropSlotRelays(vmId)` (local sockets only).
     fn drop_slot_relays(&self, vm_id: &str);
+    /// Validate & preflight a cluster node for `POST /vms/create` (`panel-routes.mjs:9191-9220`).
+    /// Returns `Ok(crag_capable)` on success.
+    fn preflight_create<'a>(
+        &'a self,
+        node_id: &'a str,
+        codex_create: bool,
+        crag_selected: bool,
+        runtime: &'a str,
+        kernel: Option<&'a str>,
+    ) -> BoxFut<'a, Result<bool, StepError>> {
+        let _ = (node_id, codex_create, crag_selected, runtime, kernel);
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// Panel-side bookkeeping the delete route also clears.

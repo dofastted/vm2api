@@ -206,6 +206,10 @@ pub struct CcNativeMessagesPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_management: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallbacks: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_credit_token: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub safeguards: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_config: Option<Value>,
@@ -219,10 +223,6 @@ pub struct CcNativeMessagesPayload {
     pub thread_id: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallbacks: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fallback_credit_token: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_tags: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -649,7 +649,12 @@ impl CcNativeBuilder {
 
         let has_advisor_tool = draft_uses_advisor(draft);
         let compact_beta = detect_required_compact_beta(draft, !is_crag_native_channel);
-        let wants_structured_outputs = draft.params().response_format.is_some()
+        let wants_structured_outputs = draft
+            .params()
+            .response_format
+            .as_ref()
+            .and_then(convert_response_format_to_anthropic)
+            .is_some()
             || draft.tools().iter().any(|t| t.strict == Some(true));
         let top_level_task_budget = draft
             .passthrough()
@@ -967,6 +972,33 @@ impl CcNativeBuilder {
                 }
             }
         };
+
+        if let Some(enum_values) = draft
+            .params()
+            .response_format
+            .as_ref()
+            .and_then(crate::enum_response_format_values)
+        {
+            let directive = crate::format_enum_response_directive(&enum_values);
+            if delegate_system_to_crag && system_blocks.is_none() {
+                if let Some(first_user) = messages
+                    .iter_mut()
+                    .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+                {
+                    let rem_block = json!({
+                        "type": "text",
+                        "text": format!("<system-reminder>\n{directive}\n</system-reminder>"),
+                    });
+                    if let Some(arr) = first_user.get_mut("content").and_then(Value::as_array_mut) {
+                        arr.insert(0, rem_block);
+                    }
+                }
+            } else {
+                system_blocks
+                    .get_or_insert_with(Vec::new)
+                    .push(json!({ "type": "text", "text": directive }));
+            }
+        }
 
         // 11. Build `tools` (`Option<Vec<Value>>`), honoring `ToolChoice` filtering & atomic beta stripping.
         let eager_streaming = opts.eager_tool_streaming.unwrap_or(false);
@@ -4057,24 +4089,7 @@ fn build_cc_tools_array(
             if server_ty.starts_with("advisor_") && rejected_betas.contains(BETA_ADVISOR_TOOL) {
                 continue;
             }
-            let mut obj = match &tool.raw_server_spec {
-                Some(Value::Object(raw)) => raw.clone(),
-                _ => {
-                    let mut m = Map::new();
-                    m.insert("type".to_owned(), Value::String(server_ty.to_string()));
-                    if !tool.name.is_empty() {
-                        m.insert("name".to_owned(), Value::String(tool.name.clone()));
-                    }
-                    m
-                }
-            };
-            if server_ty.starts_with("advisor_") {
-                obj.remove("input_schema");
-            }
-            for &rf in &rejected_tool_fields {
-                obj.remove(rf);
-            }
-            out.push(Value::Object(obj));
+            append_sanitized_anthropic_server_tool(&mut out, tool, &rejected_tool_fields);
             continue;
         }
 
@@ -5134,6 +5149,128 @@ fn build_top_level_output_config(
         out.insert("task_budget".to_owned(), tb.clone());
     }
     (!out.is_empty()).then_some(Value::Object(out))
+}
+
+const ANTHROPIC_SERVER_TOOL_DROP: &[&str] = &[
+    "input_schema",
+    "description",
+    "parameters",
+    "function",
+    "strict",
+];
+
+const ANTHROPIC_WEB_SEARCH_KEEP: &[&str] = &[
+    "type",
+    "name",
+    "allowed_domains",
+    "blocked_domains",
+    "user_location",
+    "max_uses",
+    "cache_control",
+    "defer_loading",
+];
+
+fn is_versioned_anthropic_server_tool_type(ty: &str) -> bool {
+    let bytes = ty.as_bytes();
+    bytes.len() > 9
+        && bytes[bytes.len() - 9] == b'_'
+        && bytes[bytes.len() - 8..].iter().all(u8::is_ascii_digit)
+}
+
+fn is_anthropic_compatible_web_search_type(ty: &str) -> bool {
+    let lower = ty.trim().to_ascii_lowercase();
+    lower.starts_with("web_search") || lower == "google_search"
+}
+
+fn is_output_web_search_tool(val: &Value) -> bool {
+    val.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.starts_with("web_search"))
+}
+
+/// Sanitizes a `FlatToolDef` with `server_tool_type.is_some()` for Anthropic outbound payloads
+/// (`cc_native` and `api_direct` Anthropic Direct), aligned with `web-search.mjs:214-283` and
+/// `convert.mjs:82-92`:
+/// - Maps compatible search aliases (`web_search`, `web_search_preview`, `google_search`) to
+///   `web_search_20250305` (keeping only `WEB_SEARCH_KEEP` fields and deduplicating against native
+///   versioned `web_search_YYYYMMDD`).
+/// - Preserves versioned Anthropic server tools (`*_YYYYMMDD`) while stripping `SERVER_TOOL_DROP`
+///   client leftovers (`input_schema`, `description`, `parameters`, `function`, `strict`).
+/// - Drops foreign/unsupported OpenAI server tools (`image_generation`, `code_interpreter`,
+///   `file_search`, `mcp`, `local_shell`, `computer_use_preview`, etc.) instead of forwarding raw.
+pub(crate) fn append_sanitized_anthropic_server_tool(
+    out: &mut Vec<Value>,
+    tool: &gateway_ir::FlatToolDef,
+    rejected_tool_fields: &HashSet<&str>,
+) {
+    let Some(srv_ty) = tool.server_tool_type.as_deref().map(str::trim) else {
+        return;
+    };
+    if srv_ty.is_empty() {
+        return;
+    }
+
+    if is_anthropic_compatible_web_search_type(srv_ty) {
+        let is_versioned =
+            srv_ty.starts_with("web_search_") && is_versioned_anthropic_server_tool_type(srv_ty);
+        let mut obj = Map::new();
+        obj.insert(
+            "type".to_owned(),
+            Value::String(if is_versioned {
+                srv_ty.to_owned()
+            } else {
+                "web_search_20250305".to_owned()
+            }),
+        );
+        obj.insert("name".to_owned(), Value::String("web_search".to_owned()));
+        if let Some(Value::Object(raw)) = &tool.raw_server_spec {
+            for &key in ANTHROPIC_WEB_SEARCH_KEEP {
+                if key == "type" || key == "name" || rejected_tool_fields.contains(key) {
+                    continue;
+                }
+                if let Some(v) = raw.get(key).filter(|v| !v.is_null()) {
+                    obj.insert(key.to_owned(), v.clone());
+                }
+            }
+        }
+        let val = Value::Object(obj);
+        if let Some(existing_idx) = out.iter().position(is_output_web_search_tool) {
+            if is_versioned {
+                out[existing_idx] = val;
+            }
+        } else {
+            out.push(val);
+        }
+        return;
+    }
+
+    if !is_versioned_anthropic_server_tool_type(srv_ty) {
+        // Drop unsupported non-Anthropic server tools (e.g. OpenAI `image_generation`,
+        // `code_interpreter`, `file_search`, `mcp`, `local_shell`, `apply_patch`, etc.).
+        return;
+    }
+
+    let mut obj = match &tool.raw_server_spec {
+        Some(Value::Object(raw)) => raw.clone(),
+        _ => {
+            let mut m = Map::new();
+            m.insert("type".to_owned(), Value::String(srv_ty.to_owned()));
+            if !tool.name.trim().is_empty() {
+                m.insert(
+                    "name".to_owned(),
+                    Value::String(tool.name.trim().to_owned()),
+                );
+            }
+            m
+        }
+    };
+    for &drop_key in ANTHROPIC_SERVER_TOOL_DROP {
+        obj.remove(drop_key);
+    }
+    for &rf in rejected_tool_fields {
+        obj.remove(rf);
+    }
+    out.push(Value::Object(obj));
 }
 
 pub(crate) fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value> {
@@ -13580,6 +13717,21 @@ mod tests {
             out.payload.diagnostics,
             Some(json!({"previous_message_id": "msg_prev_turn_3"}))
         );
+        let serialized = serde_json::to_string(&out.payload).unwrap();
+        let cm_pos = serialized
+            .find("\"context_management\":")
+            .expect("context_management key");
+        let fb_pos = serialized.find("\"fallbacks\":").expect("fallbacks key");
+        let oc_pos = serialized
+            .find("\"output_config\":")
+            .expect("output_config key");
+        let diag_pos = serialized
+            .find("\"diagnostics\":")
+            .expect("diagnostics key");
+        assert!(
+            cm_pos < fb_pos && fb_pos < oc_pos && oc_pos < diag_pos,
+            "fallbacks must follow context_management and precede output_config/diagnostics in wire JSON order: {serialized}"
+        );
         let betas: Vec<&str> = out
             .headers
             .get("anthropic-beta")
@@ -14061,6 +14213,87 @@ mod tests {
         assert!(
             custom_ms.is_some_and(|ms| (11..=78).contains(&ms)),
             "CRAG must synthesize mcp__ext__my_custom_tool=<ms>: {crag_durations}"
+        );
+    }
+
+    #[test]
+    fn cc_native_sanitizes_anthropic_server_tools_and_drops_foreign_openai_server_tools() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "claude-sonnet-4-6".to_owned();
+        req.items.push(FlatItem::user_text(0, "search and run"));
+
+        // 1. OpenAI web_search_preview alias with OpenAI-only field
+        let mut ws = gateway_ir::FlatToolDef::function("web_search_preview", None, Value::Null);
+        ws.server_tool_type = Some(CompactString::const_new("web_search_preview"));
+        ws.raw_server_spec = Some(json!({
+            "type": "web_search_preview",
+            "search_context_size": "high",
+            "max_uses": 5
+        }));
+        req.tools.push(ws);
+
+        // 2. Versioned Anthropic server tool with client leftovers
+        let mut bash = gateway_ir::FlatToolDef::function("bash", None, Value::Null);
+        bash.server_tool_type = Some(CompactString::const_new("bash_20250124"));
+        bash.raw_server_spec = Some(json!({
+            "type": "bash_20250124",
+            "name": "bash",
+            "input_schema": { "type": "object" },
+            "description": "should be stripped",
+            "strict": true
+        }));
+        req.tools.push(bash);
+
+        // 3. Unsupported OpenAI server tools that must be dropped
+        for foreign in ["image_generation", "code_interpreter", "file_search", "mcp"] {
+            let mut ft = gateway_ir::FlatToolDef::function(foreign, None, Value::Null);
+            ft.server_tool_type = Some(CompactString::from(foreign));
+            ft.raw_server_spec = Some(json!({ "type": foreign }));
+            req.tools.push(ft);
+        }
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-srv");
+        let outbound = CcNativeBuilder::new().fill(&draft, &ctx).unwrap();
+        let tools = outbound.payload.tools.expect("tools present");
+        assert_eq!(
+            tools.len(),
+            2,
+            "unsupported OpenAI server tools must be dropped: {tools:?}"
+        );
+        assert_eq!(tools[0]["type"], "web_search_20250305");
+        assert_eq!(tools[0]["name"], "web_search");
+        assert_eq!(tools[0]["max_uses"], 5);
+        assert!(tools[0].get("search_context_size").is_none());
+        assert_eq!(tools[1]["type"], "bash_20250124");
+        assert!(tools[1].get("input_schema").is_none());
+        assert!(tools[1].get("description").is_none());
+        assert!(tools[1].get("strict").is_none());
+    }
+
+    #[test]
+    fn cc_native_converts_gemini_enum_response_format_to_directive_without_invalid_output_config() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "claude-sonnet-4-6".to_owned();
+        req.params.response_format = Some(json!({ "type": "enum", "values": ["ALPHA", "BETA"] }));
+        req.items.push(FlatItem::user_text(0, "Pick one"));
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-enum");
+        let outbound = CcNativeBuilder::new().fill(&draft, &ctx).unwrap();
+        assert!(
+            outbound
+                .payload
+                .output_config
+                .as_ref()
+                .and_then(|c| c.get("format"))
+                .is_none(),
+            "Anthropic output_config.format must not emit invalid enum type"
+        );
+        let payload_str = serde_json::to_string(&outbound.payload).unwrap();
+        assert!(
+            payload_str.contains("ALPHA\\nBETA"),
+            "enum directive must be injected into Anthropic prompt/messages: {payload_str}"
         );
     }
 }

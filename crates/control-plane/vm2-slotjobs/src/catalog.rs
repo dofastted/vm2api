@@ -358,7 +358,7 @@ pub const CATALOG: [CatalogEntry; 61] = [
         s(600),
         false,
         S9,
-        "health_probe.rs (anthropic 600s, google 3600s; openai dropped)"
+        "health_probe.rs (anthropic 600s, openai 600s, google 3600s)"
     ),
     e!(
         "credential-refresh-monitor",

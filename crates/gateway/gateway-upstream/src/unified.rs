@@ -93,7 +93,7 @@ use gateway_platform::google_interactions::{
     GoogleInteractionsBuilder, GoogleInteractionsErrorKind, GoogleInteractionsUpstreamEventDecoder,
     classify_google_interactions_error, is_google_ai_plan_model, resolve_google_ai_plan_model,
 };
-use gateway_platform::{AnyUpstreamDecoder, DecodeError, PlatformBuilder, UnfitFeatureKey};
+use gateway_platform::{AnyUpstreamDecoder, DecodeError, PlatformBuilder};
 use gateway_proto::health_probe::{
     HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, decide_health_probe_intercept,
     render_health_probe_http_response, render_health_probe_ws_frames,
@@ -4082,14 +4082,195 @@ fn is_unsatisfiable_schema_400(status: StatusCode, body_text: &str) -> bool {
         || lower.contains("invalid schema for function")
 }
 
-fn compute_tools_signature_hash(draft: &AttemptDraft) -> CompactString {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for t in draft.tools() {
-        t.name.hash(&mut hasher);
-        t.input_schema.to_string().hash(&mut hasher);
+const DEFAULT_CODEX_MODEL_MAPPING_ALIAS: &str = "codex-auto-review";
+const DEFAULT_CODEX_MODEL_MAPPING_TARGET: &str = "gpt-6-luna";
+const DEFAULT_CODEX_MODEL_MAPPING_FALLBACK: &str = "gpt-6.1-sol";
+
+fn is_known_gpt_catalog_model(bare_lower: &str) -> bool {
+    matches!(
+        bare_lower,
+        "gpt-6.2-astra"
+            | "gpt-6.2-sol"
+            | "gpt-6.1-sol"
+            | "gpt-6-astra"
+            | "gpt-6-sol"
+            | "gpt-6-luna"
+            | "gpt-5.4"
+            | "gpt-5.4-mini"
+            | "gpt-5.3-codex"
+            | "gpt-5.3-codex-spark"
+            | "gpt-5.2"
+            | "gpt-5.2-codex"
+            | "gpt-5.1"
+            | "gpt-5.1-codex"
+            | "gpt-5.1-codex-max"
+            | "gpt-5.1-codex-mini"
+            | "gpt-5"
+            | "gpt-5-codex"
+            | "gpt-5-codex-mini"
+            | "gpt-5-mini"
+            | "gpt-5-nano"
+    )
+}
+
+fn is_valid_codex_mapping_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
     }
-    CompactString::from(format!("{:016x}", hasher.finish()))
+    let bare = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let lower = bare.to_ascii_lowercase();
+    let base = lower.strip_suffix("-fast").unwrap_or(&lower);
+    !base.is_empty()
+        && (base.starts_with("gpt-")
+            || base.starts_with("chatgpt-")
+            || base.starts_with("codex")
+            || base.starts_with("o1")
+            || base.starts_with("o3")
+            || base.starts_with("o4"))
+}
+
+fn rewrite_model_preserving_prefix(original: &str, target: &str) -> String {
+    let trimmed = original.trim();
+    let mut parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 1 || target.contains('/') {
+        return target.to_owned();
+    }
+    if let Some(last) = parts.last_mut() {
+        *last = target;
+    }
+    parts.join("/")
+}
+
+/// Resolves inbound `routing.codex.model_mappings` (aligned with `codex-model-mapping.mjs:13-175`).
+///
+/// Returns:
+/// - `Ok(Some(upstream_model))` when `requested_model` matches a configured/default alias
+///   (preserving any leading provider prefix while keeping `facts.requested_model` untouched for
+///   client echo semantics).
+/// - `Ok(None)` when no alias applies (or when the bare id is an actual GPT catalog model).
+/// - `Err(CanonicalStreamError)` with HTTP 400 `codex_model_mapping_invalid` when a matched
+///   override points to a non-GPT target.
+pub(crate) fn resolve_codex_inbound_model_mapping(
+    requested_model: &str,
+    routing_raw: &Value,
+) -> Result<Option<String>, CanonicalStreamError> {
+    let trimmed = requested_model.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let bare = trimmed
+        .split('/')
+        .rfind(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let bare_lower = bare.to_ascii_lowercase();
+    if is_known_gpt_catalog_model(&bare_lower) {
+        return Ok(None);
+    }
+
+    let root = routing_raw
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing_raw);
+    let mut normalized: BTreeMap<String, String> = BTreeMap::new();
+    normalized.insert(
+        DEFAULT_CODEX_MODEL_MAPPING_ALIAS.to_owned(),
+        DEFAULT_CODEX_MODEL_MAPPING_TARGET.to_owned(),
+    );
+    if let Some(raw_map) = root
+        .get("codex")
+        .and_then(|c| c.get("model_mappings"))
+        .and_then(Value::as_object)
+    {
+        for (raw_key, raw_val) in raw_map {
+            let alias = raw_key.trim();
+            if alias.is_empty() {
+                continue;
+            }
+            let alias_lower = alias.to_ascii_lowercase();
+            let cleared =
+                raw_val.is_null() || raw_val.as_str().is_some_and(|s| s.trim().is_empty());
+            if cleared {
+                if alias_lower == DEFAULT_CODEX_MODEL_MAPPING_ALIAS {
+                    normalized.insert(alias_lower, DEFAULT_CODEX_MODEL_MAPPING_FALLBACK.to_owned());
+                } else {
+                    normalized.remove(&alias_lower);
+                }
+            } else if let Some(target) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                normalized.insert(alias_lower, target.to_owned());
+            }
+        }
+    }
+
+    let Some(target) = normalized.get(&bare_lower) else {
+        return Ok(None);
+    };
+    if !is_valid_codex_mapping_target(target) {
+        return Err(CanonicalStreamError {
+            code: CompactString::const_new("codex_model_mapping_invalid"),
+            message: format!(
+                "model mapping target '{target}' must be an enabled GPT chat model id"
+            ),
+            status: 400,
+            retryable: false,
+            is_context_length_exceeded: false,
+        });
+    }
+    Ok(Some(rewrite_model_preserving_prefix(trimmed, target)))
+}
+
+/// Computes per-hop [`CodexKernelOptions`] policy fields from live `routing` config, aligned with
+/// `codexKernelRequestOptions` (`codex-kernel-supervisor.mjs:339-360`, `handle-codex.mjs:1532-1536`).
+pub(crate) fn codex_kernel_options_from_routing(routing_raw: &Value) -> CodexKernelOptions {
+    let root = routing_raw
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing_raw);
+    let codex = root.get("codex");
+    let ws_off = root
+        .get("websocket")
+        .and_then(|w| w.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let codex_ws_off = codex
+        .and_then(|c| c.get("websocket"))
+        .and_then(|w| w.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let explicit_http = codex
+        .and_then(|c| c.get("upstream_transport"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
+    let upstream_transport = if ws_off || codex_ws_off || explicit_http {
+        "http".to_owned()
+    } else {
+        "prefer_websocket".to_owned()
+    };
+    let user_agent = codex
+        .and_then(|c| c.get("user_agent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_owned();
+    let client_features = codex
+        .and_then(|c| c.get("client_features"))
+        .and_then(|f| f.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let analytics = codex
+        .and_then(|c| c.get("analytics"))
+        .and_then(|a| a.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    CodexKernelOptions {
+        upstream_transport: Some(upstream_transport),
+        user_agent: Some(user_agent),
+        client_features: Some(client_features),
+        analytics: Some(analytics),
+        ..Default::default()
+    }
 }
 
 fn render_wire_error_response(proto: WireProtocol, err: &WireError) -> RenderedClientResponse {
@@ -6691,9 +6872,26 @@ impl FailoverRunner {
             .is_some()
         };
 
+        let codex_mapped_model = if key_cat == "api" && has_virtual_api_pool {
+            None
+        } else {
+            match resolve_codex_inbound_model_mapping(&facts.requested_model, &routing_snap.raw) {
+                Ok(mapped) => mapped,
+                Err(err) => {
+                    return Ok(UnifiedExecutionOutcome::Immediate(write_error_as(
+                        inbound_proto,
+                        &err,
+                    )));
+                }
+            }
+        };
+        let effective_routing_model = codex_mapped_model
+            .as_deref()
+            .unwrap_or(facts.requested_model.as_str());
+
         let (model_family, default_virtual_pool) = match classify_model_family_for_request(
             &ctx.endpoint_kind,
-            &facts.requested_model,
+            effective_routing_model,
             &ctx.api_key,
             explicit_pool.as_deref(),
             &routing_snap.raw,
@@ -8118,12 +8316,13 @@ impl FailoverRunner {
                     || gap_canonical_model
                         .is_some_and(|canon| snap.is_model_only_from_overlay(node_key, canon))
             };
-        let sched_model =
-            if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly) {
-                gap_canonical_model.unwrap_or(facts.requested_model.as_str())
-            } else {
-                facts.requested_model.as_str()
-            };
+        let sched_model = if model_family == ModelFamily::Openai {
+            effective_routing_model
+        } else if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly) {
+            gap_canonical_model.unwrap_or(facts.requested_model.as_str())
+        } else {
+            facts.requested_model.as_str()
+        };
 
         let scheduler_request_id = if model_family == ModelFamily::Gemini {
             CompactString::new(uuid::Uuid::new_v4().to_string())
@@ -8285,20 +8484,13 @@ impl FailoverRunner {
                 || !has_stable_scheduler_session
                 || codex_skip_session_gate
                 || derived_skip_session_gate;
-            let continuing_node_keys = if has_stable_scheduler_session
-                && matches!(model_family, ModelFamily::Claude | ModelFamily::Gemini)
-                && !session_id.is_empty()
-            {
-                let platform = match model_family {
-                    ModelFamily::Claude => Some("anthropic"),
-                    ModelFamily::Gemini => Some("gemini"),
-                    _ => None,
-                };
-                self.engine()
-                    .continuing_node_keys_for_session(session_id.as_str(), platform)
-            } else {
-                Vec::new()
-            };
+            let continuing_node_keys = resolve_continuing_node_keys_for_family(
+                self.engine(),
+                has_stable_scheduler_session,
+                model_family,
+                &ctx.api_key.id,
+                session_id.as_str(),
+            );
             let (anthropic_is_large_cold, anthropic_uncached_tokens) = anthropic_prompt_risk
                 .map(|risk| risk.for_attempt(attempt_no))
                 .unwrap_or((false, None));
@@ -8751,6 +8943,16 @@ impl FailoverRunner {
                 || continuation_account_changed;
             let session_purified =
                 sticky_switched || acquired.sticky_generation > 1 || acquired.reset_generation > 0;
+            let stable_epoch_generation = resolve_stable_outbound_epoch_generation(
+                acquired.sticky_generation,
+                acquired.reset_generation,
+            );
+            let attempt_outbound_epoch = build_unified_outbound_epoch(
+                acquired.stood_in,
+                node.node_id.as_str(),
+                account_id.as_str(),
+                stable_epoch_generation,
+            );
 
             let is_official_cc = facts.client_origin.is_verified_official_cc();
             let is_official_agy = facts.client_origin.is_agy_cli();
@@ -8799,7 +9001,7 @@ impl FailoverRunner {
                 attempt: attempt_idx as u32,
                 slot_switched: sticky_switched,
                 session_purified,
-                reset_generation: acquired.reset_generation,
+                reset_generation: stable_epoch_generation,
                 official_passthrough: if matches!(
                     target_channel,
                     TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
@@ -8823,7 +9025,11 @@ impl FailoverRunner {
                 slot_os_family,
                 effective_work_root,
                 persona_preset: resolved_persona_preset,
-                model_override: api_model_override.map(|s| s.to_string()),
+                model_override: api_model_override.map(|s| s.to_string()).or_else(|| {
+                    (target_channel == TargetChannel::CodexOAuth)
+                        .then(|| codex_mapped_model.clone())
+                        .flatten()
+                }),
                 previous_message_id: if !is_official_aux
                     && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
                     && !sticky_switched
@@ -8833,6 +9039,7 @@ impl FailoverRunner {
                             sk,
                             account_id.as_str(),
                             node.node_id.as_str(),
+                            attempt_outbound_epoch.as_str(),
                         )
                     })
                 } else {
@@ -9520,7 +9727,7 @@ impl FailoverRunner {
                         &routing_snap.raw,
                         effective_pre_session_id.as_deref(),
                         acquired.stood_in,
-                        acquired.reset_generation,
+                        stable_epoch_generation,
                         log_cfg.capture_outbound,
                         resolved_cache_ttl,
                         &acquired.prompt_policy,
@@ -10289,17 +10496,17 @@ impl FailoverRunner {
                         && is_unsatisfiable_schema_400(up_status, &err_text)
                     {
                         codex_schema_retried = true;
-                        let sig_hash = compute_tools_signature_hash(&draft);
                         let scope = if !slot_ctx.slot_id.is_empty() {
-                            slot_ctx.slot_id.clone()
+                            slot_ctx.slot_id.as_str()
                         } else {
-                            CompactString::const_new("codex_vm")
+                            "codex_vm"
                         };
-                        self.unfit_cache()
-                            .mark_unfit(UnfitFeatureKey::UnsatisfiableToolSchema {
-                                target_scope: scope,
-                                tool_signature_hash: sig_hash,
-                            });
+                        gateway_platform::codex_oauth::mark_unsatisfiable_tools_for_draft(
+                            self.unfit_cache(),
+                            scope,
+                            &draft,
+                            &err_text,
+                        );
                         continue;
                     }
 
@@ -11107,6 +11314,7 @@ impl FailoverRunner {
                                             sk,
                                             slot_ctx.account_id.as_str(),
                                             slot_ctx.slot_id.as_str(),
+                                            attempt_outbound_epoch.as_str(),
                                             mid,
                                         );
                                     }
@@ -11423,6 +11631,7 @@ impl FailoverRunner {
                                         sk,
                                         slot_ctx.account_id.as_str(),
                                         slot_ctx.slot_id.as_str(),
+                                        attempt_outbound_epoch.as_str(),
                                         collected.message_id.as_str(),
                                     );
                                 }
@@ -12452,6 +12661,7 @@ impl FailoverRunner {
                         let up_model_str = upstream_model.clone();
                         let slot_id_str = node.node_id.to_string();
                         let acct_id_str = slot_ctx.account_id.to_string();
+                        let outbound_epoch_str = attempt_outbound_epoch.clone();
                         let jev_state_clone = jev_state.clone();
                         let client_session_clone = effective_client_session_id.clone();
                         let resume_session_key_clone = (!is_official_aux
@@ -12793,6 +13003,7 @@ impl FailoverRunner {
                                         sk,
                                         &acct_id_str,
                                         &slot_id_str,
+                                        &outbound_epoch_str,
                                         mid,
                                     );
                                 }
@@ -13218,6 +13429,7 @@ impl FailoverRunner {
                     let up_model_str = upstream_model.clone();
                     let slot_id_str = node.node_id.to_string();
                     let acct_id_str = slot_ctx.account_id.to_string();
+                    let outbound_epoch_str = attempt_outbound_epoch.clone();
                     let jev_state_clone = jev_state.clone();
                     let client_session_clone = facts.session_key.clone();
                     let resume_session_key_clone = (!is_official_aux
@@ -13772,7 +13984,13 @@ impl FailoverRunner {
                                 resume_session_key_clone.as_deref(),
                                 decoder.last_message_id(),
                             ) {
-                                record_session_last_message_id(sk, &acct_id_str, &slot_id_str, mid);
+                                record_session_last_message_id(
+                                    sk,
+                                    &acct_id_str,
+                                    &slot_id_str,
+                                    &outbound_epoch_str,
+                                    mid,
+                                );
                             }
                             let _ = lease_guard.release_ok(None, None, quota_hdrs);
                         }
@@ -14227,17 +14445,12 @@ impl FailoverRunner {
                     .and_then(|c| c.get("eager_tool_streaming"))
                     .and_then(Value::as_bool);
                 let outbound_session_mode = outbound_session_mode_from_routing(routing_raw);
-                let base_epoch = format!(
-                    "{}:{}",
-                    if stood_in { "standin" } else { "vm" },
-                    slot_ctx.slot_id
+                let outbound_epoch = build_unified_outbound_epoch(
+                    stood_in,
+                    slot_ctx.slot_id.as_str(),
+                    slot_ctx.account_id.as_str(),
+                    reset_generation,
                 );
-                let acct_epoch = format!("{base_epoch}:{}", slot_ctx.account_id);
-                let outbound_epoch = if reset_generation > 0 {
-                    format!("{acct_epoch}:rg{reset_generation}")
-                } else {
-                    acct_epoch
-                };
                 let slot_epoch = vm_rec
                     .map_or(0, |v| v.slot_epoch)
                     .saturating_add(reset_generation);
@@ -14591,17 +14804,12 @@ impl FailoverRunner {
             }
             TargetChannel::CodexOAuth => {
                 let outbound_session_mode = outbound_session_mode_from_routing(routing_raw);
-                let base_epoch = format!(
-                    "{}:{}",
-                    if stood_in { "standin" } else { "vm" },
-                    slot_ctx.slot_id
+                let outbound_epoch = build_unified_outbound_epoch(
+                    stood_in,
+                    slot_ctx.slot_id.as_str(),
+                    slot_ctx.account_id.as_str(),
+                    reset_generation,
                 );
-                let acct_epoch = format!("{base_epoch}:{}", slot_ctx.account_id);
-                let outbound_epoch = if reset_generation > 0 {
-                    format!("{acct_epoch}:rg{reset_generation}")
-                } else {
-                    acct_epoch
-                };
                 let slot_epoch = vm_rec
                     .map_or(0, |v| v.slot_epoch)
                     .saturating_add(reset_generation);
@@ -14660,6 +14868,9 @@ impl FailoverRunner {
                     })
                     .to_string()
                 };
+                let mut codex_options = codex_kernel_options_from_routing(routing_raw);
+                let instructions_kept =
+                    gateway_platform::codex_oauth::should_keep_responses_instructions(draft);
                 let codex_slot_seed = if !slot_ctx.slot_id.is_empty() {
                     slot_ctx.slot_id.as_str()
                 } else {
@@ -14669,16 +14880,6 @@ impl FailoverRunner {
                     vm_rec.and_then(|v| v.fingerprint_machine_id.as_deref()),
                     codex_slot_seed,
                 );
-                let codex_upstream_transport = self
-                    .fleet_store()
-                    .routing()
-                    .raw
-                    .get("codex")
-                    .and_then(|c| c.get("upstream_transport"))
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
                 let codex_ws_replay = if slot_ctx.slot_switched {
                     None
                 } else {
@@ -14696,6 +14897,11 @@ impl FailoverRunner {
                                 .map(|id| serde_json::json!({ "previous_response_id": id }))
                         })
                 };
+                codex_options.installation_id = Some(codex_install_id);
+                // Leave `client_environment` and `telemetry_runtime` unset here so
+                // `codex_uds.rs::inject_codex_identity_options` fills per-slot
+                // `computer-profile.json` instead of stomping it with a hardcoded Debian default.
+                codex_options.ws_replay = codex_ws_replay;
                 let raw_codex_inbound_body = if draft.facts().inbound_proto
                     == WireProtocol::OpenAiResponses
                     && !draft.passthrough().responses_prev_expanded
@@ -14705,26 +14911,13 @@ impl FailoverRunner {
                     None
                 };
                 let builder = CodexOAuthBuilder::new()
+                    .with_instructions_kept(instructions_kept)
                     .with_unfit_cache(Arc::clone(self.unfit_cache()))
                     .with_envelope_config(CodexKernelEnvelopeConfig {
                         inbound_headers: ctx.headers.clone(),
                         session_id: Some(codex_session_id.clone()),
                         request_id: Some(ctx.request_id.to_string()),
-                        options: CodexKernelOptions {
-                            installation_id: Some(codex_install_id),
-                            // Leave `client_environment`, `telemetry_runtime`, and `user_agent`
-                            // unset here so `codex_uds.rs::inject_codex_identity_options` fills
-                            // per-slot `computer-profile.json` and `kin-codex-kernel` composes
-                            // the slot's real `codex-tui/0.177.4` User-Agent instead of stomping
-                            // it with a hardcoded Debian default (`IdentitySource::Configured`).
-                            client_environment: None,
-                            telemetry_runtime: None,
-                            user_agent: None,
-                            upstream_transport: codex_upstream_transport,
-                            client_features: Some(true),
-                            analytics: Some(true),
-                            ws_replay: codex_ws_replay,
-                        },
+                        options: codex_options,
                         raw_inbound_body: raw_codex_inbound_body,
                         ..CodexKernelEnvelopeConfig::default()
                     });
@@ -15212,7 +15405,12 @@ impl FailoverRunner {
                         ))
                     }
                     WireProtocol::OpenAiResponses => {
+                        let instructions_kept =
+                            gateway_platform::codex_oauth::should_keep_responses_instructions(
+                                draft,
+                            );
                         let outbound = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
+                            .with_instructions_kept(instructions_kept)
                             .fill(draft, slot_ctx)
                             .map_err(|e| {
                                 GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
@@ -17311,9 +17509,37 @@ async fn record_usage_and_billing_impl(
     }
 }
 
+/// Compute the stable monotonic outbound session epoch generation for an acquired lease.
+///
+/// `scheduler-core` treats `reset_generation` as a one-shot watermark signal (`> 0` on the
+/// first attempt after a fault/reset unbind, then `0` once committed at `sticky_generation`),
+/// while `sticky_generation` stays monotonically pinned across all settled turns on the new
+/// slot. Deriving the outbound epoch generation from
+/// `sticky_generation.saturating_sub(1).max(reset_generation)` keeps `outbound_epoch` and
+/// `X-Claude-Code-Session-Id` identical across `B1`, `B2`, and auxiliary follow-ups on the
+/// switched slot, while keeping `0` on fresh `gen=1` sessions and bumping cleanly on every
+/// switch or reset.
+fn resolve_stable_outbound_epoch_generation(sticky_generation: u64, reset_generation: u64) -> u64 {
+    sticky_generation.saturating_sub(1).max(reset_generation)
+}
+
+fn build_unified_outbound_epoch(
+    stood_in: bool,
+    slot_id: &str,
+    account_id: &str,
+    epoch_generation: u64,
+) -> String {
+    let prefix = if stood_in { "standin" } else { "vm" };
+    if epoch_generation > 0 {
+        format!("{prefix}:{slot_id}:{account_id}:rg{epoch_generation}")
+    } else {
+        format!("{prefix}:{slot_id}:{account_id}")
+    }
+}
+
 const MAX_SESSION_LAST_MESSAGE_IDS: usize = 8192;
 type SessionLastMsgIdMap =
-    std::sync::Mutex<std::collections::HashMap<(String, String, String), String>>;
+    std::sync::Mutex<std::collections::HashMap<(String, String, String, String), String>>;
 static SESSION_LAST_MESSAGE_IDS: std::sync::OnceLock<SessionLastMsgIdMap> =
     std::sync::OnceLock::new();
 
@@ -17325,11 +17551,13 @@ fn record_session_last_message_id(
     session_key: &str,
     account_id: &str,
     slot_id: &str,
+    outbound_epoch: &str,
     message_id: &str,
 ) {
     let sk = session_key.trim();
+    let epoch = outbound_epoch.trim();
     let mid = message_id.trim();
-    if sk.is_empty() || mid.is_empty() || !mid.starts_with("msg_") {
+    if sk.is_empty() || epoch.is_empty() || mid.is_empty() || !mid.starts_with("msg_") {
         return;
     }
     if let Ok(mut guard) = session_last_message_id_map().lock() {
@@ -17344,7 +17572,12 @@ fn record_session_last_message_id(
             }
         }
         guard.insert(
-            (sk.to_owned(), account_id.to_owned(), slot_id.to_owned()),
+            (
+                sk.to_owned(),
+                account_id.to_owned(),
+                slot_id.to_owned(),
+                epoch.to_owned(),
+            ),
             mid.to_owned(),
         );
     }
@@ -17354,14 +17587,21 @@ fn lookup_session_last_message_id(
     session_key: &str,
     account_id: &str,
     slot_id: &str,
+    outbound_epoch: &str,
 ) -> Option<String> {
     let sk = session_key.trim();
-    if sk.is_empty() {
+    let epoch = outbound_epoch.trim();
+    if sk.is_empty() || epoch.is_empty() {
         return None;
     }
     session_last_message_id_map().lock().ok().and_then(|guard| {
         guard
-            .get(&(sk.to_owned(), account_id.to_owned(), slot_id.to_owned()))
+            .get(&(
+                sk.to_owned(),
+                account_id.to_owned(),
+                slot_id.to_owned(),
+                epoch.to_owned(),
+            ))
             .cloned()
     })
 }
@@ -17533,6 +17773,40 @@ fn trim_compact_flat_draft(draft: &mut AttemptDraft, pass: u8) -> bool {
 
     let after = measure_flat_draft_text_bytes(draft);
     after < before
+}
+
+fn resolve_continuing_node_keys_for_family(
+    engine: &SchedulerEngine,
+    has_stable_scheduler_session: bool,
+    model_family: ModelFamily,
+    api_key_id: &str,
+    session_id: &str,
+) -> Vec<NodeKey> {
+    if !has_stable_scheduler_session
+        || session_id.is_empty()
+        || !matches!(
+            model_family,
+            ModelFamily::Claude | ModelFamily::Gemini | ModelFamily::Openai
+        )
+    {
+        return Vec::new();
+    }
+    let platform = match model_family {
+        ModelFamily::Claude => Some("anthropic"),
+        ModelFamily::Gemini => Some("gemini"),
+        ModelFamily::Openai => Some("openai"),
+        _ => None,
+    };
+    let lookup_sid = if model_family == ModelFamily::Openai {
+        scheduler_core::daily_gate::DailySessionLedger::session_key(
+            NodeType::CodexVm,
+            api_key_id,
+            &CompactString::from(session_id),
+        )
+    } else {
+        CompactString::from(session_id)
+    };
+    engine.continuing_node_keys_for_session(lookup_sid.as_str(), platform)
 }
 
 #[cfg(test)]
@@ -26924,18 +27198,389 @@ mod tests {
     #[test]
     fn session_last_message_id_chains_same_slot_and_isolates_cross_slot() {
         let sk = "sess_resume_chain_unit_1";
-        assert_eq!(lookup_session_last_message_id(sk, "acc-a", "vm-1"), None);
-        record_session_last_message_id(sk, "acc-a", "vm-1", "msg_turn1");
+        let ep_a = "vm:vm-1:acc-a";
+        let ep_a_rg1 = "vm:vm-1:acc-a:rg1";
+        let ep_a_standin = "standin:vm-1:acc-a";
+        let ep_b = "vm:vm-2:acc-b";
         assert_eq!(
-            lookup_session_last_message_id(sk, "acc-a", "vm-1").as_deref(),
+            lookup_session_last_message_id(sk, "acc-a", "vm-1", ep_a),
+            None
+        );
+        record_session_last_message_id(sk, "acc-a", "vm-1", ep_a, "msg_turn1");
+        assert_eq!(
+            lookup_session_last_message_id(sk, "acc-a", "vm-1", ep_a).as_deref(),
             Some("msg_turn1")
         );
-        assert_eq!(lookup_session_last_message_id(sk, "acc-b", "vm-2"), None);
-        record_session_last_message_id(sk, "acc-a", "vm-1", "msg_turn2");
+        // Different slot OR different outbound_epoch on the SAME slot must NEVER leak previous_message_id
         assert_eq!(
-            lookup_session_last_message_id(sk, "acc-a", "vm-1").as_deref(),
+            lookup_session_last_message_id(sk, "acc-b", "vm-2", ep_b),
+            None
+        );
+        assert_eq!(
+            lookup_session_last_message_id(sk, "acc-a", "vm-1", ep_a_rg1),
+            None
+        );
+        assert_eq!(
+            lookup_session_last_message_id(sk, "acc-a", "vm-1", ep_a_standin),
+            None
+        );
+        record_session_last_message_id(sk, "acc-a", "vm-1", ep_a, "msg_turn2");
+        assert_eq!(
+            lookup_session_last_message_id(sk, "acc-a", "vm-1", ep_a).as_deref(),
             Some("msg_turn2")
         );
+    }
+
+    #[tokio::test]
+    async fn p2_007_failover_switch_keeps_stable_outbound_epoch_and_session_id_across_b1_b2() {
+        use gateway_platform::cc_native::{CcNativeBuildOptions, CcNativeBuilder};
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            AcquireRequest, ApiKeyScope, BackendNodeConfig, BootstrapRequest, CommitRequest,
+            ConfigSnapshot, ErrorClass, MemberRole, ModelFamily, NodeCapacityConfig, NodeKey,
+            NodeType, PoolConfig, PoolMemberConfig, Provider, ReleaseOutcome, ReleaseRequest, Role,
+            StickyQuery, WeightTierMode,
+        };
+
+        let engine = SchedulerEngine::new(EngineOptions::default());
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-p2007"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: ["acc-a", "acc-b"]
+                    .into_iter()
+                    .map(|id| BackendNodeConfig {
+                        node_key: NodeKey::from(format!("claude_vm:{id}")),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::from(id),
+                        provider: Provider::Anthropic,
+                        protocol: Some(CompactString::const_new("anthropic")),
+                        owner_id: None,
+                        plan_tier: None,
+                        weight_tier_mode: WeightTierMode::Manual,
+                        weight_tier: 1,
+                        auto_weight_tier: None,
+                        sub_weight: 10,
+                        supported_models: vec![],
+                        capacity: NodeCapacityConfig {
+                            max_concurrency: 10,
+                            ..Default::default()
+                        },
+                        enabled: true,
+                        temp_unschedulable_until_ms: None,
+                        temp_unschedulable_reason: None,
+                        quota_override: None,
+                        model_allowlist: vec![],
+                        active_hours_window: None,
+                        account_session_key: None,
+                        has_spendable_credits: None,
+                        codex_credits_balance: None,
+                        codex_credits_expires_at_ms: None,
+                    })
+                    .collect(),
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("pool-p2007"),
+                    members: ["acc-a", "acc-b"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, id)| PoolMemberConfig {
+                            node_key: NodeKey::from(format!("claude_vm:{id}")),
+                            node_type: NodeType::ClaudeVm,
+                            node_id: CompactString::from(id),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: (i + 1) as i32,
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let caller_sid = "7f070a86-5062-42c7-9f2f-p20070000001";
+        let acct_a = "b377e96c-6bea-4480-a13e-b0d8a101927d";
+        let acct_b = "522fb76e-0d55-4186-a5f1-090882983e59";
+        let make_acq = |req_id: &str, exclude: Vec<NodeKey>, is_aux: bool| AcquireRequest {
+            request_id: CompactString::from(req_id),
+            controller_epoch: CompactString::const_new("ep-p2007"),
+            origin_pool_id: CompactString::const_new("pool-p2007"),
+            model: CompactString::const_new("claude-opus-5-5"),
+            model_family: ModelFamily::Claude,
+            protocol: CompactString::const_new("anthropic"),
+            api_key_scope: ApiKeyScope {
+                api_key_id: CompactString::const_new("key-p2007"),
+                allowed_pool_ids: vec![CompactString::const_new("pool-p2007")],
+                ..Default::default()
+            },
+            session_id: CompactString::const_new(caller_sid),
+            exclude_nodes: exclude,
+            is_ephemeral_probe: is_aux,
+            skip_session_gate: is_aux,
+            ..Default::default()
+        };
+
+        let build_out = |slot_id: &str,
+                         acct_id: &str,
+                         epoch: &str,
+                         slot_switched: bool,
+                         prev_msg: Option<String>| {
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, slot_id);
+            ctx.account_id = CompactString::from(acct_id);
+            ctx.slot_switched = slot_switched;
+            ctx.previous_message_id = prev_msg;
+            let mut hdrs = HeaderMap::new();
+            hdrs.insert("x-claude-code-session-id", caller_sid.parse().unwrap());
+            let raw = serde_json::to_vec(&json!({
+                "model": "claude-opus-5-5",
+                "max_tokens": 256,
+                "messages": [{"role": "user", "content": "turn"}]
+            }))
+            .unwrap();
+            let mut parsed = AnthropicWireParser.parse(&raw, &hdrs).unwrap();
+            parsed.after_parse();
+            let opts = CcNativeBuildOptions {
+                outbound_session_mode: Some("rebuild".to_owned()),
+                outbound_epoch: Some(epoch.to_owned()),
+                ..CcNativeBuildOptions::default()
+            };
+            CcNativeBuilder
+                .fill_with_options(&AttemptDraft::from_shared(Arc::new(parsed)), &ctx, &opts)
+                .unwrap()
+        };
+
+        // 1. A1 binds session to acc-a (gen=1, reset_gen=0)
+        let a1 = engine
+            .acquire(make_acq(
+                "a1",
+                vec![NodeKey::from("claude_vm:acc-b")],
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(a1.selected_node.node_id, "acc-a");
+        assert_eq!(a1.sticky_generation, 1);
+        assert_eq!(a1.reset_generation, 0);
+        let ep_a1 = build_unified_outbound_epoch(
+            a1.stood_in,
+            "acc-a",
+            acct_a,
+            resolve_stable_outbound_epoch_generation(a1.sticky_generation, a1.reset_generation),
+        );
+        assert_eq!(ep_a1, format!("vm:acc-a:{acct_a}"));
+        let sid_a1 = build_out("acc-a", acct_a, &ep_a1, false, None)
+            .headers
+            .get("x-claude-code-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        engine.commit(CommitRequest {
+            lease_id: a1.lease_id.clone(),
+        });
+        engine.release(ReleaseRequest {
+            lease_id: a1.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+
+        // 2. Simulate 409 drift fault on acc-a -> node fault unbinds sticky & bumps reset watermark to 1
+        let fail_a = engine
+            .acquire(make_acq("b1-try1", vec![], false))
+            .await
+            .unwrap();
+        assert_eq!(fail_a.selected_node.node_id, "acc-a");
+        engine.release(ReleaseRequest {
+            lease_id: fail_a.lease_id,
+            outcome: ReleaseOutcome::Error,
+            http_status: Some(409),
+            error_class: Some(ErrorClass::Server5xx),
+            error_message: Some("account_drift_409".to_owned()),
+            ..Default::default()
+        });
+
+        // 3. B1 failover lands on acc-b (`reset_generation=1, sticky_generation=2`)
+        let b1 = engine
+            .acquire(make_acq(
+                "b1-try2",
+                vec![NodeKey::from("claude_vm:acc-a")],
+                false,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(b1.selected_node.node_id, "acc-b");
+        assert_eq!(b1.reset_generation, 1);
+        assert_eq!(b1.sticky_generation, 2);
+        let ep_b1 = build_unified_outbound_epoch(
+            b1.stood_in,
+            "acc-b",
+            acct_b,
+            resolve_stable_outbound_epoch_generation(b1.sticky_generation, b1.reset_generation),
+        );
+        assert_eq!(ep_b1, format!("vm:acc-b:{acct_b}:rg1"));
+        let out_b1 = build_out("acc-b", acct_b, &ep_b1, true, None);
+        let sid_b1 = out_b1
+            .headers
+            .get("x-claude-code-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(sid_b1, sid_a1, "B1 must rotate session UUID vs acc-a");
+        assert_eq!(
+            out_b1.payload.diagnostics,
+            Some(json!({"previous_message_id": null}))
+        );
+        engine.commit(CommitRequest {
+            lease_id: b1.lease_id.clone(),
+        });
+        record_session_last_message_id(caller_sid, acct_b, "acc-b", &ep_b1, "msg_b1_p2007");
+        engine.release(ReleaseRequest {
+            lease_id: b1.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+
+        // 4. B2 settled turn on acc-b (`reset_generation=0`, `sticky_generation=2`):
+        //    MUST keep exact same `outbound_epoch` & `X-Claude-Code-Session-Id` as B1,
+        //    AND chain `diagnostics.previous_message_id = msg_b1_p2007`!
+        let b2 = engine.acquire(make_acq("b2", vec![], false)).await.unwrap();
+        assert_eq!(b2.selected_node.node_id, "acc-b");
+        assert_eq!(
+            b2.reset_generation, 0,
+            "settled turn consumes one-shot reset_generation"
+        );
+        assert_eq!(
+            b2.sticky_generation, 2,
+            "settled turn retains sticky_generation=2"
+        );
+        let ep_b2 = build_unified_outbound_epoch(
+            b2.stood_in,
+            "acc-b",
+            acct_b,
+            resolve_stable_outbound_epoch_generation(b2.sticky_generation, b2.reset_generation),
+        );
+        assert_eq!(
+            ep_b2, ep_b1,
+            "P2#007: B2 outbound_epoch must remain identical to B1 after 409 failover"
+        );
+        let prev_b2 = lookup_session_last_message_id(caller_sid, acct_b, "acc-b", &ep_b2);
+        assert_eq!(prev_b2.as_deref(), Some("msg_b1_p2007"));
+        let out_b2 = build_out("acc-b", acct_b, &ep_b2, false, prev_b2);
+        let sid_b2 = out_b2
+            .headers
+            .get("x-claude-code-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            sid_b2, sid_b1,
+            "P2#007: B2 must NOT rotate X-Claude-Code-Session-Id on acc-b"
+        );
+        assert_eq!(
+            out_b2.payload.diagnostics,
+            Some(json!({"previous_message_id": "msg_b1_p2007"}))
+        );
+        engine.commit(CommitRequest {
+            lease_id: b2.lease_id.clone(),
+        });
+        engine.release(ReleaseRequest {
+            lease_id: b2.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+
+        // 5. Ephemeral auxiliary on acc-b also inherits `sticky_generation=2` -> same `outbound_epoch` & SID
+        let aux_b = engine
+            .acquire(make_acq("aux-b", vec![], true))
+            .await
+            .unwrap();
+        assert_eq!(aux_b.selected_node.node_id, "acc-b");
+        let ep_aux = build_unified_outbound_epoch(
+            aux_b.stood_in,
+            "acc-b",
+            acct_b,
+            resolve_stable_outbound_epoch_generation(
+                aux_b.sticky_generation,
+                aux_b.reset_generation,
+            ),
+        );
+        assert_eq!(ep_aux, ep_b1);
+        engine.release(ReleaseRequest {
+            lease_id: aux_b.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+
+        // 6. Explicit sticky reset on acc-b bumps epoch to `:rg2`:
+        //    R1 gets fresh SID & `lookup_session_last_message_id` returns None (zero cross-session leak),
+        //    R2 stays on `:rg2` with the exact same SID as R1.
+        let del = engine.delete_sticky(&StickyQuery {
+            session_id: Some(CompactString::const_new(caller_sid)),
+            ..Default::default()
+        });
+        assert_eq!(del.deleted, 1);
+        let r1 = engine
+            .acquire(make_acq(
+                "r1",
+                vec![NodeKey::from("claude_vm:acc-a")],
+                false,
+            ))
+            .await
+            .unwrap();
+        let ep_r1 = build_unified_outbound_epoch(
+            r1.stood_in,
+            "acc-b",
+            acct_b,
+            resolve_stable_outbound_epoch_generation(r1.sticky_generation, r1.reset_generation),
+        );
+        assert_ne!(ep_r1, ep_b1);
+        assert_eq!(
+            lookup_session_last_message_id(caller_sid, acct_b, "acc-b", &ep_r1),
+            None,
+            "fresh reset epoch must never inherit prior session's previous_message_id"
+        );
+        let sid_r1 = build_out("acc-b", acct_b, &ep_r1, false, None)
+            .headers
+            .get("x-claude-code-session-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_ne!(sid_r1, sid_b1);
+        engine.commit(CommitRequest {
+            lease_id: r1.lease_id.clone(),
+        });
+        engine.release(ReleaseRequest {
+            lease_id: r1.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+
+        let r2 = engine.acquire(make_acq("r2", vec![], false)).await.unwrap();
+        let ep_r2 = build_unified_outbound_epoch(
+            r2.stood_in,
+            "acc-b",
+            acct_b,
+            resolve_stable_outbound_epoch_generation(r2.sticky_generation, r2.reset_generation),
+        );
+        assert_eq!(
+            ep_r2, ep_r1,
+            "post-reset settled turn must stay on R1 epoch"
+        );
+        engine.release(ReleaseRequest {
+            lease_id: r2.lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
     }
 
     #[test]
@@ -31469,5 +32114,184 @@ mod tests {
         assert!(!tm_hdr.contains(down_uuid));
 
         srv.abort();
+    }
+
+    #[test]
+    fn resolve_continuing_node_keys_includes_openai_scoped_session_digest() {
+        use scheduler_core::daily_gate::DailySessionLedger;
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, DailySessionCreationDto,
+            NodeCapacityConfig, Provider, Role, WeightTierMode,
+        };
+
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let now_ms = engine.now_ms();
+        let scoped_sid = DailySessionLedger::session_key(
+            NodeType::CodexVm,
+            "key-alpha",
+            &CompactString::const_new("sess-cross-day-1"),
+        );
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("codex_vm:cx-1"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cx-1"),
+                    provider: Provider::Openai,
+                    protocol: Some(CompactString::const_new("openai")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 5,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        max_sessions: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: Some(CompactString::const_new("openai:acct-hash-1")),
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                ..Default::default()
+            },
+            daily_session_creations: vec![DailySessionCreationDto {
+                platform: CompactString::const_new("openai"),
+                account_key: CompactString::const_new("openai:acct-hash-1"),
+                day_key: CompactString::const_new("2025-10-08"),
+                session_id: scoped_sid,
+                vm_id: CompactString::const_new("cx-1"),
+                created_at_ms: now_ms.saturating_sub(12 * 3_600 * 1_000),
+            }],
+            ..Default::default()
+        });
+        engine.hydrate_daily_session_creations(
+            &[DailySessionCreationDto {
+                platform: CompactString::const_new("openai"),
+                account_key: CompactString::const_new("openai:acct-hash-1"),
+                day_key: CompactString::const_new("2025-10-08"),
+                session_id: DailySessionLedger::session_key(
+                    NodeType::CodexVm,
+                    "key-alpha",
+                    &CompactString::const_new("sess-cross-day-1"),
+                ),
+                vm_id: CompactString::const_new("cx-1"),
+                created_at_ms: engine.now_ms().saturating_sub(3_600_000),
+            }],
+            engine.now_ms(),
+        );
+
+        let keys = resolve_continuing_node_keys_for_family(
+            &engine,
+            true,
+            ModelFamily::Openai,
+            "key-alpha",
+            "sess-cross-day-1",
+        );
+        assert_eq!(keys, vec![CompactString::const_new("codex_vm:cx-1")]);
+
+        // Different API key scope must not match another key's Codex session continuation.
+        let other_key = resolve_continuing_node_keys_for_family(
+            &engine,
+            true,
+            ModelFamily::Openai,
+            "key-beta",
+            "sess-cross-day-1",
+        );
+        assert!(other_key.is_empty());
+    }
+
+    #[test]
+    fn codex_kernel_options_from_routing_maps_transport_ua_and_toggles() {
+        let default_opts = codex_kernel_options_from_routing(&json!({}));
+        assert_eq!(
+            default_opts.upstream_transport.as_deref(),
+            Some("prefer_websocket")
+        );
+        assert_eq!(default_opts.user_agent.as_deref(), Some("auto"));
+        assert_eq!(default_opts.client_features, Some(false));
+        assert_eq!(default_opts.analytics, Some(false));
+
+        let custom_opts = codex_kernel_options_from_routing(&json!({
+            "codex": {
+                "upstream_transport": "http",
+                "user_agent": "codex_cli_rs/0.181.0",
+                "client_features": { "enabled": true },
+                "analytics": { "enabled": true }
+            }
+        }));
+        assert_eq!(custom_opts.upstream_transport.as_deref(), Some("http"));
+        assert_eq!(
+            custom_opts.user_agent.as_deref(),
+            Some("codex_cli_rs/0.181.0")
+        );
+        assert_eq!(custom_opts.client_features, Some(true));
+        assert_eq!(custom_opts.analytics, Some(true));
+
+        let ws_off_opts = codex_kernel_options_from_routing(&json!({
+            "websocket": { "enabled": false },
+            "codex": { "upstream_transport": "prefer_websocket" }
+        }));
+        assert_eq!(ws_off_opts.upstream_transport.as_deref(), Some("http"));
+    }
+
+    #[test]
+    fn codex_model_mappings_rewrites_aliases_and_protects_catalog_models() {
+        // Default codex-auto-review -> gpt-6-luna (preserving optional provider prefix).
+        assert_eq!(
+            resolve_codex_inbound_model_mapping("codex-auto-review", &json!({})).unwrap(),
+            Some("gpt-6-luna".to_owned())
+        );
+        assert_eq!(
+            resolve_codex_inbound_model_mapping("openai/codex-auto-review", &json!({})).unwrap(),
+            Some("openai/gpt-6-luna".to_owned())
+        );
+
+        // Clearing codex-auto-review falls back to gpt-6.1-sol.
+        let cleared = json!({ "codex": { "model_mappings": { "codex-auto-review": "" } } });
+        assert_eq!(
+            resolve_codex_inbound_model_mapping("codex-auto-review", &cleared).unwrap(),
+            Some("gpt-6.1-sol".to_owned())
+        );
+
+        // Custom alias resolves case-insensitively.
+        let custom = json!({
+            "codex": {
+                "model_mappings": {
+                    "team-review": "gpt-5.4-fast",
+                    "gpt-5.4": "gpt-5.2"
+                }
+            }
+        });
+        assert_eq!(
+            resolve_codex_inbound_model_mapping("TEAM-REVIEW", &custom).unwrap(),
+            Some("gpt-5.4-fast".to_owned())
+        );
+        // Real GPT catalog model is never hijacked by model_mappings.
+        assert_eq!(
+            resolve_codex_inbound_model_mapping("gpt-5.4", &custom).unwrap(),
+            None
+        );
+
+        // Non-GPT mapping target fails closed with HTTP 400 codex_model_mapping_invalid.
+        let invalid = json!({
+            "codex": { "model_mappings": { "bad-alias": "claude-sonnet-4-6" } }
+        });
+        let err = resolve_codex_inbound_model_mapping("bad-alias", &invalid).unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code.as_str(), "codex_model_mapping_invalid");
     }
 }

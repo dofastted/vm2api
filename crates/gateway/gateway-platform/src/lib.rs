@@ -100,6 +100,32 @@ pub(crate) fn custom_tool_folded_description(tool: &gateway_ir::FlatToolDef) -> 
     }
 }
 
+/// Extracts non-empty string enum values from canonical `response_format` (`{"type":"enum","values":[...]}`),
+/// matching Gemini `text/x.enum` IR (`gemini.rs:2495`).
+pub(crate) fn enum_response_format_values(rf: &serde_json::Value) -> Option<Vec<String>> {
+    let obj = rf.as_object()?;
+    if obj.get("type").and_then(serde_json::Value::as_str) != Some("enum") {
+        return None;
+    }
+    let values: Vec<String> = obj
+        .get("values")
+        .and_then(serde_json::Value::as_array)?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    (!values.is_empty()).then_some(values)
+}
+
+/// Formats the canonical enum output constraint directive aligned with Node
+/// `formatResponseFormatDirective` (`gemini-convert.mjs:656-658`).
+pub(crate) fn format_enum_response_directive(values: &[String]) -> String {
+    format!(
+        "Respond with exactly one of the following values, without quotes, Markdown code fences or any other text:\n{}",
+        values.join("\n")
+    )
+}
+
 /// Normalizes a tool's `input_schema` / `parameters` for Anthropic & OpenAI targets
 /// (aligned with `tool-input-schema.mjs:21-64`):
 /// - Flattens root single-branch `allOf`/`anyOf`/`oneOf` and mergeable object `allOf` branches

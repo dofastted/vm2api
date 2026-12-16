@@ -540,7 +540,11 @@ impl CodexOAuthBuilder {
         if opts.telemetry_runtime.is_none() {
             opts.telemetry_runtime = extra.get("telemetry_runtime").cloned();
         }
-        if opts.user_agent.is_none() {
+        if opts
+            .user_agent
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
             opts.user_agent = extra
                 .get("user_agent")
                 .and_then(Value::as_str)
@@ -548,7 +552,11 @@ impl CodexOAuthBuilder {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
         }
-        if opts.upstream_transport.is_none() {
+        if opts
+            .upstream_transport
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
             opts.upstream_transport = extra
                 .get("upstream_transport")
                 .and_then(Value::as_str)
@@ -1033,6 +1041,198 @@ pub fn mark_unsatisfiable_tool_schema(
         target_scope: CompactString::new(target_scope),
         tool_signature_hash: codex_tool_signature_hash(name, parameters),
     });
+}
+
+fn extract_unsatisfiable_tool_name(error_text: &str) -> Option<String> {
+    let lower = error_text.to_ascii_lowercase();
+    for marker in [
+        "invalid schema for function '",
+        "invalid schema for function \"",
+        "invalid schema for function `",
+        "for function '",
+        "for function \"",
+        "for function `",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let quote = marker.as_bytes()[marker.len() - 1] as char;
+            let rest = &error_text[pos + marker.len()..];
+            if let Some(end) = rest.find(quote) {
+                let name = rest[..end].trim();
+                if !name.is_empty() && !name.starts_with("tools[") {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_unsatisfiable_tool_index(error_text: &str) -> Option<usize> {
+    let lower = error_text.to_ascii_lowercase();
+    let start = lower.find("tools[")?;
+    let rest = &lower[start + "tools[".len()..];
+    let end = rest.find(']')?;
+    rest[..end].trim().parse::<usize>().ok()
+}
+
+/// Marks offending tool(s) in `cache` using the exact same normalized parameters and
+/// per-tool FNV-1a [`codex_tool_signature_hash`] queried by [`build_codex_function_tools`].
+///
+/// If `error_text` pinpoints a specific tool name or non-namespace `tools[N]` index, only that
+/// tool is marked; otherwise every non-custom function tool whose `strict` is not already `false`
+/// is marked so the immediate retry downgrades to `"strict": false`.
+pub fn mark_unsatisfiable_tools_for_draft(
+    cache: &UnfitFeatureCache,
+    target_scope: &str,
+    draft: &AttemptDraft,
+    error_text: &str,
+) -> usize {
+    struct Candidate {
+        trimmed_name: String,
+        wire_name: String,
+        qualified_upstream_name: String,
+        parameters: Value,
+        strict_is_false: bool,
+        outbound_index: usize,
+        inside_namespace: bool,
+    }
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut ns_positions: HashMap<CompactString, usize> = HashMap::new();
+    let mut outbound_len = 0usize;
+
+    for tool in draft.tools() {
+        if let Some(srv_ty) = tool.server_tool_type.as_deref() {
+            if srv_ty.starts_with("web_search")
+                || (tool.raw_server_spec.is_some() && !srv_ty.contains("_202"))
+            {
+                outbound_len += 1;
+            }
+            continue;
+        }
+        let trimmed_name = tool.name.trim();
+        if trimmed_name.is_empty() {
+            continue;
+        }
+        let upstream_name = draft.id_map.to_upstream_tool_name(trimmed_name);
+        let ns_opt = tool
+            .namespace
+            .as_ref()
+            .filter(|s| !s.trim().is_empty() && upstream_name == trimmed_name);
+        let (wire_name, outbound_index, inside_namespace) = if let Some(ns) = ns_opt {
+            let raw_name = tool
+                .namespace_raw_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let prefix = format!("{ns}__");
+                    trimmed_name.strip_prefix(&prefix).unwrap_or(trimmed_name)
+                });
+            let pos = if let Some(&existing) = ns_positions.get(ns) {
+                existing
+            } else {
+                let p = outbound_len;
+                outbound_len += 1;
+                ns_positions.insert(ns.clone(), p);
+                p
+            };
+            (raw_name.to_owned(), pos, true)
+        } else {
+            let p = outbound_len;
+            outbound_len += 1;
+            (upstream_name.to_owned(), p, false)
+        };
+
+        if tool.custom_tool || wire_name.trim().is_empty() {
+            continue;
+        }
+
+        let parameters =
+            crate::normalize_outbound_tool_input_schema(trimmed_name, &tool.input_schema)
+                .unwrap_or_else(|_| {
+                    if tool.input_schema.is_object() {
+                        tool.input_schema.clone()
+                    } else {
+                        json!({ "type": "object", "properties": {} })
+                    }
+                });
+
+        candidates.push(Candidate {
+            trimmed_name: trimmed_name.to_owned(),
+            wire_name,
+            qualified_upstream_name: upstream_name.to_owned(),
+            parameters,
+            strict_is_false: tool.strict == Some(false),
+            outbound_index,
+            inside_namespace,
+        });
+    }
+
+    let mark_candidate = |c: &Candidate| {
+        mark_unsatisfiable_tool_schema(cache, target_scope, &c.wire_name, &c.parameters);
+        if c.qualified_upstream_name != c.wire_name {
+            mark_unsatisfiable_tool_schema(
+                cache,
+                target_scope,
+                &c.qualified_upstream_name,
+                &c.parameters,
+            );
+        }
+    };
+
+    if let Some(target_name) = extract_unsatisfiable_tool_name(error_text) {
+        let mut matched = 0usize;
+        for c in &candidates {
+            if c.wire_name == target_name
+                || c.qualified_upstream_name == target_name
+                || c.trimmed_name == target_name
+                || c.wire_name.eq_ignore_ascii_case(&target_name)
+                || c.qualified_upstream_name.eq_ignore_ascii_case(&target_name)
+                || c.trimmed_name.eq_ignore_ascii_case(&target_name)
+            {
+                mark_candidate(c);
+                matched += 1;
+            }
+        }
+        if matched > 0 {
+            return matched;
+        }
+    }
+
+    if let Some(target_idx) = extract_unsatisfiable_tool_index(error_text) {
+        let indexed: Vec<&Candidate> = candidates
+            .iter()
+            .filter(|c| c.outbound_index == target_idx)
+            .collect();
+        if indexed.len() == 1 && !indexed[0].inside_namespace {
+            mark_candidate(indexed[0]);
+            return 1;
+        }
+        if !indexed.is_empty() {
+            for c in &indexed {
+                if !c.strict_is_false {
+                    mark_candidate(c);
+                }
+            }
+            return indexed.len();
+        }
+    }
+
+    let mut marked = 0usize;
+    for c in &candidates {
+        if !c.strict_is_false {
+            mark_candidate(c);
+            marked += 1;
+        }
+    }
+    if marked == 0 {
+        for c in &candidates {
+            mark_candidate(c);
+            marked += 1;
+        }
+    }
+    marked
 }
 
 /// Matches the upstream 400 `invalid_json_schema` / `Unsatisfiable schema` error returned by
@@ -2341,6 +2541,9 @@ fn normalize_responses_text_format(rf: &Value) -> Option<Value> {
             }
         }
         "text" => Some(json!({ "type": "text" })),
+        // Gemini `text/x.enum` (`{"type":"enum","values":[...]}`) is not a valid OpenAI Responses
+        // `text.format`; enforced via canonical prompt directive in `build_responses_instructions_and_input_for_slot`.
+        "enum" => None,
         _ => Some(Value::Object(fmt.clone())),
     }
 }
@@ -2474,14 +2677,19 @@ pub(crate) fn build_codex_function_tools(
                     let prefix = format!("{ns}__");
                     trimmed_name.strip_prefix(&prefix).unwrap_or(trimmed_name)
                 });
-            if !tool.custom_tool {
-                let _ =
-                    crate::normalize_outbound_tool_input_schema(trimmed_name, &tool.input_schema)?;
-            }
+            let normalized_parameters = if !tool.custom_tool {
+                Some(crate::normalize_outbound_tool_input_schema(
+                    trimmed_name,
+                    &tool.input_schema,
+                )?)
+            } else {
+                None
+            };
             if let Some(inner_val) = flat_tool_to_responses_value_inner(
                 tool,
                 raw_name,
                 upstream_name,
+                normalized_parameters,
                 unfit_cache,
                 target_scope,
                 force_strict_false,
@@ -2511,13 +2719,19 @@ pub(crate) fn build_codex_function_tools(
             continue;
         }
 
-        if !tool.custom_tool {
-            let _ = crate::normalize_outbound_tool_input_schema(trimmed_name, &tool.input_schema)?;
-        }
+        let normalized_parameters = if !tool.custom_tool {
+            Some(crate::normalize_outbound_tool_input_schema(
+                trimmed_name,
+                &tool.input_schema,
+            )?)
+        } else {
+            None
+        };
         if let Some(fn_val) = flat_tool_to_responses_value_inner(
             tool,
             upstream_name,
             upstream_name,
+            normalized_parameters,
             unfit_cache,
             target_scope,
             force_strict_false,
@@ -2529,10 +2743,12 @@ pub(crate) fn build_codex_function_tools(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flat_tool_to_responses_value_inner(
     tool: &FlatToolDef,
     wire_name: &str,
     qualified_upstream_name: &str,
+    normalized_parameters: Option<Value>,
     unfit_cache: Option<&UnfitFeatureCache>,
     target_scope: &str,
     force_strict_false: bool,
@@ -2575,11 +2791,13 @@ fn flat_tool_to_responses_value_inner(
         }
         return Some(Value::Object(obj));
     }
-    let parameters = if tool.input_schema.is_object() {
-        tool.input_schema.clone()
-    } else {
-        json!({ "type": "object", "properties": {} })
-    };
+    let parameters = normalized_parameters.unwrap_or_else(|| {
+        if tool.input_schema.is_object() {
+            tool.input_schema.clone()
+        } else {
+            json!({ "type": "object", "properties": {} })
+        }
+    });
 
     let downgraded = force_strict_false
         || unfit_cache.is_some_and(|cache| {
@@ -2734,6 +2952,42 @@ pub(crate) fn build_responses_tool_choice(draft: &AttemptDraft, has_tools: bool)
 
 /// Shared flat-IR-to-Responses `instructions` + `input[]` builder used by both
 /// [`CodexOAuthBuilder`] and [`crate::api_direct::OpenAiApiDirectBuilder`] (`Responses` mode).
+/// Determines whether a Responses outbound request should keep native `instructions` vs leading
+/// `developer` messages separated (`codex-convert.mjs:406-410`), avoiding folding leading
+/// `developer` messages into top-level `instructions` (which breaks prompt cache prefixes).
+pub fn should_keep_responses_instructions(draft: &AttemptDraft) -> bool {
+    if draft
+        .passthrough()
+        .extra_fields
+        .get("instructions_kept")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    if draft.facts().inbound_proto != gateway_ir::WireProtocol::OpenAiResponses {
+        return false;
+    }
+    let has_leading_dev = draft
+        .directives()
+        .iter()
+        .any(|d| d.position == DirectivePos::Leading && d.role_hint == DirectiveRole::Developer);
+    if has_leading_dev {
+        return true;
+    }
+    let has_leading_sys = draft
+        .directives()
+        .iter()
+        .any(|d| d.position == DirectivePos::Leading && d.role_hint == DirectiveRole::System);
+    let has_top_level_instructions = draft
+        .passthrough()
+        .extra_fields
+        .get("responses_has_instructions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    has_leading_sys && !has_top_level_instructions
+}
+
 #[allow(dead_code)]
 pub(crate) fn build_responses_instructions_and_input(
     draft: &AttemptDraft,
@@ -2774,6 +3028,15 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                 after_item_dirs.entry(idx).or_default().push(dir);
             }
         }
+    }
+
+    if let Some(enum_values) = draft
+        .params()
+        .response_format
+        .as_ref()
+        .and_then(crate::enum_response_format_values)
+    {
+        leading_sys.push(crate::format_enum_response_directive(&enum_values));
     }
 
     let mut input: Vec<Value> = Vec::with_capacity(draft.items().len() + 2);
@@ -5048,7 +5311,7 @@ mod tests {
                     client_environment: Some(json!({"os": "linux"})),
                     telemetry_runtime: None,
                     ws_replay: Some(json!({"turn": 2})),
-                    ..CodexKernelOptions::default()
+                    ..Default::default()
                 },
                 use_packed: false,
                 raw_inbound_body: None,
@@ -6863,6 +7126,197 @@ mod tests {
             cross_completed["response"]["output"][0]["namespace"],
             "collaboration"
         );
+    }
+
+    #[test]
+    fn unsatisfiable_schema_mark_and_lookup_use_matching_normalized_per_tool_hash() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "gpt-5.4".to_owned();
+        req.facts.inbound_proto = gateway_ir::WireProtocol::OpenAiResponses;
+        req.items.push(FlatItem::user_text(0, "call tools"));
+        let mut bad_tool = FlatToolDef::function(
+            "bad_tool",
+            Some("broken schema".to_owned()),
+            json!({
+                "allOf": [{
+                    "type": "object",
+                    "properties": { "q": { "type": "string" } },
+                    "required": ["q"]
+                }]
+            }),
+        );
+        bad_tool.strict = Some(true);
+        let mut good_tool = FlatToolDef::function(
+            "good_tool",
+            Some("valid schema".to_owned()),
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }),
+        );
+        good_tool.strict = Some(true);
+        req.tools.push(bad_tool);
+        req.tools.push(good_tool);
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let cache = Arc::new(UnfitFeatureCache::default());
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-9");
+
+        // Targeted error mentioning `bad_tool` must downgrade ONLY `bad_tool` to `strict: false`.
+        let marked = mark_unsatisfiable_tools_for_draft(
+            &cache,
+            "codex-slot-9",
+            &draft,
+            "Invalid schema for function 'bad_tool': Unsatisfiable schema",
+        );
+        assert_eq!(marked, 1);
+
+        let builder = CodexOAuthBuilder::new().with_unfit_cache(Arc::clone(&cache));
+        let outbound = builder.fill(&draft, &ctx).unwrap();
+        assert_eq!(outbound.payload.tools.len(), 2);
+        // P0-10: normalized parameters (no root `allOf`) must be emitted!
+        assert!(
+            outbound.payload.tools[0]["parameters"]
+                .get("allOf")
+                .is_none()
+        );
+        assert_eq!(outbound.payload.tools[0]["parameters"]["type"], "object");
+        assert_eq!(
+            outbound.payload.tools[0]["parameters"]["properties"]["q"]["type"],
+            "string"
+        );
+        // P0-9: `bad_tool` downgraded to `strict: false`, `good_tool` remains `strict: true`.
+        assert_eq!(outbound.payload.tools[0]["strict"], json!(false));
+        assert_eq!(outbound.payload.tools[1]["strict"], json!(true));
+
+        // Generic error without tool name marks all strict tools.
+        let marked_all = mark_unsatisfiable_tools_for_draft(
+            &cache,
+            "codex-slot-9",
+            &draft,
+            "Unsatisfiable schema in request",
+        );
+        assert!(marked_all >= 2);
+        let outbound_all = builder.fill(&draft, &ctx).unwrap();
+        assert_eq!(outbound_all.payload.tools[1]["strict"], json!(false));
+    }
+
+    #[test]
+    fn codex_kernel_options_runtime_policy_fields_and_empty_omission() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "gpt-5.4".to_owned();
+        req.items.push(FlatItem::user_text(0, "hello"));
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-opt");
+
+        // Empty options must serialize as `None` (omitted from envelope JSON).
+        let empty_builder = CodexOAuthBuilder::new();
+        let empty_payload = empty_builder.fill(&draft, &ctx).unwrap().payload;
+        let empty_env = empty_builder.build_kernel_envelope(&draft, &ctx, empty_payload);
+        assert!(empty_env.options.is_none());
+        let empty_json = serde_json::to_value(&empty_env).unwrap();
+        assert!(empty_json.get("options").is_none());
+
+        // Populated runtime policy options serialize accurately.
+        let policy_builder =
+            CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
+                options: CodexKernelOptions {
+                    upstream_transport: Some("http".to_owned()),
+                    user_agent: Some("codex_cli_rs/0.180.0".to_owned()),
+                    client_features: Some(true),
+                    analytics: Some(false),
+                    ws_replay: Some(json!({"turn": 1})),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        let payload = policy_builder.fill(&draft, &ctx).unwrap().payload;
+        let env = policy_builder.build_kernel_envelope(&draft, &ctx, payload);
+        let env_json = serde_json::to_value(&env).unwrap();
+        assert_eq!(env_json["options"]["upstream_transport"], "http");
+        assert_eq!(env_json["options"]["user_agent"], "codex_cli_rs/0.180.0");
+        assert_eq!(env_json["options"]["client_features"], true);
+        assert_eq!(env_json["options"]["analytics"], false);
+        assert_eq!(env_json["options"]["ws_replay"], json!({"turn": 1}));
+    }
+
+    #[test]
+    fn codex_responses_enum_format_uses_prompt_directive_and_omits_invalid_text_format() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "gpt-5.4".to_owned();
+        req.params.response_format = Some(json!({ "type": "enum", "values": ["YES", "NO"] }));
+        req.items.push(FlatItem::user_text(0, "Choose one"));
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-enum");
+
+        let outbound = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap();
+        assert!(
+            outbound.payload.text.is_none(),
+            "must not emit invalid text.format type=enum"
+        );
+        let inst = outbound.payload.instructions.as_deref().unwrap_or("");
+        assert!(
+            inst.contains("YES\nNO"),
+            "instructions must carry enum directive: {inst}"
+        );
+    }
+
+    #[test]
+    fn responses_instructions_kept_preserves_leading_developer_without_folding() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let body = json!({
+            "model": "gpt-5.4",
+            "instructions": "Stable top-level prompt.",
+            "input": [
+                { "type": "message", "role": "developer", "content": "Dynamic workspace context." },
+                { "type": "message", "role": "user", "content": "hello" }
+            ]
+        });
+        let req = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+            .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        assert!(should_keep_responses_instructions(&draft));
+
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-inst");
+        let outbound = CodexOAuthBuilder::new()
+            .with_instructions_kept(should_keep_responses_instructions(&draft))
+            .fill(&draft, &ctx)
+            .unwrap();
+        assert_eq!(
+            outbound.payload.instructions.as_deref(),
+            Some("Stable top-level prompt.")
+        );
+        assert_eq!(outbound.payload.input[0]["role"], "developer");
+        assert_eq!(
+            outbound.payload.input[0]["content"][0]["text"],
+            "Dynamic workspace context."
+        );
+        assert_eq!(outbound.payload.input[1]["role"], "user");
+
+        // When only top-level `instructions` is present (no leading developer), keep it in `instructions`.
+        let solo_body = json!({
+            "model": "gpt-5.4",
+            "instructions": "Only top-level.",
+            "input": [{ "type": "message", "role": "user", "content": "hi" }]
+        });
+        let solo_req = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&solo_body).unwrap(), &HeaderMap::new())
+            .unwrap();
+        let solo_draft = AttemptDraft::from_shared(Arc::new(solo_req));
+        assert!(!should_keep_responses_instructions(&solo_draft));
+        let solo_out = CodexOAuthBuilder::new()
+            .with_instructions_kept(should_keep_responses_instructions(&solo_draft))
+            .fill(&solo_draft, &ctx)
+            .unwrap();
+        assert_eq!(
+            solo_out.payload.instructions.as_deref(),
+            Some("Only top-level.")
+        );
+        assert_eq!(solo_out.payload.input[0]["role"], "user");
     }
 
     #[test]

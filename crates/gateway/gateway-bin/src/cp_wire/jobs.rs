@@ -5,7 +5,7 @@
 //!   `pool-maintenance`, `slot-capacity-reconciler`, `kernel-watchdog` (with `BridgeHealer` +
 //!   `ExecEgressPort` + `KernelFaults`), `cli-node-guard`, `crag-zombie-guard`, `dead-slot-reaper`,
 //!   `slot-revive`, `kernel-install-resume`, `host-memory-pressure` (shared with `LiveSources`),
-//!   `warmup-monitor`, `vm-test-schedule`, `health-probe` + `health-probe:google`,
+//!   `warmup-monitor`, `vm-test-schedule`, `health-probe` + `health-probe:openai` + `health-probe:google`,
 //!   `catalog-monitor` (updates shared `PriceCatalog` + PG `settings` + Redis invalidation),
 //!   `proxy-pool-probe`, `credential-refresh-monitor` (`vm2-oauth`), `restart-policy-sync`,
 //!   and `idle-reload`;
@@ -944,6 +944,7 @@ pub fn register(
         nodes: Arc::clone(&nodes),
         holds: Arc::clone(&slots.holds),
         log: Arc::clone(&log),
+        env: i.host.env.clone(),
     });
     let idle = vm2_slotjobs::idle_reload::IdleReload::new(
         Arc::clone(&records),

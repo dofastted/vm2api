@@ -893,6 +893,7 @@ impl CatalogSyncs for GatewayCatalogSyncs {
 pub struct PanelModelCatalog {
     pub store: Arc<PolicyStore>,
     pub gpt_policy: Arc<GptPolicyCache>,
+    pub routing: Option<Arc<dyn Fn() -> Value + Send + Sync>>,
     pub kernel_sync: Option<KernelSync>,
     pub syncs: Option<Arc<dyn CatalogSyncs>>,
     pub on_change: Option<crate::cp_wire::slots::ResyncCallback>,
@@ -1003,6 +1004,17 @@ impl ModelCatalog for PanelModelCatalog {
     }
 
     async fn worker_models(&self) -> Value {
-        self.store.worker_models()
+        let gpt_policy = self.gpt_policy.policy();
+        let official = self.store.official_models();
+        let mapping_keys = self
+            .routing
+            .as_ref()
+            .map(|r| crate::cp_routes::codex_catalog::extract_codex_mapping_keys(&r()))
+            .unwrap_or_default();
+        crate::cp_routes::codex_catalog::build_gateway_model_catalog_with_mappings(
+            &gpt_policy,
+            official.as_array().map(Vec::as_slice),
+            &mapping_keys,
+        )
     }
 }
