@@ -1608,6 +1608,8 @@ pub struct P6Runtime {
     create_env: Arc<vm2_slot::identity::source::IdentityCreateEnv>,
     /// The Gemini host (`listGeminiEnvs` for `/suppliers`), set once the Gemini panel exists.
     pub gemini_host: OnceLock<Arc<dyn vm2_gemini_admin::host_api::HostApi>>,
+    /// The Gemini panel (`POST /api/panel/vms/package` Gemini delegation), set once assembled.
+    pub gemini_panel: OnceLock<Arc<vm2_gemini_admin::panel::GeminiPanel>>,
     crs_mock: bool,
     /// OAUTH2: the usage probe, its monitor, and reset cards.
     pub usage: OnceLock<Arc<crate::cp_wire::usage::Usage>>,
@@ -1702,6 +1704,7 @@ impl P6Runtime {
             package_identity,
             create_env,
             gemini_host: OnceLock::new(),
+            gemini_panel: OnceLock::new(),
             crs_mock: i.crs_mock,
             usage: OnceLock::new(),
             models: OnceLock::new(),
@@ -2598,6 +2601,25 @@ impl SlotFleetRuntime for P6Runtime {
     }
     async fn reconcile_fingerprint(&self, vm_id: &str) -> Value {
         reconcile_fingerprint_value(self, vm_id).await
+    }
+    async fn import_gemini_package(
+        &self,
+        meta: &vm2_panel::handlers::RequestMeta,
+        auth: &vm2_panel::auth::AuthContext,
+        raw_body: Vec<u8>,
+    ) -> Option<axum::response::Response> {
+        let panel = self.gemini_panel.get()?;
+        Some(
+            vm2_gemini_admin::axum_routes::dispatch_buffered(
+                panel,
+                meta,
+                Some(auth),
+                "POST",
+                "/api/panel/gemini/package",
+                raw_body,
+            )
+            .await,
+        )
     }
 }
 
