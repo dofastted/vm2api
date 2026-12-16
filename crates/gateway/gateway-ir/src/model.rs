@@ -1064,6 +1064,11 @@ pub struct PlatformPassthrough {
     /// toolless continuation turns.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub namespaced_tools: BTreeMap<String, (CompactString, String)>,
+    /// True when an OpenAI Responses request explicitly declared a top-level `tools` array
+    /// (even if empty `[]`), distinguishing full replacement from `input[].additional_tools`
+    /// incremental additions during `previous_response_id` expansion.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub responses_explicit_tools: bool,
     pub extra_fields: BTreeMap<String, Value>,
 }
 
