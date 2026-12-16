@@ -183,7 +183,7 @@ pub fn has_claude_code_client_headers(
         return false;
     }
     let stainless_lang = headers.text("x-stainless-lang").to_lowercase();
-    let is_python_sdk_ua = UA_SDK_PY.is_match(ua) || UA_AGENT_SDK_PY.is_match(ua);
+    let is_python_sdk_ua = UA_SDK_PY.is_match(ua);
     if stainless_lang != "js" && !(is_python_sdk_ua && stainless_lang == "python") {
         return false;
     }
@@ -805,11 +805,11 @@ mod stage3_admission_tests {
             Some(ClientClass::ClaudeCode)
         );
 
-        // 2b. Python Agent SDK UA tag (`agent-sdk-python/...`) with x-stainless-lang: python
+        // 2b. `sdk-py` with `agent-sdk-python/<ver>` UA tag + `x-stainless-lang: python` is accepted
         let py_tag_headers = mk_headers(&[
             (
                 "user-agent",
-                "claude-cli/2.1.345 (external, sdk-cli, agent-sdk-python/0.1.30)",
+                "claude-cli/2.1.345 (external, sdk-py, agent-sdk-python/0.1.30)",
             ),
             ("x-app", "cli"),
             ("anthropic-version", "2023-06-01"),
@@ -827,25 +827,35 @@ mod stage3_admission_tests {
             false,
             false
         ));
+        assert_eq!(
+            classify_allowed_claude_client(&py_tag_headers, &py_body, false),
+            Some(ClientClass::ClaudeCode)
+        );
 
-        // 3. Negative: x-stainless-lang: python on non-sdk-py CLI UA must be rejected
-        let bad_py_headers = mk_headers(&[
-            ("user-agent", "claude-cli/2.1.345 (external, cli)"),
-            ("x-app", "cli"),
-            ("anthropic-version", "2023-06-01"),
-            ("anthropic-beta", "claude-code-20250219,oauth-2025-04-20"),
-            ("x-stainless-lang", "python"),
-            ("x-stainless-os", "Linux"),
-            ("x-stainless-arch", "x64"),
-            ("x-stainless-runtime", "CPython"),
-            ("x-stainless-runtime-version", "3.12.8"),
-            ("x-stainless-package-version", "0.49.0"),
-            ("x-claude-code-session-id", sid),
-        ]);
-        assert!(!has_claude_code_client_headers(
-            &bad_py_headers,
-            false,
-            false
-        ));
+        // 3. Negative: `x-stainless-lang: python` on non-`sdk-py` UAs (even with substring `python`
+        //    in workload or `agent-sdk-python/...` on `sdk-cli`) must be rejected
+        for spoof_ua in [
+            "claude-cli/2.1.345 (external, cli)",
+            "claude-cli/2.1.345 (external, cli, workload/python-tool)",
+            "claude-cli/2.1.345 (external, sdk-cli, agent-sdk-python/0.1.30)",
+        ] {
+            let bad_py_headers = mk_headers(&[
+                ("user-agent", spoof_ua),
+                ("x-app", "cli"),
+                ("anthropic-version", "2023-06-01"),
+                ("anthropic-beta", "claude-code-20250219,oauth-2025-04-20"),
+                ("x-stainless-lang", "python"),
+                ("x-stainless-os", "Linux"),
+                ("x-stainless-arch", "x64"),
+                ("x-stainless-runtime", "CPython"),
+                ("x-stainless-runtime-version", "3.12.8"),
+                ("x-stainless-package-version", "0.49.0"),
+                ("x-claude-code-session-id", sid),
+            ]);
+            assert!(
+                !has_claude_code_client_headers(&bad_py_headers, false, false),
+                "non-sdk-py UA `{spoof_ua}` must reject x-stainless-lang: python"
+            );
+        }
     }
 }

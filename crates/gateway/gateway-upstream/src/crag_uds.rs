@@ -2052,7 +2052,7 @@ mod tests {
     }
 
     #[test]
-    fn crag_prompt_spec_zero_uses_valid_angle_or_bare_never_kv_and_count_tokens_keeps_system() {
+    fn crag_prompt_spec_zero_uses_valid_angle_or_bare_never_kv_and_count_tokens_delegates_system() {
         let zero = CragPromptSpec::zero(None);
         assert_eq!(zero.mode, CragPromptSpecMode::Zero);
         assert_eq!(zero.identity.billing_key.as_deref(), Some("prompt"));

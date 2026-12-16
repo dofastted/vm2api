@@ -137,10 +137,10 @@ const VALID_STAINLESS_RUNTIME: &[&str] = &["node", "bun", "deno"];
 const VALID_STAINLESS_PYTHON_RUNTIME: &[&str] = &["cpython", "pypy", "python"];
 
 static STRICT_CLAUDE_CLI_UA_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^claude-cli/(\d+\.\d+\.\d+) \(external, ([a-z0-9_-]+)(?:,\s*(?:agent-sdk|client-app|workload)/[^\s,)]+)*\)$").unwrap()
+    Regex::new(r"^claude-cli/(\d+\.\d+\.\d+) \(external, ([a-z0-9_-]+)(?:,\s*(?:agent-sdk(?:-python)?|client-app|workload)/[^\s,)]+)*\)$").unwrap()
 });
 static AGENT_SDK_CLI_UA_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^claude-cli/[0-9]+\.[0-9]+\.[0-9]+ \(external, [a-z0-9_-]+, agent-sdk/[0-9]+\.[0-9]+\.[0-9]+\)$")
+    Regex::new(r"^claude-cli/[0-9]+\.[0-9]+\.[0-9]+ \(external, [a-z0-9_-]+, agent-sdk(?:-python)?/[0-9]+\.[0-9]+\.[0-9]+\)$")
         .unwrap()
 });
 static DESKTOP_AGENT_SDK_RE: LazyLock<Regex> =
@@ -1042,12 +1042,7 @@ fn verify_direct_claude_code_headers_map(
         fail_reasons.push(CompactString::const_new("missing_browser_access_header"));
     }
     let stainless_lang = header_str(h, "x-stainless-lang");
-    let ua_lower = ua.to_ascii_lowercase();
-    let is_python_sdk_ua = ua_caps.is_some()
-        && (ua_entrypoint.eq_ignore_ascii_case("sdk-py")
-            || ua_lower.contains("sdk-py")
-            || ua_lower.contains("agent-sdk-py")
-            || ua_lower.contains("python"));
+    let is_python_sdk_ua = ua_caps.is_some() && ua_entrypoint.eq_ignore_ascii_case("sdk-py");
     let is_python_lang = is_python_sdk_ua && stainless_lang.eq_ignore_ascii_case("python");
     if stainless_lang != "js" && !is_python_lang {
         fail_reasons.push(CompactString::const_new("invalid_stainless_lang"));
@@ -5429,6 +5424,29 @@ mod inbound_waf_parity_tests {
         );
         assert!(py_verdict.official);
 
+        // 1b. Direct sdk-py with `agent-sdk-python/<ver>` UA token also passes as OfficialDirect
+        let mut py_agent_sdk_hdrs = py_headers.clone();
+        py_agent_sdk_hdrs.insert(
+            "user-agent",
+            HeaderValue::from_static(
+                "claude-cli/2.1.345 (external, sdk-py, agent-sdk-python/0.1.30)",
+            ),
+        );
+        let py_agent_sdk_verdict = verify_official_claude_code_detailed(
+            &py_agent_sdk_hdrs,
+            &py_body,
+            OfficialCcVerifyOptions {
+                raw_body_bytes: Some(&py_raw),
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            py_agent_sdk_verdict.tier,
+            OfficialCcTier::OfficialDirect,
+            "sdk-py with agent-sdk-python/<ver> should verify as OfficialDirect: {:?}",
+            py_agent_sdk_verdict.fail_reasons
+        );
+
         // 2. Proxied sdk-py (without user-agent/stainless headers, optional user_id) passes
         let proxied_placeholder = json!({
             "model": "claude-sonnet-4-6",
@@ -5492,5 +5510,28 @@ mod inbound_waf_parity_tests {
             !bad_verdict.official,
             "x-stainless-lang: python must not be accepted on standard cli UA"
         );
+
+        // 4. Negative: substring `python` in non-`sdk-py` UA (e.g. `cli, workload/python-tool` or
+        //    `sdk-cli, agent-sdk-python/0.1.30`) MUST NOT allow `x-stainless-lang: python`!
+        for spoof_ua in [
+            "claude-cli/2.1.345 (external, cli, workload/python-tool)",
+            "claude-cli/2.1.345 (external, sdk-cli, agent-sdk-python/0.1.30)",
+        ] {
+            let mut spoof_hdrs = py_headers.clone();
+            spoof_hdrs.insert("user-agent", HeaderValue::from_static(spoof_ua));
+            let spoof_verdict = verify_official_claude_code_detailed(
+                &spoof_hdrs,
+                &cli_body,
+                OfficialCcVerifyOptions {
+                    raw_body_bytes: Some(&cli_raw),
+                    detect_proxied_official_cc: Some(false),
+                    ..Default::default()
+                },
+            );
+            assert!(
+                !spoof_verdict.official,
+                "non-sdk-py UA `{spoof_ua}` with x-stainless-lang: python must fail closed"
+            );
+        }
     }
 }

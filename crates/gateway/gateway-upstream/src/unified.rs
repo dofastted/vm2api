@@ -14140,8 +14140,12 @@ impl FailoverRunner {
                         effective_preset_for_sections,
                     )
                 };
+                let supports_ct_prompt_spec =
+                    vm_rec.is_some_and(|v| vm_supports_count_tokens_prompt_spec(self.engine(), v));
                 let build_opts = CcNativeBuildOptions {
-                    emit_fixed_system_on_crag: http_mock.is_some(),
+                    emit_fixed_system_on_crag: http_mock.is_some()
+                        || (draft.semantics().is_count_tokens && !supports_ct_prompt_spec),
+                    crag_count_tokens_prompt_spec_v1: supports_ct_prompt_spec,
                     eager_tool_streaming: explicit_eager,
                     prompt_sections: Some(resolved_sections),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
@@ -14406,7 +14410,11 @@ impl FailoverRunner {
                     request_id: ctx.request_id.clone(),
                     gateway_request_id: Some(ctx.request_id.clone()),
                     tenant_id: ctx.api_key.owner_id.clone(),
-                    request_path: DEFAULT_CRAG_MESSAGES_PATH.to_owned(),
+                    request_path: if draft.semantics().is_count_tokens {
+                        crate::crag_uds::DEFAULT_CRAG_COUNT_TOKENS_PATH.to_owned()
+                    } else {
+                        DEFAULT_CRAG_MESSAGES_PATH.to_owned()
+                    },
                     stream: outbound.payload.stream,
                     delivery_mode: eff_cfg.delivery_mode,
                     headers: hdr_map,
@@ -15814,6 +15822,25 @@ pub(crate) fn vm_accepts_caller_cwd(
     match snap.get_node_rt(vm.node_key.as_str()) {
         Some(rt) => vm.accepts_caller_cwd_with_runtime(&rt.inner.lock().runtime_capabilities),
         None => vm.accepts_caller_cwd(),
+    }
+}
+
+/// True when this slot is a CRAG kernel advertising `crag_count_tokens_prompt_spec_v1` in
+/// record or live scheduler runtime capabilities (safe to omit hardcoded `system` on
+/// `/internal/v1/messages/count_tokens` and delegate system assembly to CRAG).
+pub(crate) fn vm_supports_count_tokens_prompt_spec(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return false;
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => {
+            vm.supports_count_tokens_prompt_spec_with_runtime(&rt.inner.lock().runtime_capabilities)
+        }
+        None => vm.supports_count_tokens_prompt_spec(),
     }
 }
 
@@ -29927,11 +29954,11 @@ mod tests {
         let resp_json: Value = serde_json::from_slice(&resp_win.body).unwrap();
         assert_eq!(
             resp_json["content"][0]["text"],
-            r"Checked C:\Users\bob\win-repo/src/lib.rs"
+            r"Checked C:\Users\bob\win-repo\src\lib.rs"
         );
         assert_eq!(
             resp_json["content"][1]["input"]["file_path"],
-            r"C:\Users\bob\win-repo/src/lib.rs"
+            r"C:\Users\bob\win-repo\src\lib.rs"
         );
         {
             let log = captured_uds.lock().unwrap();
@@ -29955,24 +29982,26 @@ mod tests {
             );
         }
 
-        // 2. Delegated CRAG `/v1/messages/count_tokens` for pure `/compact` sends
-        //    `builtin_task_kind = "compact"`, omits `body.system`, and strips `/compact` boilerplate.
-        let ct_compact = Bytes::from(
+        // 2. Pure `/compact` `/v1/messages` turn sends `builtin_task_kind = "compact"`, omits
+        //    `body.system`, and strips `/compact` boilerplate over real CRAG UDS.
+        let compact_msg = Bytes::from(
             serde_json::to_vec(&json!({
                 "model": "claude-haiku-4-5",
+                "stream": false,
+                "max_tokens": 256,
                 "system": [{ "type": "text", "text": "You are a helpful AI assistant tasked with summarizing conversations." }],
                 "messages": [{ "role": "user", "content": "Summarize our chat." }]
             }))
             .unwrap(),
         );
-        let out_ct = runner
+        let out_compact = runner
             .execute_unified(UnifiedRequestContext {
-                request_id: CompactString::const_new("req-s3-ct-compact"),
+                request_id: CompactString::const_new("req-s3-compact"),
                 method: "POST".to_owned(),
-                path: "/v1/messages/count_tokens".to_owned(),
-                endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
                 headers: HeaderMap::new(),
-                raw_body: ct_compact,
+                raw_body: compact_msg,
                 api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
@@ -29981,12 +30010,12 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            out_ct,
+            out_compact,
             UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK
         ));
         {
             let log = captured_uds.lock().unwrap();
-            assert_eq!(log[1].0, "/internal/v1/messages/count_tokens");
+            assert_eq!(log[1].0, "/internal/v1/messages");
             let env: Value = serde_json::from_slice(&log[1].1).unwrap();
             assert!(env["body"].get("system").is_none());
             assert_eq!(env["builtin_task_kind"], "compact");
@@ -29995,29 +30024,31 @@ mod tests {
             assert!(!msg0.contains("tasked with summarizing conversations"));
         }
 
-        // 3. Explicit `zero` preset on `count_tokens` still forwards cleaned custom `body.system`
+        // 3. Explicit `zero` preset on `/v1/messages` still forwards cleaned custom `body.system`
         vm.persona_preset = Some("zero".to_owned());
-        fleet.vms.lock().unwrap()[0] = vm;
-        let ct_zero = Bytes::from(
+        fleet.vms.lock().unwrap()[0] = vm.clone();
+        let zero_msg = Bytes::from(
             serde_json::to_vec(&json!({
                 "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 256,
                 "system": [
                     { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." },
                     { "type": "text", "text": "Explicit zero custom rule." }
                 ],
-                "messages": [{ "role": "user", "content": "count zero" }]
+                "messages": [{ "role": "user", "content": "hello zero" }]
             }))
             .unwrap(),
         );
-        let out_ct_zero = runner
+        let out_zero = runner
             .execute_unified(UnifiedRequestContext {
-                request_id: CompactString::const_new("req-s3-ct-zero"),
+                request_id: CompactString::const_new("req-s3-zero"),
                 method: "POST".to_owned(),
-                path: "/v1/messages/count_tokens".to_owned(),
-                endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
                 headers: HeaderMap::new(),
-                raw_body: ct_zero,
-                api_key,
+                raw_body: zero_msg,
+                api_key: api_key.clone(),
                 client_ip: None,
                 device_id: None,
                 enabled_platforms: EnabledTargetPlatforms::all(),
@@ -30025,7 +30056,7 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(
-            out_ct_zero,
+            out_zero,
             UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK
         ));
         {
@@ -30036,6 +30067,70 @@ mod tests {
             assert_eq!(sys.len(), 1);
             assert_eq!(sys[0]["text"], "Explicit zero custom rule.");
         }
+
+        // 4. Preserve `#4364` local short-circuit on `/v1/messages/count_tokens` in `execute_unified`
+        //    (zero CRAG UDS calls) while verifying `vm_supports_count_tokens_prompt_spec` capability gate!
+        let ct_local = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "messages": [{ "role": "user", "content": "count local" }]
+            }))
+            .unwrap(),
+        );
+        let uds_before_ct = captured_uds.lock().unwrap().len();
+        let out_ct = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-s3-ct-local"),
+                method: "POST".to_owned(),
+                path: "/v1/messages/count_tokens".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+                headers: HeaderMap::new(),
+                raw_body: ct_local,
+                api_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(ct_resp) = out_ct else {
+            panic!("expected immediate local count_tokens response");
+        };
+        assert_eq!(ct_resp.status, StatusCode::OK);
+        assert_eq!(captured_uds.lock().unwrap().len(), uds_before_ct);
+
+        // 5. `vm_supports_count_tokens_prompt_spec` capability gate (legacy OFF vs cap ON vs non-CRAG OFF):
+        assert!(
+            !vm_supports_count_tokens_prompt_spec(&engine, &vm),
+            "legacy CRAG slot without crag_count_tokens_prompt_spec_v1 must return false"
+        );
+        let mut vm_upgraded = vm.clone();
+        vm_upgraded
+            .kernel_capabilities
+            .push(CompactString::const_new(
+                gateway_store::CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1,
+            ));
+        assert!(
+            vm_supports_count_tokens_prompt_spec(&engine, &vm_upgraded),
+            "CRAG slot advertising crag_count_tokens_prompt_spec_v1 must return true"
+        );
+        let mut vm_non_crag = vm_upgraded.clone();
+        vm_non_crag.dataplane = CompactString::const_new("shm");
+        assert!(
+            !vm_supports_count_tokens_prompt_spec(&engine, &vm_non_crag),
+            "non-CRAG dataplane must never advertise CRAG count_tokens prompt_spec delegation"
+        );
+        // Live runtime_capabilities override also enables the gate on a CRAG slot:
+        if let Some(rt) = engine.config_snapshot().get_node_rt(vm.node_key.as_str()) {
+            rt.inner.lock().runtime_capabilities.insert(
+                gateway_store::CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1.to_owned(),
+                true,
+            );
+        }
+        assert!(
+            vm_supports_count_tokens_prompt_spec(&engine, &vm),
+            "live runtime_capabilities must enable crag_count_tokens_prompt_spec_v1"
+        );
 
         uds_handle.abort();
     }

@@ -557,9 +557,11 @@ fn caps_of<'a>(
     }
 }
 
-/// `supportsModeBAdaptiveBuildersKernel({ manifest, capabilities })`.
+/// Capability advertised by CRAG kernels running companion PTY native TUI telemetry
+/// (native CC follows its natural cadence without an artificial 600s batching override).
 pub const CAP_CRAG_NATIVE_TUI_TELEMETRY_V1: &str = "crag_native_tui_telemetry_v1";
 
+/// `supportsModeBAdaptiveBuildersKernel({ manifest, capabilities })`.
 pub fn supports_mode_b_adaptive_builders_kernel(
     manifest: Option<&JsObject>,
     capabilities: Option<&JsValue>,
@@ -580,6 +582,42 @@ pub fn supports_crag_native_tui_telemetry_kernel(
         caps_of(manifest, capabilities),
         CAP_CRAG_NATIVE_TUI_TELEMETRY_V1,
     )
+}
+
+fn non_empty_caps_array(v: Option<&JsValue>) -> Option<&JsValue> {
+    match v {
+        Some(c @ JsValue::Array(arr)) if !arr.is_empty() => Some(c),
+        _ => None,
+    }
+}
+
+/// Resolves whether a CRAG kernel supports `crag_native_tui_telemetry_v1` with manifest precedence:
+/// - Explicit non-empty `caps_arg` or an installed `manifest.capabilities` array is authoritative
+///   and MUST NOT be overridden by stale persisted capabilities on `target`.
+/// - Only when neither is present does lookup fall back across `target` (`capabilities`,
+///   `worker_status`, `workerStatus`, `runtime`, `kernel_installation`), skipping `null`,
+///   non-arrays, and empty arrays.
+pub fn resolve_crag_native_tui_telemetry_capability(
+    manifest: Option<&JsObject>,
+    caps_arg: Option<&JsValue>,
+    target: &JsValue,
+) -> bool {
+    if let Some(explicit) = non_empty_caps_array(caps_arg) {
+        return caps_include(Some(explicit), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+    }
+    if let Some(manifest_caps @ JsValue::Array(_)) = manifest.and_then(|m| m.get("capabilities")) {
+        return caps_include(Some(manifest_caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+    }
+    let fallback = [
+        target.get("capabilities"),
+        get(target.get("worker_status"), "capabilities"),
+        get(target.get("workerStatus"), "capabilities"),
+        get(target.get("runtime"), "capabilities"),
+        get(target.get("kernel_installation"), "capabilities"),
+    ]
+    .into_iter()
+    .find_map(non_empty_caps_array);
+    caps_include(fallback, CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
 }
 
 fn parse_semver_tuple(raw: &str) -> Option<(f64, f64, f64)> {
@@ -1321,16 +1359,11 @@ pub fn plan_kernel_config(
         };
         let supports_b =
             supports_mode_b_adaptive_builders_kernel(manifest.as_ref(), caps_arg.as_ref());
-        let native_tui_telemetry =
-            supports_crag_native_tui_telemetry_kernel(manifest.as_ref(), caps_arg.as_ref())
-                || supports_crag_native_tui_telemetry_kernel(
-                    None,
-                    target
-                        .get("capabilities")
-                        .or_else(|| get(target.get("worker_status"), "capabilities"))
-                        .or_else(|| get(target.get("workerStatus"), "capabilities"))
-                        .or_else(|| get(target.get("kernel_installation"), "capabilities")),
-                );
+        let native_tui_telemetry = resolve_crag_native_tui_telemetry_capability(
+            manifest.as_ref(),
+            caps_arg.as_ref(),
+            &target,
+        );
         let slot_custom_os = claude.custom_os
             || claude.shared_store
             || (is_crag_debian13_kernel(&str_nullish(target.get("kernel")))

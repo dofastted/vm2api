@@ -719,7 +719,7 @@ mod stage3_telemetry_cadence_tests {
     use super::*;
     use crate::kernel_config::{
         CAP_CRAG_NATIVE_TUI_TELEMETRY_V1, build_native_telemetry,
-        supports_crag_native_tui_telemetry_kernel,
+        resolve_crag_native_tui_telemetry_capability, supports_crag_native_tui_telemetry_kernel,
     };
 
     fn sample_kernel_input(native_tui_telemetry: bool) -> KernelConfigInput {
@@ -824,6 +824,47 @@ mod stage3_telemetry_cadence_tests {
         assert_eq!(
             tel_legacy.get("audit_retention_days"),
             Some(&JsValue::from(7.0))
+        );
+
+        // Newer manifest without `crag_native_tui_telemetry_v1` MUST NOT be overridden by stale
+        // persisted capabilities on the target VM record!
+        let mut stale_worker = JsObject::new();
+        stale_worker.set("capabilities", caps_with.clone());
+        let target_with_stale = JsValue::Object(
+            JsObject::new()
+                .with("capabilities", JsValue::Null)
+                .with("worker_status", JsValue::Object(stale_worker)),
+        );
+        let newer_manifest = JsObject::new().with("capabilities", caps_without.clone());
+        assert!(
+            !resolve_crag_native_tui_telemetry_capability(
+                Some(&newer_manifest),
+                None,
+                &target_with_stale,
+            ),
+            "authoritative manifest must not be overridden by stale persisted capabilities"
+        );
+
+        // Without manifest, `null` / non-array / empty `capabilities` MUST be skipped to reach
+        // `worker_status.capabilities` or `runtime.capabilities`.
+        assert!(
+            resolve_crag_native_tui_telemetry_capability(None, None, &target_with_stale),
+            "null top-level capabilities must fall through to worker_status.capabilities"
+        );
+        let mut runtime_obj = JsObject::new();
+        runtime_obj.set("capabilities", caps_with);
+        let target_empty_then_runtime = JsValue::Object(
+            JsObject::new()
+                .with("capabilities", JsValue::Array(vec![]))
+                .with(
+                    "worker_status",
+                    JsValue::Object(JsObject::new().with("capabilities", "bad-non-array")),
+                )
+                .with("runtime", JsValue::Object(runtime_obj)),
+        );
+        assert!(
+            resolve_crag_native_tui_telemetry_capability(None, None, &target_empty_then_runtime),
+            "empty array and non-array capabilities must fall through to runtime.capabilities"
         );
     }
 }

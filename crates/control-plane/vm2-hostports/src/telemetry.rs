@@ -206,21 +206,65 @@ fn value_array_has_cap(val: Option<&Value>, cap: &str) -> bool {
         .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(cap)))
 }
 
-/// True when a VM record advertises companion PTY native TUI telemetry
-/// (`crag_native_tui_telemetry_v1`), either via capability arrays or boolean flag.
+fn non_empty_value_caps_array(val: Option<&Value>) -> Option<&Value> {
+    match val {
+        Some(v @ Value::Array(arr)) if !arr.is_empty() => Some(v),
+        _ => None,
+    }
+}
+
+/// True when a CRAG VM record advertises companion PTY native TUI telemetry
+/// (`crag_native_tui_telemetry_v1`), honoring manifest precedence and skipping `null`/non-array/empty
+/// capability fields during fallback. Explicitly non-CRAG dataplanes always return `false`.
 pub fn vm_supports_crag_native_tui_telemetry(vm: &Value) -> bool {
-    let check_obj = |obj: Option<&Value>| -> bool {
-        let Some(v) = obj else {
+    if let Some(dp) = vm
+        .get("dataplane")
+        .or_else(|| vm.pointer("/runtime/dataplane"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !dp.eq_ignore_ascii_case("crag") {
             return false;
-        };
-        v.get(CAP_CRAG_NATIVE_TUI_TELEMETRY_V1) == Some(&Value::Bool(true))
-            || value_array_has_cap(v.get("capabilities"), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)
-    };
-    check_obj(Some(vm))
-        || check_obj(vm.get("kernel_installation"))
-        || check_obj(vm.get("worker_status"))
-        || check_obj(vm.get("workerStatus"))
-        || check_obj(vm.get("runtime"))
+        }
+    }
+    // Authoritative manifest (`manifest.capabilities` or `kernel_installation.manifest.capabilities`)
+    // takes precedence over any stale persisted capability fields on the VM record.
+    for manifest_caps in [
+        vm.pointer("/manifest/capabilities"),
+        vm.pointer("/kernel_installation/manifest/capabilities"),
+    ] {
+        if let Some(caps @ Value::Array(_)) = manifest_caps {
+            return value_array_has_cap(Some(caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+        }
+    }
+    let sources = [
+        vm.get("kernel_installation"),
+        Some(vm),
+        vm.get("worker_status"),
+        vm.get("workerStatus"),
+        vm.get("runtime"),
+    ];
+    if let Some(first_caps) = sources
+        .iter()
+        .find_map(|obj| non_empty_value_caps_array(obj.and_then(|v| v.get("capabilities"))))
+    {
+        return value_array_has_cap(Some(first_caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+    }
+    sources.iter().any(|obj| {
+        obj.and_then(|v| v.get(CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)) == Some(&Value::Bool(true))
+    })
+}
+
+fn resolve_apply_crag_native_tui(
+    selected_crag: bool,
+    live_crag: bool,
+    health: Option<&Value>,
+    fresh_record: &Value,
+) -> bool {
+    let crag = selected_crag || live_crag;
+    crag && (health.is_some_and(supports_crag_native_tui_telemetry)
+        || vm_supports_crag_native_tui_telemetry(fresh_record))
 }
 
 /// `buildNativeTelemetry(vm, projectRoot, routing)` (`native-telemetry.mjs:84`).
@@ -523,17 +567,10 @@ fn sanitize_telemetry_count(value: Option<&Value>) -> Option<u64> {
 }
 
 fn sanitize_telemetry_source(value: Option<&Value>) -> Option<String> {
-    let s = value?.as_str()?;
-    let b = s.as_bytes();
-    if !b.is_empty()
-        && b.len() <= 32
-        && b[0].is_ascii_lowercase()
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
-    {
-        Some(s.to_owned())
-    } else {
-        None
+    match value?.as_str()? {
+        "native_cc" => Some("native_cc".to_owned()),
+        "crag" => Some("crag".to_owned()),
+        _ => None,
     }
 }
 
@@ -1767,13 +1804,8 @@ pub async fn apply_native_telemetry(
             None
         };
         let live_crag = health.as_ref().is_some_and(crag_v2_kernel_active);
-        let crag = selected_crag || live_crag;
         let supports_apply =
             selected_crag && health.as_ref().is_some_and(supports_crag_telemetry_apply);
-        let supports_native_tui = health
-            .as_ref()
-            .is_some_and(supports_crag_native_tui_telemetry)
-            || vm_supports_crag_native_tui_telemetry(&record);
 
         let Ok(fresh) = read_vm_record_exact(&vm_path, &id) else {
             return finish_err(result);
@@ -1788,6 +1820,12 @@ pub async fn apply_native_telemetry(
             );
             return Value::Object(result);
         }
+        let fresh_selected_crag =
+            vm2_slot::engine::resolve_kernel_dataplane(&from_serde(&record), &from_serde(routing))
+                == Some("crag");
+        let crag = fresh_selected_crag || live_crag;
+        let supports_native_tui =
+            resolve_apply_crag_native_tui(fresh_selected_crag, live_crag, health.as_ref(), &record);
 
         let revision = publication_revision(&record);
         let pol = vm2_slot::lifecycle::remove::default_seed_policy(
@@ -1821,7 +1859,7 @@ pub async fn apply_native_telemetry(
                 replace_env,
                 crag_native_telemetry: supports_apply
                     || supports_native_tui
-                    || (selected_crag && !retired_running),
+                    || (fresh_selected_crag && !retired_running),
                 routing: Some(from_serde(routing)),
                 disable_nonessential_traffic: None,
             },
@@ -2253,13 +2291,28 @@ mod stage3_telemetry_tests {
                 "events": 0,
                 "error": "network_timeout",
                 "source": "INVALID_UPPER"
+            },
+            {
+                "at": "2026-12-16T10:03:00.000Z",
+                "ok": true,
+                "events": 5,
+                "error": null
+            },
+            {
+                "at": "2026-12-16T10:04:00.000Z",
+                "ok": true,
+                "events": 2,
+                "error": null,
+                "source": "unknown"
             }
         ]);
         let entries = sanitize_crag_telemetry_log_entries(Some(&raw));
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 5);
         let e0: Value = serde_json::from_str(&entries[0]).unwrap();
         let e1: Value = serde_json::from_str(&entries[1]).unwrap();
         let e2: Value = serde_json::from_str(&entries[2]).unwrap();
+        let e3: Value = serde_json::from_str(&entries[3]).unwrap();
+        let e4: Value = serde_json::from_str(&entries[4]).unwrap();
         assert_eq!(e0["source"], "native_cc");
         assert_eq!(e0["events"], 14);
         assert_eq!(e1["source"], "crag");
@@ -2268,6 +2321,16 @@ mod stage3_telemetry_tests {
             e2.get("source").is_none(),
             "invalid uppercase source must be dropped rather than forwarded"
         );
+        assert!(
+            e3.get("source").is_none(),
+            "missing source must stay omitted cleanly"
+        );
+        assert_eq!(e3["events"], 5);
+        assert!(
+            e4.get("source").is_none(),
+            "unknown source outside native_cc|crag must be dropped"
+        );
+        assert_eq!(e4["events"], 2);
     }
 
     #[test]
@@ -2277,6 +2340,7 @@ mod stage3_telemetry_tests {
         let vm_native_tui = json!({
             "id": "vm-tui-1",
             "proxy": { "id": "px-1" },
+            "capabilities": null,
             "worker_status": { "capabilities": [CAP_CRAG_NATIVE_TUI_TELEMETRY_V1] }
         });
         assert!(vm_supports_crag_native_tui_telemetry(&vm_native_tui));
@@ -2286,6 +2350,47 @@ mod stage3_telemetry_tests {
             "crag_native_tui_telemetry_v1 must not force 600s batching override: {cfg_tui}"
         );
         assert_eq!(cfg_tui["proxy_id"], "px-1");
+
+        // Empty / non-array capabilities fall through to `runtime.capabilities`
+        let vm_runtime_fallback = json!({
+            "id": "vm-tui-rt",
+            "capabilities": [],
+            "worker_status": { "capabilities": "not-an-array" },
+            "runtime": { "capabilities": [CAP_CRAG_NATIVE_TUI_TELEMETRY_V1] }
+        });
+        assert!(vm_supports_crag_native_tui_telemetry(&vm_runtime_fallback));
+
+        // Newer manifest without `crag_native_tui_telemetry_v1` overrides stale worker_status caps
+        let vm_newer_manifest = json!({
+            "id": "vm-manifest-override",
+            "manifest": { "capabilities": ["prompt_spec_v1"] },
+            "worker_status": { "capabilities": [CAP_CRAG_NATIVE_TUI_TELEMETRY_V1] }
+        });
+        assert!(
+            !vm_supports_crag_native_tui_telemetry(&vm_newer_manifest),
+            "authoritative manifest must not be overridden by stale persisted capabilities"
+        );
+
+        // Non-CRAG VM with stale caps MUST NOT enable native TUI telemetry or strip DISABLE_NONESSENTIAL_TRAFFIC
+        let vm_non_crag = json!({
+            "id": "vm-wrap-stale",
+            "dataplane": "wrap",
+            "worker_status": { "capabilities": [CAP_CRAG_NATIVE_TUI_TELEMETRY_V1] }
+        });
+        assert!(!vm_supports_crag_native_tui_telemetry(&vm_non_crag));
+        let health_tui = json!({
+            "ok": true,
+            "runtime_variant": "crag-v2",
+            "capabilities": [CAP_CRAG_NATIVE_TUI_TELEMETRY_V1]
+        });
+        assert!(
+            !resolve_apply_crag_native_tui(false, false, Some(&health_tui), &vm_native_tui),
+            "non-CRAG VM must never resolve supports_native_tui=true even with stale caps"
+        );
+        assert!(
+            resolve_apply_crag_native_tui(true, false, None, &vm_native_tui),
+            "CRAG VM with fresh record capability resolves supports_native_tui=true"
+        );
 
         let vm_legacy = json!({
             "id": "vm-legacy-1",
@@ -2297,11 +2402,6 @@ mod stage3_telemetry_tests {
         assert_eq!(cfg_legacy["upload_interval_seconds"], 600);
         assert_eq!(cfg_legacy["proxy_id"], "px-2");
 
-        let health_tui = json!({
-            "ok": true,
-            "runtime_variant": "crag-v2",
-            "capabilities": [CAP_CRAG_NATIVE_TUI_TELEMETRY_V1]
-        });
         assert!(supports_crag_native_tui_telemetry(&health_tui));
         let health_legacy = json!({
             "ok": true,

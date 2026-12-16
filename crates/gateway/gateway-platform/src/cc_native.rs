@@ -460,8 +460,14 @@ impl CcZeroBillingConfig {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CcNativeBuildOptions {
     /// When true on `TargetChannel::CcNativeCrag` / `CcNativeShm`, emits fixed `2.1.337`
-    /// `system` blocks directly on `payload.system` (used for HTTP mock captures).
+    /// `system` blocks directly on `payload.system` (used for HTTP mock captures and legacy
+    /// CRAG kernels lacking `crag_count_tokens_prompt_spec_v1` on `count_tokens`).
     pub emit_fixed_system_on_crag: bool,
+    /// When true on `TargetChannel::CcNativeCrag` / `CcNativeShm` with `is_count_tokens == true`,
+    /// indicates the target CRAG kernel advertises `crag_count_tokens_prompt_spec_v1` and will
+    /// assemble locked-version `system` blocks from `prompt_spec` + `builtin_task_kind` when
+    /// `payload.system` is omitted (`None`). Default `false` (fail-safe for pre-upgrade kernels).
+    pub crag_count_tokens_prompt_spec_v1: bool,
     /// Optional OAuth Bearer token to include at wire index 1 (`Authorization: Bearer <token>`).
     pub bearer_token: Option<String>,
     /// Optional static date string (`YYYY-MM-DD`).
@@ -638,7 +644,7 @@ impl CcNativeBuilder {
             == Some("updates");
 
         let has_advisor_tool = draft_uses_advisor(draft);
-        let compact_beta = detect_required_compact_beta(draft);
+        let compact_beta = detect_required_compact_beta(draft, !is_crag_native_channel);
         let wants_structured_outputs = draft.params().response_format.is_some()
             || draft.tools().iter().any(|t| t.strict == Some(true));
         let top_level_task_budget = draft
@@ -856,18 +862,21 @@ impl CcNativeBuilder {
 
         // 10. Build `system` (`Option<Vec<Value>>`) strictly according to rebuilt `prompt_mode`:
         // - `Zero` / `Custom`: emit ONLY cleaned non-official `CustomSystem` leading blocks (`None` if empty).
-        // - `Official` / `OfficialFull` on `CcNativeCrag` / `CcNativeShm` (without `emit_fixed_opt`,
-        //   covering BOTH `/v1/messages` AND `/v1/messages/count_tokens`): emit `None` directly so
-        //   CRAG owns locked-version system assembly via `prompt_spec` + `builtin_task_kind`.
-        // - `Official` / `OfficialFull` (with `emit_fixed_opt` / non-CRAG mock HTTP): 4 fixed
-        //   `2.1.337` blocks when `core_prompt || behavior_guidance`, or minimal 2 blocks when
-        //   explicitly opted out via `prompt_sections`.
+        // - `Official` / `OfficialFull` on `CcNativeCrag` / `CcNativeShm`:
+        //   - For `/v1/messages` (without `emit_fixed_opt`): emit `None` directly so CRAG owns
+        //     locked-version system assembly via `prompt_spec` + `builtin_task_kind`.
+        //   - For `/v1/messages/count_tokens`: emit `None` ONLY when the slot advertises
+        //     `crag_count_tokens_prompt_spec_v1` (and `!emit_fixed_opt`); legacy pre-upgrade CRAG
+        //     kernels without that capability receive fixed `system` blocks so they never undercount.
+        let delegate_system_to_crag = is_crag_native_channel
+            && !emit_fixed_opt
+            && (!is_count_tokens || opts.crag_count_tokens_prompt_spec_v1);
         let mut system_blocks = match prompt_mode {
             CcPromptMode::Zero | CcPromptMode::Custom => {
                 build_custom_or_zero_system_blocks(draft, default_ttl)
             }
             CcPromptMode::Official | CcPromptMode::OfficialFull => {
-                if is_crag_native_channel && !emit_fixed_opt {
+                if delegate_system_to_crag {
                     None
                 } else {
                     let preset_name = match prompt_mode {
@@ -1360,21 +1369,26 @@ fn draft_uses_advisor(draft: &AttemptDraft) -> bool {
     })
 }
 
-fn detect_required_compact_beta(draft: &AttemptDraft) -> Option<&'static str> {
+fn detect_required_compact_beta(
+    draft: &AttemptDraft,
+    allow_inbound_beta_override: bool,
+) -> Option<&'static str> {
     let mut wants_20260112 = false;
-    if let Some(betas) = draft
-        .passthrough()
-        .extra_fields
-        .get("inbound_anthropic_betas")
-        .and_then(Value::as_array)
-    {
-        for b in betas {
-            if let Some(s) = b.as_str().map(str::trim) {
-                if s.eq_ignore_ascii_case(BETA_COMPACT_20260904) {
-                    return Some(BETA_COMPACT_20260904);
-                }
-                if s.eq_ignore_ascii_case(BETA_COMPACT_20260112) {
-                    wants_20260112 = true;
+    if allow_inbound_beta_override {
+        if let Some(betas) = draft
+            .passthrough()
+            .extra_fields
+            .get("inbound_anthropic_betas")
+            .and_then(Value::as_array)
+        {
+            for b in betas {
+                if let Some(s) = b.as_str().map(str::trim) {
+                    if s.eq_ignore_ascii_case(BETA_COMPACT_20260904) {
+                        return Some(BETA_COMPACT_20260904);
+                    }
+                    if s.eq_ignore_ascii_case(BETA_COMPACT_20260112) {
+                        wants_20260112 = true;
+                    }
                 }
             }
         }
@@ -4801,7 +4815,14 @@ pub(crate) fn has_assistant_without_signed_thinking_in_open_loop(
                     ..
                 } if match payload.get("type").and_then(Value::as_str) {
                     Some("compaction") => ctx.sticky_rejected_betas.is_empty()
-                        || detect_required_compact_beta(draft).is_some_and(|beta| {
+                        || detect_required_compact_beta(
+                            draft,
+                            !matches!(
+                                ctx.channel,
+                                TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                            ),
+                        )
+                        .is_some_and(|beta| {
                             !ctx.sticky_rejected_betas.iter().any(|rejected| {
                                 rejected.trim().eq_ignore_ascii_case(beta)
                             })
@@ -13165,10 +13186,14 @@ mod tests {
             assert!(out_p.payload.system.is_some());
         }
 
-        // 4. Delegated CRAG `count_tokens`: omits hardcoded 2.1.337 `payload.system` under
-        //    `Official`/`OfficialFull`, relocates custom rules into `<system-reminder>`, attaches
-        //    `prompt_spec` + `builtin_task_kind`, while `Zero`/`Custom` keeps cleaned `system` and
-        //    `emit_fixed_system_on_crag: true` (mock HTTP) still emits 4 fixed blocks!
+        // 4. Delegated CRAG `count_tokens` gated on `crag_count_tokens_prompt_spec_v1`:
+        //    - When `crag_count_tokens_prompt_spec_v1 == true`: omits hardcoded 2.1.337
+        //      `payload.system` under `Official`/`OfficialFull`, relocates custom rules into
+        //      `<system-reminder>`, and attaches `prompt_spec` + `builtin_task_kind`.
+        //    - When `crag_count_tokens_prompt_spec_v1 == false` (legacy pre-upgrade CRAG): keeps
+        //      4 fixed `payload.system` blocks so old kernels never undercount `system`.
+        //    - `Zero`/`Custom` keeps cleaned `system`, and `emit_fixed_system_on_crag: true`
+        //      forces 4 fixed blocks even when the capability flag is set.
         let ct_raw = serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-6",
             "system": [
@@ -13183,10 +13208,28 @@ mod tests {
             .unwrap();
         let ct_draft = AttemptDraft::from_shared(Arc::new(ct_parsed));
 
-        let ct_official = CcNativeBuilder.fill(&ct_draft, &crag_ctx).unwrap();
+        // 4a. Legacy pre-upgrade CRAG (default `crag_count_tokens_prompt_spec_v1: false`) keeps 4 fixed system blocks.
+        let ct_legacy = CcNativeBuilder.fill(&ct_draft, &crag_ctx).unwrap();
+        assert_eq!(
+            ct_legacy.payload.system.as_ref().unwrap().len(),
+            4,
+            "legacy CRAG without crag_count_tokens_prompt_spec_v1 must keep fixed system blocks on count_tokens"
+        );
+
+        // 4b. Upgraded CRAG (`crag_count_tokens_prompt_spec_v1: true`) delegates system assembly to CRAG.
+        let ct_official = CcNativeBuilder
+            .fill_with_options(
+                &ct_draft,
+                &crag_ctx,
+                &CcNativeBuildOptions {
+                    crag_count_tokens_prompt_spec_v1: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         assert!(
             ct_official.payload.system.is_none(),
-            "CRAG count_tokens under OfficialFull must delegate system assembly to CRAG"
+            "CRAG count_tokens with crag_count_tokens_prompt_spec_v1 under OfficialFull must delegate system assembly"
         );
         let ct_msg0 = serde_json::to_string(&ct_official.payload.messages[0]).unwrap();
         assert!(ct_msg0.contains("Custom count_tokens instructions."));
@@ -13198,7 +13241,16 @@ mod tests {
 
         let mut ct_zero_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-ct-zero");
         ct_zero_ctx.persona_preset = Some(CompactString::const_new("zero"));
-        let ct_zero = CcNativeBuilder.fill(&ct_draft, &ct_zero_ctx).unwrap();
+        let ct_zero = CcNativeBuilder
+            .fill_with_options(
+                &ct_draft,
+                &ct_zero_ctx,
+                &CcNativeBuildOptions {
+                    crag_count_tokens_prompt_spec_v1: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         let ct_zero_sys = ct_zero.payload.system.as_ref().unwrap();
         assert_eq!(ct_zero_sys.len(), 1);
         assert_eq!(ct_zero_sys[0]["text"], "Custom count_tokens instructions.");
@@ -13209,10 +13261,47 @@ mod tests {
                 &crag_ctx,
                 &CcNativeBuildOptions {
                     emit_fixed_system_on_crag: true,
+                    crag_count_tokens_prompt_spec_v1: true,
                     ..Default::default()
                 },
             )
             .unwrap();
         assert_eq!(ct_mock_fixed.payload.system.as_ref().unwrap().len(), 4);
+
+        // 5. Caller `inbound_anthropic_betas` MUST NOT inject `compact-2026-09-04` or
+        //    `compact-2026-01-12` on CRAG/SHM without matching `context_management.edits`!
+        let mut compact_beta_spoof = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-5-5",
+            true,
+        ));
+        compact_beta_spoof
+            .items
+            .push(FlatItem::user_text(0, "normal turn without compaction"));
+        compact_beta_spoof.passthrough.extra_fields.insert(
+            "inbound_anthropic_betas".to_owned(),
+            json!([BETA_COMPACT_20260904, BETA_COMPACT_20260112]),
+        );
+        compact_beta_spoof.after_parse();
+        let out_no_compact = CcNativeBuilder
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(compact_beta_spoof)),
+                &crag_ctx,
+            )
+            .unwrap();
+        let no_compact_betas = out_no_compact
+            .headers
+            .get("anthropic-beta")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(
+            !no_compact_betas.contains(BETA_COMPACT_20260904),
+            "caller compact-2026-09-04 beta override must be ignored on CRAG: {no_compact_betas}"
+        );
+        assert!(
+            !no_compact_betas.contains(BETA_COMPACT_20260112),
+            "caller compact-2026-01-12 beta override must be ignored on CRAG: {no_compact_betas}"
+        );
     }
 }

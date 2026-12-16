@@ -100,11 +100,10 @@ pattern!(
 pattern!(UA_LOCAL_AGENT, r"[ (,]local-agent[,)]");
 // /[ (,]agent-sdk\/\d+\.\d+\.\d+(?=[,)])/
 pattern!(UA_AGENT_SDK, r"[ (,]agent-sdk/[0-9]+\.[0-9]+\.[0-9]+[,)]");
-// Python Agent SDK UA markers (`sdk-py` entrypoint or python agent-sdk tag)
-pattern!(UA_SDK_PY, r"[ (,](?i-u:sdk-py)[,)]");
+// Python Agent SDK UA (`ua_entrypoint == "sdk-py"`, aligned with gateway-proto `STRICT_CLAUDE_CLI_UA_RE`)
 pattern!(
-    UA_AGENT_SDK_PY,
-    r"[ (,](?i-u:agent-sdk)[^,)]*(?i-u:python)[^,)]*[,)]"
+    UA_SDK_PY,
+    r"^(?i-u:claude-cli)/[0-9]+\.[0-9]+\.[0-9]+ \((?i-u:external), (?i-u:sdk-py)(?:,[{WSNL}]*(?i-u:agent-sdk(?:-python)?|client-app|workload)/[^{WS},)]+)*\)$"
 );
 // /^\d+\.\d+\.\d+$/
 pattern!(SEMVER, r"^[0-9]+\.[0-9]+\.[0-9]+$");

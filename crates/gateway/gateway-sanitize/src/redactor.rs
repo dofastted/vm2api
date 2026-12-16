@@ -1216,7 +1216,11 @@ impl SseRedactionRestorer {
         // or `my-repo-dead` restore intact on 1-byte chunk splits).
         let max_vp_hold = id_map.max_virtual_path_hold_bytes();
         if max_vp_hold > 0 {
-            match find_trailing_incomplete_virtual_path_start(buf, id_map, max_vp_hold) {
+            let vp_hold = find_trailing_incomplete_virtual_path_start(buf, id_map, max_vp_hold)
+                .into_iter()
+                .chain(id_map.find_trailing_unterminated_cross_os_virtual_path(buf, is_json_args))
+                .min();
+            match vp_hold {
                 Some(pos) if pos > 0 => {
                     let head = if is_json_args {
                         id_map.restore_virtual_paths_in_json(&buf[..pos])
@@ -1262,6 +1266,7 @@ impl SseRedactionRestorer {
                 id_map,
                 max_vp_hold,
             ));
+            merge_hold(id_map.find_trailing_unterminated_cross_os_virtual_path(buf, is_json_args));
         }
         if id_map.has_git_shas() {
             merge_hold(find_trailing_candidate_git_sha_start(buf, id_map));
