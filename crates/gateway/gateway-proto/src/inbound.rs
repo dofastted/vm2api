@@ -3744,26 +3744,27 @@ pub fn is_fixed_official_mode(
 }
 
 /// Evaluate all inbound dual-gate checks (`blockedClientFor`, Claude Desktop probe,
-/// `claude_code_only`, `verifyOfficialClaudeCode`, `strictPassthrough`) with optional
-/// slot/pool context for `#3057` fixed-official mode suppression.
-pub fn evaluate_inbound_gates_with_context(
+/// `claude_code_only`, `verifyOfficialClaudeCode`, `strictPassthrough`) from borrowed
+/// request parts without requiring a cloned/re-parsed `AnthropicInboundRequest`.
+pub fn evaluate_inbound_gates_from_parts(
     headers: &HeaderMap,
-    req: &AnthropicInboundRequest,
+    raw_body_bytes: &[u8],
+    body_json: &Value,
     routing: &Value,
     count_tokens: bool,
-    fixed_ctx: &FixedOfficialContext<'_>,
+    fixed_ctx: Option<FixedOfficialContext<'_>>,
 ) -> InboundGateOutcome {
-    if let Some(blocked) = blocked_client_for(&req.body_json, routing) {
+    if let Some(blocked) = blocked_client_for(body_json, routing) {
         return InboundGateOutcome::BlockedClient(blocked);
     }
-    if !count_tokens && is_claude_desktop_connection_probe(headers, &req.body_json) {
+    if !count_tokens && is_claude_desktop_connection_probe(headers, body_json) {
         return InboundGateOutcome::ClaudeDesktopProbe;
     }
     let verdict = verify_official_claude_code_detailed(
         headers,
-        &req.body_json,
+        body_json,
         OfficialCcVerifyOptions {
-            raw_body_bytes: Some(&req.raw_body_bytes),
+            raw_body_bytes: Some(raw_body_bytes),
             routing: Some(routing),
             detect_proxied_official_cc: None,
             count_tokens,
@@ -3773,8 +3774,9 @@ pub fn evaluate_inbound_gates_with_context(
     if claude_code_only_from_routing(routing) && !verdict.official {
         return InboundGateOutcome::ClaudeCodeOnlyRejected { verdict };
     }
+    let fixed_ctx = fixed_ctx.unwrap_or_default();
     let fixed_official =
-        is_fixed_official_mode(routing, fixed_ctx, Some(&req.body_json), Some(&verdict));
+        is_fixed_official_mode(routing, &fixed_ctx, Some(body_json), Some(&verdict));
     let official_passthrough = !fixed_official
         && verdict.allow_passthrough
         && official_cc_passthrough_from_routing(routing);
@@ -3785,6 +3787,26 @@ pub fn evaluate_inbound_gates_with_context(
         official_passthrough,
         strict_passthrough,
     }
+}
+
+/// Evaluate all inbound dual-gate checks (`blockedClientFor`, Claude Desktop probe,
+/// `claude_code_only`, `verifyOfficialClaudeCode`, `strictPassthrough`) with optional
+/// slot/pool context for `#3057` fixed-official mode suppression.
+pub fn evaluate_inbound_gates_with_context(
+    headers: &HeaderMap,
+    req: &AnthropicInboundRequest,
+    routing: &Value,
+    count_tokens: bool,
+    fixed_ctx: &FixedOfficialContext<'_>,
+) -> InboundGateOutcome {
+    evaluate_inbound_gates_from_parts(
+        headers,
+        &req.raw_body_bytes,
+        &req.body_json,
+        routing,
+        count_tokens,
+        Some(*fixed_ctx),
+    )
 }
 
 /// Evaluate all inbound dual-gate checks (`blockedClientFor`, Claude Desktop probe,

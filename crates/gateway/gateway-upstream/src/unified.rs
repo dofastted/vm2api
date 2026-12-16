@@ -122,11 +122,11 @@ use gateway_proto::{
     SseProcessorConfig, SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome,
     blocked_client_for, calibrate_upstream_count_tokens, claude_code_only_from_routing,
     compute_policy_digest, compute_segment_digest, estimate_calibrated_flat_input_tokens,
-    evaluate_inbound_gates, evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place,
-    is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
-    is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
-    mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
-    parse_anthropic_inbound, resolve_outbound_session_id,
+    evaluate_inbound_gates_from_parts, evaluate_raw_sse_fast_path_parity,
+    hide_persona_usage_in_place, is_count_tokens_enabled as proto_is_count_tokens_enabled,
+    is_official_auxiliary_request, is_session_side_call, is_valid_previous_response_id,
+    mask_persona_response_message_in_place, mask_persona_response_text, materialize_cached_segment,
+    outbound_session_mode_from_routing, resolve_outbound_session_id,
     resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
@@ -2694,24 +2694,28 @@ impl AnthropicPromptRisk {
     }
 }
 
-fn estimate_anthropic_large_cold(raw_body: &[u8], routing_raw: &Value) -> AnthropicPromptRisk {
+fn estimate_anthropic_large_cold(
+    raw_len: usize,
+    body_json: Option<&Value>,
+    routing_raw: &Value,
+) -> AnthropicPromptRisk {
     let threshold = routing_raw
         .get("quota")
         .and_then(|q| q.get("large_cold_uncached_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(100_000);
     let fallback = AnthropicPromptRisk {
-        full: raw_body.len() as u64 / 4,
-        initial: raw_body.len() as u64 / 4,
+        full: raw_len as u64 / 4,
+        initial: raw_len as u64 / 4,
         threshold,
     };
-    if raw_body.len() < 32_000 {
+    if raw_len < 32_000 {
         return AnthropicPromptRisk {
             threshold: 0,
             ..fallback
         };
     }
-    let Ok(val) = serde_json::from_slice::<Value>(raw_body) else {
+    let Some(val) = body_json else {
         return fallback;
     };
     // Only an explicit block breakpoint in the historical prefix is a hint.
@@ -4694,7 +4698,7 @@ fn apply_terminal_upstream_error_relay(
 /// `max_subagents_per_session` accounting in `scheduler-core`.
 fn extract_inbound_parent_session_id(
     headers: &HeaderMap,
-    raw_body: &[u8],
+    inbound_body_json: &Value,
 ) -> Option<CompactString> {
     for hdr in [
         "x-claude-code-parent-session-id",
@@ -4710,10 +4714,13 @@ fn extract_inbound_parent_session_id(
             return Some(CompactString::from(val));
         }
     }
-    let val = serde_json::from_slice::<Value>(raw_body).ok()?;
-    let from_body = val
+    let from_body = inbound_body_json
         .get("parent_session_id")
-        .or_else(|| val.get("metadata").and_then(|m| m.get("parent_session_id")))
+        .or_else(|| {
+            inbound_body_json
+                .get("metadata")
+                .and_then(|m| m.get("parent_session_id"))
+        })
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -6970,9 +6977,16 @@ impl FailoverRunner {
                     .then_some(true);
             let mut device_for_probe = effective_device_id.clone();
             if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages {
-                if let Ok(inbound) = parse_anthropic_inbound(ctx.raw_body.clone()) {
+                if let Some(raw_json) = parsed_inbound.raw_json().filter(|v| v.is_object()) {
                     if let InboundGateOutcome::Allowed { verdict, .. } =
-                        evaluate_inbound_gates(&ctx.headers, &inbound, &routing_snap.raw, false)
+                        evaluate_inbound_gates_from_parts(
+                            &ctx.headers,
+                            ctx.raw_body.as_ref(),
+                            raw_json,
+                            &routing_snap.raw,
+                            false,
+                            None,
+                        )
                     {
                         if device_for_probe.is_none() {
                             if let Some(ref uid) = verdict.user_id {
@@ -7036,12 +7050,13 @@ impl FailoverRunner {
         ) && !panel_diagnostics
         {
             let is_count = ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
-            if let Ok(inbound) = parse_anthropic_inbound(ctx.raw_body.clone()) {
+            if let Some(raw_json) = parsed_inbound.raw_json().filter(|v| v.is_object()) {
+                let raw_model = raw_json.get("model").and_then(Value::as_str).unwrap_or("");
                 let vm2_admission =
                     self.pre_dispatch()
                         .evaluate_claude_admission(&ClaudeAdmissionCheck {
                             headers: &ctx.headers,
-                            body: &inbound.body_json,
+                            body: raw_json,
                             raw_body: ctx.raw_body.as_ref(),
                             method: ctx.method.as_str(),
                             path: ctx.path.as_str(),
@@ -7065,7 +7080,7 @@ impl FailoverRunner {
                             log_cfg,
                             effective_device_id.as_deref(),
                             started_at,
-                            &inbound.body_json,
+                            raw_json,
                             &rendered,
                             UsageLogRow {
                                 final_state: Some("desktop-connection-probe".to_owned()),
@@ -7097,7 +7112,7 @@ impl FailoverRunner {
                             log_cfg,
                             effective_device_id.as_deref(),
                             started_at,
-                            &inbound.body_json,
+                            raw_json,
                             &rendered,
                             UsageLogRow {
                                 final_state: Some(final_state.to_owned()),
@@ -7123,11 +7138,13 @@ impl FailoverRunner {
                         // Authoritative admission already passed (including per-pool overrides,
                         // Sub2 HMAC relay, and OMP). Inspect legacy classifier only for Desktop
                         // probe ack (when policy is off) and OfficialCC tier / device metadata.
-                        match evaluate_inbound_gates(
+                        match evaluate_inbound_gates_from_parts(
                             &ctx.headers,
-                            &inbound,
+                            ctx.raw_body.as_ref(),
+                            raw_json,
                             &routing_snap.raw,
                             is_count,
+                            None,
                         ) {
                             InboundGateOutcome::ClaudeDesktopProbe
                                 if model_family == ModelFamily::Claude =>
@@ -7137,7 +7154,7 @@ impl FailoverRunner {
                                         "id": format!("msg_probe_{}", ctx.request_id),
                                         "type": "message",
                                         "role": "assistant",
-                                        "model": inbound.model.as_str(),
+                                        "model": raw_model,
                                         "content": [{ "type": "text", "text": "OK" }],
                                         "stop_reason": "end_turn",
                                         "stop_sequence": null,
@@ -7152,7 +7169,7 @@ impl FailoverRunner {
                                     log_cfg,
                                     effective_device_id.as_deref(),
                                     started_at,
-                                    &inbound.body_json,
+                                    raw_json,
                                     &rendered,
                                     UsageLogRow {
                                         final_state: Some("desktop-connection-probe".to_owned()),
@@ -7194,11 +7211,13 @@ impl FailoverRunner {
                         }
                     }
                     ClaudeAdmissionOutcome::NotApplicable => {
-                        match evaluate_inbound_gates(
+                        match evaluate_inbound_gates_from_parts(
                             &ctx.headers,
-                            &inbound,
+                            ctx.raw_body.as_ref(),
+                            raw_json,
                             &routing_snap.raw,
                             is_count,
+                            None,
                         ) {
                             InboundGateOutcome::BlockedClient(blocked) => {
                                 let body = Bytes::from(
@@ -7220,7 +7239,7 @@ impl FailoverRunner {
                                     log_cfg,
                                     effective_device_id.as_deref(),
                                     started_at,
-                                    &inbound.body_json,
+                                    raw_json,
                                     &rendered,
                                     UsageLogRow {
                                         final_state: Some("client_blocked".to_owned()),
@@ -7242,7 +7261,7 @@ impl FailoverRunner {
                                         "id": format!("msg_probe_{}", ctx.request_id),
                                         "type": "message",
                                         "role": "assistant",
-                                        "model": inbound.model.as_str(),
+                                        "model": raw_model,
                                         "content": [{ "type": "text", "text": "OK" }],
                                         "stop_reason": "end_turn",
                                         "stop_sequence": null,
@@ -7257,7 +7276,7 @@ impl FailoverRunner {
                                     log_cfg,
                                     effective_device_id.as_deref(),
                                     started_at,
-                                    &inbound.body_json,
+                                    raw_json,
                                     &rendered,
                                     UsageLogRow {
                                         final_state: Some("desktop-connection-probe".to_owned()),
@@ -7291,7 +7310,7 @@ impl FailoverRunner {
                                     log_cfg,
                                     effective_device_id.as_deref(),
                                     started_at,
-                                    &inbound.body_json,
+                                    raw_json,
                                     &rendered,
                                     UsageLogRow {
                                         final_state: Some("claude_code_only".to_owned()),
@@ -7497,7 +7516,7 @@ impl FailoverRunner {
         let inbound_body_json_arc = get_raw_body_json();
         let inbound_body_json: &Value = inbound_body_json_arc.as_deref().unwrap_or(&Value::Null);
         let inbound_parent_session_id =
-            extract_inbound_parent_session_id(&ctx.headers, &ctx.raw_body);
+            extract_inbound_parent_session_id(&ctx.headers, inbound_body_json);
         let is_anthropic_count_tokens =
             ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
         let sched_identity = resolve_unified_scheduler_identity(
@@ -8011,9 +8030,14 @@ impl FailoverRunner {
 
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
         let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
-        let anthropic_prompt_risk = (model_family == ModelFamily::Claude
-            && !is_anthropic_count_tokens)
-            .then(|| estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw));
+        let anthropic_prompt_risk =
+            (model_family == ModelFamily::Claude && !is_anthropic_count_tokens).then(|| {
+                estimate_anthropic_large_cold(
+                    ctx.raw_body.len(),
+                    parsed_inbound.raw_json(),
+                    &routing_snap.raw,
+                )
+            });
         let quota_turn = anthropic_prompt_risk.and_then(|risk| {
             if ctx.endpoint_kind != InboundEndpointKind::AnthropicMessages
                 || !has_stable_scheduler_session
@@ -12492,12 +12516,7 @@ impl FailoverRunner {
                             Some(&routing_snap.raw),
                             Some(15_000),
                         );
-                        let keepalive_protocol = match inbound_proto {
-                            WireProtocol::Anthropic => "anthropic.messages",
-                            WireProtocol::OpenAiResponses => "openai.responses",
-                            WireProtocol::Gemini => "google.gemini",
-                            _ => "openai.chat.completions",
-                        };
+                        let keepalive_protocol = ctx.endpoint_kind.log_protocol();
                         let keepalive_ua = ctx
                             .headers
                             .get("user-agent")
@@ -14386,7 +14405,7 @@ impl FailoverRunner {
                     let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                         body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                         body_source: Some("gateway"),
-                        headers: Some(header_map_to_btree(&outbound.headers)),
+                        headers: Some(flatten_headers_lowercase(&outbound.headers)),
                         cli_final_headers: None,
                     });
                     let attempt_meta = DispatchedAttemptMeta {
@@ -14488,7 +14507,7 @@ impl FailoverRunner {
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                     body_source: Some("gateway"),
-                    headers: Some(header_map_to_btree(&outbound.headers)),
+                    headers: Some(flatten_headers_lowercase(&outbound.headers)),
                     cli_final_headers: None,
                 });
                 let attempt_meta = DispatchedAttemptMeta {
@@ -14794,7 +14813,7 @@ impl FailoverRunner {
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&outbound.payload).ok(),
                     body_source: Some("gateway"),
-                    headers: Some(header_map_to_btree(&outbound.headers)),
+                    headers: Some(flatten_headers_lowercase(&outbound.headers)),
                     cli_final_headers: None,
                 });
                 let response = self
@@ -14931,7 +14950,7 @@ impl FailoverRunner {
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&outbound.payload).ok(),
                     body_source: Some("gateway"),
-                    headers: Some(header_map_to_btree(&outbound.headers)),
+                    headers: Some(flatten_headers_lowercase(&outbound.headers)),
                     cli_final_headers: None,
                 });
                 let resp = gap_client
@@ -15048,7 +15067,7 @@ impl FailoverRunner {
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                             body_source: Some("gateway"),
-                            headers: Some(header_map_to_btree(&outbound.headers)),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
                         let attempt_meta = DispatchedAttemptMeta {
@@ -15120,7 +15139,7 @@ impl FailoverRunner {
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                             body_source: Some("gateway"),
-                            headers: Some(header_map_to_btree(&outbound.headers)),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
                         let attempt_meta = DispatchedAttemptMeta {
@@ -15210,7 +15229,7 @@ impl FailoverRunner {
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                             body_source: Some("gateway"),
-                            headers: Some(header_map_to_btree(&outbound.headers)),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
                         let attempt_meta = DispatchedAttemptMeta {
@@ -15281,7 +15300,7 @@ impl FailoverRunner {
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                             body_source: Some("gateway"),
-                            headers: Some(header_map_to_btree(&outbound.headers)),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
                             cli_final_headers: None,
                         });
                         let attempt_meta = DispatchedAttemptMeta {
@@ -16828,16 +16847,6 @@ fn canonical_logged_usage_account_id(ch: TargetChannel, slot_id: &str, account_i
     }
 }
 
-fn header_map_to_btree(headers: &HeaderMap) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for (k, v) in headers {
-        if let Ok(s) = v.to_str() {
-            out.insert(k.as_str().to_ascii_lowercase(), s.to_owned());
-        }
-    }
-    out
-}
-
 struct DispatchedAttemptMeta {
     upstream_model: String,
     outbound_session_id: Option<String>,
@@ -18189,13 +18198,13 @@ mod tests {
             HeaderValue::from_static("11111111-1111-4111-8111-111111111111"),
         );
         assert_eq!(
-            extract_inbound_parent_session_id(&hdrs, b"{}").as_deref(),
+            extract_inbound_parent_session_id(&hdrs, &json!({})).as_deref(),
             Some("11111111-1111-4111-8111-111111111111")
         );
         assert_eq!(
             extract_inbound_parent_session_id(
                 &HeaderMap::new(),
-                br#"{"metadata":{"parent_session_id":"22222222-2222-4222-8222-222222222222"}}"#,
+                &json!({"metadata": {"parent_session_id": "22222222-2222-4222-8222-222222222222"}}),
             )
             .as_deref(),
             Some("22222222-2222-4222-8222-222222222222")
@@ -18717,19 +18726,22 @@ mod tests {
     fn anthropic_large_cold_estimation() {
         let routing_default = json!({});
         let short = br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#;
+        let short_val: Value = serde_json::from_slice(short).unwrap();
         assert_eq!(
-            estimate_anthropic_large_cold(short, &routing_default).for_attempt(1),
+            estimate_anthropic_large_cold(short.len(), Some(&short_val), &routing_default)
+                .for_attempt(1),
             (false, Some((short.len() as u64) / 4))
         );
 
         let big_text = "a".repeat(360_000);
-        let cold_body = serde_json::to_vec(&json!({
+        let cold_val = json!({
             "model": "claude-sonnet-4-6",
             "messages": [{"role": "user", "content": big_text}]
-        }))
-        .unwrap();
+        });
+        let cold_len = serde_json::to_vec(&cold_val).unwrap().len();
         let (is_cold, est_cold) =
-            estimate_anthropic_large_cold(&cold_body, &routing_default).for_attempt(1);
+            estimate_anthropic_large_cold(cold_len, Some(&cold_val), &routing_default)
+                .for_attempt(1);
         assert!(is_cold);
         assert!(est_cold.unwrap() >= 100_000);
 
@@ -18739,7 +18751,8 @@ mod tests {
             "messages": [{"role": "user", "content": "short follow-up"}]
         });
         let estimate = |body: &Value| {
-            estimate_anthropic_large_cold(&serde_json::to_vec(body).unwrap(), &routing_default)
+            let raw_len = serde_json::to_vec(body).unwrap().len();
+            estimate_anthropic_large_cold(raw_len, Some(body), &routing_default)
         };
         // The first turn writes the prefix; it cannot assume a previous cache read.
         let first = estimate(&body);

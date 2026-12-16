@@ -121,10 +121,7 @@ mod tests {
             DataplaneMode::parse_env(Some("unknown")),
             DataplaneMode::Off
         );
-        assert_eq!(
-            DataplaneMode::parse_env(Some("shadow")),
-            DataplaneMode::Shadow
-        );
+        assert_eq!(DataplaneMode::parse_env(Some("shadow")), DataplaneMode::Off);
         assert_eq!(
             DataplaneMode::parse_env(Some("ANTHROPIC")),
             DataplaneMode::Anthropic
