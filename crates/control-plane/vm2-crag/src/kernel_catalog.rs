@@ -27,9 +27,18 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.16-crag-6.0.27",
+        label: Some(
+            "6.0.27（推荐）修复 # Environment 型号句带点版本号截断（#4153）与 count_tokens 剥离 tool-provenance beta（#4056，crag#108），密钥零轮换",
+        ),
+        size: 204074693,
+        manifest_sha256: "23adada8ffff388fad10cd059a808a1741311cf7d9867b5714916566c3bd7a0f",
+        sha256: "90c95ad027778b19fd44a222540e13731cbb7feba5c6ecd6d92f755cca9f8e0f",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.16-crag-6.0.26",
         label: Some(
-            "6.0.26（推荐）支持入站真实工作目录（pwd）透传到 # Environment，无 pwd 时回退 KVM 实际路径（crag#106，联动 #4327），密钥零轮换",
+            "6.0.26 支持入站真实工作目录（pwd）透传到 # Environment，无 pwd 时回退 KVM 实际路径（crag#106，联动 #4327），密钥零轮换",
         ),
         size: 204072927,
         manifest_sha256: "dbb70a2ea576db44ba8c9bde233ed8e69a112966c1af0b8ab377fa1fcc1b953a",
