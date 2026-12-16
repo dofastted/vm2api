@@ -4053,10 +4053,11 @@ fn gemini_valid_signature<'a>(
 fn wrap_gemini_function_response_object(output_text: &str, is_error: bool) -> Value {
     let trimmed = output_text.trim();
     if !trimmed.is_empty() && trimmed.starts_with('{') {
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            if val.is_object() {
-                return val;
+        if let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(trimmed) {
+            if is_error && !obj.contains_key("error") {
+                obj.insert("is_error".to_owned(), Value::Bool(true));
             }
+            return Value::Object(obj);
         }
     }
     if is_error {
@@ -4625,6 +4626,135 @@ mod tests {
         assert_eq!(msgs_mixed[2]["role"], "tool");
         assert_eq!(msgs_mixed[3]["role"], "user");
         assert_eq!(msgs_mixed[3]["content"], "Now list subdirectories.");
+    }
+
+    #[test]
+    fn gemini_direct_tool_error_keeps_json_fields() {
+        let text = r#"{"code":7,"detail":{"reason":"failed"}}"#;
+        assert_eq!(
+            wrap_gemini_function_response_object(text, true),
+            json!({"code":7,"detail":{"reason":"failed"},"is_error":true})
+        );
+        assert_eq!(
+            wrap_gemini_function_response_object(text, false),
+            json!({"code":7,"detail":{"reason":"failed"}})
+        );
+        let error = json!({"error":{"code":7},"value":0});
+        assert_eq!(
+            wrap_gemini_function_response_object(&error.to_string(), true),
+            error
+        );
+    }
+
+    #[test]
+    fn openai_api_direct_responses_chat_directives_follow_wire_order() {
+        use gateway_proto::wire::{InboundParser, openai_chat::OpenAiChatWireParser};
+
+        let raw = serde_json::to_vec(&json!({"model":"gpt-5.4", "messages":[
+            {"role":"developer","content":"A"},
+            {"role":"system","content":"B"},
+            {"role":"developer","content":"C"},
+            {"role":"user","content":"start"},
+            {"role":"assistant","content":"ready"},
+            {"role":"system","content":"D"},
+            {"role":"user","content":"go"}
+        ]}))
+        .unwrap();
+        let mut req = OpenAiChatWireParser.parse(&raw, &HeaderMap::new()).unwrap();
+        req.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+            "ep",
+        );
+        let out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
+            .with_instructions_kept(crate::codex_oauth::should_keep_responses_instructions(
+                &draft,
+            ))
+            .fill(&draft, &ctx)
+            .unwrap();
+        let body = serde_json::to_value(out.payload).unwrap();
+        assert_eq!(body["instructions"], "A\n\nB\n\nC");
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[1]["role"], "assistant");
+        assert_eq!(input[2]["role"], "developer");
+        assert_eq!(input[2]["content"][0]["text"], "D");
+        assert_eq!(input[3]["content"][0]["text"], "go");
+    }
+
+    #[test]
+    fn openai_api_direct_responses_native_directives_stay_in_input() {
+        use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+
+        for instructions in [Some("top"), None] {
+            let mut body = json!({"model":"gpt-5.4", "store":false, "input":[
+                {"role":"developer","content":"A"},
+                {"role":"system","content":"B"},
+                {"role":"developer","content":"C"},
+                {"role":"user","content":"go"}
+            ]});
+            if let Some(top) = instructions {
+                body["instructions"] = json!(top);
+            }
+            let mut req = OpenAiResponsesWireParser
+                .parse(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+                .unwrap();
+            req.after_parse();
+            let draft = AttemptDraft::from_shared(Arc::new(req));
+            let ctx = SlotContext::new(
+                TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+                "ep",
+            );
+            let out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
+                .with_instructions_kept(crate::codex_oauth::should_keep_responses_instructions(
+                    &draft,
+                ))
+                .fill(&draft, &ctx)
+                .unwrap();
+            let wire = serde_json::to_value(out.payload).unwrap();
+            assert!(wire.get("responses_has_instructions").is_none());
+            assert!(wire.get("instructions_kept").is_none());
+            assert_eq!(wire.get("instructions"), body.get("instructions"));
+            let input = wire["input"].as_array().unwrap();
+            assert_eq!(input.len(), 4);
+            for (item, text) in input.iter().zip(["A", "B", "C", "go"]) {
+                assert_eq!(item["content"][0]["text"], text);
+            }
+        }
+
+        // Multiple consecutive leading `developer` messages without top-level `instructions`
+        // stay separate input items in wire order (`developer A`, `developer B`, `user C`).
+        let multi_dev = json!({"model":"gpt-5.4","store":false,"input":[
+            {"role":"developer","content":"A"},
+            {"role":"developer","content":"B"},
+            {"role":"user","content":"C"}
+        ]});
+        let mut req = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&multi_dev).unwrap(), &HeaderMap::new())
+            .unwrap();
+        req.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::OpenAiResponses),
+            "ep",
+        );
+        let out = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
+            .with_instructions_kept(crate::codex_oauth::should_keep_responses_instructions(
+                &draft,
+            ))
+            .fill(&draft, &ctx)
+            .unwrap();
+        let wire = serde_json::to_value(out.payload).unwrap();
+        assert!(wire.get("instructions").is_none());
+        let input = wire["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[0]["content"][0]["text"], "A");
+        assert_eq!(input[1]["role"], "developer");
+        assert_eq!(input[1]["content"][0]["text"], "B");
+        assert_eq!(input[2]["role"], "user");
+        assert_eq!(input[2]["content"][0]["text"], "C");
     }
 
     #[test]

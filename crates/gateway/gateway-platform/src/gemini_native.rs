@@ -3746,9 +3746,10 @@ impl GeminiUpstreamEventDecoder {
                 .unwrap_or("Gemini upstream stream error")
                 .to_owned();
             let lower_msg = msg.to_ascii_lowercase();
-            let is_ctx_len = lower_msg.contains("token count")
-                || lower_msg.contains("context length")
-                || lower_msg.contains("exceeds the maximum number of tokens");
+            let is_ctx_len = status != 429
+                && (gateway_proto::wire::error_localize::is_context_length_exceeded_message(&msg)
+                    || lower_msg.contains("context length")
+                    || lower_msg.contains("exceeds the maximum number of tokens"));
             self.saw_terminal_error = true;
             self.last_error_json = serde_json::to_string(&chunk).ok();
             out.push(FlatStreamEvent::Error(CanonicalStreamError {
@@ -5544,6 +5545,37 @@ mod tests {
         let env_hdr = out_hdr.transport_envelope.unwrap();
         assert!(env_hdr.get("conversation_id").is_none());
         assert!(env_hdr["body"].get("tools").is_none());
+    }
+
+    #[test]
+    fn gemini_token_quota_and_context_overflow_encode_distinct_chat_errors() {
+        use gateway_proto::wire::{ClientStreamEncoder, openai_chat::OpenAiChatStreamEncoder};
+        for (code, status, message, expected) in [
+            (
+                429,
+                "RESOURCE_EXHAUSTED",
+                "Token count per minute quota exceeded",
+                "rate_limit_error",
+            ),
+            (
+                400,
+                "INVALID_ARGUMENT",
+                "The input token count (9000) exceeds the maximum number of tokens allowed (8000)",
+                "context_length_exceeded",
+            ),
+        ] {
+            let raw = json!({"error": {"code":code,"status":status,"message":message}});
+            let mut events = Vec::new();
+            GeminiUpstreamEventDecoder::default()
+                .decode_chunk(Some("error"), &raw.to_string(), &mut events)
+                .unwrap();
+            let mut buf = bytes::BytesMut::new();
+            OpenAiChatStreamEncoder::new()
+                .encode(events.pop().unwrap(), &mut buf)
+                .unwrap();
+            let wire = std::str::from_utf8(&buf).unwrap();
+            assert!(wire.contains(expected), "{wire}");
+        }
     }
 
     #[test]

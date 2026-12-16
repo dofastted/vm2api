@@ -325,8 +325,12 @@ impl CodexOAuthPayload {
     ///   collapse `developer` messages into top-level `instructions` or hoist `additional_tools`
     ///   into top-level `tools`.
     pub fn is_responses_lite_consistent(&self, inbound_proto: WireProtocol) -> bool {
-        if self.raw_passthrough.is_some() {
-            return true;
+        if let Some(raw) = &self.raw_passthrough {
+            let top_tools_empty = raw
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            return self.instructions.is_none() && top_tools_empty;
         }
         inbound_proto == WireProtocol::OpenAiResponses
             && self.instructions.is_none()
@@ -570,7 +574,7 @@ impl CodexOAuthBuilder {
         if opts.analytics.is_none() {
             opts.analytics = extra.get("analytics").and_then(Value::as_bool);
         }
-        if ctx.slot_switched {
+        if switched_or_purified {
             opts.ws_replay = None;
         } else if opts.ws_replay.is_none() {
             opts.ws_replay = extra.get("ws_replay").cloned();
@@ -645,6 +649,23 @@ impl CodexOAuthBuilder {
             || !draft.id_map.tool_name_restore_map().is_empty()
             || draft.id_map.has_tool_param_rewrites()
             || draft.id_map.has_text_rewrites()
+            || draft
+                .params()
+                .response_format
+                .as_ref()
+                .and_then(crate::enum_response_format_values)
+                .is_some()
+            || draft
+                .passthrough()
+                .extra_fields
+                .contains_key("pool_prompt_text")
+            || draft.directives().iter().any(|d| {
+                d.origin
+                    == DirectiveOrigin::OfficialHarness(OfficialHarnessKind::TopSystemBoilerplate)
+                    && d.text
+                        .trim_start()
+                        .starts_with("x-anthropic-billing-header:")
+            })
         {
             return None;
         }
@@ -677,9 +698,12 @@ impl CodexOAuthBuilder {
         // 2. Strip caller-sensitive, internal control, and Codex-rejected top-level keys.
         obj.retain(|k, _| !is_codex_passthrough_stripped_key(k));
         if let Some(Value::Object(meta_obj)) = obj.get_mut("metadata") {
-            for sub in ["user_id", "device_id", "installation_id"] {
-                meta_obj.remove(sub);
-            }
+            meta_obj.retain(|k, _| {
+                !matches!(
+                    k.trim().to_ascii_lowercase().as_str(),
+                    "user_id" | "device_id" | "installation_id"
+                )
+            });
             if meta_obj.is_empty() {
                 obj.remove("metadata");
             }
@@ -718,6 +742,7 @@ impl CodexOAuthBuilder {
             obj.remove("previous_response_id");
             obj.remove("conversation_id");
             obj.remove("session_id");
+            obj.remove("thread_id");
         }
         if let Some(pck) = draft
             .passthrough()
@@ -727,6 +752,9 @@ impl CodexOAuthBuilder {
             .filter(|s| !s.is_empty())
         {
             obj.insert("prompt_cache_key".to_owned(), Value::String(pck.to_owned()));
+        }
+        if obj.get("client_metadata").is_some_and(|v| !v.is_object()) {
+            obj.remove("client_metadata");
         }
         if let Some(Value::Object(cm_obj)) = obj.get_mut("client_metadata") {
             sanitize_codex_client_metadata_map(cm_obj, switched_or_purified);
@@ -1431,6 +1459,7 @@ pub fn build_codex_kernel_headers_for_slot_with_proto(
         out.remove("x-codex-installation-id");
         out.remove("x-client-request-id");
         out.remove("x-codex-turn-id");
+        out.remove("x-codex-parent-thread-id");
         out.remove("traceparent");
         out.remove("tracestate");
         if let Some(raw_meta) = out.remove("x-codex-turn-metadata") {
@@ -1456,7 +1485,7 @@ pub fn build_codex_kernel_headers_for_slot_with_proto(
     }
 
     let model = payload.model.trim();
-    if !model.is_empty() && !out.contains_key("x-codex-guardian") {
+    if !model.is_empty() && !is_codex_guardian_sampler_headers(&out) {
         let tier = payload
             .service_tier
             .as_deref()
@@ -1689,6 +1718,34 @@ static CODEX_PASSTHROUGH_STRIPPED_KEYS: LazyLock<HashSet<&'static str>> = LazyLo
         "api_key",
         "apikey",
         "authorization",
+        "x-api-key",
+        "x-openai-actor-authorization",
+        "cookie",
+        "cookie2",
+        "chatgpt-account-id",
+        "chatgpt_account_id",
+        "chatgpt-project-id",
+        "chatgpt_project_id",
+        "openai-organization",
+        "openai_organization",
+        "openai-project",
+        "openai_project",
+        "account_id",
+        "accountid",
+        "organization_id",
+        "organizationid",
+        "project_id",
+        "projectid",
+        "user_id",
+        "userid",
+        "device_id",
+        "x-oai-is",
+        "x-oai-is-update",
+        "x-oai-attestation",
+        "x-openai-internal-codex-residency",
+        "x-openai-account-routing-override",
+        "x-codex-installation-id",
+        "x-codex-routing-hint",
         "thread",
         "_kinaccountid",
         // Codex-rejected top-level option keys (`codex-proxy-rs/compat/request.rs`)
@@ -1703,32 +1760,82 @@ static CODEX_PASSTHROUGH_STRIPPED_KEYS: LazyLock<HashSet<&'static str>> = LazyLo
         "max_tokens",
         "temperature",
         "prompt_cache_retention",
-        // Internal gateway / kernel control keys
+        // Internal gateway / kernel control & wire/mod.rs reserved keys
+        "extra_body",
         "gateway_policy",
         "codex_session_mode",
         "session_mode",
         "outbound_session_id",
+        "scheduler_session_id",
         "codex_compatible_tools",
         "instructions_kept",
+        "responses_has_instructions",
+        "responses_input_was_string",
+        "ws_response_create",
+        "ws_replay",
         "account_ref",
         "env_generation",
         "binding_generation",
         "upstream_transport",
         "client_features",
         "analytics",
-        "ws_replay",
         "installation_id",
         "client_environment",
         "telemetry_runtime",
         "user_agent",
         "inbound_headers",
+        "inbound_anthropic_betas",
+        "inbound_builtin_task_kind",
+        "inbound_compaction_trigger",
         "request_id",
+        "pool_id",
+        "api_key_id",
+        "owner_scope",
+        "is_compact",
+        "is_responses_compact_route",
+        "body_is_compact",
+        "is_ephemeral_probe",
+        "pool_prompt_mode",
+        "pool_prompt_text",
+        "system_prompt_mode",
+        "restart_resume",
+        "caller_cwd",
+        "model_map",
+        "endpoint_model_map",
+        "gemini_inbound_policy",
+        "gemini_routing_config",
+        "acp_policy",
+        "acp_spec",
+        "acp_admission_v1",
+        "acp_custom_agent_v1",
+        "custom_agent_profile",
+        "target_protocol_capabilities",
+        "capabilities",
+        "gemini",
+        "max_acp_prompt_text_bytes",
+        "max_acp_system_prompt_append_bytes",
+        "prompt_overflow_policy",
+        "craggemini_persona_preset",
+        "persona_preset",
+        "craggemini_system_placement",
+        "system_placement",
+        "craggemini_custom_agent_profile",
+        "crag_prompt",
+        "crag_persona_preset",
+        "crag_prompt_spec",
+        "crag_prompt_version",
+        "crag_env",
+        "system",
+        "systeminstruction",
+        "system_instruction",
     ])
 });
 
 fn is_codex_passthrough_stripped_key(key: &str) -> bool {
     let lower = key.trim().to_ascii_lowercase();
-    CODEX_PASSTHROUGH_STRIPPED_KEYS.contains(lower.as_str())
+    lower.starts_with("inbound_cc_")
+        || lower.starts_with("inbound_claude_code_")
+        || CODEX_PASSTHROUGH_STRIPPED_KEYS.contains(lower.as_str())
 }
 
 fn is_gateway_marked_gemini_reasoning_item_raw(item: &Value) -> bool {
@@ -3001,8 +3108,9 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
     instructions_kept: bool,
     slot_ctx: Option<&SlotContext>,
 ) -> (Option<String>, Vec<Value>) {
-    let mut leading_sys: Vec<String> = Vec::new();
-    let mut leading_dev: Vec<String> = Vec::new();
+    let mut leading = Vec::new();
+    let mut first_dev = None;
+    let mut has_system = false;
     let mut after_item_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
 
     for dir in draft.directives() {
@@ -3020,43 +3128,50 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
             continue;
         }
         match dir.position {
-            DirectivePos::Leading => match dir.role_hint {
-                DirectiveRole::Developer => leading_dev.push(trimmed.to_owned()),
-                DirectiveRole::System => leading_sys.push(trimmed.to_owned()),
-            },
+            DirectivePos::Leading => {
+                if dir.role_hint == DirectiveRole::Developer {
+                    first_dev.get_or_insert(leading.len());
+                } else {
+                    has_system = true;
+                }
+                leading.push(trimmed.to_owned());
+            }
             DirectivePos::AfterItem(idx) => {
                 after_item_dirs.entry(idx).or_default().push(dir);
             }
         }
     }
 
-    if let Some(enum_values) = draft
+    let enum_prompt = draft
         .params()
         .response_format
         .as_ref()
         .and_then(crate::enum_response_format_values)
-    {
-        leading_sys.push(crate::format_enum_response_directive(&enum_values));
-    }
+        .map(|values| crate::format_enum_response_directive(&values));
 
     let mut input: Vec<Value> = Vec::with_capacity(draft.items().len() + 2);
-    let instructions = if instructions_kept {
-        if !leading_sys.is_empty() && !leading_dev.is_empty() {
-            for dev_text in &leading_dev {
-                input.push(developer_message_item(dev_text));
-            }
-            Some(leading_sys.join("\n\n"))
-        } else {
-            let combined: Vec<String> = leading_sys.into_iter().chain(leading_dev).collect();
-            if !combined.is_empty() {
-                input.push(developer_message_item(&combined.join("\n\n")));
-            }
-            None
+    // Native Responses without `instructions` has no top-level prefix, even when
+    // input starts with a system message. Never hoist a system after a developer.
+    let native_input_only = draft.facts().inbound_proto
+        == gateway_ir::WireProtocol::OpenAiResponses
+        && draft
+            .passthrough()
+            .extra_fields
+            .get("responses_has_instructions")
+            != Some(&Value::Bool(true));
+    let split = first_dev.filter(|_| instructions_kept && (has_system || enum_prompt.is_some()));
+    if let Some(index) = split {
+        let prefix_len = if native_input_only { 0 } else { index };
+        for text in leading.drain(prefix_len..) {
+            input.push(developer_message_item(&text));
         }
-    } else {
-        let combined: Vec<String> = leading_sys.into_iter().chain(leading_dev).collect();
-        (!combined.is_empty()).then(|| combined.join("\n\n"))
-    };
+    } else if instructions_kept {
+        for text in leading.drain(..) {
+            input.push(developer_message_item(&text));
+        }
+    }
+    leading.extend(enum_prompt);
+    let instructions = (!leading.is_empty()).then(|| leading.join("\n\n"));
 
     let items = draft.items();
     let mut custom_call_ids: HashSet<String> = draft
@@ -7203,6 +7318,40 @@ mod tests {
     }
 
     #[test]
+    fn purified_session_clears_replay_from_options_and_extra() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "gpt-5.4".to_owned();
+        req.items.push(FlatItem::user_text(0, "hello"));
+        req.passthrough.previous_response_id = Some("resp_old".into());
+        req.passthrough
+            .extra_fields
+            .insert("ws_replay".into(), json!({"turn":1}));
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        for replay in [None, Some(json!({"turn":2}))] {
+            let builder =
+                CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
+                    options: CodexKernelOptions {
+                        ws_replay: replay.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "slot");
+            for purified in [false, true] {
+                ctx.session_purified = purified;
+                let payload = builder.fill(&draft, &ctx).unwrap().payload;
+                let env = builder.build_kernel_envelope(&draft, &ctx, payload);
+                assert_eq!(env.session.previous_response_id.is_none(), purified);
+                let actual = env.options.and_then(|opts| opts.ws_replay);
+                assert_eq!(
+                    actual,
+                    (!purified).then(|| replay.clone().unwrap_or(json!({"turn":1})))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn codex_kernel_options_runtime_policy_fields_and_empty_omission() {
         let mut req = NormalizedFlatRequest::default();
         req.facts.requested_model = "gpt-5.4".to_owned();
@@ -7317,6 +7466,37 @@ mod tests {
             Some("Only top-level.")
         );
         assert_eq!(solo_out.payload.input[0]["role"], "user");
+
+        // Consecutive leading `developer` messages without top-level `instructions` must remain
+        // separate items in wire order (matching Codex CLI 0.178.0 input shape).
+        let multi_dev_body = json!({
+            "model": "gpt-5.4",
+            "input": [
+                { "type": "message", "role": "developer", "content": "A" },
+                { "type": "message", "role": "developer", "content": "B" },
+                { "type": "message", "role": "user", "content": "C" }
+            ]
+        });
+        let multi_dev_req = OpenAiResponsesWireParser
+            .parse(
+                &serde_json::to_vec(&multi_dev_body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap();
+        let multi_dev_draft = AttemptDraft::from_shared(Arc::new(multi_dev_req));
+        assert!(should_keep_responses_instructions(&multi_dev_draft));
+        let multi_dev_out = CodexOAuthBuilder::new()
+            .with_instructions_kept(should_keep_responses_instructions(&multi_dev_draft))
+            .fill(&multi_dev_draft, &ctx)
+            .unwrap();
+        assert!(multi_dev_out.payload.instructions.is_none());
+        assert_eq!(multi_dev_out.payload.input.len(), 3);
+        assert_eq!(multi_dev_out.payload.input[0]["role"], "developer");
+        assert_eq!(multi_dev_out.payload.input[0]["content"][0]["text"], "A");
+        assert_eq!(multi_dev_out.payload.input[1]["role"], "developer");
+        assert_eq!(multi_dev_out.payload.input[1]["content"][0]["text"], "B");
+        assert_eq!(multi_dev_out.payload.input[2]["role"], "user");
+        assert_eq!(multi_dev_out.payload.input[2]["content"][0]["text"], "C");
     }
 
     #[test]
@@ -7744,5 +7924,89 @@ mod tests {
         assert_eq!(input[2]["tools"][0]["type"], "web_search");
         assert_eq!(input[3]["type"], "compaction_trigger");
         assert_eq!(body["tools"], json!([]));
+    }
+
+    #[test]
+    fn native_passthrough_strips_reserved_internal_and_spoof_keys_from_raw_body() {
+        use gateway_proto::wire::InboundParser as _;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let raw = json!({
+            "model": "gpt-6.3-astra",
+            "instructions": "Keep me",
+            "tools": [{"type": "function", "name": "ping", "parameters": {"type": "object"}}],
+            "responses_has_instructions": false,
+            "responses_input_was_string": true,
+            "ws_response_create": true,
+            "instructions_kept": true,
+            "ws_replay": {"turn": 9},
+            "extra_body": {"foo": "bar"},
+            "pool_prompt_mode": "zero",
+            "inbound_cc_is_subagent": true,
+            "chatgpt-account-id": "spoof-acct",
+            "x-codex-installation-id": "spoof-install",
+            "thread_id": "th_old",
+            "client_metadata": {
+                "ws_request_header_x_codex_installation_id": "spoof-ws-install",
+                "ws_request_header_authorization": "Bearer spoof",
+                "x-openai-subagent": "review"
+            },
+            "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+        });
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-openai-internal-codex-responses-lite",
+            "true".parse().unwrap(),
+        );
+        hdrs.insert("x-codex-parent-thread-id", "parent-old".parse().unwrap());
+        let req = OpenAiResponsesWireParser
+            .parse_normalized(&serde_json::to_vec(&raw).unwrap(), &hdrs)
+            .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "vm-sec");
+        ctx.slot_switched = true;
+
+        let out = CodexOAuthBuilder::new()
+            .with_envelope_config(CodexKernelEnvelopeConfig {
+                inbound_headers: hdrs,
+                raw_inbound_body: Some(raw),
+                options: CodexKernelOptions {
+                    installation_id: Some("aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_owned()),
+                    client_features: Some(true),
+                    ..CodexKernelOptions::default()
+                },
+                ..CodexKernelEnvelopeConfig::default()
+            })
+            .fill(&draft, &ctx)
+            .unwrap();
+
+        let env = out.transport_envelope.unwrap();
+        let body = env["body"].as_object().unwrap();
+        assert_eq!(body.get("instructions"), Some(&json!("Keep me")));
+        for forbidden in [
+            "responses_has_instructions",
+            "responses_input_was_string",
+            "ws_response_create",
+            "instructions_kept",
+            "ws_replay",
+            "extra_body",
+            "pool_prompt_mode",
+            "inbound_cc_is_subagent",
+            "chatgpt-account-id",
+            "x-codex-installation-id",
+            "thread_id",
+        ] {
+            assert!(!body.contains_key(forbidden), "leaked {forbidden}");
+        }
+        let cm = body["client_metadata"].as_object().unwrap();
+        assert!(!cm.contains_key("ws_request_header_x_codex_installation_id"));
+        assert!(!cm.contains_key("ws_request_header_authorization"));
+        assert_eq!(cm.get("x-openai-subagent"), Some(&json!("review")));
+
+        // Contradictory responses-lite header stripped when raw_passthrough carries instructions/tools;
+        // x-codex-parent-thread-id stripped on slot switch.
+        let out_hdrs = env["headers"].as_object().unwrap();
+        assert!(!out_hdrs.contains_key("x-openai-internal-codex-responses-lite"));
+        assert!(!out_hdrs.contains_key("x-codex-parent-thread-id"));
     }
 }

@@ -1,6 +1,6 @@
 //! Calibrated `count_tokens` estimation, mode configuration, and upstream overhead calibration.
 
-use gateway_ir::{FlatBlock, NormalizedFlatRequest};
+use gateway_ir::{FlatBlock, NormalizedFlatRequest, SealedBlob, VendorProto};
 use serde_json::Value;
 
 /// Execution mode for `count_tokens` endpoints.
@@ -98,6 +98,47 @@ pub fn estimate_calibrated_flat_input_tokens(req: &NormalizedFlatRequest, is_gem
         total = total.saturating_add(4);
         let block_tokens = match &it.block {
             FlatBlock::Text { text, .. } => estimate_calibrated_text_tokens(text),
+            FlatBlock::Thinking {
+                text: None,
+                sealed:
+                    Some(SealedBlob::Opaque {
+                        proto: VendorProto::OpenAiResponses,
+                        payload,
+                    }),
+                ..
+            } if matches!(
+                payload.get("type").and_then(Value::as_str),
+                Some(
+                    "apply_patch_call_output"
+                        | "local_shell_call_output"
+                        | "shell_call_output"
+                        | "web_search_call_output"
+                        | "mcp_call_output"
+                        | "video_metadata_call_output"
+                        | "video_read_call_output"
+                        | "tool_search_output"
+                )
+            ) =>
+            {
+                // Only count visible output fields, never serialized media or sealed metadata.
+                let output = &payload["output"];
+                let parts = output
+                    .as_array()
+                    .map_or(std::slice::from_ref(output), Vec::as_slice);
+                parts
+                    .iter()
+                    .map(|part| {
+                        if let Some(text) = part.as_str() {
+                            return estimate_calibrated_text_tokens(text);
+                        }
+                        ["text", "stdout", "stderr"]
+                            .iter()
+                            .filter_map(|key| part.get(*key).and_then(Value::as_str))
+                            .map(estimate_calibrated_text_tokens)
+                            .sum::<u64>()
+                    })
+                    .sum()
+            }
             FlatBlock::Thinking { text, .. } => {
                 text.as_deref().map_or(0, estimate_calibrated_text_tokens)
             }
@@ -163,6 +204,31 @@ pub fn calibrate_upstream_count_tokens(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn responses_opaque_output_counts_visible_text_only() {
+        use crate::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+        let count = |item: Value| {
+            let raw = serde_json::to_vec(&json!({"model":"gpt-5.4","input":[item]})).unwrap();
+            let mut req = OpenAiResponsesWireParser
+                .parse(&raw, &http::HeaderMap::new())
+                .unwrap();
+            req.after_parse();
+            estimate_calibrated_flat_input_tokens(&req, false)
+        };
+        let patch =
+            |n| json!({"type":"apply_patch_call_output","call_id":"ap","output":"x".repeat(n)});
+        assert_eq!(
+            count(patch(10000)) - count(patch(1)),
+            estimate_calibrated_text_tokens(&"x".repeat(10000)) - 1
+        );
+        let shell = |n| json!({"type":"shell_call_output","call_id":"sh","output":[{"stdout":"a".repeat(n),"stderr":"b".repeat(n)}]});
+        assert!(count(shell(10000)) > count(shell(1)));
+        let binary = |n| json!({"type":"computer_call_output","output":{"type":"computer_screenshot","image_url":"x".repeat(n)}});
+        assert_eq!(count(binary(1)), count(binary(10000)));
+        let sealed = |n| json!({"type":"compaction","encrypted_content":"x".repeat(n)});
+        assert_eq!(count(sealed(1)), count(sealed(10000)));
+    }
 
     #[test]
     fn count_tokens_enabled_defaults_open_and_mode_forces_local() {
