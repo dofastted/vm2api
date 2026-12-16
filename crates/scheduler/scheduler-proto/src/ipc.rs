@@ -203,6 +203,23 @@ pub struct NodeTelemetryUpdate {
     pub model_allowlist: Option<Option<Vec<CompactString>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group_quotas: Option<BTreeMap<String, ModelGroupQuotaTelemetry>>,
+    /// Whether this Codex node currently has spendable credits waiving 5h/7d quota windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_spendable_credits: Option<bool>,
+    /// Epoch ms until which `has_spendable_credits == Some(true)` remains valid (`fetched_at + 10m`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub codex_credits_expires_at_ms: Option<Option<u64>>,
+    /// Optional raw decimal credit balance string reported by Codex (`x-codex-credits-balance`).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub codex_credits_balance: Option<Option<CompactString>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

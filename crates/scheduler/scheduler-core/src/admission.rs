@@ -629,12 +629,18 @@ pub(crate) fn is_quota_near_limit_for_cooldown(
             None => st.effective_max_quota_pct(now_ms) >= 90.0,
         },
         NodeType::CodexVm => {
+            if codex_has_spendable_credits(node, Some(st), now_ms) {
+                return false;
+            }
             let (lim5, lim7, block5, block7) =
                 effective_codex_limits(node, Some(st), &snap.raw.codex_quota);
             (block5 && st.effective_quota_5h_pct(now_ms) >= lim5)
                 || (block7 && st.effective_quota_7d_pct(now_ms) >= lim7)
         }
         NodeType::ApiEndpoint if is_codex_node(node) => {
+            if codex_has_spendable_credits(node, Some(st), now_ms) {
+                return false;
+            }
             let (lim5, lim7, block5, block7) =
                 effective_codex_limits(node, Some(st), &snap.raw.codex_quota);
             (block5 && st.effective_quota_5h_pct(now_ms) >= lim5)
@@ -1417,7 +1423,13 @@ pub fn classify_node_with_state(
             }
         }
         NodeType::CodexVm | NodeType::ApiEndpoint => {
-            if quota_soft_exhausted_with_state(node, st_opt, &metrics, &snap.raw.codex_quota) {
+            if quota_soft_exhausted_with_state(
+                node,
+                st_opt,
+                &metrics,
+                &snap.raw.codex_quota,
+                now_ms,
+            ) {
                 let (lim5, lim7, block5, block7) =
                     effective_codex_limits(node, st_opt, &snap.raw.codex_quota);
                 if park_reason == Some("all_api_keys_cooling") {
@@ -1452,7 +1464,7 @@ pub fn classify_node_with_state(
                     ));
                 }
             } else if node.node_type == NodeType::CodexVm
-                && codex_new_sessions_blocked(node, st_opt, &metrics, &snap.raw.codex_quota)
+                && codex_new_sessions_blocked(node, st_opt, &metrics, &snap.raw.codex_quota, now_ms)
             {
                 cls.push_restrict(RestrictReason::NewSessionsBlocked);
                 if !continuing_own_session {
@@ -1636,6 +1648,7 @@ pub fn classify_node_with_state(
             &metrics,
             &snap.raw.codex_quota,
             continuing_own_session,
+            now_ms,
         )
     {
         cls.probe_eligible_until_ms = None;
@@ -1668,7 +1681,8 @@ pub fn classify_node(
             || node.temp_unschedulable_until_ms.is_some()
             || node.quota_override.is_some()
             || !node.model_allowlist.is_empty()
-            || node.active_hours_window.is_some();
+            || node.active_hours_window.is_some()
+            || node.has_spendable_credits == Some(true);
 
         if member.enabled && node.enabled && !needs_anthropic && !needs_caps && !has_static_cold {
             let (_, _, _, flags) = rt.fast.load_packed();
@@ -1689,9 +1703,15 @@ pub fn classify_node(
                 let has_policy = has_explicit_quota_policy(snap, node);
                 if !rpm_needs_prune
                     && (has_policy || metrics.max_quota_pct() < 85.0)
-                    && !quota_soft_exhausted_at(node, &metrics, &snap.raw.codex_quota)
+                    && !quota_soft_exhausted_at(node, &metrics, &snap.raw.codex_quota, now_ms)
                     && !(node.node_type == NodeType::CodexVm
-                        && codex_new_sessions_blocked(node, None, &metrics, &snap.raw.codex_quota))
+                        && codex_new_sessions_blocked(
+                            node,
+                            None,
+                            &metrics,
+                            &snap.raw.codex_quota,
+                            now_ms,
+                        ))
                 {
                     let mut cls = NodeClassification {
                         availability_state: PoolAvailabilityState::Available,
@@ -2587,16 +2607,41 @@ fn effective_codex_limits(
     (lim5, lim7, block5, block7)
 }
 
+/// Mirrors `hasSpendableCodexCredits(vm, now)` (`codex-usage.mjs:164-169`):
+/// a fresh reading (within `CODEX_CREDITS_TTL_MS`) with `has_credits || unlimited`
+/// waives the 5h/7d quota window gates while keeping explicit 429 cooldowns authoritative.
+pub(crate) fn codex_has_spendable_credits(
+    node: &BackendNodeConfig,
+    st: Option<&NodeMutable>,
+    now_ms: u64,
+) -> bool {
+    if !is_codex_node(node) {
+        return false;
+    }
+    let (spendable, expires_at_ms) = match st {
+        Some(s) if s.has_spendable_credits_live.is_some() => (
+            s.has_spendable_credits_live == Some(true),
+            s.codex_credits_expires_at_ms,
+        ),
+        _ => (
+            node.has_spendable_credits == Some(true),
+            node.codex_credits_expires_at_ms,
+        ),
+    };
+    spendable && expires_at_ms.is_some_and(|exp| exp > 0 && now_ms <= exp)
+}
+
 pub(crate) fn codex_probe_blocked(
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
     metrics: &NodeMetricsSnapshot,
     policy: &CodexQuotaPolicy,
     continuing: bool,
+    now_ms: u64,
 ) -> bool {
     node.node_type == NodeType::CodexVm
-        && (quota_soft_exhausted_with_state(node, st, metrics, policy)
-            || (!continuing && codex_new_sessions_blocked(node, st, metrics, policy)))
+        && (quota_soft_exhausted_with_state(node, st, metrics, policy, now_ms)
+            || (!continuing && codex_new_sessions_blocked(node, st, metrics, policy, now_ms)))
 }
 
 fn codex_new_sessions_blocked(
@@ -2604,7 +2649,11 @@ fn codex_new_sessions_blocked(
     st: Option<&NodeMutable>,
     metrics: &NodeMetricsSnapshot,
     policy: &CodexQuotaPolicy,
+    now_ms: u64,
 ) -> bool {
+    if codex_has_spendable_credits(node, st, now_ms) {
+        return false;
+    }
     if !(0.3..=1.0).contains(&policy.new_session_ratio) {
         return false;
     }
@@ -2618,8 +2667,9 @@ fn quota_soft_exhausted_at(
     node: &BackendNodeConfig,
     metrics: &NodeMetricsSnapshot,
     policy: &CodexQuotaPolicy,
+    now_ms: u64,
 ) -> bool {
-    quota_soft_exhausted_with_state(node, None, metrics, policy)
+    quota_soft_exhausted_with_state(node, None, metrics, policy, now_ms)
 }
 
 fn quota_soft_exhausted_with_state(
@@ -2627,8 +2677,12 @@ fn quota_soft_exhausted_with_state(
     st: Option<&NodeMutable>,
     metrics: &NodeMetricsSnapshot,
     policy: &CodexQuotaPolicy,
+    now_ms: u64,
 ) -> bool {
     if matches!(node.node_type, NodeType::ClaudeVm | NodeType::GeminiEnv) {
+        return false;
+    }
+    if codex_has_spendable_credits(node, st, now_ms) {
         return false;
     }
     let (lim5, lim7, block5, block7) = effective_codex_limits(node, st, policy);
@@ -2797,6 +2851,9 @@ mod api_endpoint_protocol_tests {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         }
     }
 
@@ -3062,5 +3119,166 @@ mod api_endpoint_protocol_tests {
             1_000,
         );
         assert!(adm6.is_empty());
+    }
+
+    #[test]
+    fn codex_spendable_credits_waive_5h_7d_quota_gates_until_ttl_expiry() {
+        let now = 1_700_000_000_000u64;
+        let credits_exp = now + scheduler_proto::CODEX_CREDITS_TTL_MS;
+
+        let mut node = BackendNodeConfig {
+            node_key: CompactString::const_new("codex_vm:c-credits-1"),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::const_new("c-credits-1"),
+            provider: Provider::Openai,
+            protocol: Some(CompactString::const_new("openai_responses")),
+            owner_id: None,
+            plan_tier: Some(CompactString::const_new("plus")),
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 10,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 2,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        };
+
+        let make_snap = |n: BackendNodeConfig| {
+            IndexedSnapshot::from_config(ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![n],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("pool-codex"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("codex_vm:c-credits-1"),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("c-credits-1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+
+        let snap = make_snap(node.clone());
+        let nodes: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+        let state = Arc::new(NodeRuntimeState::new());
+        state.apply_telemetry_synced(&scheduler_proto::NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            quota_util_5h_pct: Some(100.0),
+            quota_util_7d_pct: Some(100.0),
+            quota_reset_5h_at_ms: Some(Some(now + 3_600_000)),
+            quota_reset_7d_at_ms: Some(Some(now + 86_400_000)),
+            ..Default::default()
+        });
+        nodes.insert(node.node_key.clone(), Arc::clone(&state));
+
+        let req = acq_req("gpt-5.4", ModelFamily::Openai, "openai_responses");
+
+        // 1. Without credits, 100% 5h/7d excludes the slot.
+        let (adm0, excl0) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, now);
+        assert!(adm0.is_empty());
+        assert!(
+            excl0
+                .iter()
+                .any(|e| e.node == node.node_key && e.reason == ExcludeReason::QuotaExhausted)
+        );
+
+        // 2. With fresh live spendable credits, 5h/7d soft quota gate is waived.
+        state.apply_telemetry_scoped_synced(
+            &scheduler_proto::NodeTelemetryUpdate {
+                node_key: node.node_key.clone(),
+                has_spendable_credits: Some(true),
+                codex_credits_expires_at_ms: Some(Some(credits_exp)),
+                codex_credits_balance: Some(Some(CompactString::const_new("15.00"))),
+                ..Default::default()
+            },
+            false,
+            scheduler_proto::TelemetrySource::DataPlane,
+        );
+        let (adm1, _) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, now + 10_000);
+        assert_eq!(adm1.len(), 1);
+        assert_eq!(adm1[0].node_key, node.node_key);
+        {
+            let st_ref = state.inner.lock();
+            let snap_m = st_ref.snapshot_metrics_at(&node.capacity, now + 10_000);
+            assert!(!codex_probe_blocked(
+                &node,
+                Some(&st_ref),
+                &snap_m,
+                &snap.raw.codex_quota,
+                false,
+                now + 10_000,
+            ));
+        }
+
+        // 3. Once the 10-minute credits TTL expires, the 5h/7d gate resumes blocking.
+        let (adm2, excl2) =
+            filter_members(&snap, &snap.raw.pools[0], &req, &nodes, credits_exp + 1);
+        assert!(adm2.is_empty());
+        assert!(
+            excl2
+                .iter()
+                .any(|e| e.node == node.node_key && e.reason == ExcludeReason::QuotaExhausted)
+        );
+
+        // 4. Explicit 429 cooldown is still enforced even while credits are fresh
+        //    (node enters `ExcludeReason::NodeCooldown`; only all-cooled `probeOne` may probe it).
+        {
+            let mut st_mut = state.inner.lock();
+            st_mut.node_cooldown_until_ms = now + 120_000;
+            st_mut.node_cooldown_reason = Some(CompactString::const_new("rate_limit_429"));
+            st_mut.probe_in_flight = true;
+            st_mut.sync_fast(&state.fast);
+        }
+        let (adm3, excl3) = filter_members(&snap, &snap.raw.pools[0], &req, &nodes, now + 10_000);
+        assert!(adm3.is_empty());
+        assert!(
+            excl3
+                .iter()
+                .any(|e| e.node == node.node_key && e.reason == ExcludeReason::NodeCooldown)
+        );
+
+        // 5. Static config credits also waive 5h/7d before any live telemetry arrives.
+        node.has_spendable_credits = Some(true);
+        node.codex_credits_expires_at_ms = Some(credits_exp);
+        let snap_static = make_snap(node.clone());
+        let nodes_static: DashMap<NodeKey, Arc<NodeRuntimeState>> = DashMap::new();
+        let st_static_arc = Arc::new(NodeRuntimeState::new());
+        st_static_arc.apply_telemetry_synced(&scheduler_proto::NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            quota_util_5h_pct: Some(100.0),
+            quota_util_7d_pct: Some(100.0),
+            quota_reset_5h_at_ms: Some(Some(now + 3_600_000)),
+            quota_reset_7d_at_ms: Some(Some(now + 86_400_000)),
+            ..Default::default()
+        });
+        nodes_static.insert(node.node_key.clone(), st_static_arc);
+        let (adm4, _) = filter_members(
+            &snap_static,
+            &snap_static.raw.pools[0],
+            &req,
+            &nodes_static,
+            now + 5_000,
+        );
+        assert_eq!(adm4.len(), 1);
     }
 }

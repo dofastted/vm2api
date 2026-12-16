@@ -874,7 +874,19 @@ pub struct BackendNodeConfig {
     /// Optional canonical account key for daily session accounting across VMs sharing one account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_session_key: Option<CompactString>,
+    /// Whether this Codex node currently has spendable credits waiving 5h/7d quota windows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_spendable_credits: Option<bool>,
+    /// Epoch ms until which `has_spendable_credits == Some(true)` remains valid (`fetched_at + 10m`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_credits_expires_at_ms: Option<u64>,
+    /// Optional raw decimal credit balance string reported by Codex (`x-codex-credits-balance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_credits_balance: Option<CompactString>,
 }
+
+/// TTL for a Codex credits reading waiving 5h/7d quota windows (matches `CODEX_CREDITS_TTL_MS`).
+pub const CODEX_CREDITS_TTL_MS: u64 = 10 * 60 * 1000;
 
 pub const AUTO_WEIGHT_TIER_DAY_MS: u64 = 24 * 60 * 60 * 1000;
 

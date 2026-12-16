@@ -80,6 +80,9 @@ fn backend_node_weight_tier_clamping_and_auto_mode() {
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
     assert_eq!(n.effective_base_weight_tier(), 1);
     n.weight_tier = 99;
@@ -113,6 +116,9 @@ fn backend_node_anthropic_prompt_eligibility() {
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
     assert!(make(NodeType::ClaudeVm, Provider::Anthropic, None).is_anthropic_prompt_eligible());
     assert!(!make(NodeType::CodexVm, Provider::Openai, None).is_anthropic_prompt_eligible());
@@ -1288,6 +1294,9 @@ fn effective_base_weight_tier_at_tracks_live_7d_reset_and_live_snapshot_compat()
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
 
     // Live reset overrides stale static auto_weight_tier=1

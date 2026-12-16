@@ -607,6 +607,9 @@ async fn wired_anthropic_dataplane_e2e_auth_dispatch_quota_logs_and_cache_invali
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -1152,6 +1155,9 @@ async fn anthropic_dataplane_enforces_inbound_gates_quota_and_streaming_concurre
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -1469,6 +1475,9 @@ async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and_internal_f
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -1948,6 +1957,9 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("codex_vm:cvm1"),
@@ -1973,6 +1985,9 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv1"),
@@ -1998,6 +2013,9 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![
@@ -2819,6 +2837,9 @@ async fn wave3_websocket_responses_warmup_continuation_platform_fallback_and_liv
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
@@ -3149,6 +3170,9 @@ async fn mode_all_parity_master_panel_auth_rate_limit_count_tokens_refusal_and_r
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![
                 PoolConfig {
@@ -3687,6 +3711,9 @@ async fn closure_1_3_three_layer_pricing_override_and_multiplatform_e2e() {
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -3899,6 +3926,9 @@ async fn closure_1_4_sticky_persistence_handover_and_cold_restart_hydration_e2e(
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -4265,6 +4295,9 @@ async fn closure_1_5_agent_sessions_streaming_billing_cancel_and_fallback_e2e() 
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -4647,6 +4680,9 @@ async fn closure_1_6_sideband_observability_evidence_and_atomic_windows_e2e() {
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -4986,6 +5022,9 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 // Private tenant VM in the same virtual pool must NEVER receive platform/admin traffic!
                 BackendNodeConfig {
@@ -5013,6 +5052,9 @@ async fn legacy_scope_admin_key_managed_proxy_vm_opus_and_503_observability() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![PoolConfig {
@@ -5394,6 +5436,9 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("api_endpoint:ep1"),
@@ -5419,6 +5464,9 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("api_endpoint:ep_vip"),
@@ -5444,6 +5492,9 @@ async fn multi_tier_key_acl_parity_blocks_pool_hijack_cross_family_resource_esca
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![
@@ -5808,6 +5859,9 @@ async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persistence() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: Some(CompactString::const_new("vm-new")),
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("api_endpoint:ep1"),
@@ -5833,6 +5887,9 @@ async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persistence() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![
@@ -5978,6 +6035,9 @@ async fn e2e_daily_session_hydration_flush_and_sub_key_cooldown_persistence() {
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_api__"),
@@ -6300,6 +6360,9 @@ async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("api_endpoint:ep_u"),
@@ -6325,6 +6388,9 @@ async fn p2_key_gates_guards_and_warmup_intercept_e2e() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![PoolConfig {
@@ -6825,6 +6891,9 @@ async fn p2_public_models_usage_self_quota_and_me_usage_e2e() {
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -7341,6 +7410,9 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("codex_vm:cvm_ok"),
@@ -7366,6 +7438,9 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("codex_vm:cvm_free"),
@@ -7391,6 +7466,9 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv1"),
@@ -7416,6 +7494,9 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![
@@ -8035,6 +8116,9 @@ async fn p2_codex_slow_env_generation_enforces_action_deadline_without_node_stri
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
@@ -8394,6 +8478,9 @@ async fn p2_codex_and_gemini_actions_respect_max_account_switches_zero() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("codex_vm:cvm-2"),
@@ -8419,6 +8506,9 @@ async fn p2_codex_and_gemini_actions_respect_max_account_switches_zero() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv-1"),
@@ -8444,6 +8534,9 @@ async fn p2_codex_and_gemini_actions_respect_max_account_switches_zero() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv-2"),
@@ -8469,6 +8562,9 @@ async fn p2_codex_and_gemini_actions_respect_max_account_switches_zero() {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![
@@ -8955,6 +9051,9 @@ async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_dripping_body_dea
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv-1"),
@@ -8980,6 +9079,9 @@ async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_dripping_body_dea
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![
@@ -9549,6 +9651,9 @@ async fn p2_alpha_search_slow_billing_releases_permit_tracks_inflight_and_stages
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_codex__"),
@@ -9991,6 +10096,9 @@ async fn unified_messages_pre_commit_deadline_bounds_slow_ingress_and_shares_bud
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -10505,6 +10613,9 @@ async fn unified_native_anthropic_nonstream_stalled_billing_stages_overlay_and_r
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -11762,6 +11873,9 @@ async fn unified_conc_timeout_mid_user_slot_does_not_leak_key_concurrency_slot()
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -12022,6 +12136,9 @@ async fn agent_session_never_blindly_replays_post_send_or_post_2xx_errors_and_sw
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let member = PoolMemberConfig {
             node_key: nk,
@@ -12887,6 +13004,9 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let member = PoolMemberConfig {
             node_key: nk,
@@ -14136,6 +14256,9 @@ async fn e2e_gemini_images_failoverable_404_switches_account_and_non_failoverabl
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv-2"),
@@ -14161,6 +14284,9 @@ async fn e2e_gemini_images_failoverable_404_switches_account_and_non_failoverabl
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![PoolConfig {
@@ -14721,6 +14847,9 @@ async fn codex_files_and_realtime_abi2_security_isolation_stickiness_and_ws_rela
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-cxfr-e2e"),

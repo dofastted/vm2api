@@ -308,6 +308,9 @@ async fn bootstrap_hydrates_reset_watermarks_without_dirtying_and_drains_on_dele
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
 
     eng.bootstrap(BootstrapRequest {

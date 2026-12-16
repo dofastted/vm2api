@@ -231,6 +231,9 @@ fn bootstrap_gemini_engine(env_ids: &[&str]) -> Arc<SchedulerEngine> {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         });
         members.push(PoolMemberConfig {
             node_key: nk,
@@ -1297,6 +1300,9 @@ async fn regression_ssot_routing_overlay_protocols_errors_and_truncation_e2e() {
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
     let shared_member = PoolMemberConfig {
         node_key: CompactString::const_new("gemini_env:env-shared"),
@@ -2427,6 +2433,9 @@ async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e() {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let mk_member = |id: &str, tier: u16, enabled: bool, order: i32| PoolMemberConfig {
             node_key: CompactString::from(format!("gemini_env:{id}")),
@@ -3472,6 +3481,9 @@ async fn native_gap_interactions_enforces_precommit_deadline_on_non_streaming_dr
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -4669,6 +4681,9 @@ async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint_with_bound
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
     let mk_member = |id: &str, order: i32| PoolMemberConfig {
         node_key: CompactString::from(format!("gemini_env:{id}")),
