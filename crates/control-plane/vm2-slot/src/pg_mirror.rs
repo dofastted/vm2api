@@ -683,13 +683,38 @@ impl PgVmMirror {
 
     async fn delete_row(&self, id: &str) -> Result<(), String> {
         let client = self.pool.get().await.map_err(|e| e.to_string())?;
-        client
-            .execute("DELETE FROM vms WHERE id = $1", &[&id])
-            .await
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        delete_vm_and_codex_runtime(&client, id).await
     }
+}
 
+pub(crate) const DELETE_VM_SQL: &str = "DELETE FROM vms WHERE id = $1";
+pub(crate) const DELETE_CODEX_RUNTIME_SQL: &str = "DELETE FROM codex_slot_runtime WHERE vm_id = $1";
+
+trait DeleteExecutor {
+    fn execute_delete<'a>(&'a self, sql: &'a str, id: &'a str) -> BoxFut<'a, Result<u64, String>>;
+}
+
+impl DeleteExecutor for deadpool_postgres::Object {
+    fn execute_delete<'a>(&'a self, sql: &'a str, id: &'a str) -> BoxFut<'a, Result<u64, String>> {
+        Box::pin(async move { self.execute(sql, &[&id]).await.map_err(|e| e.to_string()) })
+    }
+}
+
+async fn delete_vm_and_codex_runtime<E: DeleteExecutor>(
+    client: &E,
+    id: &str,
+) -> Result<(), String> {
+    client.execute_delete(DELETE_VM_SQL, id).await?;
+    // Align with vm-db-sync.mjs:397-409: remove codex_slot_runtime residue alongside the vms row.
+    if let Err(msg) = client.execute_delete(DELETE_CODEX_RUNTIME_SQL, id).await {
+        if !msg.contains("does not exist") {
+            eprintln!("[pg_mirror] codex_slot_runtime delete failed for {id}: {msg}");
+        }
+    }
+    Ok(())
+}
+
+impl PgVmMirror {
     /// Read every row for the reconcile (`SELECT … FROM vms`, decoded like `_decode`).
     pub async fn stored_rows(&self) -> Result<Vec<StoredRow>, String> {
         let client = self.pool.get().await.map_err(|e| e.to_string())?;
@@ -854,5 +879,88 @@ impl crate::lifecycle::VmPgMirror for PgVmMirror {
                 Err(e) => Err(e),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod delete_cascade_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct RecordingDeleteExecutor {
+        calls: Mutex<Vec<(String, String)>>,
+        vm_err: Option<String>,
+        codex_err: Option<String>,
+    }
+
+    impl DeleteExecutor for RecordingDeleteExecutor {
+        fn execute_delete<'a>(
+            &'a self,
+            sql: &'a str,
+            id: &'a str,
+        ) -> BoxFut<'a, Result<u64, String>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((sql.to_owned(), id.to_owned()));
+            let out = if sql == DELETE_VM_SQL {
+                match &self.vm_err {
+                    Some(e) => Err(e.clone()),
+                    None => Ok(1),
+                }
+            } else {
+                match &self.codex_err {
+                    Some(e) => Err(e.clone()),
+                    None => Ok(1),
+                }
+            };
+            Box::pin(async move { out })
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_vm_and_codex_runtime_deletes_both_tables() {
+        let exec = RecordingDeleteExecutor {
+            calls: Mutex::new(Vec::new()),
+            vm_err: None,
+            codex_err: None,
+        };
+        delete_vm_and_codex_runtime(&exec, "vm-cx-1")
+            .await
+            .expect("cascade delete succeeds");
+        assert_eq!(
+            *exec.calls.lock().unwrap(),
+            vec![
+                (DELETE_VM_SQL.to_owned(), "vm-cx-1".to_owned()),
+                (DELETE_CODEX_RUNTIME_SQL.to_owned(), "vm-cx-1".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_vm_and_codex_runtime_tolerates_missing_codex_table_and_short_circuits_vm_err() {
+        let missing_tbl = RecordingDeleteExecutor {
+            calls: Mutex::new(Vec::new()),
+            vm_err: None,
+            codex_err: Some(r#"relation "codex_slot_runtime" does not exist"#.into()),
+        };
+        delete_vm_and_codex_runtime(&missing_tbl, "vm-cx-2")
+            .await
+            .expect("missing codex_slot_runtime table is tolerated");
+        assert_eq!(missing_tbl.calls.lock().unwrap().len(), 2);
+
+        let vm_fail = RecordingDeleteExecutor {
+            calls: Mutex::new(Vec::new()),
+            vm_err: Some("connection refused".into()),
+            codex_err: None,
+        };
+        let err = delete_vm_and_codex_runtime(&vm_fail, "vm-cx-3")
+            .await
+            .unwrap_err();
+        assert!(err.contains("connection refused"));
+        assert_eq!(
+            *vm_fail.calls.lock().unwrap(),
+            vec![(DELETE_VM_SQL.to_owned(), "vm-cx-3".to_owned())]
+        );
     }
 }

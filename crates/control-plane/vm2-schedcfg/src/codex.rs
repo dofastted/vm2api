@@ -35,6 +35,33 @@ pub struct CodexOut {
     pub auto_tier_part: Option<String>,
 }
 
+fn codex_chatgpt_account_session_key(vm: &Value) -> Option<String> {
+    let id = vm
+        .pointer("/codex/chatgpt_account_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    use sha2::{Digest, Sha256};
+    Some(format!("openai:{:x}", Sha256::digest(id.as_bytes())))
+}
+
+/// Resolve the daily-session `account_key` for a Codex VM, matching `DailySessionLedger::account_key`:
+/// hashed `openai:<sha256(codex.chatgpt_account_id)>` when present, otherwise `codex_vm:<vm.id>`.
+pub fn resolve_codex_account_session_key(vm: &Value) -> String {
+    if let Some(key) = codex_chatgpt_account_session_key(vm) {
+        return key;
+    }
+    let id = prop(Some(vm), "id");
+    if truthy(id) {
+        let id_str = to_js_string(id);
+        let trimmed = js_trim(&id_str);
+        if !trimmed.is_empty() {
+            return format_node_key("codex_vm", trimmed);
+        }
+    }
+    String::new()
+}
+
 /// `isCodexVm(vm)` (vm/vm-kind.mjs:57).
 pub fn is_codex_vm(vm: &Value) -> bool {
     vm2_sched_helpers::slot::kind::is_codex_vm(&vm2_sched_helpers::slot::json_bridge::from_serde(
@@ -834,6 +861,81 @@ pub fn codex_plan_tier(vm: &Value) -> Value {
     .unwrap_or(Value::Null)
 }
 
+/// Matches `CODEX_CREDITS_TTL_MS` (`legacy/node/src/lib/protocol/codex-usage.mjs:112`).
+pub const CODEX_CREDITS_TTL_MS: f64 = 10.0 * 60_000.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodexCreditsStatus {
+    pub has_spendable_credits: bool,
+    pub expires_at_ms: Option<u64>,
+    pub balance: Option<String>,
+}
+
+fn credit_flag(v: Js<'_>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Number(x) => match x.as_f64() {
+            Some(1.0) => Some(true),
+            Some(0.0) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn credit_balance_str(v: Js<'_>) -> Option<String> {
+    match v? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Number(x) => x
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| to_js_string(Some(&n(f)))),
+        _ => None,
+    }
+}
+
+/// Extract spendable Codex credits status from `vm.codex.credits` or `vm.codex_credits`,
+/// mirroring `hasSpendableCodexCredits(vm, now)` (`codex-usage.mjs:164-169`).
+pub fn extract_codex_credits_status(vm: &Value, now: f64) -> Option<CodexCreditsStatus> {
+    let v = Some(vm);
+    let credits = crate::js::or(path(v, &["codex", "credits"]), prop(v, "codex_credits"))
+        .filter(|c| object_like(Some(*c)))?;
+    let has_credits = credit_flag(coalesce(&[
+        prop(Some(credits), "has_credits"),
+        prop(Some(credits), "hasCredits"),
+    ]))
+    .unwrap_or(false);
+    let unlimited = credit_flag(prop(Some(credits), "unlimited")).unwrap_or(false);
+    let balance = credit_balance_str(prop(Some(credits), "balance"));
+    let fetched_at_ms = prop(Some(credits), "fetched_at").and_then(|f| match f {
+        Value::Number(x) => x.as_f64().filter(|v| v.is_finite() && *v > 0.0),
+        Value::String(s) if !s.trim().is_empty() => date_parse(s).filter(|v| v.is_finite()),
+        _ => None,
+    });
+    let (has_spendable_credits, expires_at_ms) = match fetched_at_ms {
+        Some(fetched) => {
+            let exp = (fetched + CODEX_CREDITS_TTL_MS).floor().max(0.0) as u64;
+            let fresh = now - fetched <= CODEX_CREDITS_TTL_MS;
+            let spendable = fresh && (unlimited || has_credits);
+            (spendable, spendable.then_some(exp))
+        }
+        None => (false, None),
+    };
+    Some(CodexCreditsStatus {
+        has_spendable_credits,
+        expires_at_ms,
+        balance,
+    })
+}
+
 /// `vmOwnerId(vm) || PLATFORM_OWNER_SENTINEL` (admin/resource-owner.mjs:90).
 fn owner_of(vm: &Value) -> String {
     let raw = prop(Some(vm), "owner_user_id");
@@ -1012,14 +1114,7 @@ pub fn build_codex_node(
     node.insert("protocol".into(), json!("openai"));
     node.insert("owner_id".into(), json!(owner));
     node.insert("plan_tier".into(), codex_plan_tier(vm));
-    if let Some(id) = vm
-        .pointer("/codex/chatgpt_account_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        use sha2::{Digest, Sha256};
-        let key = format!("openai:{:x}", Sha256::digest(id.as_bytes()));
+    if let Some(key) = codex_chatgpt_account_session_key(vm) {
         node.insert("account_session_key".into(), json!(key));
     }
     node.insert(
@@ -1042,6 +1137,18 @@ pub fn build_codex_node(
     node.insert("supported_models".into(), json!([]));
     if let Some(q) = vm2_sched_helpers::panel::slots::summary::codex_window_override(vm) {
         node.insert("quota_override".into(), q);
+    }
+    if let Some(credits) = extract_codex_credits_status(vm, ctx.now) {
+        node.insert(
+            "has_spendable_credits".into(),
+            json!(credits.has_spendable_credits),
+        );
+        if let Some(exp) = credits.expires_at_ms {
+            node.insert("codex_credits_expires_at_ms".into(), json!(exp));
+        }
+        if let Some(bal) = credits.balance {
+            node.insert("codex_credits_balance".into(), json!(bal));
+        }
     }
     if !allowlist.is_empty() {
         node.insert("model_allowlist".into(), json!(allowlist));
@@ -1133,6 +1240,7 @@ pub fn codex_telemetry_update(
     external_in_flight: f64,
     omit_dynamic_quota: bool,
     ctx: &SlotCtx<'_>,
+    daily_sessions_used: Option<u32>,
 ) -> Option<Value> {
     if !truthy(prop(Some(raw_vm), "id")) || !is_codex_vm(raw_vm) {
         return None;
@@ -1222,6 +1330,9 @@ pub fn codex_telemetry_update(
         "model_allowlist".into(),
         json!(normalize_model_allowlist(vm)),
     );
+    if let Some(used) = daily_sessions_used {
+        m.insert("daily_sessions_used".into(), json!(used));
+    }
     if !omit_dynamic_quota {
         let q = codex_quota_details(vm, acct);
         // `newSessionsBlocked = !codex && dailyGateFailClosed`.
@@ -1234,6 +1345,23 @@ pub fn codex_telemetry_update(
         if let Some(u7) = q.u7 {
             m.insert("quota_util_7d_pct".into(), n(u7));
         }
+    }
+    if let Some(credits) = extract_codex_credits_status(vm, now) {
+        m.insert(
+            "has_spendable_credits".into(),
+            json!(credits.has_spendable_credits),
+        );
+        m.insert(
+            "codex_credits_expires_at_ms".into(),
+            credits
+                .expires_at_ms
+                .map(|e| json!(e))
+                .unwrap_or(Value::Null),
+        );
+        m.insert(
+            "codex_credits_balance".into(),
+            credits.balance.map(|b| json!(b)).unwrap_or(Value::Null),
+        );
     }
     m.insert(
         "quota_override".into(),
@@ -1251,4 +1379,153 @@ pub fn codex_telemetry_update(
         m.insert("runtime_capabilities".into(), c);
     }
     Some(Value::Object(m))
+}
+
+#[cfg(test)]
+mod codex_credits_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_codex_credits_status_enforces_ttl_and_omits_when_absent() {
+        let now = 1_700_000_000_000.0f64;
+
+        // Absent -> None (preserves byte-identical serialization for legacy fixtures).
+        assert!(extract_codex_credits_status(&json!({ "id": "vm-0", "codex": {} }), now).is_none());
+
+        // Fresh has_credits = true within 10m TTL.
+        let fresh = extract_codex_credits_status(
+            &json!({
+                "id": "vm-1",
+                "codex": {
+                    "credits": {
+                        "has_credits": true,
+                        "unlimited": false,
+                        "balance": "12.50",
+                        "fetched_at": now - 60_000.0
+                    }
+                }
+            }),
+            now,
+        )
+        .expect("fresh credits");
+        assert!(fresh.has_spendable_credits);
+        assert_eq!(
+            fresh.expires_at_ms,
+            Some((now - 60_000.0 + CODEX_CREDITS_TTL_MS) as u64)
+        );
+        assert_eq!(fresh.balance.as_deref(), Some("12.50"));
+
+        // Unlimited = true with has_credits = false -> spendable.
+        let unlim = extract_codex_credits_status(
+            &json!({
+                "id": "vm-2",
+                "codex": {
+                    "credits": {
+                        "has_credits": false,
+                        "unlimited": true,
+                        "fetched_at": now - 5_000.0
+                    }
+                }
+            }),
+            now,
+        )
+        .expect("unlimited credits");
+        assert!(unlim.has_spendable_credits);
+
+        // Stale fetched_at (> 10m TTL) -> not spendable.
+        let stale = extract_codex_credits_status(
+            &json!({
+                "id": "vm-3",
+                "codex": {
+                    "credits": {
+                        "has_credits": true,
+                        "unlimited": false,
+                        "fetched_at": now - CODEX_CREDITS_TTL_MS - 1_000.0
+                    }
+                }
+            }),
+            now,
+        )
+        .expect("stale credits");
+        assert!(!stale.has_spendable_credits);
+    }
+
+    #[test]
+    fn codex_account_session_key_and_telemetry_daily_sessions_used() {
+        let vm_with_acct = json!({
+            "id": "cx-1",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "schedulable": true,
+            "codex": { "chatgpt_account_id": "acct-codex-99" }
+        });
+        let key = resolve_codex_account_session_key(&vm_with_acct);
+        assert!(key.starts_with("openai:"));
+        // Must match build_codex_node's account_session_key identically (SSOT).
+        assert_eq!(
+            Some(key.as_str()),
+            codex_chatgpt_account_session_key(&vm_with_acct).as_deref()
+        );
+
+        let vm_fallback = json!({
+            "id": "cx-2",
+            "platform": "openai",
+            "codex_kernel": true,
+            "status": "running",
+            "schedulable": true
+        });
+        assert_eq!(
+            resolve_codex_account_session_key(&vm_fallback),
+            "codex_vm:cx-2"
+        );
+
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now: 1_700_000_000_000.0,
+            reset_priority: true,
+            default_vm_conc: 4.0,
+            default_vm_rpm: None,
+            default_primary_sessions: None,
+            default_subagents: None,
+        };
+        let upd_with = codex_telemetry_update(
+            &vm_with_acct,
+            None,
+            None,
+            1_700_000_000_000.0,
+            true,
+            false,
+            0.0,
+            true,
+            &ctx,
+            Some(7),
+        )
+        .expect("codex update");
+        assert_eq!(upd_with["daily_sessions_used"], json!(7));
+
+        let upd_none = codex_telemetry_update(
+            &vm_with_acct,
+            None,
+            None,
+            1_700_000_000_000.0,
+            true,
+            false,
+            0.0,
+            true,
+            &ctx,
+            None,
+        )
+        .expect("codex update");
+        assert!(upd_none.get("daily_sessions_used").is_none());
+    }
 }

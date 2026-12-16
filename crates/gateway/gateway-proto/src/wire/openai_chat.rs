@@ -396,7 +396,7 @@ impl<'de> Visitor<'de> for ChatPartFactsSeed<'_> {
                     self.texts.push(t);
                 }
             }
-            "image_url" => {
+            "image_url" | "input_image" => {
                 self.facts.has_media = true;
                 if img_url
                     .as_deref()
@@ -1273,24 +1273,65 @@ fn extract_chat_text_parts(content: Option<&Value>) -> Result<Vec<String>, WireE
 
 fn parse_chat_media_part(ptype: &str, pobj: &Map<String, Value>) -> Option<FlatMedia> {
     match ptype {
-        "image_url" => {
-            let iu = pobj.get("image_url")?;
-            let (raw_url, detail) = if let Some(s) = iu.as_str() {
-                (s.trim(), None)
-            } else if let Some(iobj) = iu.as_object() {
-                let u = iobj.get("url").and_then(Value::as_str).unwrap_or("").trim();
-                let d = iobj
-                    .get("detail")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(CompactString::from);
-                (u, d)
-            } else {
-                return None;
+        "image_url" | "input_image" => {
+            let iu = pobj.get("image_url");
+            let (raw_url, detail, file_id) = match iu {
+                Some(Value::String(s)) => {
+                    let d = pobj
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(CompactString::from);
+                    (s.trim(), d, None)
+                }
+                Some(Value::Object(iobj)) => {
+                    let u = iobj.get("url").and_then(Value::as_str).unwrap_or("").trim();
+                    let d = iobj
+                        .get("detail")
+                        .or_else(|| pobj.get("detail"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(CompactString::from);
+                    let fid = iobj
+                        .get("file_id")
+                        .or_else(|| pobj.get("file_id"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    (u, d, fid)
+                }
+                _ => {
+                    let d = pobj
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(CompactString::from);
+                    let fid = pobj
+                        .get("file_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    ("", d, fid)
+                }
             };
             if raw_url.is_empty() {
-                return None;
+                let fid = file_id?;
+                return Some(FlatMedia {
+                    kind: MediaKind::Image,
+                    media_type: CompactString::const_new("image/png"),
+                    source: MediaSource::FileId {
+                        file_id: fid.to_owned(),
+                    },
+                    detail,
+                    filename: None,
+                    context: None,
+                    citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
+                });
             }
             if let Some((mime, data)) = split_data_url(raw_url) {
                 Some(FlatMedia {
@@ -1472,7 +1513,8 @@ fn parse_chat_user_content(
                             }
                         }
                     }
-                    "image_url" | "input_audio" | "audio" | "audio_url" | "video_url" | "file" => {
+                    "image_url" | "input_image" | "input_audio" | "audio" | "audio_url"
+                    | "video_url" | "file" => {
                         if let Some(media) = parse_chat_media_part(ptype, pobj) {
                             req.items.push(FlatItem {
                                 turn_index: 0,
@@ -2252,16 +2294,27 @@ fn build_chat_usage_json(u: &FlatUsage) -> Value {
         "total_tokens".to_owned(),
         Value::Number(total_tokens.into()),
     );
-    if cache_read > 0 {
-        obj.insert(
-            "prompt_tokens_details".to_owned(),
-            json!({ "cached_tokens": cache_read }),
-        );
+    if cache_read > 0 || u.image_input_tokens.is_some_and(|v| v > 0) {
+        let mut details = Map::new();
+        if cache_read > 0 {
+            details.insert("cached_tokens".to_owned(), Value::Number(cache_read.into()));
+        }
+        if let Some(img_in) = u.image_input_tokens.filter(|&v| v > 0) {
+            details.insert("image_tokens".to_owned(), Value::Number(img_in.into()));
+        }
+        obj.insert("prompt_tokens_details".to_owned(), Value::Object(details));
     }
-    if let Some(rt) = u.reasoning_tokens.filter(|&v| v > 0) {
+    if u.reasoning_tokens.is_some_and(|v| v > 0) || u.image_output_tokens.is_some_and(|v| v > 0) {
+        let mut details = Map::new();
+        if let Some(rt) = u.reasoning_tokens.filter(|&v| v > 0) {
+            details.insert("reasoning_tokens".to_owned(), Value::Number(rt.into()));
+        }
+        if let Some(img_out) = u.image_output_tokens.filter(|&v| v > 0) {
+            details.insert("image_tokens".to_owned(), Value::Number(img_out.into()));
+        }
         obj.insert(
             "completion_tokens_details".to_owned(),
-            json!({ "reasoning_tokens": rt }),
+            Value::Object(details),
         );
     }
     Value::Object(obj)
@@ -3113,5 +3166,43 @@ mod tests {
             .unwrap();
         let body: Value = serde_json::from_slice(&rendered.body).unwrap();
         assert_eq!(body["choices"][0]["message"]["content"], expected_md);
+    }
+
+    #[test]
+    fn chat_image_detail_original_sediment_file_id_and_usage_tokens() {
+        let req_body = json!({
+            "model": "gpt-5.4",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": "sediment://file_chat_1", "detail": "original"}},
+                    {"type": "input_image", "file_id": "file-chat-2", "detail": "original"}
+                ]
+            }]
+        });
+        let raw = serde_json::to_vec(&req_body).unwrap();
+        let parsed = OpenAiChatWireParser
+            .parse_normalized(&raw, &http::HeaderMap::new())
+            .unwrap();
+        assert_eq!(parsed.items.len(), 2);
+        assert!(matches!(
+            &parsed.items[0].block,
+            FlatBlock::Media(m) if matches!(&m.source, MediaSource::Url { url } if url == "sediment://file_chat_1") && m.detail.as_deref() == Some("original")
+        ));
+        assert!(matches!(
+            &parsed.items[1].block,
+            FlatBlock::Media(m) if matches!(&m.source, MediaSource::FileId { file_id } if file_id == "file-chat-2") && m.detail.as_deref() == Some("original")
+        ));
+
+        let usage = FlatUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(50),
+            image_input_tokens: Some(64),
+            image_output_tokens: Some(20),
+            ..Default::default()
+        };
+        let u_json = build_chat_usage_json(&usage);
+        assert_eq!(u_json["prompt_tokens_details"]["image_tokens"], 64);
+        assert_eq!(u_json["completion_tokens_details"]["image_tokens"], 20);
     }
 }

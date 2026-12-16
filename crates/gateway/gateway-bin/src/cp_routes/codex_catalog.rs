@@ -9,10 +9,10 @@
 //! - `src/lib/protocol/gpt-model-policy.mjs`
 
 use super::CpRoutesState;
+use super::codex_cred_runtime::GptPolicyCache;
 use super::vm_codex::{
     codex_user_agent_override, decode_openai_jwt_claims, host_proxy_url_for_vm,
-    is_local_egress_proxy, persist_refreshed_codex_tokens, read_codex_accounts,
-    refresh_codex_access_token,
+    is_local_egress_proxy, read_codex_accounts, refresh_codex_slot_tokens,
 };
 use axum::Extension;
 use axum::body::Body;
@@ -31,7 +31,7 @@ use vm2_panel::routes::spec::Method;
 use vm2_panel::state::PanelState;
 use vm2_slot::jscompat_local::json::JsValue;
 use vm2_slot::json_bridge::to_serde;
-use vm2_slot::vm_file::scan_vm_records;
+use vm2_slot::vm_file::{VmStore, scan_vm_records};
 
 const GPT_POLICY_SETTINGS_KEY: &str = "gpt_model_policy";
 const CATALOG_SYNC_SETTINGS_KEY: &str = "model_catalog_sync";
@@ -823,8 +823,10 @@ async fn sync_codex(
             if matches!(res, Err((ref code, _)) if code == "upstream_auth")
                 && !refresh_tok.is_empty()
             {
-                match refresh_codex_access_token(
+                match refresh_codex_slot_tokens(
                     &cp,
+                    vm_id,
+                    vm,
                     &refresh_tok,
                     proxy_url.as_deref(),
                     user_agent.as_deref(),
@@ -832,7 +834,6 @@ async fn sync_codex(
                 .await
                 {
                     Ok(outcome) => {
-                        persist_refreshed_codex_tokens(&cp, vm_id, &outcome);
                         access = outcome.access_token;
                         res = fetch_catalog(&access, &account_id).await;
                     }
@@ -899,7 +900,84 @@ async fn sync_codex(
     }
 
     // Merge discovered Codex catalog into PG `settings` (`gpt_model_policy`).
-    let mut current_policy = load_gpt_model_policy(&cp).await;
+    let now_iso = CpRoutesState::now_iso();
+    let (current_policy, ids, added) = merge_discovered_codex_models_into_policy(
+        load_gpt_model_policy(&cp).await,
+        merged,
+        &now_iso,
+    );
+    if cp
+        .gpt_policy
+        .persist_synced_policy(&current_policy)
+        .await
+        .is_err()
+    {
+        return panel_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "ok": false,
+                "error": { "code": "gpt_policy_persist_failed", "message": "无法保存 GPT 模型策略" },
+                "data": { "vm_id": used_vm, "catalog_version": catalog_version, "synced": 0 },
+            }),
+        );
+    }
+    let catalog_sync = write_catalog_sync_entry(&cp, "ok", None, &added).await;
+    cp.notify_topology_resync("model_policy_sync_codex", &["settings"]);
+
+    let effective_models = list_gpt_policy_models(&current_policy);
+    let image_tools = list_image_tool_models(&current_policy);
+    let synced_count = ids.len();
+    panel_json(
+        StatusCode::OK,
+        &panel_ok(json!({
+            "policy": current_policy,
+            "models": effective_models,
+            "effective": effective_models,
+            "image_tools": image_tools,
+            "platform": "openai",
+            "synced": synced_count,
+            "source": "chatgpt",
+            "vm_id": used_vm,
+            "catalog_version": catalog_version,
+            "ids": ids,
+            "added": added,
+            "catalog_sync": catalog_sync,
+        })),
+    )
+}
+
+/// Build a proxy-aware `reqwest::Client` matching `CpRoutesState::build_http_client`.
+fn build_slot_catalog_http_client(
+    proxy_url: Option<&str>,
+    timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let px = proxy_url.map(str::trim).filter(|s| !s.is_empty()).map(|s| {
+        if let Some(rest) = s.strip_prefix("socks5://") {
+            format!("socks5h://{rest}")
+        } else if let Some(rest) = s.strip_prefix("SOCKS5://") {
+            format!("socks5h://{rest}")
+        } else {
+            s.to_owned()
+        }
+    });
+    let mut builder = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy_str) = px {
+        let proxy =
+            reqwest::Proxy::all(&proxy_str).map_err(|e| format!("invalid proxy url: {e}"))?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("http client build failed: {e}"))
+}
+
+fn merge_discovered_codex_models_into_policy(
+    mut current_policy: Value,
+    merged: HashMap<String, DiscoveredCodexModel>,
+    now_iso: &str,
+) -> (Value, Vec<String>, Vec<String>) {
     let prev_models = current_policy
         .get("models")
         .and_then(Value::as_object)
@@ -917,7 +995,6 @@ async fn sync_codex(
         })
         .unwrap_or_default();
 
-    let now_iso = CpRoutesState::now_iso();
     let mut next_models = Map::new();
     let mut added = Vec::new();
     let mut ids = Vec::new();
@@ -978,50 +1055,275 @@ async fn sync_codex(
         obj.insert("source".into(), json!("codex"));
     }
     normalize_gpt_policy_image_tools(&mut current_policy);
-    if cp
-        .gpt_policy
-        .persist_synced_policy(&current_policy)
+    (current_policy, ids, added)
+}
+
+/// Non-rotating Codex catalog refresh for `GET /api/panel/test-models?refresh=1`.
+/// Mirrors `refreshCodexCatalogFromSlot` (`vm-test-chat.mjs:383-393`): hops ChatGPT
+/// `/backend-api/codex/models` through the Codex slot proxy (`rotate: false` so 401 never
+/// rotates OAuth tokens) and persists discovered models into `GptPolicyCache`.
+/// Returns `true` when live ChatGPT models were synced (`source: "chatgpt"`), else `false`.
+pub async fn refresh_codex_catalog_for_test_models(
+    vm_store: &VmStore,
+    project_root: &Path,
+    data_dir: &Path,
+    routing: &Value,
+    gpt_policy: &Arc<GptPolicyCache>,
+    http_direct: &reqwest::Client,
+    requested_vm_id: &str,
+) -> bool {
+    let Some(next_policy) = fetch_and_merge_codex_catalog_for_test_models_with_url(
+        vm_store,
+        project_root,
+        data_dir,
+        routing,
+        gpt_policy.policy(),
+        http_direct,
+        requested_vm_id,
+        CODEX_MODELS_URL,
+    )
+    .await
+    else {
+        return false;
+    };
+    if gpt_policy
+        .persist_synced_policy(&next_policy)
         .await
         .is_err()
     {
-        return panel_json(
-            StatusCode::SERVICE_UNAVAILABLE,
-            &json!({
-                "ok": false,
-                "error": { "code": "gpt_policy_persist_failed", "message": "无法保存 GPT 模型策略" },
-                "data": { "vm_id": used_vm, "catalog_version": catalog_version, "synced": 0 },
-            }),
-        );
+        // Still keep the refreshed in-memory catalog available even if PG write fails.
+        gpt_policy.replace_in_memory(next_policy);
     }
-    let catalog_sync = write_catalog_sync_entry(&cp, "ok", None, &added).await;
-    cp.notify_topology_resync("model_policy_sync_codex", &["settings"]);
-
-    let effective_models = list_gpt_policy_models(&current_policy);
-    let image_tools = list_image_tool_models(&current_policy);
-    let synced_count = ids.len();
-    panel_json(
-        StatusCode::OK,
-        &panel_ok(json!({
-            "policy": current_policy,
-            "models": effective_models,
-            "effective": effective_models,
-            "image_tools": image_tools,
-            "platform": "openai",
-            "synced": synced_count,
-            "source": "chatgpt",
-            "vm_id": used_vm,
-            "catalog_version": catalog_version,
-            "ids": ids,
-            "added": added,
-            "catalog_sync": catalog_sync,
-        })),
-    )
+    true
 }
 
-/// Pure assembly helper for `build_gateway_model_catalog`.
-pub fn build_gateway_model_catalog_from_policy(
+#[allow(clippy::too_many_arguments)]
+async fn fetch_and_merge_codex_catalog_for_test_models_with_url(
+    vm_store: &VmStore,
+    project_root: &Path,
+    data_dir: &Path,
+    routing: &Value,
+    current_policy: Value,
+    http_direct: &reqwest::Client,
+    requested_vm_id: &str,
+    models_url: &str,
+) -> Option<Value> {
+    let mut targets: Vec<(String, Value)> = Vec::new();
+    let req_id = requested_vm_id.trim();
+    if !req_id.is_empty() {
+        if let Some(vm_obj) = vm_store.read(req_id).ok().flatten() {
+            let jv = JsValue::Object(vm_obj);
+            if vm2_slot::kind::is_codex_vm(&jv) {
+                targets.push((req_id.to_owned(), to_serde(&jv)));
+            }
+        }
+    }
+    for (id, vm_obj) in scan_vm_records(&vm_store.vms_dir()).0 {
+        if targets.iter().any(|(tid, _)| tid == &id) {
+            continue;
+        }
+        let jv = JsValue::Object(vm_obj);
+        if vm2_slot::kind::is_codex_vm(&jv) {
+            targets.push((id, to_serde(&jv)));
+        }
+    }
+    if targets.is_empty() {
+        return None;
+    }
+
+    let configured_ver = routing
+        .get("codex")
+        .and_then(|c| c.get("catalog_client_version"))
+        .and_then(Value::as_str)
+        .unwrap_or("auto");
+    let Ok(catalog_version) =
+        resolve_codex_catalog_version_for(http_direct, data_dir, configured_ver).await
+    else {
+        return None;
+    };
+
+    let mut merged: HashMap<String, DiscoveredCodexModel> = HashMap::new();
+    for (vm_id, vm) in &targets {
+        let direct = is_local_egress_proxy(vm.get("proxy"));
+        let proxy_url = host_proxy_url_for_vm(vm);
+        if proxy_url.is_none() && !direct {
+            continue;
+        }
+        let Ok(client) =
+            build_slot_catalog_http_client(proxy_url.as_deref(), Duration::from_secs(15))
+        else {
+            continue;
+        };
+        let accounts = read_codex_accounts(project_root, vm_id);
+        let rows: Vec<Value> = if accounts.is_empty() {
+            vec![vm.get("codex").cloned().unwrap_or_else(|| json!({}))]
+        } else {
+            accounts
+        };
+        for account in rows {
+            let access = account
+                .get("access_token")
+                .or_else(|| vm.get("codex").and_then(|c| c.get("access_token")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if access.is_empty() {
+                continue;
+            }
+            let (jwt_acct, _, _, _) = decode_openai_jwt_claims(access);
+            let account_id = jwt_acct
+                .or_else(|| {
+                    account
+                        .get("chatgpt_account_id")
+                        .or_else(|| vm.get("codex").and_then(|c| c.get("chatgpt_account_id")))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            let ua = format!("{CODEX_CATALOG_ORIGINATOR}/{catalog_version} (linux x86_64)");
+            let mut req = client
+                .get(format!("{models_url}?client_version={catalog_version}"))
+                .header("accept", "application/json")
+                .header("authorization", format!("Bearer {access}"))
+                .header("user-agent", ua)
+                .header("originator", CODEX_CATALOG_ORIGINATOR)
+                .header("version", &catalog_version);
+            if !account_id.is_empty() {
+                req = req.header("chatgpt-account-id", account_id);
+            }
+            let Ok(resp) = req.send().await else {
+                continue;
+            };
+            if !resp.status().is_success() {
+                continue;
+            }
+            let payload: Value = resp.json().await.unwrap_or(Value::Null);
+            let models = parse_codex_model_catalog(&payload);
+            if models.is_empty() {
+                continue;
+            }
+            for m in models {
+                merged.insert(m.id.to_ascii_lowercase(), m);
+            }
+        }
+    }
+
+    if merged.is_empty() {
+        return None;
+    }
+
+    let now_iso = CpRoutesState::now_iso();
+    let (next_policy, _, _) =
+        merge_discovered_codex_models_into_policy(current_policy, merged, &now_iso);
+    Some(next_policy)
+}
+
+/// Returns `true` when `row.catalog.service_tiers` contains an object with `id === "priority"`.
+/// Mirrors `hasPriorityTier` (`legacy/node/src/lib/protocol/gpt-model-policy.mjs:63-68`).
+pub fn has_priority_tier(row: &Value) -> bool {
+    row.get("catalog")
+        .and_then(|c| c.get("service_tiers"))
+        .and_then(Value::as_array)
+        .is_some_and(|tiers| {
+            tiers.iter().any(|t| {
+                t.as_object()
+                    .and_then(|o| o.get("id"))
+                    .and_then(Value::as_str)
+                    == Some("priority")
+            })
+        })
+}
+
+fn bare_model_id_for_alias(id: &str) -> &str {
+    let trimmed = id.trim();
+    trimmed
+        .split('/')
+        .rfind(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+}
+
+/// Generate `<id>-fast` public model aliases for enabled `gpt-*` models with
+/// `expose_fast === true` and a `priority` service tier, skipping collisions with
+/// actual policy model ids or `codex.model_mappings` keys.
+/// Mirrors `listGptFastAliases` (`legacy/node/src/lib/protocol/gpt-model-policy.mjs:95-122`).
+pub fn list_gpt_fast_aliases(gpt_policy: &Value, mapping_keys: &[String]) -> Vec<Value> {
+    let Some(models_obj) = gpt_policy.get("models").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let actual_ids: HashSet<String> = models_obj.keys().map(|k| k.to_ascii_lowercase()).collect();
+    let mapped: HashSet<String> = mapping_keys
+        .iter()
+        .map(|k| bare_model_id_for_alias(k).to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut rows: Vec<(i64, &String, &Value)> = models_obj
+        .iter()
+        .map(|(id, row)| {
+            let sort = row.get("sort").and_then(Value::as_i64).unwrap_or(100);
+            (sort, id, row)
+        })
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
+
+    let mut out = Vec::new();
+    for (_, id, row) in rows {
+        let lower_id = id.to_ascii_lowercase();
+        if !lower_id.starts_with("gpt-") {
+            continue;
+        }
+        if row.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        if row.get("expose_fast").and_then(Value::as_bool) != Some(true) {
+            continue;
+        }
+        if !has_priority_tier(row) {
+            continue;
+        }
+        let alias_lower = format!("{lower_id}-fast");
+        if actual_ids.contains(&alias_lower) || mapped.contains(&alias_lower) {
+            continue;
+        }
+        let display_name = row
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id.as_str());
+        out.push(json!({
+            "id": format!("{id}-fast"),
+            "object": "model",
+            "type": "model",
+            "display_name": format!("{display_name} Fast"),
+            "owned_by": "openai",
+            "family": "codex",
+            "enabled": true,
+            "source": "gpt-model-policy",
+            "alias_of": id,
+            "service_tier": "priority",
+        }));
+    }
+    out
+}
+
+/// Extract `codex.model_mappings` keys from a routing JSON document.
+pub fn extract_codex_mapping_keys(routing: &Value) -> Vec<String> {
+    routing
+        .get("codex")
+        .and_then(|c| c.get("model_mappings"))
+        .and_then(Value::as_object)
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// Pure assembly helper for `build_gateway_model_catalog` including `-fast` aliases
+/// (respecting `codex.model_mappings` keys), enabled GPT image tools, and Claude official models.
+pub fn build_gateway_model_catalog_with_mappings(
     gpt_policy: &Value,
     claude_official: Option<&[Value]>,
+    mapping_keys: &[String],
 ) -> Value {
     let mut data: Vec<Value> = list_gpt_policy_models(gpt_policy)
         .into_iter()
@@ -1044,6 +1346,7 @@ pub fn build_gateway_model_catalog_from_policy(
             })
         })
         .collect();
+    data.extend(list_gpt_fast_aliases(gpt_policy, mapping_keys));
     for img in list_image_tool_models(gpt_policy) {
         if img.get("enabled").and_then(Value::as_bool) == Some(true) {
             data.push(json!({
@@ -1068,16 +1371,27 @@ pub fn build_gateway_model_catalog_from_policy(
     })
 }
 
+/// Pure assembly helper for `build_gateway_model_catalog`.
+pub fn build_gateway_model_catalog_from_policy(
+    gpt_policy: &Value,
+    claude_official: Option<&[Value]>,
+) -> Value {
+    build_gateway_model_catalog_with_mappings(gpt_policy, claude_official, &[])
+}
+
 /// Build the full `gatewayModelCatalog` (`{ object: "list", data: [...], source: "model-policy" }`)
-/// combining GPT policy models, GPT image tools, and Claude official models.
+/// combining GPT policy models, `-fast` aliases, GPT image tools, and Claude official models.
 pub async fn build_gateway_model_catalog(cp: &CpRoutesState) -> Value {
     let gpt_policy = load_gpt_model_policy(cp).await;
-    build_gateway_model_catalog_from_policy(
+    let routing = cp.routing.current();
+    let mapping_keys = extract_codex_mapping_keys(&routing);
+    build_gateway_model_catalog_with_mappings(
         &gpt_policy,
         cp.policy_store
             .official_models()
             .as_array()
             .map(Vec::as_slice),
+        &mapping_keys,
     )
 }
 
@@ -1315,5 +1629,172 @@ mod tests {
                 "gpt-image-2.5-sunburst",
             ]
         );
+    }
+
+    #[test]
+    fn list_gpt_fast_aliases_requires_expose_fast_and_priority_tier_and_avoids_collisions() {
+        let policy = json!({
+            "models": {
+                "gpt-5.4": {
+                    "id": "gpt-5.4",
+                    "display_name": "GPT-5.4",
+                    "enabled": true,
+                    "sort": 10,
+                    "expose_fast": true,
+                    "catalog": { "service_tiers": [{ "id": "priority", "name": "Priority" }] }
+                },
+                "gpt-5.5": {
+                    "id": "gpt-5.5",
+                    "display_name": "GPT-5.5",
+                    "enabled": true,
+                    "sort": 20,
+                    "expose_fast": true,
+                    "catalog": { "service_tiers": [{ "id": "default", "name": "Default" }] }
+                },
+                "gpt-5.6-sol": {
+                    "id": "gpt-5.6-sol",
+                    "display_name": "GPT-5.6 Sol",
+                    "enabled": true,
+                    "sort": 30,
+                    "expose_fast": true,
+                    "catalog": { "service_tiers": [{ "id": "priority", "name": "Priority" }] }
+                },
+                "gpt-5.3-codex": {
+                    "id": "gpt-5.3-codex",
+                    "display_name": "GPT-5.3 Codex",
+                    "enabled": false,
+                    "sort": 40,
+                    "expose_fast": true,
+                    "catalog": { "service_tiers": [{ "id": "priority", "name": "Priority" }] }
+                }
+            }
+        });
+        let mapping_keys = vec!["custom/gpt-5.6-sol-fast".to_owned()];
+        let aliases = list_gpt_fast_aliases(&policy, &mapping_keys);
+        assert_eq!(aliases.len(), 1);
+        assert_eq!(aliases[0]["id"], "gpt-5.4-fast");
+        assert_eq!(aliases[0]["display_name"], "GPT-5.4 Fast");
+        assert_eq!(aliases[0]["alias_of"], "gpt-5.4");
+        assert_eq!(aliases[0]["service_tier"], "priority");
+        assert_eq!(aliases[0]["owned_by"], "openai");
+
+        let claude = vec![json!({ "id": "claude-sonnet-4-6", "owned_by": "anthropic" })];
+        let full = build_gateway_model_catalog_with_mappings(&policy, Some(&claude), &mapping_keys);
+        let ids: Vec<&str> = full["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert!(ids.contains(&"gpt-5.4"));
+        assert!(ids.contains(&"gpt-5.4-fast"));
+        assert!(!ids.contains(&"gpt-5.6-sol-fast"));
+        assert!(ids.contains(&"gpt-image-2.6-flare"));
+        assert!(ids.contains(&"claude-sonnet-4-6"));
+    }
+
+    #[tokio::test]
+    async fn refresh_codex_catalog_for_test_models_fetches_live_and_never_rotates_on_401() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let project_root = std::env::temp_dir().join(format!(
+            "vm2api-codex-refresh-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let vms_dir = project_root.join("vms");
+        let data_dir = project_root.join("data");
+        std::fs::create_dir_all(&vms_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let vm_store = VmStore::new(
+            project_root.to_string_lossy().to_string(),
+            Arc::new(vm2_slot::util::SystemClock),
+        );
+        let vm_record = json!({
+            "id": "codex-vm-1",
+            "platform": "openai",
+            "codex_kernel": true,
+            "proxy": { "id": "local" },
+            "codex": {
+                "access_token": "tok-live",
+                "refresh_token": "rt-must-not-rotate",
+                "chatgpt_account_id": "acct-1"
+            }
+        });
+        std::fs::write(
+            vms_dir.join("codex-vm-1.json"),
+            serde_json::to_string_pretty(&vm_record).unwrap(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(Duration::from_secs(5), listener.accept()).await
+            {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"models":[{"slug":"gpt-6.4-live","display_name":"GPT-6.4 Live","service_tiers":[{"id":"priority","name":"Priority"}]}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let routing = json!({ "codex": { "catalog_client_version": "0.180.0" } });
+        let merged_policy = fetch_and_merge_codex_catalog_for_test_models_with_url(
+            &vm_store,
+            &project_root,
+            &data_dir,
+            &routing,
+            seed_gpt_policy(),
+            &reqwest::Client::new(),
+            "codex-vm-1",
+            &format!("http://{addr}/backend-api/codex/models"),
+        )
+        .await;
+        server.await.unwrap();
+        let merged_policy = merged_policy.expect("live refresh should succeed and return policy");
+        assert!(
+            merged_policy.pointer("/models/gpt-6.4-live").is_some(),
+            "discovered model must be merged into policy"
+        );
+
+        let listener_401 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_401 = listener_401.local_addr().unwrap();
+        let server_401 = tokio::spawn(async move {
+            if let Ok(Ok((mut sock, _))) =
+                tokio::time::timeout(Duration::from_secs(5), listener_401.accept()).await
+            {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp =
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        let res_401 = fetch_and_merge_codex_catalog_for_test_models_with_url(
+            &vm_store,
+            &project_root,
+            &data_dir,
+            &routing,
+            merged_policy,
+            &reqwest::Client::new(),
+            "codex-vm-1",
+            &format!("http://{addr_401}/backend-api/codex/models"),
+        )
+        .await;
+        server_401.await.unwrap();
+        assert!(
+            res_401.is_none(),
+            "401 must return None so caller falls back to source=policy"
+        );
+
+        let _ = std::fs::remove_dir_all(&project_root);
     }
 }

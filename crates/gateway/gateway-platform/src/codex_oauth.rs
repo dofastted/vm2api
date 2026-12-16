@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 /// Exact 13-header allowlist forwarded to `kin-codex-kernel` (`src/lib/protocol/handle-codex.mjs`).
 /// Authorization is attached inside `kin-codex-kernel` itself and never forwarded from callers.
@@ -71,6 +71,61 @@ pub const CODEX_KERNEL_RESPONSES_PATH: &str = "/internal/v1/codex/responses";
 /// Packed UDS endpoint path on `kin-codex-kernel`.
 pub const CODEX_KERNEL_RESPONSES_PACKED_PATH: &str = "/internal/v1/codex/responses/packed";
 
+/// Official Codex WebSocket v2 beta header value (`codex-kernel/upstream/headers.rs`).
+pub const WEBSOCKET_BETA: &str = "responses_websockets=2026-02-06";
+
+/// Official Codex Responses default excluded response fields (`codex-rs/core/src/client.rs`).
+pub const DEFAULT_CODEX_EXCLUDE: &str = "tools,usage.attribution";
+
+/// Official Codex Responses default excluded stream fields (`codex-rs/core/src/client.rs`).
+pub const DEFAULT_CODEX_EXCLUDE_STREAM_FIELDS: &str =
+    "delta.sequence_number,reasoning.added.encrypted_content";
+
+/// Official Codex interactive TUI originator & wire version baseline.
+pub const DEFAULT_CODEX_ORIGINATOR: &str = "codex-tui";
+pub const DEFAULT_CODEX_VERSION: &str = "0.177.3";
+pub const DEFAULT_CODEX_USER_AGENT: &str =
+    "codex-tui/0.177.3 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.3)";
+
+/// O(1) lookup set of managed identity, auth, and transport headers that MUST NEVER be forwarded
+/// verbatim from downstream callers (`codex-proxy-rs/transport/headers.rs` + `codex-kernel`).
+static MANAGED_CODEX_HEADERS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        "authorization",
+        "x-api-key",
+        "x-openai-actor-authorization",
+        "cookie",
+        "cookie2",
+        "chatgpt-account-id",
+        "chatgpt-project-id",
+        "openai-organization",
+        "openai-project",
+        "x-codex-installation-id",
+        "x-openai-internal-codex-residency",
+        "x-openai-account-routing-override",
+        "x-oai-attestation",
+        "x-oai-is",
+        "x-oai-is-update",
+        "originator",
+        "user-agent",
+        "version",
+        "openai-beta",
+        "x-codex-routing-hint",
+    ])
+});
+
+/// Returns `true` if `name` is a gateway-managed identity/auth/transport header that must be
+/// stripped from downstream callers and synthesized strictly from the selected slot/account.
+#[inline]
+pub fn is_managed_codex_header(name: &str) -> bool {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    MANAGED_CODEX_HEADERS.contains(lower.as_str())
+}
+
 /// Strongly-typed Codex OAuth `/v1/responses` payload (excludes `temperature` & `max_*tokens`, C2).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CodexOAuthPayload {
@@ -94,6 +149,8 @@ pub struct CodexOAuthPayload {
     pub prompt_cache_key: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub include: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub client_metadata: Option<Value>,
     pub store: bool,
     pub stream: bool,
 }
@@ -111,18 +168,28 @@ pub struct CodexKernelAccount {
     #[serde(rename = "ref")]
     pub account_ref: String,
     pub env_generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub binding_generation: Option<u64>,
 }
 
-/// Runtime slot identity & WebSocket replay options inside [`CodexKernelEnvelope`].
+/// Runtime slot identity, telemetry, & WebSocket replay options inside [`CodexKernelEnvelope`].
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CodexKernelOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub installation_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub client_environment: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub telemetry_runtime: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub user_agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub upstream_transport: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub client_features: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub analytics: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub ws_replay: Option<Value>,
 }
 
@@ -131,6 +198,10 @@ impl CodexKernelOptions {
         self.installation_id.is_none()
             && self.client_environment.is_none()
             && self.telemetry_runtime.is_none()
+            && self.user_agent.is_none()
+            && self.upstream_transport.is_none()
+            && self.client_features.is_none()
+            && self.analytics.is_none()
             && self.ws_replay.is_none()
     }
 }
@@ -142,9 +213,11 @@ pub struct CodexKernelEnvelope {
     pub headers: BTreeMap<String, String>,
     pub stream: bool,
     pub session: CodexKernelSession,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub account: Option<CodexKernelAccount>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub options: Option<CodexKernelOptions>,
 }
 
@@ -153,6 +226,7 @@ pub struct CodexKernelEnvelope {
 pub struct CodexKernelEnvelopeConfig {
     pub inbound_headers: HeaderMap,
     pub session_id: Option<String>,
+    pub request_id: Option<String>,
     pub account: Option<CodexKernelAccount>,
     pub options: CodexKernelOptions,
     pub use_packed: bool,
@@ -224,7 +298,8 @@ impl CodexOAuthBuilder {
             },
         };
 
-        let headers = build_codex_kernel_headers_for_slot(
+        let mut payload = payload;
+        let mut headers = build_codex_kernel_headers_for_slot(
             &self.envelope_config.inbound_headers,
             &draft.passthrough().extra_fields,
             &payload,
@@ -245,14 +320,30 @@ impl CodexOAuthBuilder {
                 .map(str::to_owned)
                 .or_else(|| (!ctx.slot_id.is_empty()).then(|| ctx.slot_id.to_string()))
                 .or_else(|| (!ctx.account_id.is_empty()).then(|| ctx.account_id.to_string()))?;
+            let binding_gen = extra.get("binding_generation").and_then(Value::as_u64);
             Some(CodexKernelAccount {
                 account_ref: acct_ref,
                 env_generation: env_gen,
+                binding_generation: binding_gen,
             })
         });
 
-        let mut opts = self.envelope_config.options.clone();
         let extra = &draft.passthrough().extra_fields;
+        let request_id = self
+            .envelope_config
+            .request_id
+            .clone()
+            .or_else(|| {
+                extra
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .or_else(|| headers.get("x-client-request-id").cloned());
+
+        let mut opts = self.envelope_config.options.clone();
         if opts.installation_id.is_none() && !switched_or_purified {
             opts.installation_id = extra
                 .get("installation_id")
@@ -266,10 +357,69 @@ impl CodexOAuthBuilder {
         if opts.telemetry_runtime.is_none() {
             opts.telemetry_runtime = extra.get("telemetry_runtime").cloned();
         }
+        if opts
+            .user_agent
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            opts.user_agent = extra
+                .get("user_agent")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if opts
+            .upstream_transport
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        {
+            opts.upstream_transport = extra
+                .get("upstream_transport")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if opts.client_features.is_none() {
+            opts.client_features = extra.get("client_features").and_then(Value::as_bool);
+        }
+        if opts.analytics.is_none() {
+            opts.analytics = extra.get("analytics").and_then(Value::as_bool);
+        }
         if ctx.slot_switched {
             opts.ws_replay = None;
         } else if opts.ws_replay.is_none() {
             opts.ws_replay = extra.get("ws_replay").cloned();
+        }
+
+        // When `client_features` is explicitly enabled and we have a UUID installation_id,
+        // synthesize `client_metadata` and rewrite `x-codex-turn-metadata.installation_id`.
+        if opts.client_features == Some(true) {
+            let seed = if !ctx.slot_id.is_empty() {
+                ctx.slot_id.as_str()
+            } else if !ctx.account_id.is_empty() {
+                ctx.account_id.as_str()
+            } else {
+                "codex-default-slot"
+            };
+            let device_uuid = ensure_uuid_v4_installation_id(opts.installation_id.as_deref(), seed);
+            opts.installation_id = Some(device_uuid.clone());
+            if opts.client_environment.is_none() {
+                opts.client_environment = Some(default_codex_client_environment());
+            }
+            if opts.telemetry_runtime.is_none() {
+                opts.telemetry_runtime = Some(default_codex_telemetry_runtime());
+            }
+            inject_codex_client_metadata(
+                &mut payload,
+                &mut headers,
+                &device_uuid,
+                DEFAULT_CODEX_ORIGINATOR,
+                session.session_id.as_deref(),
+                request_id.as_deref(),
+                true,
+            );
         }
 
         CodexKernelEnvelope {
@@ -277,6 +427,7 @@ impl CodexOAuthBuilder {
             headers,
             stream: true,
             session,
+            request_id,
             account,
             options: (!opts.is_empty()).then_some(opts),
         }
@@ -318,8 +469,9 @@ impl PlatformBuilder for CodexOAuthBuilder {
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-        let (instructions, input) =
+        let (instructions, mut input) =
             build_responses_instructions_and_input_for_slot(draft, instructions_kept, Some(ctx));
+        normalize_codex_input_items_compat(&mut input);
 
         let target_scope = if !ctx.slot_id.is_empty() {
             ctx.slot_id.as_str()
@@ -372,13 +524,15 @@ impl PlatformBuilder for CodexOAuthBuilder {
             service_tier,
             prompt_cache_key: draft.passthrough().prompt_cache_key.clone(),
             include,
+            client_metadata: None,
             // C2 hard invariants: Codex OAuth always locks `store: false` and `stream: true`,
             // and physically omits `temperature`, `max_tokens`, and `prompt_cache_retention`.
             store: false,
             stream: true,
         };
 
-        let envelope = self.build_kernel_envelope(draft, ctx, payload.clone());
+        let envelope = self.build_kernel_envelope(draft, ctx, payload);
+        let payload = envelope.body.clone();
         let wire_headers = btree_headers_to_header_map(&envelope.headers);
         let endpoint_path = if self.envelope_config.use_packed {
             CompactString::const_new(CODEX_KERNEL_RESPONSES_PACKED_PATH)
@@ -429,6 +583,198 @@ pub fn mark_unsatisfiable_tool_schema(
         target_scope: CompactString::new(target_scope),
         tool_signature_hash: codex_tool_signature_hash(name, parameters),
     });
+}
+
+fn extract_unsatisfiable_tool_name(error_text: &str) -> Option<String> {
+    let lower = error_text.to_ascii_lowercase();
+    for marker in [
+        "invalid schema for function '",
+        "invalid schema for function \"",
+        "invalid schema for function `",
+        "for function '",
+        "for function \"",
+        "for function `",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let quote = marker.as_bytes()[marker.len() - 1] as char;
+            let rest = &error_text[pos + marker.len()..];
+            if let Some(end) = rest.find(quote) {
+                let name = rest[..end].trim();
+                if !name.is_empty() && !name.starts_with("tools[") {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_unsatisfiable_tool_index(error_text: &str) -> Option<usize> {
+    let lower = error_text.to_ascii_lowercase();
+    let start = lower.find("tools[")?;
+    let rest = &lower[start + "tools[".len()..];
+    let end = rest.find(']')?;
+    rest[..end].trim().parse::<usize>().ok()
+}
+
+/// Marks offending tool(s) in `cache` using the exact same normalized parameters and
+/// per-tool FNV-1a [`codex_tool_signature_hash`] queried by [`build_codex_function_tools`].
+///
+/// If `error_text` pinpoints a specific tool name or non-namespace `tools[N]` index, only that
+/// tool is marked; otherwise every non-custom function tool whose `strict` is not already `false`
+/// is marked so the immediate retry downgrades to `"strict": false`.
+pub fn mark_unsatisfiable_tools_for_draft(
+    cache: &UnfitFeatureCache,
+    target_scope: &str,
+    draft: &AttemptDraft,
+    error_text: &str,
+) -> usize {
+    struct Candidate {
+        trimmed_name: String,
+        wire_name: String,
+        qualified_upstream_name: String,
+        parameters: Value,
+        strict_is_false: bool,
+        outbound_index: usize,
+        inside_namespace: bool,
+    }
+
+    let mut candidates: Vec<Candidate> = Vec::new();
+    let mut ns_positions: HashMap<CompactString, usize> = HashMap::new();
+    let mut outbound_len = 0usize;
+
+    for tool in draft.tools() {
+        if let Some(srv_ty) = tool.server_tool_type.as_deref() {
+            if srv_ty.starts_with("web_search")
+                || (tool.raw_server_spec.is_some() && !srv_ty.contains("_202"))
+            {
+                outbound_len += 1;
+            }
+            continue;
+        }
+        let trimmed_name = tool.name.trim();
+        if trimmed_name.is_empty() {
+            continue;
+        }
+        let upstream_name = draft.id_map.to_upstream_tool_name(trimmed_name);
+        let ns_opt = tool
+            .namespace
+            .as_ref()
+            .filter(|s| !s.trim().is_empty() && upstream_name == trimmed_name);
+        let (wire_name, outbound_index, inside_namespace) = if let Some(ns) = ns_opt {
+            let raw_name = tool
+                .namespace_raw_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    let prefix = format!("{ns}__");
+                    trimmed_name.strip_prefix(&prefix).unwrap_or(trimmed_name)
+                });
+            let pos = if let Some(&existing) = ns_positions.get(ns) {
+                existing
+            } else {
+                let p = outbound_len;
+                outbound_len += 1;
+                ns_positions.insert(ns.clone(), p);
+                p
+            };
+            (raw_name.to_owned(), pos, true)
+        } else {
+            let p = outbound_len;
+            outbound_len += 1;
+            (upstream_name.to_owned(), p, false)
+        };
+
+        if tool.custom_tool || wire_name.trim().is_empty() {
+            continue;
+        }
+
+        let parameters =
+            crate::normalize_outbound_tool_input_schema(trimmed_name, &tool.input_schema)
+                .unwrap_or_else(|_| {
+                    if tool.input_schema.is_object() {
+                        tool.input_schema.clone()
+                    } else {
+                        json!({ "type": "object", "properties": {} })
+                    }
+                });
+
+        candidates.push(Candidate {
+            trimmed_name: trimmed_name.to_owned(),
+            wire_name,
+            qualified_upstream_name: upstream_name.to_owned(),
+            parameters,
+            strict_is_false: tool.strict == Some(false),
+            outbound_index,
+            inside_namespace,
+        });
+    }
+
+    let mark_candidate = |c: &Candidate| {
+        mark_unsatisfiable_tool_schema(cache, target_scope, &c.wire_name, &c.parameters);
+        if c.qualified_upstream_name != c.wire_name {
+            mark_unsatisfiable_tool_schema(
+                cache,
+                target_scope,
+                &c.qualified_upstream_name,
+                &c.parameters,
+            );
+        }
+    };
+
+    if let Some(target_name) = extract_unsatisfiable_tool_name(error_text) {
+        let mut matched = 0usize;
+        for c in &candidates {
+            if c.wire_name == target_name
+                || c.qualified_upstream_name == target_name
+                || c.trimmed_name == target_name
+                || c.wire_name.eq_ignore_ascii_case(&target_name)
+                || c.qualified_upstream_name.eq_ignore_ascii_case(&target_name)
+                || c.trimmed_name.eq_ignore_ascii_case(&target_name)
+            {
+                mark_candidate(c);
+                matched += 1;
+            }
+        }
+        if matched > 0 {
+            return matched;
+        }
+    }
+
+    if let Some(target_idx) = extract_unsatisfiable_tool_index(error_text) {
+        let indexed: Vec<&Candidate> = candidates
+            .iter()
+            .filter(|c| c.outbound_index == target_idx)
+            .collect();
+        if indexed.len() == 1 && !indexed[0].inside_namespace {
+            mark_candidate(indexed[0]);
+            return 1;
+        }
+        if !indexed.is_empty() {
+            for c in &indexed {
+                if !c.strict_is_false {
+                    mark_candidate(c);
+                }
+            }
+            return indexed.len();
+        }
+    }
+
+    let mut marked = 0usize;
+    for c in &candidates {
+        if !c.strict_is_false {
+            mark_candidate(c);
+            marked += 1;
+        }
+    }
+    if marked == 0 {
+        for c in &candidates {
+            mark_candidate(c);
+            marked += 1;
+        }
+    }
+    marked
 }
 
 /// Matches the upstream 400 `invalid_json_schema` / `Unsatisfiable schema` error returned by
@@ -540,6 +886,10 @@ pub fn build_codex_kernel_headers_for_slot(
     let mut out = BTreeMap::new();
 
     for allow_name in CODEX_KERNEL_HEADER_ALLOWLIST {
+        if allow_name == "x-codex-installation-id" {
+            // Installation identity MUST come exclusively from the selected slot/account, never downstream.
+            continue;
+        }
         if let Some(v) = lookup_codex_inbound_header(inbound_headers, extra_fields, allow_name) {
             out.insert(allow_name.to_owned(), v);
         }
@@ -652,9 +1002,558 @@ fn normalize_codex_service_tier(draft: &AttemptDraft) -> Option<String> {
         .filter(|s| !s.is_empty())?;
     if raw.eq_ignore_ascii_case("fast") {
         Some("priority".to_owned())
+    } else if draft.facts().inbound_proto != WireProtocol::OpenAiResponses
+        && (raw.eq_ignore_ascii_case("auto") || raw.eq_ignore_ascii_case("default"))
+    {
+        // Translated requests follow Codex client omission of default/auto service tiers.
+        None
     } else {
         Some(raw.to_owned())
     }
+}
+
+/// Applies Codex OAuth wire-level compatibility normalization to outbound `input[]` items
+/// (`codex-proxy-rs/compat/{request.rs,chat.rs}`):
+/// - Strips `status` on replayed `reasoning` items and drops redundant non-empty `content` when
+///   `encrypted_content` is present.
+/// - Strips generic `item_*` IDs on inline-text `message` items when not referenced by any
+///   `item_reference`.
+/// - Deterministically shortens any remaining `call_id` exceeding 64 bytes & 64 chars while
+///   keeping call <-> output IDs paired.
+pub fn normalize_codex_input_items_compat(input: &mut [Value]) {
+    let mut referenced_ids: HashSet<String> = HashSet::new();
+    let mut candidate_message_indices: Vec<usize> = Vec::new();
+    let mut has_overlong_call_id = false;
+    let over_limit = |id: &str| {
+        id.len() > gateway_proto::MAX_CODEX_CALL_ID_LEN
+            && id.chars().count() > gateway_proto::MAX_CODEX_CALL_ID_LEN
+    };
+
+    for (idx, item) in input.iter_mut().enumerate() {
+        let Some(obj) = item.as_object_mut() else {
+            continue;
+        };
+        if obj
+            .get("call_id")
+            .and_then(Value::as_str)
+            .is_some_and(over_limit)
+        {
+            has_overlong_call_id = true;
+        }
+        let kind = obj.get("type").and_then(Value::as_str);
+        match kind {
+            Some("reasoning") => {
+                obj.remove("status");
+                let has_encrypted = obj
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_non_empty_content = obj
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| !arr.is_empty());
+                if has_encrypted && has_non_empty_content {
+                    obj.remove("content");
+                }
+            }
+            Some("message") => {
+                let has_generic_id = obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.starts_with("item_"));
+                if has_generic_id && codex_message_has_inline_text_content(obj) {
+                    candidate_message_indices.push(idx);
+                }
+            }
+            _ => {
+                let is_ref = kind == Some("item_reference")
+                    || (obj.get("type").is_none_or(Value::is_null)
+                        && !obj.contains_key("role")
+                        && !obj.contains_key("content"));
+                if is_ref {
+                    if let Some(id) = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .filter(|id| id.starts_with("item_"))
+                    {
+                        referenced_ids.insert(id.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    for idx in candidate_message_indices {
+        if let Some(obj) = input[idx].as_object_mut() {
+            let unreferenced = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !referenced_ids.contains(id));
+            if unreferenced {
+                obj.remove("id");
+            }
+        }
+    }
+
+    if has_overlong_call_id {
+        let mut used: HashSet<String> = input
+            .iter()
+            .filter_map(|item| item.get("call_id").and_then(Value::as_str))
+            .filter(|id| !over_limit(id))
+            .map(str::to_owned)
+            .collect();
+        let mut aliases: HashMap<String, String> = HashMap::new();
+        for item in input.iter_mut() {
+            let Some(field) = item.get_mut("call_id") else {
+                continue;
+            };
+            if let Some(id) = field.as_str().filter(|id| over_limit(id)) {
+                let alias = aliases
+                    .entry(id.to_owned())
+                    .or_insert_with(|| gateway_proto::shorten_codex_call_id(id, &mut used))
+                    .clone();
+                *field = Value::String(alias);
+            }
+        }
+    }
+}
+
+fn codex_message_has_inline_text_content(obj: &Map<String, Value>) -> bool {
+    matches!(
+        obj.get("role").and_then(Value::as_str),
+        Some("user" | "assistant" | "developer" | "system")
+    ) && !obj.contains_key("encrypted_content")
+        && match obj.get("content") {
+            Some(Value::String(text)) => !text.is_empty(),
+            Some(Value::Array(parts)) => {
+                !parts.is_empty()
+                    && parts.iter().all(|part| {
+                        matches!(
+                            part.get("type").and_then(Value::as_str),
+                            Some("input_text" | "output_text")
+                        ) && part.get("text").is_some_and(Value::is_string)
+                    })
+            }
+            _ => false,
+        }
+}
+
+/// Validates canonical 8-4-4-4-12 hexadecimal UUID format (`codex-kernel/contract/config.rs`).
+pub fn looks_like_uuid(value: &str) -> bool {
+    let trimmed = value.trim();
+    let groups: Vec<&str> = trimmed.split('-').collect();
+    groups.len() == 5
+        && groups
+            .iter()
+            .zip([8usize, 4, 4, 4, 12])
+            .all(|(g, len)| g.len() == len && g.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Returns a valid UUID v4 `installation_id` / `device_id`: uses `raw` when it is already a valid
+/// UUID, otherwise deterministically derives a valid UUID v4 from `seed`.
+pub fn ensure_uuid_v4_installation_id(raw: Option<&str>, seed: &str) -> String {
+    if let Some(id) = raw.map(str::trim).filter(|s| looks_like_uuid(s)) {
+        return id.to_ascii_lowercase();
+    }
+    gateway_proto::uuid_from_seed(&format!("codex-install:{seed}")).to_string()
+}
+
+/// Default Linux `x86_64` `client_environment` matching official Codex CLI TUI facts.
+pub fn default_codex_client_environment() -> Value {
+    json!({
+        "os_release": { "id": "debian", "version_id": "12" },
+        "machine": "x86_64",
+        "term": "xterm-256color"
+    })
+}
+
+/// Default Linux `x86_64` `telemetry_runtime` matching official Codex CLI analytics runtime.
+pub fn default_codex_telemetry_runtime() -> Value {
+    json!({
+        "runtime_os": "linux",
+        "runtime_os_version": "12.0.0",
+        "runtime_arch": "x86_64"
+    })
+}
+
+/// Returns `true` when headers denote a Guardian sampler role (`classifier` / `housekeeper`).
+pub fn is_codex_guardian_sampler_headers(headers: &BTreeMap<String, String>) -> bool {
+    headers
+        .get("x-codex-guardian")
+        .or_else(|| headers.get("x-codex-guardian-role"))
+        .is_some_and(|role| {
+            role.trim().eq_ignore_ascii_case("classifier")
+                || role.trim().eq_ignore_ascii_case("housekeeper")
+        })
+}
+
+/// Rewrites or injects `installation_id` inside `x-codex-turn-metadata` JSON to `device_id`.
+pub fn rewrite_codex_turn_metadata_installation_id(raw: Option<&str>, device_id: &str) -> String {
+    if let Some(existing) = raw.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(mut val) = serde_json::from_str::<Value>(existing) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "installation_id".to_owned(),
+                    Value::String(device_id.to_owned()),
+                );
+                if let Ok(serialized) = serde_json::to_string(&val) {
+                    return serialized;
+                }
+            }
+        }
+    }
+    json!({ "installation_id": device_id }).to_string()
+}
+
+/// Injects `client_metadata` (`x-codex-installation-id`, `originator`, `session_id`, `turn_id`)
+/// into `payload` and aligns `x-codex-turn-metadata.installation_id` with `device_id`
+/// (`codex-kernel/upstream/options.rs`).
+pub fn inject_codex_client_metadata(
+    payload: &mut CodexOAuthPayload,
+    headers: &mut BTreeMap<String, String>,
+    device_id: &str,
+    originator: &str,
+    session_id: Option<&str>,
+    turn_id: Option<&str>,
+    client_features: bool,
+) {
+    if !client_features {
+        payload.client_metadata = None;
+        if let Some(raw) = headers.get("x-codex-turn-metadata").cloned() {
+            if let Ok(mut val) = serde_json::from_str::<Value>(raw.trim()) {
+                if let Some(obj) = val.as_object_mut() {
+                    obj.remove("installation_id");
+                    if let Ok(s) = serde_json::to_string(&val) {
+                        headers.insert("x-codex-turn-metadata".to_owned(), s);
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let guardian_sampler = is_codex_guardian_sampler_headers(headers);
+    let mut meta = match payload.client_metadata.take() {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    let has_existing_install = meta.contains_key("x-codex-installation-id");
+    if !guardian_sampler || has_existing_install {
+        meta.insert(
+            "x-codex-installation-id".to_owned(),
+            Value::String(device_id.to_owned()),
+        );
+    }
+    if !guardian_sampler {
+        meta.insert(
+            "originator".to_owned(),
+            Value::String(originator.to_owned()),
+        );
+    }
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        meta.insert("session_id".to_owned(), Value::String(sid.to_owned()));
+    }
+    if let Some(tid) = turn_id.map(str::trim).filter(|s| !s.is_empty()) {
+        meta.insert("turn_id".to_owned(), Value::String(tid.to_owned()));
+    }
+    payload.client_metadata = Some(Value::Object(meta));
+
+    let rewritten = rewrite_codex_turn_metadata_installation_id(
+        headers.get("x-codex-turn-metadata").map(String::as_str),
+        device_id,
+    );
+    headers.insert("x-codex-turn-metadata".to_owned(), rewritten);
+}
+
+/// Assembles canonical outbound Codex HTTP or WebSocket headers in official TUI insertion order
+/// (`codex-kernel/upstream/headers.rs` `PLAN` / `WEBSOCKET_PLAN`), stripping all downstream
+/// managed identity/auth headers and injecting account-scoped identity & exclude defaults.
+pub fn assemble_codex_outbound_headers(
+    envelope: &CodexKernelEnvelope,
+    access_token: Option<&str>,
+    chatgpt_account_id: Option<&str>,
+    for_websocket: bool,
+) -> Vec<(String, String)> {
+    let header_raw = |name: &str| -> Option<&str> {
+        envelope
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    let header_non_empty =
+        |name: &str| -> Option<&str> { header_raw(name).map(str::trim).filter(|v| !v.is_empty()) };
+    let header_or_default = |name: &'static str, default_val: &'static str| -> Option<String> {
+        match header_raw(name) {
+            Some(raw) => {
+                let t = raw.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            }
+            None => Some(default_val.to_owned()),
+        }
+    };
+
+    let conversation = envelope
+        .session
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let user_agent = envelope
+        .options
+        .as_ref()
+        .and_then(|o| o.user_agent.as_deref())
+        .map(str::trim)
+        .filter(|ua| !ua.is_empty() && !ua.eq_ignore_ascii_case("auto"))
+        .unwrap_or(DEFAULT_CODEX_USER_AGENT);
+
+    let (originator, version) = user_agent
+        .split_whitespace()
+        .next()
+        .and_then(|tok| tok.split_once('/'))
+        .filter(|(o, v)| !o.is_empty() && !v.is_empty())
+        .unwrap_or((DEFAULT_CODEX_ORIGINATOR, DEFAULT_CODEX_VERSION));
+
+    let installation_id = envelope
+        .options
+        .as_ref()
+        .and_then(|o| o.installation_id.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+
+    let turn_metadata = header_non_empty("x-codex-turn-metadata").map(|raw| {
+        if let Some(dev_id) = installation_id {
+            rewrite_codex_turn_metadata_installation_id(Some(raw), dev_id)
+        } else {
+            raw.to_owned()
+        }
+    });
+
+    let body_subagent = envelope
+        .body
+        .client_metadata
+        .as_ref()
+        .and_then(|m| m.get("x-openai-subagent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let routing_hint = {
+        let model = envelope.body.model.trim();
+        if !model.is_empty() && !model.contains([';', '=']) {
+            let tier = envelope
+                .body
+                .service_tier
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !tier.is_empty() && !matches!(tier.as_str(), "auto" | "standard" | "default") {
+                Some(format!("model={model};tier={tier}"))
+            } else {
+                Some(format!("model={model}"))
+            }
+        } else {
+            None
+        }
+    };
+
+    let mut out: Vec<(String, String)> = Vec::with_capacity(24);
+    let mut push = |name: &str, value: Option<String>| {
+        if let Some(v) = value {
+            if !v.is_empty() && !v.bytes().any(|b| b == b'\r' || b == b'\n') {
+                out.push((name.to_owned(), v));
+            }
+        }
+    };
+
+    push("version", Some(version.to_owned()));
+    push(
+        "x-codex-exclude-stream-fields",
+        header_or_default(
+            "x-codex-exclude-stream-fields",
+            DEFAULT_CODEX_EXCLUDE_STREAM_FIELDS,
+        ),
+    );
+    push(
+        "x-codex-exclude",
+        header_or_default("x-codex-exclude", DEFAULT_CODEX_EXCLUDE),
+    );
+    push(
+        "x-codex-beta-features",
+        header_non_empty("x-codex-beta-features").map(str::to_owned),
+    );
+
+    if for_websocket {
+        // WEBSOCKET_PLAN order (drops x-codex-turn-state & x-openai-internal-codex-responses-lite).
+        push(
+            "x-client-request-id",
+            header_non_empty("x-client-request-id")
+                .or(conversation)
+                .map(str::to_owned),
+        );
+        push(
+            "session-id",
+            header_non_empty("session-id")
+                .or_else(|| header_non_empty("session_id"))
+                .or(conversation)
+                .map(str::to_owned),
+        );
+        push(
+            "thread-id",
+            header_non_empty("thread-id")
+                .or(conversation)
+                .map(str::to_owned),
+        );
+        push(
+            "x-codex-window-id",
+            header_non_empty("x-codex-window-id").map(str::to_owned),
+        );
+        push("x-codex-turn-metadata", turn_metadata);
+        push(
+            "x-codex-parent-thread-id",
+            header_non_empty("x-codex-parent-thread-id").map(str::to_owned),
+        );
+        push(
+            "x-openai-subagent",
+            header_non_empty("x-openai-subagent")
+                .or(body_subagent)
+                .map(str::to_owned),
+        );
+        push(
+            "x-openai-memgen-request",
+            header_non_empty("x-openai-memgen-request").map(str::to_owned),
+        );
+        push(
+            "x-responsesapi-include-timing-metrics",
+            header_non_empty("x-responsesapi-include-timing-metrics").map(str::to_owned),
+        );
+        push(
+            "traceparent",
+            header_non_empty("traceparent").map(str::to_owned),
+        );
+        push(
+            "tracestate",
+            header_non_empty("tracestate").map(str::to_owned),
+        );
+        if let Some(guardian) = header_non_empty("x-codex-guardian") {
+            push("x-codex-guardian", Some(guardian.to_owned()));
+        } else {
+            push("x-codex-routing-hint", routing_hint);
+        }
+        push("openai-beta", Some(WEBSOCKET_BETA.to_owned()));
+        push(
+            "x-codex-installation-id",
+            installation_id.map(str::to_owned),
+        );
+        push("originator", Some(originator.to_owned()));
+        push("user-agent", Some(user_agent.to_owned()));
+        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
+            let auth = if tok.starts_with("Bearer ") {
+                tok.to_owned()
+            } else {
+                format!("Bearer {tok}")
+            };
+            push("authorization", Some(auth));
+        }
+        push(
+            "chatgpt-account-id",
+            chatgpt_account_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        );
+    } else {
+        // HTTP PLAN order (`codex-kernel/upstream/headers.rs`).
+        push(
+            "x-codex-turn-state",
+            header_non_empty("x-codex-turn-state").map(str::to_owned),
+        );
+        push(
+            "x-codex-window-id",
+            header_non_empty("x-codex-window-id").map(str::to_owned),
+        );
+        push("x-codex-turn-metadata", turn_metadata);
+        push(
+            "x-codex-parent-thread-id",
+            header_non_empty("x-codex-parent-thread-id").map(str::to_owned),
+        );
+        push(
+            "x-openai-subagent",
+            header_non_empty("x-openai-subagent")
+                .or(body_subagent)
+                .map(str::to_owned),
+        );
+        push(
+            "x-openai-memgen-request",
+            header_non_empty("x-openai-memgen-request").map(str::to_owned),
+        );
+        push(
+            "x-openai-internal-codex-responses-lite",
+            header_non_empty("x-openai-internal-codex-responses-lite").map(str::to_owned),
+        );
+        push(
+            "x-responsesapi-include-timing-metrics",
+            header_non_empty("x-responsesapi-include-timing-metrics").map(str::to_owned),
+        );
+        push(
+            "traceparent",
+            header_non_empty("traceparent").map(str::to_owned),
+        );
+        push(
+            "tracestate",
+            header_non_empty("tracestate").map(str::to_owned),
+        );
+        if let Some(guardian) = header_non_empty("x-codex-guardian") {
+            push("x-codex-guardian", Some(guardian.to_owned()));
+        } else {
+            push("x-codex-routing-hint", routing_hint);
+        }
+        push(
+            "x-codex-installation-id",
+            installation_id.map(str::to_owned),
+        );
+        push(
+            "x-client-request-id",
+            header_non_empty("x-client-request-id")
+                .or(conversation)
+                .map(str::to_owned),
+        );
+        push(
+            "session-id",
+            header_non_empty("session-id")
+                .or_else(|| header_non_empty("session_id"))
+                .or(conversation)
+                .map(str::to_owned),
+        );
+        push(
+            "thread-id",
+            header_non_empty("thread-id")
+                .or(conversation)
+                .map(str::to_owned),
+        );
+        push("accept", Some("text/event-stream".to_owned()));
+        push("content-type", Some("application/json".to_owned()));
+        if let Some(tok) = access_token.map(str::trim).filter(|s| !s.is_empty()) {
+            let auth = if tok.starts_with("Bearer ") {
+                tok.to_owned()
+            } else {
+                format!("Bearer {tok}")
+            };
+            push("authorization", Some(auth));
+        }
+        push(
+            "chatgpt-account-id",
+            chatgpt_account_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        );
+        push("originator", Some(originator.to_owned()));
+        push("user-agent", Some(user_agent.to_owned()));
+    }
+
+    out
 }
 
 fn build_codex_reasoning(
@@ -766,6 +1665,9 @@ fn normalize_responses_text_format(rf: &Value) -> Option<Value> {
             }
         }
         "text" => Some(json!({ "type": "text" })),
+        // Gemini `text/x.enum` (`{"type":"enum","values":[...]}`) is not a valid OpenAI Responses
+        // `text.format`; enforced via canonical prompt directive in `build_responses_instructions_and_input_for_slot`.
+        "enum" => None,
         _ => Some(Value::Object(fmt.clone())),
     }
 }
@@ -899,14 +1801,19 @@ pub(crate) fn build_codex_function_tools(
                     let prefix = format!("{ns}__");
                     trimmed_name.strip_prefix(&prefix).unwrap_or(trimmed_name)
                 });
-            if !tool.custom_tool {
-                let _ =
-                    crate::normalize_outbound_tool_input_schema(trimmed_name, &tool.input_schema)?;
-            }
+            let normalized_parameters = if !tool.custom_tool {
+                Some(crate::normalize_outbound_tool_input_schema(
+                    trimmed_name,
+                    &tool.input_schema,
+                )?)
+            } else {
+                None
+            };
             if let Some(inner_val) = flat_tool_to_responses_value_inner(
                 tool,
                 raw_name,
                 upstream_name,
+                normalized_parameters,
                 unfit_cache,
                 target_scope,
                 force_strict_false,
@@ -936,13 +1843,19 @@ pub(crate) fn build_codex_function_tools(
             continue;
         }
 
-        if !tool.custom_tool {
-            let _ = crate::normalize_outbound_tool_input_schema(trimmed_name, &tool.input_schema)?;
-        }
+        let normalized_parameters = if !tool.custom_tool {
+            Some(crate::normalize_outbound_tool_input_schema(
+                trimmed_name,
+                &tool.input_schema,
+            )?)
+        } else {
+            None
+        };
         if let Some(fn_val) = flat_tool_to_responses_value_inner(
             tool,
             upstream_name,
             upstream_name,
+            normalized_parameters,
             unfit_cache,
             target_scope,
             force_strict_false,
@@ -954,10 +1867,12 @@ pub(crate) fn build_codex_function_tools(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flat_tool_to_responses_value_inner(
     tool: &FlatToolDef,
     wire_name: &str,
     qualified_upstream_name: &str,
+    normalized_parameters: Option<Value>,
     unfit_cache: Option<&UnfitFeatureCache>,
     target_scope: &str,
     force_strict_false: bool,
@@ -1000,11 +1915,13 @@ fn flat_tool_to_responses_value_inner(
         }
         return Some(Value::Object(obj));
     }
-    let parameters = if tool.input_schema.is_object() {
-        tool.input_schema.clone()
-    } else {
-        json!({ "type": "object", "properties": {} })
-    };
+    let parameters = normalized_parameters.unwrap_or_else(|| {
+        if tool.input_schema.is_object() {
+            tool.input_schema.clone()
+        } else {
+            json!({ "type": "object", "properties": {} })
+        }
+    });
 
     let downgraded = force_strict_false
         || unfit_cache.is_some_and(|cache| {
@@ -1159,6 +2076,42 @@ pub(crate) fn build_responses_tool_choice(draft: &AttemptDraft, has_tools: bool)
 
 /// Shared flat-IR-to-Responses `instructions` + `input[]` builder used by both
 /// [`CodexOAuthBuilder`] and [`crate::api_direct::OpenAiApiDirectBuilder`] (`Responses` mode).
+/// Determines whether a Responses outbound request should keep native `instructions` vs leading
+/// `developer` messages separated (`codex-convert.mjs:406-410`), avoiding folding leading
+/// `developer` messages into top-level `instructions` (which breaks prompt cache prefixes).
+pub fn should_keep_responses_instructions(draft: &AttemptDraft) -> bool {
+    if draft
+        .passthrough()
+        .extra_fields
+        .get("instructions_kept")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        return true;
+    }
+    if draft.facts().inbound_proto != gateway_ir::WireProtocol::OpenAiResponses {
+        return false;
+    }
+    let has_leading_dev = draft
+        .directives()
+        .iter()
+        .any(|d| d.position == DirectivePos::Leading && d.role_hint == DirectiveRole::Developer);
+    if has_leading_dev {
+        return true;
+    }
+    let has_leading_sys = draft
+        .directives()
+        .iter()
+        .any(|d| d.position == DirectivePos::Leading && d.role_hint == DirectiveRole::System);
+    let has_top_level_instructions = draft
+        .passthrough()
+        .extra_fields
+        .get("responses_has_instructions")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    has_leading_sys && !has_top_level_instructions
+}
+
 #[allow(dead_code)]
 pub(crate) fn build_responses_instructions_and_input(
     draft: &AttemptDraft,
@@ -1199,6 +2152,15 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                 after_item_dirs.entry(idx).or_default().push(dir);
             }
         }
+    }
+
+    if let Some(enum_values) = draft
+        .params()
+        .response_format
+        .as_ref()
+        .and_then(crate::enum_response_format_values)
+    {
+        leading_sys.push(crate::format_enum_response_directive(&enum_values));
     }
 
     let mut input: Vec<Value> = Vec::with_capacity(draft.items().len() + 2);
@@ -2804,6 +3766,30 @@ impl ResponsesUpstreamEventDecoder {
                     self.handle_output_item(item, output_index, item_id, true, out);
                 }
             }
+            "response.image_generation_call.in_progress"
+            | "response.image_generation_call.generating"
+            | "response.image_generation_call.partial_image" => {
+                // Hosted tool progress commits `output_started` below without emitting
+                // a premature flat `MessageStart` before actual output arrives.
+            }
+            "response.image_generation_call.completed" => {
+                // If an upstream emits `result` directly on `.completed` without an accompanying
+                // `output_item.done`, surface it as `MediaOutput` deduplicated by `images_sent`.
+                if let Some(data) = val
+                    .get("result")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let synthetic = json!({
+                        "id": item_id.unwrap_or(""),
+                        "type": "image_generation_call",
+                        "status": "completed",
+                        "result": data,
+                        "output_format": val.get("output_format").and_then(Value::as_str).unwrap_or("png"),
+                    });
+                    self.handle_output_item(&synthetic, output_index, item_id, true, out);
+                }
+            }
             "response.output_text.delta" => {
                 if let Some(delta) = val
                     .get("delta")
@@ -3077,12 +4063,20 @@ pub(crate) fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<
         .and_then(|d| d.get("reasoning_tokens"))
         .and_then(Value::as_u64)
         .or_else(|| usage.get("reasoning_tokens").and_then(Value::as_u64));
+    let image_input_tokens = in_details
+        .and_then(|d| d.get("image_tokens"))
+        .and_then(Value::as_u64);
+    let image_output_tokens = out_details
+        .and_then(|d| d.get("image_tokens"))
+        .and_then(Value::as_u64);
 
     if raw_input.is_none()
         && output_tokens.is_none()
         && cached_read.is_none()
         && cache_write.is_none()
         && reasoning_tokens.is_none()
+        && image_input_tokens.is_none()
+        && image_output_tokens.is_none()
     {
         return None;
     }
@@ -3103,6 +4097,8 @@ pub(crate) fn extract_responses_flat_usage(usage_val: Option<&Value>) -> Option<
         cache_creation_5m_tokens: None,
         cache_creation_1h_tokens: None,
         reasoning_tokens,
+        image_input_tokens,
+        image_output_tokens,
         ..FlatUsage::default()
     })
 }
@@ -3428,15 +4424,18 @@ mod tests {
             .with_envelope_config(CodexKernelEnvelopeConfig {
                 inbound_headers: in_hdrs,
                 session_id: Some("out-sess-77".to_owned()),
+                request_id: None,
                 account: Some(CodexKernelAccount {
                     account_ref: "codex-vm-7".to_owned(),
                     env_generation: 3,
+                    binding_generation: None,
                 }),
                 options: CodexKernelOptions {
                     installation_id: Some("inst-uuid-7".to_owned()),
                     client_environment: Some(json!({"os": "linux"})),
                     telemetry_runtime: None,
                     ws_replay: Some(json!({"turn": 2})),
+                    ..Default::default()
                 },
                 use_packed: false,
             });
@@ -5250,5 +6249,345 @@ mod tests {
             cross_completed["response"]["output"][0]["namespace"],
             "collaboration"
         );
+    }
+
+    #[test]
+    fn unsatisfiable_schema_mark_and_lookup_use_matching_normalized_per_tool_hash() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "gpt-5.4".to_owned();
+        req.facts.inbound_proto = gateway_ir::WireProtocol::OpenAiResponses;
+        req.items.push(FlatItem::user_text(0, "call tools"));
+        let mut bad_tool = FlatToolDef::function(
+            "bad_tool",
+            Some("broken schema".to_owned()),
+            json!({
+                "allOf": [{
+                    "type": "object",
+                    "properties": { "q": { "type": "string" } },
+                    "required": ["q"]
+                }]
+            }),
+        );
+        bad_tool.strict = Some(true);
+        let mut good_tool = FlatToolDef::function(
+            "good_tool",
+            Some("valid schema".to_owned()),
+            json!({
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"]
+            }),
+        );
+        good_tool.strict = Some(true);
+        req.tools.push(bad_tool);
+        req.tools.push(good_tool);
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let cache = Arc::new(UnfitFeatureCache::default());
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-9");
+
+        // Targeted error mentioning `bad_tool` must downgrade ONLY `bad_tool` to `strict: false`.
+        let marked = mark_unsatisfiable_tools_for_draft(
+            &cache,
+            "codex-slot-9",
+            &draft,
+            "Invalid schema for function 'bad_tool': Unsatisfiable schema",
+        );
+        assert_eq!(marked, 1);
+
+        let builder = CodexOAuthBuilder::new().with_unfit_cache(Arc::clone(&cache));
+        let outbound = builder.fill(&draft, &ctx).unwrap();
+        assert_eq!(outbound.payload.tools.len(), 2);
+        // P0-10: normalized parameters (no root `allOf`) must be emitted!
+        assert!(
+            outbound.payload.tools[0]["parameters"]
+                .get("allOf")
+                .is_none()
+        );
+        assert_eq!(outbound.payload.tools[0]["parameters"]["type"], "object");
+        assert_eq!(
+            outbound.payload.tools[0]["parameters"]["properties"]["q"]["type"],
+            "string"
+        );
+        // P0-9: `bad_tool` downgraded to `strict: false`, `good_tool` remains `strict: true`.
+        assert_eq!(outbound.payload.tools[0]["strict"], json!(false));
+        assert_eq!(outbound.payload.tools[1]["strict"], json!(true));
+
+        // Generic error without tool name marks all strict tools.
+        let marked_all = mark_unsatisfiable_tools_for_draft(
+            &cache,
+            "codex-slot-9",
+            &draft,
+            "Unsatisfiable schema in request",
+        );
+        assert!(marked_all >= 2);
+        let outbound_all = builder.fill(&draft, &ctx).unwrap();
+        assert_eq!(outbound_all.payload.tools[1]["strict"], json!(false));
+    }
+
+    #[test]
+    fn codex_kernel_options_runtime_policy_fields_and_empty_omission() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "gpt-5.4".to_owned();
+        req.items.push(FlatItem::user_text(0, "hello"));
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-opt");
+
+        // Empty options must serialize as `None` (omitted from envelope JSON).
+        let empty_builder = CodexOAuthBuilder::new();
+        let empty_payload = empty_builder.fill(&draft, &ctx).unwrap().payload;
+        let empty_env = empty_builder.build_kernel_envelope(&draft, &ctx, empty_payload);
+        assert!(empty_env.options.is_none());
+        let empty_json = serde_json::to_value(&empty_env).unwrap();
+        assert!(empty_json.get("options").is_none());
+
+        // Populated runtime policy options serialize accurately.
+        let policy_builder =
+            CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
+                options: CodexKernelOptions {
+                    upstream_transport: Some("http".to_owned()),
+                    user_agent: Some("codex_cli_rs/0.180.0".to_owned()),
+                    client_features: Some(true),
+                    analytics: Some(false),
+                    ws_replay: Some(json!({"turn": 1})),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        let payload = policy_builder.fill(&draft, &ctx).unwrap().payload;
+        let env = policy_builder.build_kernel_envelope(&draft, &ctx, payload);
+        let env_json = serde_json::to_value(&env).unwrap();
+        assert_eq!(env_json["options"]["upstream_transport"], "http");
+        assert_eq!(env_json["options"]["user_agent"], "codex_cli_rs/0.180.0");
+        assert_eq!(env_json["options"]["client_features"], true);
+        assert_eq!(env_json["options"]["analytics"], false);
+        assert_eq!(env_json["options"]["ws_replay"], json!({"turn": 1}));
+    }
+
+    #[test]
+    fn codex_responses_enum_format_uses_prompt_directive_and_omits_invalid_text_format() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "gpt-5.4".to_owned();
+        req.params.response_format = Some(json!({ "type": "enum", "values": ["YES", "NO"] }));
+        req.items.push(FlatItem::user_text(0, "Choose one"));
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-enum");
+
+        let outbound = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap();
+        assert!(
+            outbound.payload.text.is_none(),
+            "must not emit invalid text.format type=enum"
+        );
+        let inst = outbound.payload.instructions.as_deref().unwrap_or("");
+        assert!(
+            inst.contains("YES\nNO"),
+            "instructions must carry enum directive: {inst}"
+        );
+    }
+
+    #[test]
+    fn responses_instructions_kept_preserves_leading_developer_without_folding() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let body = json!({
+            "model": "gpt-5.4",
+            "instructions": "Stable top-level prompt.",
+            "input": [
+                { "type": "message", "role": "developer", "content": "Dynamic workspace context." },
+                { "type": "message", "role": "user", "content": "hello" }
+            ]
+        });
+        let req = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+            .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        assert!(should_keep_responses_instructions(&draft));
+
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-inst");
+        let outbound = CodexOAuthBuilder::new()
+            .with_instructions_kept(should_keep_responses_instructions(&draft))
+            .fill(&draft, &ctx)
+            .unwrap();
+        assert_eq!(
+            outbound.payload.instructions.as_deref(),
+            Some("Stable top-level prompt.")
+        );
+        assert_eq!(outbound.payload.input[0]["role"], "developer");
+        assert_eq!(
+            outbound.payload.input[0]["content"][0]["text"],
+            "Dynamic workspace context."
+        );
+        assert_eq!(outbound.payload.input[1]["role"], "user");
+
+        // When only top-level `instructions` is present (no leading developer), keep it in `instructions`.
+        let solo_body = json!({
+            "model": "gpt-5.4",
+            "instructions": "Only top-level.",
+            "input": [{ "type": "message", "role": "user", "content": "hi" }]
+        });
+        let solo_req = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&solo_body).unwrap(), &HeaderMap::new())
+            .unwrap();
+        let solo_draft = AttemptDraft::from_shared(Arc::new(solo_req));
+        assert!(!should_keep_responses_instructions(&solo_draft));
+        let solo_out = CodexOAuthBuilder::new()
+            .with_instructions_kept(should_keep_responses_instructions(&solo_draft))
+            .fill(&solo_draft, &ctx)
+            .unwrap();
+        assert_eq!(
+            solo_out.payload.instructions.as_deref(),
+            Some("Only top-level.")
+        );
+        assert_eq!(solo_out.payload.input[0]["role"], "user");
+    }
+
+    #[test]
+    fn codex_native_compat_telemetry_headers_and_image_generation_call_stream() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiChat,
+            "gpt-5.4",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "draw a cat"));
+        req.passthrough
+            .extra_fields
+            .insert("service_tier".to_owned(), json!("auto"));
+        req.after_parse();
+
+        let mut inbound_headers = http::HeaderMap::new();
+        inbound_headers.insert(
+            "x-codex-installation-id",
+            "caller-spoofed-id".parse().unwrap(),
+        );
+        inbound_headers.insert("chatgpt-account-id", "caller-spoofed-acct".parse().unwrap());
+        inbound_headers.insert("openai-beta", "caller-spoofed-beta".parse().unwrap());
+        inbound_headers.insert("authorization", "Bearer caller-secret".parse().unwrap());
+        inbound_headers.insert("x-codex-beta-features", "keep-me".parse().unwrap());
+        inbound_headers.insert(
+            "x-codex-turn-metadata",
+            r#"{"turn_id":"t1","installation_id":"caller-spoofed-id"}"#
+                .parse()
+                .unwrap(),
+        );
+
+        let install_id = ensure_uuid_v4_installation_id(None, "slot-telemetry-1");
+        assert!(looks_like_uuid(&install_id));
+
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let slot_ctx = SlotContext::new(TargetChannel::CodexOAuth, "slot-telemetry-1");
+        let builder = CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
+            inbound_headers: inbound_headers.clone(),
+            session_id: Some("sess-telemetry-1".to_owned()),
+            request_id: Some("req-telemetry-1".to_owned()),
+            options: CodexKernelOptions {
+                installation_id: Some(install_id.clone()),
+                client_environment: Some(default_codex_client_environment()),
+                telemetry_runtime: Some(default_codex_telemetry_runtime()),
+                user_agent: Some(DEFAULT_CODEX_USER_AGENT.to_owned()),
+                upstream_transport: Some("websocket".to_owned()),
+                client_features: Some(true),
+                analytics: Some(true),
+                ws_replay: Some(json!({"previous_response_id": "resp_prev_1"})),
+            },
+            ..CodexKernelEnvelopeConfig::default()
+        });
+        let out = builder.fill(&draft, &slot_ctx).unwrap();
+        // Translated Chat -> Codex omits service_tier="auto".
+        assert!(out.payload.service_tier.is_none());
+        let env: CodexKernelEnvelope =
+            serde_json::from_value(out.transport_envelope.expect("codex envelope")).unwrap();
+        assert_eq!(env.request_id.as_deref(), Some("req-telemetry-1"));
+        assert_eq!(
+            env.options
+                .as_ref()
+                .and_then(|o| o.installation_id.as_deref()),
+            Some(install_id.as_str())
+        );
+        assert_eq!(
+            env.options
+                .as_ref()
+                .and_then(|o| o.client_environment.as_ref())
+                .and_then(|v| v.get("machine"))
+                .and_then(Value::as_str),
+            Some("x86_64")
+        );
+        // Managed downstream headers stripped, x-codex-turn-metadata installation_id rewritten.
+        assert!(!env.headers.contains_key("x-codex-installation-id"));
+        assert!(!env.headers.contains_key("chatgpt-account-id"));
+        assert!(!env.headers.contains_key("cookie"));
+        assert!(!env.headers.contains_key("authorization"));
+        assert_eq!(
+            env.headers.get("x-codex-beta-features").map(String::as_str),
+            Some("keep-me")
+        );
+        assert!(
+            env.headers
+                .get("x-codex-turn-metadata")
+                .is_some_and(|v| v.contains(&install_id) && !v.contains("caller-spoofed-id"))
+        );
+
+        let ws_hdrs = assemble_codex_outbound_headers(&env, Some("tok-1"), Some("acct-1"), true);
+        assert!(
+            ws_hdrs
+                .iter()
+                .any(|(k, v)| k == "openai-beta" && v == WEBSOCKET_BETA)
+        );
+        assert!(
+            ws_hdrs
+                .iter()
+                .any(|(k, v)| k == "user-agent" && v == DEFAULT_CODEX_USER_AGENT)
+        );
+        assert!(
+            ws_hdrs
+                .iter()
+                .any(|(k, v)| k == "x-codex-installation-id" && v == &install_id)
+        );
+        assert!(!ws_hdrs.iter().any(|(_, v)| v == "caller-spoofed-id"));
+
+        // Compatibility normalizer strips unreferenced item_ id and reasoning.status/content.
+        let mut items = vec![
+            json!({"type": "message", "id": "item_unreferenced", "role": "assistant", "content": [{"type": "output_text", "text": "hi"}]}),
+            json!({"type": "reasoning", "status": "completed", "encrypted_content": "enc", "content": [{"type": "reasoning_text", "text": "redundant"}]}),
+        ];
+        normalize_codex_input_items_compat(&mut items);
+        assert!(items[0].get("id").is_none());
+        assert!(items[1].get("status").is_none());
+        assert!(items[1].get("content").is_none());
+
+        // Decoder handles image_generation_call events and image input/output tokens.
+        let mut dec = ResponsesUpstreamEventDecoder::default();
+        let mut events = Vec::new();
+        dec.decode_chunk(
+            Some("response.image_generation_call.partial_image"),
+            r#"{"type":"response.image_generation_call.partial_image","item_id":"ig_1","partial_image_b64":"AAAA","output_format":"png"}"#,
+            &mut events,
+        ).unwrap();
+        dec.decode_chunk(
+            Some("response.image_generation_call.completed"),
+            r#"{"type":"response.image_generation_call.completed","item_id":"ig_1","result":"iVBORw0KGgo=","output_format":"png"}"#,
+            &mut events,
+        )
+        .unwrap();
+        dec.decode_chunk(
+            Some("response.completed"),
+            r#"{"type":"response.completed","response":{"id":"resp_img_1","model":"gpt-5.4","usage":{"input_tokens":100,"output_tokens":60,"input_tokens_details":{"image_tokens":40},"output_tokens_details":{"image_tokens":55}}}}"#,
+            &mut events,
+        )
+        .unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, FlatStreamEvent::MediaOutput { .. }))
+        );
+        let usage_ev = events
+            .iter()
+            .find_map(|e| match e {
+                FlatStreamEvent::Usage(u) => Some(u),
+                _ => None,
+            })
+            .expect("usage event");
+        assert_eq!(usage_ev.image_input_tokens, Some(40));
+        assert_eq!(usage_ev.image_output_tokens, Some(55));
     }
 }

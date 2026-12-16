@@ -175,12 +175,21 @@ export function geminiSlot(
       : null
   const persistedUnsched = environment.unschedulable ?? null
   const googleBadge = geminiGoogleAccountBadge(environment)
+  const onboardingGated = Boolean(
+    environment.onboarding && environment.onboarding.status !== 'completed'
+  )
+  const onboardingGateReason = onboardingGated
+    ? environment.onboarding?.status === 'failed'
+      ? 'onboarding_failed'
+      : 'onboarding_in_progress'
+    : null
   const accountError = geminiAccountErrorText(account)
   // Transitional schedule_state aligned with Frozen Contract §5:
   // 'on' whenever availability_state === 'available' (restricted lives inside available);
   // 'off' | 'unschedulable' when unavailable.
   const scheduleState: ScheduleState =
-    auth === 'authorized' && (persistedUnsched?.reason || googleBadge)
+    auth === 'authorized' &&
+    (persistedUnsched?.reason || googleBadge || onboardingGated)
       ? 'unschedulable'
       : auth === 'disabled' || environment.schedulable === false
         ? 'off'
@@ -222,6 +231,7 @@ export function geminiSlot(
       : []
   const unschedulableReason =
     persistedUnsched?.reason ??
+    onboardingGateReason ??
     (googleBadge?.kind === 'verification_required'
       ? 'verification_required'
       : googleBadge?.kind === 'banned'

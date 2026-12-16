@@ -63,6 +63,19 @@ pub trait RecordFactory: Send + Sync {
         index: u64,
         live: &'a [JsObject],
     ) -> BoxFut<'a, Result<BuiltRecord, StepError>>;
+
+    /// Variant receiving the lifecycle's cluster port so explicit `node_id` placement can
+    /// preflight remote nodes (Node `panel-routes.mjs:9184-9221`).
+    fn build_with_cluster<'a>(
+        &'a self,
+        id: &'a str,
+        index: u64,
+        live: &'a [JsObject],
+        cluster: Option<&'a dyn super::ClusterPort>,
+    ) -> BoxFut<'a, Result<BuiltRecord, StepError>> {
+        let _ = cluster;
+        self.build(id, index, live)
+    }
 }
 
 /// Create request (the part the route reads before the factory).
@@ -218,7 +231,17 @@ impl RecordFactory for BodyFactory<'_> {
         idx: u64,
         live: &'a [JsObject],
     ) -> BoxFut<'a, Result<BuiltRecord, StepError>> {
-        Box::pin(async move { self.assemble(id, idx, live).await })
+        Box::pin(async move { self.assemble(id, idx, live, None).await })
+    }
+
+    fn build_with_cluster<'a>(
+        &'a self,
+        id: &'a str,
+        idx: u64,
+        live: &'a [JsObject],
+        cluster: Option<&'a dyn super::ClusterPort>,
+    ) -> BoxFut<'a, Result<BuiltRecord, StepError>> {
+        Box::pin(async move { self.assemble(id, idx, live, cluster).await })
     }
 }
 
@@ -228,6 +251,7 @@ impl BodyFactory<'_> {
         id: &str,
         idx: u64,
         live: &[JsObject],
+        cluster: Option<&dyn super::ClusterPort>,
     ) -> Result<BuiltRecord, StepError> {
         let body = &self.body;
         let role = self.caller.role.as_str();
@@ -346,8 +370,14 @@ impl BodyFactory<'_> {
                     .map_err(|e| bad(400, "invalid_machine", &e.0))?,
             )
         };
-        // Cluster placement (S10): `node_id` / auto placement are not available here.
-        if !host_codex_create && body.get("node_id").is_some_and(JsValue::truthy) {
+        let requested_node_id = body
+            .get("node_id")
+            .filter(|v| v.truthy())
+            .map(|v| js_trim(&v.to_js_string()).to_string())
+            .filter(|s| !s.is_empty());
+        let mut node_id: Option<String> = None;
+        let mut node_crag_capable = false;
+        if let Some(nid) = requested_node_id {
             if role != "admin" {
                 return Err(bad(
                     403,
@@ -355,9 +385,32 @@ impl BodyFactory<'_> {
                     "只有管理员可以把虚拟机放到集群节点",
                 ));
             }
-            return Err(bad(503, "cluster_unavailable", "集群未初始化"));
+            if host_codex_create {
+                return Err(bad(
+                    400,
+                    "remote_unsupported",
+                    "宿主机模式 Codex 槽位不支持放到集群节点，请改用 docker 运行时",
+                ));
+            }
+            let Some(cluster_port) = cluster else {
+                return Err(bad(503, "cluster_unavailable", "集群未初始化"));
+            };
+            node_crag_capable = cluster_port
+                .preflight_create(
+                    &nid,
+                    codex_create,
+                    crag_selected,
+                    &runtime,
+                    want_kernel.as_deref(),
+                )
+                .await?;
+            node_id = Some(nid);
         }
-        let crag_supported = self.env.local_crag_supported();
+        let crag_supported = if node_id.is_some() {
+            node_crag_capable
+        } else {
+            self.env.local_crag_supported()
+        };
         if crag_selected && !crag_supported {
             return Err(bad(
                 409,
@@ -372,8 +425,11 @@ impl BodyFactory<'_> {
             .map(|s| js_trim(s).to_string())
             .unwrap_or_default();
         if !picked.is_empty() && is_local_egress_id(&picked) {
-            // Local egress on the control plane: the generic id is this host's row.
-            picked = crate::naming::LOCAL_EGRESS_ID.to_string();
+            // Local egress is per machine: generic id resolves to the target host's row.
+            picked = match node_id.as_deref() {
+                Some(nid) => crate::naming::local_egress_id_for_node(nid),
+                None => crate::naming::LOCAL_EGRESS_ID.to_string(),
+            };
         }
         if !picked.is_empty() {
             let owner = if role == "user" {
@@ -401,7 +457,7 @@ impl BodyFactory<'_> {
                 Some(true) => {}
             }
         }
-        if runtime == "kvm" {
+        if runtime == "kvm" && node_id.is_none() {
             if let Err(e) = self.env.probe_kvm().await {
                 return Err(bad(
                     409,
@@ -584,6 +640,9 @@ impl BodyFactory<'_> {
             == Some(&JsValue::Bool(true));
         vm.set("seed_policy", standard_seed_policy(telemetry_default));
         vm.set("runtime", JsObject::new().with("type", runtime.as_str()));
+        if let Some(ref nid) = node_id {
+            vm.set("node_id", nid.as_str());
+        }
         if let Some(m) = machine {
             vm.set("machine", m);
         }
@@ -914,7 +973,9 @@ impl SlotLifecycle {
             held: true,
         };
         let live = self.live_records();
-        let built = factory.build(&id, idx, &live).await?;
+        let built = factory
+            .build_with_cluster(&id, idx, &live, self.deps.cluster.as_deref())
+            .await?;
         if let Err(e) = self.write(&id, &built.record).await {
             // Roll back: no record, no exit, id free again.
             let _ = std::fs::remove_file(self.deps.store.record_path(&id));
@@ -985,10 +1046,80 @@ impl SlotLifecycle {
                     &format!("初始化 Codex 槽位运行目录失败: {e}"),
                 ));
             }
-            let identity_profile =
-                self.deps
-                    .identity
-                    .ensure_codex_identity(id, &vm, spec.explicit_geo.as_ref())?;
+            // `resolveProxyGeoAndIp(proxyPool, allocated?.id || pickedProxyId, preboundProxy)`
+            // (panel-routes.mjs:9512): the bound exit's pool row has the geo and exit IP the
+            // identity's network section is drawn from; `vm.proxy` has neither.
+            let row = crate::exit::bound_proxy_id(&JsValue::Object(vm.clone()))
+                .and_then(|pid| self.deps.exit.proxy_row(&pid));
+            let (proxy_geo, proxy_ip) =
+                crate::exit::resolve_proxy_geo_and_ip(row.as_ref(), vm.get("proxy"));
+            let identity_profile = match self.deps.identity.ensure_codex_identity(
+                id,
+                &vm,
+                spec.explicit_geo.as_ref(),
+                proxy_geo.as_ref(),
+                proxy_ip.as_deref(),
+            ) {
+                Ok(Some(profile)) => Some(profile),
+                Ok(None) => {
+                    let bound_ip = proxy_ip
+                        .as_deref()
+                        .map(|s| js_trim(s).to_string())
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+                    let explicit_geo = spec.explicit_geo.clone().or_else(|| {
+                        vm.get("timezone")
+                            .and_then(JsValue::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(|z| {
+                                let mut g = JsObject::new();
+                                g.set("timezone", z);
+                                if let Some(loc) = vm.get("locale").filter(|v| v.truthy()) {
+                                    g.set("locale", loc.clone());
+                                }
+                                JsValue::Object(g)
+                            })
+                    });
+                    match crate::identity::native::init_host_codex_computer_identity(
+                        &self.deps.project_root,
+                        id,
+                        bound_ip.as_deref(),
+                        proxy_geo.as_ref(),
+                        explicit_geo.as_ref(),
+                        1.0,
+                        &self.iso_now(),
+                    ) {
+                        Ok(ident) => ident.get("profile").and_then(JsValue::as_object).cloned(),
+                        Err(e) => {
+                            let comp_dir = crate::jscompat_local::path::join(&[
+                                &self.deps.project_root,
+                                "data",
+                                "computers",
+                                id,
+                            ]);
+                            let _ = std::fs::remove_dir_all(&comp_dir);
+                            self.deps.exit.release_create(id);
+                            let _ = std::fs::remove_file(self.deps.store.record_path(id));
+                            return Err(StepError::new(
+                                400,
+                                e.code.as_deref().unwrap_or("computer_create_failed"),
+                                &e.message,
+                            ));
+                        }
+                    }
+                }
+                Err(e) => {
+                    let comp_dir = crate::jscompat_local::path::join(&[
+                        &self.deps.project_root,
+                        "data",
+                        "computers",
+                        id,
+                    ]);
+                    let _ = std::fs::remove_dir_all(&comp_dir);
+                    self.deps.exit.release_create(id);
+                    let _ = std::fs::remove_file(self.deps.store.record_path(id));
+                    return Err(e);
+                }
+            };
             let profile_inst = identity_profile
                 .as_ref()
                 .and_then(|p| p.get("device"))
@@ -1043,6 +1174,13 @@ impl SlotLifecycle {
                 })
                 .await
                 .unwrap_or(vm);
+            if let Some(ref profile) = identity_profile {
+                if let Some(sanitized) = crate::identity::unified::sanitize_computer_profile_for_api(
+                    &JsValue::Object(profile.clone()),
+                ) {
+                    extra.set("computer_profile", sanitized);
+                }
+            }
         } else if let Err(e) = self
             .deps
             .runtime
@@ -1281,7 +1419,7 @@ mod codex_lifecycle_tests {
             _owner: Option<&str>,
             _role: &str,
         ) -> Option<bool> {
-            Some(proxy_id == "px-ok" || proxy_id == crate::naming::LOCAL_EGRESS_ID)
+            Some(proxy_id == "px-ok" || crate::naming::is_local_egress_id(proxy_id))
         }
         fn random(&self) -> &dyn MachineRandom {
             &SystemRandom
@@ -1424,6 +1562,17 @@ mod codex_lifecycle_tests {
         }
         fn slot_deleted(&self, _vm_id: &str) {}
         fn release_create(&self, _vm_id: &str) {}
+        fn proxy_row(&self, proxy_id: &str) -> Option<JsObject> {
+            // The pool row has the exit's geo columns; the record's `vm.proxy` has none.
+            (proxy_id == "px-ok").then(|| {
+                let mut r = JsObject::new();
+                r.set("id", "px-ok");
+                r.set("host", "127.0.0.1");
+                r.set("geo_ip", "203.0.113.7");
+                r.set("geo_timezone", "Asia/Tokyo");
+                r
+            })
+        }
     }
 
     struct NoopMirror;
@@ -1498,8 +1647,30 @@ mod codex_lifecycle_tests {
         fn active_cleared(&self) {}
     }
 
+    /// The `(proxy_geo.timezone, proxy_ip)` each Codex identity creation received.
+    static CODEX_IDENTITY_NET: Mutex<Vec<(Option<String>, Option<String>)>> =
+        Mutex::new(Vec::new());
+
     struct StubIdentity;
     impl IdentitySource for StubIdentity {
+        fn ensure_codex_identity(
+            &self,
+            _id: &str,
+            _vm: &JsObject,
+            _explicit_geo: Option<&JsValue>,
+            proxy_geo: Option<&JsValue>,
+            proxy_ip: Option<&str>,
+        ) -> Result<Option<JsObject>, StepError> {
+            let tz = proxy_geo
+                .and_then(|g| g.get("timezone"))
+                .and_then(JsValue::as_str)
+                .map(str::to_owned);
+            CODEX_IDENTITY_NET
+                .lock()
+                .unwrap()
+                .push((tz, proxy_ip.map(str::to_owned)));
+            Ok(None)
+        }
         fn computer_pack(&self, _prev: &JsObject) -> Result<JsObject, StepError> {
             Ok(JsObject::new())
         }
@@ -1666,6 +1837,16 @@ mod codex_lifecycle_tests {
             .join("run")
             .join("codex-installation-id");
         assert_eq!(std::fs::read_to_string(&inst_file).unwrap().trim(), inst_id);
+        // The identity's network section is drawn from the bound exit's pool row
+        // (`resolveProxyGeoAndIp`), not from `vm.proxy` (which carries no geo).
+        assert!(
+            CODEX_IDENTITY_NET
+                .lock()
+                .unwrap()
+                .contains(&(Some("Asia/Tokyo".into()), Some("203.0.113.7".into()))),
+            "codex identity got {:?}",
+            CODEX_IDENTITY_NET.lock().unwrap()
+        );
         // Host Codex skips Claude seed_fresh_home_with, and ran start_ready.
         let ops = rt.ops.lock().unwrap().clone();
         assert!(ops.contains(&format!("start:{id}")));
@@ -1820,5 +2001,348 @@ mod codex_lifecycle_tests {
             &vm_val,
             false
         ));
+    }
+
+    struct StubClusterPort {
+        calls: Mutex<Vec<(String, bool, bool, String)>>,
+    }
+
+    impl crate::lifecycle::ClusterPort for StubClusterPort {
+        fn ensure_link_ready<'a>(&'a self, _node_id: &'a str) -> BoxFut<'a, Result<(), StepError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn heal_slot_bridges<'a>(
+            &'a self,
+            _node_id: &'a str,
+            _vm_id: &'a str,
+        ) -> BoxFut<'a, Result<Vec<String>, StepError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn confirm_node_unreachable<'a>(
+            &'a self,
+            _node_id: &'a str,
+        ) -> BoxFut<'a, Result<String, StepError>> {
+            Box::pin(async { Ok("missing".into()) })
+        }
+        fn drop_slot_relays(&self, _vm_id: &str) {}
+        fn preflight_create<'a>(
+            &'a self,
+            node_id: &'a str,
+            codex_create: bool,
+            crag_selected: bool,
+            runtime: &'a str,
+            _kernel: Option<&'a str>,
+        ) -> BoxFut<'a, Result<bool, StepError>> {
+            self.calls.lock().unwrap().push((
+                node_id.to_owned(),
+                codex_create,
+                crag_selected,
+                runtime.to_owned(),
+            ));
+            Box::pin(async move {
+                if codex_create && runtime == "host" {
+                    return Err(StepError::new(
+                        400,
+                        "remote_unsupported",
+                        "集群节点上的虚拟机暂不支持此操作",
+                    ));
+                }
+                Ok(false)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_remote_node_create_enforces_host_rejection_and_docker_preflight() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-codex-remote-{}",
+            super::super::power::uuid_v4()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+
+        let clock = Arc::new(SystemClock);
+        let root_str = tmp.to_string_lossy().to_string();
+        let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
+        let trash = Arc::new(SlotTrash::new(root_str.clone(), clock.clone()));
+        let cluster = Arc::new(StubClusterPort {
+            calls: Mutex::new(Vec::new()),
+        });
+        let make_lc =
+            |env: SlotEnv, cluster_port: Option<Arc<dyn crate::lifecycle::ClusterPort>>| {
+                let sched = Arc::new(RecordingScheduler {
+                    sticky_deleted: Mutex::new(Vec::new()),
+                    inactive: Mutex::new(Vec::new()),
+                });
+                SlotLifecycle::new(Deps {
+                    project_root: root_str.clone(),
+                    store: store.clone(),
+                    trash: trash.clone(),
+                    runtime: Arc::new(StubRuntime::new()),
+                    exit: Arc::new(StubExit {
+                        store: store.clone(),
+                    }),
+                    mirror: Arc::new(NoopMirror),
+                    events: Arc::new(NoopEvents),
+                    scheduler: sched,
+                    watchdog: Arc::new(NoopWatchdog),
+                    credentials: Arc::new(StubCreds),
+                    panel: Arc::new(NoopPanel),
+                    identity: Arc::new(StubIdentity),
+                    clock: clock.clone(),
+                    env,
+                    recover_settle_ms: 0,
+                    cluster: cluster_port,
+                })
+            };
+
+        let env = TestCreateEnv::new();
+
+        // 1. Non-admin placing on node_id -> 403 placement_forbidden.
+        let lc_host = make_lc(SlotEnv::empty(), Some(cluster.clone()));
+        let mut body = JsObject::new();
+        body.set("platform", "openai");
+        body.set("node_id", "node-1");
+        let f = BodyFactory {
+            body: body.clone(),
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "user".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let err = lc_host.create(CreateSpec::default(), &f).await.unwrap_err();
+        assert_eq!(err.status, 403);
+        assert_eq!(err.code, "placement_forbidden");
+
+        // 2. Admin creating host Codex with node_id -> 400 remote_unsupported (not silently local).
+        let f = BodyFactory {
+            body: body.clone(),
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let err = lc_host.create(CreateSpec::default(), &f).await.unwrap_err();
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "remote_unsupported");
+
+        // 3. Docker Codex with node_id and no cluster -> 503 cluster_unavailable.
+        let require_vm_env = SlotEnv::empty().with("KIN_CODEX_REQUIRE_VM", "1");
+        let lc_no_cluster = make_lc(require_vm_env.clone(), None);
+        let mut docker_body = JsObject::new();
+        docker_body.set("platform", "openai");
+        docker_body.set("runtime_type", "docker");
+        docker_body.set("node_id", "node-1");
+        docker_body.set("proxy_id", crate::naming::LOCAL_EGRESS_ID);
+        let f = BodyFactory {
+            body: docker_body.clone(),
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let err = lc_no_cluster
+            .create(CreateSpec::default(), &f)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, "cluster_unavailable");
+
+        // 4. Docker Codex with node_id and cluster -> succeeds, preflight called, node_id & remote local egress set.
+        let lc_docker = make_lc(require_vm_env, Some(cluster.clone()));
+        let created = lc_docker
+            .create(CreateSpec::default(), &f)
+            .await
+            .expect("remote docker codex create succeeds");
+        assert_eq!(created.status, 200);
+        let vm = created.vm.expect("vm record");
+        assert_eq!(vm.get("node_id").and_then(JsValue::as_str), Some("node-1"));
+        assert_eq!(
+            vm.get("runtime")
+                .and_then(|r| r.get("type"))
+                .and_then(JsValue::as_str),
+            Some("docker")
+        );
+        assert_eq!(
+            cluster.calls.lock().unwrap().as_slice(),
+            &[("node-1".to_owned(), true, false, "docker".to_owned())]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn codex_host_reset_rebuilds_identity_and_keeps_installation_id() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-codex-reset-id-{}",
+            super::super::power::uuid_v4()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        struct RebuildingIdentity(std::path::PathBuf);
+        impl IdentitySource for RebuildingIdentity {
+            fn ensure_codex_identity(
+                &self,
+                id: &str,
+                _vm: &JsObject,
+                _explicit_geo: Option<&JsValue>,
+                _proxy_geo: Option<&JsValue>,
+                _proxy_ip: Option<&str>,
+            ) -> Result<Option<JsObject>, StepError> {
+                let comp = self.0.join("data").join("computers").join(id);
+                std::fs::create_dir_all(&comp).unwrap();
+                std::fs::write(comp.join("profile.json"), r#"{"rebuilt":true}"#).unwrap();
+                let mut dev = JsObject::new();
+                dev.set("installation_id", "inst-rebuilt-999");
+                dev.set("machine_id", "dev-rebuilt-999");
+                let mut prof = JsObject::new();
+                prof.set("device", dev);
+                Ok(Some(prof))
+            }
+            fn computer_pack(&self, _prev: &JsObject) -> Result<JsObject, StepError> {
+                Ok(JsObject::new())
+            }
+            fn regenerate_machine(&self, _machine: Option<&JsObject>) -> JsObject {
+                JsObject::new()
+            }
+            fn project_profile(&self, _p: &JsObject, fp: &JsObject) -> JsObject {
+                fp.clone()
+            }
+            fn rotate_machine_profile(
+                &self,
+                _prev: &JsObject,
+                _nonce: &str,
+                _tz: &JsValue,
+                _loc: Option<&JsValue>,
+            ) -> JsObject {
+                JsObject::new()
+            }
+            fn nonce_hex(&self) -> String {
+                "0123456789abcdef".into()
+            }
+        }
+        let clock = Arc::new(SystemClock);
+        let root_str = tmp.to_string_lossy().to_string();
+        let store = Arc::new(VmStore::new(root_str.clone(), clock.clone()));
+        let trash = Arc::new(SlotTrash::new(root_str.clone(), clock.clone()));
+        let sched = Arc::new(RecordingScheduler {
+            sticky_deleted: Mutex::new(Vec::new()),
+            inactive: Mutex::new(Vec::new()),
+        });
+        let lc = SlotLifecycle::new(Deps {
+            project_root: root_str,
+            store: store.clone(),
+            trash,
+            runtime: Arc::new(StubRuntime::new()),
+            exit: Arc::new(StubExit { store }),
+            mirror: Arc::new(NoopMirror),
+            events: Arc::new(NoopEvents),
+            scheduler: sched,
+            watchdog: Arc::new(NoopWatchdog),
+            credentials: Arc::new(StubCreds),
+            panel: Arc::new(NoopPanel),
+            identity: Arc::new(RebuildingIdentity(tmp.clone())),
+            clock,
+            env: SlotEnv::empty(),
+            recover_settle_ms: 0,
+            cluster: None,
+        });
+        let env = TestCreateEnv::new();
+
+        let mut body = JsObject::new();
+        body.set("platform", "openai");
+        body.set("proxy_id", "px-ok");
+        let f = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env: &env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let created = lc
+            .create(CreateSpec::default(), &f)
+            .await
+            .expect("create host codex");
+        let id = created
+            .vm
+            .as_ref()
+            .and_then(|v| v.get("id"))
+            .and_then(JsValue::as_str)
+            .expect("created vm id")
+            .to_owned();
+
+        let install_file = tmp
+            .join("vms")
+            .join(&id)
+            .join("run")
+            .join("codex-installation-id");
+        std::fs::create_dir_all(install_file.parent().unwrap()).unwrap();
+        std::fs::write(
+            &install_file,
+            "inst-keep-123
+",
+        )
+        .unwrap();
+        let comp_dir = tmp.join("data").join("computers").join(&id);
+        std::fs::create_dir_all(&comp_dir).unwrap();
+        std::fs::write(comp_dir.join("profile.json"), r#"{"old":true}"#).unwrap();
+
+        // Keep mode preserves run/codex-installation-id.
+        lc.execute(
+            &id,
+            SlotCmd::Reset {
+                mode: ResetMode::Keep,
+                actor: "admin".into(),
+            },
+        )
+        .await
+        .expect("keep reset");
+        assert_eq!(
+            std::fs::read_to_string(&install_file).unwrap().trim(),
+            "inst-keep-123"
+        );
+
+        // Traits mode removes old data/computers/<id> and reconstructs identity + installation_id.
+        let traits = lc
+            .execute(
+                &id,
+                SlotCmd::Reset {
+                    mode: ResetMode::Traits,
+                    actor: "admin".into(),
+                },
+            )
+            .await
+            .expect("traits reset");
+        let vm = traits.vm.expect("vm after traits reset");
+        assert!(
+            comp_dir.join("profile.json").exists(),
+            "traits reset must rebuild data/computers/<id>/profile.json"
+        );
+        let new_inst = std::fs::read_to_string(&install_file)
+            .expect("run/codex-installation-id must exist after traits reset");
+        assert!(!new_inst.trim().is_empty());
+        assert_ne!(new_inst.trim(), "inst-keep-123");
+        assert_eq!(
+            vm.get("codex")
+                .and_then(|c| c.get("installation_id"))
+                .and_then(JsValue::as_str),
+            Some(new_inst.trim())
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

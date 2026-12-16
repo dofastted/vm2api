@@ -84,7 +84,12 @@ pub async fn stop_slot<D: DockerApi>(api: &D, vm: &JsValue) -> Result<StopOutcom
     let found = match api.inspect(&name).await {
         Ok(d) => d,
         Err(DockerError::NotFound) => return Ok(StopOutcome::Absent),
-        Err(e) => return Err(StopError::Inspect(e)),
+        Err(e) => {
+            if crate::kind::uses_host_codex_runtime(vm, &crate::env::SlotEnv::from_process()) {
+                return Ok(StopOutcome::Absent);
+            }
+            return Err(StopError::Inspect(e));
+        }
     };
     let plan = plan_stop(vm, &found.inspected.info);
     if plan.set_restart_no {

@@ -90,6 +90,40 @@ location, Node behaviour, Rust behaviour, why.
     `terminal-start` / `terminal-io` to settle before `terminal-stop` (Node: same, via the
     `finally` after the awaited call).
 18. **`ws.terminate()`** (missed pong): Rust drops the socket without a close frame.
+29. **Login terminal (`login: true`) — same as Node.** `POST /:id/terminal-ticket` reads
+    `{ login }` (4 KiB, empty or bad body = `false`); `resolveTarget(id, { login })` lets any OAuth
+    environment open a login terminal (checks `oauth_runtime_issue`), adds `proxy_sha256` and the
+    bound `request_ip_address`; the ticket metadata (`PanelTerminalTickets` /
+    `StateTerminalTickets` / bridge tickets) carries `{ login: true }` to `run_session`, which sends
+    `login: true` to `terminal-start`. A `terminal-io` reply with `login_complete: true` forwards the
+    last valid output frame, runs the login hook, then sends `{"t":"login","ok":true,
+    "environment":...}` and closes 1000. Authorization-stage codes keep the host stage message.
+30. **Login hook = onboarding, not release (deliberate, Rust only).** Node's `setOnLoginComplete`
+    releases the environment to scheduling right away. Here it starts the post-login onboarding
+    (src/onboarding.rs) and the environment stays unschedulable until `init` → `probe_models` →
+    `smoke_chat` passed; only then are the auto-stop / `unschedulable` / slot / catalog / scheduler
+    syncs of the Node hook run (`sync_config_now("gemini_onboarding_complete")`).
+
+## Post-login onboarding (src/onboarding.rs; Rust-only, no Node counterpart)
+
+31. **State lives on the host** (`onboarding` in environments.json, no secrets; `attempt` binds a
+    step result to the authorization it started under and is never exposed). The host raises the
+    gate at `terminal-start(login)`, completes `token_exchange` at `commit_login_terminal` (no more
+    silent `_schedule_provision_locked`), runs one step per `onboarding-step` call outside its global
+    lock, and turns a `running` onboarding into `gemini_onboarding_interrupted` on restart. An
+    environment without `onboarding` (authorized before this) is never gated.
+32. **Gate.** `vm2_schedcfg::gemini_envs::onboarding_gate` makes a gated environment
+    `healthy: false` with `onboarding_in_progress` / `onboarding_failed` (scheduler snapshot and
+    telemetry); the panel view sets `schedulable: false`, adds the reason to
+    `unavailable_reasons`, and exposes the sanitized `onboarding` + `onboarding_gate`.
+33. **Smoke turn bypasses the gate by construction.** `smoke_chat` runs on the host against the
+    environment's own native session (bound proxy, digest-checked), not through the gateway
+    loopback, so it does not depend on the scheduler admitting the gated node.
+34. **Routes.** `GET /:id/onboarding` (view + sanitized onboarding) and
+    `POST /:id/onboarding/retry` `{ from_failed = true }` (409 `gemini_oauth_required` without a
+    usable credential, 409 `gemini_operation_busy` while a driver runs). Every onboarding host call
+    carries `proxy_id` + `proxy_url` + `proxy_sha256` of the bound proxy; the host requires the
+    digest (fail-closed).
 
 ## Identity and geo (ports)
 

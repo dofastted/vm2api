@@ -458,7 +458,98 @@ impl PlatformBuilder for GeminiNativeBuilder {
                     sealed,
                 } => {
                     if let Some(blob) = sealed {
-                        if let SealedBlob::Opaque { payload, .. } = blob {
+                        if let SealedBlob::Opaque { proto, payload } = blob {
+                            if *proto == VendorProto::OpenAiResponses {
+                                if let Some((call_id, tool_name, args_obj)) =
+                                    responses_builtin_opaque_to_gemini_call(payload)
+                                {
+                                    let mapped_name =
+                                        draft.id_map.to_upstream_tool_name(&tool_name);
+                                    let wire_name = gemini_wire_func_name_with_limit(
+                                        mapped_name,
+                                        wire_tool_name_limit,
+                                    );
+                                    if !wire_name.is_empty() {
+                                        let mut fc = Map::new();
+                                        fc.insert(
+                                            "name".to_owned(),
+                                            Value::String(wire_name.clone()),
+                                        );
+                                        fc.insert("args".to_owned(), args_obj);
+                                        let clean_call_id = call_id.trim();
+                                        if !clean_call_id.is_empty() {
+                                            if !gateway_proto::wire::gemini::is_synthetic_auto_call_id(
+                                                clean_call_id,
+                                            ) {
+                                                let up_id =
+                                                    draft.id_map.to_upstream_tool_id(clean_call_id);
+                                                fc.insert(
+                                                    "id".to_owned(),
+                                                    Value::String(up_id.to_owned()),
+                                                );
+                                            }
+                                            call_id_to_name.insert(call_id, wire_name);
+                                        }
+                                        push_part(
+                                            &mut raw_turns,
+                                            "model",
+                                            json!({ "functionCall": Value::Object(fc) }),
+                                        );
+                                    }
+                                    if let Some(reminders) = mid_turn_reminders.remove(&idx) {
+                                        for rem in reminders {
+                                            push_part(
+                                                &mut raw_turns,
+                                                "user",
+                                                json!({ "text": rem }),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                                if let Some((call_id, fallback_name, output_text)) =
+                                    responses_builtin_opaque_to_gemini_output(payload)
+                                {
+                                    let resolved_name = call_id_to_name
+                                        .get(&call_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| {
+                                            gemini_wire_func_name_with_limit(
+                                                draft.id_map.to_upstream_tool_name(&fallback_name),
+                                                wire_tool_name_limit,
+                                            )
+                                        });
+                                    let response_obj =
+                                        build_function_response_object(&output_text, false, false);
+                                    let mut fr = Map::new();
+                                    fr.insert("name".to_owned(), Value::String(resolved_name));
+                                    fr.insert("response".to_owned(), Value::Object(response_obj));
+                                    let clean_call_id = call_id.trim();
+                                    if !clean_call_id.is_empty()
+                                        && !gateway_proto::wire::gemini::is_synthetic_auto_call_id(
+                                            clean_call_id,
+                                        )
+                                    {
+                                        let up_id = draft.id_map.to_upstream_tool_id(clean_call_id);
+                                        fr.insert("id".to_owned(), Value::String(up_id.to_owned()));
+                                    }
+                                    push_part(
+                                        &mut raw_turns,
+                                        "user",
+                                        json!({ "functionResponse": Value::Object(fr) }),
+                                    );
+                                    if let Some(reminders) = mid_turn_reminders.remove(&idx) {
+                                        for rem in reminders {
+                                            push_part(
+                                                &mut raw_turns,
+                                                "user",
+                                                json!({ "text": rem }),
+                                            );
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
                             if let Some(obj) = payload.as_object() {
                                 if obj.get("type").and_then(Value::as_str).is_some_and(
                                     gateway_proto::wire::openai_responses::is_compaction_block_type,
@@ -1833,6 +1924,271 @@ fn has_google_search_tool(tools: &[Value]) -> bool {
     })
 }
 
+/// Filters a raw server tool spec to Gemini-allowed tool keys (`ALLOWED_TOOL_KEYS`), returning
+/// `None` if no valid Gemini tool key remains (prevents OpenAI/Anthropic server tools leaking).
+pub(crate) fn filter_gemini_google_tool_spec(raw: &Value) -> Option<Value> {
+    let filtered = filter_allowed_keys(raw.clone(), ALLOWED_TOOL_KEYS);
+    filtered
+        .as_object()
+        .is_some_and(|o| !o.is_empty())
+        .then_some(filtered)
+}
+
+/// Maps OpenAI Responses built-in client tools (`local_shell`, `shell`, `apply_patch`,
+/// `computer`, `computer_use_preview`, `tool_search`) to Gemini `functionDeclarations` aligned
+/// with Node `BUILTIN_CLIENT_TOOL_SCHEMAS` (`gemini-convert.mjs:165-247, 2619-2658`).
+pub(crate) fn responses_builtin_client_tool_gemini_decl(
+    srv_type: &str,
+    tool: &gateway_ir::FlatToolDef,
+) -> Option<Value> {
+    let lower = srv_type.trim().to_ascii_lowercase();
+    let (name, default_desc, default_schema): (&str, &str, Value) = match lower.as_str() {
+        "local_shell" => (
+            "local_shell",
+            "Execute a shell command on the local machine.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "command": { "type": "array", "items": { "type": "string" }, "description": "Command and arguments to execute." },
+                    "timeout_ms": { "type": "integer", "description": "Optional execution timeout in milliseconds." },
+                    "working_directory": { "type": "string", "description": "Working directory for the command." },
+                    "env": { "type": "object", "description": "Optional environment variables." },
+                    "user": { "type": "string", "description": "Optional user to execute as." }
+                },
+                "required": ["command"]
+            }),
+        ),
+        "shell" => (
+            "shell",
+            "Execute one or more shell commands in the client environment.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "commands": { "type": "array", "items": { "type": "string" }, "description": "Shell commands to execute." },
+                    "timeout_ms": { "type": "integer", "description": "Optional timeout in milliseconds." },
+                    "max_output_length": { "type": "integer", "description": "Maximum output length." }
+                },
+                "required": ["commands"]
+            }),
+        ),
+        "apply_patch" => (
+            "apply_patch",
+            "Create, update, or delete a file using a patch operation.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "enum": ["create_file", "delete_file", "update_file"] },
+                    "path": { "type": "string", "description": "Target file path." },
+                    "diff": { "type": "string", "description": "Patch diff or file content." }
+                },
+                "required": ["type", "path"]
+            }),
+        ),
+        "computer" => (
+            "computer",
+            "Execute one or more GUI computer actions.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "actions": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "Sequence of computer actions to perform."
+                    }
+                },
+                "required": ["actions"]
+            }),
+        ),
+        "computer_use_preview" => (
+            "computer",
+            "Execute a single GUI computer action.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "type": {
+                        "type": "string",
+                        "description": "Action type (click, double_click, type, keypress, scroll, screenshot, wait, move, drag)."
+                    },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "button": { "type": "string" },
+                    "text": { "type": "string" },
+                    "keys": { "type": "array", "items": { "type": "string" } },
+                    "scroll_x": { "type": "integer" },
+                    "scroll_y": { "type": "integer" },
+                    "ms": { "type": "integer" }
+                },
+                "required": ["type"]
+            }),
+        ),
+        "tool_search" => (
+            "tool_search",
+            "Search and dynamically load client-side tools.",
+            tool.raw_server_spec
+                .as_ref()
+                .and_then(|raw| raw.get("parameters"))
+                .filter(|v| v.is_object())
+                .cloned()
+                .unwrap_or_else(|| {
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string", "description": "Search query for tools." }
+                        }
+                    })
+                }),
+        ),
+        _ => return None,
+    };
+
+    let description = tool
+        .description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_desc);
+    let parameters = sanitize_gemini_parameters_schema(&default_schema, 0);
+    let mut decl = Map::new();
+    decl.insert("name".to_owned(), Value::String(name.to_owned()));
+    decl.insert(
+        "description".to_owned(),
+        Value::String(description.to_owned()),
+    );
+    decl.insert("parameters".to_owned(), parameters);
+    Some(Value::Object(decl))
+}
+
+/// Translates an opaque `OpenAiResponses` built-in client tool call item into
+/// `(call_id, tool_name, args_object)` for Gemini `functionCall` parts (`gemini-convert.mjs:2853-2922`).
+pub(crate) fn responses_builtin_opaque_to_gemini_call(
+    payload: &Value,
+) -> Option<(String, String, Value)> {
+    let obj = payload.as_object()?;
+    let ty = obj.get("type").and_then(Value::as_str)?;
+    let call_id = obj
+        .get("call_id")
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    match ty {
+        "local_shell_call" => {
+            let mut action = obj
+                .get("action")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            action.remove("type");
+            Some((call_id, "local_shell".to_owned(), Value::Object(action)))
+        }
+        "shell_call" => {
+            let action = obj
+                .get("action")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            Some((call_id, "shell".to_owned(), Value::Object(action)))
+        }
+        "apply_patch_call" => {
+            let op = obj
+                .get("operation")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            Some((call_id, "apply_patch".to_owned(), Value::Object(op)))
+        }
+        "computer_call" => {
+            let args = if let Some(actions) = obj.get("actions").and_then(Value::as_array) {
+                json!({ "actions": actions })
+            } else if let Some(action) = obj.get("action").and_then(Value::as_object) {
+                Value::Object(action.clone())
+            } else {
+                json!({})
+            };
+            Some((call_id, "computer".to_owned(), args))
+        }
+        "tool_search_call" => {
+            let args = match obj.get("arguments") {
+                Some(Value::Object(m)) => Value::Object(m.clone()),
+                Some(Value::String(s)) => serde_json::from_str::<Value>(s)
+                    .ok()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({})),
+                _ => json!({}),
+            };
+            Some((call_id, "tool_search".to_owned(), args))
+        }
+        _ => None,
+    }
+}
+
+/// Translates an opaque `OpenAiResponses` built-in client tool output item into
+/// `(call_id, tool_name, output_text)` for Gemini `functionResponse` parts (`gemini-convert.mjs:2924-2973`).
+pub(crate) fn responses_builtin_opaque_to_gemini_output(
+    payload: &Value,
+) -> Option<(String, String, String)> {
+    let obj = payload.as_object()?;
+    let ty = obj.get("type").and_then(Value::as_str)?;
+    let fallback_name = match ty {
+        "local_shell_call_output" => "local_shell",
+        "shell_call_output" => "shell",
+        "apply_patch_call_output" => "apply_patch",
+        "computer_call_output" => "computer",
+        "tool_search_output" => "tool_search",
+        _ => return None,
+    };
+    let call_id = obj
+        .get("call_id")
+        .or_else(|| obj.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name)
+        .to_owned();
+    let output_text = if ty == "apply_patch_call_output" {
+        let status = obj
+            .get("status")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("completed");
+        let output = obj.get("output").cloned().unwrap_or_else(|| json!(""));
+        serde_json::to_string(&json!({ "status": status, "output": output }))
+            .unwrap_or_else(|_| "ok".to_owned())
+    } else if ty == "tool_search_output" && obj.get("output").is_none_or(Value::is_null) {
+        let loaded: Vec<Value> = obj
+            .get("tools")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.get("name").and_then(Value::as_str))
+                    .map(|n| Value::String(n.to_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        serde_json::to_string(&json!({ "loaded_tools": loaded }))
+            .unwrap_or_else(|_| "ok".to_owned())
+    } else {
+        match obj.get("output") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Null) | None => "ok".to_owned(),
+            Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "ok".to_owned()),
+        }
+    };
+    let final_out = if output_text.trim().is_empty() {
+        "ok".to_owned()
+    } else {
+        output_text
+    };
+    Some((call_id, name, final_out))
+}
+
 fn build_gemini_tools(
     draft: &AttemptDraft,
     wire_tool_name_limit: usize,
@@ -1851,9 +2207,12 @@ fn build_gemini_tools(
                 if !has_google_search_tool(&extra_google_tools) {
                     extra_google_tools.push(json!({ "googleSearch": {} }));
                 }
+            } else if let Some(builtin_decl) =
+                responses_builtin_client_tool_gemini_decl(srv_type, tool)
+            {
+                func_decls.push(builtin_decl);
             } else if let Some(raw) = &tool.raw_server_spec {
-                let filtered = filter_allowed_keys(raw.clone(), ALLOWED_TOOL_KEYS);
-                if filtered.as_object().is_some_and(|o| !o.is_empty()) {
+                if let Some(filtered) = filter_gemini_google_tool_spec(raw) {
                     extra_google_tools.push(filtered);
                 }
             }
@@ -7685,6 +8044,68 @@ mod tests {
         assert_eq!(
             zero_explicit["body"]["generationConfig"]["responseModalities"],
             json!(["IMAGE"])
+        );
+    }
+
+    #[test]
+    fn gemini_native_maps_responses_builtin_client_tools_calls_and_outputs() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let body = json!({
+            "model": "gemini-2.5-pro",
+            "tools": [
+                { "type": "local_shell" },
+                { "type": "apply_patch" },
+                { "type": "computer" },
+                { "type": "tool_search" }
+            ],
+            "input": [
+                { "type": "message", "role": "user", "content": "run shell" },
+                { "type": "local_shell_call", "call_id": "ls_1", "action": { "type": "exec", "command": ["pwd"] } },
+                { "type": "local_shell_call_output", "call_id": "ls_1", "output": "/workspace" },
+                { "type": "apply_patch_call", "call_id": "ap_1", "operation": { "type": "create_file", "path": "f.txt", "diff": "hello" } },
+                { "type": "apply_patch_call_output", "call_id": "ap_1", "status": "completed", "output": "created" }
+            ]
+        });
+        let req = OpenAiResponsesWireParser
+            .parse(&serde_json::to_vec(&body).unwrap(), &HeaderMap::new())
+            .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::GeminiCrag, "gem-env-1");
+        let out = GeminiNativeBuilder::default().fill(&draft, &ctx).unwrap();
+        let out_body = &out.transport_envelope.as_ref().expect("transport_envelope")["body"];
+        let decls = out_body["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find_map(|t| t.get("functionDeclarations").and_then(Value::as_array))
+            .expect("functionDeclarations");
+        let names: Vec<&str> = decls.iter().filter_map(|d| d["name"].as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["local_shell", "apply_patch", "computer", "tool_search"]
+        );
+
+        let contents = out_body["contents"].as_array().expect("contents");
+        let has_fc = contents.iter().any(|c| {
+            c["role"] == "model"
+                && c["parts"].as_array().is_some_and(|ps| {
+                    ps.iter()
+                        .any(|p| p["functionCall"]["name"] == "local_shell")
+                })
+        });
+        let has_fr = contents.iter().any(|c| {
+            c["role"] == "user"
+                && c["parts"].as_array().is_some_and(|ps| {
+                    ps.iter()
+                        .any(|p| p["functionResponse"]["name"] == "apply_patch")
+                })
+        });
+        assert!(has_fc, "missing local_shell functionCall in {contents:?}");
+        assert!(
+            has_fr,
+            "missing apply_patch functionResponse in {contents:?}"
         );
     }
 }

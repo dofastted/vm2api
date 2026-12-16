@@ -47,6 +47,9 @@ fn sample_snapshot(num_nodes: usize, conc: u32) -> ConfigSnapshot {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         });
         members.push(PoolMemberConfig {
             node_key: CompactString::from(&key),
@@ -2239,6 +2242,9 @@ async fn daily_session_continuing_http_endpoint_returns_hydrated_nodes() {
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
     let mut quota = scheduler_proto::AnthropicQuotaPolicy::default();
     quota.quota.daily_session_gate.enabled = true;

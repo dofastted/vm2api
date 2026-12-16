@@ -242,6 +242,7 @@ async fn vm_get(
 async fn activate(d: &P10Deps, id: &str) -> Value {
     d.slots.set_active(id);
     let vm = d.slots.record(id).await.unwrap_or(Value::Null);
+    let is_codex = vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(&vm));
     let pick = |paths: &[&[&str]]| -> Option<Value> {
         paths.iter().find_map(|p| {
             let mut cur = &vm;
@@ -251,20 +252,44 @@ async fn activate(d: &P10Deps, id: &str) -> Value {
             truthy(cur).then(|| cur.clone())
         })
     };
-    let mode = vm
-        .pointer("/claude/mode")
-        .filter(|v| truthy(v))
-        .map(to_js_string)
-        .unwrap_or_default();
+    let account_id = if is_codex {
+        pick(&[
+            &["codex", "chatgpt_account_id"],
+            &["codex", "account_id"],
+            &["account_uuid"],
+        ])
+    } else {
+        pick(&[&["account_uuid"], &["claude", "account_uuid"]])
+    }
+    .unwrap_or_else(|| json!(id));
+    let email = if is_codex {
+        pick(&[&["codex", "email"], &["email"]])
+    } else {
+        pick(&[&["email"], &["codex", "email"], &["claude", "email"]])
+    }
+    .unwrap_or(Value::Null);
+    let cred_type = if is_codex {
+        pick(&[&["codex", "mode"]])
+            .map(|v| to_js_string(&v))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "openai_oauth".to_owned())
+    } else {
+        let mode = vm
+            .pointer("/claude/mode")
+            .filter(|v| truthy(v))
+            .map(to_js_string)
+            .unwrap_or_default();
+        vm2_slot::credentials::normalize_credential_mode(&mode).to_owned()
+    };
     let max_rpm = match vm.pointer("/policy/maxRpm") {
         None | Some(Value::Null) => json!(0),
         Some(v) => v.clone(),
     };
     d.accounts.ensure(&json!({
-        "account_id": pick(&[&["account_uuid"], &["claude", "account_uuid"]]).unwrap_or_else(|| json!(id)),
+        "account_id": account_id,
         "vm_id": id,
-        "email": pick(&[&["email"], &["codex", "email"], &["claude", "email"]]).unwrap_or(Value::Null),
-        "type": vm2_slot::credentials::normalize_credential_mode(&mode),
+        "email": email,
+        "type": cred_type,
         "max_concurrency": pick(&[&["policy", "maxConcurrency"]]).unwrap_or_else(|| json!(2)),
         "max_rpm": max_rpm,
     }));
@@ -534,4 +559,86 @@ async fn cpu_profile() -> Response {
             "message": "CPU 采样是 Node 进程专用的调试接口；Rust 版请在宿主机上用 perf / tokio-console 采样",
         } }),
     )
+}
+
+#[cfg(test)]
+mod codex_admin_tests {
+    use super::*;
+    use crate::p10::{AccountQuota, LegacySlots, P10Deps};
+    use async_trait::async_trait;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct RecordingAccounts {
+        ensured: Mutex<Vec<Value>>,
+    }
+
+    #[async_trait]
+    impl AccountQuota for RecordingAccounts {
+        async fn snapshot(&self) -> Value {
+            json!({ "accounts": [] })
+        }
+        fn ensure(&self, info: &Value) {
+            self.ensured.lock().unwrap().push(info.clone());
+        }
+    }
+
+    struct OneCodexSlot {
+        vm: Value,
+        active: Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl LegacySlots for OneCodexSlot {
+        async fn list(&self) -> Vec<Value> {
+            vec![self.vm.clone()]
+        }
+        async fn summary(&self, id: &str) -> Option<Value> {
+            (self.vm.get("id").and_then(Value::as_str) == Some(id)).then(|| self.vm.clone())
+        }
+        fn active_vm_id(&self) -> Option<String> {
+            self.active.lock().unwrap().clone()
+        }
+        fn set_active(&self, id: &str) {
+            *self.active.lock().unwrap() = Some(id.to_owned());
+        }
+        async fn record(&self, id: &str) -> Option<Value> {
+            (self.vm.get("id").and_then(Value::as_str) == Some(id)).then(|| self.vm.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn activate_codex_slot_uses_codex_account_email_and_mode() {
+        let tmp = std::env::temp_dir().join("vm2-panel-p10-codex-activate");
+        let accounts = Arc::new(RecordingAccounts::default());
+        let slots = Arc::new(OneCodexSlot {
+            vm: json!({
+                "id": "vm-cx-1",
+                "name": "Codex 1",
+                "platform": "openai",
+                "codex_kernel": true,
+                "codex": {
+                    "chatgpt_account_id": "acct-chatgpt-42",
+                    "email": "codex@example.com",
+                    "mode": "openai_oauth",
+                },
+                "policy": { "maxRpm": 30 },
+            }),
+            active: Mutex::new(None),
+        });
+        let mut deps = P10Deps::new(&tmp);
+        deps.accounts = accounts.clone();
+        deps.slots = slots.clone();
+
+        let res = activate(&deps, "vm-cx-1").await;
+        assert_eq!(res["ok"], json!(true));
+        assert_eq!(res["active_vm"], json!("vm-cx-1"));
+        assert_eq!(slots.active_vm_id().as_deref(), Some("vm-cx-1"));
+        let ensured = accounts.ensured.lock().unwrap().clone();
+        assert_eq!(ensured.len(), 1);
+        assert_eq!(ensured[0]["account_id"], json!("acct-chatgpt-42"));
+        assert_eq!(ensured[0]["email"], json!("codex@example.com"));
+        assert_eq!(ensured[0]["type"], json!("openai_oauth"));
+        assert_eq!(ensured[0]["max_rpm"], json!(30));
+    }
 }

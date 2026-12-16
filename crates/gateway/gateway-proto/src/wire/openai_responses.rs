@@ -365,7 +365,7 @@ impl<'de> Visitor<'de> for ResponsesMapFactsSeed<'_> {
                         }
                     }
                 }
-                "conversation" => {
+                "conversation" | "thread" => {
                     let v = map.next_value::<Value>()?;
                     if self.facts.session_key.is_none() {
                         if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1034,6 +1034,9 @@ fn parse_responses_full(
     if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
         preview.push_system(inst);
         if !inst.is_empty() {
+            req.passthrough
+                .extra_fields
+                .insert("responses_has_instructions".to_owned(), Value::Bool(true));
             push_classified_directive(
                 inst,
                 DirectiveRole::System,
@@ -1216,18 +1219,20 @@ fn parse_responses_full(
                 })
         })
         .or_else(|| {
-            obj.get("conversation").and_then(|c| {
-                c.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        c.get("id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    })
+            ["conversation", "thread"].iter().find_map(|k| {
+                obj.get(*k).and_then(|c| {
+                    c.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            c.get("id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                })
             })
         });
 
@@ -1310,7 +1315,13 @@ fn parse_responses_input_items(
                     .unwrap_or("user");
                 let r_lower = role_raw.to_ascii_lowercase();
                 if r_lower == "system" || r_lower == "developer" {
-                    let role_hint = if r_lower == "developer" {
+                    let has_top_level_inst = req
+                        .passthrough
+                        .extra_fields
+                        .get("responses_has_instructions")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let role_hint = if r_lower == "developer" || has_top_level_inst {
                         DirectiveRole::Developer
                     } else {
                         DirectiveRole::System
@@ -1744,6 +1755,8 @@ fn parse_responses_input_items(
             }
             "item_reference"
             | "local_shell_call_output"
+            | "shell_call_output"
+            | "apply_patch_call_output"
             | "computer_call_output"
             | "tool_search_output"
             | "video_metadata_call_output"
@@ -2488,7 +2501,8 @@ fn parse_responses_tool_choice(
         WireError::InvalidRequest("`tool_choice` must be string or object".into())
     })?;
     let ty = obj.get("type").and_then(Value::as_str).unwrap_or("").trim();
-    if ty == "allowed_tools" {
+    let ty_lower = ty.to_ascii_lowercase();
+    if ty_lower == "allowed_tools" {
         let submode = obj.get("mode").and_then(Value::as_str).unwrap_or("auto");
         let tools = obj
             .get("tools")
@@ -2544,6 +2558,12 @@ fn parse_responses_tool_choice(
             }
         }
         return Ok(ToolChoice::Tool { name: qname });
+    }
+    match ty_lower.as_str() {
+        "auto" | "custom" => return Ok(ToolChoice::Auto),
+        "none" => return Ok(ToolChoice::None),
+        "required" | "any" | "function" | "tool" => return Ok(ToolChoice::Any),
+        _ => {}
     }
     if !ty.is_empty() {
         return Ok(ToolChoice::Tool {
@@ -4056,15 +4076,24 @@ fn build_responses_usage_json(u: &FlatUsage) -> Value {
     let prompt = input + cached;
     let output = u.output_tokens.unwrap_or(0);
     let reasoning = u.reasoning_tokens.unwrap_or(0);
+    let mut input_details = Map::new();
+    input_details.insert("cached_tokens".to_owned(), Value::Number(cached.into()));
+    if let Some(img_in) = u.image_input_tokens {
+        input_details.insert("image_tokens".to_owned(), Value::Number(img_in.into()));
+    }
+    let mut output_details = Map::new();
+    output_details.insert(
+        "reasoning_tokens".to_owned(),
+        Value::Number(reasoning.into()),
+    );
+    if let Some(img_out) = u.image_output_tokens {
+        output_details.insert("image_tokens".to_owned(), Value::Number(img_out.into()));
+    }
     json!({
         "input_tokens": prompt,
-        "input_tokens_details": {
-            "cached_tokens": cached,
-        },
+        "input_tokens_details": Value::Object(input_details),
         "output_tokens": output,
-        "output_tokens_details": {
-            "reasoning_tokens": reasoning,
-        },
+        "output_tokens_details": Value::Object(output_details),
         "total_tokens": prompt + output,
     })
 }
@@ -6027,5 +6056,205 @@ mod tests {
             !facts_empty.has_tools,
             "empty additional_tools.tools must not mark has_tools=true"
         );
+    }
+
+    #[test]
+    fn responses_parser_extracts_session_key_fallback_from_codex_thread_field() {
+        let headers = HeaderMap::new();
+        let raw_obj = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "thread": {
+                "id": "thr_verify_1_5_085",
+                "source": "codex"
+            },
+            "client_metadata": {
+                "cli_version": "0.173.0"
+            },
+            "input": [
+                {"role": "user", "content": "hello"}
+            ]
+        }))
+        .unwrap();
+
+        let facts = OpenAiResponsesWireParser
+            .extract_facts(&raw_obj, &headers)
+            .unwrap();
+        assert_eq!(facts.session_key.as_deref(), Some("thr_verify_1_5_085"));
+
+        let parsed = OpenAiResponsesWireParser.parse(&raw_obj, &headers).unwrap();
+        assert_eq!(
+            parsed.facts.session_key.as_deref(),
+            Some("thr_verify_1_5_085")
+        );
+
+        // Plain string `"thread"` also resolves, while `"conversation"` still takes precedence.
+        let raw_str = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "thread": " thr_plain_085 ",
+            "input": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let parsed_str = OpenAiResponsesWireParser.parse(&raw_str, &headers).unwrap();
+        assert_eq!(
+            parsed_str.facts.session_key.as_deref(),
+            Some("thr_plain_085")
+        );
+
+        let raw_both = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "conversation": {"id": "conv_primary"},
+            "thread": {"id": "thr_secondary", "source": "codex"},
+            "input": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let parsed_both = OpenAiResponsesWireParser
+            .parse(&raw_both, &headers)
+            .unwrap();
+        assert_eq!(
+            parsed_both.facts.session_key.as_deref(),
+            Some("conv_primary")
+        );
+    }
+
+    #[test]
+    fn parse_responses_tool_choice_object_modes_map_to_enums_not_named_functions() {
+        let mut ns = BTreeMap::new();
+        assert_eq!(
+            parse_responses_tool_choice(&json!({"type": "auto"}), &mut ns).unwrap(),
+            ToolChoice::Auto
+        );
+        assert_eq!(
+            parse_responses_tool_choice(&json!({"type": "none"}), &mut ns).unwrap(),
+            ToolChoice::None
+        );
+        assert_eq!(
+            parse_responses_tool_choice(&json!({"type": "required"}), &mut ns).unwrap(),
+            ToolChoice::Any
+        );
+        assert_eq!(
+            parse_responses_tool_choice(&json!({"type": "any"}), &mut ns).unwrap(),
+            ToolChoice::Any
+        );
+        // Explicit function named "auto" must still parse as ToolChoice::Tool.
+        assert_eq!(
+            parse_responses_tool_choice(&json!({"type": "function", "name": "auto"}), &mut ns)
+                .unwrap(),
+            ToolChoice::Tool {
+                name: "auto".to_owned()
+            }
+        );
+    }
+
+    #[test]
+    fn responses_shell_and_apply_patch_call_outputs_map_to_user_role() {
+        let body = json!({
+            "model": "gpt-5.4",
+            "input": [
+                { "type": "message", "role": "user", "content": "run ls and patch file" },
+                { "type": "shell_call", "call_id": "sh_1", "action": { "commands": ["ls"] } },
+                { "type": "shell_call_output", "call_id": "sh_1", "output": "README.md" },
+                { "type": "apply_patch_call", "call_id": "ap_1", "operation": { "type": "update_file", "path": "a.txt", "diff": "+hi" } },
+                { "type": "apply_patch_call_output", "call_id": "ap_1", "status": "completed", "output": "ok" }
+            ]
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let req = OpenAiResponsesWireParser
+            .parse(&raw, &http::HeaderMap::new())
+            .unwrap();
+        assert_eq!(req.items.len(), 5);
+        assert_eq!(req.items[1].role, FlatRole::Assistant);
+        assert_eq!(req.items[2].role, FlatRole::User);
+        assert_eq!(req.items[3].role, FlatRole::Assistant);
+        assert_eq!(req.items[4].role, FlatRole::User);
+    }
+
+    #[test]
+    fn responses_top_level_instructions_with_leading_developer_sets_marker() {
+        let body = json!({
+            "model": "gpt-5.4",
+            "instructions": "Top-level instructions.",
+            "input": [
+                { "type": "message", "role": "developer", "content": "Workspace dev rules." },
+                { "type": "message", "role": "system", "content": "Extra input system." },
+                { "type": "message", "role": "user", "content": "hi" }
+            ]
+        });
+        let raw = serde_json::to_vec(&body).unwrap();
+        let req = OpenAiResponsesWireParser
+            .parse(&raw, &http::HeaderMap::new())
+            .unwrap();
+        assert_eq!(
+            req.passthrough
+                .extra_fields
+                .get("responses_has_instructions"),
+            Some(&Value::Bool(true))
+        );
+        assert_eq!(req.directives.len(), 3);
+        assert_eq!(req.directives[0].role_hint, DirectiveRole::System);
+        assert_eq!(req.directives[1].role_hint, DirectiveRole::Developer);
+        assert_eq!(req.directives[2].role_hint, DirectiveRole::Developer);
+    }
+
+    #[test]
+    fn responses_image_variants_and_image_token_usage_roundtrip() {
+        let req_body = json!({
+            "model": "gpt-5.4",
+            "stream": true,
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_image", "image_url": "data:image/png;base64,iVBORw0KGgo=", "detail": "original"},
+                        {"type": "input_image", "image_url": "sediment://file_0001", "detail": "high"},
+                        {"type": "input_image", "file_id": "file-abc123"}
+                    ]
+                },
+                {
+                    "type": "function_call",
+                    "call_id": "call_img_1",
+                    "name": "view_image",
+                    "arguments": "{}"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_img_1",
+                    "output": [
+                        {"type": "input_image", "image_url": "sediment://file_0002", "detail": "original"}
+                    ]
+                }
+            ],
+            "tools": [{"type": "image_generation", "size": "1024x1024", "quality": "high"}]
+        });
+        let raw = serde_json::to_vec(&req_body).unwrap();
+        let parsed = OpenAiResponsesWireParser
+            .parse_normalized(&raw, &http::HeaderMap::new())
+            .unwrap();
+        assert!(parsed.items.len() >= 4);
+        assert!(parsed.items.iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::Media(m) if m.detail.as_deref() == Some("original")
+        )));
+        assert!(parsed.items.iter().any(|it| matches!(
+            &it.block,
+            FlatBlock::ToolResult { attachments, .. } if !attachments.is_empty()
+        )));
+        assert!(
+            serde_json::to_string(&parsed)
+                .unwrap()
+                .contains("\"image_generation\""),
+            "normalized Responses request must preserve image_generation builtin tool"
+        );
+
+        let usage = FlatUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(45),
+            image_input_tokens: Some(80),
+            image_output_tokens: Some(32),
+            ..Default::default()
+        };
+        let u_json = build_responses_usage_json(&usage);
+        assert_eq!(u_json["input_tokens_details"]["image_tokens"], 80);
+        assert_eq!(u_json["output_tokens_details"]["image_tokens"], 32);
     }
 }

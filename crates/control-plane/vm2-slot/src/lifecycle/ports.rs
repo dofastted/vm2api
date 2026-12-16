@@ -218,6 +218,12 @@ pub trait ExitPort: Send + Sync {
         let _ = (vm_id, proxy_id);
         Err(ControlError::Pool("proxy_bind_failed".into()))
     }
+    /// The pool row of an exit (`proxyPool.snapshot().proxies.find(p => p.id === id)`): its
+    /// `geo` / `geo_*` / `exit_ip` columns, which `vm.proxy` does not carry.
+    fn proxy_row(&self, proxy_id: &str) -> Option<JsObject> {
+        let _ = proxy_id;
+        None
+    }
 }
 
 /// PG `vms` mirror (write-through after every record write, delete on removal).
@@ -288,6 +294,19 @@ pub trait ClusterPort: Send + Sync {
     ) -> BoxFut<'a, Result<String, StepError>>;
     /// `manager.dropSlotRelays(vmId)` (local sockets only).
     fn drop_slot_relays(&self, vm_id: &str);
+    /// Validate & preflight a cluster node for `POST /vms/create` (`panel-routes.mjs:9191-9220`).
+    /// Returns `Ok(crag_capable)` on success.
+    fn preflight_create<'a>(
+        &'a self,
+        node_id: &'a str,
+        codex_create: bool,
+        crag_selected: bool,
+        runtime: &'a str,
+        kernel: Option<&'a str>,
+    ) -> BoxFut<'a, Result<bool, StepError>> {
+        let _ = (node_id, codex_create, crag_selected, runtime, kernel);
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// Panel-side bookkeeping the delete route also clears.

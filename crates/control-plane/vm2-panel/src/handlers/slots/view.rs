@@ -55,6 +55,9 @@ pub struct ListInputs {
     pub live_health: HashMap<String, Value>,
     /// Slot `cli-home/.claude/credentials.json` identities (`readSlotCredentialIdentity`) by vm id.
     pub credential_files: HashMap<String, Value>,
+    /// Sanitized `data/computers/<id>/computer-profile.json` of Codex slots
+    /// (`readSanitizedCodexComputerProfile`) by vm id.
+    pub codex_computer_profiles: HashMap<String, Value>,
     /// `clusterManager.list()`.
     pub cluster_nodes: Vec<Value>,
     /// `supplierTagStore.mapFor('vm')`.
@@ -2408,7 +2411,14 @@ pub fn enrich_vm_with(
     .set("near_limit", near_limit)
     .set("fingerprint", or_null(&[v.get("fingerprint")]))
     .set("physical_features", public_physical_features(&v))
-    .set("computer_profile", Value::Null)
+    .set(
+        "computer_profile",
+        v.get("id")
+            .and_then(Value::as_str)
+            .and_then(|id| i.codex_computer_profiles.get(id))
+            .cloned()
+            .unwrap_or(Value::Null),
+    )
     .set("runtime", or_null(&[v.get("runtime")]))
     .set(
         "ip",
@@ -2576,4 +2586,26 @@ fn live_credential(i: &ListInputs, vid: &str, now: f64) -> Option<Value> {
         return None;
     }
     Some(live)
+}
+
+#[cfg(test)]
+mod codex_computer_profile_tests {
+    use super::*;
+
+    #[test]
+    fn listed_codex_slot_carries_its_sanitized_computer_profile() {
+        let mut i = ListInputs::default();
+        let profile = json!({ "provider": "codex", "device": { "hostname": "h-1" } });
+        i.codex_computer_profiles
+            .insert("vm-c1".into(), profile.clone());
+        let codex = json!({ "id": "vm-c1", "platform": "openai", "codex": {} });
+        let out = enrich_vm(&codex, &i, "admin", 0.0);
+        assert_eq!(out["computer_profile"], profile);
+        // A slot without a profile (a Claude slot) keeps `null`.
+        let claude = json!({ "id": "vm-a1", "platform": "anthropic" });
+        assert_eq!(
+            enrich_vm(&claude, &i, "admin", 0.0)["computer_profile"],
+            Value::Null
+        );
+    }
 }

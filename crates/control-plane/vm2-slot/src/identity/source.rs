@@ -260,27 +260,24 @@ impl IdentitySource for SlotIdentity {
     fn ensure_codex_identity(
         &self,
         id: &str,
-        vm: &JsObject,
+        _vm: &JsObject,
         explicit_geo: Option<&JsValue>,
+        proxy_geo: Option<&JsValue>,
+        proxy_ip: Option<&str>,
     ) -> Result<Option<JsObject>, StepError> {
         let out_dir =
             crate::jscompat_local::path::join(&[&self.project_root, "data", "computers", id]);
-        let proxy_geo = vm.get("proxy").and_then(|p| p.get("geo")).cloned();
-        let bound_ip = vm
-            .get("proxy")
-            .and_then(|p| {
-                p.get("ip")
-                    .or_else(|| p.get("geo").and_then(|g| g.get("ip")))
-            })
-            .filter(|v| v.truthy())
-            .cloned();
+        let proxy_geo = proxy_geo.cloned();
+        let bound_ip_str = proxy_ip
+            .map(|s| crate::jscompat_local::json::js_trim(s).to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
         let mut opts = JsObject::new();
         opts.set("provider", "codex");
         opts.set("platform", "linux");
         opts.set("fingerprintRev", 1.0);
-        if let Some(ref ip) = bound_ip {
-            opts.set("boundIp", ip.clone());
-            opts.set("requestIp", ip.clone());
+        if let Some(ref ip) = bound_ip_str {
+            opts.set("boundIp", ip.as_str());
+            opts.set("requestIp", ip.as_str());
         }
         if let Some(ref g) = proxy_geo {
             if g.truthy() {
@@ -292,14 +289,28 @@ impl IdentitySource for SlotIdentity {
                 opts.set("explicitGeo", g.clone());
             }
         }
+        let now_iso = self.now_iso();
         let args = super::native::CreateIdentityArgs::from_js(&out_dir, id, &JsValue::Object(opts));
-        match super::native::create_unified_computer_identity(
-            &args,
-            &self.computer_env(),
-            &self.now_iso(),
-        ) {
+        match super::native::create_unified_computer_identity(&args, &self.computer_env(), &now_iso)
+        {
             Ok(res) => Ok(res.get("profile").and_then(JsValue::as_object).cloned()),
-            Err(e) if e.code.as_deref() == Some("computer_service_missing") => Ok(None),
+            Err(e) if e.code.as_deref() == Some("computer_service_missing") => {
+                match super::native::init_host_codex_computer_identity(
+                    &self.project_root,
+                    id,
+                    bound_ip_str.as_deref(),
+                    proxy_geo.as_ref(),
+                    explicit_geo,
+                    1.0,
+                    &now_iso,
+                ) {
+                    Ok(res) => Ok(res.get("profile").and_then(JsValue::as_object).cloned()),
+                    Err(err) => {
+                        let _ = std::fs::remove_dir_all(&out_dir);
+                        Err(step_error(err, "computer_create_failed", 400))
+                    }
+                }
+            }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&out_dir);
                 Err(step_error(e, "computer_create_failed", 400))

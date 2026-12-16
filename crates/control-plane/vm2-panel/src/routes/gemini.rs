@@ -1,4 +1,5 @@
-//! Route table: Gemini (46 endpoints, inventory/panel-api.json).
+//! Route table: Gemini (46 endpoints, inventory/panel-api.json, plus the 2 post-login
+//! onboarding routes that exist only in the Rust control plane).
 
 use super::spec::*;
 
@@ -32,6 +33,8 @@ pub const ROUTES: &[RouteSpec] = &[
     post("/api/panel/gemini/environments/:id/recover"),
     post("/api/panel/gemini/environments/:id/refresh"),
     post("/api/panel/gemini/environments/:id/schedulable"),
+    get("/api/panel/gemini/environments/:id/onboarding"),
+    post("/api/panel/gemini/environments/:id/onboarding/retry"),
     get("/api/panel/gemini/environments/:id/stats"),
     put("/api/panel/gemini/environments/:id/supplier"),
     patch("/api/panel/gemini/environments/:id/supplier"),

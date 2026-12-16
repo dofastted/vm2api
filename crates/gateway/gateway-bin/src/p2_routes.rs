@@ -1326,55 +1326,12 @@ fn default_claude_seed_models() -> Vec<Value> {
         .collect()
 }
 
+#[cfg(test)]
 fn default_gpt_seed_models() -> Vec<Value> {
-    let mut out = Vec::new();
-    for (id, display) in [
-        ("gpt-6.3-astra", "GPT-6.3 Astra"),
-        ("gpt-6.2-astra", "GPT-6.2 Astra"),
-        ("gpt-6.2-sol", "GPT-6.2 Sol"),
-        ("gpt-6-astra", "GPT-6 Astra"),
-        ("gpt-6.1-sol", "GPT-6.1 Sol"),
-        ("gpt-6.1-terra", "GPT-6.1 Terra"),
-        ("gpt-6-sol", "GPT-6 Sol"),
-        ("gpt-6-luna", "GPT-6 Luna"),
-        ("gpt-5.6-sol", "GPT-5.6 Sol"),
-        ("gpt-5.6-terra", "GPT-5.6 Terra"),
-        ("gpt-5.6-luna", "GPT-5.6 Luna"),
-        ("gpt-5.5", "GPT-5.5"),
-        ("gpt-5.4", "GPT-5.4"),
-        ("gpt-5.4-mini", "GPT-5.4 Mini"),
-        ("gpt-5.3-codex", "GPT-5.3 Codex"),
-    ] {
-        out.push(json!({
-            "id": id,
-            "object": "model",
-            "type": "model",
-            "display_name": display,
-            "owned_by": "openai",
-            "family": "codex",
-            "enabled": true,
-            "source": "gpt-model-policy",
-        }));
-    }
-    for (id, display) in [
-        ("gpt-image-2.6-flare", "GPT Image 2.6 Flare"),
-        ("gpt-image-2.6-sunburst", "GPT Image 2.6 Sunburst"),
-        ("gpt-image-2.5-flare", "GPT Image 2.5 Flare"),
-        ("gpt-image-2.5-sunburst", "GPT Image 2.5 Sunburst"),
-        ("gpt-image-2", "GPT Image 2"),
-    ] {
-        out.push(json!({
-            "id": id,
-            "object": "model",
-            "type": "model",
-            "display_name": display,
-            "owned_by": "openai",
-            "family": "gpt-image",
-            "enabled": true,
-            "source": "gpt-model-policy",
-        }));
-    }
-    out
+    let seed = crate::cp_routes::codex_catalog::seed_gpt_policy();
+    let (mut public_models, image_models) = build_gpt_public_and_image_models(&seed, &[]);
+    public_models.extend(image_models);
+    public_models
 }
 
 fn default_gemini_seed_models() -> Vec<Value> {
@@ -1692,16 +1649,20 @@ fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) 
                 || lower.starts_with("nano-banana-")
         }
         NodeType::ApiEndpoint => {
+            let bare = lower
+                .split('/')
+                .rfind(|s| !s.is_empty())
+                .unwrap_or(lower.as_str());
             let proto = node.protocol.as_deref().unwrap_or("anthropic");
             if proto.eq_ignore_ascii_case("anthropic") {
-                lower == "auto" || lower.starts_with("claude-")
+                bare == "auto" || bare.starts_with("claude-")
             } else if proto.eq_ignore_ascii_case("openai") {
-                lower.starts_with("gpt-") || lower.starts_with("codex-")
+                bare.starts_with("gpt-") || bare.starts_with("codex-")
             } else if proto.eq_ignore_ascii_case("gemini") {
-                lower.starts_with("gemini-")
-                    || lower.starts_with("anti-claude-")
-                    || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
-                    || lower.starts_with("nano-banana-")
+                bare.starts_with("gemini-")
+                    || bare.starts_with("anti-claude-")
+                    || (bare.starts_with("ag-") && !bare.starts_with("ag-claude-"))
+                    || bare.starts_with("nano-banana-")
             } else {
                 true
             }
@@ -1751,6 +1712,197 @@ fn resolve_pool_for_models_or_usage<'a>(
         return Err((403, "pool_disabled", format!("Pool '{pid}' is disabled")));
     }
     Ok((true, Some(pool)))
+}
+
+fn trim_api_base_url(url: &str) -> String {
+    let mut s = url.trim().trim_end_matches('/').to_owned();
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with("/v1beta") {
+        s.truncate(s.len() - "/v1beta".len());
+    } else if lower.ends_with("/v1") {
+        s.truncate(s.len() - "/v1".len());
+    }
+    s
+}
+
+fn is_official_claude_endpoint(ep: &gateway_store::ApiEndpointRecord) -> bool {
+    trim_api_base_url(&ep.base_url).eq_ignore_ascii_case("https://api.anthropic.com")
+}
+
+fn is_official_openai_endpoint(ep: &gateway_store::ApiEndpointRecord) -> bool {
+    trim_api_base_url(&ep.base_url).eq_ignore_ascii_case("https://api.openai.com")
+}
+
+fn is_official_gemini_endpoint(ep: &gateway_store::ApiEndpointRecord) -> bool {
+    trim_api_base_url(&ep.base_url)
+        .eq_ignore_ascii_case("https://generativelanguage.googleapis.com")
+}
+
+/// Build `(gpt_public_models, gpt_image_models)` from a `gpt_model_policy` document:
+/// - `gpt_public_models`: enabled GPT models + generated `<id>-fast` aliases (excluding collisions
+///   with actual policy ids or `codex.model_mappings` keys);
+/// - `gpt_image_models`: enabled `gpt-image-2*` tool models.
+fn build_gpt_public_and_image_models(
+    gpt_doc: &Value,
+    mapping_keys: &[String],
+) -> (Vec<Value>, Vec<Value>) {
+    let mut public_models =
+        models_from_policy_setting(gpt_doc, "openai", "codex", "gpt-model-policy");
+    if public_models.is_empty() {
+        let seed = crate::cp_routes::codex_catalog::seed_gpt_policy();
+        public_models = models_from_policy_setting(&seed, "openai", "codex", "gpt-model-policy");
+    }
+    public_models.extend(crate::cp_routes::codex_catalog::list_gpt_fast_aliases(
+        gpt_doc,
+        mapping_keys,
+    ));
+    let image_models: Vec<Value> = crate::cp_routes::codex_catalog::list_image_tool_models(gpt_doc)
+        .into_iter()
+        .filter(|img| img.get("enabled").and_then(Value::as_bool) == Some(true))
+        .map(|img| {
+            json!({
+                "id": img.get("id").cloned().unwrap_or(Value::Null),
+                "object": "model",
+                "type": "model",
+                "display_name": img.get("display_name").cloned().unwrap_or(Value::Null),
+                "owned_by": "openai",
+                "family": "gpt-image",
+                "enabled": true,
+                "source": "gpt-model-policy",
+            })
+        })
+        .collect();
+    (public_models, image_models)
+}
+
+/// Mirrors `modelIdsForEndpoint(ep, { forcePrefix })` (`legacy/node/src/lib/pool/api-scheduler.mjs:60-98`):
+/// - Emits `<alias>` (unless `force_prefix && !prefix.is_empty()`) and `<prefix>/<alias>` (when `prefix` is non-empty);
+/// - Expands full Claude / GPT / Gemini public model catalogs ONLY for official endpoints, never for
+///   third-party endpoints sharing the same wire protocol.
+fn model_ids_for_api_endpoint(
+    ep: &gateway_store::ApiEndpointRecord,
+    claude_models: &[Value],
+    gpt_public_models: &[Value],
+    gemini_models: &[Value],
+    force_prefix: bool,
+) -> Vec<String> {
+    let prefix = ep.prefix.as_deref().map(str::trim).unwrap_or("");
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |raw: &str| {
+        let alias = raw.trim();
+        if alias.is_empty() {
+            return;
+        }
+        if !force_prefix || prefix.is_empty() {
+            let k = alias.to_ascii_lowercase();
+            if seen.insert(k) {
+                ids.push(alias.to_owned());
+            }
+        }
+        if !prefix.is_empty() {
+            let pref = format!("{prefix}/{alias}");
+            let k = pref.to_ascii_lowercase();
+            if seen.insert(k) {
+                ids.push(pref);
+            }
+        }
+    };
+
+    for alias in ep.model_aliases.keys() {
+        add(alias);
+    }
+    for alias in ep.model_map.keys() {
+        add(alias);
+    }
+    if is_official_claude_endpoint(ep) {
+        for m in claude_models {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                add(id);
+            }
+        }
+    } else if is_official_openai_endpoint(ep) {
+        for m in gpt_public_models {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                add(id);
+            }
+        }
+    } else if is_official_gemini_endpoint(ep) {
+        for m in gemini_models {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                add(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Mirrors `ApiScheduler.catalog(...)` (`legacy/node/src/lib/pool/api-scheduler.mjs:272-291`).
+fn build_api_endpoints_catalog(
+    endpoints: &[Arc<gateway_store::ApiEndpointRecord>],
+    group_type: &str,
+    allowed_endpoint_ids: Option<&[CompactString]>,
+    claude_models: &[Value],
+    gpt_public_models: &[Value],
+    gemini_models: &[Value],
+    force_prefix: bool,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for ep in endpoints {
+        if !ep.enabled {
+            continue;
+        }
+        if let Some(pins) = allowed_endpoint_ids {
+            let matched = pins.iter().any(|p| {
+                let raw = p.as_str().trim();
+                let bare = raw.split_once(':').map(|(_, id)| id).unwrap_or(raw);
+                ep.id.as_str() == bare || ep.node_key.as_str() == raw
+            });
+            if !matched {
+                continue;
+            }
+        }
+        let ep_proto = ep.protocol.to_ascii_lowercase();
+        let proto_matches_group = match group_type {
+            "anthropic" => ep_proto == "anthropic",
+            "openai" => ep_proto == "openai",
+            "gemini" => ep_proto == "gemini",
+            _ => true,
+        };
+        if !proto_matches_group {
+            continue;
+        }
+        let owned_by = if ep_proto == "openai" {
+            "openai"
+        } else if ep_proto == "gemini" {
+            "google"
+        } else {
+            "anthropic"
+        };
+        for id in model_ids_for_api_endpoint(
+            ep,
+            claude_models,
+            gpt_public_models,
+            gemini_models,
+            force_prefix,
+        ) {
+            let key = id.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(json!({
+                    "id": id,
+                    "object": "model",
+                    "type": "model",
+                    "display_name": id,
+                    "owned_by": owned_by,
+                    "family": ep_proto,
+                    "enabled": true,
+                    "source": "api-endpoint",
+                }));
+            }
+        }
+    }
+    out
 }
 
 pub async fn handle_models_route(
@@ -1848,18 +2000,34 @@ pub async fn handle_models_route(
         dp.auth_store.read_setting_json("gemini_model_policy"),
     );
 
+    let routing_snap = dp.fleet_store.routing();
+    let codex_mapping_keys =
+        crate::cp_routes::codex_catalog::extract_codex_mapping_keys(&routing_snap.raw);
+    let api_force_prefix = routing_snap
+        .raw
+        .pointer("/api/force_prefix")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_snap
+                .raw
+                .pointer("/api_direct/force_prefix")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+
     let claude_models = claude_setting
         .ok()
         .flatten()
         .map(|v| models_from_policy_setting(&v, "anthropic", "claude", "model-policy"))
         .filter(|v| !v.is_empty())
         .unwrap_or_else(default_claude_seed_models);
-    let gpt_models = gpt_setting
+    let gpt_doc = gpt_setting
         .ok()
         .flatten()
-        .map(|v| models_from_policy_setting(&v, "openai", "codex", "gpt-model-policy"))
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(default_gpt_seed_models);
+        .filter(|v| v.get("models").is_some_and(Value::is_object))
+        .unwrap_or_else(crate::cp_routes::codex_catalog::seed_gpt_policy);
+    let (gpt_public_models, gpt_image_models) =
+        build_gpt_public_and_image_models(&gpt_doc, &codex_mapping_keys);
     let gemini_models = gemini_setting
         .ok()
         .flatten()
@@ -1868,7 +2036,10 @@ pub async fn handle_models_route(
         .unwrap_or_else(default_gemini_seed_models);
 
     let group_type = api_key.effective_group_type();
-    let backend_api = api_key.effective_category() == "api";
+    let effective_category = api_key.effective_category();
+    let backend_api = effective_category == "api";
+    let backend_all = effective_category == "all";
+    let endpoint_pins = api_key.constrained_endpoint_pins();
 
     let mut catalog: Vec<Value> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -1886,45 +2057,17 @@ pub async fn handle_models_route(
             push_unique(m);
         }
     } else if backend_api {
-        for ep in dp.fleet_store.list_api_endpoints() {
-            if !ep.enabled {
-                continue;
-            }
-            let ep_proto = ep.protocol.to_ascii_lowercase();
-            let proto_matches_group = match group_type {
-                "anthropic" => ep_proto == "anthropic",
-                "openai" => ep_proto == "openai",
-                "gemini" => ep_proto == "gemini",
-                _ => true,
-            };
-            if !proto_matches_group {
-                continue;
-            }
-            for k in ep.model_map.keys() {
-                push_unique(json!({
-                    "id": k,
-                    "object": "model",
-                    "type": "model",
-                    "display_name": k,
-                    "owned_by": if ep_proto == "openai" { "openai" } else if ep_proto == "gemini" { "google" } else { "anthropic" },
-                    "family": ep_proto,
-                    "enabled": true,
-                    "source": "api-endpoint",
-                }));
-            }
-            if ep_proto == "anthropic" {
-                for m in claude_models.clone() {
-                    push_unique(m);
-                }
-            } else if ep_proto == "openai" {
-                for m in gpt_models.clone() {
-                    push_unique(m);
-                }
-            } else if ep_proto == "gemini" {
-                for m in gemini_models.clone() {
-                    push_unique(m);
-                }
-            }
+        let api_items = build_api_endpoints_catalog(
+            &dp.fleet_store.list_api_endpoints(),
+            group_type,
+            endpoint_pins.as_deref(),
+            &claude_models,
+            &gpt_public_models,
+            &gemini_models,
+            api_force_prefix,
+        );
+        for m in api_items {
+            push_unique(m);
         }
     } else if is_v1beta || group_type == "gemini" {
         for m in gemini_models {
@@ -1932,17 +2075,34 @@ pub async fn handle_models_route(
         }
     } else {
         if group_type != "anthropic" {
-            for m in gpt_models {
-                push_unique(m);
+            for m in &gpt_public_models {
+                push_unique(m.clone());
+            }
+            for m in &gpt_image_models {
+                push_unique(m.clone());
             }
         }
         if group_type != "openai" {
-            for m in claude_models {
-                push_unique(m);
+            for m in &claude_models {
+                push_unique(m.clone());
             }
         }
         if group_type == "all" {
-            for m in gemini_models {
+            for m in &gemini_models {
+                push_unique(m.clone());
+            }
+        }
+        if backend_all {
+            let api_items = build_api_endpoints_catalog(
+                &dp.fleet_store.list_api_endpoints(),
+                group_type,
+                endpoint_pins.as_deref(),
+                &claude_models,
+                &gpt_public_models,
+                &gemini_models,
+                api_force_prefix,
+            );
+            for m in api_items {
                 push_unique(m);
             }
         }
@@ -2043,6 +2203,147 @@ pub async fn handle_models_route(
         );
     }
     resp
+}
+
+#[cfg(test)]
+mod models_catalog_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn make_endpoint(
+        id: &str,
+        base_url: &str,
+        protocol: &str,
+        prefix: Option<&str>,
+        aliases: &[&str],
+    ) -> Arc<gateway_store::ApiEndpointRecord> {
+        let mut model_map = BTreeMap::new();
+        let mut model_aliases = BTreeMap::new();
+        for a in aliases {
+            model_map.insert((*a).to_owned(), (*a).to_owned());
+            model_aliases.insert((*a).to_owned(), vec![(*a).to_owned()]);
+        }
+        Arc::new(gateway_store::ApiEndpointRecord {
+            id: CompactString::from(id),
+            node_key: CompactString::from(format!("api_endpoint:{id}")),
+            base_url: base_url.to_owned(),
+            api_key: "sk-test".to_owned(),
+            protocol: CompactString::from(protocol),
+            proxy_url: None,
+            headers: BTreeMap::new(),
+            body_policy: None,
+            model_map,
+            enabled: true,
+            api_key_entries: Vec::new(),
+            disable_cooling: false,
+            prefix: prefix.map(str::to_owned),
+            model_aliases,
+        })
+    }
+
+    #[test]
+    fn api_endpoints_catalog_respects_prefix_force_prefix_and_official_only_expansion() {
+        let gpt_policy = json!({
+            "models": {
+                "gpt-5.4": {
+                    "id": "gpt-5.4",
+                    "display_name": "GPT-5.4",
+                    "family": "codex",
+                    "enabled": true,
+                    "sort": 10,
+                    "expose_fast": true,
+                    "catalog": { "service_tiers": [{ "id": "priority", "name": "Priority" }] }
+                },
+                "gpt-5.4-mini": {
+                    "id": "gpt-5.4-mini",
+                    "display_name": "GPT-5.4 Mini",
+                    "family": "codex",
+                    "enabled": true,
+                    "sort": 20,
+                    "expose_fast": false
+                }
+            }
+        });
+        let (gpt_public, gpt_images) = build_gpt_public_and_image_models(&gpt_policy, &[]);
+        let gpt_ids: Vec<&str> = gpt_public.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(gpt_ids, vec!["gpt-5.4", "gpt-5.4-mini", "gpt-5.4-fast"]);
+        assert!(gpt_images.iter().any(|m| m["id"] == "gpt-image-2.6-flare"));
+
+        let claude = vec![json!({ "id": "claude-sonnet-4-6" })];
+        let gemini = vec![json!({ "id": "gemini-2.5-flash" })];
+
+        // Third-party OpenAI-protocol endpoint MUST NOT expand full GPT public models.
+        let third_party = make_endpoint(
+            "relay-1",
+            "https://relay.example.com/v1",
+            "openai",
+            Some("acme"),
+            &["deepseek-v3"],
+        );
+        let ids_unforced =
+            model_ids_for_api_endpoint(&third_party, &claude, &gpt_public, &gemini, false);
+        assert_eq!(ids_unforced, vec!["deepseek-v3", "acme/deepseek-v3"]);
+
+        let ids_forced =
+            model_ids_for_api_endpoint(&third_party, &claude, &gpt_public, &gemini, true);
+        assert_eq!(ids_forced, vec!["acme/deepseek-v3"]);
+
+        // Official OpenAI endpoint DOES expand full GPT public models (including -fast) with prefix.
+        let official_openai = make_endpoint(
+            "official-oai",
+            "https://api.openai.com/v1",
+            "openai",
+            Some("oai"),
+            &["o3-custom"],
+        );
+        let official_ids_forced =
+            model_ids_for_api_endpoint(&official_openai, &claude, &gpt_public, &gemini, true);
+        assert_eq!(
+            official_ids_forced,
+            vec![
+                "oai/o3-custom",
+                "oai/gpt-5.4",
+                "oai/gpt-5.4-mini",
+                "oai/gpt-5.4-fast",
+            ]
+        );
+
+        // `build_api_endpoints_catalog` honors endpoint pins & merges for `backend === 'all'`.
+        let eps = vec![third_party, official_openai];
+        let pin = vec![CompactString::const_new("api_endpoint:relay-1")];
+        let pinned_cat = build_api_endpoints_catalog(
+            &eps,
+            "all",
+            Some(&pin),
+            &claude,
+            &gpt_public,
+            &gemini,
+            false,
+        );
+        let pinned_ids: Vec<&str> = pinned_cat.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(pinned_ids, vec!["deepseek-v3", "acme/deepseek-v3"]);
+    }
+
+    #[test]
+    fn gpt_fast_alias_skips_codex_model_mapping_collisions() {
+        let gpt_policy = json!({
+            "models": {
+                "gpt-5.4": {
+                    "id": "gpt-5.4",
+                    "display_name": "GPT-5.4",
+                    "family": "codex",
+                    "enabled": true,
+                    "sort": 10,
+                    "expose_fast": true,
+                    "catalog": { "service_tiers": [{ "id": "priority", "name": "Priority" }] }
+                }
+            }
+        });
+        let mappings = vec!["gpt-5.4-fast".to_owned()];
+        let (gpt_public, _) = build_gpt_public_and_image_models(&gpt_policy, &mappings);
+        let ids: Vec<&str> = gpt_public.iter().filter_map(|m| m["id"].as_str()).collect();
+        assert_eq!(ids, vec!["gpt-5.4"]);
+    }
 }
 
 // ============================================================================
@@ -4633,48 +4934,13 @@ async fn execute_codex_account_op_with_failover(
                 }
             };
 
-        let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if hop_rem.is_zero() {
-            if let Some(guard) = active_lease.take() {
-                let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
-            }
-            if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
-                return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
-            }
-            return Err(localized_error_response(
-                WireProtocol::OpenAiResponses,
-                504,
-                "worker_timeout",
-                "Codex operation retry deadline exceeded",
-            ));
-        }
-        let dispatch_fut = dp.failover.codex_client().dispatch_account_op(
-            &vm,
-            &acct_ref,
-            op,
-            env_gen,
-            Some(request_id.as_str()),
-            Some(outbound_body),
-            &op_headers,
-            fb_timeout.min(hop_rem),
-            idle_timeout.min(hop_rem),
-        );
-        let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
-            Ok(res) => res,
-            Err(_) => {
+        let mut replayed_401_refresh = false;
+        let mut codex_refresh_grant_dead_reason: Option<CompactString> = None;
+        let (resp, raw, raw_text, qh) = loop {
+            let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if hop_rem.is_zero() {
                 if let Some(guard) = active_lease.take() {
-                    guard.release_failure(
-                        scheduler_proto::ReleaseOutcome::Error,
-                        action_failure_report(
-                            504,
-                            Some("worker_timeout"),
-                            Some("Codex operation retry deadline exceeded"),
-                            None,
-                            vm_exit_id.clone(),
-                            None,
-                        ),
-                        None,
-                    );
+                    let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
                 }
                 if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
                     return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
@@ -4686,90 +4952,203 @@ async fn execute_codex_account_op_with_failover(
                     "Codex operation retry deadline exceeded",
                 ));
             }
-        };
-
-        match dispatch_res {
-            Ok(mut resp) => {
-                let raw = match tokio::time::timeout_at(
-                    action_deadline,
-                    resp.body.collect_bounded(MAX_ACTION_RESPONSE_BYTES),
-                )
-                .await
-                {
-                    Ok(Ok(bytes)) => bytes,
-                    Ok(Err(e)) => {
-                        let is_to = matches!(
-                            e.kind,
-                            gateway_upstream::UpstreamTransportKind::Timeout
-                                | gateway_upstream::UpstreamTransportKind::IdleTimeout
+            let dispatch_fut = dp.failover.codex_client().dispatch_account_op(
+                &vm,
+                &acct_ref,
+                op,
+                env_gen,
+                Some(request_id.as_str()),
+                Some(outbound_body),
+                &op_headers,
+                fb_timeout.min(hop_rem),
+                idle_timeout.min(hop_rem),
+            );
+            let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
+                Ok(res) => res,
+                Err(_) => {
+                    if let Some(guard) = active_lease.take() {
+                        guard.release_failure(
+                            scheduler_proto::ReleaseOutcome::Error,
+                            action_failure_report(
+                                504,
+                                Some("worker_timeout"),
+                                Some("Codex operation retry deadline exceeded"),
+                                None,
+                                vm_exit_id.clone(),
+                                None,
+                            ),
+                            None,
                         );
-                        let st = if is_to { 504 } else { 502 };
-                        let code = if is_to {
-                            "worker_timeout"
-                        } else {
-                            "upstream_transport"
-                        };
-                        if let Some(guard) = active_lease.take() {
-                            guard.release_failure(
-                                scheduler_proto::ReleaseOutcome::Error,
-                                action_failure_report(
-                                    st,
-                                    Some(code),
-                                    Some(&e.to_string()),
-                                    None,
-                                    vm_exit_id.clone(),
-                                    None,
-                                ),
-                                None,
-                            );
-                        }
-                        return Err(localized_error_response(
-                            WireProtocol::OpenAiResponses,
-                            st,
-                            code,
-                            e.to_string(),
-                        ));
                     }
-                    Err(_) => {
-                        if let Some(guard) = active_lease.take() {
-                            guard.release_failure(
-                                scheduler_proto::ReleaseOutcome::Error,
-                                action_failure_report(
-                                    504,
-                                    Some("worker_timeout"),
-                                    Some("Codex operation response body deadline exceeded"),
-                                    None,
-                                    vm_exit_id.clone(),
-                                    None,
-                                ),
-                                None,
-                            );
-                        }
-                        return Err(localized_error_response(
-                            WireProtocol::OpenAiResponses,
-                            504,
-                            "worker_timeout",
-                            "Codex operation response body deadline exceeded",
-                        ));
+                    if let Some((st, hdrs, val, vm_id, acct_id, _)) = last_outcome.take() {
+                        return Ok((st, hdrs, val, vm_id, acct_id, attempts_done));
                     }
-                };
-                let raw_text = String::from_utf8_lossy(&raw).into_owned();
-                let qh = if !resp.status.is_success() {
+                    return Err(localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        504,
+                        "worker_timeout",
+                        "Codex operation retry deadline exceeded",
+                    ));
+                }
+            };
+
+            match dispatch_res {
+                Ok(mut resp) => {
+                    let raw = match tokio::time::timeout_at(
+                        action_deadline,
+                        resp.body.collect_bounded(MAX_ACTION_RESPONSE_BYTES),
+                    )
+                    .await
+                    {
+                        Ok(Ok(bytes)) => bytes,
+                        Ok(Err(e)) => {
+                            let is_to = matches!(
+                                e.kind,
+                                gateway_upstream::UpstreamTransportKind::Timeout
+                                    | gateway_upstream::UpstreamTransportKind::IdleTimeout
+                            );
+                            let st = if is_to { 504 } else { 502 };
+                            let code = if is_to {
+                                "worker_timeout"
+                            } else {
+                                "upstream_transport"
+                            };
+                            if let Some(guard) = active_lease.take() {
+                                guard.release_failure(
+                                    scheduler_proto::ReleaseOutcome::Error,
+                                    action_failure_report(
+                                        st,
+                                        Some(code),
+                                        Some(&e.to_string()),
+                                        None,
+                                        vm_exit_id.clone(),
+                                        None,
+                                    ),
+                                    None,
+                                );
+                            }
+                            return Err(localized_error_response(
+                                WireProtocol::OpenAiResponses,
+                                st,
+                                code,
+                                e.to_string(),
+                            ));
+                        }
+                        Err(_) => {
+                            if let Some(guard) = active_lease.take() {
+                                guard.release_failure(
+                                    scheduler_proto::ReleaseOutcome::Error,
+                                    action_failure_report(
+                                        504,
+                                        Some("worker_timeout"),
+                                        Some("Codex operation response body deadline exceeded"),
+                                        None,
+                                        vm_exit_id.clone(),
+                                        None,
+                                    ),
+                                    None,
+                                );
+                            }
+                            return Err(localized_error_response(
+                                WireProtocol::OpenAiResponses,
+                                504,
+                                "worker_timeout",
+                                "Codex operation response body deadline exceeded",
+                            ));
+                        }
+                    };
+                    let raw_text = String::from_utf8_lossy(&raw).into_owned();
+                    let body_opt = if resp.status.is_success() {
+                        None
+                    } else {
+                        Some(raw_text.as_str())
+                    };
                     let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
                         &dp.engine,
                         node.node_key.clone(),
                         resp.status,
                         &resp.headers,
-                        Some(&raw_text),
+                        body_opt,
                     );
-                    gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
+                    dp.failover.record_codex_runtime_response(
+                        &vm_id,
+                        resp.status,
                         &resp.headers,
-                        Some(&raw_text),
-                        dp.engine.now_ms(),
-                    )
-                } else {
-                    None
-                };
+                        body_opt,
+                    );
+                    let qh = if !resp.status.is_success() {
+                        gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
+                            &resp.headers,
+                            Some(&raw_text),
+                            dp.engine.now_ms(),
+                        )
+                    } else {
+                        None
+                    };
+
+                    // ABI 1 (`per-slot`) Codex ops 401 `token_expired` refresh + single same-slot replay (`P0-15`).
+                    if !replayed_401_refresh
+                        && gateway_upstream::quota_headers::is_codex_token_expired_401(
+                            resp.status,
+                            Some(&raw_text),
+                        )
+                        && tokio::time::Instant::now() < action_deadline
+                        && !dp.failover.codex_client().is_shared_target(&vm)
+                    {
+                        replayed_401_refresh = true;
+                        match tokio::time::timeout_at(
+                            action_deadline,
+                            dp.failover.refresh_codex_per_slot_if_eligible(&vm),
+                        )
+                        .await
+                        {
+                            Ok(gateway_upstream::CodexAccessRefreshOutcome::Rotated) => {
+                                tracing::info!(
+                                    request_id = %request_id,
+                                    vm_id = %vm_id,
+                                    op = %op,
+                                    "codex ops per-slot 401 token_expired refreshed; replaying once on same slot"
+                                );
+                                continue;
+                            }
+                            Ok(gateway_upstream::CodexAccessRefreshOutcome::GrantDead {
+                                reason,
+                            }) => {
+                                tracing::warn!(
+                                    request_id = %request_id,
+                                    vm_id = %vm_id,
+                                    op = %op,
+                                    reason = %reason,
+                                    "codex ops per-slot 401 refresh grant dead; marking slot unschedulable"
+                                );
+                                let _ = dp.engine.update_telemetry(
+                                    scheduler_proto::TelemetryBatchRequest {
+                                        source: scheduler_proto::TelemetrySource::DataPlane,
+                                        nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                                            node_key: node.node_key.clone(),
+                                            schedulable: Some(false),
+                                            unschedulable_reason: Some(Some(reason.clone())),
+                                            ..Default::default()
+                                        }],
+                                    },
+                                );
+                                codex_refresh_grant_dead_reason = Some(reason);
+                            }
+                            Ok(gateway_upstream::CodexAccessRefreshOutcome::Skipped { .. })
+                            | Err(_) => {}
+                        }
+                    }
+
+                    break (Ok(resp), raw, raw_text, qh);
+                }
+                Err(e) => {
+                    break (Err(e), bytes::Bytes::new(), String::new(), None);
+                }
+            }
+        };
+
+        match resp {
+            Ok(resp) => {
                 let parsed: Value = match serde_json::from_slice(&raw) {
                     Ok(v) => v,
                     Err(_) if resp.status == StatusCode::SERVICE_UNAVAILABLE => json!({
@@ -4822,16 +5201,20 @@ async fn execute_codex_account_op_with_failover(
                                 .get("error")
                                 .and_then(|e| e.get("code"))
                                 .and_then(Value::as_str);
+                            let mut report = action_failure_report(
+                                resp.status.as_u16(),
+                                codex_refresh_grant_dead_reason.as_deref().or(code),
+                                None,
+                                ra,
+                                vm_exit_id.clone(),
+                                qh,
+                            );
+                            if codex_refresh_grant_dead_reason.is_some() {
+                                report.error_class = ErrorClass::PermanentBan;
+                            }
                             guard.release_failure(
                                 scheduler_proto::ReleaseOutcome::Error,
-                                action_failure_report(
-                                    resp.status.as_u16(),
-                                    code,
-                                    None,
-                                    ra,
-                                    vm_exit_id.clone(),
-                                    qh,
-                                ),
+                                report,
                                 None,
                             );
                         }
@@ -4925,6 +5308,420 @@ async fn execute_codex_account_op_with_failover(
             "Codex upstream request failed",
         ))
     }
+}
+
+/// Zero-extra-base64-allocation SSE envelope for `/v1/images/{generations,edits}` streams.
+/// Unknown fields (including multi-megabyte `b64_json` payloads) are skipped by serde without
+/// allocating strings or DOM nodes.
+#[derive(serde::Deserialize)]
+struct CodexImageStreamEnvelope {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    usage: Option<Value>,
+    #[serde(default)]
+    error: Option<serde::de::IgnoredAny>,
+}
+
+/// Extract `(usage, has_error)` from a single SSE `data:` JSON payload without allocating `b64_json`.
+pub(crate) fn extract_codex_image_stream_usage(data: &str) -> Option<(Option<Value>, bool)> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return None;
+    }
+    let env: CodexImageStreamEnvelope = serde_json::from_str(trimmed).ok()?;
+    let has_error = env.error.is_some()
+        || env
+            .kind
+            .as_deref()
+            .is_some_and(|k| k.ends_with(".failed") || k == "error");
+    let usage = env.usage.filter(Value::is_object);
+    if usage.is_some() || has_error {
+        Some((usage, has_error))
+    } else {
+        None
+    }
+}
+
+/// Forward verbatim Codex image quota headers (`x-image-gen-*`, `x-imagegen-premium-*`, etc.)
+/// from upstream response headers onto the downstream client response.
+pub(crate) fn forward_codex_image_quota_headers(src: &HeaderMap, dst: &mut HeaderMap) {
+    for (name, val) in src {
+        if gateway_upstream::is_codex_image_quota_header(name.as_str()) {
+            dst.append(name.clone(), val.clone());
+        }
+    }
+}
+
+struct CodexImageStreamStart {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: gateway_upstream::CodexBodyStream,
+    lease: Option<LeaseGuard>,
+    vm_id: String,
+    account_id: String,
+    attempts: u32,
+}
+
+async fn execute_codex_account_op_stream_with_failover(
+    dp: &GatewayDataPlane,
+    api_key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    spec: CodexAccountOpSpec<'_>,
+) -> Result<CodexImageStreamStart, Response> {
+    let CodexAccountOpSpec {
+        request_id,
+        op,
+        protocol,
+        model,
+        outbound_body,
+        jev_downgrade_pool_id,
+        exclude_nodes,
+        action_deadline,
+    } = spec;
+    let (fb_timeout, idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
+    let session_override = header_trimmed(headers, "x-codex-image-turn-id")
+        .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
+        .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
+
+    let mut hard_exclude_nodes = exclude_nodes;
+    let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
+    let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
+        std::collections::HashMap::new();
+    let mut queue_recovered = false;
+    let mut active_lease: Option<LeaseGuard> = None;
+    let mut last_err_resp: Option<Response> = None;
+    let mut attempts_done: u32;
+
+    for attempt_idx in 1..=max_attempts {
+        let attempt_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
+        let req_acq = build_action_acquire_request(
+            dp,
+            api_key,
+            headers,
+            ActionAcquireSpec {
+                request_id: request_id.clone(),
+                attempt_no: attempt_idx as u32,
+                model_family: ModelFamily::Openai,
+                protocol,
+                model,
+                default_pool: "__virtual_codex__",
+                jev_downgrade_pool_id: jev_downgrade_pool_id.clone(),
+                exclude_nodes: hard_exclude_nodes.clone(),
+                transient_tried_nodes: transient_tried_nodes.clone(),
+                force_no_queue: queue_recovered,
+                session_id_override: session_override.clone(),
+                max_wait_ms: Some(attempt_rem_ms),
+            },
+        );
+        let acquired = if let Some(prev_guard) = active_lease.take() {
+            let prev_exit_id = prev_guard.exit_id().map(str::to_owned);
+            let fail = action_failure_report(
+                502,
+                Some("upstream_transport"),
+                None,
+                None,
+                prev_exit_id,
+                None,
+            );
+            if attempt_rem_ms == 0 {
+                prev_guard.release_failure(scheduler_proto::ReleaseOutcome::Error, fail, None);
+                if let Some(resp) = last_err_resp.take() {
+                    return Err(resp);
+                }
+                return Err(localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    504,
+                    "worker_timeout",
+                    "Codex operation retry deadline exceeded",
+                ));
+            }
+            match prev_guard
+                .switch_to_before(fail, req_acq, action_deadline)
+                .await
+            {
+                Ok((next, next_guard)) => {
+                    active_lease = Some(next_guard);
+                    next
+                }
+                Err(sched_err) => {
+                    if let Some(resp) = last_err_resp.take() {
+                        return Err(resp);
+                    }
+                    return Err(schedule_error_to_response(sched_err));
+                }
+            }
+        } else {
+            match dp
+                .engine
+                .acquire_with_deadline(req_acq, Some(action_deadline))
+                .await
+            {
+                Ok(acq) => {
+                    active_lease = Some(LeaseGuard::with_node(
+                        Arc::clone(&dp.engine),
+                        acq.lease_id.clone(),
+                        acq.selected_node.node_key.clone(),
+                    ));
+                    acq
+                }
+                Err(sched_err) => return Err(schedule_error_to_response(sched_err)),
+            }
+        };
+
+        attempts_done = attempt_idx as u32;
+        let node = &acquired.selected_node;
+        *node_attempt_counts
+            .entry(node.node_key.clone())
+            .or_insert(0) += 1;
+        if acquired.explain.affinity.why == Some(scheduler_proto::AffinityWhy::PoolFullQueueWake) {
+            queue_recovered = true;
+        }
+        let vm = dp
+            .fleet_store
+            .get_vm(node.node_id.as_str())
+            .map(|arc| (*arc).clone())
+            .unwrap_or_else(|| VmRuntimeRecord {
+                vm_id: node.node_id.clone(),
+                node_key: node.node_key.clone(),
+                ..Default::default()
+            });
+        let vm_id = vm.vm_id.to_string();
+        let vm_exit_id = vm.exit_id();
+        if let Some(ref mut guard) = active_lease {
+            guard.set_exit_id(vm_exit_id.clone());
+        }
+        let op_headers = build_sanitized_codex_op_headers(
+            headers,
+            attempt_idx > 1 || acquired.stood_in || acquired.reset_generation > 0,
+            &vm_id,
+        );
+        let acct_ref = codex_account_ref(&vm).to_owned();
+        let env_gen =
+            match tokio::time::timeout_at(action_deadline, resolve_codex_env_generation(dp, &vm))
+                .await
+            {
+                Ok(g) => g,
+                Err(_) => {
+                    if let Some(guard) = active_lease.take() {
+                        let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
+                    }
+                    return Err(last_err_resp.take().unwrap_or_else(|| {
+                        localized_error_response(
+                            WireProtocol::OpenAiResponses,
+                            504,
+                            "worker_timeout",
+                            "Codex operation retry deadline exceeded",
+                        )
+                    }));
+                }
+            };
+        let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if hop_rem.is_zero() {
+            if let Some(guard) = active_lease.take() {
+                let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
+            }
+            return Err(last_err_resp.take().unwrap_or_else(|| {
+                localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    504,
+                    "worker_timeout",
+                    "Codex operation retry deadline exceeded",
+                )
+            }));
+        }
+
+        let dispatch_fut = dp.failover.codex_client().dispatch_account_op(
+            &vm,
+            &acct_ref,
+            op,
+            env_gen,
+            Some(request_id.as_str()),
+            Some(outbound_body),
+            &op_headers,
+            fb_timeout.min(hop_rem),
+            idle_timeout.min(hop_rem),
+        );
+        let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some(guard) = active_lease.take() {
+                    guard.release_failure(
+                        scheduler_proto::ReleaseOutcome::Error,
+                        action_failure_report(
+                            504,
+                            Some("worker_timeout"),
+                            Some("Codex operation retry deadline exceeded"),
+                            None,
+                            vm_exit_id.clone(),
+                            None,
+                        ),
+                        None,
+                    );
+                }
+                return Err(last_err_resp.take().unwrap_or_else(|| {
+                    localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        504,
+                        "worker_timeout",
+                        "Codex operation retry deadline exceeded",
+                    )
+                }));
+            }
+        };
+
+        match dispatch_res {
+            Ok(mut resp) => {
+                if resp.status.is_success() {
+                    return Ok(CodexImageStreamStart {
+                        status: resp.status,
+                        headers: resp.headers,
+                        body: resp.body,
+                        lease: active_lease.take(),
+                        vm_id,
+                        account_id: acct_ref,
+                        attempts: attempts_done,
+                    });
+                }
+                let raw = tokio::time::timeout_at(
+                    action_deadline,
+                    resp.body.collect_bounded(MAX_ACTION_RESPONSE_BYTES),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+                let raw_text = String::from_utf8_lossy(&raw).into_owned();
+                let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
+                    &dp.engine,
+                    node.node_key.clone(),
+                    resp.status,
+                    &resp.headers,
+                    Some(&raw_text),
+                );
+                let qh = gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
+                    &resp.headers,
+                    Some(&raw_text),
+                    dp.engine.now_ms(),
+                );
+                let can_failover = is_failoverable_action_status(resp.status)
+                    && gateway_upstream::quota_headers::should_failover_header_or_body(
+                        &resp.headers,
+                        Some(&raw_text),
+                    ) != Some(false);
+                let mut payload: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
+                    json!({
+                        "error": {
+                            "type": "api_error",
+                            "code": "upstream_error",
+                            "message": raw_text.chars().take(300).collect::<String>(),
+                        }
+                    })
+                });
+                let panel_diagnostics =
+                    gateway_upstream::unified::is_panel_diagnostics_request(api_key, headers);
+                let out_status = desensitize_action_terminal_outcome(
+                    resp.status,
+                    &mut resp.headers,
+                    &mut payload,
+                    panel_diagnostics,
+                );
+                let mut err_resp = (out_status, Json(payload.clone())).into_response();
+                if let Some(ra) = parse_retry_after_header(&resp.headers) {
+                    if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
+                        err_resp.headers_mut().insert(header::RETRY_AFTER, hv);
+                    }
+                }
+                forward_codex_image_quota_headers(&resp.headers, err_resp.headers_mut());
+                if !can_failover || attempt_idx == max_attempts {
+                    if let Some(guard) = active_lease.take() {
+                        let ra = parse_retry_after_header(&resp.headers);
+                        let code = payload
+                            .get("error")
+                            .and_then(|e| e.get("code"))
+                            .and_then(Value::as_str);
+                        guard.release_failure(
+                            scheduler_proto::ReleaseOutcome::Error,
+                            action_failure_report(
+                                resp.status.as_u16(),
+                                code,
+                                None,
+                                ra,
+                                vm_exit_id.clone(),
+                                qh,
+                            ),
+                            None,
+                        );
+                    }
+                    return Err(err_resp);
+                }
+                classify_action_failed_node(
+                    node.node_key.clone(),
+                    resp.status.as_u16(),
+                    queue_recovered,
+                    &node_attempt_counts,
+                    &mut hard_exclude_nodes,
+                    &mut transient_tried_nodes,
+                );
+                last_err_resp = Some(err_resp);
+            }
+            Err(e) => {
+                let is_to = e.is_timeout();
+                let st = if is_to { 504 } else { 502 };
+                let code = if is_to {
+                    "worker_timeout"
+                } else {
+                    "upstream_transport"
+                };
+                if attempt_idx == max_attempts {
+                    if let Some(guard) = active_lease.take() {
+                        guard.release_failure(
+                            scheduler_proto::ReleaseOutcome::Error,
+                            action_failure_report(
+                                st,
+                                Some(code),
+                                Some(&e.to_string()),
+                                None,
+                                vm_exit_id.clone(),
+                                None,
+                            ),
+                            None,
+                        );
+                    }
+                    return Err(localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        st,
+                        code,
+                        e.to_string(),
+                    ));
+                }
+                classify_action_failed_node(
+                    node.node_key.clone(),
+                    st,
+                    queue_recovered,
+                    &node_attempt_counts,
+                    &mut hard_exclude_nodes,
+                    &mut transient_tried_nodes,
+                );
+                last_err_resp = Some(localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    st,
+                    code,
+                    e.to_string(),
+                ));
+            }
+        }
+    }
+
+    Err(last_err_resp.unwrap_or_else(|| {
+        localized_error_response(
+            WireProtocol::OpenAiResponses,
+            502,
+            "upstream_transport",
+            "Codex upstream request failed",
+        )
+    }))
 }
 
 pub async fn handle_alpha_search(
@@ -5207,6 +6004,775 @@ async fn handle_alpha_search_inner(
     resp
 }
 
+const IMAGE_BRIDGE_OPTION_FIELDS: &[&str] = &[
+    "size",
+    "quality",
+    "background",
+    "output_format",
+    "output_compression",
+    "moderation",
+    "n",
+    "input_fidelity",
+];
+
+fn is_non_inline_remote_image_uri(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.len() >= 5 && trimmed[..5].eq_ignore_ascii_case("data:") {
+        return false;
+    }
+    if gateway_ir::is_sediment_uri_str(trimmed) {
+        return false;
+    }
+    if let Some(colon) = trimmed.find(':') {
+        if colon > 0 {
+            let scheme = &trimmed[..colon];
+            let mut chars = scheme.chars();
+            if chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+                && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+async fn materialize_image_entry(
+    entry: &mut Value,
+    opts: &gateway_upstream::RemoteImageMaterializeOptions,
+) -> Result<usize, gateway_upstream::GatewayError> {
+    if let Some(s) = entry.as_str() {
+        if is_non_inline_remote_image_uri(s) {
+            let data_url = gateway_upstream::fetch_remote_image_as_data_url(s, opts).await?;
+            *entry = Value::String(data_url);
+            return Ok(1);
+        }
+        return Ok(0);
+    }
+    if let Some(obj) = entry.as_object_mut() {
+        if let Some(v) = obj.get_mut("image_url") {
+            if let Some(s) = v.as_str() {
+                if is_non_inline_remote_image_uri(s) {
+                    let data_url =
+                        gateway_upstream::fetch_remote_image_as_data_url(s, opts).await?;
+                    *v = Value::String(data_url);
+                    return Ok(1);
+                }
+                return Ok(0);
+            }
+            if let Some(inner) = v.as_object_mut() {
+                if let Some(u) = inner.get_mut("url") {
+                    if let Some(s) = u.as_str() {
+                        if is_non_inline_remote_image_uri(s) {
+                            let data_url =
+                                gateway_upstream::fetch_remote_image_as_data_url(s, opts).await?;
+                            *u = Value::String(data_url);
+                            return Ok(1);
+                        }
+                    }
+                }
+            }
+            return Ok(0);
+        }
+        if let Some(v) = obj.get_mut("url") {
+            if let Some(s) = v.as_str() {
+                if is_non_inline_remote_image_uri(s) {
+                    let data_url =
+                        gateway_upstream::fetch_remote_image_as_data_url(s, opts).await?;
+                    *v = Value::String(data_url);
+                    return Ok(1);
+                }
+            }
+        }
+    }
+    Ok(0)
+}
+
+/// Materializes remote `http(s):` image URLs inside `/v1/images/{generations,edits}` request
+/// bodies (`image`, `images`, `mask`), reusing `media_materialize`'s SSRF & 20 MiB guards.
+pub(crate) async fn materialize_images_request_body(
+    body: &mut Value,
+    opts: &gateway_upstream::RemoteImageMaterializeOptions,
+) -> Result<usize, gateway_upstream::GatewayError> {
+    let Some(map) = body.as_object_mut() else {
+        return Ok(0);
+    };
+    let mut count = 0usize;
+    if let Some(img) = map.get_mut("image") {
+        if let Some(arr) = img.as_array_mut() {
+            for item in arr {
+                count += materialize_image_entry(item, opts).await?;
+            }
+        } else {
+            count += materialize_image_entry(img, opts).await?;
+        }
+    }
+    if let Some(images) = map.get_mut("images").and_then(Value::as_array_mut) {
+        for item in images {
+            count += materialize_image_entry(item, opts).await?;
+        }
+    }
+    if let Some(mask) = map.get_mut("mask") {
+        count += materialize_image_entry(mask, opts).await?;
+    }
+    Ok(count)
+}
+
+fn map_remote_image_materialize_error(
+    proto: WireProtocol,
+    err: gateway_upstream::GatewayError,
+) -> Response {
+    match err {
+        gateway_upstream::GatewayError::UpstreamTimeout(msg) => {
+            localized_error_response(proto, 504, "gateway_timeout", msg)
+        }
+        gateway_upstream::GatewayError::Proto(e) => {
+            localized_error_response(proto, 400, "invalid_image_url", e.to_string())
+        }
+        other => localized_error_response(proto, 502, "upstream_error", other.to_string()),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ImageBridgeTurn {
+    pub(crate) kind: &'static str,
+    pub(crate) body: Value,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ImageBridgeError {
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
+    pub(crate) param: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ImageBridgeRendered {
+    Json(Value),
+    Sse(String),
+}
+
+fn last_user_turn(items: Option<&Value>) -> Option<&Value> {
+    let arr = items?.as_array()?;
+    for item in arr.iter().rev() {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let is_user = obj.get("role").and_then(Value::as_str) == Some("user");
+        let type_ok = match obj.get("type") {
+            None | Some(Value::Null) => true,
+            Some(Value::String(s)) => s == "message",
+            _ => false,
+        };
+        if is_user && type_ok {
+            return Some(item);
+        }
+    }
+    None
+}
+
+fn read_image_bridge_user_content(content: Option<&Value>) -> (Vec<String>, Vec<Value>) {
+    let Some(content) = content else {
+        return (Vec::new(), Vec::new());
+    };
+    if let Some(s) = content.as_str() {
+        return (vec![s.to_owned()], Vec::new());
+    }
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    if let Some(parts) = content.as_array() {
+        for part in parts {
+            let Some(obj) = part.as_object() else {
+                continue;
+            };
+            let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            if matches!(ty, "text" | "input_text") {
+                if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                    texts.push(t.to_owned());
+                }
+            } else if ty == "image_url" {
+                let url = obj
+                    .get("image_url")
+                    .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)));
+                if let Some(u) = url.map(str::trim).filter(|s| !s.is_empty()) {
+                    images.push(json!({ "image_url": u }));
+                }
+            } else if ty == "input_image" {
+                if let Some(u) = obj
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    images.push(json!({ "image_url": u }));
+                } else if let Some(fid) = obj
+                    .get("file_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    images.push(json!({ "file_id": fid }));
+                }
+            }
+        }
+    }
+    (texts, images)
+}
+
+/// 1:1 port of `imagesRequestFromTurn` (`legacy/node/src/lib/protocol/image-model-bridge.mjs`).
+pub(crate) fn images_request_from_turn(
+    proto: WireProtocol,
+    body: &Value,
+) -> Result<ImageBridgeTurn, ImageBridgeError> {
+    let model = body.get("model").and_then(Value::as_str).unwrap_or("");
+    if !matches!(
+        proto,
+        WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
+    ) {
+        return Err(ImageBridgeError {
+            code: "model_not_supported",
+            message: format!(
+                "model '{model}' is an image model; use /v1/chat/completions, /v1/responses or /v1/images/generations"
+            ),
+            param: Some("model"),
+        });
+    }
+    let user_content = match proto {
+        WireProtocol::OpenAiChat => {
+            last_user_turn(body.get("messages")).and_then(|t| t.get("content"))
+        }
+        WireProtocol::OpenAiResponses => {
+            if body.get("input").is_some_and(Value::is_string) {
+                body.get("input")
+            } else {
+                last_user_turn(body.get("input")).and_then(|t| t.get("content"))
+            }
+        }
+        _ => None,
+    };
+    let (texts, images) = read_image_bridge_user_content(user_content);
+    let prompt: String = texts
+        .into_iter()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if prompt.is_empty() {
+        return Err(ImageBridgeError {
+            code: "prompt_required",
+            message: format!("image model '{model}' needs a text prompt in the last user message"),
+            param: Some(if proto == WireProtocol::OpenAiChat {
+                "messages"
+            } else {
+                "input"
+            }),
+        });
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("model".to_owned(), Value::String(model.to_owned()));
+    out.insert("prompt".to_owned(), Value::String(prompt));
+    if let Some(src_obj) = body.as_object() {
+        for &field in IMAGE_BRIDGE_OPTION_FIELDS {
+            if let Some(v) = src_obj.get(field) {
+                if !v.is_null() {
+                    out.insert(field.to_owned(), v.clone());
+                }
+            }
+        }
+    }
+    let kind = if !images.is_empty() {
+        out.insert("images".to_owned(), Value::Array(images));
+        "edits"
+    } else {
+        "generations"
+    };
+    Ok(ImageBridgeTurn {
+        kind,
+        body: Value::Object(out),
+    })
+}
+
+fn image_bridge_random_id(prefix: &str) -> String {
+    let raw = crate::proxy::resolve_request_id(&HeaderMap::new());
+    let hex: String = raw.chars().filter(|c| *c != '-').take(24).collect();
+    format!("{prefix}{hex}")
+}
+
+fn image_bridge_mime_for_format(format: Option<&str>) -> &'static str {
+    match format.unwrap_or("png").trim().to_ascii_lowercase().as_str() {
+        "jpeg" | "jpg" => "image/jpeg",
+        "webp" => "image/webp",
+        _ => "image/png",
+    }
+}
+
+fn image_bridge_output_format_from_mime(
+    mime_type: Option<&str>,
+    fallback_format: Option<&str>,
+) -> Option<String> {
+    if let Some(m) = mime_type.map(|s| s.trim().to_ascii_lowercase()) {
+        if m == "image/jpeg" || m == "image/jpg" {
+            return Some("jpeg".to_owned());
+        }
+        if m == "image/webp" {
+            return Some("webp".to_owned());
+        }
+        if m == "image/png" {
+            return Some("png".to_owned());
+        }
+    }
+    fallback_format
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn is_valid_image_mime(s: &str) -> bool {
+    let Some(sub) = s.strip_prefix("image/") else {
+        return false;
+    };
+    !sub.is_empty()
+        && sub
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+}
+
+fn image_bridge_chat_usage(usage: Option<&Value>) -> Option<Value> {
+    let obj = usage?.as_object()?;
+    let prompt = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let completion = obj
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = obj
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .unwrap_or(prompt.saturating_add(completion));
+    Some(json!({
+        "prompt_tokens": prompt,
+        "completion_tokens": completion,
+        "total_tokens": total,
+    }))
+}
+
+fn image_bridge_responses_usage(usage: Option<&Value>) -> Option<Value> {
+    let obj = usage?.as_object()?;
+    let input = obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let output = obj
+        .get("output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total = obj
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .unwrap_or(input.saturating_add(output));
+    let mut in_details = serde_json::Map::new();
+    in_details.insert("cached_tokens".to_owned(), json!(0));
+    if let Some(extra) = obj.get("input_tokens_details").and_then(Value::as_object) {
+        for (k, v) in extra {
+            in_details.insert(k.clone(), v.clone());
+        }
+    }
+    let mut out_details = serde_json::Map::new();
+    out_details.insert("reasoning_tokens".to_owned(), json!(0));
+    if let Some(extra) = obj.get("output_tokens_details").and_then(Value::as_object) {
+        for (k, v) in extra {
+            out_details.insert(k.clone(), v.clone());
+        }
+    }
+    Some(json!({
+        "input_tokens": input,
+        "input_tokens_details": Value::Object(in_details),
+        "output_tokens": output,
+        "output_tokens_details": Value::Object(out_details),
+        "total_tokens": total,
+    }))
+}
+
+fn image_bridge_chat_content(
+    rows: &[&serde_json::Map<String, Value>],
+    format: Option<&str>,
+) -> String {
+    let fallback_mime = image_bridge_mime_for_format(format);
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            let row_mime = row
+                .get("mime_type")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| is_valid_image_mime(s))
+                .unwrap_or_else(|| fallback_mime.to_owned());
+            let target = if let Some(b64) = row.get("b64_json").and_then(Value::as_str) {
+                format!("data:{row_mime};base64,{b64}")
+            } else {
+                row.get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            format!("![image {}]({target})", i + 1)
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// 1:1 port of `imageModelAnswer` (`legacy/node/src/lib/protocol/image-model-bridge.mjs`).
+pub(crate) fn render_image_model_answer(
+    proto: WireProtocol,
+    payload: &Value,
+    model: &str,
+    stream: bool,
+    include_usage: bool,
+) -> Result<ImageBridgeRendered, ImageBridgeError> {
+    let rows: Vec<&serde_json::Map<String, Value>> = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_object)
+                .filter(|row| {
+                    row.get("b64_json").is_some_and(Value::is_string)
+                        || row.get("url").is_some_and(Value::is_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return Err(ImageBridgeError {
+            code: "upstream_invalid_body",
+            message: "Images upstream returned no image".to_owned(),
+            param: None,
+        });
+    }
+
+    let created = payload
+        .get("created")
+        .and_then(Value::as_u64)
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| current_time_ms() / 1000);
+    let payload_format = payload.get("output_format").and_then(Value::as_str);
+
+    if proto == WireProtocol::OpenAiChat {
+        let id = image_bridge_random_id("chatcmpl-");
+        let content = image_bridge_chat_content(&rows, payload_format);
+        let usage = image_bridge_chat_usage(payload.get("usage"));
+        if !stream {
+            let mut out = json!({
+                "id": id,
+                "object": "chat.completion",
+                "created": created,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": content, "refusal": null },
+                    "logprobs": null,
+                    "finish_reason": "stop",
+                }],
+            });
+            if let (Some(u), Some(map)) = (usage, out.as_object_mut()) {
+                map.insert("usage".to_owned(), u);
+            }
+            return Ok(ImageBridgeRendered::Json(out));
+        }
+        let mut sse = String::new();
+        let first = json!({
+            "id": &id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant", "content": content },
+                "logprobs": null,
+                "finish_reason": null,
+            }],
+        });
+        sse.push_str(&format!("data: {first}\n\n"));
+        let stop = json!({
+            "id": &id,
+            "object": "chat.completion.chunk",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "logprobs": null,
+                "finish_reason": "stop",
+            }],
+        });
+        sse.push_str(&format!("data: {stop}\n\n"));
+        if include_usage {
+            if let Some(u) = usage {
+                let usage_chunk = json!({
+                    "id": &id,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": model,
+                    "choices": [],
+                    "usage": u,
+                });
+                sse.push_str(&format!("data: {usage_chunk}\n\n"));
+            }
+        }
+        sse.push_str("data: [DONE]\n\n");
+        return Ok(ImageBridgeRendered::Sse(sse));
+    }
+
+    // OpenAI Responses rendering
+    let items: Vec<Value> =
+        rows.iter()
+            .map(|row| {
+                let mut item = serde_json::Map::new();
+                item.insert("type".to_owned(), json!("image_generation_call"));
+                item.insert("id".to_owned(), json!(image_bridge_random_id("ig_")));
+                item.insert("status".to_owned(), json!("completed"));
+                let result = row
+                    .get("b64_json")
+                    .or_else(|| row.get("url"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                item.insert("result".to_owned(), result);
+                if let Some(rp) = row.get("revised_prompt").and_then(Value::as_str) {
+                    item.insert("revised_prompt".to_owned(), json!(rp));
+                }
+                if let Some(fmt) = image_bridge_output_format_from_mime(
+                    row.get("mime_type").and_then(Value::as_str),
+                    payload_format,
+                ) {
+                    item.insert("output_format".to_owned(), json!(fmt));
+                }
+                for &opt_field in &["size", "quality", "background"] {
+                    if let Some(v) = payload.get(opt_field).filter(|v| {
+                        !v.is_null() && v.as_str().map(|s| !s.is_empty()).unwrap_or(true)
+                    }) {
+                        item.insert(opt_field.to_owned(), v.clone());
+                    }
+                }
+                Value::Object(item)
+            })
+            .collect();
+    let usage = image_bridge_responses_usage(payload.get("usage"));
+    let resp_id = image_bridge_random_id("resp_");
+    let mut response = json!({
+        "id": &resp_id,
+        "object": "response",
+        "created_at": created,
+        "status": "completed",
+        "model": model,
+        "output": items,
+    });
+    if let (Some(u), Some(map)) = (usage, response.as_object_mut()) {
+        map.insert("usage".to_owned(), u);
+    }
+    if !stream {
+        return Ok(ImageBridgeRendered::Json(response));
+    }
+    let pending = json!({
+        "id": &resp_id,
+        "object": "response",
+        "created_at": created,
+        "status": "in_progress",
+        "model": model,
+        "output": [],
+    });
+    let mut seq: u64 = 0;
+    let mut sse = String::new();
+    let mut emit = |ty: &str, mut data: serde_json::Map<String, Value>| {
+        data.insert("type".to_owned(), json!(ty));
+        data.insert("sequence_number".to_owned(), json!(seq));
+        seq += 1;
+        sse.push_str(&format!("event: {ty}\ndata: {}\n\n", Value::Object(data)));
+    };
+    let mut m = serde_json::Map::new();
+    m.insert("response".to_owned(), pending.clone());
+    emit("response.created", m);
+    let mut m = serde_json::Map::new();
+    m.insert("response".to_owned(), pending);
+    emit("response.in_progress", m);
+    if let Some(out_arr) = response.get("output").and_then(Value::as_array) {
+        for (index, item) in out_arr.iter().enumerate() {
+            let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+            let mut m = serde_json::Map::new();
+            m.insert("output_index".to_owned(), json!(index));
+            m.insert(
+                "item".to_owned(),
+                json!({ "type": "image_generation_call", "id": item_id, "status": "in_progress" }),
+            );
+            emit("response.output_item.added", m);
+            let mut m = serde_json::Map::new();
+            m.insert("output_index".to_owned(), json!(index));
+            m.insert("item_id".to_owned(), json!(item_id));
+            emit("response.image_generation_call.completed", m);
+            let mut m = serde_json::Map::new();
+            m.insert("output_index".to_owned(), json!(index));
+            m.insert("item".to_owned(), item.clone());
+            emit("response.output_item.done", m);
+        }
+    }
+    let mut m = serde_json::Map::new();
+    m.insert("response".to_owned(), response);
+    emit("response.completed", m);
+    Ok(ImageBridgeRendered::Sse(sse))
+}
+
+/// 1:1 port of `imageModelStreamError` (`legacy/node/src/lib/protocol/image-model-bridge.mjs`).
+#[allow(dead_code)]
+pub(crate) fn render_image_model_stream_error(proto: WireProtocol, payload: &Value) -> String {
+    let err = payload.get("error").and_then(Value::as_object);
+    let err_type = err
+        .and_then(|e| e.get("type"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("api_error");
+    let code = err
+        .and_then(|e| e.get("code"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("upstream_error");
+    let message = err
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Image generation failed");
+    if proto == WireProtocol::OpenAiChat {
+        return format!(
+            "data: {}\n\n",
+            json!({ "error": { "type": err_type, "code": code, "message": message } })
+        );
+    }
+    format!(
+        "event: error\ndata: {}\n\n",
+        json!({ "type": "error", "code": code, "message": message, "param": null })
+    )
+}
+
+enum ImagesAuthorizedOutcome {
+    DirectResponse(Response),
+    Json {
+        status: StatusCode,
+        headers: HeaderMap,
+        payload: Value,
+    },
+}
+
+/// Bridges Chat Completions / Responses turns targeting `gpt-image-*` through the unified
+/// `/v1/images/{generations,edits}` execution chain and renders back in the caller's protocol.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Image model bridge inherits already-authenticated unified HTTP request context"
+)]
+pub(crate) async fn handle_image_model_bridge(
+    dp: &GatewayDataPlane,
+    proto: WireProtocol,
+    req_id: CompactString,
+    parts: http::request::Parts,
+    inbound_body: Value,
+    requested_model: String,
+    api_key: ApiKeyAuthRecord,
+    conc_permit: gateway_store::ConcurrencyPermit,
+    inflight: InflightGuard,
+    started_at: Instant,
+    action_deadline: tokio::time::Instant,
+) -> Response {
+    let turn = match images_request_from_turn(proto, &inbound_body) {
+        Ok(t) => t,
+        Err(err) => {
+            let mut err_obj = serde_json::Map::new();
+            err_obj.insert("type".to_owned(), json!("invalid_request_error"));
+            err_obj.insert("code".to_owned(), json!(err.code));
+            err_obj.insert("message".to_owned(), json!(err.message));
+            if let Some(param) = err.param {
+                err_obj.insert("param".to_owned(), json!(param));
+            }
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": Value::Object(err_obj) })),
+            )
+                .into_response();
+        }
+    };
+
+    let stream = inbound_body.get("stream").and_then(Value::as_bool) == Some(true);
+    let include_usage = inbound_body
+        .get("stream_options")
+        .and_then(|o| o.get("include_usage"))
+        .and_then(Value::as_bool)
+        == Some(true);
+
+    let routing = dp.fleet_store.routing();
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+
+    let outcome = execute_images_authorized(
+        dp,
+        &routing,
+        &eff_cfg,
+        turn.kind,
+        req_id,
+        parts,
+        turn.body,
+        false,
+        api_key,
+        conc_permit,
+        inflight,
+        started_at,
+        action_deadline,
+        false,
+        proto,
+    )
+    .await;
+
+    match outcome {
+        ImagesAuthorizedOutcome::DirectResponse(resp) => resp,
+        ImagesAuthorizedOutcome::Json {
+            status,
+            headers: up_headers,
+            payload,
+        } => {
+            if status.is_success() {
+                match render_image_model_answer(
+                    proto,
+                    &payload,
+                    &requested_model,
+                    stream,
+                    include_usage,
+                ) {
+                    Ok(ImageBridgeRendered::Json(answer)) => {
+                        let mut resp = (StatusCode::OK, Json(answer)).into_response();
+                        forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
+                        resp
+                    }
+                    Ok(ImageBridgeRendered::Sse(sse)) => {
+                        let mut resp = Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+                            .header(header::CACHE_CONTROL, "no-cache")
+                            .body(Body::from(sse))
+                            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+                        forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
+                        resp
+                    }
+                    Err(err) => localized_error_response(proto, 502, err.code, err.message),
+                }
+            } else {
+                let mut resp = (status, Json(payload)).into_response();
+                if let Some(ra) = parse_retry_after_header(&up_headers) {
+                    if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
+                        resp.headers_mut().insert(header::RETRY_AFTER, hv);
+                    }
+                }
+                forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
+                resp
+            }
+        }
+    }
+}
+
 pub async fn handle_images(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
@@ -5336,9 +6902,6 @@ async fn handle_images_inner(
         Err(resp) => return resp,
     };
 
-    let group_type = api_key.effective_group_type();
-    let is_gemini_image_key = !api_key.is_master_session() && group_type == "gemini";
-    let wants_gemini_images = is_gemini_image_key || is_gemini_image_model;
     let key_id_for_rb = api_key.id.clone();
 
     let (conc_permit, api_key) = match tokio::time::timeout_at(
@@ -5386,27 +6949,115 @@ async fn handle_images_inner(
             );
         }
     };
+    match execute_images_authorized(
+        dp,
+        &routing,
+        &eff_cfg,
+        kind,
+        req_id,
+        parts,
+        body,
+        parsed_from_multipart,
+        api_key,
+        conc_permit,
+        inflight,
+        started_at,
+        action_deadline,
+        true,
+        WireProtocol::OpenAiResponses,
+    )
+    .await
+    {
+        ImagesAuthorizedOutcome::DirectResponse(resp) => resp,
+        ImagesAuthorizedOutcome::Json {
+            status,
+            headers: up_headers,
+            payload,
+        } => {
+            let mut resp = (status, Json(payload)).into_response();
+            if let Some(ra) = parse_retry_after_header(&up_headers) {
+                if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, hv);
+                }
+            }
+            forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
+            resp
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Unified images execution shares auth, routing, failover, billing, and quota headers"
+)]
+async fn execute_images_authorized(
+    dp: &GatewayDataPlane,
+    routing: &gateway_store::RoutingSnapshot,
+    eff_cfg: &gateway_upstream::FailoverConfig,
+    kind: &'static str,
+    req_id: CompactString,
+    parts: http::request::Parts,
+    mut body: Value,
+    parsed_from_multipart: bool,
+    api_key: ApiKeyAuthRecord,
+    conc_permit: gateway_store::ConcurrencyPermit,
+    inflight: InflightGuard,
+    started_at: Instant,
+    action_deadline: tokio::time::Instant,
+    allow_upstream_sse_passthrough: bool,
+    error_proto: WireProtocol,
+) -> ImagesAuthorizedOutcome {
+    let raw_model = body
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let is_gemini_image_model = !raw_model.is_empty() && is_gemini_routed_image_model(&raw_model);
+    let group_type = api_key.effective_group_type();
+    let is_gemini_image_key = !api_key.is_master_session() && group_type == "gemini";
+    let wants_gemini_images = is_gemini_image_key || is_gemini_image_model;
     let mut conc = Some(conc_permit);
 
     if !api_key.is_master_session()
         && !api_key.allowed_models.is_empty()
         && (raw_model.is_empty() || !is_model_allowed_by_key(&api_key.allowed_models, &raw_model))
     {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
+        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+            error_proto,
             403,
             "model_not_allowed",
             format!("此密钥不允许调用模型 {raw_model}"),
-        );
+        ));
     }
 
     if is_gemini_image_key && !raw_model.is_empty() && !is_gemini_image_model {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
+        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+            error_proto,
             403,
             "model_not_allowed",
             format!("Gemini API key cannot access non-Gemini image model '{raw_model}'."),
-        );
+        ));
+    }
+
+    // P0-12: Materialize remote `http(s):` URLs in `image` / `images` / `mask` through
+    // `gateway_upstream::media_materialize` (SSRF + 20 MiB + dimension validation).
+    let mat_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+    if mat_rem.is_zero() {
+        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+            error_proto,
+            504,
+            "gateway_timeout",
+            "Images pre-commit deadline exceeded before remote image materialization",
+        ));
+    }
+    let mut mat_opts = gateway_upstream::RemoteImageMaterializeOptions::default();
+    mat_opts.fetch_timeout = mat_opts.fetch_timeout.min(mat_rem);
+    if let Err(err) = materialize_images_request_body(&mut body, &mat_opts).await {
+        return ImagesAuthorizedOutcome::DirectResponse(map_remote_image_materialize_error(
+            error_proto,
+            err,
+        ));
     }
 
     let snap = dp.engine.config_snapshot();
@@ -5420,14 +7071,14 @@ async fn handle_images_inner(
             || group_type == "all"
             || has_explicit_pool;
         if !can_use_gemini {
-            return localized_error_response(
-                WireProtocol::OpenAiResponses,
+            return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                error_proto,
                 403,
                 "gemini_key_required",
                 format!(
                     "API key group '{group_type}' cannot access Gemini image model '{raw_model}'."
                 ),
-            );
+            ));
         }
         if routing
             .raw
@@ -5436,12 +7087,12 @@ async fn handle_images_inner(
             .and_then(Value::as_bool)
             == Some(false)
         {
-            return localized_error_response(
-                WireProtocol::OpenAiResponses,
+            return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                error_proto,
                 400,
                 "gemini_disabled",
                 "Gemini routing is disabled.",
-            );
+            ));
         }
 
         let effective_model = canonicalize_gemini_image_model(&raw_model);
@@ -5459,22 +7110,22 @@ async fn handle_images_inner(
         .await
         {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
         };
 
         let mut outbound = body.clone();
         if let Err(msg) = normalize_gemini_image_outbound_body(&mut outbound, &effective_model) {
-            return localized_error_response(
-                WireProtocol::OpenAiResponses,
+            return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                error_proto,
                 400,
                 "invalid_image_request",
                 msg,
-            );
+            ));
         }
         let (redaction_enabled, id_map) =
             match prepare_redacted_action_body(&routing.raw, &mut outbound) {
                 Ok(v) => v,
-                Err(resp) => return resp,
+                Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
             };
         let (fb_ms, idle_ms) = eff_cfg.resolve_gemini_timeouts_ms(&routing.raw);
         let fb_timeout = Duration::from_millis(fb_ms.max(1));
@@ -5566,12 +7217,12 @@ async fn handle_images_inner(
                     if last_outcome.is_some() {
                         break;
                     }
-                    return localized_error_response(
-                        WireProtocol::OpenAiResponses,
+                    return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                        error_proto,
                         504,
                         "gemini_inference_failed",
                         "Gemini images retry deadline exceeded",
-                    );
+                    ));
                 }
                 match prev_guard
                     .switch_to_before(fail, req_acq, action_deadline)
@@ -5585,7 +7236,9 @@ async fn handle_images_inner(
                         if last_outcome.is_some() {
                             break;
                         }
-                        return schedule_error_to_response(sched_err);
+                        return ImagesAuthorizedOutcome::DirectResponse(
+                            schedule_error_to_response(sched_err),
+                        );
                     }
                 }
             } else {
@@ -5602,7 +7255,11 @@ async fn handle_images_inner(
                         ));
                         acq
                     }
-                    Err(sched_err) => return schedule_error_to_response(sched_err),
+                    Err(sched_err) => {
+                        return ImagesAuthorizedOutcome::DirectResponse(
+                            schedule_error_to_response(sched_err),
+                        );
+                    }
                 }
             };
 
@@ -5645,12 +7302,12 @@ async fn handle_images_inner(
                 if last_outcome.is_some() {
                     break;
                 }
-                return localized_error_response(
-                    WireProtocol::OpenAiResponses,
+                return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                    error_proto,
                     504,
                     "gemini_inference_failed",
                     "Gemini images retry deadline exceeded",
-                );
+                ));
             }
             let dispatch_fut = dp.failover.gemini_client().dispatch_images(
                 vm_rec.as_deref(),
@@ -5680,12 +7337,12 @@ async fn handle_images_inner(
                     if last_outcome.is_some() {
                         break;
                     }
-                    return localized_error_response(
-                        WireProtocol::OpenAiResponses,
+                    return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                        error_proto,
                         504,
                         "gemini_inference_failed",
                         "Gemini images retry deadline exceeded",
-                    );
+                    ));
                 }
             };
             match dispatch_res {
@@ -5718,11 +7375,13 @@ async fn handle_images_inner(
                                     None,
                                 );
                             }
-                            return localized_error_response(
-                                WireProtocol::OpenAiResponses,
-                                st,
-                                "gemini_inference_failed",
-                                e.to_string(),
+                            return ImagesAuthorizedOutcome::DirectResponse(
+                                localized_error_response(
+                                    error_proto,
+                                    st,
+                                    "gemini_inference_failed",
+                                    e.to_string(),
+                                ),
                             );
                         }
                         Err(_) => {
@@ -5740,11 +7399,13 @@ async fn handle_images_inner(
                                     None,
                                 );
                             }
-                            return localized_error_response(
-                                WireProtocol::OpenAiResponses,
-                                504,
-                                "gemini_inference_failed",
-                                "Gemini images response body deadline exceeded",
+                            return ImagesAuthorizedOutcome::DirectResponse(
+                                localized_error_response(
+                                    error_proto,
+                                    504,
+                                    "gemini_inference_failed",
+                                    "Gemini images response body deadline exceeded",
+                                ),
                             );
                         }
                     };
@@ -5838,12 +7499,12 @@ async fn handle_images_inner(
                                 None,
                             );
                         }
-                        return localized_error_response(
-                            WireProtocol::OpenAiResponses,
+                        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                            error_proto,
                             st,
                             "gemini_inference_failed",
                             e.to_string(),
-                        );
+                        ));
                     }
                     classify_action_failed_node(
                         node.node_key.clone(),
@@ -5877,12 +7538,12 @@ async fn handle_images_inner(
 
         let Some((mut status, mut up_headers, mut payload, vm_id, acct_id, _)) = last_outcome
         else {
-            return localized_error_response(
-                WireProtocol::OpenAiResponses,
+            return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+                error_proto,
                 502,
                 "gemini_inference_failed",
                 "Gemini image request failed.",
-            );
+            ));
         };
         if redaction_enabled {
             NativeRedactor::restore_json_value(&mut payload, &id_map);
@@ -5945,31 +7606,29 @@ async fn handle_images_inner(
             },
         )
         .await;
-        let mut resp = (status, Json(payload)).into_response();
-        if let Some(ra) = parse_retry_after_header(&up_headers) {
-            if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
-                resp.headers_mut().insert(header::RETRY_AFTER, hv);
-            }
-        }
-        return resp;
+        return ImagesAuthorizedOutcome::Json {
+            status,
+            headers: up_headers,
+            payload,
+        };
     }
 
     // Codex Images Path
     if !matches!(group_type, "all" | "openai") {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
+        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+            error_proto,
             403,
             "key_group_mismatch",
             format!("此密钥仅可调用 {group_type}"),
-        );
+        ));
     }
     if parsed_from_multipart && body_has_gif_data_url(&body) {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
+        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+            error_proto,
             400,
             "invalid_image_edit",
             "Image edit uploads must be PNG, JPEG or WebP",
-        );
+        ));
     }
     if routing
         .raw
@@ -5978,12 +7637,12 @@ async fn handle_images_inner(
         .and_then(Value::as_bool)
         == Some(false)
     {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
+        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+            error_proto,
             400,
             "codex_disabled",
             "Codex routing is disabled",
-        );
+        ));
     }
 
     // Exclude Free-plan GPT slots globally (`handle-codex.mjs:2655-2672`).
@@ -6033,12 +7692,12 @@ async fn handle_images_inner(
         }
     }
     if usable_count == 0 && free_excluded_count > 0 && !has_fallback_pool {
-        return localized_error_response(
-            WireProtocol::OpenAiResponses,
+        return ImagesAuthorizedOutcome::DirectResponse(localized_error_response(
+            error_proto,
             403,
             "image_generation_unavailable",
             "Image generation is not available on Free-plan GPT slots",
-        );
+        ));
     }
 
     let (jev_downgrade_pool_id, _) = match run_action_pre_dispatch_with_deadline(
@@ -6055,20 +7714,204 @@ async fn handle_images_inner(
     .await
     {
         Ok(v) => v,
-        Err(resp) => return resp,
+        Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
     };
 
     let mut outbound = body.clone();
     let (redaction_enabled, id_map) =
         match prepare_redacted_action_body(&routing.raw, &mut outbound) {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
         };
     let op = if kind == "edits" {
         "images_edit"
     } else {
         "images_generate"
     };
+    let wants_stream = allow_upstream_sse_passthrough
+        && outbound.get("stream").and_then(Value::as_bool) == Some(true);
+    if wants_stream {
+        let start = match execute_codex_account_op_stream_with_failover(
+            dp,
+            &api_key,
+            &parts.headers,
+            CodexAccountOpSpec {
+                request_id: &req_id,
+                op,
+                protocol: "openai.images",
+                model: &raw_model,
+                outbound_body: &outbound,
+                jev_downgrade_pool_id,
+                exclude_nodes: free_excluded_nodes,
+                action_deadline,
+            },
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
+        };
+
+        let status = start.status;
+        let up_headers = start.headers;
+        let mut up_body = start.body;
+        let lease_opt = start.lease;
+        let vm_id = start.vm_id;
+        let account_id = start.account_id;
+        let attempts = start.attempts;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+
+        let dp_bg = dp.clone();
+        let api_key_bg = api_key.clone();
+        let req_headers_bg = parts.headers.clone();
+        let up_headers_bg = up_headers.clone();
+        let req_path_bg = parts.uri.path().to_owned();
+        let req_id_bg = req_id.clone();
+        let raw_model_bg = raw_model.clone();
+        let inbound_bg = body.clone();
+        let outbound_bg = outbound.clone();
+        let mut conc_bg = conc.take();
+
+        tokio::spawn(async move {
+            let mut line_buf: Vec<u8> = Vec::new();
+            let mut captured_usage: Option<Value> = None;
+            let mut stream_had_error = false;
+            let mut transport_err: Option<String> = None;
+
+            loop {
+                match up_body.next_chunk().await {
+                    Some(Ok(chunk)) => {
+                        line_buf.extend_from_slice(&chunk);
+                        while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+                            let line_bytes: Vec<u8> = line_buf.drain(..=nl).collect();
+                            if let Ok(line_str) = std::str::from_utf8(&line_bytes) {
+                                let trimmed = line_str.trim();
+                                if let Some(data) = trimmed
+                                    .strip_prefix("data:")
+                                    .or_else(|| trimmed.strip_prefix("data: "))
+                                {
+                                    if let Some((u, has_err)) =
+                                        extract_codex_image_stream_usage(data)
+                                    {
+                                        if let Some(u) = u {
+                                            captured_usage = Some(u);
+                                        }
+                                        if has_err {
+                                            stream_had_error = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        if !line_buf.is_empty() {
+                            if let Ok(line_str) = std::str::from_utf8(&line_buf) {
+                                let trimmed = line_str.trim();
+                                if let Some(data) = trimmed
+                                    .strip_prefix("data:")
+                                    .or_else(|| trimmed.strip_prefix("data: "))
+                                {
+                                    if let Some((u, has_err)) =
+                                        extract_codex_image_stream_usage(data)
+                                    {
+                                        if let Some(u) = u {
+                                            captured_usage = Some(u);
+                                        }
+                                        if has_err {
+                                            stream_had_error = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        transport_err = Some(e.to_string());
+                        let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                        break;
+                    }
+                }
+            }
+            drop(tx);
+
+            if let Some(guard) = lease_opt {
+                if transport_err.is_none() && !stream_had_error {
+                    guard.commit();
+                    guard.release_ok(None, None, None);
+                } else {
+                    guard.release_failure(
+                        scheduler_proto::ReleaseOutcome::Error,
+                        action_failure_report(
+                            502,
+                            Some("image_stream_failed"),
+                            transport_err.as_deref(),
+                            None,
+                            None,
+                            None,
+                        ),
+                        None,
+                    );
+                }
+            }
+
+            let billing_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            record_action_billing_and_log(
+                &dp_bg,
+                &api_key_bg,
+                &req_headers_bg,
+                conc_bg.take(),
+                inflight,
+                billing_deadline,
+                ActionBillingLogSpec {
+                    request_id: &req_id_bg,
+                    method: "POST",
+                    path: &req_path_bg,
+                    protocol: "openai.images",
+                    via: "codex-images-sse",
+                    req_model: &raw_model_bg,
+                    up_model: &raw_model_bg,
+                    vm_id: Some(&vm_id),
+                    account_id: Some(&account_id),
+                    status: status.as_u16(),
+                    attempt_count: attempts as i32,
+                    duration_ms: started_at.elapsed().as_millis() as i64,
+                    usage_json: captured_usage.as_ref(),
+                    is_images: true,
+                    inbound_val: Some(&inbound_bg),
+                    outbound_val: Some(&outbound_bg),
+                    response_val: None,
+                    response_headers: Some(&up_headers_bg),
+                    error_code: transport_err
+                        .as_ref()
+                        .map(|_| "upstream_transport".to_owned()),
+                    error_message: transport_err,
+                },
+            )
+            .await;
+        });
+
+        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let content_type = up_headers
+            .get(header::CONTENT_TYPE)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("text/event-stream; charset=utf-8"));
+        let mut resp = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::from_stream(body_stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
+        return ImagesAuthorizedOutcome::DirectResponse(resp);
+    }
+
     let (mut status, mut up_headers, mut payload, vm_id, account_id, attempts) =
         match execute_codex_account_op_with_failover(
             dp,
@@ -6088,7 +7931,7 @@ async fn handle_images_inner(
         .await
         {
             Ok(v) => v,
-            Err(resp) => return resp,
+            Err(resp) => return ImagesAuthorizedOutcome::DirectResponse(resp),
         };
 
     if redaction_enabled {
@@ -6153,13 +7996,11 @@ async fn handle_images_inner(
     )
     .await;
 
-    let mut resp = (status, Json(payload)).into_response();
-    if let Some(ra) = parse_retry_after_header(&up_headers) {
-        if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
-            resp.headers_mut().insert(header::RETRY_AFTER, hv);
-        }
+    ImagesAuthorizedOutcome::Json {
+        status,
+        headers: up_headers,
+        payload,
     }
-    resp
 }
 
 #[cfg(test)]
@@ -6279,6 +8120,9 @@ mod tests {
             model_allowlist: Vec::new(),
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let gem_pool = PoolConfig {
             id: CompactString::const_new("pool_gemini_api"),
@@ -6450,6 +8294,9 @@ mod tests {
             model_allowlist: Vec::new(),
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let anth_node = BackendNodeConfig {
             node_key: CompactString::const_new("api_endpoint:anth-001"),
@@ -6472,6 +8319,9 @@ mod tests {
             model_allowlist: Vec::new(),
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let virtual_api_pool = PoolConfig {
             id: CompactString::const_new("__virtual_api__"),
@@ -6981,5 +8831,379 @@ mod tests {
             &hdr_true,
             r#"{"data":[{"b64_json":"abc"}]}"#,
         ));
+    }
+
+    #[test]
+    fn codex_image_stream_usage_extraction_and_quota_header_forwarding() {
+        let big_b64 = "A".repeat(4096);
+        let event_json = format!(
+            r#"{{"type":"image_generation.completed","b64_json":"{big_b64}","usage":{{"input_tokens":120,"output_tokens":340,"total_tokens":460,"input_tokens_details":{{"text_tokens":20,"image_tokens":100}},"output_tokens_details":{{"image_tokens":340}}}}}}"#
+        );
+        let (usage_opt, has_err) =
+            extract_codex_image_stream_usage(&event_json).expect("usage extracted");
+        assert!(!has_err);
+        let usage = usage_opt.expect("usage object");
+        assert_eq!(usage["input_tokens_details"]["image_tokens"], 100);
+        assert_eq!(usage["output_tokens_details"]["image_tokens"], 340);
+
+        let mut src = HeaderMap::new();
+        src.insert(
+            "x-image-gen-primary-used-percent",
+            HeaderValue::from_static("42"),
+        );
+        src.insert(
+            "x-imagegen-premium-allowed",
+            HeaderValue::from_static("100"),
+        );
+        src.insert("x-internal-secret", HeaderValue::from_static("nope"));
+        let mut dst = HeaderMap::new();
+        forward_codex_image_quota_headers(&src, &mut dst);
+        assert_eq!(dst.get("x-image-gen-primary-used-percent").unwrap(), "42");
+        assert_eq!(dst.get("x-imagegen-premium-allowed").unwrap(), "100");
+        assert!(dst.get("x-internal-secret").is_none());
+    }
+
+    #[test]
+    fn image_model_bridge_extracts_last_user_turn_for_chat_and_responses() {
+        // 1. Chat Completions text-only -> generations + option passthrough
+        let chat_gen = json!({
+            "model": "gpt-image-2",
+            "size": "1024x1024",
+            "quality": "high",
+            "n": 2,
+            "messages": [
+                { "role": "user", "content": "earlier prompt" },
+                { "role": "assistant", "content": "ok" },
+                { "role": "user", "content": "draw a red fox" }
+            ]
+        });
+        let turn = images_request_from_turn(WireProtocol::OpenAiChat, &chat_gen).unwrap();
+        assert_eq!(turn.kind, "generations");
+        assert_eq!(turn.body["model"], "gpt-image-2");
+        assert_eq!(turn.body["prompt"], "draw a red fox");
+        assert_eq!(turn.body["size"], "1024x1024");
+        assert_eq!(turn.body["quality"], "high");
+        assert_eq!(turn.body["n"], 2);
+        assert!(turn.body.get("images").is_none());
+
+        // 2. Chat Completions with `image_url` -> edits
+        let chat_edit = json!({
+            "model": "gpt-image-2.6-flare",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "make it snowy" },
+                    { "type": "image_url", "image_url": { "url": "https://example.com/a.png" } }
+                ]
+            }]
+        });
+        let edit_turn = images_request_from_turn(WireProtocol::OpenAiChat, &chat_edit).unwrap();
+        assert_eq!(edit_turn.kind, "edits");
+        assert_eq!(edit_turn.body["prompt"], "make it snowy");
+        assert_eq!(
+            edit_turn.body["images"][0]["image_url"],
+            "https://example.com/a.png"
+        );
+
+        // 3. Responses string input -> generations
+        let resp_gen = json!({
+            "model": "gpt-image-2",
+            "input": "a mountain sunrise",
+            "output_format": "webp"
+        });
+        let rturn = images_request_from_turn(WireProtocol::OpenAiResponses, &resp_gen).unwrap();
+        assert_eq!(rturn.kind, "generations");
+        assert_eq!(rturn.body["prompt"], "a mountain sunrise");
+        assert_eq!(rturn.body["output_format"], "webp");
+
+        // 4. Responses multi-part with `input_image` (image_url + file_id) -> edits
+        let resp_edit = json!({
+            "model": "gpt-image-2",
+            "input": [
+                { "role": "user", "content": [{ "type": "input_text", "text": "ignore me" }] },
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        { "type": "input_text", "text": "combine these" },
+                        { "type": "input_image", "image_url": "data:image/png;base64,AAA" },
+                        { "type": "input_image", "file_id": "file_123" }
+                    ]
+                }
+            ]
+        });
+        let redit = images_request_from_turn(WireProtocol::OpenAiResponses, &resp_edit).unwrap();
+        assert_eq!(redit.kind, "edits");
+        assert_eq!(redit.body["prompt"], "combine these");
+        assert_eq!(redit.body["images"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            redit.body["images"][0]["image_url"],
+            "data:image/png;base64,AAA"
+        );
+        assert_eq!(redit.body["images"][1]["file_id"], "file_123");
+
+        // 5. Missing prompt -> `prompt_required`
+        let no_prompt = json!({
+            "model": "gpt-image-2",
+            "messages": [{ "role": "user", "content": [{ "type": "image_url", "image_url": "data:image/png;base64,AAA" }] }]
+        });
+        let err = images_request_from_turn(WireProtocol::OpenAiChat, &no_prompt).unwrap_err();
+        assert_eq!(err.code, "prompt_required");
+        assert_eq!(err.param, Some("messages"));
+
+        // 6. Unsupported protocol -> `model_not_supported`
+        let bad_proto = images_request_from_turn(WireProtocol::Anthropic, &chat_gen).unwrap_err();
+        assert_eq!(bad_proto.code, "model_not_supported");
+    }
+
+    #[test]
+    fn image_model_bridge_renders_chat_and_responses_json_and_sse() {
+        let upstream_payload = json!({
+            "created": 1_700_000_000,
+            "output_format": "png",
+            "size": "1024x1024",
+            "quality": "high",
+            "background": "opaque",
+            "data": [
+                { "b64_json": "QUJD", "mime_type": "image/jpeg", "revised_prompt": "a bright fox" },
+                { "url": "https://cdn.example.com/2.png" }
+            ],
+            "usage": {
+                "input_tokens": 12,
+                "output_tokens": 256,
+                "total_tokens": 268
+            }
+        });
+
+        // 1. Chat JSON
+        let ImageBridgeRendered::Json(chat_json) = render_image_model_answer(
+            WireProtocol::OpenAiChat,
+            &upstream_payload,
+            "gpt-image-2",
+            false,
+            false,
+        )
+        .unwrap() else {
+            panic!("expected chat JSON");
+        };
+        assert_eq!(chat_json["object"], "chat.completion");
+        assert_eq!(chat_json["model"], "gpt-image-2");
+        let content = chat_json["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap();
+        assert!(content.contains("![image 1](data:image/jpeg;base64,QUJD)"));
+        assert!(content.contains("![image 2](https://cdn.example.com/2.png)"));
+        assert_eq!(chat_json["usage"]["prompt_tokens"], 12);
+        assert_eq!(chat_json["usage"]["completion_tokens"], 256);
+        assert_eq!(chat_json["usage"]["total_tokens"], 268);
+
+        // 2. Chat SSE with include_usage=true
+        let ImageBridgeRendered::Sse(chat_sse) = render_image_model_answer(
+            WireProtocol::OpenAiChat,
+            &upstream_payload,
+            "gpt-image-2",
+            true,
+            true,
+        )
+        .unwrap() else {
+            panic!("expected chat SSE");
+        };
+        assert!(chat_sse.contains("chat.completion.chunk"));
+        assert!(chat_sse.contains("![image 1](data:image/jpeg;base64,QUJD)"));
+        assert!(chat_sse.contains("\"prompt_tokens\":12"));
+        assert!(chat_sse.ends_with("data: [DONE]\n\n"));
+
+        // 3. Responses JSON
+        let ImageBridgeRendered::Json(resp_json) = render_image_model_answer(
+            WireProtocol::OpenAiResponses,
+            &upstream_payload,
+            "gpt-image-2",
+            false,
+            false,
+        )
+        .unwrap() else {
+            panic!("expected responses JSON");
+        };
+        assert_eq!(resp_json["object"], "response");
+        assert_eq!(resp_json["status"], "completed");
+        let out = resp_json["output"].as_array().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["type"], "image_generation_call");
+        assert_eq!(out[0]["result"], "QUJD");
+        assert_eq!(out[0]["output_format"], "jpeg");
+        assert_eq!(out[0]["revised_prompt"], "a bright fox");
+        assert_eq!(out[1]["result"], "https://cdn.example.com/2.png");
+        assert_eq!(out[1]["output_format"], "png");
+        assert_eq!(resp_json["usage"]["input_tokens"], 12);
+        assert_eq!(resp_json["usage"]["output_tokens"], 256);
+        assert_eq!(resp_json["usage"]["total_tokens"], 268);
+
+        // 4. Responses SSE (monotonic sequence_number, NO [DONE])
+        let ImageBridgeRendered::Sse(resp_sse) = render_image_model_answer(
+            WireProtocol::OpenAiResponses,
+            &upstream_payload,
+            "gpt-image-2",
+            true,
+            false,
+        )
+        .unwrap() else {
+            panic!("expected responses SSE");
+        };
+        assert!(resp_sse.contains("event: response.created\n"));
+        assert!(resp_sse.contains("event: response.image_generation_call.completed\n"));
+        assert!(resp_sse.contains("event: response.completed\n"));
+        assert!(!resp_sse.contains("[DONE]"));
+
+        // 5. Empty upstream data -> upstream_invalid_body
+        let empty_err = render_image_model_answer(
+            WireProtocol::OpenAiChat,
+            &json!({ "data": [] }),
+            "gpt-image-2",
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(empty_err.code, "upstream_invalid_body");
+
+        // 6. Stream errors
+        let chat_err_sse = render_image_model_stream_error(
+            WireProtocol::OpenAiChat,
+            &json!({ "error": { "code": "boom", "message": "failed" } }),
+        );
+        assert!(chat_err_sse.starts_with("data: ") && chat_err_sse.contains("\"code\":\"boom\""));
+        let resp_err_sse = render_image_model_stream_error(
+            WireProtocol::OpenAiResponses,
+            &json!({ "error": { "code": "boom", "message": "failed" } }),
+        );
+        assert!(
+            resp_err_sse.starts_with("event: error\n")
+                && resp_err_sse.contains("\"code\":\"boom\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn images_remote_url_materialization_reuses_ssrf_and_size_guards() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Valid minimal 1x1 PNG binary
+        let tiny_png: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae,
+            0x42, 0x60, 0x82,
+        ];
+        let png_bytes = std::sync::Arc::new(tiny_png);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_png = std::sync::Arc::clone(&png_bytes);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let png = std::sync::Arc::clone(&srv_png);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&png).await;
+                });
+            }
+        });
+
+        let ok_url = format!("http://{addr}/pic.png");
+
+        // 1. Default SSRF guard blocks loopback & IMDS & non-HTTP schemes
+        let strict_opts = gateway_upstream::RemoteImageMaterializeOptions::default();
+        let mut ssrf_body = json!({ "image": ok_url.clone() });
+        assert!(
+            materialize_images_request_body(&mut ssrf_body, &strict_opts)
+                .await
+                .is_err()
+        );
+        let mut imds_body = json!({ "mask": "http://169.254.169.254/latest/meta-data" });
+        assert!(
+            materialize_images_request_body(&mut imds_body, &strict_opts)
+                .await
+                .is_err()
+        );
+        let mut file_body = json!({ "images": [{ "image_url": "file:///etc/passwd" }] });
+        assert!(
+            materialize_images_request_body(&mut file_body, &strict_opts)
+                .await
+                .is_err()
+        );
+
+        // 2. With loopback allowed for local test server, materializes `image`, `images`, `mask`,
+        //    while preserving `data:`, `sediment://`, and `file_id` untouched.
+        let local_opts = gateway_upstream::RemoteImageMaterializeOptions {
+            block_private_ips: false,
+            ..Default::default()
+        };
+        let mut body = json!({
+            "image": ok_url.clone(),
+            "images": [
+                { "image_url": ok_url.clone() },
+                { "url": ok_url.clone() },
+                { "image_url": "data:image/png;base64,ALREADY" },
+                { "image_url": "sediment://file_001" },
+                { "file_id": "file_abc" }
+            ],
+            "mask": ok_url.clone()
+        });
+        let materialized = materialize_images_request_body(&mut body, &local_opts)
+            .await
+            .unwrap();
+        assert_eq!(materialized, 4);
+        assert!(
+            body["image"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+        assert!(
+            body["images"][0]["image_url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+        assert!(
+            body["images"][1]["url"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+        assert_eq!(
+            body["images"][2]["image_url"],
+            "data:image/png;base64,ALREADY"
+        );
+        assert_eq!(body["images"][3]["image_url"], "sediment://file_001");
+        assert_eq!(body["images"][4]["file_id"], "file_abc");
+        assert!(
+            body["mask"]
+                .as_str()
+                .unwrap()
+                .starts_with("data:image/png;base64,")
+        );
+
+        // 3. Size cap enforcement
+        let tiny_cap_opts = gateway_upstream::RemoteImageMaterializeOptions {
+            block_private_ips: false,
+            max_bytes: 16,
+            ..Default::default()
+        };
+        let mut big_body = json!({ "image": ok_url });
+        assert!(
+            materialize_images_request_body(&mut big_body, &tiny_cap_opts)
+                .await
+                .is_err()
+        );
+
+        srv.abort();
     }
 }

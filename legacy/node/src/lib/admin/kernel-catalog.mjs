@@ -51,9 +51,17 @@ const archFor = (projectRoot, kernel, runtimeOptions) =>
   kernel === 'crag' ? cragTargetArch(projectRoot, runtimeOptions) : 'amd64'
 export const CRAG_PINNED_RELEASES = [
   {
+    tag: 'payload-2026.12.17-crag-6.0.29',
+    label:
+      '6.0.29（推荐）伴生 PTY 遥测独立配置/OAuth 隔离、DSR 转义边界修复、冷启动遥测回执门控（12s）与空闲脏内存自动轮转守卫（crag#111），密钥零轮换',
+    size: 204309855,
+    manifestSha256: '1b1bdbdffdefb4482fe121d264ecb24c7f4f4ab1a855341123b1d21a3c15e1af',
+    sha256: 'b1438b0b03bd2821fa06ec795b42126232f1c3477a30f5905c7a8a5a4d3960ae',
+  },
+  {
     tag: 'payload-2026.12.17-crag-6.0.28',
     label:
-      '6.0.28（推荐）对齐 CC 2.1.337 1:1 线协议、上下文压缩与伴生 PTY 原生 TUI 遥测（crag#109，联动 #4377/#4378），密钥零轮换',
+      '6.0.28 对齐 CC 2.1.337 1:1 线协议、上下文压缩与伴生 PTY 原生 TUI 遥测（crag#109，联动 #4377/#4378），密钥零轮换',
     size: 204283760,
     manifestSha256: 'b26cc5bff45309af9088ec7c856314d329e17217a6ef8a7d41574bc466ad9d10',
     sha256: 'f2c0efe1b08d9a0f6080b569b2036113c1ec4480ff4d75d4d029b5f342893532',

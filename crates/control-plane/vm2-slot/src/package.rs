@@ -225,8 +225,13 @@ pub fn active_hours_of(policy: &JsObject) -> JsValue {
     JsValue::Object(out)
 }
 
-/// `policyFromVm(vm, false)`.
+/// `policyFromVm(vm, isCodexVm(vm))`.
 pub fn policy_from_vm(vm: &JsObject) -> JsObject {
+    let codex = crate::kind::is_codex_vm(&JsValue::Object(vm.clone()));
+    policy_from_vm_kind(vm, codex)
+}
+
+fn policy_from_vm_kind(vm: &JsObject, codex: bool) -> JsObject {
     let empty = JsObject::new();
     let policy = plain(vm.get("policy")).unwrap_or(&empty);
     let mut out = JsObject::new();
@@ -241,7 +246,11 @@ pub fn policy_from_vm(vm: &JsObject) -> JsObject {
     if policy.get("weightPinned") == Some(&JsValue::Bool(true)) {
         out.set("weightPinned", true);
     }
-    if integer(policy.get("maxConcurrency"), 0.0, 256.0) {
+    if integer(
+        policy.get("maxConcurrency"),
+        if codex { 1.0 } else { 0.0 },
+        256.0,
+    ) {
         out.set(
             "maxConcurrency",
             policy
@@ -264,11 +273,23 @@ pub fn policy_from_vm(vm: &JsObject) -> JsObject {
             policy.get("rpmOverride") == Some(&JsValue::Bool(true)),
         );
     }
-    if integer(
-        policy.get("sessionSlots"),
-        SESSION_SLOT_MIN,
-        SESSION_SLOT_MAX,
-    ) {
+    if codex && integer(policy.get("maxSessions"), 0.0, 256.0) {
+        out.set(
+            "maxSessions",
+            policy.get("maxSessions").cloned().unwrap_or(JsValue::Null),
+        );
+        out.set(
+            "sessionsOverride",
+            policy.get("sessionsOverride") == Some(&JsValue::Bool(true)),
+        );
+    }
+    if !codex
+        && integer(
+            policy.get("sessionSlots"),
+            SESSION_SLOT_MIN,
+            SESSION_SLOT_MAX,
+        )
+    {
         out.set(
             "sessionSlots",
             policy.get("sessionSlots").cloned().unwrap_or(JsValue::Null),
@@ -278,35 +299,37 @@ pub fn policy_from_vm(vm: &JsObject) -> JsObject {
             policy.get("sessionSlotsOverride") == Some(&JsValue::Bool(true)),
         );
     }
-    if policy.get("maxPrimarySessionsOverride") == Some(&JsValue::Bool(true))
-        && integer(policy.get("maxPrimarySessions"), 1.0, SESSION_SLOT_MAX)
-    {
-        out.set(
-            "maxPrimarySessions",
-            policy
-                .get("maxPrimarySessions")
-                .cloned()
-                .unwrap_or(JsValue::Null),
-        );
-        out.set("maxPrimarySessionsOverride", true);
-    } else {
-        out.set("maxPrimarySessions", JsValue::Null);
-        out.set("maxPrimarySessionsOverride", false);
-    }
-    if policy.get("maxSubagentsPerSessionOverride") == Some(&JsValue::Bool(true))
-        && integer(policy.get("maxSubagentsPerSession"), 0.0, SESSION_SLOT_MAX)
-    {
-        out.set(
-            "maxSubagentsPerSession",
-            policy
-                .get("maxSubagentsPerSession")
-                .cloned()
-                .unwrap_or(JsValue::Null),
-        );
-        out.set("maxSubagentsPerSessionOverride", true);
-    } else {
-        out.set("maxSubagentsPerSession", JsValue::Null);
-        out.set("maxSubagentsPerSessionOverride", false);
+    if !codex {
+        if policy.get("maxPrimarySessionsOverride") == Some(&JsValue::Bool(true))
+            && integer(policy.get("maxPrimarySessions"), 1.0, SESSION_SLOT_MAX)
+        {
+            out.set(
+                "maxPrimarySessions",
+                policy
+                    .get("maxPrimarySessions")
+                    .cloned()
+                    .unwrap_or(JsValue::Null),
+            );
+            out.set("maxPrimarySessionsOverride", true);
+        } else {
+            out.set("maxPrimarySessions", JsValue::Null);
+            out.set("maxPrimarySessionsOverride", false);
+        }
+        if policy.get("maxSubagentsPerSessionOverride") == Some(&JsValue::Bool(true))
+            && integer(policy.get("maxSubagentsPerSession"), 0.0, SESSION_SLOT_MAX)
+        {
+            out.set(
+                "maxSubagentsPerSession",
+                policy
+                    .get("maxSubagentsPerSession")
+                    .cloned()
+                    .unwrap_or(JsValue::Null),
+            );
+            out.set("maxSubagentsPerSessionOverride", true);
+        } else {
+            out.set("maxSubagentsPerSession", JsValue::Null);
+            out.set("maxSubagentsPerSessionOverride", false);
+        }
     }
     if let Some(p) = policy.get("priority").filter(|v| !v.is_null()) {
         out.set("priority", p.clone());
@@ -1113,13 +1136,26 @@ fn read_codex_accounts_js(project_root: &str, id: &str) -> Vec<JsObject> {
     let Ok(JsValue::Object(doc)) = jsjson::parse(&raw) else {
         return Vec::new();
     };
-    let Some(JsValue::Array(items)) = doc.get("accounts") else {
-        return Vec::new();
-    };
-    items
-        .iter()
-        .filter_map(|v| v.as_object().cloned())
-        .collect()
+    if let Some(JsValue::Array(items)) = doc.get("accounts") {
+        return items
+            .iter()
+            .filter_map(|v| v.as_object().cloned())
+            .collect();
+    }
+    if doc.get("access_token").is_some_and(JsValue::truthy)
+        || doc.get("refresh_token").is_some_and(JsValue::truthy)
+    {
+        return vec![doc];
+    }
+    Vec::new()
+}
+
+/// `exportPortableComputerProfile(profile)` (`vm-package.mjs`): strips host-local `env_id`.
+fn export_portable_computer_profile(profile: Option<JsObject>) -> Option<JsObject> {
+    let p = profile?;
+    let mut c = clone_safe(&JsValue::Object(p), 0)?.as_object()?.clone();
+    c.remove("env_id");
+    Some(c)
 }
 
 fn codex_account_export(row: &JsObject) -> Option<JsObject> {
@@ -1239,6 +1275,8 @@ pub fn export_vm_package(
     let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
     let vm_val = JsValue::Object(vm.clone());
     let is_codex = crate::kind::is_codex_vm(&vm_val);
+    let rt_kind = crate::kind::runtime_kind(&vm_val);
+    let host_codex = is_codex && rt_kind == crate::kind::RuntimeKind::Host;
     let proxy_id = vm
         .get("proxy")
         .and_then(|p| p.get("id"))
@@ -1248,10 +1286,48 @@ pub fn export_vm_package(
     let label = proxy_id.as_deref().and_then(|p| proxies.label_of(p));
     let slot = Path::new(project_root).join("vms").join(&id);
     let home = slot.join("cli-home");
-    let fp_dir = slot.join("kvm").join("fingerprint");
-    let files = collect_slot_computer_files(&fp_dir);
-    let fingerprint =
-        match vm.get("fingerprint") {
+    let environment = if host_codex {
+        let computer_dir = Path::new(project_root)
+            .join("data")
+            .join("computers")
+            .join(&id);
+        let computer_dir_s = computer_dir.to_string_lossy().to_string();
+        let computer_profile = export_portable_computer_profile(
+            crate::identity::unified::read_computer_profile(&computer_dir_s),
+        );
+        let system_files = if computer_dir.join("system").exists() {
+            let sf = crate::identity::unified::collect_computer_system_files(
+                &computer_dir_s,
+                None,
+                None,
+            );
+            (!sf.is_empty()).then_some(sf)
+        } else {
+            None
+        };
+        let identity_json = crate::identity::computer::read_computer_identity_json(&computer_dir_s)
+            .and_then(|o| clone_safe(&JsValue::Object(o), 0))
+            .and_then(|v| v.as_object().cloned());
+        if computer_profile.is_some() || system_files.is_some() || identity_json.is_some() {
+            let mut e = JsObject::new();
+            e.set("runtime_type", "host");
+            if let Some(cp) = computer_profile {
+                e.set("computer_profile", cp);
+            }
+            if let Some(sf) = system_files {
+                e.set("system_files", sf);
+            }
+            if let Some(ij) = identity_json {
+                e.set("identity_json", ij);
+            }
+            Some(e)
+        } else {
+            None
+        }
+    } else {
+        let fp_dir = slot.join("kvm").join("fingerprint");
+        let files = collect_slot_computer_files(&fp_dir);
+        let fingerprint = match vm.get("fingerprint") {
             Some(f @ JsValue::Object(_)) => clone_safe(f, 0)
                 .and_then(|v| v.as_object().cloned())
                 .map(|mut f| {
@@ -1260,71 +1336,72 @@ pub fn export_vm_package(
                 }),
             _ => None,
         };
-    let machine_profile = if is_codex {
-        None
-    } else {
-        export_portable_profile(vm.get("machine_profile"))
-    };
-    let machine = if crate::kind::is_host_runtime(&vm_val) {
-        None
-    } else {
-        backfill_machine_spec(vm, files.as_ref())
-    };
-    let gmid = if crate::kind::is_host_runtime(&vm_val) {
-        None
-    } else {
-        read_guest_machine_id(project_root, &id)
-            .or_else(|| {
-                vm.get("fingerprint")
-                    .and_then(|f| f.get("guest_machine_id"))
-                    .and_then(JsValue::as_str)
-                    .filter(|s| is_machine_id(s))
-                    .map(str::to_lowercase)
-            })
-            .or_else(|| {
-                vm.get("machine_profile")
-                    .and_then(|f| f.get("guest_machine_id"))
-                    .and_then(JsValue::as_str)
-                    .filter(|s| is_machine_id(s))
-                    .map(str::to_lowercase)
-            })
-    };
-    let claude_profile = if is_codex {
-        None
-    } else {
-        read_slot_claude_profile(&home)
-    };
-    let runtime_type = crate::kind::runtime_kind(&vm_val).as_str();
-    let environment = if fingerprint.is_some()
-        || machine_profile.is_some()
-        || machine.is_some()
-        || gmid.is_some()
-        || files.is_some()
-        || claude_profile.is_some()
-    {
-        let mut e = JsObject::new();
-        e.set("runtime_type", runtime_type);
-        if let Some(f) = fingerprint {
-            e.set("fingerprint", f);
+        let machine_profile = if is_codex {
+            None
+        } else {
+            export_portable_profile(vm.get("machine_profile"))
+        };
+        let machine = if crate::kind::is_host_runtime(&vm_val) {
+            None
+        } else {
+            backfill_machine_spec(vm, files.as_ref())
+        };
+        let gmid = if crate::kind::is_host_runtime(&vm_val) {
+            None
+        } else {
+            read_guest_machine_id(project_root, &id)
+                .or_else(|| {
+                    vm.get("fingerprint")
+                        .and_then(|f| f.get("guest_machine_id"))
+                        .and_then(JsValue::as_str)
+                        .filter(|s| is_machine_id(s))
+                        .map(str::to_lowercase)
+                })
+                .or_else(|| {
+                    vm.get("machine_profile")
+                        .and_then(|f| f.get("guest_machine_id"))
+                        .and_then(JsValue::as_str)
+                        .filter(|s| is_machine_id(s))
+                        .map(str::to_lowercase)
+                })
+        };
+        let claude_profile = if is_codex {
+            None
+        } else {
+            read_slot_claude_profile(&home)
+        };
+        let runtime_type = rt_kind.as_str();
+        if fingerprint.is_some()
+            || machine_profile.is_some()
+            || machine.is_some()
+            || gmid.is_some()
+            || files.is_some()
+            || claude_profile.is_some()
+        {
+            let mut e = JsObject::new();
+            e.set("runtime_type", runtime_type);
+            if let Some(f) = fingerprint {
+                e.set("fingerprint", f);
+            }
+            if let Some(m) = machine_profile {
+                e.set("machine_profile", m);
+            }
+            if let Some(m) = machine {
+                e.set("machine", m);
+            }
+            if let Some(g) = gmid {
+                e.set("guest_machine_id", g);
+            }
+            if let Some(f) = files {
+                e.set("computer_files", f);
+            }
+            if let Some(p) = claude_profile {
+                e.set("claude_profile", p);
+            }
+            Some(e)
+        } else {
+            None
         }
-        if let Some(m) = machine_profile {
-            e.set("machine_profile", m);
-        }
-        if let Some(m) = machine {
-            e.set("machine", m);
-        }
-        if let Some(g) = gmid {
-            e.set("guest_machine_id", g);
-        }
-        if let Some(f) = files {
-            e.set("computer_files", f);
-        }
-        if let Some(p) = claude_profile {
-            e.set("claude_profile", p);
-        }
-        Some(e)
-    } else {
-        None
     };
     let cred = if is_codex {
         None
@@ -1481,19 +1558,23 @@ fn build_vm_package_full(
         crate::engine::normalize_crag_kernel_version(vm.get("crag_kernel_version"), true)
             .unwrap_or(""),
     );
-    let scheme_raw = or(&[
-        vm.get("claude").and_then(|c| c.get("auth_scheme")),
-        vm.get("auth_scheme"),
-    ]);
-    sec.set(
-        "auth_scheme",
-        normalize_auth_scheme(
-            &scheme_raw
-                .filter(|v| v.truthy())
-                .map(JsValue::to_js_string)
-                .unwrap_or_default(),
-        ),
-    );
+    if is_codex {
+        sec.set("auth_scheme", "");
+    } else {
+        let scheme_raw = or(&[
+            vm.get("claude").and_then(|c| c.get("auth_scheme")),
+            vm.get("auth_scheme"),
+        ]);
+        sec.set(
+            "auth_scheme",
+            normalize_auth_scheme(
+                &scheme_raw
+                    .filter(|v| v.truthy())
+                    .map(JsValue::to_js_string)
+                    .unwrap_or_default(),
+            ),
+        );
+    }
     sec.set(
         "proxy_cli_enabled",
         crate::naming::has_bound_exit(proxy.or(vm.get("proxy"))),
@@ -1507,7 +1588,7 @@ fn build_vm_package_full(
         "schedule_manual",
         vm.get("schedule_manual") == Some(&JsValue::Bool(true)),
     );
-    sec.set("policy", policy_from_vm(vm));
+    sec.set("policy", policy_from_vm_kind(vm, is_codex));
     sec.set(
         "seed_policy",
         crate::lifecycle::remove::default_seed_policy(plain(vm.get("seed_policy"))),

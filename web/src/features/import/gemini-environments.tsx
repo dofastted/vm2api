@@ -84,6 +84,12 @@ import {
 } from './gemini-account-import'
 import { GeminiImportProxy } from './gemini-import-proxy'
 import {
+  GeminiOnboardingNotice,
+  GeminiOnboardingProgress,
+  type GeminiOnboarding,
+  type GeminiOnboardingGate,
+} from './gemini-onboarding'
+import {
   GEMINI_INVENTORY_KEY as QUERY_KEY,
   GEMINI_ROOT as ROOT,
   defaultGeminiEnvName,
@@ -324,6 +330,9 @@ export type GeminiEnvironment = GeminiPanelEvidence & {
   >
   last_inference?: GeminiInferenceStatus | null
   crag_license?: GeminiCragLicense | null
+  /** Post-login onboarding (absent on environments authorized before it existed). */
+  onboarding?: GeminiOnboarding | null
+  onboarding_gate?: GeminiOnboardingGate | null
   account: {
     state: 'ok' | 'partial' | 'error' | 'reauth_required'
     checked_at: string | null
@@ -820,7 +829,9 @@ function GeminiBasicPrefs({
           </div>
           <div className='space-y-1.5'>
             <Label htmlFor={`gemini-pref-conc-${environment.id}`}>
-              {isApiKeyEnv ? '同时请求数上限（1–64）' : '同时请求数上限（OAuth 固定）'}
+              {isApiKeyEnv
+                ? '同时请求数上限（1–64）'
+                : '同时请求数上限（OAuth 固定）'}
             </Label>
             <Input
               id={`gemini-pref-conc-${environment.id}`}
@@ -1139,6 +1150,12 @@ function EnvironmentData({
           </dd>
         ) : null}
       </div>
+      {environment.onboarding &&
+      environment.onboarding.status !== 'completed' ? (
+        <div className='sm:col-span-2 lg:col-span-3'>
+          <GeminiOnboardingNotice environment={environment} />
+        </div>
+      ) : null}
       {environment.unschedulable ? (
         <div className='space-y-1 rounded-md border border-destructive/40 bg-destructive/10 p-3 sm:col-span-2 lg:col-span-3'>
           <dt className='font-medium text-destructive'>
@@ -1468,6 +1485,10 @@ export function GeminiLogin({
   const [connected, setConnected] = useState(false)
   const [submitted, setSubmitted] = useState(false)
   const [loggedIn, setLoggedIn] = useState(false)
+  // After the login frame the panel shows the onboarding progress instead of the terminal.
+  const [onboarding, setOnboarding] = useState<{
+    initial: GeminiOnboarding | null
+  } | null>(null)
   const terminalRef = useRef<LoginTerminalHandle>(null)
   const resource = `${ROOT}/environments/${encodeURIComponent(environmentId)}`
   const canStart = oauthAvailable && proxyReady && !busy
@@ -1506,6 +1527,25 @@ export function GeminiLogin({
     setCopyState(null)
     setSubmitted(false)
     setLoggedIn(false)
+  }
+
+  if (onboarding) {
+    return (
+      <div data-gemini-cli-login='' className='space-y-3'>
+        <GeminiOnboardingProgress
+          environmentId={environmentId}
+          initial={onboarding.initial}
+          onDone={(environment) => {
+            toast.success('Gemini 账号接入验证完成，已放行调度')
+            onLoggedIn?.(environment)
+          }}
+          onRestartTerminal={() => {
+            setOnboarding(null)
+            resetConnection()
+          }}
+        />
+      </div>
+    )
   }
 
   return (
@@ -1664,14 +1704,15 @@ export function GeminiLogin({
             onLogin={(result) => {
               setSubmitted(false)
               setLoggedIn(true)
-              toast.success('已完成 Gemini agy CLI 终端授权')
+              toast.success('已完成 Google 授权换票，开始接入验证')
               const updated =
                 result?.environment &&
                 typeof result.environment === 'object' &&
                 'id' in result.environment
                   ? (result.environment as GeminiEnvironment)
                   : null
-              onLoggedIn?.(updated)
+              // Not released yet: init -> probe models -> first chat run before scheduling.
+              setOnboarding({ initial: updated?.onboarding ?? null })
             }}
           />
         </div>

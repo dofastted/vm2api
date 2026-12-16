@@ -122,7 +122,7 @@ async fn dispatch(
     .await
 }
 
-/// The 45 HTTP routes of the Gemini group (the terminal WebSocket is the panel's).
+/// The 47 HTTP routes of the Gemini group (the terminal WebSocket is the panel's).
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
     let g = || get(dispatch);
     let p = || post(dispatch);
@@ -241,6 +241,16 @@ pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             p(),
         ),
         (Method::Get, "/api/panel/gemini/environments/:id/stats", g()),
+        (
+            Method::Get,
+            "/api/panel/gemini/environments/:id/onboarding",
+            g(),
+        ),
+        (
+            Method::Post,
+            "/api/panel/gemini/environments/:id/onboarding/retry",
+            p(),
+        ),
         (
             Method::Put,
             "/api/panel/gemini/environments/:id/supplier",

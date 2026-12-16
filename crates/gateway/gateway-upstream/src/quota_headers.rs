@@ -15,10 +15,61 @@ pub struct PassiveQuotaHeaders {
     pub quota_reset_7d_at_ms: Option<u64>,
 }
 
-/// Extended passive telemetry & error classification extracted from an Anthropic upstream response.
+/// Parsed ChatGPT/Codex credits headers (`x-codex-credits-*`), aligned with
+/// `codexCreditsFromHeaders` in `legacy/node/src/lib/protocol/codex-usage.mjs:134-158`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CodexCreditsHeaders {
+    pub has_credits: bool,
+    pub unlimited: bool,
+    pub balance: Option<String>,
+    pub fetched_at_ms: u64,
+}
+
+impl CodexCreditsHeaders {
+    pub fn is_spendable(&self) -> bool {
+        self.unlimited || self.has_credits
+    }
+
+    pub fn is_spendable_at(&self, now_ms: u64) -> bool {
+        self.is_spendable()
+            && self.fetched_at_ms > 0
+            && now_ms.saturating_sub(self.fetched_at_ms) <= scheduler_proto::CODEX_CREDITS_TTL_MS
+    }
+
+    pub fn expires_at_ms(&self) -> Option<u64> {
+        if self.is_spendable() && self.fetched_at_ms > 0 {
+            Some(
+                self.fetched_at_ms
+                    .saturating_add(scheduler_proto::CODEX_CREDITS_TTL_MS),
+            )
+        } else {
+            None
+        }
+    }
+}
+
+/// Non-blocking snapshot emitted by the pure-Rust Codex dataplane for write-behind
+/// persistence into PG `codex_slot_runtime` (`P1-1`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CodexRuntimePersistEvent {
+    pub vm_id: CompactString,
+    pub observed_at_ms: u64,
+    pub extra_patch: serde_json::Map<String, serde_json::Value>,
+    pub used_5h_pct: Option<f64>,
+    pub used_7d_pct: Option<f64>,
+    pub reset_5h_at_ms: Option<u64>,
+    pub reset_7d_at_ms: Option<u64>,
+    pub credits: Option<CodexCreditsHeaders>,
+    pub limited_until_ms: Option<u64>,
+    /// True when the response represents a critical transition (quota exhaustion / 429 park / credits change).
+    pub critical: bool,
+}
+
+/// Extended passive telemetry & error classification extracted from an upstream response.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PassiveUpstreamSignals {
     pub quota: PassiveQuotaHeaders,
+    pub codex_credits: Option<CodexCreditsHeaders>,
     pub quota_fable_util_7d_pct: Option<f32>,
     pub quota_reset_fable_at_ms: Option<u64>,
     pub rejected_5h: bool,
@@ -495,6 +546,231 @@ pub fn parse_codex_ratelimit_headers(
     seen.then_some(q)
 }
 
+fn parse_codex_flag_header(headers: &HeaderMap, name: &str) -> Option<bool> {
+    let raw = header_str(headers, name)?;
+    if raw.eq_ignore_ascii_case("true") || raw == "1" {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false") || raw == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Extract Codex credits headers (`x-codex-credits-{has-credits,unlimited,balance}`).
+/// Both `has-credits` and `unlimited` flags are required, matching Codex CLI and
+/// `codexCreditsFromHeaders` in `legacy/node/src/lib/protocol/codex-usage.mjs:134-158`.
+pub fn parse_codex_credits_headers(
+    headers: &HeaderMap,
+    now_ms: u64,
+) -> Option<CodexCreditsHeaders> {
+    let has_credits = parse_codex_flag_header(headers, "x-codex-credits-has-credits")?;
+    let unlimited = parse_codex_flag_header(headers, "x-codex-credits-unlimited")?;
+    let balance = header_str(headers, "x-codex-credits-balance")
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Some(CodexCreditsHeaders {
+        has_credits,
+        unlimited,
+        balance,
+        fetched_at_ms: now_ms,
+    })
+}
+
+fn unix_ms_to_iso(ms: u64) -> String {
+    let secs = (ms / 1000) as i64;
+    let millis = (ms % 1000) as u32;
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400) as u32;
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Extract a canonical `codex_slot_runtime` persistence event from a Codex upstream response,
+/// mirroring `extraFromCodexHeaders` + `ingestCodexHop` (`handle-codex.mjs:308-334`).
+pub fn extract_codex_runtime_persist_event(
+    vm_id: &str,
+    status: StatusCode,
+    headers: &HeaderMap,
+    body_snippet: Option<&str>,
+    now_ms: u64,
+) -> Option<CodexRuntimePersistEvent> {
+    let vm_id_clean = vm_id.trim();
+    if vm_id_clean.is_empty() {
+        return None;
+    }
+    const CODEX_DEFAULT_PARK_MS: u64 = 60_000;
+    const CODEX_USAGE_LIMIT_PARK_MS: u64 = 10 * 60_000;
+
+    let mut extra = serde_json::Map::new();
+    let mut seen_header = false;
+    for role in ["primary", "secondary"] {
+        let used_name = format!("x-codex-{role}-used-percent");
+        let min_name = format!("x-codex-{role}-window-minutes");
+        let reset_at_name = format!("x-codex-{role}-reset-at");
+        let reset_after_name = format!("x-codex-{role}-reset-after-seconds");
+
+        let used_pct = parse_percent_100_header(headers, &used_name);
+        let window_min = header_str(headers, &min_name)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+            .map(|n| n.trunc() as i64);
+        let reset_at_ms = parse_reset_ms_header(headers, &reset_at_name);
+        let reset_after_sec = header_str(headers, &reset_after_name)
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+            .map(|n| n.trunc() as i64);
+
+        if used_pct.is_none()
+            && window_min.is_none()
+            && reset_at_ms.is_none()
+            && reset_after_sec.is_none()
+        {
+            continue;
+        }
+        seen_header = true;
+        let reset_ms = reset_at_ms.or_else(|| {
+            reset_after_sec
+                .filter(|&s| s > 0 && now_ms > 0)
+                .map(|s| now_ms.saturating_add((s as u64).saturating_mul(1000)))
+        });
+        let eff_reset_after = reset_after_sec
+            .or_else(|| reset_ms.map(|ms| ms.saturating_sub(now_ms).div_ceil(1000) as i64));
+        extra.insert(
+            format!("codex_{role}_used_percent"),
+            used_pct
+                .map(|p| serde_json::json!(f64::from(p)))
+                .unwrap_or(serde_json::Value::Null),
+        );
+        extra.insert(
+            format!("codex_{role}_window_minutes"),
+            window_min
+                .map(|m| serde_json::json!(m))
+                .unwrap_or(serde_json::Value::Null),
+        );
+        extra.insert(
+            format!("codex_{role}_reset_at"),
+            reset_ms
+                .map(|ms| serde_json::Value::String(unix_ms_to_iso(ms)))
+                .unwrap_or(serde_json::Value::Null),
+        );
+        extra.insert(
+            format!("codex_{role}_reset_after_seconds"),
+            eff_reset_after
+                .map(|s| serde_json::json!(s))
+                .unwrap_or(serde_json::Value::Null),
+        );
+    }
+    if seen_header {
+        if let Some(over) = header_str(headers, "x-codex-primary-over-secondary-limit-percent")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+        {
+            extra.insert(
+                "codex_primary_over_secondary_percent".to_owned(),
+                serde_json::json!(over),
+            );
+        }
+        let reached = header_str(headers, "x-codex-rate-limit-reached-type")
+            .filter(|s| !s.is_empty())
+            .map(|s| serde_json::Value::String(s.to_owned()))
+            .unwrap_or(serde_json::Value::Null);
+        extra.insert("codex_rate_limit_reached_type".to_owned(), reached);
+        if now_ms > 0 {
+            extra.insert(
+                "codex_usage_updated_at".to_owned(),
+                serde_json::Value::String(unix_ms_to_iso(now_ms)),
+            );
+        }
+    }
+
+    let parsed_rl = parse_codex_ratelimit_headers(headers, now_ms);
+    let credits = parse_codex_credits_headers(headers, now_ms);
+    let text_lower = body_snippet.unwrap_or("").to_ascii_lowercase();
+    let is_usage_limit = !status.is_success() && is_codex_usage_limit_text(&text_lower);
+    let is_rate_limited =
+        !status.is_success() && (status == StatusCode::TOO_MANY_REQUESTS || is_usage_limit);
+
+    let mut limited_until_ms = None;
+    let mut critical = false;
+    if is_rate_limited {
+        let fallback_ms = if is_usage_limit {
+            CODEX_USAGE_LIMIT_PARK_MS
+        } else {
+            CODEX_DEFAULT_PARK_MS
+        };
+        let mut soonest_cap_reset: Option<u64> = None;
+        if let Some(ref rl) = parsed_rl {
+            if rl.quota_util_5h_pct.is_some_and(|u| u >= 100.0) {
+                if let Some(r5) = rl.quota_reset_5h_at_ms.filter(|&ms| ms > now_ms) {
+                    soonest_cap_reset = Some(soonest_cap_reset.map_or(r5, |prev| prev.min(r5)));
+                }
+            }
+            if rl.quota_util_7d_pct.is_some_and(|u| u >= 100.0) {
+                if let Some(r7) = rl.quota_reset_7d_at_ms.filter(|&ms| ms > now_ms) {
+                    soonest_cap_reset = Some(soonest_cap_reset.map_or(r7, |prev| prev.min(r7)));
+                }
+            }
+        }
+        let body_reset_ms = body_snippet
+            .and_then(|raw| parse_openai_429_reset_after_sec(raw, now_ms))
+            .map(|sec| now_ms.saturating_add(sec.saturating_mul(1000)));
+        let header_retry_ms = parse_retry_after_sec(headers, now_ms)
+            .map(|sec| now_ms.saturating_add(sec.saturating_mul(1000)));
+        let until = soonest_cap_reset
+            .or(body_reset_ms)
+            .or(header_retry_ms)
+            .unwrap_or_else(|| now_ms.saturating_add(fallback_ms));
+        limited_until_ms = Some(until);
+        extra.insert(
+            "codex_limited_until".to_owned(),
+            serde_json::Value::String(unix_ms_to_iso(until)),
+        );
+        critical = true;
+    } else if parsed_rl.as_ref().is_some_and(|rl| {
+        rl.quota_util_5h_pct.is_some_and(|u| u >= 100.0)
+            || rl.quota_util_7d_pct.is_some_and(|u| u >= 100.0)
+    }) {
+        critical = true;
+    }
+
+    if !seen_header && credits.is_none() && limited_until_ms.is_none() {
+        return None;
+    }
+
+    Some(CodexRuntimePersistEvent {
+        vm_id: CompactString::from(vm_id_clean),
+        observed_at_ms: now_ms,
+        extra_patch: extra,
+        used_5h_pct: parsed_rl
+            .as_ref()
+            .and_then(|rl| rl.quota_util_5h_pct)
+            .map(f64::from),
+        used_7d_pct: parsed_rl
+            .as_ref()
+            .and_then(|rl| rl.quota_util_7d_pct)
+            .map(f64::from),
+        reset_5h_at_ms: parsed_rl.as_ref().and_then(|rl| rl.quota_reset_5h_at_ms),
+        reset_7d_at_ms: parsed_rl.as_ref().and_then(|rl| rl.quota_reset_7d_at_ms),
+        credits,
+        limited_until_ms,
+        critical,
+    })
+}
+
 /// Extract Anthropic passive unified rate-limit headers (`anthropic-ratelimit-unified-*`).
 pub fn parse_anthropic_ratelimit_headers(headers: &HeaderMap) -> Option<PassiveQuotaHeaders> {
     let q = PassiveQuotaHeaders {
@@ -884,17 +1160,53 @@ fn is_google_auth_dead_403(text_lower: &str) -> bool {
         || text_lower.contains("permission_denied")
 }
 
+fn is_codex_token_expired_text(text_lower: &str) -> bool {
+    text_lower.contains("token_expired")
+        || text_lower.contains("token is expired")
+        || text_lower.contains("token has expired")
+        || text_lower.contains("authentication token is expired")
+        || text_lower.contains("expired access token")
+        || text_lower.contains("jwt expired")
+        || text_lower.contains("needs_refresh")
+        || text_lower.contains("credential needs refresh")
+}
+
+/// Returns `true` when an upstream 401 indicates a refreshable expired access token
+/// (as opposed to an unrecoverable revocation, deactivated workspace, `reauth_required`,
+/// or `{"detail":"Unauthorized"}`).
+pub fn is_codex_token_expired_401(status: StatusCode, body_snippet: Option<&str>) -> bool {
+    if status != StatusCode::UNAUTHORIZED {
+        return false;
+    }
+    let raw = body_snippet.unwrap_or("");
+    let text_lower = raw.to_ascii_lowercase();
+    if is_grant_revoked(&text_lower)
+        || is_org_disabled(&text_lower)
+        || is_deactivated_workspace(&text_lower)
+        || is_openai_unauthorized_detail(raw)
+        || text_lower.contains("reauth_required")
+    {
+        return false;
+    }
+    is_codex_token_expired_text(&text_lower)
+}
+
 fn is_unconfirmed_auth_failure(text_lower: &str) -> bool {
     text_lower.contains("upstream_stream_incomplete")
         || text_lower.contains("\"request_id\":null")
         || text_lower.contains("\"request_id\": null")
-        || text_lower.contains("needs_refresh")
-        || text_lower.contains("credential needs refresh")
         || text_lower.contains("slot has no credential")
         || text_lower.contains("credential_required")
-        || text_lower.contains("token_expired")
-        || text_lower.contains("jwt expired")
-        || text_lower.contains("token has expired")
+        || is_codex_token_expired_text(text_lower)
+}
+
+/// OpenAI/Codex usage-limit body matcher, aligned with `CODEX_USAGE_LIMIT_MESSAGE_RE`
+/// and `/usage_limit_reached/` in `legacy/node/src/lib/pool/codex-slot-pool.mjs:207,358-370`.
+pub(crate) fn is_codex_usage_limit_text(text_lower: &str) -> bool {
+    text_lower.contains("usage_limit_reached")
+        || text_lower.contains("the usage limit has been reached")
+        || text_lower.contains("usage limit has been reached")
+        || text_lower.contains("usage limit reached")
 }
 
 fn is_plan_limit_text(text_lower: &str) -> bool {
@@ -906,6 +1218,7 @@ fn is_plan_limit_text(text_lower: &str) -> bool {
         || text_lower.contains("hit your 5-hour limit")
         || text_lower.contains("out of extra usage")
         || text_lower.contains("individual quota reached")
+        || is_codex_usage_limit_text(text_lower)
 }
 
 fn is_refusal_text(text_lower: &str) -> bool {
@@ -955,6 +1268,7 @@ pub fn parse_passive_upstream_signals(
 ) -> PassiveUpstreamSignals {
     let anth_quota = parse_anthropic_ratelimit_headers(headers).unwrap_or_default();
     let codex_quota = parse_codex_ratelimit_headers(headers, now_ms).unwrap_or_default();
+    let codex_credits = parse_codex_credits_headers(headers, now_ms);
     let base_quota = PassiveQuotaHeaders {
         quota_util_5h_pct: anth_quota
             .quota_util_5h_pct
@@ -1030,6 +1344,7 @@ pub fn parse_passive_upstream_signals(
 
     PassiveUpstreamSignals {
         quota: base_quota,
+        codex_credits,
         quota_fable_util_7d_pct,
         quota_reset_fable_at_ms,
         rejected_5h,
@@ -1109,6 +1424,26 @@ pub fn classify_upstream_http_response(
         };
     }
 
+    // OpenAI/Codex explicit usage-limit error (`usage_limit_reached` / "The usage limit has been reached")
+    // can arrive as HTTP 429 or HTTP 400 without rate-limit headers (`codex-slot-pool.mjs:358-370`).
+    // Always classify as `ErrorClass::QuotaExhausted` with `reason = "quota_exhausted"` so it never
+    // degrades to `rate_limited_429` (bypassing `codex_cooldown_revalidation`) or non-retryable `Client4xx`.
+    if is_codex_usage_limit_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::QuotaExhausted,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("quota_exhausted"),
+            retry_after_sec: signals
+                .retry_after_sec
+                .or_else(|| parse_openai_429_reset_after_sec(raw, now_ms)),
+            quota_exhausted_confirmed: parse_codex_quota_exhausted_confirmed(headers),
+            ..Default::default()
+        };
+    }
+
     match code {
         400 if gateway_proto::wire::error_localize::is_context_length_exceeded_message(raw) => {
             UpstreamHttpClassification {
@@ -1134,6 +1469,16 @@ pub fn classify_upstream_http_response(
             refusal: false,
             reason: CompactString::const_new("upstream_400"),
             retry_after_sec: None,
+            ..Default::default()
+        },
+        401 if is_codex_token_expired_401(status, body_snippet) => UpstreamHttpClassification {
+            error_class: ErrorClass::AuthError,
+            retryable: true,
+            retry_same_account: false,
+            auth_dead: false,
+            refusal: false,
+            reason: CompactString::const_new("oauth_refresh_required"),
+            retry_after_sec: signals.retry_after_sec,
             ..Default::default()
         },
         401 => UpstreamHttpClassification {
@@ -1838,13 +2183,23 @@ pub fn apply_passive_quota_headers(
 ) -> Option<TelemetryBatchResponse> {
     let now_ms = engine.now_ms();
     let parsed = parse_anthropic_ratelimit_headers(headers)
-        .or_else(|| parse_codex_ratelimit_headers(headers, now_ms))?;
+        .or_else(|| parse_codex_ratelimit_headers(headers, now_ms));
+    let credits = parse_codex_credits_headers(headers, now_ms);
+    if parsed.is_none() && credits.is_none() {
+        return None;
+    }
+    let q = parsed.unwrap_or_default();
     let upd = NodeTelemetryUpdate {
         node_key,
-        quota_util_5h_pct: parsed.quota_util_5h_pct,
-        quota_util_7d_pct: parsed.quota_util_7d_pct,
-        quota_reset_5h_at_ms: parsed.quota_reset_5h_at_ms.map(Some),
-        quota_reset_7d_at_ms: parsed.quota_reset_7d_at_ms.map(Some),
+        quota_util_5h_pct: q.quota_util_5h_pct,
+        quota_util_7d_pct: q.quota_util_7d_pct,
+        quota_reset_5h_at_ms: q.quota_reset_5h_at_ms.map(Some),
+        quota_reset_7d_at_ms: q.quota_reset_7d_at_ms.map(Some),
+        has_spendable_credits: credits.as_ref().map(CodexCreditsHeaders::is_spendable),
+        codex_credits_expires_at_ms: credits.as_ref().map(CodexCreditsHeaders::expires_at_ms),
+        codex_credits_balance: credits
+            .as_ref()
+            .map(|c| c.balance.as_deref().map(CompactString::from)),
         ..Default::default()
     };
     Some(engine.update_telemetry_from(
@@ -1897,6 +2252,7 @@ pub fn apply_upstream_response_telemetry(
         || util_fable_7d.is_some()
         || signals.quota.quota_reset_5h_at_ms.is_some()
         || signals.quota.quota_reset_7d_at_ms.is_some()
+        || signals.codex_credits.is_some()
         || effective_auth_dead;
 
     if !has_any {
@@ -1924,6 +2280,18 @@ pub fn apply_upstream_response_telemetry(
         quota_fable_util_7d_pct: util_fable_7d,
         quota_reset_5h_at_ms: signals.quota.quota_reset_5h_at_ms.map(Some),
         quota_reset_7d_at_ms: signals.quota.quota_reset_7d_at_ms.map(Some),
+        has_spendable_credits: signals
+            .codex_credits
+            .as_ref()
+            .map(CodexCreditsHeaders::is_spendable),
+        codex_credits_expires_at_ms: signals
+            .codex_credits
+            .as_ref()
+            .map(CodexCreditsHeaders::expires_at_ms),
+        codex_credits_balance: signals
+            .codex_credits
+            .as_ref()
+            .map(|c| c.balance.as_deref().map(CompactString::from)),
         ..Default::default()
     };
 
@@ -2443,6 +2811,9 @@ mod tests {
             Some(r#"{"error":{"type":"usage_limit_reached","resets_in_seconds":600}}"#),
             1_000_000,
         );
+        assert_eq!(r429.error_class, ErrorClass::QuotaExhausted);
+        assert_eq!(r429.reason.as_str(), "quota_exhausted");
+        assert!(r429.retryable);
         assert_eq!(r429.quota_exhausted_confirmed, Some(false));
         assert_eq!(r429.retry_after_sec, Some(600));
 
@@ -2635,5 +3006,144 @@ mod tests {
             assert_eq!(cls.reason.as_str(), expected_reason);
             assert_eq!(cls.upstream_reason.as_deref(), expected_upstream);
         }
+    }
+
+    #[test]
+    fn codex_credits_headers_parse_and_extract_runtime_persist_event() {
+        let now_ms = 1_700_000_000_000u64;
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("100"),
+        );
+        hdrs.insert(
+            "x-codex-primary-window-minutes",
+            HeaderValue::from_static("300"),
+        );
+        hdrs.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("88"),
+        );
+        hdrs.insert(
+            "x-codex-secondary-window-minutes",
+            HeaderValue::from_static("10080"),
+        );
+        hdrs.insert(
+            "x-codex-primary-reset-after-seconds",
+            HeaderValue::from_static("1800"),
+        );
+        hdrs.insert(
+            "x-codex-credits-has-credits",
+            HeaderValue::from_static("true"),
+        );
+        hdrs.insert(
+            "x-codex-credits-unlimited",
+            HeaderValue::from_static("false"),
+        );
+        hdrs.insert("x-codex-credits-balance", HeaderValue::from_static("24.50"));
+
+        let credits = parse_codex_credits_headers(&hdrs, now_ms).expect("credits parsed");
+        assert!(credits.has_credits);
+        assert!(!credits.unlimited);
+        assert!(credits.is_spendable());
+        assert_eq!(credits.balance.as_deref(), Some("24.50"));
+        assert_eq!(
+            credits.expires_at_ms(),
+            Some(now_ms + scheduler_proto::CODEX_CREDITS_TTL_MS)
+        );
+
+        // Missing required `x-codex-credits-unlimited` pair -> None (aligned with codex-usage.mjs:164-169).
+        let mut incomplete = HeaderMap::new();
+        incomplete.insert(
+            "x-codex-credits-has-credits",
+            HeaderValue::from_static("true"),
+        );
+        assert!(parse_codex_credits_headers(&incomplete, now_ms).is_none());
+
+        let ev =
+            extract_codex_runtime_persist_event("vm-codex-1", StatusCode::OK, &hdrs, None, now_ms)
+                .expect("runtime persist event");
+        assert_eq!(ev.vm_id.as_str(), "vm-codex-1");
+        assert_eq!(ev.used_5h_pct, Some(100.0));
+        assert_eq!(ev.used_7d_pct, Some(88.0));
+        assert_eq!(ev.reset_5h_at_ms, Some(now_ms + 1_800_000));
+        assert!(
+            ev.credits
+                .as_ref()
+                .is_some_and(CodexCreditsHeaders::is_spendable)
+        );
+        assert!(ev.critical);
+    }
+
+    #[test]
+    fn codex_usage_limit_reached_and_text_classify_as_quota_exhausted_across_429_and_400() {
+        let empty = HeaderMap::new();
+        for (status, body) in [
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":{"type":"usage_limit_reached","message":"You have hit your ChatGPT usage limit"}}"#,
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                r#"{"error":{"message":"The usage limit has been reached. Please try again later."}}"#,
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":{"message":"THE USAGE LIMIT HAS BEEN REACHED"}}"#,
+            ),
+        ] {
+            let cls = classify_upstream_http_response(status, &empty, Some(body), 1_000_000);
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::QuotaExhausted,
+                "status={status} body={body} must map to QuotaExhausted"
+            );
+            assert_eq!(cls.reason.as_str(), "quota_exhausted");
+            assert!(cls.retryable);
+            assert!(!cls.retry_same_account);
+        }
+    }
+
+    #[test]
+    fn codex_401_token_expired_distinguished_from_revocation_and_unauthorized_detail() {
+        let empty = HeaderMap::new();
+        for body in [
+            r#"{"error":{"code":"token_expired","message":"Provided authentication token is expired"}}"#,
+            r#"{"error":{"message":"JWT expired"}}"#,
+            r#"{"error":{"code":"needs_refresh"}}"#,
+        ] {
+            assert!(is_codex_token_expired_401(
+                StatusCode::UNAUTHORIZED,
+                Some(body)
+            ));
+            let cls = classify_upstream_http_response(
+                StatusCode::UNAUTHORIZED,
+                &empty,
+                Some(body),
+                1_000_000,
+            );
+            assert_eq!(cls.error_class, ErrorClass::AuthError);
+            assert_eq!(cls.reason.as_str(), "oauth_refresh_required");
+            assert!(!cls.auth_dead);
+            assert!(cls.retryable);
+            assert!(!cls.retry_same_account);
+        }
+
+        for non_refreshable in [
+            r#"{"error":{"code":"token_invalidated"}}"#,
+            r#"{"error":{"code":"oauth_revoked"}}"#,
+            r#"{"error":{"code":"reauth_required"}}"#,
+            r#"{"detail":"Unauthorized"}"#,
+            r#"{"detail":{"code":"deactivated_workspace"}}"#,
+        ] {
+            assert!(
+                !is_codex_token_expired_401(StatusCode::UNAUTHORIZED, Some(non_refreshable)),
+                "non-refreshable 401 must not trigger refresh: {non_refreshable}"
+            );
+        }
+        assert!(!is_codex_token_expired_401(
+            StatusCode::FORBIDDEN,
+            Some(r#"{"error":{"code":"token_expired"}}"#)
+        ));
     }
 }

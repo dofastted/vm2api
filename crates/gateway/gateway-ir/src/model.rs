@@ -537,6 +537,15 @@ pub fn is_remote_http_url_str(url: &str) -> bool {
             .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
 }
 
+/// Returns `true` when `url` uses Codex/ChatGPT's native `sediment://` image asset URI scheme.
+#[inline]
+pub fn is_sediment_uri_str(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..11)
+        .is_some_and(|p| p.eq_ignore_ascii_case("sediment://"))
+}
+
 impl MediaSource {
     pub fn is_remote_http_url(&self) -> bool {
         matches!(self, Self::Url { url } if is_remote_http_url_str(url))

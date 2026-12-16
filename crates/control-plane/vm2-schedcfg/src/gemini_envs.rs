@@ -212,6 +212,19 @@ fn account_blocking_fault(env: &Value) -> Option<&'static str> {
     })
 }
 
+/// The post-login onboarding gate of a host environment view: `None` when the environment has
+/// no `onboarding` object (every environment authorized before onboarding existed) or its
+/// onboarding completed; otherwise `onboarding_in_progress` (`pending` / `running`) or
+/// `onboarding_failed`.
+pub fn onboarding_gate(env: &Value) -> Option<&'static str> {
+    let ob = env.get("onboarding").filter(|o| o.is_object())?;
+    match ob.get("status").and_then(Value::as_str) {
+        Some("completed") => None,
+        Some("failed") => Some("onboarding_failed"),
+        _ => Some("onboarding_in_progress"),
+    }
+}
+
 /// `hasDeterministicUnschedulable(pref)` (:3983); `pref` is already `None` when falsy.
 fn has_deterministic_unschedulable(pref: Js<'_>) -> bool {
     let u = prop(pref, "unschedulable");
@@ -345,9 +358,11 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
         let hard_down = disabled || HARD_DOWN.contains(&status.as_str());
         let oauth_issue = auth_method == "oauth" && ctx.oauth_runtime_issue;
         let fault = account_blocking_fault(env);
+        let gate = onboarding_gate(env);
         let healthy = !hard_down
             && !oauth_issue
             && fault.is_none()
+            && gate.is_none()
             && env.get("auth_state").and_then(Value::as_str) == Some("authorized")
             && env.get("oauth_imported") != Some(&Value::Bool(true))
             && env.get("models_discovered") == Some(&Value::Bool(true))
@@ -361,6 +376,8 @@ pub fn list_environments(raw_envs: &[Value], ctx: &ProjectCtx<'_>) -> Vec<Value>
             json!("oauth_runtime_issue")
         } else if let Some(f) = fault {
             json!(f)
+        } else if let Some(g) = gate {
+            json!(g)
         } else if healthy {
             Value::Null
         } else if truthy(auth_state) && auth_state.and_then(Value::as_str) != Some("authorized") {
@@ -551,4 +568,79 @@ fn overlay_prefs(env: Value, pref: Js<'_>) -> Value {
         }
     }
     Value::Object(m)
+}
+
+#[cfg(test)]
+mod onboarding_gate_tests {
+    use super::*;
+
+    fn project(envs: &[Value]) -> Vec<Value> {
+        let owner_of = |_: &str| -> Option<String> { None };
+        let pool = json!({});
+        let ctx = ProjectCtx {
+            prefs: None,
+            owner_of: &owner_of,
+            proxy_ok: None,
+            payload_mode_subscription: false,
+            oauth_runtime_issue: false,
+            pool_policy: &pool,
+            crag_admission: None,
+        };
+        list_environments(envs, &ctx)
+    }
+
+    fn env(id: &str, onboarding: Option<Value>) -> Value {
+        let mut e = json!({
+            "id": id,
+            "proxy_id": "px-1",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models": ["gemini-3-flash"],
+            "models_discovered": true,
+            "account": {"state": "ok"},
+        });
+        if let Some(o) = onboarding {
+            e["onboarding"] = o;
+        }
+        e
+    }
+
+    #[test]
+    fn legacy_authorized_environment_without_onboarding_stays_schedulable() {
+        let out = project(&[env("gemini-legacy", None)]);
+        assert_eq!(out[0]["healthy"], json!(true));
+        assert_eq!(out[0]["schedulable"], json!(true));
+        assert_eq!(onboarding_gate(&env("x", None)), None);
+    }
+
+    #[test]
+    fn pending_running_and_failed_onboarding_gate_scheduling() {
+        for (status, reason) in [
+            ("pending", "onboarding_in_progress"),
+            ("running", "onboarding_in_progress"),
+            ("failed", "onboarding_failed"),
+        ] {
+            let out = project(&[env("gemini-new", Some(json!({ "status": status })))]);
+            assert_eq!(out[0]["healthy"], json!(false), "{status}");
+            assert_eq!(out[0]["schedulable"], json!(false), "{status}");
+            assert_eq!(out[0]["health_reason"], json!(reason), "{status}");
+            assert_eq!(out[0]["unschedulable_reason"], json!(reason), "{status}");
+        }
+    }
+
+    #[test]
+    fn completed_onboarding_releases_the_gate() {
+        let out = project(&[env("gemini-done", Some(json!({ "status": "completed" })))]);
+        assert_eq!(out[0]["healthy"], json!(true));
+        assert_eq!(out[0]["schedulable"], json!(true));
+    }
+
+    #[test]
+    fn telemetry_update_reports_the_gate_reason() {
+        let out = project(&[env("gemini-new", Some(json!({ "status": "failed" })))]);
+        let update = crate::telemetry::gemini_update(&out[0], &|_: &str| false, None)
+            .expect("telemetry update");
+        assert_eq!(update["schedulable"], json!(false));
+        assert_eq!(update["unschedulable_reason"], json!("onboarding_failed"));
+    }
 }

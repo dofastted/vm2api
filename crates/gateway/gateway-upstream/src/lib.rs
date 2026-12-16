@@ -2,6 +2,7 @@ pub mod agent_sessions;
 pub mod api_direct;
 pub mod cluster_direct;
 pub mod codex_uds;
+pub mod codex_ws;
 pub mod crag_uds;
 pub mod craggemini_client;
 pub mod debug_log;
@@ -23,6 +24,7 @@ pub use agent_sessions::*;
 pub use api_direct::*;
 pub use cluster_direct::*;
 pub use codex_uds::*;
+pub use codex_ws::*;
 pub use crag_uds::*;
 pub use craggemini_client::*;
 pub use debug_log::*;
@@ -112,6 +114,9 @@ mod tests {
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -176,6 +181,9 @@ mod tests {
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             });
             members.push(PoolMemberConfig {
                 node_key,
@@ -784,6 +792,9 @@ mod tests {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-gem"),
@@ -2657,6 +2668,9 @@ mod tests {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("api_endpoint:ep-own"),
@@ -2682,6 +2696,9 @@ mod tests {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![PoolConfig {
@@ -3750,6 +3767,9 @@ mod tests {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv-b"),
@@ -3775,6 +3795,9 @@ mod tests {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("claude_vm:cvm-a"),
@@ -3800,6 +3823,9 @@ mod tests {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![
@@ -5180,6 +5206,9 @@ mod tests {
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -5710,6 +5739,9 @@ mod tests {
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             };
             let snap = ConfigSnapshot {
                 config_version: 1,
@@ -6016,6 +6048,9 @@ mod tests {
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_gemini__"),
@@ -6225,6 +6260,9 @@ mod tests {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let mk_member = |key: &str, nt: NodeType, id: &str| PoolMemberConfig {
             node_key: CompactString::from(key),
@@ -6775,6 +6813,9 @@ mod tests {
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             };
             let mk_member = |id: &'static str, weight: u16, order: i32| PoolMemberConfig {
                 node_key: CompactString::from(format!("gemini_env:{id}")),
@@ -7144,6 +7185,9 @@ mod tests {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-mg"),
@@ -7385,6 +7429,9 @@ mod tests {
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
@@ -7703,6 +7750,9 @@ mod tests {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_api__"),
@@ -8227,6 +8277,9 @@ mod tests {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),
@@ -8603,6 +8656,9 @@ mod tests {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         engine.bootstrap(BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-cont"),
@@ -9287,6 +9343,9 @@ mod tests {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_gemini__"),
@@ -9552,6 +9611,9 @@ mod tests {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_gemini__"),
@@ -9947,6 +10009,9 @@ mod tests {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_gemini__"),
@@ -10345,6 +10410,9 @@ mod tests {
                         model_allowlist: vec![],
                         active_hours_window: None,
                         account_session_key: None,
+                        has_spendable_credits: None,
+                        codex_credits_expires_at_ms: None,
+                        codex_credits_balance: None,
                     }],
                     pools: vec![PoolConfig {
                         id: CompactString::const_new("__virtual_gemini__"),
@@ -10633,6 +10701,9 @@ mod tests {
                         model_allowlist: vec![],
                         active_hours_window: None,
                         account_session_key: None,
+                        has_spendable_credits: None,
+                        codex_credits_expires_at_ms: None,
+                        codex_credits_balance: None,
                     }],
                     pools: vec![PoolConfig {
                         id: CompactString::const_new("__virtual_gemini__"),
@@ -10803,5 +10874,248 @@ mod tests {
         assert_eq!(last_env().1, None);
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "vm2api-codex-401-test-{}",
+            std::process::id() ^ 0x5a5a
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(tmp_dir.join("vms").join("vm-perslot")).unwrap();
+        std::fs::create_dir_all(tmp_dir.join("vms").join("run")).unwrap();
+
+        let per_slot_sock = tmp_dir.join("vms").join("vm-perslot").join("codex.sock");
+        let shared_sock = tmp_dir
+            .join("vms")
+            .join("run")
+            .join("codex-shared-kernel.sock");
+
+        // Mock Codex per-slot kernel UDS server: 1st request returns 401 token_expired,
+        // 2nd request on same slot returns 200 SSE with x-codex-* quota/credits headers.
+        let hit_counter = Arc::new(AtomicUsize::new(0));
+        let listener = UnixListener::bind(&per_slot_sock).unwrap();
+        let hit_srv = Arc::clone(&hit_counter);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&hit_srv);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(
+                            io,
+                            service_fn(move |_req: Request<Incoming>| {
+                                let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+                                async move {
+                                    let resp = if n == 1 {
+                                        let body = Bytes::from_static(
+                                            br#"{"error":{"code":"token_expired","message":"Provided authentication token is expired"}}"#,
+                                        );
+                                        Response::builder()
+                                            .status(StatusCode::UNAUTHORIZED)
+                                            .header("content-type", "application/json")
+                                            .body(http_body_util::Full::new(body))
+                                            .unwrap()
+                                    } else {
+                                        let sse = concat!(
+                                            "event: response.completed\n",
+                                            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ok\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}],\"usage\":{\"input_tokens\":5,\"output_tokens\":2}}}\n\n"
+                                        );
+                                        let body = Bytes::from(sse);
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "text/event-stream")
+                                            .header("x-codex-primary-used-percent", "35")
+                                            .header("x-codex-primary-window-minutes", "300")
+                                            .header("x-codex-credits-has-credits", "true")
+                                            .header("x-codex-credits-unlimited", "false")
+                                            .header("x-codex-credits-balance", "9.75")
+                                            .body(http_body_util::Full::new(body))
+                                            .unwrap()
+                                    };
+                                    Ok::<_, Infallible>(resp)
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let snap = ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("codex_vm:vm-perslot"),
+                node_type: NodeType::CodexVm,
+                node_id: CompactString::const_new("vm-perslot"),
+                provider: Provider::Openai,
+                protocol: Some(CompactString::const_new("openai_responses")),
+                owner_id: None,
+                plan_tier: Some(CompactString::const_new("plus")),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 10,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 2,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("codex_vm:vm-perslot"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("vm-perslot"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-codex"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snap,
+            ..Default::default()
+        });
+
+        let mut fleet_inner = MockFleetStore::default();
+        let vm_perslot = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-perslot"),
+            node_key: CompactString::const_new("codex_vm:vm-perslot"),
+            status: CompactString::const_new("running"),
+            dataplane: CompactString::const_new("codex_uds"),
+            kernel_socket: Some(per_slot_sock.clone()),
+            schedulable: true,
+            ..Default::default()
+        };
+        let vm_shared = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-shared"),
+            node_key: CompactString::const_new("codex_vm:vm-shared"),
+            status: CompactString::const_new("running"),
+            dataplane: CompactString::const_new("codex_uds"),
+            kernel_socket: Some(shared_sock.clone()),
+            schedulable: true,
+            ..Default::default()
+        };
+        fleet_inner
+            .vms
+            .insert("vm-perslot".into(), Arc::new(vm_perslot.clone()));
+        fleet_inner
+            .vms
+            .insert("vm-shared".into(), Arc::new(vm_shared.clone()));
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet_inner);
+
+        let api_direct = Arc::new(ApiDirectClient::default());
+        let codex_client = Arc::new(CodexUdsClient::new(
+            tmp_dir.clone(),
+            Arc::clone(&fleet),
+            Arc::clone(&api_direct),
+        ));
+        let crag_client = Arc::new(CragUdsClient::new(
+            tmp_dir.clone(),
+            Arc::clone(&fleet),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        ));
+
+        let refresh_calls = Arc::new(AtomicUsize::new(0));
+        let refresh_calls_hook = Arc::clone(&refresh_calls);
+        let persist_events = Arc::new(Mutex::new(Vec::<CodexRuntimePersistEvent>::new()));
+        let persist_events_hook = Arc::clone(&persist_events);
+
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            crag_client,
+            api_direct,
+        )
+        .with_codex_client(codex_client)
+        .with_codex_runtime_persist_hook(Arc::new(move |ev| {
+            persist_events_hook.lock().unwrap().push(ev);
+        }))
+        .with_codex_per_slot_refresh_hook(Arc::new(move |_vm_id| {
+            let calls = Arc::clone(&refresh_calls_hook);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                CodexAccessRefreshOutcome::Rotated
+            })
+        }));
+
+        // 1. Shared kernel target MUST NEVER invoke host-side OAuth refresh hook!
+        let shared_res = runner.refresh_codex_per_slot_if_eligible(&vm_shared).await;
+        assert!(matches!(
+            shared_res,
+            CodexAccessRefreshOutcome::Skipped { ref reason }
+                if reason.as_str() == "shared_kernel_single_writer"
+        ));
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 0);
+
+        // 2. Per-slot Codex request hitting 401 token_expired refreshes once and replays on same slot to 200.
+        let body = Bytes::from_static(br#"{"model":"gpt-5.4","input":"hello","stream":false}"#);
+        let ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("req-codex-401"),
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: body,
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("k-1"),
+                rate_multiplier: 1.0,
+                ..ApiKeyAuthRecord::default()
+            },
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let out = runner.execute_unified(ctx).await.expect("unified ok");
+        match out {
+            UnifiedExecutionOutcome::Immediate(resp) => {
+                assert_eq!(resp.status, StatusCode::OK);
+            }
+            _ => panic!("expected Immediate 200 response after 401 refresh replay"),
+        }
+        assert_eq!(refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hit_counter.load(Ordering::SeqCst), 2);
+
+        let recorded = persist_events.lock().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].vm_id.as_str(), "vm-perslot");
+        assert_eq!(recorded[0].used_5h_pct, Some(35.0));
+        assert!(
+            recorded[0]
+                .credits
+                .as_ref()
+                .is_some_and(CodexCreditsHeaders::is_spendable)
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

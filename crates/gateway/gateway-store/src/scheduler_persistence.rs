@@ -1423,6 +1423,9 @@ impl SchedulerPersistenceStore {
                 model_allowlist: vm.allowed_models.clone(),
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             });
             let member = PoolMemberConfig {
                 node_key,
@@ -1490,6 +1493,9 @@ impl SchedulerPersistenceStore {
                 model_allowlist: Vec::new(),
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             });
             api_members.push(PoolMemberConfig {
                 node_key,

@@ -366,6 +366,7 @@ pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
     if let (Some(hp), Some(records)) = (s.health_probe.clone(), s.records.clone()) {
         for (name, p) in [
             ("health-probe", ProbePlatform::Anthropic),
+            ("health-probe:openai", ProbePlatform::OpenAi),
             ("health-probe:google", ProbePlatform::Google),
         ] {
             // `run_on_start` (default true): first probe at activation, else after one interval.
@@ -382,10 +383,9 @@ pub fn register_all(runner: &Arc<JobRunner>, s: SlotJobs) -> Vec<Registered> {
                 First::AfterInterval
             }));
             let (hp, records, now) = (hp.clone(), records.clone(), now.clone());
-            let default = if p == ProbePlatform::Anthropic {
-                600
-            } else {
-                3600
+            let default = match p {
+                ProbePlatform::Anthropic | ProbePlatform::OpenAi => 600,
+                ProbePlatform::Google => 3600,
             };
             reg(
                 spec(name, true, 5 * SEC).initial_delay(Duration::ZERO),

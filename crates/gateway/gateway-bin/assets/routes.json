@@ -3964,6 +3964,26 @@
   },
   {
    "method": "GET",
+   "path": "/api/panel/gemini/environments/:id/onboarding",
+   "aliases": [],
+   "group": "gemini_host",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/api/panel/gemini/environments/:id/onboarding/retry",
+   "aliases": [],
+   "group": "gemini_host",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
    "path": "/api/panel/gemini/environments/:id/stats",
    "aliases": [],
    "group": "gemini_host",

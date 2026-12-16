@@ -35,6 +35,9 @@ fn codex_node(id: &str, until_ms: Option<u64>, reason: Option<&str>) -> BackendN
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     }
 }
 
@@ -60,6 +63,9 @@ fn claude_node(id: &str) -> BackendNodeConfig {
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     }
 }
 
@@ -2091,6 +2097,9 @@ async fn per_slot_concurrency_and_rpm_exceed_tier_defaults_without_clamping() {
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
     let mut policy = AnthropicQuotaPolicy::default();
     policy.tiers.pro.max_concurrency = 1;
@@ -2376,6 +2385,9 @@ async fn anthropic_exhaustion_guard_applies_even_when_block_on_5h_and_7d_are_dis
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
     let pool = PoolConfig {
         id: CompactString::const_new("p_eg"),
@@ -2527,6 +2539,9 @@ async fn claude_family_never_admits_gemini_env_even_in_google_only_pool() {
         model_allowlist: vec![],
         active_hours_window: None,
         account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
     };
     let m1 = PoolMemberConfig {
         node_key: g1.node_key.clone(),

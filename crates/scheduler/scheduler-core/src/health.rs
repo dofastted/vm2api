@@ -2550,6 +2550,9 @@ mod tests {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let n97 = mk_node("anth-097");
         let n98 = mk_node("anth-098");

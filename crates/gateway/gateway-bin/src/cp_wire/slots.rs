@@ -187,6 +187,9 @@ impl ExitPort for ProxyExit {
     fn create_bind(&self, vm_id: &str, proxy_id: &str) -> Result<Option<ExitAudit>, ControlError> {
         self.with(|c| c.create_bind(vm_id, proxy_id).map(Some))
     }
+    fn proxy_row(&self, proxy_id: &str) -> Option<JsObject> {
+        self.with(|c| c.pool.pool.row(proxy_id).cloned())
+    }
 }
 
 /// Lifecycle events into the vm2-oauth tracker (one tracker for refresh and lifecycle).

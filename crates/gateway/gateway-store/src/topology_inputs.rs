@@ -468,8 +468,8 @@ impl SchedulerPersistenceStore {
         Ok(rows.into_iter().map(Value::Object).collect())
     }
 
-    /// Today's distinct Anthropic session creations per `account_key` (`vm_daily_session_creations`)
-    /// for `day_key` (`YYYY-MM-DD` in the daily-session gate's reset timezone).
+    /// Today's distinct Anthropic & OpenAI/Codex session creations per `account_key`
+    /// (`vm_daily_session_creations`) for `day_key` (`YYYY-MM-DD` in the daily-session gate's reset timezone).
     pub async fn load_topology_daily_sessions_used(
         &self,
         day_key: &str,
@@ -480,13 +480,7 @@ impl SchedulerPersistenceStore {
         }
         let client = self.topology_client().await?;
         let rows = match client
-            .query(
-                "SELECT account_key, COUNT(DISTINCT session_id)::bigint AS used
-                 FROM vm_daily_session_creations
-                 WHERE platform = 'anthropic' AND day_key = $1
-                 GROUP BY account_key",
-                &[&trimmed],
-            )
+            .query(TOPOLOGY_DAILY_SESSIONS_USED_SQL, &[&trimmed])
             .await
         {
             Ok(rows) => rows,
@@ -756,4 +750,22 @@ fn merge_state(rt: Option<&Map<String, Value>>, acc: Option<&Map<String, Value>>
         "session_window_status": truthy_str(acc, "session_window_status").unwrap_or(Value::Null),
         "updated_at": pick(rt, "updated_at").or_else(|| pick(acc, "updated_at")).unwrap_or(Value::Null),
     }))
+}
+
+const TOPOLOGY_DAILY_SESSIONS_USED_SQL: &str =
+    "SELECT account_key, COUNT(DISTINCT session_id)::bigint AS used
+     FROM vm_daily_session_creations
+     WHERE platform IN ('anthropic', 'openai') AND day_key = $1
+     GROUP BY account_key";
+
+#[cfg(test)]
+mod daily_sessions_sql_tests {
+    use super::TOPOLOGY_DAILY_SESSIONS_USED_SQL;
+
+    #[test]
+    fn topology_daily_sessions_sql_covers_both_anthropic_and_openai() {
+        assert!(TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("'anthropic'"));
+        assert!(TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("'openai'"));
+        assert!(!TOPOLOGY_DAILY_SESSIONS_USED_SQL.contains("platform = 'anthropic'"));
+    }
 }

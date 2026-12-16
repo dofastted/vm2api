@@ -499,6 +499,83 @@ impl ExitError {
 
 /// The proxy id a record is bound to (`vm.proxy.id`). Any recorded id counts,
 /// even on a record whose host/port drifted away: the rule protects the id.
+/// `resolveProxyGeoAndIp(proxyPool, proxyId, fallbackProxy)` (identity/unified-identity.mjs:996)
+/// over the pool row of the exit (`row`) and the record's `proxy` (`fallback`) →
+/// `(proxyGeo, ip)`: a nested `geo` object (row first), else the flat `geo_*` columns; the IP is
+/// `proxyGeo.ip`, the row's / record's `geo_ip` / `exit_ip` / `ip`, else an IP-literal `host`.
+/// `vm.proxy` itself (`bindVmProxy`) carries neither, so the pool row is the source.
+pub fn resolve_proxy_geo_and_ip(
+    row: Option<&JsObject>,
+    fallback: Option<&JsValue>,
+) -> (Option<JsValue>, Option<String>) {
+    let fallback = fallback.and_then(JsValue::as_object);
+    let truthy = |v: Option<&JsValue>| v.is_some_and(JsValue::truthy);
+    let src = row.or(fallback);
+    let flat = src.filter(|s| {
+        [
+            "geo_country_code",
+            "geo_country",
+            "geo_timezone",
+            "geo_city",
+            "geo_ip",
+        ]
+        .iter()
+        .any(|k| truthy(s.get(k)))
+    });
+    let flat_geo = flat.map(|s| {
+        let g = |k: &str| {
+            s.get(k)
+                .filter(|v| v.truthy())
+                .cloned()
+                .unwrap_or(JsValue::Null)
+        };
+        let mut o = JsObject::new();
+        o.set("ip", g("geo_ip"));
+        o.set("country", g("geo_country"));
+        o.set("iso3166", g("geo_country_code"));
+        o.set("country_code", g("geo_country_code"));
+        o.set("region", g("geo_region"));
+        o.set("city", g("geo_city"));
+        o.set("timezone", g("geo_timezone"));
+        JsValue::Object(o)
+    });
+    let nested = |v: Option<&JsObject>| {
+        v.and_then(|p| p.get("geo"))
+            .filter(|g| matches!(g, JsValue::Object(_)))
+            .cloned()
+    };
+    let proxy_geo = nested(row).or_else(|| nested(fallback)).or(flat_geo);
+    let raw_host = row
+        .and_then(|r| r.get("host"))
+        .filter(|v| v.truthy())
+        .or_else(|| fallback.and_then(|f| f.get("host")))
+        .map(|v| str_or_empty(Some(v)))
+        .unwrap_or_default();
+    let raw_host = raw_host.trim();
+    let host_ip = (!raw_host.is_empty()
+        && raw_host
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
+        && (raw_host.contains('.') || raw_host.contains(':')))
+    .then(|| raw_host.to_owned());
+    let pick = |v: Option<&JsObject>, k: &str| -> Option<String> {
+        v.and_then(|o| o.get(k))
+            .filter(|x| x.truthy())
+            .map(JsValue::to_js_string)
+    };
+    let geo_obj = proxy_geo.as_ref().and_then(JsValue::as_object);
+    let ip = pick(geo_obj, "ip")
+        .or_else(|| pick(row, "geo_ip"))
+        .or_else(|| pick(row, "exit_ip"))
+        .or_else(|| pick(row, "ip"))
+        .or_else(|| pick(fallback, "geo_ip"))
+        .or_else(|| pick(fallback, "exit_ip"))
+        .or_else(|| pick(fallback, "ip"))
+        .or(host_ip)
+        .map(|s| s.trim().to_owned());
+    (proxy_geo, ip)
+}
+
 pub fn bound_proxy_id(vm: &JsValue) -> Option<String> {
     let p = vm.get("proxy").filter(|p| p.truthy())?;
     let id = trimmed(p.get("id"));
@@ -703,5 +780,48 @@ pub fn exit_change_for(op: &crate::state::LifecycleOp) -> ExitChange {
         | crate::state::LifecycleOp::Stop
         | crate::state::LifecycleOp::Reload
         | crate::state::LifecycleOp::Delete => ExitChange::Forbidden,
+    }
+}
+
+#[cfg(test)]
+mod proxy_geo_tests {
+    use super::*;
+
+    fn obj(src: &str) -> JsObject {
+        match jsjson::parse(src).unwrap() {
+            JsValue::Object(o) => o,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn nested_row_geo_wins_and_supplies_the_ip() {
+        let row =
+            obj(r#"{"id":"px-1","host":"1.2.3.4","geo":{"ip":"9.9.9.9","timezone":"Asia/Tokyo"}}"#);
+        let fallback = JsValue::Object(obj(r#"{"id":"px-1","geo":{"ip":"8.8.8.8"}}"#));
+        let (geo, ip) = resolve_proxy_geo_and_ip(Some(&row), Some(&fallback));
+        assert_eq!(
+            geo.unwrap().get("timezone").and_then(JsValue::as_str),
+            Some("Asia/Tokyo")
+        );
+        assert_eq!(ip.as_deref(), Some("9.9.9.9"));
+    }
+
+    #[test]
+    fn flat_geo_columns_and_ip_literal_host() {
+        let row = obj(
+            r#"{"id":"px-2","host":"5.6.7.8","geo_country_code":"JP","geo_timezone":"Asia/Tokyo"}"#,
+        );
+        let (geo, ip) = resolve_proxy_geo_and_ip(Some(&row), None);
+        let geo = geo.unwrap();
+        assert_eq!(
+            geo.get("country_code").and_then(JsValue::as_str),
+            Some("JP")
+        );
+        assert_eq!(geo.get("ip"), Some(&JsValue::Null));
+        // No geo / exit IP: an IP-literal host is the request IP; a hostname never is.
+        assert_eq!(ip.as_deref(), Some("5.6.7.8"));
+        let named = obj(r#"{"id":"px-3","host":"proxy.example.com"}"#);
+        assert_eq!(resolve_proxy_geo_and_ip(Some(&named), None), (None, None));
     }
 }

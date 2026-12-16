@@ -89,6 +89,10 @@ pub trait SlotDataSource: Send + Sync {
     fn project(&self) -> Option<String> {
         None
     }
+    /// Current routing document for `summarize_vm_with_routing` (default: none).
+    fn routing(&self) -> Option<Value> {
+        None
+    }
 }
 
 /// No data source wired: the list routes answer 503 `slot_data_unavailable`.

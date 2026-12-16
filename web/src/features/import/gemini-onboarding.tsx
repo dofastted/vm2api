@@ -1,0 +1,468 @@
+import { useEffect, useRef, useState } from 'react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  AlertCircle,
+  CheckCircle2,
+  Circle,
+  ExternalLink,
+  Loader2,
+  RotateCcw,
+} from 'lucide-react'
+import { api, isApiError } from '@/lib/api'
+import {
+  safeGoogleAppealUrl,
+  safeGoogleValidationUrl,
+} from '@/lib/gemini-account-status'
+import { cn } from '@/lib/utils'
+import { Button } from '@/components/ui/button'
+import type { GeminiEnvironment } from './gemini-environments'
+import { GEMINI_INVENTORY_KEY, geminiResource } from './gemini-operations'
+
+export type GeminiOnboardingStepName =
+  'token_exchange' | 'init' | 'probe_models' | 'smoke_chat'
+export type GeminiOnboardingStatus =
+  'pending' | 'running' | 'completed' | 'failed'
+export type GeminiOnboardingGate =
+  'onboarding_in_progress' | 'onboarding_failed'
+
+export type GeminiOnboardingStep = {
+  status: GeminiOnboardingStatus
+  started_at?: string | null
+  finished_at?: string | null
+  error_code?: string | null
+  error_message?: string | null
+  upstream_reason?: string | null
+  validation_url?: string | null
+  appeal_url?: string | null
+  email?: string | null
+  plan?: string | null
+  plan_id?: string | null
+  project_id?: string | null
+  seat_bound?: boolean | null
+  models_count?: number | null
+  models_sample?: string[]
+  model?: string | null
+  reply_preview?: string | null
+  usage?: {
+    input_tokens?: number
+    output_tokens?: number
+    total_tokens?: number
+  } | null
+  latency_ms?: number | null
+}
+
+export type GeminiOnboarding = {
+  status: GeminiOnboardingStatus
+  current_step: GeminiOnboardingStepName | null
+  started_at?: string | null
+  updated_at?: string | null
+  completed_at?: string | null
+  steps: Record<GeminiOnboardingStepName, GeminiOnboardingStep>
+}
+
+export type GeminiOnboardingResponse = {
+  environment: GeminiEnvironment
+  onboarding: GeminiOnboarding | null
+  running?: boolean
+}
+
+export type GeminiOnboardingRetryResponse = {
+  started: boolean
+  onboarding: GeminiOnboarding | null
+  environment: GeminiEnvironment
+}
+
+export const ONBOARDING_STEPS: {
+  key: GeminiOnboardingStepName
+  label: string
+}[] = [
+  { key: 'token_exchange', label: '授权换票' },
+  { key: 'init', label: '初始化' },
+  { key: 'probe_models', label: '探测模型' },
+  { key: 'smoke_chat', label: '首次对话验证' },
+]
+
+const ERROR_TEXT: Record<string, string> = {
+  gemini_account_verification_required:
+    'Google 要求先完成账号验证（VALIDATION_REQUIRED）',
+  gemini_location_unsupported: '代理出口地区不受支持（UNSUPPORTED_REGION）',
+  gemini_account_ineligible: '账号不具备 Antigravity 使用资格',
+  gemini_account_suspended: '账号已被 Google 停用',
+  gemini_client_unsupported: 'Google 拒绝当前客户端（UNSUPPORTED_CLIENT）',
+  gemini_oauth_required: 'Google OAuth 凭据已失效，需要重新授权',
+  gemini_onboarding_seat_unavailable: 'CRAG 订阅没有可用名额或名额绑定失败',
+  gemini_onboarding_project_missing:
+    'Google 未返回 Code Assist 项目（onboardUser 未完成）',
+  gemini_onboarding_interrupted: '流程被中断，请从该步骤重试',
+  gemini_models_empty: '账号没有可用模型',
+  gemini_model_unavailable: '没有可用于验证的文本模型',
+  gemini_inference_timeout: '首次对话超时',
+  gemini_inference_invalid_output: '首次对话没有返回有效文本',
+  gemini_quota_exhausted: '额度已耗尽',
+  gemini_proxy_error: '绑定代理连接失败',
+  gemini_proxy_unavailable: '需要绑定可用的 SOCKS5 / HTTP 代理',
+  gemini_proxy_calibration_mismatch: '绑定代理已变化，请刷新后重试',
+  gemini_account_read_failed: '账号初始化请求失败',
+  gemini_authorization_unavailable: '未能完成 Google 授权换票',
+}
+
+export function onboardingErrorText(step: GeminiOnboardingStep): string {
+  const message = step.error_message?.trim()
+  if (message) return message
+  return (step.error_code && ERROR_TEXT[step.error_code]) || '该步骤失败'
+}
+
+/** The onboarding state of an environment as the list shows it (`null` = not gated). */
+export function onboardingNotice(
+  environment: Pick<GeminiEnvironment, 'onboarding' | 'onboarding_gate'>
+): { tone: 'progress' | 'failed'; text: string } | null {
+  const ob = environment.onboarding
+  if (!ob || ob.status === 'completed') return null
+  const index = ONBOARDING_STEPS.findIndex((s) => s.key === ob.current_step)
+  const label = index >= 0 ? ONBOARDING_STEPS[index].label : null
+  if (ob.status === 'failed') {
+    const step = ob.current_step ? ob.steps[ob.current_step] : undefined
+    const reason = step ? onboardingErrorText(step) : '接入验证失败'
+    return {
+      tone: 'failed',
+      text: `接入验证失败${label ? `（${label}）` : ''}：${reason}`,
+    }
+  }
+  return {
+    tone: 'progress',
+    text: `接入验证中（第 ${index >= 0 ? index + 1 : 1}/${ONBOARDING_STEPS.length} 步${label ? `：${label}` : ''}），完成前不参与调度`,
+  }
+}
+
+function stepDetail(key: GeminiOnboardingStepName, step: GeminiOnboardingStep) {
+  if (step.status !== 'completed') return null
+  if (key === 'init') {
+    const parts = [
+      step.email,
+      step.plan,
+      step.project_id && `项目 ${step.project_id}`,
+    ]
+    return parts.filter(Boolean).join(' · ') || null
+  }
+  if (key === 'probe_models' && typeof step.models_count === 'number') {
+    return `发现 ${step.models_count} 个可用模型`
+  }
+  if (key === 'smoke_chat' && step.model) {
+    const reply = step.reply_preview ? `，回复：${step.reply_preview}` : ''
+    return `${step.model}${reply}`
+  }
+  return null
+}
+
+function StepIcon({ status }: { status: GeminiOnboardingStatus }) {
+  if (status === 'completed')
+    return (
+      <CheckCircle2 className='size-4 text-emerald-600' aria-hidden='true' />
+    )
+  if (status === 'failed')
+    return (
+      <AlertCircle className='size-4 text-destructive' aria-hidden='true' />
+    )
+  if (status === 'running')
+    return (
+      <Loader2
+        className='size-4 animate-spin text-primary'
+        aria-hidden='true'
+      />
+    )
+  return <Circle className='size-4 text-muted-foreground' aria-hidden='true' />
+}
+
+const STATUS_TEXT: Record<GeminiOnboardingStatus, string> = {
+  pending: '等待中',
+  running: '进行中',
+  completed: '已完成',
+  failed: '失败',
+}
+
+/** The 4-step list with the failed step's reason and its verification / appeal links. */
+export function GeminiOnboardingSteps({
+  onboarding,
+}: {
+  onboarding: GeminiOnboarding
+}) {
+  return (
+    <ol className='space-y-2' aria-label='接入验证步骤'>
+      {ONBOARDING_STEPS.map(({ key, label }, index) => {
+        const step = onboarding.steps[key] ?? { status: 'pending' as const }
+        const shown =
+          step.status === 'pending' &&
+          onboarding.status === 'running' &&
+          onboarding.current_step === key
+            ? 'running'
+            : step.status
+        const detail = stepDetail(key, step)
+        const validation = safeGoogleValidationUrl(step.validation_url)
+        const appeal = safeGoogleAppealUrl(step.appeal_url)
+        return (
+          <li
+            key={key}
+            data-step={key}
+            data-status={shown}
+            className={cn(
+              'rounded-md border px-3 py-2 text-sm',
+              shown === 'failed'
+                ? 'border-destructive/60 bg-destructive/5'
+                : 'border-border/80'
+            )}
+          >
+            <div className='flex items-center gap-2'>
+              <StepIcon status={shown} />
+              <span className='font-medium'>
+                {index + 1}. {label}
+              </span>
+              <span
+                className={cn(
+                  'ml-auto text-xs',
+                  shown === 'failed'
+                    ? 'text-destructive'
+                    : 'text-muted-foreground'
+                )}
+              >
+                {STATUS_TEXT[shown]}
+              </span>
+            </div>
+            {detail ? (
+              <p className='mt-1 text-xs text-muted-foreground'>{detail}</p>
+            ) : null}
+            {shown === 'failed' ? (
+              <div className='mt-1 space-y-2'>
+                <p role='alert' className='text-xs text-destructive'>
+                  {onboardingErrorText(step)}
+                  {step.error_code ? (
+                    <span className='ml-1 font-mono'>({step.error_code})</span>
+                  ) : null}
+                </p>
+                {validation || appeal ? (
+                  <div className='flex flex-wrap gap-2'>
+                    {validation ? (
+                      <Button asChild size='sm' variant='outline'>
+                        <a href={validation} target='_blank' rel='noreferrer'>
+                          <ExternalLink className='size-4' aria-hidden='true' />
+                          前往 Google 验证
+                        </a>
+                      </Button>
+                    ) : null}
+                    {appeal ? (
+                      <Button asChild size='sm' variant='outline'>
+                        <a href={appeal} target='_blank' rel='noreferrer'>
+                          <ExternalLink className='size-4' aria-hidden='true' />
+                          提交申诉
+                        </a>
+                      </Button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+          </li>
+        )
+      })}
+    </ol>
+  )
+}
+
+export function retryGeminiOnboarding(id: string, fromFailed = true) {
+  return api<GeminiOnboardingRetryResponse>(
+    `${geminiResource(id)}/onboarding/retry`,
+    { method: 'POST', body: JSON.stringify({ from_failed: fromFailed }) }
+  )
+}
+
+export function fetchGeminiOnboarding(id: string) {
+  return api<GeminiOnboardingResponse>(`${geminiResource(id)}/onboarding`, {
+    method: 'GET',
+    cache: 'no-store',
+  })
+}
+
+function retryErrorText(error: unknown) {
+  if (isApiError(error) && error.code === 'gemini_oauth_required') {
+    return '已保存的 Google 凭据不可用，请重新启动授权终端完成登录'
+  }
+  if (isApiError(error) && error.code === 'gemini_operation_busy') {
+    return '接入验证正在进行中，请稍候'
+  }
+  return isApiError(error) && error.message
+    ? error.message
+    : '重试失败，请稍后再试'
+}
+
+export const ONBOARDING_POLL_MS = 1500
+
+/**
+ * After a terminal login: polls the onboarding until it completes (then `onDone`) or fails
+ * (stays, with retry / restart-terminal actions).
+ */
+export function GeminiOnboardingProgress({
+  environmentId,
+  initial,
+  onDone,
+  onRestartTerminal,
+}: {
+  environmentId: string
+  initial?: GeminiOnboarding | null
+  onDone?: (environment: GeminiEnvironment) => void
+  onRestartTerminal?: () => void
+}) {
+  const client = useQueryClient()
+  const [retryError, setRetryError] = useState<string | null>(null)
+  const [retrying, setRetrying] = useState(false)
+  const doneRef = useRef(false)
+  const query = useQuery({
+    queryKey: ['panel', 'gemini-onboarding', environmentId],
+    queryFn: () => fetchGeminiOnboarding(environmentId),
+    refetchInterval: (q) => {
+      const status = q.state.data?.onboarding?.status
+      return status === 'completed' || status === 'failed'
+        ? false
+        : ONBOARDING_POLL_MS
+    },
+  })
+  const onboarding = query.data?.onboarding ?? initial ?? null
+  const environment = query.data?.environment
+
+  useEffect(() => {
+    if (onboarding?.status === 'completed' && environment && !doneRef.current) {
+      doneRef.current = true
+      void client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+      onDone?.(environment)
+    }
+  }, [onboarding?.status, environment, onDone, client])
+
+  const retry = async () => {
+    setRetrying(true)
+    setRetryError(null)
+    try {
+      await retryGeminiOnboarding(environmentId, true)
+      await query.refetch()
+    } catch (error) {
+      setRetryError(retryErrorText(error))
+    } finally {
+      setRetrying(false)
+    }
+  }
+
+  return (
+    <GeminiOnboardingPanel
+      onboarding={onboarding}
+      retrying={retrying}
+      retryError={retryError}
+      onRetry={retry}
+      onRestartTerminal={onRestartTerminal}
+    />
+  )
+}
+
+/** Presentational half of [`GeminiOnboardingProgress`]. */
+export function GeminiOnboardingPanel({
+  onboarding,
+  retrying = false,
+  retryError = null,
+  onRetry,
+  onRestartTerminal,
+}: {
+  onboarding: GeminiOnboarding | null
+  retrying?: boolean
+  retryError?: string | null
+  onRetry?: () => void
+  onRestartTerminal?: () => void
+}) {
+  const failed = onboarding?.status === 'failed'
+  const completed = onboarding?.status === 'completed'
+  return (
+    <div data-gemini-onboarding='' className='space-y-3'>
+      <p role='status' className='text-sm'>
+        {completed
+          ? '接入验证已完成，账号已放行参与调度。'
+          : failed
+            ? '接入验证未通过，账号暂不参与调度；已保存的授权凭据保留，可直接从失败步骤重试。'
+            : '授权已完成，正在进行接入验证（完成前不参与调度）…'}
+      </p>
+      {onboarding ? <GeminiOnboardingSteps onboarding={onboarding} /> : null}
+      {failed ? (
+        <div className='flex flex-wrap gap-2'>
+          <Button type='button' size='sm' disabled={retrying} onClick={onRetry}>
+            <RotateCcw className='size-4' aria-hidden='true' />
+            {retrying ? '重试中…' : '从失败步重试'}
+          </Button>
+          {onRestartTerminal ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              disabled={retrying}
+              onClick={onRestartTerminal}
+            >
+              重新启动授权终端
+            </Button>
+          ) : null}
+        </div>
+      ) : null}
+      {retryError ? (
+        <p role='alert' className='text-xs text-destructive'>
+          {retryError}
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
+/** The list / detail notice of a gated environment with a retry action for a failed one. */
+export function GeminiOnboardingNotice({
+  environment,
+}: {
+  environment: Pick<GeminiEnvironment, 'id' | 'onboarding' | 'onboarding_gate'>
+}) {
+  const client = useQueryClient()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const notice = onboardingNotice(environment)
+  if (!notice) return null
+  const retry = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      await retryGeminiOnboarding(environment.id, true)
+      await client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
+    } catch (e) {
+      setError(retryErrorText(e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <div
+      data-gemini-onboarding-notice={notice.tone}
+      className={cn(
+        'flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-xs',
+        notice.tone === 'failed'
+          ? 'border-destructive/60 text-destructive'
+          : 'border-border/80 text-muted-foreground'
+      )}
+    >
+      <span role={notice.tone === 'failed' ? 'alert' : 'status'}>
+        {notice.text}
+      </span>
+      {notice.tone === 'failed' ? (
+        <Button
+          type='button'
+          size='sm'
+          variant='outline'
+          className='ml-auto'
+          disabled={busy}
+          onClick={retry}
+        >
+          <RotateCcw className='size-4' aria-hidden='true' />
+          {busy ? '重试中…' : '从失败步重试'}
+        </Button>
+      ) : null}
+      {error ? <span role='alert'>{error}</span> : null}
+    </div>
+  )
+}

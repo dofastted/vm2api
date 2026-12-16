@@ -395,6 +395,22 @@ fn ensure_random_token_file(path: &Path) -> std::io::Result<String> {
     Ok(tok)
 }
 
+/// Retry `Command::spawn()` transiently on Linux `ETXTBSY`, which can happen briefly
+/// when another thread writes an executable while a sibling subprocess forks.
+async fn spawn_retrying_etxtbsy(cmd: &mut Command) -> std::io::Result<Child> {
+    let mut attempt = 0u32;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 15 => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn looks_like_uuid(value: &str) -> bool {
     let mut groups = value.split('-');
     let lens = [8usize, 4, 4, 4, 12];
@@ -457,12 +473,14 @@ fn resolve_codex_identity(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty());
             let profile_js = vm2_slot::jscompat_local::json::JsValue::Object(profile.clone());
-            let existing_js = existing_id
-                .as_deref()
-                .map(vm2_slot::jscompat_local::json::JsValue::from);
+            let fallback_js = existing_id.as_deref().map(|eid| {
+                let mut o = vm2_slot::jscompat_local::json::JsObject::new();
+                o.set("installationId", eid);
+                vm2_slot::jscompat_local::json::JsValue::Object(o)
+            });
             let derived = vm2_slot::identity::native::derive_codex_identity_from_computer_profile(
                 Some(&profile_js),
-                existing_js.as_ref(),
+                fallback_js.as_ref(),
             );
             let derived_serde = vm2_slot::json_bridge::to_serde(
                 &vm2_slot::jscompat_local::json::JsValue::Object(derived),
@@ -798,7 +816,8 @@ fn local_egress_proxy_url_from(lookup: impl Fn(&str) -> Option<String>) -> Strin
 /// going direct). No binding at all registers a direct account — callers unbinding a running
 /// slot remove its account instead (`rebind_exit`).
 pub fn resolve_slot_proxy(vm: &Value) -> (String, bool) {
-    if crate::cp_routes::vm_codex::is_local_egress_proxy(vm.get("proxy")) {
+    let local_exit = crate::cp_routes::vm_codex::is_local_egress_proxy(vm.get("proxy"));
+    if local_exit && vm2_hostports::host::node_id(vm).is_none() {
         let url = local_egress_proxy_url_from(|k| std::env::var(k).ok());
         let required = !url.is_empty();
         return (url, required);
@@ -808,12 +827,75 @@ pub fn resolve_slot_proxy(vm: &Value) -> (String, bool) {
     (url, required)
 }
 
+pub fn default_codex_ws_limits_json(routing: Option<&Value>) -> Value {
+    let mut map = Map::new();
+    map.insert("global_connecting".into(), json!(0u64));
+    map.insert("proxy_connecting".into(), json!(0u64));
+    map.insert("proxy_retries_per_second".into(), json!(8u64));
+    map.insert("proxy_connections".into(), json!(0u64));
+    map.insert("fallback_after_ms".into(), json!(800u64));
+    map.insert("read_idle_ms".into(), json!(300_000u64));
+    map.insert("max_age_ms".into(), json!(3_300_000u64));
+    map.insert("idle_ttl_ms".into(), json!(240_000u64));
+    map.insert("idle_limit".into(), json!(0u64));
+    if let Some(overrides) = routing
+        .and_then(|r| r.get("codex"))
+        .and_then(|c| c.get("ws_limits"))
+        .and_then(Value::as_object)
+    {
+        for key in [
+            "global_connecting",
+            "proxy_connecting",
+            "proxy_retries_per_second",
+            "proxy_connections",
+            "fallback_after_ms",
+            "read_idle_ms",
+            "max_age_ms",
+            "idle_ttl_ms",
+            "idle_limit",
+        ] {
+            if let Some(v) = overrides.get(key).and_then(Value::as_u64) {
+                map.insert(key.into(), json!(v));
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+pub fn default_codex_ingress_limits_json(routing: Option<&Value>) -> Value {
+    let mut map = Map::new();
+    map.insert("requests".into(), json!(128u64));
+    map.insert("body_mib".into(), json!(256u64));
+    map.insert("images".into(), json!(4u64));
+    if let Some(overrides) = routing
+        .and_then(|r| r.get("codex"))
+        .and_then(|c| c.get("ingress_limits"))
+        .and_then(Value::as_object)
+    {
+        for key in ["requests", "body_mib", "images"] {
+            if let Some(v) = overrides.get(key).and_then(Value::as_u64) {
+                map.insert(key.into(), json!(v));
+            }
+        }
+    }
+    Value::Object(map)
+}
+
 /// `SharedConfig`. `oauth_token_url` is the contract-test token endpoint (Node `oauthTokenUrl`);
 /// the kernel honours it only with `test_endpoints` on, which also forces it here.
 fn build_shared_kernel_config_doc(
     sock_path: &Path,
     token: &str,
     oauth_token_url: Option<&str>,
+) -> Value {
+    build_shared_kernel_config_doc_with_routing(sock_path, token, oauth_token_url, None)
+}
+
+pub fn build_shared_kernel_config_doc_with_routing(
+    sock_path: &Path,
+    token: &str,
+    oauth_token_url: Option<&str>,
+    routing: Option<&Value>,
 ) -> Value {
     let test_endpoints = oauth_token_url.is_some()
         || std::env::var("KIN_CODEX_TEST_ENDPOINTS").ok().as_deref() == Some("1");
@@ -822,6 +904,8 @@ fn build_shared_kernel_config_doc(
         "internal_token": token,
         "max_accounts": DEFAULT_SHARED_MAX_ACCOUNTS,
         "breaker_cooldown_ms": DEFAULT_BREAKER_COOLDOWN_MS,
+        "ws_limits": default_codex_ws_limits_json(routing),
+        "ingress_limits": default_codex_ingress_limits_json(routing),
         "test_endpoints": test_endpoints,
     });
     if let Some(url) = oauth_token_url {
@@ -1330,6 +1414,33 @@ impl CodexKernelSupervisor {
         }
     }
 
+    /// A package import's Codex credential (`writeCodexPackageCredential`): in shared mode the
+    /// kernel commits it (`push_shared_credential`) → `Ok(true)`. `Ok(false)` only where Node
+    /// falls back to the per-slot file (per-slot mode, or `upsertSharedCodexAccount` →
+    /// `bin_missing` / `abi2_unsupported`: no executable binary, or one without shared ABI 2 —
+    /// the same gate as [`Self::ensure_codex_kernel`]); the caller then writes the file itself.
+    /// Every other failure (kernel down, upsert or `CredentialPut` refused) is returned and
+    /// nothing is written: a shared kernel may own the file.
+    pub async fn import_package_credential(
+        &self,
+        vm: &Value,
+        routing: &Value,
+        account: &Map<String, Value>,
+    ) -> Result<bool, CodexKernelOpError> {
+        if self.mode() != CodexKernelMode::Shared {
+            return Ok(false);
+        }
+        if !self.kernel_supports_shared_abi2().await {
+            tracing::warn!(
+                "codex kernel binary missing or without shared ABI 2; package import writes codex-credentials.json directly"
+            );
+            return Ok(false);
+        }
+        self.push_shared_credential(vm, routing, account)
+            .await
+            .map(|_| true)
+    }
+
     /// Import or replace `vm`'s credential through the shared daemon, the single writer of
     /// `codex-credentials.json` (`PUT /internal/v1/accounts/{ref}/credential`, 0.5.9
     /// `CredentialPut { env_generation, credential, expected_credential_generation }`).
@@ -1763,7 +1874,7 @@ impl CodexKernelSupervisor {
             .stderr(stderr_cfg)
             .process_group(0);
 
-        let mut child = cmd.spawn().map_err(|e| {
+        let mut child = spawn_retrying_etxtbsy(&mut cmd).await.map_err(|e| {
             self.stats.shared_failures.fetch_add(1, Ordering::Relaxed);
             let msg = format!("spawn shared kin-codex-kernel failed: {e}");
             self.shared.lock().last_error = Some(msg.clone());
@@ -2520,6 +2631,14 @@ impl CodexKernelSupervisor {
         if let Some(ce) = identity.client_environment {
             cfg_map.insert("client_environment".into(), ce);
         }
+        cfg_map.insert(
+            "ws_limits".into(),
+            default_codex_ws_limits_json(Some(routing)),
+        );
+        cfg_map.insert(
+            "ingress_limits".into(),
+            default_codex_ingress_limits_json(Some(routing)),
+        );
         cfg_map.insert("test_endpoints".into(), json!(test_endpoints));
         let cfg_doc = Value::Object(cfg_map);
         let cfg_bytes = serde_json::to_vec_pretty(&cfg_doc)
@@ -2548,8 +2667,8 @@ impl CodexKernelSupervisor {
             .stderr(stderr_cfg)
             .process_group(0);
 
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_retrying_etxtbsy(&mut cmd)
+            .await
             .map_err(|e| format!("spawn per-slot kin-codex-kernel for {vm_id} failed: {e}"))?;
         let pid = child.id();
         self.stats.per_slot_starts.fetch_add(1, Ordering::Relaxed);
@@ -2719,7 +2838,7 @@ impl CodexKernelSupervisor {
             .stderr(Stdio::null())
             .process_group(0);
 
-        let Ok(mut child) = cmd.spawn() else {
+        let Ok(mut child) = spawn_retrying_etxtbsy(&mut cmd).await else {
             let _ = fs::remove_dir_all(&tmp_dir);
             return CodexProbeResult {
                 ok: false,
@@ -3923,6 +4042,79 @@ finally:
         .unwrap()
     }
 
+    /// Package import (`writeCodexPackageCredential`): shared mode hands the credential to the
+    /// kernel, which writes the file; per-slot mode leaves the write to the commit.
+    #[tokio::test]
+    async fn package_import_credential_goes_through_the_shared_kernel() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+        let root_guard = short_test_root("pkg");
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+        let routing = json!({});
+        let vm = json!({"id": "vm-pkg-01", "enabled": true, "proxy": {"url": "socks5h://127.0.0.1:1080"}});
+
+        let mut per_slot = CodexKernelSupervisor::new(root.clone());
+        per_slot.mode = CodexKernelMode::PerSlot;
+        assert!(
+            !per_slot
+                .import_package_credential(&vm, &routing, &test_credential("at-pkg"))
+                .await
+                .unwrap(),
+            "per-slot mode: the commit writes the file"
+        );
+        let cred_path = per_slot.per_slot_paths("vm-pkg-01").cred_path;
+        assert!(!cred_path.exists(), "per-slot mode does not touch the file");
+
+        // Shared mode without a kernel binary (`bin_missing`): Node's per-slot fallback.
+        let mut no_bin = CodexKernelSupervisor::new(root.clone());
+        no_bin.mode = CodexKernelMode::Shared;
+        no_bin.bin_override = Some(root.join("missing").join(CODEX_KERNEL_BIN));
+        assert!(
+            !no_bin
+                .import_package_credential(&vm, &routing, &test_credential("at-pkg"))
+                .await
+                .unwrap(),
+            "bin_missing: the commit writes the file"
+        );
+
+        let mut supervisor = CodexKernelSupervisor::new(root.clone());
+        supervisor.mode = CodexKernelMode::Shared;
+        supervisor.bin_override = Some(bin.clone());
+        assert!(
+            supervisor
+                .import_package_credential(&vm, &routing, &test_credential("at-pkg"))
+                .await
+                .expect("shared import"),
+            "shared mode: the kernel committed the credential"
+        );
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&cred_path).unwrap()).unwrap();
+        assert_eq!(doc["kin_credential_generation"], json!(1));
+        assert_eq!(doc["accounts"][0]["access_token"], json!("at-pkg"));
+
+        // A credential the kernel refuses is an error, never a silent direct write.
+        let mut bad = test_credential("x");
+        bad.remove("access_token");
+        let err = supervisor
+            .import_package_credential(&vm, &routing, &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        supervisor.stop_shared_codex_kernel().await;
+
+        // An ABI 2 binary whose shared kernel cannot be brought up is not Node's per-slot
+        // fallback (only `bin_missing` / `abi2_unsupported` are): an error, no direct write.
+        supervisor.shutting_down.store(true, Ordering::Relaxed);
+        let other = json!({"id": "vm-pkg-02", "enabled": true, "proxy": {"url": "socks5h://127.0.0.1:1080"}});
+        let err = supervisor
+            .import_package_credential(&other, &routing, &test_credential("at-down"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "codex_kernel_unavailable");
+        assert!(!supervisor.per_slot_paths("vm-pkg-02").cred_path.exists());
+    }
+
     /// The shared-mode account protocol against the 0.5.9 contract: unknown account is registered
     /// before the credential import, `CredentialPut` carries the CAS generation from health, the
     /// refresh carries `OperationRequest.env_generation`, and DELETE → re-PUT of the same ref
@@ -4287,6 +4479,27 @@ finally:
         assert_eq!(
             cred_doc["accounts"][0]["refresh_token"],
             json!("rt-rotated-1")
+        );
+        // The gateway reads the refreshed access token back from this file (single writer):
+        // it must be the new token whose JWT `exp` is the ack's `expires_at`.
+        let access = cred_doc["accounts"][0]["access_token"].as_str().unwrap();
+        let claims: Value = {
+            use base64::Engine as _;
+            let payload = access
+                .split('.')
+                .nth(1)
+                .expect("refreshed access token is a JWT");
+            serde_json::from_slice(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(payload)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            claims.get("exp").and_then(Value::as_u64).map(|s| s * 1000),
+            refreshed.expires_at,
+            "read-back access token is not the refreshed one"
         );
         eprintln!(
             "[e2e] refresh_shared_account ok credential_generation={} expires_at={:?}",
@@ -4993,5 +5206,33 @@ finally:
             .stop_per_slot_codex_kernel("vm-prof-01")
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
+        let cfg = build_shared_kernel_config_doc(Path::new("/tmp/codex.sock"), "tok-1", None);
+        assert_eq!(cfg["ws_limits"]["fallback_after_ms"], 800);
+        assert_eq!(cfg["ws_limits"]["proxy_retries_per_second"], 8);
+        assert_eq!(cfg["ws_limits"]["read_idle_ms"], 300_000);
+        assert_eq!(cfg["ws_limits"]["max_age_ms"], 3_300_000);
+        assert_eq!(cfg["ws_limits"]["idle_ttl_ms"], 240_000);
+        assert_eq!(cfg["ingress_limits"]["requests"], 128);
+        assert_eq!(cfg["ingress_limits"]["body_mib"], 256);
+        assert_eq!(cfg["ingress_limits"]["images"], 4);
+
+        let routing = json!({
+            "codex": {
+                "ws_limits": {"fallback_after_ms": 650, "proxy_retries_per_second": 12},
+                "ingress_limits": {"requests": 256, "images": 8}
+            }
+        });
+        let ws = default_codex_ws_limits_json(Some(&routing));
+        assert_eq!(ws["fallback_after_ms"], 650);
+        assert_eq!(ws["proxy_retries_per_second"], 12);
+        assert_eq!(ws["idle_ttl_ms"], 240_000);
+        let ing = default_codex_ingress_limits_json(Some(&routing));
+        assert_eq!(ing["requests"], 256);
+        assert_eq!(ing["body_mib"], 256);
+        assert_eq!(ing["images"], 8);
     }
 }
