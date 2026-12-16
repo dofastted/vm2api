@@ -4,6 +4,7 @@ use crate::crag_uds::CragUdsClient;
 use crate::craggemini_client::CragGeminiClient;
 use crate::google_ai_plan::GoogleAiPlanClient;
 use crate::pricing::PriceCatalog;
+use crate::quota_headers::{CodexRuntimePersistEvent, extract_codex_runtime_persist_event};
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -274,6 +275,30 @@ impl FailoverConfig {
     }
 }
 
+/// Non-blocking callback receiving parsed Codex response runtime snapshots for async PG write-behind.
+pub type CodexRuntimePersistHook = Arc<dyn Fn(CodexRuntimePersistEvent) + Send + Sync>;
+
+/// Outcome of an in-request ABI 1 per-slot Codex OAuth 401 refresh attempt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CodexAccessRefreshOutcome {
+    /// Access token rotated and persisted to `vms/<id>/codex-credentials.json`; replay once on same slot.
+    Rotated,
+    /// OAuth token endpoint reported explicit revocation/dead grant; park slot and fail over.
+    GrantDead { reason: CompactString },
+    /// Refresh skipped (e.g. shared kernel mode, missing RT, or transient network failure).
+    Skipped { reason: CompactString },
+}
+
+/// Async singleflight-coalesced hook refreshing a per-slot Codex VM's OAuth access token on 401 `token_expired`.
+pub type CodexPerSlotRefreshHook = Arc<
+    dyn Fn(
+            String,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = CodexAccessRefreshOutcome> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct FailoverRunner {
     engine: Arc<SchedulerEngine>,
     auth_store: Arc<dyn AuthStore>,
@@ -298,6 +323,8 @@ pub struct FailoverRunner {
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
+    codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
+    codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
     config: FailoverConfig,
 }
 
@@ -378,6 +405,8 @@ impl FailoverRunner {
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
+            codex_runtime_persist_hook: None,
+            codex_per_slot_refresh_hook: None,
             config,
         }
     }
@@ -398,6 +427,55 @@ impl FailoverRunner {
     ) -> Self {
         self.google_ai_plan_client = Some(google_ai_plan_client);
         self
+    }
+
+    pub fn with_codex_runtime_persist_hook(mut self, hook: CodexRuntimePersistHook) -> Self {
+        self.codex_runtime_persist_hook = Some(hook);
+        self
+    }
+
+    pub fn with_codex_per_slot_refresh_hook(mut self, hook: CodexPerSlotRefreshHook) -> Self {
+        self.codex_per_slot_refresh_hook = Some(hook);
+        self
+    }
+
+    /// Emit parsed Codex runtime telemetry (`x-codex-*` windows/credits/park) to the non-blocking
+    /// PG `codex_slot_runtime` write-behind channel (`P1-1`).
+    pub fn record_codex_runtime_response(
+        &self,
+        vm_id: &str,
+        status: StatusCode,
+        headers: &HeaderMap,
+        body_snippet: Option<&str>,
+    ) {
+        let Some(ref hook) = self.codex_runtime_persist_hook else {
+            return;
+        };
+        let now_ms = self.engine.now_ms();
+        if let Some(ev) =
+            extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
+        {
+            hook(ev);
+        }
+    }
+
+    /// Attempt in-request OAuth access token rotation for ABI 1 (`per-slot`) Codex VMs ONLY (`P0-15`).
+    /// Never runs for ABI 2 shared kernel targets so the shared kernel remains the sole credential writer.
+    pub async fn refresh_codex_per_slot_if_eligible(
+        &self,
+        vm: &gateway_store::VmRuntimeRecord,
+    ) -> CodexAccessRefreshOutcome {
+        if self.codex_client.is_shared_target(vm) {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("shared_kernel_single_writer"),
+            };
+        }
+        let Some(ref hook) = self.codex_per_slot_refresh_hook else {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("no_refresh_hook"),
+            };
+        };
+        hook(vm.vm_id.to_string()).await
     }
 
     pub fn codex_client(&self) -> &Arc<CodexUdsClient> {

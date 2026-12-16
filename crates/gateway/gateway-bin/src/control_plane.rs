@@ -277,6 +277,12 @@ impl ControlPlaneRuntime {
             cache: Arc::clone(vm2_store.cache()),
             resync_wake: wired.topology_resync_wake(),
         });
+        {
+            let trigger_for_codex_runtime = Arc::clone(&trigger);
+            wired.attach_codex_runtime_topology_trigger(Arc::new(move |tables: &[&str]| {
+                trigger_for_codex_runtime.trigger(tables);
+            }));
+        }
         let trigger_for_slots = Arc::clone(&trigger);
         // Slot / routing / tier events: only the scheduler revision moves (slot-record writes
         // already route `vms` through the PG mirror's write hook).

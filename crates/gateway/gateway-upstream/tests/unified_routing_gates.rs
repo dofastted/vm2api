@@ -192,6 +192,9 @@ fn build_runner_with_log_sink(
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
                 BackendNodeConfig {
                     node_key: CompactString::const_new("gemini_env:genv-1"),
@@ -217,6 +220,9 @@ fn build_runner_with_log_sink(
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 },
             ],
             pools: vec![
@@ -988,6 +994,9 @@ mod pre_first_frame_failure_exits {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         }
     }
 
@@ -1328,6 +1337,9 @@ mod pre_first_frame_failure_exits {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let make_claude_member = |id: &str, order: i32| PoolMemberConfig {
             node_key: CompactString::from(format!("claude_vm:{id}")),
@@ -1986,6 +1998,9 @@ mod pre_first_frame_failure_exits {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let make_claude_member = |id: &str, order: i32| PoolMemberConfig {
             node_key: CompactString::from(format!("claude_vm:{id}")),
@@ -2279,6 +2294,9 @@ mod pre_first_frame_failure_exits {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),
@@ -2526,6 +2544,9 @@ mod pre_first_frame_failure_exits {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let mk_member = |id: &str, order: i32| PoolMemberConfig {
             node_key: CompactString::from(format!("claude_vm:{id}")),
@@ -2805,6 +2826,9 @@ mod pre_first_frame_failure_exits {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),
@@ -3148,6 +3172,9 @@ mod pre_first_frame_failure_exits {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),
@@ -3454,6 +3481,9 @@ mod pre_first_frame_failure_exits {
                     model_allowlist: vec![],
                     active_hours_window: None,
                     account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
                 }],
                 pools: vec![PoolConfig {
                     id: CompactString::const_new("__virtual_claude__"),

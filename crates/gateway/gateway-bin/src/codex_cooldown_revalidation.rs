@@ -177,6 +177,7 @@ pub fn normalize_quota_cooldown_revalidation_config(
 pub struct QuotaSample {
     pub snapshot: Option<Value>,
     pub quota: Option<Value>,
+    pub credits: Option<Value>,
     pub updated_at_ms: Option<i64>,
 }
 
@@ -218,6 +219,11 @@ pub fn extract_quota_sample(result: &Value) -> Result<QuotaSample, String> {
         .or_else(|| data.and_then(|d| d.get("quota")))
         .filter(|v| v.is_object())
         .cloned();
+    let credits = obj
+        .get("credits")
+        .or_else(|| data.and_then(|d| d.get("credits")))
+        .filter(|v| v.is_object())
+        .cloned();
     let updated_at_ms = to_ms(
         snapshot
             .as_ref()
@@ -228,14 +234,47 @@ pub fn extract_quota_sample(result: &Value) -> Result<QuotaSample, String> {
     Ok(QuotaSample {
         snapshot,
         quota,
+        credits,
         updated_at_ms,
     })
 }
 
-/// 1:1 port of `evaluateQuotaCooldownSample`.
+fn sample_has_spendable_credits(sample: &QuotaSample, now_ms: i64) -> bool {
+    let Some(credits) = sample.credits.as_ref().and_then(Value::as_object) else {
+        return false;
+    };
+    let has_credits = as_bool(
+        credits
+            .get("has_credits")
+            .or_else(|| credits.get("hasCredits")),
+        false,
+    );
+    let unlimited = as_bool(credits.get("unlimited"), false);
+    if !unlimited && !has_credits {
+        return false;
+    }
+    let fetched_at_ms = to_ms(credits.get("fetched_at")).or(sample.updated_at_ms);
+    let Some(fetched_at_ms) = fetched_at_ms else {
+        return false;
+    };
+    let ttl_ms = scheduler_proto::CODEX_CREDITS_TTL_MS as i64;
+    now_ms.saturating_sub(fetched_at_ms) <= ttl_ms
+}
+
+/// 1:1 port of `evaluateQuotaCooldownSample`, plus fresh spendable Codex credits early-clear.
 pub fn evaluate_quota_cooldown_sample(
     sample: &QuotaSample,
     penalty_since_ms: Option<i64>,
+) -> QuotaCooldownDecision {
+    let now_ms = sample.updated_at_ms.unwrap_or_else(CpRoutesState::now_ms);
+    evaluate_quota_cooldown_sample_at(sample, penalty_since_ms, now_ms)
+}
+
+/// Clock-injectable variant of [`evaluate_quota_cooldown_sample`] for TTL-aware credits checks.
+pub fn evaluate_quota_cooldown_sample_at(
+    sample: &QuotaSample,
+    penalty_since_ms: Option<i64>,
+    now_ms: i64,
 ) -> QuotaCooldownDecision {
     let Some(snapshot) = sample.snapshot.as_ref().and_then(Value::as_object) else {
         return QuotaCooldownDecision {
@@ -264,6 +303,12 @@ pub fn evaluate_quota_cooldown_sample(
                 reason: "sample_stale".to_owned(),
             };
         }
+    }
+    if sample_has_spendable_credits(sample, now_ms) {
+        return QuotaCooldownDecision {
+            clear: true,
+            reason: "credits_spendable".to_owned(),
+        };
     }
     if primary >= 100.0 || secondary >= 100.0 {
         return QuotaCooldownDecision {
@@ -621,7 +666,11 @@ impl CodexCooldownRevalidator {
 
             let sample_res = extract_quota_sample(&probe_result);
             let decision = match &sample_res {
-                Ok(sample) => evaluate_quota_cooldown_sample(sample, Some(cand.first_seen_ms)),
+                Ok(sample) => evaluate_quota_cooldown_sample_at(
+                    sample,
+                    Some(cand.first_seen_ms),
+                    CpRoutesState::now_ms(),
+                ),
                 Err(reason) => QuotaCooldownDecision {
                     clear: false,
                     reason: reason.clone(),
@@ -750,5 +799,83 @@ impl CodexCooldownRevalidator {
         obj.insert("event".into(), json!("quota_cooldown_revalidation"));
         let line = serde_json::Value::Object(obj);
         info!("[quota-cooldown-revalidation] {line}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn revalidation_clears_quota_cooldown_on_fresh_spendable_credits_even_at_100_pct() {
+        let now = 1_700_000_000_000i64;
+        let penalty_since = now - 120_000;
+        let exhausted_snap = json!({
+            "primary_used_percent": 100.0,
+            "secondary_used_percent": 100.0,
+        });
+
+        let fresh_credits_sample = QuotaSample {
+            snapshot: Some(exhausted_snap.clone()),
+            quota: None,
+            updated_at_ms: Some(now - 5_000),
+            credits: Some(json!({
+                "has_credits": true,
+                "unlimited": false,
+                "balance": "8.25",
+                "fetched_at": now - 30_000
+            })),
+        };
+        let eval_fresh =
+            evaluate_quota_cooldown_sample_at(&fresh_credits_sample, Some(penalty_since), now);
+        assert!(eval_fresh.clear);
+        assert_eq!(eval_fresh.reason, "credits_spendable");
+
+        let unlimited_sample = QuotaSample {
+            snapshot: Some(exhausted_snap.clone()),
+            quota: None,
+            updated_at_ms: Some(now - 5_000),
+            credits: Some(json!({
+                "has_credits": false,
+                "unlimited": true,
+                "fetched_at": now - 10_000
+            })),
+        };
+        let eval_unlim =
+            evaluate_quota_cooldown_sample_at(&unlimited_sample, Some(penalty_since), now);
+        assert!(eval_unlim.clear);
+        assert_eq!(eval_unlim.reason, "credits_spendable");
+
+        // Expired credits (> 10m TTL) must NOT clear a 100%-exhausted slot.
+        let expired_credits_sample = QuotaSample {
+            snapshot: Some(exhausted_snap.clone()),
+            quota: None,
+            updated_at_ms: Some(now - 5_000),
+            credits: Some(json!({
+                "has_credits": true,
+                "unlimited": false,
+                "fetched_at": now - 11 * 60 * 1000
+            })),
+        };
+        let eval_expired =
+            evaluate_quota_cooldown_sample_at(&expired_credits_sample, Some(penalty_since), now);
+        assert!(!eval_expired.clear);
+        assert_eq!(eval_expired.reason, "window_full");
+
+        // Stale sample predating the penalty must never clear even with credits.
+        let stale_sample = QuotaSample {
+            snapshot: Some(exhausted_snap),
+            quota: None,
+            updated_at_ms: Some(penalty_since - 1_000),
+            credits: Some(json!({
+                "has_credits": true,
+                "unlimited": true,
+                "fetched_at": now - 1_000
+            })),
+        };
+        let eval_stale = evaluate_quota_cooldown_sample_at(&stale_sample, Some(penalty_since), now);
+        assert!(!eval_stale.clear);
+        assert_eq!(eval_stale.reason, "sample_stale");
     }
 }

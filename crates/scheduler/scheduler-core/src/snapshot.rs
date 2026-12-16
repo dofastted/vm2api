@@ -607,6 +607,9 @@ mod tests {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
         let codex_node = BackendNodeConfig {
             node_key: CompactString::const_new("codex_vm:cx-1"),
@@ -632,6 +635,9 @@ mod tests {
             model_allowlist: vec![],
             active_hours_window: None,
             account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
         };
 
         // Pool mask On + member override None -> On.

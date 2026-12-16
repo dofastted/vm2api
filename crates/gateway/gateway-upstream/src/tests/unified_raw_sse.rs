@@ -46,6 +46,9 @@ fn raw_sse_runner(
                 model_allowlist: vec![],
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),

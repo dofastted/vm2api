@@ -834,6 +834,81 @@ pub fn codex_plan_tier(vm: &Value) -> Value {
     .unwrap_or(Value::Null)
 }
 
+/// Matches `CODEX_CREDITS_TTL_MS` (`legacy/node/src/lib/protocol/codex-usage.mjs:112`).
+pub const CODEX_CREDITS_TTL_MS: f64 = 10.0 * 60_000.0;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CodexCreditsStatus {
+    pub has_spendable_credits: bool,
+    pub expires_at_ms: Option<u64>,
+    pub balance: Option<String>,
+}
+
+fn credit_flag(v: Js<'_>) -> Option<bool> {
+    match v? {
+        Value::Bool(b) => Some(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Some(true),
+            "false" | "0" => Some(false),
+            _ => None,
+        },
+        Value::Number(x) => match x.as_f64() {
+            Some(1.0) => Some(true),
+            Some(0.0) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn credit_balance_str(v: Js<'_>) -> Option<String> {
+    match v? {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Number(x) => x
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| to_js_string(Some(&n(f)))),
+        _ => None,
+    }
+}
+
+/// Extract spendable Codex credits status from `vm.codex.credits` or `vm.codex_credits`,
+/// mirroring `hasSpendableCodexCredits(vm, now)` (`codex-usage.mjs:164-169`).
+pub fn extract_codex_credits_status(vm: &Value, now: f64) -> Option<CodexCreditsStatus> {
+    let v = Some(vm);
+    let credits = crate::js::or(path(v, &["codex", "credits"]), prop(v, "codex_credits"))
+        .filter(|c| object_like(Some(*c)))?;
+    let has_credits = credit_flag(coalesce(&[
+        prop(Some(credits), "has_credits"),
+        prop(Some(credits), "hasCredits"),
+    ]))
+    .unwrap_or(false);
+    let unlimited = credit_flag(prop(Some(credits), "unlimited")).unwrap_or(false);
+    let balance = credit_balance_str(prop(Some(credits), "balance"));
+    let fetched_at_ms = prop(Some(credits), "fetched_at").and_then(|f| match f {
+        Value::Number(x) => x.as_f64().filter(|v| v.is_finite() && *v > 0.0),
+        Value::String(s) if !s.trim().is_empty() => date_parse(s).filter(|v| v.is_finite()),
+        _ => None,
+    });
+    let (has_spendable_credits, expires_at_ms) = match fetched_at_ms {
+        Some(fetched) => {
+            let exp = (fetched + CODEX_CREDITS_TTL_MS).floor().max(0.0) as u64;
+            let fresh = now - fetched <= CODEX_CREDITS_TTL_MS;
+            let spendable = fresh && (unlimited || has_credits);
+            (spendable, spendable.then_some(exp))
+        }
+        None => (false, None),
+    };
+    Some(CodexCreditsStatus {
+        has_spendable_credits,
+        expires_at_ms,
+        balance,
+    })
+}
+
 /// `vmOwnerId(vm) || PLATFORM_OWNER_SENTINEL` (admin/resource-owner.mjs:90).
 fn owner_of(vm: &Value) -> String {
     let raw = prop(Some(vm), "owner_user_id");
@@ -1043,6 +1118,18 @@ pub fn build_codex_node(
     if let Some(q) = vm2_sched_helpers::panel::slots::summary::codex_window_override(vm) {
         node.insert("quota_override".into(), q);
     }
+    if let Some(credits) = extract_codex_credits_status(vm, ctx.now) {
+        node.insert(
+            "has_spendable_credits".into(),
+            json!(credits.has_spendable_credits),
+        );
+        if let Some(exp) = credits.expires_at_ms {
+            node.insert("codex_credits_expires_at_ms".into(), json!(exp));
+        }
+        if let Some(bal) = credits.balance {
+            node.insert("codex_credits_balance".into(), json!(bal));
+        }
+    }
     if !allowlist.is_empty() {
         node.insert("model_allowlist".into(), json!(allowlist));
     }
@@ -1235,6 +1322,23 @@ pub fn codex_telemetry_update(
             m.insert("quota_util_7d_pct".into(), n(u7));
         }
     }
+    if let Some(credits) = extract_codex_credits_status(vm, now) {
+        m.insert(
+            "has_spendable_credits".into(),
+            json!(credits.has_spendable_credits),
+        );
+        m.insert(
+            "codex_credits_expires_at_ms".into(),
+            credits
+                .expires_at_ms
+                .map(|e| json!(e))
+                .unwrap_or(Value::Null),
+        );
+        m.insert(
+            "codex_credits_balance".into(),
+            credits.balance.map(|b| json!(b)).unwrap_or(Value::Null),
+        );
+    }
     m.insert(
         "quota_override".into(),
         vm2_sched_helpers::panel::slots::summary::codex_window_override(vm).unwrap_or(Value::Null),
@@ -1251,4 +1355,75 @@ pub fn codex_telemetry_update(
         m.insert("runtime_capabilities".into(), c);
     }
     Some(Value::Object(m))
+}
+
+#[cfg(test)]
+mod codex_credits_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_codex_credits_status_enforces_ttl_and_omits_when_absent() {
+        let now = 1_700_000_000_000.0f64;
+
+        // Absent -> None (preserves byte-identical serialization for legacy fixtures).
+        assert!(extract_codex_credits_status(&json!({ "id": "vm-0", "codex": {} }), now).is_none());
+
+        // Fresh has_credits = true within 10m TTL.
+        let fresh = extract_codex_credits_status(
+            &json!({
+                "id": "vm-1",
+                "codex": {
+                    "credits": {
+                        "has_credits": true,
+                        "unlimited": false,
+                        "balance": "12.50",
+                        "fetched_at": now - 60_000.0
+                    }
+                }
+            }),
+            now,
+        )
+        .expect("fresh credits");
+        assert!(fresh.has_spendable_credits);
+        assert_eq!(
+            fresh.expires_at_ms,
+            Some((now - 60_000.0 + CODEX_CREDITS_TTL_MS) as u64)
+        );
+        assert_eq!(fresh.balance.as_deref(), Some("12.50"));
+
+        // Unlimited = true with has_credits = false -> spendable.
+        let unlim = extract_codex_credits_status(
+            &json!({
+                "id": "vm-2",
+                "codex": {
+                    "credits": {
+                        "has_credits": false,
+                        "unlimited": true,
+                        "fetched_at": now - 5_000.0
+                    }
+                }
+            }),
+            now,
+        )
+        .expect("unlimited credits");
+        assert!(unlim.has_spendable_credits);
+
+        // Stale fetched_at (> 10m TTL) -> not spendable.
+        let stale = extract_codex_credits_status(
+            &json!({
+                "id": "vm-3",
+                "codex": {
+                    "credits": {
+                        "has_credits": true,
+                        "unlimited": false,
+                        "fetched_at": now - CODEX_CREDITS_TTL_MS - 1_000.0
+                    }
+                }
+            }),
+            now,
+        )
+        .expect("stale credits");
+        assert!(!stale.has_spendable_credits);
+    }
 }

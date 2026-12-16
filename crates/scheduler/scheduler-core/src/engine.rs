@@ -4992,6 +4992,7 @@ impl SchedulerEngine {
                             &st.snapshot_metrics_at(cap, now),
                             &snap.raw.codex_quota,
                             continuing_own_session,
+                            now,
                         )
                         || (st.node_cooldown_until_ms > now
                             && st.node_cooldown_reason.as_deref() == Some("auth_error"))
@@ -7982,6 +7983,9 @@ mod tests {
                 model_allowlist: Vec::new(),
                 active_hours_window: None,
                 account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
             }],
             ..Default::default()
         };

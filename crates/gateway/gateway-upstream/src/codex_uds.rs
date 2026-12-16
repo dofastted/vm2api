@@ -1366,6 +1366,12 @@ impl CodexUdsClient {
         (sock_path, token)
     }
 
+    /// Returns `true` when this Codex VM routes through the ABI 2 shared kernel daemon
+    /// (sole credential writer — host-side OAuth refresh MUST NOT run on this target).
+    pub fn is_shared_target(&self, vm: &VmRuntimeRecord) -> bool {
+        self.resolve_codex_target(vm).is_shared
+    }
+
     fn resolve_codex_target(&self, vm: &VmRuntimeRecord) -> ResolvedCodexTarget {
         let per_slot_token = self.resolve_per_slot_token(vm);
         let fallback_sock = || {
