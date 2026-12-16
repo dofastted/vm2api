@@ -154,6 +154,7 @@ pub struct SupervisorHooks {
     pub project_root: PathBuf,
     pub license: Arc<FsLicense>,
     pub kvm: OnceLock<Arc<vm2_crag::kvm::KvmProjection>>,
+    pub node_kvm: OnceLock<Arc<vm2_hostports::node_boot::NodeKvmLicensePublisher>>,
     /// Node slots: push `run/` to the node before the kernel restarts (`host.syncRun`).
     pub node_sync: OnceLock<NodeSync>,
 }
@@ -184,6 +185,14 @@ impl KernelHooks for SupervisorHooks {
         vm: &'a Value,
     ) -> vm2_hostports::BoxFut<'a, Result<bool, (String, String, bool)>> {
         Box::pin(async move {
+            if vm2_hostports::host::node_id(vm).is_some() {
+                if let Some(node_kvm) = self.node_kvm.get() {
+                    return node_kvm
+                        .publish(vm, true)
+                        .await
+                        .map_err(|e| (e.code, e.message, e.retryable.unwrap_or(false)));
+                }
+            }
             let Some(kvm) = self.kvm.get() else {
                 return Err((
                     "crag_kvm_projection_unavailable".into(),
@@ -423,8 +432,13 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         host_env.clone(),
     ));
     let kin_data_dir = opt_path(env, "KIN_DATA_DIR");
-    let node_license_publishing =
-        Arc::new(vm2_hostports::node_boot::NodeLicensePublishing::default());
+    let node_kvm = Arc::new(vm2_hostports::node_boot::NodeKvmLicensePublisher {
+        project_root: root.clone(),
+        projection: kvm.clone(),
+        license: license.clone() as Arc<dyn vm2_crag::kvm::GuestFiles>,
+        guest: transport.clone() as Arc<dyn vm2_crag::kvm::GuestTransport>,
+        state: Arc::new(vm2_hostports::node_boot::NodeLicensePublishing::default()),
+    });
     let sub_host = Arc::new(vm2_kernelops::subhost::SlotSubscriptionHost {
         project_root: root.clone(),
         registry: Arc::new(vm2_kernelops::subhost::LifecycleRegistry(
@@ -446,15 +460,7 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
                 license.clone(),
             ),
         )),
-        node_kvm: Some(Arc::new(
-            vm2_hostports::node_boot::NodeKvmLicensePublisher {
-                project_root: root.clone(),
-                env: senv.clone(),
-                license: license.clone() as Arc<dyn vm2_crag::kvm::GuestFiles>,
-                guest: transport.clone() as Arc<dyn vm2_crag::kvm::GuestTransport>,
-                state: node_license_publishing.clone(),
-            },
-        )),
+        node_kvm: Some(node_kvm.clone()),
         docker: Arc::new(vm2_hostports::readiness::HostReadiness {
             docker: docker.clone(),
         }),
@@ -491,9 +497,11 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         project_root: root.clone(),
         license: license.clone(),
         kvm: OnceLock::new(),
+        node_kvm: OnceLock::new(),
         node_sync: OnceLock::new(),
     });
     let _ = hooks.kvm.set(kvm.clone());
+    let _ = hooks.node_kvm.set(node_kvm.clone());
     let supervisor = Arc::new(KernelSupervisor::new(
         root.clone(),
         senv.clone(),
@@ -729,8 +737,7 @@ pub async fn assemble(i: HostInputs<'_>) -> HostPlane {
         package: package.clone(),
         license: license.clone(),
         remote_grant: Some(remote_grant.clone() as vm2_hostports::node_boot::RemoteGrantFn),
-        guest: Some(transport.clone() as Arc<dyn vm2_crag::kvm::GuestTransport>),
-        publishing: node_license_publishing.clone(),
+        node_kvm,
         egress_bin,
         egress_go,
         pool_config: None,

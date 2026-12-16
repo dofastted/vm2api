@@ -29,5 +29,8 @@ vm2-panel.workspace = true
 vm2-slot.workspace = true
 vm2-store.workspace = true
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 //! The slot kernel supervisor (`src/lib/transport/rust-kernel-supervisor.mjs`):
-//! `restartRustKernel` / `ensureRustKernel(force)` for a local or node Docker slot and a legacy
-//! (systemd) KVM guest, `cancelRustKernelStart`, and the health wait — over the slot's own Docker
+//! `restartRustKernel` / `ensureRustKernel(force)` for local and node Docker or KVM slots,
+//! `cancelRustKernelStart`, and the health wait — over the slot's own Docker
 //! host and vm2-kernelops' kernel health client.
 //!
 //! In order (`launchRustKernel` :1309, `startKvmGuestKernel` :1079):
@@ -10,11 +10,13 @@
 //!   --gateway-worker --config /run/kin/kernel.json` with the launch env;
 //! * legacy KVM: CRAG license projection (caller), AppArmor prep (`kin-crag-apparmor`), retire,
 //!   kill, `systemctl restart kin-kernel.service`;
+//! * custom-erofs KVM: wait for the guest agent, project the license, sync slot files and wait
+//!   for any signaled crag-v2 PID to exit before accepting health;
 //! * then wait for `/health` (`runtimeReady`) or the process to die (Docker, after 1.2 s).
 //!
-//! Custom-erofs KVM guests (agent-driven kernel) are refused with `kvm_agent_kernel_unported`
-//! (DIFFERENCES H-5). Nothing here creates, recreates or removes a container.
+//! Nothing here creates, recreates or removes a container.
 
+use crate::crag::SlotAgentRpc;
 use crate::host::{DockerHosts, SlotDocker, node_id};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -22,12 +24,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 use vm2_kernelops::health::{HealthOpts, KernelExec, kernel_paths, process_up, reachable};
 use vm2_slot::env::SlotEnv;
-use vm2_slot::jscompat_local::json::JsValue;
+use vm2_slot::jscompat_local::json::{JsValue, js_string_to_number};
 use vm2_slot::json_bridge::from_serde;
 use vm2_slot::kind::ModeOpts;
+use vm2_slot::slot_agent::{
+    AgentClient, AgentReply, AgentRpc, CallOpts, sync_custom_kvm_slot_files_in,
+};
 use vm2_slot::slot_exec::{SlotExecOpts, SlotRun, cli_view, slot_exec_container};
 
 /// `RETIRE_RAN_MARKER`.
@@ -98,6 +104,10 @@ pub fn launch_failure_reason(error: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
+#[path = "kernel_tests.rs"]
+mod tests;
+
 /// `kvmBootBudget(vm, timeoutMs)`.
 pub fn kvm_boot_budget(vm: &Value, timeout_ms: u64) -> u64 {
     let accel = vm
@@ -158,17 +168,97 @@ fn fail(reason: &str, error: Option<String>) -> KernelResult {
     o
 }
 
+fn agent_failure(reply: &AgentReply, reason: &str, message: &str) -> KernelResult {
+    let error = reply.error();
+    let detail = reply.message();
+    fail(
+        if error.is_empty() { reason } else { &error },
+        Some(if detail.is_empty() {
+            message.into()
+        } else {
+            detail
+        }),
+    )
+}
+
+fn agent_status_opts() -> CallOpts {
+    CallOpts {
+        timeout_ms: Some(2500),
+        ..Default::default()
+    }
+}
+
+fn retryable_agent_status(reply: &AgentReply) -> bool {
+    matches!(
+        reply.error().as_str(),
+        "agent_unreachable" | "agent_timeout" | "agent_eof" | "agent_transport_error"
+    )
+}
+
+fn agent_pid(reply: &AgentReply, field: &str) -> f64 {
+    match reply.result().and_then(|result| result.get(field)) {
+        Some(JsValue::Number(pid)) => *pid,
+        Some(JsValue::String(pid)) => js_string_to_number(pid),
+        Some(JsValue::Bool(true)) => 1.0,
+        _ => 0.0,
+    }
+}
+
+fn valid_pid(pid: f64) -> bool {
+    pid.is_finite() && pid > 0.0 && pid.fract() == 0.0
+}
+
+async fn wait_crag_restart<R: AgentRpc>(
+    client: &AgentClient<R>,
+    old_pid: f64,
+    deadline: Instant,
+    cancelled: &AtomicBool,
+) -> Result<(), KernelResult> {
+    let exit_budget = deadline
+        .saturating_duration_since(Instant::now())
+        .clamp(Duration::from_millis(200), Duration::from_secs(5));
+    let exit_deadline = Instant::now() + exit_budget;
+    let opts = agent_status_opts();
+    while !cancelled.load(Ordering::SeqCst) {
+        let status = client.status(&opts).await;
+        if cancelled.load(Ordering::SeqCst) {
+            break;
+        }
+        if status.ok() {
+            if agent_pid(&status, "crag_pid") != old_pid {
+                return Ok(());
+            }
+        } else if !retryable_agent_status(&status) {
+            return Err(agent_failure(
+                &status,
+                "crag_restart_failed",
+                "KVM slot agent failed while waiting for crag-v2 restart",
+            ));
+        }
+        if Instant::now() >= exit_deadline {
+            return Err(fail(
+                "crag_restart_timeout",
+                Some(format!(
+                    "Timed out waiting for guest crag-v2 pid {old_pid} to exit after SIGTERM"
+                )),
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(fail("start_cancelled", None))
+}
+
 /// Hooks the supervisor needs from the rest of vm2d.
 pub trait KernelHooks: Send + Sync {
     /// `host.syncRun(vm, slotDir)` (node slots: push run/ to the node; local: no-op).
     fn sync_run<'a>(&'a self, vm: &'a Value) -> crate::BoxFut<'a, Result<(), String>>;
-    /// `publishKvmCragLicense(projectRoot, vm, { force: true })` for a legacy KVM CRAG guest:
+    /// `publishKvmCragLicense(projectRoot, vm, { force: true })` for a KVM CRAG guest:
     /// `Ok(false)` = guest not running, `Err((code, message, retryable))`.
     fn publish_kvm_license<'a>(
         &'a self,
         vm: &'a Value,
     ) -> crate::BoxFut<'a, Result<bool, (String, String, bool)>>;
-    /// `clearKvmCragSubscription(projectRoot, vm)` for a legacy non-CRAG local KVM guest.
+    /// `clearKvmCragSubscription(projectRoot, vm)` for a non-CRAG local KVM guest.
     fn clear_kvm_subscription<'a>(
         &'a self,
         vm: &'a Value,
@@ -576,13 +666,26 @@ impl KernelSupervisor {
         };
         let kvm = vm2_slot::kind::is_kvm_runtime(&js);
         if kvm {
-            if vm2_slot::kind::is_custom_kvm_mode(&js, &ModeOpts::default(), &self.env) {
-                return fail(
-                    "kvm_agent_kernel_unported",
-                    Some("custom-erofs guest kernel start is not ported (DIFFERENCES H-5)".into()),
-                );
-            }
             let crag = licensed.get("license").is_some_and(|l| !l.is_null());
+            if vm2_slot::kind::is_custom_kvm_mode(&js, &ModeOpts::default(), &self.env) {
+                if cancelled.load(Ordering::SeqCst) {
+                    return fail("start_cancelled", None);
+                }
+                let rpc = match SlotAgentRpc::for_vm(&self.project_root, &docker, vm) {
+                    Ok(rpc) => rpc,
+                    Err((reason, msg)) => return fail(reason, Some(msg.into())),
+                };
+                return self
+                    .launch_custom_kvm(
+                        &docker,
+                        vm,
+                        o,
+                        crag,
+                        cancelled,
+                        &AgentClient::new(rpc, None),
+                    )
+                    .await;
+            }
             return self.launch_kvm(&docker, vm, o, crag, cancelled).await;
         }
         // `restartAdmittedRustKernel` (:627): kill the old dataplane, drop a host-owned socket
@@ -702,7 +805,7 @@ impl KernelSupervisor {
     }
 
     /// `started.reconcile = await reconcileCliHopRuntime(exec)` after a healthy start: reap
-    /// zombies in the container (`kill -CHLD 1`, not on custom-erofs KVM); the node-slot
+    /// zombies in the container (`kill -CHLD 1`, skipped on local custom-erofs KVM); the node-slot
     /// onboarding flags and the `paused` → schedulable fix are the hooks'.
     async fn with_reconcile(
         &self,
@@ -742,6 +845,154 @@ impl KernelSupervisor {
         started
     }
 
+    async fn launch_custom_kvm<R: AgentRpc>(
+        &self,
+        docker: &SlotDocker,
+        vm: &Value,
+        opts: &LaunchOpts,
+        crag: bool,
+        cancelled: &AtomicBool,
+        client: &AgentClient<R>,
+    ) -> KernelResult {
+        let budget = kvm_boot_budget(vm, opts.timeout_ms);
+        let deadline = Instant::now() + Duration::from_millis(budget);
+        let status_opts = agent_status_opts();
+        let ready = loop {
+            if cancelled.load(Ordering::SeqCst) {
+                return fail("start_cancelled", None);
+            }
+            let status = client.status(&status_opts).await;
+            if cancelled.load(Ordering::SeqCst) {
+                return fail("start_cancelled", None);
+            }
+            if status.ok() {
+                break status;
+            }
+            if !retryable_agent_status(&status) || Instant::now() >= deadline {
+                return agent_failure(
+                    &status,
+                    "agent_unreachable",
+                    "KVM slot agent did not become ready",
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        };
+
+        if crag {
+            if let Err(result) = self.publish_boot_license(vm, deadline, cancelled).await {
+                return result;
+            }
+        } else if let Err((code, msg)) = self.hooks.clear_kvm_subscription(vm).await {
+            let reason = if code.is_empty() {
+                "crag_subscription_projection_failed"
+            } else {
+                &code
+            };
+            return fail(reason, Some(msg));
+        }
+        if cancelled.load(Ordering::SeqCst) {
+            return fail("start_cancelled", None);
+        }
+
+        let exec = self.exec_of(vm);
+        let paths = kernel_paths(&exec);
+        let (Some(home_dir), Some(run_dir)) = (exec.home_dir(), paths.run_dir) else {
+            return fail(
+                "kernel_config_missing",
+                Some("Required host kernel.json is missing or empty".into()),
+            );
+        };
+        let slot_dir = self.project_root.join("vms").join(vm_id(vm));
+        let synced = sync_custom_kvm_slot_files_in(
+            client,
+            &slot_dir,
+            &home_dir,
+            &run_dir,
+            None,
+            &["kernel_config"],
+            None,
+        )
+        .await;
+        if cancelled.load(Ordering::SeqCst) {
+            return fail("start_cancelled", None);
+        }
+        if !synced.ok {
+            let mut out = fail(
+                synced.error.as_deref().unwrap_or("kvm_agent_sync_failed"),
+                Some(
+                    synced
+                        .message
+                        .unwrap_or_else(|| "Failed to sync custom-erofs KVM slot files".into()),
+                ),
+            );
+            out["synced"] = json!(synced.synced);
+            return out;
+        }
+
+        let crag_running = ready.result().and_then(|result| result.get("crag_running"))
+            == Some(&JsValue::Bool(true))
+            || agent_pid(&ready, "crag_pid") > 0.0;
+        if opts.force || crag_running {
+            let restarted = client.restart_crag(&CallOpts::default()).await;
+            if cancelled.load(Ordering::SeqCst) {
+                return fail("start_cancelled", None);
+            }
+            if !restarted.ok() {
+                return agent_failure(
+                    &restarted,
+                    "crag_restart_failed",
+                    "Failed to signal guest crag-v2 restart",
+                );
+            }
+            let old_pid = agent_pid(&restarted, "pid");
+            let signaled = restarted.result().and_then(|result| result.get("signaled"))
+                == Some(&JsValue::Bool(true));
+            if signaled && valid_pid(old_pid) {
+                if let Err(result) = wait_crag_restart(client, old_pid, deadline, cancelled).await {
+                    return result;
+                }
+            }
+        }
+        let started = self
+            .wait_health(vm, budget, opts.allow_missing_credential, cancelled, None)
+            .await;
+        if cancelled.load(Ordering::SeqCst) {
+            return fail("start_cancelled", None);
+        }
+        self.with_reconcile(docker, vm, started).await
+    }
+
+    async fn publish_boot_license(
+        &self,
+        vm: &Value,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> Result<(), KernelResult> {
+        while !cancelled.load(Ordering::SeqCst) {
+            match self.hooks.publish_kvm_license(vm).await {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    return Err(fail(
+                        "crag_guest_license_sync_failed",
+                        Some("CRAG guest is not running".into()),
+                    ));
+                }
+                Err((code, msg, retryable)) => {
+                    if !retryable || Instant::now() >= deadline {
+                        let reason = if code.is_empty() {
+                            "crag_guest_license_sync_failed"
+                        } else {
+                            &code
+                        };
+                        return Err(fail(reason, Some(msg)));
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+        Err(fail("start_cancelled", None))
+    }
+
     async fn launch_kvm(
         &self,
         docker: &SlotDocker,
@@ -754,25 +1005,8 @@ impl KernelSupervisor {
         let budget = kvm_boot_budget(vm, timeout_ms);
         if crag {
             let deadline = Instant::now() + Duration::from_millis(budget);
-            loop {
-                if cancelled.load(Ordering::SeqCst) {
-                    return fail("start_cancelled", None);
-                }
-                match self.hooks.publish_kvm_license(vm).await {
-                    Ok(true) => break,
-                    Ok(false) => {
-                        return fail(
-                            "crag_guest_license_sync_failed",
-                            Some("CRAG guest is not running".into()),
-                        );
-                    }
-                    Err((code, msg, retryable)) => {
-                        if !retryable || Instant::now() >= deadline {
-                            return fail(&code, Some(msg));
-                        }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
-                    }
-                }
+            if let Err(result) = self.publish_boot_license(vm, deadline, cancelled).await {
+                return result;
             }
         }
         // :1130 a legacy non-CRAG guest that is still booting is given its whole budget first.
