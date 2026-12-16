@@ -598,7 +598,85 @@ pub async fn refresh_codex_access_token(
     })
 }
 
-pub fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
+/// Refresh a Codex slot's access token after an upstream 401 and return the new tokens.
+///
+/// ABI 2 shared mode: the host kernel is the single writer of `codex-credentials.json`
+/// (`isSharedCodexSingleWriter`, vm-test-chat.mjs:260): `ops/refresh` runs on the kernel and the
+/// tokens it committed are read back. There is no local refresh and no fallback to one — a
+/// kernel that cannot serve the slot fails the refresh, so the gateway never races the kernel
+/// for the refresh token. Per-slot mode refreshes at the token endpoint and persists the result.
+pub async fn refresh_codex_slot_tokens(
+    cp: &CpRoutesState,
+    vm_id: &str,
+    vm: &Value,
+    refresh_token: &str,
+    proxy_url: Option<&str>,
+    user_agent: Option<&str>,
+) -> Result<RefreshOutcome, (String, u16)> {
+    if cp.codex_supervisor.mode() == CodexKernelMode::Shared {
+        let routing_cur = cp.routing.current();
+        let ack = cp
+            .codex_supervisor
+            .refresh_shared_account(vm, &routing_cur)
+            .await
+            .map_err(|e| {
+                tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel refresh failed");
+                shared_refresh_error(&e)
+            })?;
+        let outcome = shared_refresh_outcome(&cp.project_root, vm_id, ack.expires_at)?;
+        mirror_refreshed_codex_metadata(cp, vm_id, &outcome);
+        return Ok(outcome);
+    }
+    let outcome = refresh_codex_access_token(cp, refresh_token, proxy_url, user_agent).await?;
+    persist_refreshed_codex_tokens(cp, vm_id, &outcome);
+    Ok(outcome)
+}
+
+/// The tokens the shared kernel committed to `codex-credentials.json` by `ops/refresh` (it
+/// writes the slot's `credential_path`; the ack carries no token), with the ack's `expires_at`
+/// (the access token's JWT `exp`). A missing access token is `refresh_failed`, never a stale
+/// token handed back as fresh.
+fn shared_refresh_outcome(
+    project_root: &Path,
+    vm_id: &str,
+    expires_at: Option<u64>,
+) -> Result<RefreshOutcome, (String, u16)> {
+    let first = read_codex_accounts(project_root, vm_id)
+        .into_iter()
+        .next()
+        .unwrap_or(Value::Null);
+    let tok = |k: &str| {
+        first
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let access = tok("access_token");
+    if access.is_empty() {
+        return Err(("refresh_failed".into(), 502));
+    }
+    Ok(RefreshOutcome {
+        access_token: access,
+        refresh_token: tok("refresh_token"),
+        id_token: tok("id_token"),
+        expires_at: expires_at.map(|v| v as i64).unwrap_or(0),
+    })
+}
+
+/// The `(code, status)` of a failed shared-kernel refresh: `reauth_required` (401, grant dead)
+/// is `oauth_revoked` like the panel refresh (`refresh_via_shared_kernel`) and Node
+/// (`reauthRequired || grantDead`); every other kernel error keeps its code (502 when the kernel
+/// gave no status).
+fn shared_refresh_error(e: &crate::codex_supervisor::CodexKernelOpError) -> (String, u16) {
+    if e.code == "reauth_required" {
+        return ("oauth_revoked".into(), 502);
+    }
+    (e.code.clone(), if e.status == 0 { 502 } else { e.status })
+}
+
+fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
     let mut accounts = read_codex_accounts(&cp.project_root, vm_id);
     let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
         decode_openai_jwt_claims(&outcome.access_token);
@@ -647,7 +725,23 @@ pub fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: 
         tracing::error!(vm_id = %vm_id, error = %e, "persisting refreshed codex tokens failed");
         return;
     }
+    mirror_refreshed_codex_metadata(cp, vm_id, outcome);
+}
 
+/// `vm.codex` mirror of a refreshed credential (expiry, email, account, plan) — the credential
+/// file stays the source of truth; the record is what the panel reads.
+fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &RefreshOutcome) {
+    let (jwt_acct, jwt_email, jwt_plan, jwt_until) =
+        decode_openai_jwt_claims(&outcome.access_token);
+    let (id_acct, id_email, id_plan, id_until) = if outcome.id_token.is_empty() {
+        (None, None, None, None)
+    } else {
+        decode_openai_jwt_claims(&outcome.id_token)
+    };
+    let account_id = jwt_acct.or(id_acct);
+    let email = jwt_email.or(id_email);
+    let plan_type = jwt_plan.or(id_plan);
+    let active_until = jwt_until.or(id_until);
     let _ = cp.vm_store.patch(vm_id, |rec| {
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
@@ -1226,8 +1320,10 @@ async fn query_openai_quota_upstream(
         match fetch_pair(slot.access.clone(), slot.account_id.clone()).await {
             Ok(pair) => pair,
             Err(err) if err.code == "upstream_auth" && rotate && !slot.refresh.is_empty() => {
-                match refresh_codex_access_token(
+                match refresh_codex_slot_tokens(
                     cp,
+                    vm_id,
+                    &slot.vm,
                     &slot.refresh,
                     slot.proxy_url.as_deref(),
                     user_agent,
@@ -1235,7 +1331,6 @@ async fn query_openai_quota_upstream(
                 .await
                 {
                     Ok(outcome) => {
-                        persist_refreshed_codex_tokens(cp, vm_id, &outcome);
                         slot.access = outcome.access_token;
                         slot.refresh = outcome.refresh_token;
                         fetch_pair(slot.access.clone(), slot.account_id.clone()).await?
@@ -1427,8 +1522,10 @@ async fn openai_quota_reset(
             Err(e) => return e.into_response(),
         };
     if (status == 401 || status == 403) && !slot.refresh.is_empty() {
-        match refresh_codex_access_token(
+        match refresh_codex_slot_tokens(
             &cp,
+            &id,
+            &slot.vm,
             &slot.refresh,
             slot.proxy_url.as_deref(),
             ua.as_deref(),
@@ -1436,7 +1533,6 @@ async fn openai_quota_reset(
         .await
         {
             Ok(outcome) => {
-                persist_refreshed_codex_tokens(&cp, &id, &outcome);
                 slot.access = outcome.access_token;
                 slot.refresh = outcome.refresh_token;
                 match consume_once(slot.access.clone(), slot.account_id.clone()).await {
@@ -2916,5 +3012,58 @@ mod tests {
         .unwrap();
         assert!(!has_codex_credential(root, &stub_vm));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shared_refresh_reads_back_the_kernel_committed_tokens() {
+        let root =
+            std::env::temp_dir().join(format!("vm-codex-shared-refresh-{}", uuid::Uuid::new_v4()));
+        let vm_dir = root.join("vms").join("vm-c1");
+        std::fs::create_dir_all(&vm_dir).unwrap();
+        // What the kernel wrote to `credential_path` after `ops/refresh`.
+        std::fs::write(
+            vm_dir.join("codex-credentials.json"),
+            r#"{"accounts":[{"access_token":"at-new","refresh_token":"rt-rotated","id_token":"it"}],"kin_credential_generation":3}"#,
+        )
+        .unwrap();
+        let out = shared_refresh_outcome(&root, "vm-c1", Some(1_797_444_690_000)).unwrap();
+        assert_eq!(out.access_token, "at-new");
+        assert_eq!(out.refresh_token, "rt-rotated");
+        assert_eq!(out.id_token, "it");
+        assert_eq!(out.expires_at, 1_797_444_690_000);
+        // No access token on disk: a failure, never an empty token handed back as fresh.
+        std::fs::write(
+            vm_dir.join("codex-credentials.json"),
+            r#"{"accounts":[{"refresh_token":"rt"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            shared_refresh_outcome(&root, "vm-c1", None).err(),
+            Some(("refresh_failed".to_owned(), 502))
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_refresh_errors_map_like_the_panel_refresh() {
+        let err = |status: u16, code: &str| crate::codex_supervisor::CodexKernelOpError {
+            status,
+            code: code.into(),
+            message: String::new(),
+        };
+        // Grant dead → `oauth_revoked` (the callers mark the slot's refresh error).
+        assert_eq!(
+            shared_refresh_error(&err(401, "reauth_required")),
+            ("oauth_revoked".to_owned(), 502)
+        );
+        // Kernel unavailable is a failure, not a licence to refresh locally.
+        assert_eq!(
+            shared_refresh_error(&err(503, "codex_kernel_unavailable")),
+            ("codex_kernel_unavailable".to_owned(), 503)
+        );
+        assert_eq!(
+            shared_refresh_error(&err(0, "refresh_failed")),
+            ("refresh_failed".to_owned(), 502)
+        );
     }
 }

@@ -11,8 +11,7 @@
 use super::CpRoutesState;
 use super::vm_codex::{
     codex_user_agent_override, decode_openai_jwt_claims, host_proxy_url_for_vm,
-    is_local_egress_proxy, persist_refreshed_codex_tokens, read_codex_accounts,
-    refresh_codex_access_token,
+    is_local_egress_proxy, read_codex_accounts, refresh_codex_slot_tokens,
 };
 use axum::Extension;
 use axum::body::Body;
@@ -823,8 +822,10 @@ async fn sync_codex(
             if matches!(res, Err((ref code, _)) if code == "upstream_auth")
                 && !refresh_tok.is_empty()
             {
-                match refresh_codex_access_token(
+                match refresh_codex_slot_tokens(
                     &cp,
+                    vm_id,
+                    vm,
                     &refresh_tok,
                     proxy_url.as_deref(),
                     user_agent.as_deref(),
@@ -832,7 +833,6 @@ async fn sync_codex(
                 .await
                 {
                     Ok(outcome) => {
-                        persist_refreshed_codex_tokens(&cp, vm_id, &outcome);
                         access = outcome.access_token;
                         res = fetch_catalog(&access, &account_id).await;
                     }
