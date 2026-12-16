@@ -8234,11 +8234,16 @@ impl FailoverRunner {
                 || codex_skip_session_gate
                 || derived_skip_session_gate;
             let continuing_node_keys = if has_stable_scheduler_session
-                && model_family == ModelFamily::Claude
+                && matches!(model_family, ModelFamily::Claude | ModelFamily::Gemini)
                 && !session_id.is_empty()
             {
+                let platform = match model_family {
+                    ModelFamily::Claude => Some("anthropic"),
+                    ModelFamily::Gemini => Some("gemini"),
+                    _ => None,
+                };
                 self.engine()
-                    .continuing_node_keys_for_session(session_id.as_str(), Some("anthropic"))
+                    .continuing_node_keys_for_session(session_id.as_str(), platform)
             } else {
                 Vec::new()
             };
@@ -10349,7 +10354,10 @@ impl FailoverRunner {
                         class.retry_same_account = false;
                     }
                     if target_channel == TargetChannel::GeminiCrag
-                        && up_status == StatusCode::TOO_MANY_REQUESTS
+                        && matches!(
+                            up_status,
+                            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                        )
                         && is_gemini_model_capacity_exhausted(class.reason.as_str(), &err_text)
                     {
                         gemini_model_capacity_nodes.insert(node.node_key.clone());
@@ -11612,7 +11620,7 @@ impl FailoverRunner {
                             }
                             let mut force_non_retryable = false;
                             if target_channel == TargetChannel::GeminiCrag
-                                && err.status == 429
+                                && matches!(err.status, 429 | 503)
                                 && is_gemini_model_capacity_exhausted(
                                     err.code.as_str(),
                                     &err.message,
@@ -12838,7 +12846,7 @@ impl FailoverRunner {
                                 }
                                 let mut force_non_retryable = false;
                                 if target_channel == TargetChannel::GeminiCrag
-                                    && err.status == 429
+                                    && matches!(err.status, 429 | 503)
                                     && is_gemini_model_capacity_exhausted(
                                         err.code.as_str(),
                                         &err.message,

@@ -1368,7 +1368,9 @@ impl RustTopologyController {
         let pool_cfg = PoolCfg::from_routing(&gathered.input.routing);
         let live_ctx = LiveCtx {
             omit_dynamic_quota: self.inner.dataplane_platforms.anthropic,
-            omit_gemini_dynamic: self.inner.dataplane_platforms.gemini,
+            // Rust Gemini data plane does not yet natively poll/report CRAGGemini `/health`
+            // `runtime_max_concurrency`, `kernel_busy`, and `model_group_quotas`.
+            omit_gemini_dynamic: false,
             pool: Some(pool_cfg),
         };
         let proxy_view = (!gathered.proxy_rows.is_empty()).then_some(ProxyView {

@@ -155,10 +155,11 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>) -> Value {
     };
     let provider_scope = normalize_provider_scope(prop(pv, "provider_scope"));
     let main_pool = main_pool_for_provider_scope(&provider_scope);
-    let anthropic_like = main_pool == Some("anthropic") || provider_scope == "mixed";
+    let idle_first_default_enabled =
+        matches!(main_pool, Some("anthropic") | Some("google")) || provider_scope == "mixed";
     let raw_idle = coalesce(&[
         prop(pv, "unbound_idle_first_window_seconds"),
-        if anthropic_like {
+        if idle_first_default_enabled {
             prop(pool_routing, "unbound_idle_first_window_seconds")
         } else {
             None
@@ -270,7 +271,7 @@ pub fn map_db_pool(p: &Value, pool_routing: Js<'_>) -> Value {
         "unbound_idle_first_window_seconds".into(),
         if has_idle {
             n(clamp_int(raw_idle, 0.0, 86_400.0, 300.0))
-        } else if anthropic_like {
+        } else if idle_first_default_enabled {
             n(300.0)
         } else {
             n(0.0)
@@ -514,7 +515,7 @@ impl VirtualCfg {
             gemini_sticky_ttl,
             gemini_session_sticky,
             gemini_machine_sticky,
-            gemini_idle_first: idle.unwrap_or(0.0),
+            gemini_idle_first: idle.unwrap_or(300.0),
             claude_idle_first: idle.unwrap_or(300.0),
         }
     }
@@ -949,4 +950,74 @@ fn codex_daily_session_limit_survives_panel_normalization_and_snapshot_projectio
         let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
         assert_eq!(snapshot.get("daily_session_limit"), expected.as_ref());
     }
+}
+
+#[test]
+fn gemini_pools_and_virtual_gemini_default_unbound_idle_first_to_300_and_allow_override() {
+    let default_db_pool = map_db_pool(
+        &json!({
+            "id": "pool_gem_default",
+            "provider_scope": "google",
+            "enabled": true,
+            "members": [],
+        }),
+        None,
+    );
+    assert_eq!(
+        default_db_pool.get("unbound_idle_first_window_seconds"),
+        Some(&json!(300))
+    );
+
+    let inherited_db_pool = map_db_pool(
+        &json!({
+            "id": "pool_gem_inherit",
+            "provider_scope": "google",
+            "enabled": true,
+            "members": [],
+        }),
+        Some(&json!({ "unbound_idle_first_window_seconds": 180 })),
+    );
+    assert_eq!(
+        inherited_db_pool.get("unbound_idle_first_window_seconds"),
+        Some(&json!(180))
+    );
+
+    let explicit_zero_pool = map_db_pool(
+        &json!({
+            "id": "pool_gem_zero",
+            "provider_scope": "google",
+            "enabled": true,
+            "unbound_idle_first_window_seconds": 0,
+            "members": [],
+        }),
+        Some(&json!({ "unbound_idle_first_window_seconds": 300 })),
+    );
+    assert_eq!(
+        explicit_zero_pool.get("unbound_idle_first_window_seconds"),
+        Some(&json!(0))
+    );
+
+    let default_virtual =
+        VirtualCfg::from_routing(&json!({})).virtual_pools(vec![], vec![], vec![], vec![]);
+    let vg = default_virtual
+        .iter()
+        .find(|p| p.get("id").and_then(Value::as_str) == Some(VIRTUAL_GEMINI))
+        .expect("__virtual_gemini__ must exist");
+    assert_eq!(
+        vg.get("unbound_idle_first_window_seconds"),
+        Some(&json!(300))
+    );
+
+    let custom_virtual = VirtualCfg::from_routing(&json!({
+        "pool": { "unbound_idle_first_window_seconds": 0 }
+    }))
+    .virtual_pools(vec![], vec![], vec![], vec![]);
+    let vg_zero = custom_virtual
+        .iter()
+        .find(|p| p.get("id").and_then(Value::as_str) == Some(VIRTUAL_GEMINI))
+        .expect("__virtual_gemini__ must exist");
+    assert_eq!(
+        vg_zero.get("unbound_idle_first_window_seconds"),
+        Some(&json!(0))
+    );
 }

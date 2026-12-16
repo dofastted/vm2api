@@ -3480,7 +3480,14 @@ pub(crate) fn is_zero_execution_slot_busy(
         || signature.is_some_and(|s| {
             matches!(
                 s,
-                "slot_busy" | "runtime_queue_full" | "runtime_queue_timeout"
+                "slot_busy"
+                    | "runtime_queue_full"
+                    | "runtime_queue_timeout"
+                    | "acp_tool_conflict_worker_cap"
+                    | "acp_worker_capacity_exhausted"
+                    | "acp_mcp_bridge_not_ready"
+                    | "queue_full"
+                    | "input_busy"
             )
         })
 }

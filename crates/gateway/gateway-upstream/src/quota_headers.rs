@@ -1482,9 +1482,22 @@ fn is_gemini_maintenance_draining_text(text_lower: &str) -> bool {
         || text_lower.contains("kernel_stopping")
 }
 
+fn is_local_capacity_kernel_header(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-kernel-error-scope")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("local_capacity"))
+}
+
 fn is_gemini_busy_or_conflict_text(text_lower: &str) -> bool {
     text_lower.contains("gemini_operation_busy")
         || text_lower.contains("gemini_session_conflict")
+        || text_lower.contains("acp_tool_conflict_worker_cap")
+        || text_lower.contains("acp_worker_capacity_exhausted")
+        || text_lower.contains("acp_mcp_bridge_not_ready")
+        || text_lower.contains("queue_full")
+        || text_lower.contains("input_busy")
+        || text_lower.contains("slot_busy")
         || is_gemini_maintenance_draining_text(text_lower)
         || is_runtime_queue_full_text(text_lower)
 }
@@ -1640,14 +1653,29 @@ pub fn classify_gemini_upstream_response(
         };
     }
 
-    if is_gemini_busy_or_conflict_text(&text_lower) {
+    if is_local_capacity_kernel_header(headers) || is_gemini_busy_or_conflict_text(&text_lower) {
+        let reason = if text_lower.contains("acp_tool_conflict_worker_cap") {
+            "acp_tool_conflict_worker_cap"
+        } else if text_lower.contains("acp_worker_capacity_exhausted") {
+            "acp_worker_capacity_exhausted"
+        } else if text_lower.contains("acp_mcp_bridge_not_ready") {
+            "acp_mcp_bridge_not_ready"
+        } else if text_lower.contains("queue_full") {
+            "queue_full"
+        } else if text_lower.contains("input_busy") {
+            "input_busy"
+        } else if text_lower.contains("slot_busy") {
+            "slot_busy"
+        } else {
+            "gemini_operation_busy"
+        };
         return UpstreamHttpClassification {
             error_class: ErrorClass::KernelBusy,
             retryable: true,
             retry_same_account: false,
             auth_dead: false,
             refusal: false,
-            reason: CompactString::const_new("gemini_operation_busy"),
+            reason: CompactString::const_new(reason),
             retry_after_sec,
             ..Default::default()
         };
@@ -1679,16 +1707,28 @@ pub fn classify_gemini_upstream_response(
         };
     }
 
-    if code == 503 && text_lower.contains("model_capacity_exhausted") {
+    if code == 503
+        && (text_lower.contains("model_capacity_exhausted")
+            || text_lower.contains("no capacity available")
+            || text_lower.contains("\"status\":\"unavailable\"")
+            || text_lower.contains("\"status\": \"unavailable\""))
+    {
+        let is_model_cap = text_lower.contains("model_capacity_exhausted")
+            || text_lower.contains("no capacity available");
         return UpstreamHttpClassification {
-            error_class: ErrorClass::Server5xx,
+            error_class: ErrorClass::Overloaded529,
             retryable: true,
-            retry_same_account: true,
+            retry_same_account: false,
             auth_dead: false,
             refusal: false,
-            reason: CompactString::const_new("model_capacity_exhausted"),
+            reason: CompactString::const_new(if is_model_cap {
+                "model_capacity_exhausted"
+            } else {
+                "provider_overloaded"
+            }),
             retry_after_sec,
-            upstream_reason: Some(CompactString::const_new("MODEL_CAPACITY_EXHAUSTED")),
+            upstream_reason: is_model_cap
+                .then_some(CompactString::const_new("MODEL_CAPACITY_EXHAUSTED")),
             ..Default::default()
         };
     }
@@ -1732,7 +1772,12 @@ pub fn classify_gemini_upstream_response(
     }
 
     if is_gemini_upstream_switch_text(&text_lower) {
-        let overloaded = code == 529 || is_overloaded_text(&text_lower);
+        let overloaded = code == 529
+            || is_overloaded_text(&text_lower)
+            || text_lower.contains("model_capacity_exhausted")
+            || text_lower.contains("no capacity available")
+            || text_lower.contains("\"status\":\"unavailable\"")
+            || text_lower.contains("\"status\": \"unavailable\"");
         return UpstreamHttpClassification {
             error_class: if overloaded {
                 ErrorClass::Overloaded529
@@ -2413,7 +2458,7 @@ mod tests {
         );
         assert_eq!(r429_full.quota_exhausted_confirmed, Some(true));
 
-        // Gemini 503 MODEL_CAPACITY_EXHAUSTED -> Server5xx, retry_same_account, not RateLimit429
+        // Gemini 503 MODEL_CAPACITY_EXHAUSTED -> Overloaded529 (group-level short backoff, never 30s TransientBan)
         let g503 = classify_gemini_upstream_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &headers,
@@ -2422,8 +2467,9 @@ mod tests {
             ),
             0,
         );
-        assert_eq!(g503.error_class, ErrorClass::Server5xx);
-        assert!(g503.retry_same_account);
+        assert_eq!(g503.error_class, ErrorClass::Overloaded529);
+        assert!(g503.retryable);
+        assert!(!g503.retry_same_account);
         assert_eq!(
             g503.upstream_reason.as_deref(),
             Some("MODEL_CAPACITY_EXHAUSTED")
@@ -2498,5 +2544,96 @@ mod tests {
         assert!(maint.retry_same_account);
         assert!(!maint.auth_dead);
         assert!(!maint.refusal);
+    }
+
+    #[test]
+    fn gemini_local_capacity_503_and_upstream_capacity_503_align_with_anthropic_ssot() {
+        let empty = HeaderMap::new();
+
+        // 1. CRAGGemini local capacity / bridge / queue 503s classify as KernelBusy (zero cooldown/ban)
+        //    and are recognized by `is_zero_execution_slot_busy`.
+        for code in [
+            "acp_tool_conflict_worker_cap",
+            "acp_worker_capacity_exhausted",
+            "acp_mcp_bridge_not_ready",
+            "queue_full",
+            "input_busy",
+            "slot_busy",
+        ] {
+            let body = format!(r#"{{"error":{{"code":"{code}","message":"local worker busy"}}}}"#);
+            let cls = classify_gemini_upstream_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &empty,
+                Some(&body),
+                0,
+            );
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::KernelBusy,
+                "{code} must classify as KernelBusy"
+            );
+            assert!(cls.retryable);
+            assert!(!cls.retry_same_account);
+            assert_eq!(cls.reason.as_str(), code);
+            assert!(crate::failover::is_zero_execution_slot_busy(
+                cls.error_class,
+                Some(cls.reason.as_str())
+            ));
+            assert!(crate::failover::is_zero_execution_slot_busy(
+                ErrorClass::Unknown,
+                Some(code)
+            ));
+        }
+
+        // 2. Explicit `x-kernel-error-scope: local_capacity` header always maps to KernelBusy.
+        let mut scoped_headers = HeaderMap::new();
+        scoped_headers.insert(
+            "x-kernel-error-scope",
+            HeaderValue::from_static("local_capacity"),
+        );
+        let scoped = classify_gemini_upstream_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &scoped_headers,
+            Some(r#"{"error":{"message":"worker saturated"}}"#),
+            0,
+        );
+        assert_eq!(scoped.error_class, ErrorClass::KernelBusy);
+        assert!(scoped.retryable);
+        assert!(!scoped.retry_same_account);
+
+        // 3. Upstream 503 capacity / UNAVAILABLE classify as Overloaded529 (never Server5xx).
+        for (body, expected_reason, expected_upstream) in [
+            (
+                r#"{"error":{"status":"UNAVAILABLE","message":"MODEL_CAPACITY_EXHAUSTED"}}"#,
+                "model_capacity_exhausted",
+                Some("MODEL_CAPACITY_EXHAUSTED"),
+            ),
+            (
+                r#"{"error":{"code":503,"message":"No capacity available for model gemini-2.5-pro"}}"#,
+                "model_capacity_exhausted",
+                Some("MODEL_CAPACITY_EXHAUSTED"),
+            ),
+            (
+                r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"The service is currently unavailable."}}"#,
+                "provider_overloaded",
+                None,
+            ),
+        ] {
+            let cls = classify_gemini_upstream_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &empty,
+                Some(body),
+                0,
+            );
+            assert_eq!(
+                cls.error_class,
+                ErrorClass::Overloaded529,
+                "upstream 503 {body} must classify as Overloaded529"
+            );
+            assert!(cls.retryable);
+            assert!(!cls.retry_same_account);
+            assert_eq!(cls.reason.as_str(), expected_reason);
+            assert_eq!(cls.upstream_reason.as_deref(), expected_upstream);
+        }
     }
 }
