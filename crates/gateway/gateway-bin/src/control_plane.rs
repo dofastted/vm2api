@@ -586,6 +586,7 @@ impl ControlPlaneRuntime {
             vm_store: Arc::clone(&vm_store),
             routing: Arc::clone(&routing),
             policy_store: Arc::clone(&policy_store),
+            gpt_policy: Arc::clone(&gpt_policy),
             credentials: Arc::clone(&credentials),
             cluster: Arc::clone(&cluster),
             engine: Arc::clone(&engine),
