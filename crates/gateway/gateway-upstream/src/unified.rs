@@ -778,9 +778,51 @@ impl PreviousResponseStore {
         let Some(mut prev_turn) = prev_turn else {
             return false;
         };
-        if req.directives.is_empty() && !prev_turn.directives.is_empty() {
-            req.directives = prev_turn.directives;
+        // Only the current input uses indices relative to the new turn. Move its
+        // leading messages behind history before after_parse classifies them.
+        let offset = prev_turn.items.len();
+        let instructions = req
+            .passthrough
+            .extra_fields
+            .get("responses_has_instructions");
+        let prefix = if instructions == Some(&Value::Bool(true)) {
+            req.directives
+                .iter()
+                .take_while(|d| is_leading_system(d))
+                .count()
+        } else {
+            0
+        };
+        for dir in &mut req.directives[prefix..] {
+            match &mut dir.position {
+                DirectivePos::AfterItem(idx) => *idx += offset,
+                DirectivePos::Leading if offset > 0 => {
+                    dir.position = DirectivePos::AfterItem(offset - 1)
+                }
+                DirectivePos::Leading => {}
+            }
         }
+        // Only generate=false warmups retain a pending system prompt. An explicit
+        // empty string overrides it just like a replacement prompt.
+        let inherited_top_level =
+            prev_turn.directives.iter().any(is_leading_system) && instructions.is_none();
+        if prev_turn.directives.iter().any(is_leading_system) {
+            if instructions.is_some() {
+                prev_turn.directives.retain(|d| !is_leading_system(d));
+            } else {
+                req.passthrough
+                    .extra_fields
+                    .insert("responses_has_instructions".into(), Value::Bool(true));
+            }
+        }
+        if offset == 0 && inherited_top_level {
+            for dir in &mut req.directives[prefix..] {
+                if is_leading_system(dir) {
+                    dir.role_hint = DirectiveRole::Developer;
+                }
+            }
+        }
+        req.directives.splice(prefix..prefix, prev_turn.directives);
         if !req.passthrough.responses_explicit_tools && !prev_turn.tools.is_empty() {
             let mut merged = prev_turn.tools;
             for tool in std::mem::take(&mut req.tools) {
@@ -827,6 +869,31 @@ impl PreviousResponseStore {
         req.after_parse();
         false
     }
+}
+
+fn is_leading_system(dir: &SystemDirective) -> bool {
+    dir.position == DirectivePos::Leading && dir.role_hint == DirectiveRole::System
+}
+
+// Completed turns carry input messages only. As in the Responses parser, mark
+// input system messages as developer when sharing a prefix with instructions.
+fn response_history_directives(req: &NormalizedFlatRequest) -> Vec<SystemDirective> {
+    let has_top = req
+        .passthrough
+        .extra_fields
+        .get("responses_has_instructions")
+        == Some(&Value::Bool(true));
+    req.directives
+        .iter()
+        .filter(|d| !(has_top && is_leading_system(d)))
+        .cloned()
+        .map(|mut d| {
+            if is_leading_system(&d) {
+                d.role_hint = DirectiveRole::Developer;
+            }
+            d
+        })
+        .collect()
 }
 
 fn collect_response_custom_call_ids(
@@ -11658,7 +11725,7 @@ impl FailoverRunner {
                                 );
                                 self.previous_responses().record_turn(
                                     collected.message_id.clone(),
-                                    shared_flat.directives.clone(),
+                                    response_history_directives(&shared_flat),
                                     full_items,
                                     shared_flat.tools.clone(),
                                     full_custom_ids,
@@ -13413,7 +13480,7 @@ impl FailoverRunner {
                     let stream_session_id_for_cont = session_id.to_string();
                     let record_prev = inbound_proto == WireProtocol::OpenAiResponses
                         && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact;
-                    let base_dirs = shared_flat.directives.clone();
+                    let base_dirs = response_history_directives(&shared_flat);
                     let base_items = shared_flat.items.clone();
                     let base_tools = shared_flat.tools.clone();
                     let base_custom_call_ids = shared_flat.passthrough.custom_tool_call_ids.clone();
@@ -14880,7 +14947,7 @@ impl FailoverRunner {
                     vm_rec.and_then(|v| v.fingerprint_machine_id.as_deref()),
                     codex_slot_seed,
                 );
-                let codex_ws_replay = if slot_ctx.slot_switched {
+                let codex_ws_replay = if slot_ctx.slot_switched || slot_ctx.session_purified {
                     None
                 } else {
                     draft
@@ -21927,6 +21994,107 @@ mod tests {
         );
         assert!(clf_res.is_ephemeral_probe);
         assert_eq!(clf_res.effective_pre_session_id.as_deref(), Some(main_sid));
+    }
+
+    #[test]
+    fn previous_response_store_keeps_input_but_only_warmup_instructions() {
+        let parse = |body: Value| {
+            gateway_proto::convert::parse_inbound(
+                &InboundEndpointKind::OpenAiResponsesHttp,
+                &serde_json::to_vec(&body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap()
+        };
+        let store = PreviousResponseStore::new();
+        let mut first = parse(json!({"model":"gpt-5.4","instructions":"old","input":[
+            {"role":"developer","content":"history"}, {"role":"user","content":"first"}
+        ]}));
+        first.after_parse();
+        store.record("warmup", first.directives.clone(), first.items.clone());
+        let mut warmup = parse(json!({"model":"gpt-5.4","generate":false,"input":[
+            {"role":"system","content":"system input"}, {"role":"user","content":"first"}
+        ]}));
+        warmup.after_parse();
+        store.record("system_input", warmup.directives, warmup.items);
+        let mut cleared = parse(
+            json!({"model":"gpt-5.4","previous_response_id":"system_input","instructions":"","input":"next"}),
+        );
+        assert!(store.expand_and_finalize(&mut cleared));
+        assert_eq!(cleared.directives.len(), 1);
+        assert_eq!(cleared.directives[0].text, "system input");
+        first.items.push(FlatItem::assistant_text(1, "ok"));
+        store.record("done", response_history_directives(&first), first.items);
+        for id in ["done", "warmup"] {
+            for top in [None, Some(""), Some("new")] {
+                let mut raw = json!({"model":"gpt-5.4","previous_response_id":id,"input":[
+                    {"role":"developer","content":"current"}, {"role":"user","content":"next"}
+                ]});
+                if let Some(text) = top {
+                    raw["instructions"] = json!(text);
+                }
+                let mut req = parse(raw);
+                assert!(store.expand_and_finalize(&mut req));
+                let texts: Vec<_> = req.directives.iter().map(|d| d.text.as_str()).collect();
+                let expected = match (id, top) {
+                    ("warmup", None) => vec!["old", "history", "current"],
+                    (_, Some("new")) => vec!["new", "history", "current"],
+                    _ => vec!["history", "current"],
+                };
+                assert_eq!(texts, expected);
+                if id == "done" {
+                    assert_eq!(
+                        req.directives.last().unwrap().position,
+                        DirectivePos::AfterItem(1)
+                    );
+                }
+                assert_eq!(response_history_directives(&req).len(), 2);
+            }
+        }
+
+        // Warmup with no input items (offset == 0) + top-level instructions followed by a turn
+        // with an input system message and omitted instructions keeps top-level instructions
+        // separate from the input system message.
+        let mut empty_warmup =
+            parse(json!({"model":"gpt-5.4","generate":false,"instructions":"old","input":[]}));
+        empty_warmup.after_parse();
+        store.record("warmup_empty", empty_warmup.directives, empty_warmup.items);
+        let mut turn2_sys = parse(
+            json!({"model":"gpt-5.4","previous_response_id":"warmup_empty","input":[
+                {"role":"system","content":"turn2 input sys"},{"role":"user","content":"go"}
+            ]}),
+        );
+        assert!(store.expand_and_finalize(&mut turn2_sys));
+        assert_eq!(turn2_sys.directives.len(), 2);
+        assert_eq!(turn2_sys.directives[0].text, "old");
+        assert_eq!(turn2_sys.directives[0].role_hint, DirectiveRole::System);
+        assert_eq!(turn2_sys.directives[1].text, "turn2 input sys");
+        assert_eq!(turn2_sys.directives[1].role_hint, DirectiveRole::Developer);
+        let hist = response_history_directives(&turn2_sys);
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].text, "turn2 input sys");
+    }
+
+    #[test]
+    fn previous_response_store_offsets_current_directives_before_normalizing() {
+        let store = PreviousResponseStore::new();
+        store.record(
+            "resp_prev",
+            vec![],
+            vec![
+                FlatItem::user_text(0, "first"),
+                FlatItem::assistant_text(1, "ok"),
+            ],
+        );
+        let mut req = gateway_proto::convert::parse_inbound(
+            &InboundEndpointKind::OpenAiResponsesHttp,
+            br#"{"model":"gpt-5.4","previous_response_id":"resp_prev","input":[{"role":"user","content":"next"},{"role":"developer","content":"here"}]}"#,
+            &HeaderMap::new(),
+        ).unwrap();
+        assert_eq!(req.directives[0].position, DirectivePos::AfterItem(0));
+        assert!(store.expand_and_finalize(&mut req));
+        assert_eq!(req.directives[0].position, DirectivePos::AfterItem(2));
+        assert_eq!(req.directives[0].origin, DirectiveOrigin::MidTurnContext);
     }
 
     #[test]

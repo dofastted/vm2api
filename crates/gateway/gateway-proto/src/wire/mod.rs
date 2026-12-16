@@ -697,6 +697,11 @@ pub(crate) fn is_reserved_internal_extra_key(key: &str) -> bool {
                 | "outbound_session_id"
                 | "scheduler_session_id"
                 | "is_ephemeral_probe"
+                | "responses_has_instructions"
+                | "instructions_kept"
+                | "responses_input_was_string"
+                | "ws_response_create"
+                | "ws_replay"
         )
 }
 
@@ -777,6 +782,9 @@ mod tests {
             r#""99999999-8888-4777-8666-555555555555""#,
         ),
         ("is_ephemeral_probe", "true"),
+        ("instructions_kept", "true"),
+        ("ws_response_create", "true"),
+        ("ws_replay", r#"{"turn":99}"#),
     ];
 
     const ALL_TOP_SYSTEM_KEYS: &[&str] = &[
@@ -975,6 +983,80 @@ mod tests {
         assert_eq!(
             resp_req.passthrough.extra_fields.get("generate"),
             Some(&json!(false))
+        );
+
+        // External body / extra_body MUST NOT set or overwrite `responses_has_instructions`,
+        // `responses_input_was_string`, `instructions_kept`, `ws_response_create`, or `ws_replay`.
+        let spoof_flags_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "instructions": "",
+            "responses_has_instructions": true,
+            "responses_input_was_string": true,
+            "instructions_kept": true,
+            "ws_response_create": true,
+            "ws_replay": {"turn": 99},
+            "input": [{"role": "system", "content": "S"}, {"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let spoof_flags_req = OpenAiResponsesWireParser
+            .parse_normalized(&spoof_flags_raw, &HeaderMap::new())
+            .unwrap();
+        assert_eq!(
+            spoof_flags_req
+                .passthrough
+                .extra_fields
+                .get("responses_has_instructions"),
+            Some(&json!(false))
+        );
+        assert!(
+            !spoof_flags_req
+                .passthrough
+                .extra_fields
+                .contains_key("responses_input_was_string")
+        );
+        assert!(
+            !spoof_flags_req
+                .passthrough
+                .extra_fields
+                .contains_key("instructions_kept")
+        );
+        assert!(
+            !spoof_flags_req
+                .passthrough
+                .extra_fields
+                .contains_key("ws_response_create")
+        );
+        assert!(
+            !spoof_flags_req
+                .passthrough
+                .extra_fields
+                .contains_key("ws_replay")
+        );
+        let spoof_no_inst_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "responses_has_instructions": true,
+            "input": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let spoof_no_inst_req = OpenAiResponsesWireParser
+            .parse_normalized(&spoof_no_inst_raw, &HeaderMap::new())
+            .unwrap();
+        assert!(
+            !spoof_no_inst_req
+                .passthrough
+                .extra_fields
+                .contains_key("responses_has_instructions")
+        );
+        let spoof_extra_body_raw = serde_json::to_vec(&json!({
+            "model": "gpt-5.4",
+            "input": "hi",
+            "extra_body": {"responses_has_instructions": true}
+        }))
+        .unwrap();
+        assert!(
+            OpenAiResponsesWireParser
+                .parse_normalized(&spoof_extra_body_raw, &HeaderMap::new())
+                .is_err()
         );
     }
 }

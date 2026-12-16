@@ -570,7 +570,7 @@ impl CodexOAuthBuilder {
         if opts.analytics.is_none() {
             opts.analytics = extra.get("analytics").and_then(Value::as_bool);
         }
-        if ctx.slot_switched {
+        if switched_or_purified {
             opts.ws_replay = None;
         } else if opts.ws_replay.is_none() {
             opts.ws_replay = extra.get("ws_replay").cloned();
@@ -3001,8 +3001,9 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
     instructions_kept: bool,
     slot_ctx: Option<&SlotContext>,
 ) -> (Option<String>, Vec<Value>) {
-    let mut leading_sys: Vec<String> = Vec::new();
-    let mut leading_dev: Vec<String> = Vec::new();
+    let mut leading = Vec::new();
+    let mut first_dev = None;
+    let mut has_system = false;
     let mut after_item_dirs: HashMap<usize, Vec<&SystemDirective>> = HashMap::new();
 
     for dir in draft.directives() {
@@ -3020,43 +3021,50 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
             continue;
         }
         match dir.position {
-            DirectivePos::Leading => match dir.role_hint {
-                DirectiveRole::Developer => leading_dev.push(trimmed.to_owned()),
-                DirectiveRole::System => leading_sys.push(trimmed.to_owned()),
-            },
+            DirectivePos::Leading => {
+                if dir.role_hint == DirectiveRole::Developer {
+                    first_dev.get_or_insert(leading.len());
+                } else {
+                    has_system = true;
+                }
+                leading.push(trimmed.to_owned());
+            }
             DirectivePos::AfterItem(idx) => {
                 after_item_dirs.entry(idx).or_default().push(dir);
             }
         }
     }
 
-    if let Some(enum_values) = draft
+    let enum_prompt = draft
         .params()
         .response_format
         .as_ref()
         .and_then(crate::enum_response_format_values)
-    {
-        leading_sys.push(crate::format_enum_response_directive(&enum_values));
-    }
+        .map(|values| crate::format_enum_response_directive(&values));
 
     let mut input: Vec<Value> = Vec::with_capacity(draft.items().len() + 2);
-    let instructions = if instructions_kept {
-        if !leading_sys.is_empty() && !leading_dev.is_empty() {
-            for dev_text in &leading_dev {
-                input.push(developer_message_item(dev_text));
-            }
-            Some(leading_sys.join("\n\n"))
-        } else {
-            let combined: Vec<String> = leading_sys.into_iter().chain(leading_dev).collect();
-            if !combined.is_empty() {
-                input.push(developer_message_item(&combined.join("\n\n")));
-            }
-            None
+    // Native Responses without `instructions` has no top-level prefix, even when
+    // input starts with a system message. Never hoist a system after a developer.
+    let native_input_only = draft.facts().inbound_proto
+        == gateway_ir::WireProtocol::OpenAiResponses
+        && draft
+            .passthrough()
+            .extra_fields
+            .get("responses_has_instructions")
+            != Some(&Value::Bool(true));
+    let split = first_dev.filter(|_| instructions_kept && (has_system || enum_prompt.is_some()));
+    if let Some(index) = split {
+        let prefix_len = if native_input_only { 0 } else { index };
+        for text in leading.drain(prefix_len..) {
+            input.push(developer_message_item(&text));
         }
-    } else {
-        let combined: Vec<String> = leading_sys.into_iter().chain(leading_dev).collect();
-        (!combined.is_empty()).then(|| combined.join("\n\n"))
-    };
+    } else if instructions_kept {
+        for text in leading.drain(..) {
+            input.push(developer_message_item(&text));
+        }
+    }
+    leading.extend(enum_prompt);
+    let instructions = (!leading.is_empty()).then(|| leading.join("\n\n"));
 
     let items = draft.items();
     let mut custom_call_ids: HashSet<String> = draft
@@ -7203,6 +7211,40 @@ mod tests {
     }
 
     #[test]
+    fn purified_session_clears_replay_from_options_and_extra() {
+        let mut req = NormalizedFlatRequest::default();
+        req.facts.requested_model = "gpt-5.4".to_owned();
+        req.items.push(FlatItem::user_text(0, "hello"));
+        req.passthrough.previous_response_id = Some("resp_old".into());
+        req.passthrough
+            .extra_fields
+            .insert("ws_replay".into(), json!({"turn":1}));
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        for replay in [None, Some(json!({"turn":2}))] {
+            let builder =
+                CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
+                    options: CodexKernelOptions {
+                        ws_replay: replay.clone(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+            let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "slot");
+            for purified in [false, true] {
+                ctx.session_purified = purified;
+                let payload = builder.fill(&draft, &ctx).unwrap().payload;
+                let env = builder.build_kernel_envelope(&draft, &ctx, payload);
+                assert_eq!(env.session.previous_response_id.is_none(), purified);
+                let actual = env.options.and_then(|opts| opts.ws_replay);
+                assert_eq!(
+                    actual,
+                    (!purified).then(|| replay.clone().unwrap_or(json!({"turn":1})))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn codex_kernel_options_runtime_policy_fields_and_empty_omission() {
         let mut req = NormalizedFlatRequest::default();
         req.facts.requested_model = "gpt-5.4".to_owned();
@@ -7317,6 +7359,37 @@ mod tests {
             Some("Only top-level.")
         );
         assert_eq!(solo_out.payload.input[0]["role"], "user");
+
+        // Consecutive leading `developer` messages without top-level `instructions` must remain
+        // separate items in wire order (matching Codex CLI 0.178.0 input shape).
+        let multi_dev_body = json!({
+            "model": "gpt-5.4",
+            "input": [
+                { "type": "message", "role": "developer", "content": "A" },
+                { "type": "message", "role": "developer", "content": "B" },
+                { "type": "message", "role": "user", "content": "C" }
+            ]
+        });
+        let multi_dev_req = OpenAiResponsesWireParser
+            .parse(
+                &serde_json::to_vec(&multi_dev_body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap();
+        let multi_dev_draft = AttemptDraft::from_shared(Arc::new(multi_dev_req));
+        assert!(should_keep_responses_instructions(&multi_dev_draft));
+        let multi_dev_out = CodexOAuthBuilder::new()
+            .with_instructions_kept(should_keep_responses_instructions(&multi_dev_draft))
+            .fill(&multi_dev_draft, &ctx)
+            .unwrap();
+        assert!(multi_dev_out.payload.instructions.is_none());
+        assert_eq!(multi_dev_out.payload.input.len(), 3);
+        assert_eq!(multi_dev_out.payload.input[0]["role"], "developer");
+        assert_eq!(multi_dev_out.payload.input[0]["content"][0]["text"], "A");
+        assert_eq!(multi_dev_out.payload.input[1]["role"], "developer");
+        assert_eq!(multi_dev_out.payload.input[1]["content"][0]["text"], "B");
+        assert_eq!(multi_dev_out.payload.input[2]["role"], "user");
+        assert_eq!(multi_dev_out.payload.input[2]["content"][0]["text"], "C");
     }
 
     #[test]

@@ -1168,10 +1168,12 @@ fn parse_responses_full(
     // 1. Top-level `instructions`
     if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
         preview.push_system(inst);
+        // Preserve explicit clearing across a previous_response_id warmup.
+        req.passthrough.extra_fields.insert(
+            "responses_has_instructions".to_owned(),
+            Value::Bool(!inst.trim().is_empty()),
+        );
         if !inst.is_empty() {
-            req.passthrough
-                .extra_fields
-                .insert("responses_has_instructions".to_owned(), Value::Bool(true));
             push_classified_directive(
                 inst,
                 DirectiveRole::System,
@@ -1477,7 +1479,10 @@ fn parse_responses_input_items(
                         .get("responses_has_instructions")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let role_hint = if r_lower == "developer" || has_top_level_inst {
+                    // Warmup caches the pending system prompt separately from input history.
+                    let is_warmup =
+                        req.passthrough.extra_fields.get("generate") == Some(&Value::Bool(false));
+                    let role_hint = if r_lower == "developer" || has_top_level_inst || is_warmup {
                         DirectiveRole::Developer
                     } else {
                         DirectiveRole::System

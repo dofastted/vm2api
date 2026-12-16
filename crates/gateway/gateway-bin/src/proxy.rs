@@ -4978,12 +4978,14 @@ pub(crate) struct WsReplaySnapshot {
     pub(crate) session_fields: Option<serde_json::Map<String, serde_json::Value>>,
     pub(crate) request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
     pub(crate) ws_chain_session_id: Option<String>,
+    pub(crate) is_warmup: bool,
     bytes: usize,
 }
 
 pub(crate) fn expand_ws_previous_response(
     body: &mut serde_json::Map<String, serde_json::Value>,
     snapshot: &WsReplaySnapshot,
+    inherit_instructions: bool,
 ) {
     body.remove("previous_response_id");
     if ws_frame_body_session_id(body).is_none() {
@@ -5019,6 +5021,9 @@ pub(crate) fn expand_ws_previous_response(
     }
     if let Some(ref defaults) = snapshot.request_defaults {
         for &key in WS_INHERITED_RESPONSE_CONFIG_KEYS {
+            if key == "instructions" && !inherit_instructions {
+                continue;
+            }
             if !body.contains_key(key) {
                 if let Some(v) = defaults.get(key) {
                     body.insert(key.to_owned(), v.clone());
@@ -5088,6 +5093,7 @@ impl WsConnectionReplay {
         session_fields: Option<serde_json::Map<String, serde_json::Value>>,
         request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
         ws_chain_session_id: Option<String>,
+        is_warmup: bool,
     ) {
         let id = id.into();
         if id.is_empty() {
@@ -5101,6 +5107,7 @@ impl WsConnectionReplay {
             "sessionFields": &session_fields,
             "requestDefaults": &request_defaults,
             "wsChainSessionId": &ws_chain_session_id,
+            "isWarmup": is_warmup,
         });
         let entry_bytes = serde_json::to_vec(&size_probe)
             .map(|v| v.len())
@@ -5111,6 +5118,7 @@ impl WsConnectionReplay {
             session_fields,
             request_defaults,
             ws_chain_session_id,
+            is_warmup,
             bytes: entry_bytes,
         };
         self.items.insert(id.clone(), snap);
@@ -5160,7 +5168,7 @@ impl WsConnectionReplay {
         if let Some(prev_id) = explicit_prev_id {
             let snap = self.resolve_explicit(&prev_id)?;
             let chain_sid = snap.ws_chain_session_id.clone();
-            expand_ws_previous_response(body, &snap);
+            expand_ws_previous_response(body, &snap, snap.is_warmup);
             return Ok(chain_sid);
         }
         if !explicit_prev_key && !is_warmup {
@@ -5173,7 +5181,7 @@ impl WsConnectionReplay {
                     && incoming_input.starts_with(&prev_input);
                 if !already_full {
                     let chain_sid = last_snap.ws_chain_session_id.clone();
-                    expand_ws_previous_response(body, &last_snap);
+                    expand_ws_previous_response(body, &last_snap, true);
                     return Ok(chain_sid);
                 }
             }
@@ -5873,6 +5881,7 @@ async fn run_responses_ws_session(
                 turn_session_fields,
                 turn_request_defaults,
                 ws_chain_session_id,
+                true,
             );
             let mut send_failed = false;
             for frame in frames {
@@ -6073,6 +6082,7 @@ async fn run_responses_ws_session(
                             turn_session_fields,
                             turn_request_defaults,
                             ws_chain_session_id,
+                            false,
                         );
                     }
                 }
@@ -7122,6 +7132,12 @@ mod tests {
         let mut replay = WsConnectionReplay::new(2, 1024 * 1024);
         let mut defaults = serde_json::Map::new();
         defaults.insert("instructions".to_owned(), json!("Rule 1"));
+        defaults.insert(
+            "tools".to_owned(),
+            json!([{"type":"function","name":"read_file","parameters":{"type":"object"}}]),
+        );
+        defaults.insert("tool_choice".to_owned(), json!("auto"));
+        defaults.insert("parallel_tool_calls".to_owned(), json!(true));
         let mut sf = serde_json::Map::new();
         sf.insert("session_id".to_owned(), json!("sess_conn_1"));
 
@@ -7129,9 +7145,10 @@ mod tests {
             "resp_1",
             json!("Hello"),
             vec![json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hi!"}]})],
-            Some(sf),
-            Some(defaults),
+            Some(sf.clone()),
+            Some(defaults.clone()),
             Some("chain_1".to_owned()),
+            false,
         );
 
         // 1. Implicit multi-turn WITHOUT `previous_response_id` auto-chains Turn 1 + output + defaults
@@ -7142,12 +7159,33 @@ mod tests {
         let chain_sid = replay.apply_to_turn(&mut turn2_implicit, false).unwrap();
         assert_eq!(chain_sid.as_deref(), Some("chain_1"));
         assert_eq!(turn2_implicit["instructions"], "Rule 1");
+        assert_eq!(turn2_implicit["tools"], defaults["tools"]);
+        assert_eq!(turn2_implicit["tool_choice"], "auto");
+        assert_eq!(turn2_implicit["parallel_tool_calls"], json!(true));
         assert_eq!(turn2_implicit["session_id"], "sess_conn_1");
         let items = turn2_implicit["input"].as_array().unwrap();
         assert_eq!(items.len(), 3);
         assert_eq!(items[0]["content"], "Hello");
         assert_eq!(items[1]["role"], "assistant");
         assert_eq!(items[2]["content"], "Follow up");
+
+        // 1b. Explicit `previous_response_id` to a completed turn keeps tools config, NOT instructions
+        let mut turn2_explicit_completed = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_1","input":"Follow up"}"#,
+        )
+        .unwrap();
+        let explicit_sid = replay
+            .apply_to_turn(&mut turn2_explicit_completed, false)
+            .unwrap();
+        assert_eq!(explicit_sid.as_deref(), Some("chain_1"));
+        assert!(turn2_explicit_completed.get("instructions").is_none());
+        assert_eq!(turn2_explicit_completed["tools"], defaults["tools"]);
+        assert_eq!(turn2_explicit_completed["tool_choice"], "auto");
+        assert_eq!(turn2_explicit_completed["parallel_tool_calls"], json!(true));
+        assert_eq!(
+            turn2_explicit_completed["input"].as_array().unwrap().len(),
+            3
+        );
 
         // 2. Full-history resend WITHOUT `previous_response_id` is NOT duplicated
         let mut full_resend = decode_ws_response_create_frame(
@@ -7167,10 +7205,40 @@ mod tests {
         assert_eq!(err["status"], 400);
         assert_eq!(err["error"]["code"], "previous_response_not_found");
 
-        // 4. FIFO eviction when exceeding max_items (2)
-        replay.remember("resp_2", json!("Two"), vec![], None, None, None);
-        replay.remember("resp_3", json!("Three"), vec![], None, None, None);
+        // 4. Warmup snapshot with explicit `previous_response_id` inherits instructions unless explicitly cleared/overridden
+        replay.remember(
+            "resp_warmup_1",
+            json!([{"type":"message","role":"developer","content":"Dev rule"}]),
+            Vec::new(),
+            Some(sf),
+            Some(defaults.clone()),
+            Some("chain_w".to_owned()),
+            true,
+        );
+        let mut after_warmup_omit = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_warmup_1","input":"Start"}"#,
+        )
+        .unwrap();
+        replay.apply_to_turn(&mut after_warmup_omit, false).unwrap();
+        assert_eq!(after_warmup_omit["instructions"], "Rule 1");
+        assert_eq!(after_warmup_omit["tools"], defaults["tools"]);
+        assert_eq!(after_warmup_omit["input"].as_array().unwrap().len(), 2);
+
+        let mut after_warmup_cleared = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_warmup_1","instructions":"","input":"Start"}"#,
+        )
+        .unwrap();
+        replay
+            .apply_to_turn(&mut after_warmup_cleared, false)
+            .unwrap();
+        assert_eq!(after_warmup_cleared["instructions"], "");
+        assert_eq!(after_warmup_cleared["tools"], defaults["tools"]);
+
+        // 5. FIFO eviction when exceeding max_items (2)
+        replay.remember("resp_2", json!("Two"), vec![], None, None, None, false);
+        replay.remember("resp_3", json!("Three"), vec![], None, None, None, false);
         assert!(replay.resolve_explicit("resp_1").is_err());
+        assert!(replay.resolve_explicit("resp_warmup_1").is_err());
         assert!(replay.resolve_explicit("resp_2").is_ok());
         assert!(replay.resolve_explicit("resp_3").is_ok());
     }
