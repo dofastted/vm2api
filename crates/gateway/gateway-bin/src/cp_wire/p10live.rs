@@ -554,15 +554,76 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     Value::Object(s)
 }
 
-/// `poolScheduler.seatSnapshot(liveSnap)` for BOTH Claude (`claude_vm`) and Codex (`codex_vm`)
-/// nodes from the live scheduler engine snapshot.
+fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
+    let in_flight = num0(node.get("in_flight"));
+    let live_max = [
+        num0(node.get("effective_max_concurrency")),
+        num0(node.get("max_concurrency")),
+    ]
+    .into_iter()
+    .find(|v| *v != 0.0)
+    .unwrap_or(0.0);
+    let mut s = Map::new();
+    s.insert("seats_used".into(), n(in_flight));
+    s.insert("seats_max".into(), n(live_max));
+    s.insert("queue_depth".into(), n(rank.map_or(0.0, |r| r.depth)));
+    s.insert("inflight".into(), n(in_flight));
+    s.insert("sessions".into(), json!([]));
+    s.insert(
+        "schedule_rank".into(),
+        rank.and_then(|r| r.rank).map_or(Value::Null, n),
+    );
+    s.insert(
+        "schedule_rank_reason".into(),
+        rank.map(|r| r.reason.clone()).unwrap_or(Value::Null),
+    );
+    s.insert(
+        "main_pool".into(),
+        node.get("main_pool")
+            .filter(|v| truthy(v))
+            .cloned()
+            .unwrap_or(json!("google")),
+    );
+    if let Some(v) = node.get("availability_state").filter(|v| truthy(v)) {
+        s.insert("availability_state".into(), v.clone());
+    }
+    if let Some(v) = node.get("restricted").filter(|v| v.is_boolean()) {
+        s.insert("restricted".into(), v.clone());
+    }
+    let inf_i = (in_flight.is_finite() && in_flight >= 0.0).then_some(in_flight as i64);
+    let max_i = (live_max.is_finite() && live_max > 0.0).then_some(live_max as i64);
+    let reasons = vm2_gemini_admin::envview::attribute_gemini_saturation(
+        node.get("restrict_reasons"),
+        inf_i,
+        max_i,
+    );
+    s.insert(
+        "restrict_reasons".into(),
+        Value::Array(reasons.into_iter().map(Value::from).collect()),
+    );
+    if let Some(v) = node.get("unavailable_reasons").filter(|v| v.is_array()) {
+        s.insert("unavailable_reasons".into(), v.clone());
+    }
+    for k in ["restriction_until_ms", "effective_sub_weight"] {
+        let x = num0(node.get(k));
+        if x > 0.0 {
+            s.insert(k.into(), n(x));
+        }
+    }
+    Value::Object(s)
+}
+
+/// `poolScheduler.seatSnapshot(liveSnap)` for Claude (`claude_vm`), Codex (`codex_vm`), and
+/// Gemini (`gemini_env`) nodes from the live scheduler engine snapshot.
 pub fn seat_snapshot(snap: Option<&Value>, queue_max_cfg: f64) -> Map<String, Value> {
     let mut seats = Map::new();
     let mut codex_seats = Map::new();
+    let mut gemini_seats = Map::new();
     let mut out = Map::new();
     let Some(snap) = snap.filter(|s| s.get("nodes").is_some_and(Value::is_array)) else {
         out.insert("seats".into(), Value::Object(seats));
         out.insert("codex_seats".into(), Value::Object(codex_seats));
+        out.insert("gemini_seats".into(), Value::Object(gemini_seats));
         out.insert("global_queue_depth".into(), json!(0));
         out.insert("queue_max".into(), n(queue_max_cfg));
         out.insert("pools".into(), json!([]));
@@ -630,6 +691,25 @@ pub fn seat_snapshot(snap: Option<&Value>, queue_max_cfg: f64) -> Map<String, Va
     }
     for node in &nodes {
         let node_type = node.get("node_type").and_then(Value::as_str).unwrap_or("");
+        if node_type == "gemini_env" {
+            let env_id = node
+                .get("node_id")
+                .map(to_js_string)
+                .unwrap_or_default()
+                .trim()
+                .to_owned();
+            if env_id.is_empty() {
+                continue;
+            }
+            let key = node
+                .get("node_key")
+                .filter(|v| truthy(v))
+                .map(to_js_string)
+                .unwrap_or_else(|| format!("gemini_env:{env_id}"));
+            let rank = ranks.get(&key);
+            gemini_seats.insert(env_id, build_gemini_seat_entry(node, rank));
+            continue;
+        }
         if node_type != "claude_vm" && node_type != "codex_vm" {
             continue;
         }
@@ -666,6 +746,7 @@ pub fn seat_snapshot(snap: Option<&Value>, queue_max_cfg: f64) -> Map<String, Va
         .sum();
     out.insert("seats".into(), Value::Object(seats));
     out.insert("codex_seats".into(), Value::Object(codex_seats));
+    out.insert("gemini_seats".into(), Value::Object(gemini_seats));
     out.insert(
         "global_queue_depth".into(),
         n(num0(snap.get("global_queue_depth"))),
@@ -717,6 +798,7 @@ pub fn pool_scheduler_snapshot(live: Option<&Value>, routing: &Value) -> Value {
         "health_cache": {},
         "seats": seat.get("seats").cloned().unwrap_or(json!({})),
         "codex_seats": seat.get("codex_seats").cloned().unwrap_or(json!({})),
+        "gemini_seats": seat.get("gemini_seats").cloned().unwrap_or(json!({})),
         "main_pools": seat.get("main_pools").cloned().unwrap_or(Value::Null),
         "pool_queue": Value::Object(q),
     })
