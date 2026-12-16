@@ -13,6 +13,25 @@ function vm(over: Partial<Vm> = {}): Vm {
 }
 
 describe('filterVms fleet chips', () => {
+  it('sorts current and legacy spend keys by lifetime cost', () => {
+    const high = vm({
+      id: 'high',
+      window_7d_cost: 1,
+      lifetime_usage: { cost: 40, tokens: 99 },
+    })
+    const low = vm({
+      id: 'low',
+      window_7d_cost: 28,
+      lifetime_usage: { cost: 30, tokens: 99 },
+    })
+    for (const key of ['total', 'cost7'] as const) {
+      expect(sortVms([low, high], key, 'desc').map((row) => row.id)).toEqual([
+        'high',
+        'low',
+      ])
+    }
+  })
+
   const pool = vm({ id: 'pool', schedule_state: 'on', schedulable: true })
   const restricted = vm({
     id: 'restricted',

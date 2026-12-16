@@ -1,5 +1,6 @@
 import type { Dashboard } from '@/types/panel-overview'
 import type {
+  CredentialLifecycleSummary,
   Vm,
   VmClosedWindow,
   VmDetailPayload,
@@ -46,6 +47,7 @@ import {
   Meter,
   quotaWindowHint,
   ResetAt,
+  VmLifetimeMetric,
 } from '@/features/vm/detail-section-primitives'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { HealthScopePills } from '@/features/vm/health-status-badges'
@@ -63,6 +65,7 @@ import { telemetryStatusLabel } from './telemetry-status'
 
 type Props = {
   vm: Vm
+  lifecycle?: CredentialLifecycleSummary | null
   kernel?: VmKernelSnapshot | null
   acc: Record<string, unknown>
   proxy: VmProxySnap
@@ -192,6 +195,7 @@ export function VmStatusBoard(props: Props) {
   const perms = useVmPerms()
   const {
     vm,
+    lifecycle,
     kernel,
     acc,
     proxy,
@@ -461,6 +465,11 @@ export function VmStatusBoard(props: Props) {
                 {fmtNum(cost.tok)} tok
               </div>
             </div>
+            <VmLifetimeMetric
+              vm={vm}
+              lifecycle={lifecycle}
+              className='col-span-2'
+            />
           </div>
           <div className='mt-3 divide-y'>
             <Field label='代理' compact>

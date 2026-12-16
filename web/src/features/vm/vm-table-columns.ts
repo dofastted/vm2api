@@ -15,7 +15,6 @@ export const DEFAULT_COL_ORDER: readonly string[] = [
   'spend',
   'tokens',
   'perReq',
-  'total',
 ]
 
 /** 丢弃未知项和重复项；新列按默认相对顺序补尾，兼容旧布局。 */

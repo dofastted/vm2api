@@ -365,39 +365,51 @@ pub fn apply_cost_fields(
     );
 }
 
-/// `applyLifetimeUsage(vm, index)` (Claude: key = account_uuid when the slot has a token).
-fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<String, Value>) {
-    let key = if truthy(vm.get("has_token")) && truthy(vm.get("account_uuid")) {
-        Some(string(vm.get("account_uuid")))
+pub(crate) fn index_lifetime_accounts(billing: &Value) -> Option<HashMap<String, &Value>> {
+    Some(
+        billing
+            .get("lifetime_accounts")?
+            .as_array()?
+            .iter()
+            .map(|row| (string(row.get("account_id")), row))
+            .collect(),
+    )
+}
+
+/// `applyLifetimeUsage(vm, index)`.
+pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<String, &Value>) {
+    let key = if truthy(vm.get("has_token")) {
+        if super::summary::is_codex_vm_val(&Value::Object(vm.clone())) {
+            truthy(vm.get("org_uuid")).then(|| format!("openai:{}", string(vm.get("org_uuid"))))
+        } else {
+            truthy(vm.get("account_uuid")).then(|| string(vm.get("account_uuid")))
+        }
     } else {
         None
     };
-    let row = key.and_then(|k| index.get(&k));
-    let archive = row.is_some_and(|r| {
+    let row = key.and_then(|key| index.get(&key).copied());
+    let archive_has_usage = row.is_some_and(|r| {
         number_or0(r.get("total_cost")) > 0.0 || number_or0(r.get("total_tokens")) > 0.0
     });
-    let lc = vm
-        .get("credential_lifecycle")
-        .filter(|v| truthy(Some(v)))
-        .cloned();
-    if let (Some(lc), false) = (lc, archive) {
-        vm.insert(
-            "lifetime_usage".into(),
-            json!({
+    let lifecycle = vm.get("credential_lifecycle").filter(|lc| {
+        truthy(Some(lc))
+            && (!archive_has_usage
+                || ["requests", "total_cost", "total_tokens"]
+                    .iter()
+                    .any(|key| number_or0(lc.get(key)) > 0.0))
+    });
+    let usage = match lifecycle {
+        Some(lc) => json!({
                 "cost": num(number_or0(lc.get("total_cost"))),
                 "tokens": num(number_or0(lc.get("total_tokens"))),
                 "requests": num(number_or0(lc.get("requests"))),
-            }),
-        );
-        return;
-    }
-    vm.insert(
-        "lifetime_usage".into(),
-        json!({
+        }),
+        None => json!({
             "cost": num(number_or0(row.and_then(|r| r.get("total_cost")))),
             "tokens": num(number_or0(row.and_then(|r| r.get("total_tokens")))),
         }),
-    );
+    };
+    vm.insert("lifetime_usage".into(), usage);
 }
 
 /// `stampVmBilling(vms, billing, accounts)` (the return value is not used by the list).
@@ -406,15 +418,7 @@ pub fn stamp_vm_billing(items: &mut [Value], billing: Option<&Value>, now: f64) 
         return;
     };
     let index = index_billing_accounts(billing);
-    let lifetime: Option<HashMap<String, Value>> = match billing.get("lifetime_accounts") {
-        Some(Value::Array(rows)) => Some(
-            rows.iter()
-                .map(|r| (string(r.get("account_id")), r.clone()))
-                .collect(),
-        ),
-        Some(v) if truthy(Some(v)) => Some(HashMap::new()),
-        _ => None,
-    };
+    let lifetime = index_lifetime_accounts(billing);
     let covered = billing.get("log_coverage_start");
     for item in items.iter_mut() {
         let row = lookup_billing(&index, item).cloned();
@@ -424,5 +428,100 @@ pub fn stamp_vm_billing(items: &mut [Value], billing: Option<&Value>, now: f64) 
                 apply_lifetime_usage(m, l);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::slots::{
+        detail::{DetailFacts, build_vm_detail},
+        view::ListInputs,
+    };
+    use crate::p10::dashboard::stamp_vm_billing_pub;
+
+    #[test]
+    fn list_detail_and_dashboard_agree_on_credential_and_account_totals() {
+        let billing = json!({
+            "lifetime_accounts": [
+                {"account_id": "claude-account", "total_cost": 12.5, "total_tokens": 900},
+                {"account_id": "openai:codex-account", "total_cost": 20.5, "total_tokens": 1000},
+                {"account_id": "codex-account", "total_cost": 99, "total_tokens": 9999},
+                {"account_id": "vm-01", "total_cost": 99, "total_tokens": 9999},
+            ]
+        });
+        let inputs = ListInputs {
+            billing: Some(billing.clone()),
+            ..Default::default()
+        };
+        for (raw, archived) in [
+            (
+                json!({"id": "vm-01", "claude": {"has_access": true, "account_uuid": "claude-account"}}),
+                json!({"cost": 12.5, "tokens": 900}),
+            ),
+            (
+                json!({"id": "vm-01", "platform": "openai", "codex": {"has_access": true, "chatgpt_account_id": "codex-account"}}),
+                json!({"cost": 20.5, "tokens": 1000}),
+            ),
+        ] {
+            for (lifecycle, expected) in [
+                (Value::Null, archived.clone()),
+                (
+                    json!({"requests": 0, "total_cost": 0, "total_tokens": 0}),
+                    archived,
+                ),
+                (
+                    json!({"requests": 3}),
+                    json!({"cost": 0, "tokens": 0, "requests": 3}),
+                ),
+                (
+                    json!({"total_cost": 2.5, "total_tokens": 180, "requests": 5}),
+                    json!({"cost": 2.5, "tokens": 180, "requests": 5}),
+                ),
+            ] {
+                let facts = DetailFacts {
+                    lifecycle_detail: Some(json!({"credential_lifecycle": lifecycle})),
+                    ..Default::default()
+                };
+                let detail = build_vm_detail(
+                    "vm-01",
+                    Some(&raw),
+                    &[],
+                    &inputs,
+                    &facts,
+                    "admin",
+                    None,
+                    true,
+                    0.0,
+                )
+                .unwrap();
+                let detail_vm = &detail["data"]["vm"];
+                assert_eq!(detail_vm["lifetime_usage"], expected);
+
+                let mut vm = detail_vm.clone();
+                vm.as_object_mut().unwrap().remove("lifetime_usage");
+                let mut list = [vm.clone()];
+                let mut dashboard = [vm];
+                stamp_vm_billing(&mut list, Some(&billing), 0.0);
+                stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+                assert_eq!(list[0]["lifetime_usage"], expected);
+                assert_eq!(dashboard[0]["lifetime_usage"], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn unbound_slot_does_not_inherit_account_usage() {
+        let mut vms = [json!({"platform": "openai", "org_uuid": "org", "has_token": false})];
+        let billing =
+            json!({"lifetime_accounts": [{"account_id": "openai:org", "total_cost": 25}]});
+        stamp_vm_billing(&mut vms, Some(&billing), 0.0);
+        assert_eq!(vms[0]["lifetime_usage"], json!({"cost": 0, "tokens": 0}));
+        vms[0]["credential_lifecycle"] = json!({});
+        stamp_vm_billing(&mut vms, Some(&billing), 0.0);
+        assert_eq!(
+            vms[0]["lifetime_usage"],
+            json!({"cost": 0, "tokens": 0, "requests": 0})
+        );
     }
 }

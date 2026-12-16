@@ -6,12 +6,76 @@ import {
   formatLifecycleDuration,
   isLeftoverUsageAccount,
   isLeftoverUsageRow,
+  sumVmLifetimeUsage,
   usageAccountForVm,
   vmTotalCost,
   vmTotalRequests,
   vmTotalTokens,
 } from '@/lib/vm-usage'
 import { vmCostLedger } from './vm-usage'
+
+describe('fleet lifetime usage', () => {
+  it('counts independent lifecycles once each and dedupes account fallbacks separately', () => {
+    const account: Vm = {
+      id: 'fallback',
+      account_uuid: 'shared',
+      lifetime_usage: { cost: 30, tokens: 300 },
+    }
+    const credential: Vm = {
+      ...account,
+      id: 'credential',
+      credential_lifecycle: {
+        lifecycle_id: 'lc-1',
+        credential_key: 'shared',
+        provider: 'anthropic',
+        status: 'active',
+        loaded_at: null,
+        requests: 1,
+        success_requests: 1,
+        error_requests: 0,
+        total_cost: 5,
+        total_tokens: 50,
+      },
+    }
+    const lifecycle = credential.credential_lifecycle!
+    const codex: Vm = {
+      id: 'codex-1',
+      platform: 'openai',
+      org_uuid: 'shared',
+      lifetime_usage: { cost: 20, tokens: 200 },
+    }
+    const vms = [
+      account,
+      { ...account, id: 'fallback-copy' },
+      credential,
+      { ...credential, id: 'credential-copy' },
+      {
+        ...credential,
+        id: 'another',
+        credential_lifecycle: { ...lifecycle, lifecycle_id: 'lc-2' },
+      },
+      {
+        ...credential,
+        id: 'empty',
+        credential_lifecycle: {
+          ...lifecycle,
+          lifecycle_id: 'empty',
+          requests: 0,
+          total_cost: 0,
+          total_tokens: 0,
+        },
+      },
+      codex,
+      { ...codex, id: 'codex-2' },
+      { id: 'retained', total_cost: 2, total_tokens: 20 },
+    ]
+    expect(sumVmLifetimeUsage(vms)).toEqual({ cost: 62, tokens: 620 })
+    expect(sumVmLifetimeUsage([...vms].reverse())).toEqual({
+      cost: 62,
+      tokens: 620,
+    })
+  })
+})
 
 describe('billingRowSlot', () => {
   const byId = new Map<string, Vm>([

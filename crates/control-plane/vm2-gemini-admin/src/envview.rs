@@ -30,6 +30,96 @@ pub const STATES: &[&str] = &[
 ];
 pub const MAX_CONCURRENCY: i64 = 64;
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collab::ModelProjection;
+    use serde_json::json;
+
+    struct ViewDefaults;
+
+    impl EnvCatalog for ViewDefaults {
+        fn project_models(&self, _: &Value) -> ModelProjection {
+            ModelProjection::default()
+        }
+
+        fn quota_status(&self, _: Option<&Value>, _: &[String], _: i64) -> Value {
+            Value::Null
+        }
+    }
+
+    impl ProfileSanitizer for ViewDefaults {
+        fn sanitize(&self, _: &Value) -> Option<Value> {
+            None
+        }
+    }
+
+    #[test]
+    fn lifetime_usage_prefers_current_lifecycle_then_archive_then_retained_logs() {
+        let env = json!({"id": "env-01", "proxy_id": "proxy-01", "auth_state": "authorized"});
+        let archive = [
+            (
+                "env-01".into(),
+                json!({"total_cost": 4, "total_tokens": 40}),
+            ),
+            (
+                "gemini:slot:env-01".into(),
+                json!({"total_cost": 8, "total_tokens": 80}),
+            ),
+            (
+                "gemini:credential".into(),
+                json!({"total_cost": 16, "total_tokens": 160}),
+            ),
+        ];
+        let retained = json!({"total_cost": 2, "total_tokens": 20, "requests": 7});
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 0);
+        opts.lifetime_accounts = Some(&archive);
+        opts.usage = retained.clone();
+        for (lifecycle, expected) in [
+            (
+                json!({"credential_key": "gemini:credential", "total_cost": 3, "total_tokens": 30, "requests": 5}),
+                json!({"cost": 3, "tokens": 30, "requests": 5}),
+            ),
+            (
+                json!({"credential_key": "gemini:credential"}),
+                json!({"cost": 28, "tokens": 280, "requests": 7}),
+            ),
+            (
+                json!({"credential_key": "gemini:slot:env-01"}),
+                json!({"cost": 12, "tokens": 120, "requests": 7}),
+            ),
+            (
+                Value::Null,
+                json!({"cost": 12, "tokens": 120, "requests": 7}),
+            ),
+        ] {
+            opts.credential_lifecycle = Some(lifecycle);
+            assert_eq!(
+                environment_view(&env, &opts).unwrap()["lifetime_usage"],
+                expected
+            );
+        }
+        opts.lifetime_accounts = None;
+        opts.credential_lifecycle = Some(json!({}));
+        assert_eq!(
+            environment_view(&env, &opts).unwrap()["lifetime_usage"],
+            json!({"cost": 2, "tokens": 20, "requests": 7})
+        );
+        opts.usage = Value::Null;
+        assert_eq!(
+            environment_view(&env, &opts).unwrap()["lifetime_usage"],
+            json!({"cost": 0, "tokens": 0, "requests": 0})
+        );
+        opts.credential_lifecycle = None;
+        assert!(
+            environment_view(&env, &opts)
+                .unwrap()
+                .get("lifetime_usage")
+                .is_none()
+        );
+    }
+}
+
 static CAPABILITY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[a-z0-9_]{1,40}$").expect("capability regex"));
 static LABEL: LazyLock<Regex> =
@@ -839,7 +929,6 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let slot_seq = jsv::is_integer(f(&ident, "slot_seq"))
         .map(|_| ident["slot_seq"].clone())
         .or_else(|| jsv::is_integer(f(pref, "slot_seq")).map(|_| pref["slot_seq"].clone()));
-    // Lifetime usage: the archive first, else the lifecycle counters, else the retained logs.
     let lifecycle = o.credential_lifecycle.clone();
     let lc = lifecycle.clone().unwrap_or(Value::Null);
     let (mut archive_cost, mut archive_tokens) = (0.0, 0.0);
@@ -871,34 +960,38 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     }
     let usage_set = truthy(&o.usage);
     let lifecycle_set = lifecycle.as_ref().is_some_and(truthy);
-    let lifetime_usage: Option<Value> = if archive_cost > 0.0 || archive_tokens > 0.0 {
-        let mut m = Map::new();
-        m.insert("cost".into(), number(archive_cost));
-        m.insert("tokens".into(), number(archive_tokens));
-        if lifecycle_set {
-            m.insert("requests".into(), number(num_or0(lc.get("requests"))));
-        } else if usage_set {
-            m.insert("requests".into(), number(num_or0(o.usage.get("requests"))));
-        }
-        Some(Value::Object(m))
-    } else if lifecycle_set {
-        let mut m = Map::new();
-        m.insert("cost".into(), number(num_or0(lc.get("total_cost"))));
-        m.insert("tokens".into(), number(num_or0(lc.get("total_tokens"))));
-        m.insert("requests".into(), number(num_or0(lc.get("requests"))));
-        Some(Value::Object(m))
-    } else if usage_set {
-        let mut m = Map::new();
-        m.insert("cost".into(), number(num_or0(o.usage.get("total_cost"))));
-        m.insert(
-            "tokens".into(),
-            number(num_or0(o.usage.get("total_tokens"))),
-        );
-        m.insert("requests".into(), number(num_or0(o.usage.get("requests"))));
-        Some(Value::Object(m))
-    } else {
-        None
+    let has_usage = |row: &Value| {
+        ["requests", "total_cost", "total_tokens"]
+            .iter()
+            .any(|key| num_or0(row.get(key)) > 0.0)
     };
+    let usage_totals = |row: &Value| {
+        serde_json::json!({
+            "cost": number(num_or0(row.get("total_cost"))),
+            "tokens": number(num_or0(row.get("total_tokens"))),
+            "requests": number(num_or0(row.get("requests"))),
+        })
+    };
+    let archive_has_usage = archive_cost > 0.0 || archive_tokens > 0.0;
+    let lifetime_usage =
+        if lifecycle_set && (has_usage(&lc) || (!archive_has_usage && !has_usage(&o.usage))) {
+            Some(usage_totals(&lc))
+        } else if archive_has_usage {
+            let mut m = Map::new();
+            m.insert("cost".into(), number(archive_cost));
+            m.insert("tokens".into(), number(archive_tokens));
+            if let Some(requests) = f(&lc, "requests")
+                .filter(|requests| !requests.is_null())
+                .or_else(|| f(&o.usage, "requests").filter(|requests| !requests.is_null()))
+            {
+                m.insert("requests".into(), number(num_or0(Some(requests))));
+            }
+            Some(Value::Object(m))
+        } else if usage_set {
+            Some(usage_totals(&o.usage))
+        } else {
+            None
+        };
     let current_account =
         normalize_subscription_account_key(gemini_email_of(value).map(Value::from).as_ref())
             .or_else(|| {
