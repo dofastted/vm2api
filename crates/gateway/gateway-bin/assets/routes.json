@@ -160,6 +160,110 @@
    "owner_target": "rust"
   },
   {
+   "method": "POST",
+   "path": "/v1/audio/transcriptions",
+   "aliases": [
+    "/audio/transcriptions"
+   ],
+   "group": "inference",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/inference_extra.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/files",
+   "aliases": [
+    "/files"
+   ],
+   "group": "inference",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/inference_extra.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/realtime/calls",
+   "aliases": [
+    "/realtime/calls"
+   ],
+   "group": "inference",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/inference_extra.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/v1/realtime",
+   "aliases": [
+    "/realtime"
+   ],
+   "group": "inference",
+   "node_impl": "rust-only (426 websocket_upgrade_required)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "WS",
+   "path": "/v1/realtime",
+   "aliases": [
+    "/realtime"
+   ],
+   "group": "inference",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/inference_extra.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/v1/realtime/calls/:call_id",
+   "aliases": [
+    "/realtime/calls/:call_id"
+   ],
+   "group": "inference",
+   "node_impl": "rust-only (426 websocket_upgrade_required)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "WS",
+   "path": "/v1/realtime/calls/:call_id",
+   "aliases": [
+    "/realtime/calls/:call_id"
+   ],
+   "group": "inference",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/inference_extra.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "POST",
+   "path": "/v1/realtime/calls/:call_id/hangup",
+   "aliases": [
+    "/realtime/calls/:call_id/hangup"
+   ],
+   "group": "inference",
+   "node_impl": "rust-only (crates/gateway/gateway-bin/src/cp_routes/inference_extra.rs)",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
    "method": "GET",
    "path": "/v1/models",
    "aliases": [

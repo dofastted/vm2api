@@ -939,7 +939,7 @@ fetch_file() {
 # 镜像安装：只落部署文件，不 clone 仓库，不在本机构建。
 fetch_release_files() {
   local tag="$1"
-  mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts"
+  mkdir -p "${INSTALL_DIR}/deploy" "${INSTALL_DIR}/scripts" "${INSTALL_DIR}/legacy/scripts"
   info "下载部署文件 ${tag} → ${INSTALL_DIR}"
   if [ -f "${INSTALL_DIR}/docker-compose.yml" ]; then
     fetch_file "$tag" docker-compose.yml "${INSTALL_DIR}/docker-compose.yml.upstream"
@@ -965,7 +965,10 @@ fetch_release_files() {
   fetch_file "$tag" deploy/install.sh "${INSTALL_DIR}/deploy/install.sh" 1
   fetch_file "$tag" deploy/install-pg.sh "${INSTALL_DIR}/deploy/install-pg.sh" 1
   fetch_file "$tag" deploy/replace-db-to-pg.sh "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 1
-  fetch_file "$tag" scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" 1
+  fetch_file "$tag" legacy/scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" 1
+  if [ ! -f "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" ]; then
+    fetch_file "$tag" scripts/migrate-sqlite-to-pg.mjs "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" 1
+  fi
   fetch_file "$tag" deploy/payload.json "${INSTALL_DIR}/deploy/payload.json" 1
   fetch_file "$tag" scripts/fetch-payload.mjs "${INSTALL_DIR}/scripts/fetch-payload.mjs" 1
   chmod +x "${INSTALL_DIR}/deploy/install.sh" "${INSTALL_DIR}/deploy/install-pg.sh" "${INSTALL_DIR}/deploy/replace-db-to-pg.sh" 2>/dev/null || true
@@ -1267,13 +1270,17 @@ GEMINI_DEFAULT_FETCH_FILES=(
 )
 
 # Resolve the artifact-grant helper path required by the target tag's
-# scripts/fetch-artifact-grant.mjs: newer tags import src/lib/gemini/artifact-grant.mjs
-# while historical v2.0.0..v2.0.141 and v1.5.146..v1.5.160 tags import src/lib/admin/artifact-grant.mjs.
+# scripts/fetch-artifact-grant.mjs: current tags import legacy/node/src/lib/gemini/artifact-grant.mjs,
+# pre-cleanup tags import src/lib/gemini/artifact-grant.mjs, and historical v2.0.0..v2.0.141 /
+# v1.5.146..v1.5.160 tags import src/lib/admin/artifact-grant.mjs.
 fetch_gemini_artifact_grant_module() {
-  local tag="$1" mode="$2" root="$3" check_source_root="${4:-0}" rel="src/lib/gemini/artifact-grant.mjs"
-  if [ -f "${root}/scripts/fetch-artifact-grant.mjs" ] &&
-    grep -Fq '../src/lib/admin/artifact-grant.mjs' "${root}/scripts/fetch-artifact-grant.mjs"; then
-    rel="src/lib/admin/artifact-grant.mjs"
+  local tag="$1" mode="$2" root="$3" check_source_root="${4:-0}" rel="legacy/node/src/lib/gemini/artifact-grant.mjs"
+  if [ -f "${root}/scripts/fetch-artifact-grant.mjs" ]; then
+    if grep -Fq '../src/lib/admin/artifact-grant.mjs' "${root}/scripts/fetch-artifact-grant.mjs"; then
+      rel="src/lib/admin/artifact-grant.mjs"
+    elif grep -Fq '../src/lib/gemini/artifact-grant.mjs' "${root}/scripts/fetch-artifact-grant.mjs"; then
+      rel="src/lib/gemini/artifact-grant.mjs"
+    fi
   fi
   if [ "$mode" = source ] && [ "$check_source_root" = 1 ]; then
     python3 - "${INSTALL_DIR}/${rel}" <<'PY' || return 1
@@ -1328,7 +1335,7 @@ PY
   local -a files=(scripts/gemini-maintenance.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py deploy/gemini-maintenance.service.example
     scripts/gemini-host.py scripts/gemini_host_account.py scripts/gemini_host_inference.py
     scripts/gemini_host_native.py scripts/gemini-host-egress.sh "${GEMINI_DEFAULT_FETCH_FILES[@]}"
-    scripts/install-gemini-payload.mjs src/lib/gemini/payload.mjs deploy/payload.json deploy/gemini-host.service.example)
+    legacy/scripts/install-gemini-payload.mjs legacy/node/src/lib/gemini/payload.mjs deploy/payload.json deploy/gemini-host.service.example)
   for file in "${files[@]}"; do
     if [ "$mode" = source ]; then
       python3 - "${INSTALL_DIR}/${file}" <<'PY' || return 1
@@ -1635,7 +1642,7 @@ prepare_gemini_host() (
 
   local -a files=(deploy/gemini-host.service.example scripts/gemini-host.py scripts/gemini_host_apparmor.py scripts/gemini_agy_patch.py
     scripts/gemini_host_account.py scripts/gemini_host_inference.py scripts/gemini_host_native.py
-    scripts/gemini-host-egress.sh scripts/install-gemini-payload.mjs src/lib/gemini/payload.mjs)
+    scripts/gemini-host-egress.sh legacy/scripts/install-gemini-payload.mjs legacy/node/src/lib/gemini/payload.mjs)
   for file in "${files[@]}"; do
     if ! fetch_gemini_host_file "$tag" "$mode" "$file" "${staging}/${file}"; then
       err "无法获取 ${tag} 的 Gemini 宿主服务文件: $file"
@@ -1807,7 +1814,9 @@ PY
     local staged_payload
     staged_payload="$(mktemp -d "${INSTALL_DIR}/share/gemini/.prepare-payload.XXXXXX")" || return 1
     rmdir "$staged_payload" || return 1
-    if ! node "${staging}/scripts/install-gemini-payload.mjs" \
+    local installer_script="${staging}/legacy/scripts/install-gemini-payload.mjs"
+    [ -f "$installer_script" ] || installer_script="${staging}/scripts/install-gemini-payload.mjs"
+    if ! node "$installer_script" \
       --source "$default_source" --public-key "$public_key_path" --dest "$staged_payload"; then
       rm -rf -- "$staged_payload"
       err "新版本 CRAGGemini 签名载荷校验失败，已保留现有版本"
@@ -2674,10 +2683,16 @@ refresh_slot_services() {
   # A stale kin-egress can keep the old binary and its listen port after this
   # refresh. Leaving that as a warning reports the upgrade done while the old
   # exit is still serving traffic.
-  if ! docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
+  local fleet_script=""
+  if docker exec "$SERVICE_NAME" test -f /opt/vm2api/legacy/scripts/fleet-services.mjs >/dev/null 2>&1; then
+    fleet_script=/opt/vm2api/legacy/scripts/fleet-services.mjs
+  elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
+    fleet_script=/opt/vm2api/scripts/fleet-services.mjs
+  fi
+  if [ -z "$fleet_script" ]; then
     err "控制面缺少槽刷新脚本，不能确认槽内二进制已换到当前版本"
     exit 1
-  elif ! docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/fleet-services.mjs; then
+  elif ! docker exec "$SERVICE_NAME" node "$fleet_script"; then
     err "槽内二进制刷新失败，见上方逐槽报告；失败的槽可能仍在跑旧的 cli-node / kin-egress"
     exit 1
   fi
@@ -2765,10 +2780,17 @@ cmd_update_crag() {
     return 1
   fi
   if [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api "$CRAG_TARGET_VERSION"
+    local update_script=/opt/vm2api/legacy/scripts/update-crag.mjs
+    if ! docker exec "$SERVICE_NAME" test -f "$update_script" >/dev/null 2>&1 &&
+      docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/update-crag.mjs >/dev/null 2>&1; then
+      update_script=/opt/vm2api/scripts/update-crag.mjs
+    fi
+    docker exec "$SERVICE_NAME" node "$update_script" /opt/vm2api "$CRAG_TARGET_VERSION"
     return
   fi
-  node "${INSTALL_DIR}/scripts/update-crag.mjs" "$INSTALL_DIR" "$CRAG_TARGET_VERSION"
+  local host_update_script="${INSTALL_DIR}/legacy/scripts/update-crag.mjs"
+  [ -f "$host_update_script" ] || host_update_script="${INSTALL_DIR}/scripts/update-crag.mjs"
+  node "$host_update_script" "$INSTALL_DIR" "$CRAG_TARGET_VERSION"
 }
 
 update_default_crag() {
@@ -2797,7 +2819,12 @@ cmd_fleet_reconcile() {
     err "控制面容器 ${SERVICE_NAME} 未运行，请先启动控制面后执行 fleet-reconcile"
     return 1
   fi
-  local -a args=(/opt/vm2api/scripts/fleet-services.mjs /opt/vm2api --reconcile)
+  local fleet_script=/opt/vm2api/legacy/scripts/fleet-services.mjs
+  if ! docker exec "$SERVICE_NAME" test -f "$fleet_script" >/dev/null 2>&1 &&
+    docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/fleet-services.mjs >/dev/null 2>&1; then
+    fleet_script=/opt/vm2api/scripts/fleet-services.mjs
+  fi
+  local -a args=("$fleet_script" /opt/vm2api --reconcile)
   [ "$RECONCILE_DRY_RUN" = 1 ] && args+=(--dry-run)
   [ "$RECONCILE_PULL_CRAG" = 1 ] && args+=(--pull-crag)
   [ "$RECONCILE_RECREATE_OUTDATED" = 1 ] && args+=(--recreate-outdated)
@@ -2847,15 +2874,27 @@ cmd_vm_maintain() {
 
   local rc=0
   if [ "$MAINTAIN_OFFLINE" != 1 ] && [ "$(docker inspect --format '{{.State.Running}}' "$SERVICE_NAME" 2>/dev/null || true)" = true ]; then
-    if ! docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-      err "控制面容器 ${SERVICE_NAME} 中未找到 /opt/vm2api/scripts/vm-maintain.mjs，请先升级控制面版本"
+    local maintain_script=""
+    if docker exec "$SERVICE_NAME" test -f /opt/vm2api/legacy/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+      maintain_script=/opt/vm2api/legacy/scripts/vm-maintain.mjs
+    elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+      maintain_script=/opt/vm2api/scripts/vm-maintain.mjs
+    fi
+    if [ -z "$maintain_script" ]; then
+      err "控制面容器 ${SERVICE_NAME} 中未找到 /opt/vm2api/legacy/scripts/vm-maintain.mjs，请先升级控制面版本"
       return 1
     fi
-    docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api "${args[@]}" || rc=$?
+    docker exec "$SERVICE_NAME" node "$maintain_script" /opt/vm2api "${args[@]}" || rc=$?
     return "$rc"
   fi
 
-  if [ -f "${INSTALL_DIR}/scripts/vm-maintain.mjs" ] && command -v node >/dev/null 2>&1; then
+  local host_maintain_script=""
+  if [ -f "${INSTALL_DIR}/legacy/scripts/vm-maintain.mjs" ]; then
+    host_maintain_script="${INSTALL_DIR}/legacy/scripts/vm-maintain.mjs"
+  elif [ -f "${INSTALL_DIR}/scripts/vm-maintain.mjs" ]; then
+    host_maintain_script="${INSTALL_DIR}/scripts/vm-maintain.mjs"
+  fi
+  if [ -n "$host_maintain_script" ] && command -v node >/dev/null 2>&1; then
     if [ "$MAINTAIN_OFFLINE" != 1 ]; then
       if [ "$MAINTAIN_JSON" = 1 ]; then
         warn "控制面容器 ${SERVICE_NAME} 未运行，改用本地离线模式 (--offline) 执行 vm-maintain" >&2
@@ -2864,11 +2903,11 @@ cmd_vm_maintain() {
       fi
       args+=(--offline)
     fi
-    node "${INSTALL_DIR}/scripts/vm-maintain.mjs" "${INSTALL_DIR}" "${args[@]}" || rc=$?
+    node "$host_maintain_script" "${INSTALL_DIR}" "${args[@]}" || rc=$?
     return "$rc"
   fi
 
-  err "控制面容器 ${SERVICE_NAME} 未运行（且本机无 ${INSTALL_DIR}/scripts/vm-maintain.mjs），请先启动控制面后重试"
+  err "控制面容器 ${SERVICE_NAME} 未运行（且本机无 ${INSTALL_DIR}/legacy/scripts/vm-maintain.mjs），请先启动控制面后重试"
   return 1
 }
 
@@ -2885,15 +2924,21 @@ run_upgrade_vm_maintain() {
     err "控制面容器 ${SERVICE_NAME} 未运行，无法执行升级后 VM 统一巡检修复"
     return 1
   fi
-  if ! docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
-    warn "当前控制面镜像未包含 scripts/vm-maintain.mjs，跳过自动 VM 巡检修复"
+  local maintain_script=""
+  if docker exec "$SERVICE_NAME" test -f /opt/vm2api/legacy/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+    maintain_script=/opt/vm2api/legacy/scripts/vm-maintain.mjs
+  elif docker exec "$SERVICE_NAME" test -f /opt/vm2api/scripts/vm-maintain.mjs >/dev/null 2>&1; then
+    maintain_script=/opt/vm2api/scripts/vm-maintain.mjs
+  fi
+  if [ -z "$maintain_script" ]; then
+    warn "当前控制面镜像未包含 legacy/scripts/vm-maintain.mjs，跳过自动 VM 巡检修复"
     return 0
   fi
   if [ "$SYNC_WRAP" != 1 ]; then
     refresh_kvm_runner_images
   fi
   info "执行升级后 VM 状态/配置漂移/磁盘统一巡检修复..."
-  if ! docker exec "$SERVICE_NAME" node /opt/vm2api/scripts/vm-maintain.mjs /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
+  if ! docker exec "$SERVICE_NAME" node "$maintain_script" /opt/vm2api --apply --components=inventory,config,disk,runtime,circuit; then
     err "升级后 VM 统一巡检修复失败，请检查上方逐项报告或手动执行: bash ${INSTALL_DIR}/deploy/install.sh vm-maintain --apply"
     return 1
   fi

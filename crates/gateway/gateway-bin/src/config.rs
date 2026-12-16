@@ -396,10 +396,22 @@ impl GatewayConfig {
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| "node".to_owned());
         // The Node fallback entry is a runtime interface, not a source-tree assumption:
-        // `KIN_NODE_SCRIPT` wins, the image layout (`<root>/src/server.mjs`) is the default.
+        // `KIN_NODE_SCRIPT` wins; otherwise `<root>/legacy/node/src/server.mjs` is the default,
+        // falling back to `<root>/src/server.mjs` when only the pre-cleanup path exists.
         let node_script = resolve_path_override_from_raw(
             std::env::var("KIN_NODE_SCRIPT").ok().as_deref(),
-            || project_root.join("src").join("server.mjs"),
+            || {
+                let primary = project_root
+                    .join("legacy")
+                    .join("node")
+                    .join("src")
+                    .join("server.mjs");
+                if primary.exists() {
+                    return primary;
+                }
+                let fallback = project_root.join("src").join("server.mjs");
+                if fallback.exists() { fallback } else { primary }
+            },
         );
         let manage_node = std::env::var("KIN_GATEWAY_MANAGE_NODE")
             .ok()

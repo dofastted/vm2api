@@ -66,6 +66,8 @@ pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 16;
 pub const DEFAULT_MAX_ACCOUNTS_PER_REQUEST: usize = 4;
 pub const STREAM_IDLE_TIMEOUT_MIN_MS: u64 = 30_000;
 pub const STREAM_IDLE_TIMEOUT_MAX_MS: u64 = 3_600_000;
+/// Gemini sampling/encoding of `video/*` input delays the first byte far beyond text turns.
+pub const GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER: u64 = 2;
 pub const HEADER_KIN_SPEC_STRIPPED: &str = "x-kin-spec-stripped";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 
@@ -173,6 +175,11 @@ impl AnthropicRequestContext {
                 .is_some_and(|o| o.official_auxiliary)
     }
 }
+
+/// `routing.gemini.pool.first_byte_timeout_ms` default (`DEFAULT_GEMINI_ROUTING` /
+/// `vm2-core` routing normalize): a Gemini turn without an explicit pool value waits 180s for its
+/// first byte, not the generic 600s `failover.first_byte_timeout_ms`.
+pub const GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS: u64 = 180_000;
 
 #[derive(Debug)]
 pub struct GatewayStreamResponse {
@@ -352,13 +359,40 @@ impl FailoverConfig {
             .and_then(|p| p.get("first_byte_timeout_ms"))
             .and_then(json_positive_u64)
             .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
-            .unwrap_or(self.first_byte_timeout_ms);
+            .unwrap_or_else(|| {
+                // An explicit `routing.failover.first_byte_timeout_ms` still applies (already
+                // resolved into `self`); otherwise the Gemini pool default, not the generic 600s.
+                let explicit_failover = routing
+                    .get("failover")
+                    .and_then(|f| f.get("first_byte_timeout_ms"))
+                    .and_then(json_positive_u64)
+                    .is_some();
+                if explicit_failover {
+                    self.first_byte_timeout_ms
+                } else {
+                    GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS
+                }
+            });
         let idle = pool
             .and_then(|p| p.get("idle_timeout_ms"))
             .and_then(json_positive_u64)
             .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
             .unwrap_or(self.stream_idle_timeout_ms);
         (fb, idle)
+    }
+
+    /// Video-weighted Gemini first-byte budget: a turn carrying `video/*` media gets
+    /// `GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER`x the resolved budget (e.g. 180s -> 360s), capped at
+    /// `STREAM_IDLE_TIMEOUT_MAX_MS`; anything else keeps the configured budget unchanged.
+    pub fn weight_gemini_first_byte_ms(first_byte_ms: u64, has_video: bool) -> u64 {
+        if has_video {
+            first_byte_ms
+                .saturating_mul(GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER)
+                .min(STREAM_IDLE_TIMEOUT_MAX_MS)
+                .max(first_byte_ms)
+        } else {
+            first_byte_ms
+        }
     }
 
     /// Resolve `max_account_switches` for Gemini: inherit `settings/pool` (`routing.failover`)
@@ -513,6 +547,8 @@ pub struct FailoverRunner {
     previous_responses: Arc<crate::unified::PreviousResponseStore>,
     gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
     gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
+    codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
+    codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     config: FailoverConfig,
 }
 
@@ -590,6 +626,8 @@ impl FailoverRunner {
             previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
             gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
             gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
+            codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
+            codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             config,
         }
     }
@@ -646,6 +684,14 @@ impl FailoverRunner {
 
     pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
         &self.gemini_session_presets
+    }
+
+    pub fn codex_file_registry(&self) -> &Arc<crate::codex_uds::CodexFileOwnershipRegistry> {
+        &self.codex_files
+    }
+
+    pub fn codex_realtime_registry(&self) -> &Arc<crate::codex_uds::CodexRealtimeCallRegistry> {
+        &self.codex_realtime
     }
 
     /// Resolves prompt cache TTL following Node SSOT (`src/lib/protocol/cache-ttl.mjs`):
@@ -2641,12 +2687,23 @@ impl FailoverRunner {
                     .to_owned();
                 let sticky_betas =
                     merge_sticky_rejected_betas(&target_acct, selected.node_key.as_str());
-                let (crag_fixed_official, prompt_spec) = resolve_crag_prompt_spec_for_dispatch(
+                let (crag_fixed_official, mut prompt_spec) = resolve_crag_prompt_spec_for_dispatch(
                     ctx,
                     vm.vm_id.as_str(),
                     &routing.raw,
                     &active_spec,
                 );
+                let accepts_caller_cwd = crate::unified::vm_accepts_caller_cwd(&self.engine, &vm);
+                let detected_caller_cwd = if accepts_caller_cwd {
+                    gateway_ir::extract_caller_cwd_from_json_body(&req.body_json)
+                } else {
+                    None
+                };
+                if prompt_spec.sections.environment.enabled {
+                    prompt_spec.sections.environment.cwd = detected_caller_cwd.clone();
+                } else {
+                    prompt_spec.sections.environment.cwd = None;
+                }
                 let sticky_switched = acquired
                     .prior_node_key
                     .as_ref()
@@ -2707,7 +2764,8 @@ impl FailoverRunner {
                     provider_result_v2: self.config.provider_result_v2,
                     cache_ttl: None,
                     preserve_cache_breakpoints: None,
-                    virtual_cwd: vm.virtual_cwd.clone(),
+                    virtual_cwd: None,
+                    caller_cwd: detected_caller_cwd,
                     first_user_prefix: None,
                     slot_switched: Some(sticky_switched),
                     is_tool_continuation: None,
@@ -4269,6 +4327,7 @@ fn resolve_crag_prompt_sections(
             model_extra: resolved.environment.model_extra,
             timezone_value: resolved.environment.timezone_value,
             locale_value: resolved.environment.locale_value,
+            cwd: None,
         },
     }
 }

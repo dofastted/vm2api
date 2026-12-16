@@ -301,8 +301,8 @@ class Fixture:
                 f"{BUNDLE}/scripts/gemini-maintenance.py": (
                     REPO / "scripts/gemini-maintenance.py"
                 ).read_bytes(),
-                f"{BUNDLE}/src/lib/gemini/payload.mjs": (
-                    REPO / "src/lib/gemini/payload.mjs"
+                f"{BUNDLE}/legacy/node/src/lib/gemini/payload.mjs": (
+                    REPO / "legacy/node/src/lib/gemini/payload.mjs"
                 ).read_bytes(),
                 f"{BUNDLE}/deploy/payload.json": descriptor,
                 f"{BUNDLE}/catalog.json": json.dumps(catalog),
@@ -339,7 +339,7 @@ class Fixture:
             files={
                 "/fixture/gateway.mjs": GATEWAY,
                 "/fixture/maintenance.mjs": (
-                    REPO / "src/lib/gemini/maintenance.mjs"
+                    REPO / "legacy/node/src/lib/gemini/maintenance.mjs"
                 ).read_bytes(),
             },
         )

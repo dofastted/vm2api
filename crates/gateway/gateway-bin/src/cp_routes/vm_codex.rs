@@ -2100,7 +2100,7 @@ async fn migrate_host(
 const CODEX_CATALOG_URL: &str = "https://raw.githubusercontent.com/dofastted/vm2api/main/src/lib/admin/codex-kernel-updates.json";
 const CODEX_RELEASE_BASE: &str = "https://github.com/dofastted/vm2api/releases/download/";
 const CODEX_SHIPPED_CATALOG_RAW: &str =
-    include_str!("../../../../../src/lib/admin/codex-kernel-updates.json");
+    include_str!("../../../../../legacy/node/src/lib/admin/codex-kernel-updates.json");
 const CODEX_MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 const CODEX_MAX_CATALOG_BYTES: usize = 128 * 1024;
 

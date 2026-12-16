@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { Readable } from 'node:stream'
-import { MultiTierCacheClient } from '../src/lib/cache/cache-client.mjs'
-import { createGeminiPublicHandler } from '../src/lib/gemini/routes.mjs'
-import { createGeminiScheduler } from '../src/lib/gemini/scheduler.mjs'
-import { NATIVE_TUI_CAPABILITIES } from '../src/lib/protocol/gemini-convert.mjs'
+import { MultiTierCacheClient } from '../legacy/node/src/lib/cache/cache-client.mjs'
+import { createGeminiPublicHandler } from '../legacy/node/src/lib/gemini/routes.mjs'
+import { createGeminiScheduler } from '../legacy/node/src/lib/gemini/scheduler.mjs'
+import { NATIVE_TUI_CAPABILITIES } from '../legacy/node/src/lib/protocol/gemini-convert.mjs'
 
 const samples = Number(process.argv[2] ?? 100)
 if (!Number.isInteger(samples) || samples < 10 || samples > 100_000) {

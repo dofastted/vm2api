@@ -236,7 +236,10 @@ async function resetAndMigratePg({ pgUrl, sutDir, resetDb, allowPort5432 }) {
       await pool.query('DROP SCHEMA IF EXISTS public CASCADE')
       await pool.query('CREATE SCHEMA public')
     }
-    const runnerPath = path.join(sutDir, 'src', 'lib', 'db', 'pg', 'migrations-runner.mjs')
+    const primaryRunnerPath = path.join(sutDir, 'legacy', 'node', 'src', 'lib', 'db', 'pg', 'migrations-runner.mjs')
+    const runnerPath = fs.existsSync(primaryRunnerPath)
+      ? primaryRunnerPath
+      : path.join(sutDir, 'src', 'lib', 'db', 'pg', 'migrations-runner.mjs')
     const rootMigrationsDir = path.join(sutDir, 'migrations')
     const migrationsDir = fs.existsSync(rootMigrationsDir)
       ? rootMigrationsDir
@@ -766,7 +769,11 @@ async function spawnSutInstance({
   }
 
   const logs = []
-  const child = spawn(process.execPath, [path.join(sutDir, 'src', 'server.mjs')], {
+  const primaryServerEntry = path.join(sutDir, 'legacy', 'node', 'src', 'server.mjs')
+  const serverEntryPath = fs.existsSync(primaryServerEntry)
+    ? primaryServerEntry
+    : path.join(sutDir, 'src', 'server.mjs')
+  const child = spawn(process.execPath, [serverEntryPath], {
     cwd: sutDir,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -899,9 +906,12 @@ export async function startBenchEnv(rawOpts = {}) {
     allowPort5432: rawOpts.allowPort5432 === true,
   }
 
-  const serverEntry = path.join(opts.sutDir, 'src', 'server.mjs')
+  const primaryServerEntry = path.join(opts.sutDir, 'legacy', 'node', 'src', 'server.mjs')
+  const serverEntry = fs.existsSync(primaryServerEntry)
+    ? primaryServerEntry
+    : path.join(opts.sutDir, 'src', 'server.mjs')
   if (!fs.existsSync(serverEntry)) {
-    throw new Error(`Invalid --sut-dir (${opts.sutDir}): missing src/server.mjs`)
+    throw new Error(`Invalid --sut-dir (${opts.sutDir}): missing legacy/node/src/server.mjs (or src/server.mjs)`)
   }
   const pgDepPath = path.join(opts.sutDir, 'node_modules', 'pg', 'package.json')
   if (!fs.existsSync(pgDepPath)) {

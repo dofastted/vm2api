@@ -7,6 +7,7 @@ pub mod craggemini_client;
 pub mod debug_log;
 pub mod error;
 pub mod failover;
+pub mod gemini_timeout_scope;
 mod gemini_turn;
 pub mod google_ai_plan;
 pub mod lease_guard;
@@ -927,6 +928,7 @@ mod tests {
             cache_ttl: None,
             preserve_cache_breakpoints: None,
             virtual_cwd: None,
+            caller_cwd: None,
             first_user_prefix: None,
             slot_switched: None,
             is_tool_continuation: None,
@@ -1026,6 +1028,7 @@ mod tests {
             cache_ttl: None,
             preserve_cache_breakpoints: None,
             virtual_cwd: None,
+            caller_cwd: None,
             first_user_prefix: None,
             slot_switched: None,
             is_tool_continuation: None,
@@ -2065,6 +2068,7 @@ mod tests {
             cache_ttl: None,
             preserve_cache_breakpoints: None,
             virtual_cwd: None,
+            caller_cwd: None,
             first_user_prefix: None,
             slot_switched: None,
             is_tool_continuation: None,
@@ -3869,6 +3873,8 @@ mod tests {
                 filename: None,
                 context: None,
                 citations: None,
+                video_metadata: None,
+                media_resolution: None,
             }),
             block_boundary: true,
             cache_ttl: None,
@@ -7219,7 +7225,28 @@ mod tests {
         assert_eq!(eff.stream_idle_timeout_ms, 240_000);
         assert_eq!(eff.delivery_mode, SseMode::Verified);
         assert_eq!(eff.resolve_gemini_timeouts_ms(&routing), (90_000, 150_000));
+        // Video turns double the resolved first-byte budget (180s baseline -> 360s), capped at
+        // the 1h ceiling; non-video turns keep the configured budget byte-for-byte.
+        assert_eq!(
+            FailoverConfig::weight_gemini_first_byte_ms(180_000, false),
+            180_000
+        );
+        assert_eq!(
+            FailoverConfig::weight_gemini_first_byte_ms(180_000, true),
+            360_000
+        );
+        assert_eq!(
+            FailoverConfig::weight_gemini_first_byte_ms(STREAM_IDLE_TIMEOUT_MAX_MS, true),
+            STREAM_IDLE_TIMEOUT_MAX_MS
+        );
         assert_eq!(eff.resolve_gemini_max_switches(&routing), 2);
+        // Without `gemini.pool.first_byte_timeout_ms`, Gemini waits the 180s pool default, not
+        // the generic 600s `failover.first_byte_timeout_ms`.
+        assert_eq!(
+            base.resolve_gemini_timeouts_ms(&serde_json::json!({})).0,
+            crate::GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS
+        );
+        assert_eq!(crate::GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS, 180_000);
 
         // Out-of-range clamps match Node `config.mjs` & `gemini/routing-config.mjs`.
         let clamped = base.resolve_with_routing(&serde_json::json!({

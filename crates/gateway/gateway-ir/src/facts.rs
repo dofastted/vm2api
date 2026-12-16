@@ -227,6 +227,11 @@ pub struct SlotContext {
     pub slot_rewrite_required: bool,
     /// True when cross-account thinking signature filtering is needed.
     pub needs_signature_strip: bool,
+    /// True on the same-slot 1-shot retry after Anthropic 400 `Advisor tool result content could
+    /// not be processed`: strip every replayed `advisor_tool_result` with its paired
+    /// `server_tool_use(name="advisor")`.
+    #[serde(default)]
+    pub needs_advisor_strip: bool,
     /// Sticky-rejected beta tokens learned for this account/slot.
     pub sticky_rejected_betas: Vec<String>,
     /// Optional Feistel seed for `tool_use_id` mapping.
@@ -257,6 +262,7 @@ impl Default for SlotContext {
             redaction_enabled: false,
             slot_rewrite_required: false,
             needs_signature_strip: false,
+            needs_advisor_strip: false,
             sticky_rejected_betas: Vec::new(),
             tool_id_seed: None,
             virtual_cwd: None,
@@ -303,6 +309,7 @@ impl SlotContext {
             && self.reset_generation == 0
             && !self.slot_rewrite_required
             && !self.needs_signature_strip
+            && !self.needs_advisor_strip
             && self.sticky_rejected_betas.is_empty()
             && !facts.has_remote_images
     }

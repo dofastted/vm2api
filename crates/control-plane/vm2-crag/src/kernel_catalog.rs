@@ -27,9 +27,108 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.16-crag-6.0.26",
+        label: Some(
+            "6.0.26（推荐）支持入站真实工作目录（pwd）透传到 # Environment，无 pwd 时回退 KVM 实际路径（crag#106，联动 #4327），密钥零轮换",
+        ),
+        size: 204072927,
+        manifest_sha256: "dbb70a2ea576db44ba8c9bde233ed8e69a112966c1af0b8ab377fa1fcc1b953a",
+        sha256: "79a159017b4879c33947fb18c17b515947836b290ba12a01b5e054b9d2fff850",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.16-crag-6.0.25",
+        label: Some(
+            "6.0.25 对齐 CC 2.1.337 出站线协议（[1m] 剥离与 context-1m 顺序、非 main 类路由、haiku-4-5 thinking、零工具与 sandy-plover，crag#105），密钥零轮换",
+        ),
+        size: 204057431,
+        manifest_sha256: "68781c331dc6921329beb003565a6827ec3961ec57205f56ca802c93aedb9e59",
+        sha256: "f7fc3f2bec74e8fb3f4e97de8a26b6e1e10079467657859a8006dcd3d9537767",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.14-crag-6.0.24",
+        label: Some(
+            "6.0.24 修复 messages.1 400（#3924）与 cc_prev_req 状态问题（crag#103），密钥零轮换",
+        ),
+        size: 204050447,
+        manifest_sha256: "a3b21b1aeffc57d249ef750908721705e4022a2bb70e4e4110790d0d3adbbf25",
+        sha256: "e53161c62e9748df438c1a20394689698929186b93382fb7f29c198d158bdaca",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.13-crag-6.0.23",
+        label: Some(
+            "6.0.23 修复 count_tokens 因 tool-provenance 被拒返回 400，保留正常推理的 beta 顺序（crag#98 / #4056）",
+        ),
+        size: 204047981,
+        manifest_sha256: "b91e4ace59b1e77f08d724157ef99a9f1bb67bfabb864689e95b79c06d9a325b",
+        sha256: "9b9f001bf1b559867c45021156b4b16dbe06fe468e57af7203d375134c193386",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.12-crag-6.0.22",
+        label: Some(
+            "6.0.22 修复 Anthropic 长对话压缩后工具续接误报 409，保留真正断流时的重放保护（crag#96）",
+        ),
+        size: 204047372,
+        manifest_sha256: "c36bab592975768b1d74073753ac6235fba2ac443f245d085e3971dd6fa908c2",
+        sha256: "a5f2b01226f987e5d956253ce1bcb277c6f14b21c967919efe1f35f14038ac51",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.12-crag-6.0.21",
+        label: Some(
+            "6.0.21 官方最简提示词下，短请求不再自动添加缓存断点，保留显式缓存和长前缀行为（crag#95），密钥零轮换",
+        ),
+        size: 204047980,
+        manifest_sha256: "af144d75a193e2fff1e00d3d45d85817889299f7c6533885b00853ce1fb49859",
+        sha256: "d5ad167d50df0bb1a5408700fedef38993104825b139c55ddde01594e365f7d5",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.11-crag-6.0.20",
+        label: Some(
+            "6.0.20 支持 --resume 续接 diagnostics.previous_message_id 透传（crag#93）并修复 compaction/sideQuery 省略 tools 时残留 tool_reference 触发 400（crag#94 / #3880），密钥零轮换",
+        ),
+        size: 204042582,
+        manifest_sha256: "73b675f4bf7757ed67a0826868dbf5754d221061528992c272244aed3e1cda92",
+        sha256: "55ed1456ecea6f9ef537b50848bc6a8d588b6cc8d7fb8ec175ba2ffa75a9b5a5",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.11-crag-6.0.18",
+        label: Some(
+            "6.0.18 锁定 CC 2.1.337 出站与遥测对齐基线（#89）并修复 auth-service 回环 X-Real-IP 限流（#90），继承独立 KVM 客体实时 SSOT，密钥零轮换",
+        ),
+        size: 204038253,
+        manifest_sha256: "e55bc843d6a824caf9bbafba0901db4bc11e15ef8fa760691064bed34f59368b",
+        sha256: "8d0eb8bc8d987ff3b4a259316f533302070a01695fe867a03831b82ce5418046",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.10-crag-6.0.17",
+        label: Some(
+            "6.0.17 独立 KVM 客体实时采集真实 OS/Kernel/Distro/Hostname 作为 SSOT（消除 ubuntu/6.1.0-31-amd64/apt 伪造并免疫陈旧 credentials machineProfile），暴露 env_projection 遥测状态，密钥零轮换",
+        ),
+        size: 204040764,
+        manifest_sha256: "b47750568ced7fb39d45f1d6b21dafd74db69f2bc346e1ec5bddd6852f298eb5",
+        sha256: "2e562ab0724281289bd6e55925702aafb352ad7cb9bc02570d53e6498b45f237",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.10-crag-6.0.16",
+        label: Some(
+            "6.0.16 默认 caller 模式下 0 工具轮次出站 tools: []（不再注入 14 个未声明 CC 内置工具），配合直传扁平工具契约消除 0 工具越界调用，含 2.1.337 CLI 1:1 全流量重建，密钥零轮换",
+        ),
+        size: 204051410,
+        manifest_sha256: "25d51a10ce2a397a5290354aca9d5f97c044ebe8399c9e29848c875076ca518e",
+        sha256: "72abf9c95523623d740db3b91bd8973a3375cc1d6906d1ea8d472e0ec5dc190f",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.10-crag-6.0.15",
+        label: Some(
+            "6.0.15 隔离调用方工具契约（有自定义工具时不再强拼未声明 CC 内置工具，根治 rawName=\"Bash\" 契约越界），含 2.1.337 CLI 1:1 全流量重建，密钥零轮换",
+        ),
+        size: 204052409,
+        manifest_sha256: "af6b2551bd55a93ac58d0f19bf6cdde1f27c6bc21825ffdcbf8a5e55b88102b2",
+        sha256: "cb84cb6a4f67058f6d97704dec8e2084f636107121b19f4c72bd84ba97280f42",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.10-crag-6.0.13",
         label: Some(
-            "6.0.13（推荐）修复 Bun SEA 遥测 env.node_version 残留 v24.3.0 与 X-Stainless-Runtime-Version (v26.12.1) 不一致 + 裸 ephemeral cache_control 继承 1h 纵深防护，含 2.1.337 CLI 1:1 全流量重建，密钥零轮换",
+            "6.0.13（历史）修复 Bun SEA 遥测 env.node_version 残留 v24.3.0 与 X-Stainless-Runtime-Version (v26.12.1) 不一致 + 裸 ephemeral cache_control 继承 1h 纵深防护，含 2.1.337 CLI 1:1 全流量重建，密钥零轮换",
         ),
         size: 204050029,
         manifest_sha256: "e0351a1627780dad8cddacb16b89d1ba616077c05b9be94164fd87ecd74eb0e5",

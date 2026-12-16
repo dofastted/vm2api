@@ -6,29 +6,45 @@
 //!   sticky session binding + unified Gemini dataplane execution + 1:1 `gemini-session` JSON
 //!   response (`src/lib/gemini/routes.mjs:8565-10012`, `gemini-convert.mjs:3881-3927, 6344-6360`).
 //!
+//! - `POST /v1/audio/transcriptions`: OpenAI multipart transcription served by a Gemini model
+//!   through the same unified dataplane.
+//!
 //! (`POST /v1/models/{model}:generateContent`, `POST /v1/models/{model}:streamGenerateContent`,
 //! and `GET /v1/gemini/sessions` are handled directly by `proxy.rs` + `p2_routes.rs`.)
 
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
-    GatewayHttpState, authenticate_and_peek_quota, handle_unified_http, localized_error_response,
-    resolve_request_id, stamp_dataplane_response,
+    GatewayDataPlane, GatewayHttpState, acquire_key_and_user_conc_or_429,
+    authenticate_and_gate_quota_bounded, authenticate_and_peek_quota, handle_unified_http,
+    localized_error_response, rendered_to_axum_response, resolve_request_id, rollback_rpm_bounded,
+    stamp_dataplane_response,
 };
 use axum::Json;
 use axum::body::Body;
 use axum::extract::Request;
-use axum::http::header::{self, HeaderValue};
+use axum::http::header::{self, HeaderMap, HeaderName, HeaderValue};
 use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use compact_str::CompactString;
 use futures_util::StreamExt;
-use gateway_ir::WireProtocol;
-use gateway_upstream::InboundEndpointKind;
+use gateway_ir::{CanonicalStreamError, WireProtocol};
+use gateway_proto::wire::error_localize::write_error_as;
+use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
+use gateway_upstream::{
+    CodexFileOwnership, CodexFileUploadPayload, CodexFileUploadRequest, CodexKernelFeatureError,
+    CodexRealtimeCreateRequest, CodexRealtimeHangupRequest, CodexRealtimeLookupResult,
+    CodexRealtimeSidebandOutcome, CodexRealtimeSidebandRequest, CodexSidebandStyle,
+    HEADER_KIN_REALTIME_CALL_ID, InboundEndpointKind, LeaseGuard, is_valid_realtime_call_id,
+};
 use http_body_util::BodyExt;
+use hyper_util::rt::TokioIo;
+use scheduler_proto::{ErrorClass, FailureReport, ModelFamily, NodeKey, NodeType, ReleaseOutcome};
 use serde_json::{Map, Value, json};
 use std::convert::Infallible;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_GEMINI_SESSION_BODY_BYTES: usize = 256 * 1024;
 const MAX_GEMINI_SESSION_TEXT_BYTES: usize = 4096;
@@ -774,4 +790,2503 @@ pub async fn handle_gemini_session_post(
         HeaderValue::from_static("application/json; charset=utf-8"),
     );
     Response::from_parts(resp_parts, Body::from(out_bytes))
+}
+
+// ============================================================================
+// 3. OpenAI `POST /v1/audio/transcriptions` (and `/audio/transcriptions`)
+// ============================================================================
+
+/// OpenAI's own upload ceiling for transcription files.
+pub const MAX_TRANSCRIPTION_FILE_BYTES: usize = 25 * 1024 * 1024;
+/// Gemini model that serves the OpenAI transcription aliases (`whisper-1`, `gpt-4o-*-transcribe`).
+pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "gemini-3.8-flash";
+const DEFAULT_TRANSCRIPTION_INSTRUCTION: &str = "Generate a transcript of the speech.";
+/// Room left in the inbound body limit for the JSON envelope around the base64 audio.
+const TRANSCRIPTION_ENVELOPE_RESERVE_BYTES: usize = 64 * 1024;
+const MAX_TRANSCRIPTION_PROMPT_BYTES: usize = 16 * 1024;
+const MAX_TRANSCRIPTION_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+const TRANSCRIPTION_FILE_EXTENSIONS: &[&str] = &[
+    "flac", "mp3", "mp4", "mpeg", "mpga", "m4a", "ogg", "oga", "opus", "wav", "webm", "aac",
+    "aiff", "aif",
+];
+/// Short replies containing one of these mean the model never read the audio attachment.
+const TRANSCRIPTION_REFUSAL_PHRASES: &[&str] = &[
+    "please provide me with the audio",
+    "please provide the audio",
+    "please upload the audio",
+    "provide an audio file",
+    "i do not have access to external files or recordings",
+    "i cannot hear or access the audio",
+];
+
+pub fn is_audio_transcriptions_path(path: &str) -> bool {
+    path == "/v1/audio/transcriptions" || path == "/audio/transcriptions"
+}
+
+fn transcription_error(status: u16, code: &str, message: impl Into<String>) -> Response {
+    let canonical = CanonicalStreamError {
+        code: CompactString::from(code),
+        message: message.into(),
+        status,
+        retryable: matches!(status, 429 | 502 | 503 | 504),
+        is_context_length_exceeded: false,
+    };
+    rendered_to_axum_response(write_error_as(WireProtocol::OpenAiChat, &canonical))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TranscriptionFormat {
+    Json,
+    Text,
+    VerboseJson,
+    Srt,
+    Vtt,
+}
+
+#[derive(Debug)]
+pub(crate) struct TranscriptionForm {
+    pub file: Vec<u8>,
+    pub filename: Option<String>,
+    pub model: String,
+    pub language: Option<String>,
+    pub prompt: Option<String>,
+    pub format: TranscriptionFormat,
+    pub temperature: Option<f64>,
+}
+
+/// Identifies the audio container from its leading bytes and returns the Gemini MIME type.
+/// The magic number alone decides the type, so a renamed non-audio upload is refused.
+pub(crate) fn sniff_audio_container(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        return Some("audio/wav");
+    }
+    if bytes.len() >= 12
+        && &bytes[0..4] == b"FORM"
+        && (&bytes[8..12] == b"AIFF" || &bytes[8..12] == b"AIFC")
+    {
+        return Some("audio/aiff");
+    }
+    if bytes.starts_with(b"ID3") {
+        return Some("audio/mp3");
+    }
+    if bytes.starts_with(b"OggS") {
+        return Some("audio/ogg");
+    }
+    if bytes.starts_with(b"fLaC") {
+        return Some("audio/flac");
+    }
+    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("audio/webm");
+    }
+    if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" {
+        return Some("audio/aac");
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0 {
+        // 12-bit sync + layer `00` is an AAC ADTS frame; any other layer is an MPEG audio frame.
+        return Some(if bytes[1] & 0xF6 == 0xF0 {
+            "audio/aac"
+        } else {
+            "audio/mp3"
+        });
+    }
+    None
+}
+
+/// Exact playback length for containers that state it in their header (WAV, FLAC).
+pub(crate) fn audio_duration_secs(bytes: &[u8]) -> Option<f64> {
+    let rd_u32_le = |at: usize| -> Option<u32> {
+        bytes
+            .get(at..at + 4)
+            .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        let mut pos = 12usize;
+        let mut byte_rate: Option<u32> = None;
+        while pos + 8 <= bytes.len() {
+            let id = &bytes[pos..pos + 4];
+            let size = rd_u32_le(pos + 4)? as usize;
+            let body = pos + 8;
+            if id == b"fmt " {
+                byte_rate = rd_u32_le(body + 8).filter(|r| *r > 0);
+            } else if id == b"data" {
+                let data_len = size.min(bytes.len().saturating_sub(body));
+                return byte_rate.map(|r| data_len as f64 / f64::from(r));
+            }
+            pos = body.checked_add(size)?.checked_add(size & 1)?;
+        }
+        return None;
+    }
+    if bytes.len() >= 42 && bytes.starts_with(b"fLaC") && bytes[4] & 0x7F == 0 {
+        let packed = u64::from_be_bytes(bytes[18..26].try_into().ok()?);
+        let sample_rate = packed >> 44;
+        let total_samples = packed & ((1u64 << 36) - 1);
+        if sample_rate > 0 && total_samples > 0 {
+            return Some(total_samples as f64 / sample_rate as f64);
+        }
+    }
+    None
+}
+
+/// Maps the requested model onto the Gemini model that performs the transcription.
+pub(crate) fn resolve_transcription_model(raw: &str) -> Result<String, String> {
+    let model = raw.trim();
+    let lower = model.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "whisper-1" | "gpt-4o-transcribe" | "gpt-4o-mini-transcribe"
+    ) {
+        return Ok(DEFAULT_TRANSCRIPTION_MODEL.to_owned());
+    }
+    let audio_capable = lower.starts_with("gemini-")
+        && is_valid_gemini_model_name(model)
+        && !["image", "imagen", "embedding", "tts", "live"]
+            .iter()
+            .any(|bad| lower.contains(bad));
+    if audio_capable {
+        return Ok(model.to_owned());
+    }
+    Err(format!(
+        "Model '{model}' does not support audio transcription. Use whisper-1, gpt-4o-transcribe, gpt-4o-mini-transcribe or an audio-capable gemini-* model."
+    ))
+}
+
+/// Largest audio file whose base64 Gemini request still fits the inbound body limit.
+pub(crate) fn transcription_max_file_bytes(inbound_body_limit: usize) -> usize {
+    let b64_budget = inbound_body_limit.saturating_sub(TRANSCRIPTION_ENVELOPE_RESERVE_BYTES);
+    MAX_TRANSCRIPTION_FILE_BYTES.min(b64_budget / 4 * 3)
+}
+
+pub(crate) fn parse_transcription_form(
+    raw: &[u8],
+    content_type: &str,
+    max_file_bytes: usize,
+) -> Result<TranscriptionForm, (u16, &'static str, String)> {
+    let bad = |msg: &str| (400u16, "invalid_request_error", msg.to_owned());
+    if !crate::p2_routes::is_multipart_form_data(content_type) {
+        return Err(bad("Content-Type must be multipart/form-data"));
+    }
+    let fields = crate::p2_routes::split_multipart_form(raw, content_type)
+        .ok_or_else(|| bad("multipart/form-data body is invalid"))?;
+
+    let mut file: Option<(&[u8], Option<String>, Option<String>)> = None;
+    let mut model = None;
+    let mut language = None;
+    let mut prompt = None;
+    let mut format = TranscriptionFormat::Json;
+    let mut temperature = None;
+    for f in fields {
+        if f.name == "file" {
+            if !f.is_file {
+                return Err(bad("'file' must be an uploaded file"));
+            }
+            if file.is_some() {
+                return Err(bad("Only one 'file' may be uploaded"));
+            }
+            file = Some((f.data, f.filename, f.content_type));
+            continue;
+        }
+        if f.is_file {
+            return Err(bad("Only the 'file' field may contain a file"));
+        }
+        let text = std::str::from_utf8(f.data)
+            .map_err(|_| bad("Form fields must be UTF-8 text"))?
+            .trim();
+        match f.name.as_str() {
+            "model" => model = Some(text.to_owned()),
+            "language" if !text.is_empty() => {
+                if text.len() > 16 || !text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Err(bad("'language' must be an ISO-639-1 code such as 'en'"));
+                }
+                language = Some(text.to_owned());
+            }
+            "prompt" if !text.is_empty() => {
+                if text.len() > MAX_TRANSCRIPTION_PROMPT_BYTES {
+                    return Err(bad("'prompt' is too long"));
+                }
+                prompt = Some(text.to_owned());
+            }
+            "response_format" if !text.is_empty() => {
+                format = match text {
+                    "json" => TranscriptionFormat::Json,
+                    "text" => TranscriptionFormat::Text,
+                    "verbose_json" => TranscriptionFormat::VerboseJson,
+                    "srt" => TranscriptionFormat::Srt,
+                    "vtt" => TranscriptionFormat::Vtt,
+                    _ => {
+                        return Err(bad(
+                            "'response_format' must be one of json, text, verbose_json, srt, vtt",
+                        ));
+                    }
+                };
+            }
+            "temperature" if !text.is_empty() => {
+                let t: f64 = text
+                    .parse()
+                    .ok()
+                    .filter(|t: &f64| t.is_finite() && (0.0..=1.0).contains(t))
+                    .ok_or_else(|| bad("'temperature' must be a number between 0 and 1"))?;
+                temperature = Some(t);
+            }
+            "stream" if text.eq_ignore_ascii_case("true") => {
+                return Err(bad("Streaming transcription is not supported"));
+            }
+            _ => {}
+        }
+    }
+
+    let (data, filename, declared) = file.ok_or_else(|| bad("'file' is required"))?;
+    let model = model
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| bad("'model' is required"))?;
+    if data.is_empty() {
+        return Err(bad("Uploaded audio file is empty"));
+    }
+    if data.len() > max_file_bytes {
+        return Err((
+            413,
+            "file_too_large",
+            format!(
+                "Audio file is {} bytes; the limit is {max_file_bytes} bytes",
+                data.len()
+            ),
+        ));
+    }
+    if let Some(ext) = filename
+        .as_deref()
+        .and_then(|n| n.rsplit_once('.'))
+        .map(|(_, e)| e.to_ascii_lowercase())
+    {
+        if !TRANSCRIPTION_FILE_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(bad(&format!(
+                "Unsupported file extension '.{ext}'. Supported: {}",
+                TRANSCRIPTION_FILE_EXTENSIONS.join(", ")
+            )));
+        }
+    }
+    if let Some(ct) = declared.as_deref() {
+        let base = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !(base.starts_with("audio/")
+            || base.starts_with("video/")
+            || base == "application/octet-stream")
+        {
+            return Err(bad(&format!(
+                "Unsupported file Content-Type '{base}'; expected audio/* or video/*"
+            )));
+        }
+    }
+    Ok(TranscriptionForm {
+        file: data.to_vec(),
+        filename,
+        model,
+        language,
+        prompt,
+        format,
+        temperature,
+    })
+}
+
+fn build_transcription_gemini_body(form: &TranscriptionForm, mime: &str) -> Value {
+    let mut instruction = DEFAULT_TRANSCRIPTION_INSTRUCTION.to_owned();
+    if let Some(lang) = form.language.as_deref() {
+        instruction.push_str(&format!(
+            " The spoken language is '{lang}'; write the transcript in that language."
+        ));
+    }
+    instruction.push_str(" Reply with the transcript text only.");
+    if let Some(prompt) = form.prompt.as_deref() {
+        instruction.push_str("\nContext and spelling hints: ");
+        instruction.push_str(prompt);
+    }
+    let mut body = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [
+                { "text": instruction },
+                {
+                    "inlineData": {
+                        "mimeType": mime,
+                        "data": crate::p2_routes::encode_base64_std(&form.file),
+                    }
+                }
+            ]
+        }]
+    });
+    if let Some(t) = form.temperature {
+        body["generationConfig"] = json!({ "temperature": t });
+    }
+    body
+}
+
+/// Joins the non-thought text parts of a Gemini response and rejects empty or refusal replies.
+pub(crate) fn extract_transcription_text(gem: &Value) -> Result<String, (&'static str, String)> {
+    let text: String = gem
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|p| p.get("thought").and_then(Value::as_bool) != Some(true))
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err((
+            "transcription_empty",
+            "Upstream model returned no transcript text".to_owned(),
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if trimmed.len() < 320
+        && TRANSCRIPTION_REFUSAL_PHRASES
+            .iter()
+            .any(|p| lower.contains(p))
+    {
+        return Err((
+            "transcription_refused",
+            format!("Upstream model ignored the audio and replied: {trimmed}"),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn transcription_usage(gem: &Value) -> Option<Value> {
+    let meta = gem.get("usageMetadata")?;
+    let n = |k: &str| meta.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let input = n("promptTokenCount");
+    let output = n("candidatesTokenCount") + n("thoughtsTokenCount");
+    let total = meta
+        .get("totalTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(input + output);
+    Some(json!({
+        "type": "tokens",
+        "input_tokens": input,
+        "output_tokens": output,
+        "total_tokens": total,
+    }))
+}
+
+fn format_cue_timestamp(secs: Option<f64>, sep: char) -> String {
+    // Without a known length the single cue spans the whole file.
+    let ms = secs.map_or(359_999_999u64, |s| (s.max(0.0) * 1000.0).round() as u64);
+    format!(
+        "{:02}:{:02}:{:02}{sep}{:03}",
+        ms / 3_600_000,
+        (ms / 60_000) % 60,
+        (ms / 1000) % 60,
+        ms % 1000
+    )
+}
+
+/// Renders the OpenAI transcription body. Gemini returns no timing, so `verbose_json`, `srt`
+/// and `vtt` carry one segment from 0 to the container's stated length (or open-ended).
+pub(crate) fn render_transcription(
+    form: &TranscriptionForm,
+    text: &str,
+    usage: Option<Value>,
+    duration: Option<f64>,
+) -> (&'static str, Vec<u8>) {
+    match form.format {
+        TranscriptionFormat::Json => {
+            let mut v = json!({ "text": text });
+            if let Some(u) = usage {
+                v["usage"] = u;
+            }
+            (
+                "application/json",
+                serde_json::to_vec(&v).unwrap_or_default(),
+            )
+        }
+        TranscriptionFormat::VerboseJson => {
+            let mut v = json!({
+                "task": "transcribe",
+                "language": form.language.as_deref().unwrap_or("unknown"),
+                "duration": duration,
+                "text": text,
+                "segments": [{
+                    "id": 0,
+                    "seek": 0,
+                    "start": 0.0,
+                    "end": duration,
+                    "text": text,
+                    "tokens": [],
+                    "temperature": form.temperature.unwrap_or(0.0),
+                }],
+            });
+            if let Some(u) = usage {
+                v["usage"] = u;
+            }
+            (
+                "application/json",
+                serde_json::to_vec(&v).unwrap_or_default(),
+            )
+        }
+        TranscriptionFormat::Text => (
+            "text/plain; charset=utf-8",
+            format!("{text}\n").into_bytes(),
+        ),
+        TranscriptionFormat::Srt => (
+            "text/plain; charset=utf-8",
+            format!(
+                "1\n00:00:00,000 --> {}\n{text}\n\n",
+                format_cue_timestamp(duration, ',')
+            )
+            .into_bytes(),
+        ),
+        TranscriptionFormat::Vtt => (
+            "text/vtt; charset=utf-8",
+            format!(
+                "WEBVTT\n\n00:00:00.000 --> {}\n{text}\n\n",
+                format_cue_timestamp(duration, '.')
+            )
+            .into_bytes(),
+        ),
+    }
+}
+
+/// Converts a Gemini-shaped error from the unified dataplane into the OpenAI error shape.
+async fn gemini_error_to_openai(resp: Response) -> Response {
+    let status = resp.status().as_u16();
+    let (parts, body) = resp.into_parts();
+    let bytes = axum::body::to_bytes(body, 1024 * 1024)
+        .await
+        .unwrap_or_default();
+    let parsed = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    let err = parsed.get("error");
+    let message = err
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| String::from_utf8_lossy(&bytes).chars().take(300).collect());
+    let code = err
+        .and_then(|e| e.get("status"))
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "upstream_error".to_owned());
+    let mut out = transcription_error(status, &code, message);
+    for (k, v) in &parts.headers {
+        if k != header::CONTENT_TYPE && k != header::CONTENT_LENGTH {
+            out.headers_mut().insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// `POST /v1/audio/transcriptions`: OpenAI multipart upload transcribed by a Gemini model through
+/// the unified dataplane (auth, key scope, quota, lease, failover and billing included).
+pub async fn handle_audio_transcriptions(
+    state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let req_id = resolve_request_id(req.headers());
+    let resp = handle_audio_transcriptions_inner(state, req, inflight).await;
+    stamp_dataplane_response(resp, Some(WireProtocol::OpenAiChat), req_id.as_str()).await
+}
+
+async fn handle_audio_transcriptions_inner(
+    state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let Some(dp) = state.dataplane.as_ref() else {
+        return transcription_error(
+            503,
+            "dataplane_unwired",
+            "Rust unified dataplane is not initialized",
+        );
+    };
+    if !state.dataplane_platforms.gemini && !state.dataplane_platforms.api {
+        return transcription_error(
+            503,
+            "transcription_backend_disabled",
+            "Audio transcription needs the Gemini or API dataplane platform enabled",
+        );
+    }
+
+    // Reject unauthenticated callers before buffering and base64-encoding the upload.
+    let api_key = match authenticate_and_peek_quota(
+        dp,
+        state.rate_limiter.as_ref(),
+        req.headers(),
+        req.uri(),
+        WireProtocol::OpenAiChat,
+    )
+    .await
+    {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+
+    let routing = dp.fleet_store.routing();
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let deadline_ms =
+        gateway_upstream::effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, false)
+            .max(1);
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(deadline_ms);
+    let (mut parts, plain_bytes) = match crate::p2_routes::read_decompressed_request_parts(
+        state,
+        &routing.raw,
+        req,
+        deadline,
+        deadline_ms,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let body_limit =
+        crate::config::resolve_inbound_body_limit_bytes(&routing.raw, state.max_body_bytes);
+    let ct = parts
+        .headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let form =
+        match parse_transcription_form(&plain_bytes, &ct, transcription_max_file_bytes(body_limit))
+        {
+            Ok(f) => f,
+            Err((status, code, msg)) => return transcription_error(status, code, msg),
+        };
+    drop(plain_bytes);
+    let Some(mime) = sniff_audio_container(&form.file) else {
+        return transcription_error(
+            400,
+            "invalid_audio_file",
+            format!(
+                "'{}' is not a recognised audio container (wav, mp3, m4a/mp4, ogg/opus, flac, webm, aac, aiff)",
+                form.filename.as_deref().unwrap_or("file")
+            ),
+        );
+    };
+    let gemini_model = match resolve_transcription_model(&form.model) {
+        Ok(m) => m,
+        Err(msg) => return transcription_error(400, "model_not_supported", msg),
+    };
+    // Key scope is checked against the Gemini model that actually runs and is billed.
+    if !api_key.allows_model(&gemini_model) {
+        return transcription_error(
+            403,
+            "model_not_allowed",
+            format!(
+                "Model '{}' (served by '{gemini_model}') is not allowed for this API key",
+                form.model
+            ),
+        );
+    }
+    let duration = audio_duration_secs(&form.file);
+
+    let gemini_body = build_transcription_gemini_body(&form, mime);
+    let body_bytes = serde_json::to_vec(&gemini_body).unwrap_or_default();
+    parts.headers.remove(header::CONTENT_LENGTH);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let encoded_model: String =
+        url::form_urlencoded::byte_serialize(gemini_model.as_bytes()).collect();
+    // The URI stays `/v1/audio/transcriptions` so usage logs record the real route; the endpoint
+    // kind carries the Gemini model path.
+    let upstream_resp = handle_unified_http(
+        state,
+        InboundEndpointKind::Gemini {
+            path_and_query: format!("/v1beta/models/{encoded_model}:generateContent"),
+        },
+        Request::from_parts(parts, Body::from(body_bytes)),
+        inflight,
+    )
+    .await;
+
+    if upstream_resp.status() != StatusCode::OK {
+        return gemini_error_to_openai(upstream_resp).await;
+    }
+    let (mut resp_parts, resp_body) = upstream_resp.into_parts();
+    let bytes = match axum::body::to_bytes(resp_body, MAX_TRANSCRIPTION_RESPONSE_BYTES).await {
+        Ok(b) => b,
+        Err(e) => {
+            return transcription_error(502, "upstream_error", format!("upstream body error: {e}"));
+        }
+    };
+    let gem = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    let text = match extract_transcription_text(&gem) {
+        Ok(t) => t,
+        Err((code, msg)) => return transcription_error(502, code, msg),
+    };
+    let (content_type, out) =
+        render_transcription(&form, &text, transcription_usage(&gem), duration);
+    resp_parts.headers.remove(header::CONTENT_ENCODING);
+    resp_parts
+        .headers
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Ok(len) = HeaderValue::from_str(&out.len().to_string()) {
+        resp_parts.headers.insert(header::CONTENT_LENGTH, len);
+    }
+    Response::from_parts(resp_parts, Body::from(out))
+}
+
+// ============================================================================
+// Codex Kernel ABI 2 `/v1/files` & `/v1/realtime/*` Native Bridges
+// ============================================================================
+
+const MAX_CODEX_FILE_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+const MAX_CODEX_FILES_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_REALTIME_BODY_BYTES: usize = 2 * 1024 * 1024;
+const MAX_REALTIME_HANGUP_BODY_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RealtimeSidebandPath {
+    Query,
+    CallId(String),
+}
+
+pub(crate) fn is_codex_files_path(path: &str) -> bool {
+    path == "/v1/files" || path == "/files"
+}
+
+pub(crate) fn is_codex_realtime_create_path(path: &str) -> bool {
+    path == "/v1/realtime/calls" || path == "/realtime/calls"
+}
+
+pub(crate) fn parse_codex_realtime_sideband_path(path: &str) -> Option<RealtimeSidebandPath> {
+    if path == "/v1/realtime" || path == "/realtime" {
+        return Some(RealtimeSidebandPath::Query);
+    }
+    let rest = path
+        .strip_prefix("/v1/realtime/calls/")
+        .or_else(|| path.strip_prefix("/realtime/calls/"))?;
+    if !rest.is_empty() && !rest.contains('/') {
+        return Some(RealtimeSidebandPath::CallId(rest.to_owned()));
+    }
+    None
+}
+
+pub(crate) fn parse_codex_realtime_hangup_path(path: &str) -> Option<String> {
+    let rest = path
+        .strip_prefix("/v1/realtime/calls/")
+        .or_else(|| path.strip_prefix("/realtime/calls/"))?;
+    let call_id = rest.strip_suffix("/hangup")?;
+    if !call_id.is_empty() && !call_id.contains('/') {
+        return Some(call_id.to_owned());
+    }
+    None
+}
+
+fn header_trimmed<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+fn map_codex_feature_error(err: CodexKernelFeatureError) -> Response {
+    match err {
+        CodexKernelFeatureError::UnsupportedCapability { capability, detail } => {
+            localized_error_response(
+                WireProtocol::OpenAiResponses,
+                501,
+                "codex_kernel_capability_unsupported",
+                format!("Codex kernel does not support '{capability}': {detail}"),
+            )
+        }
+        CodexKernelFeatureError::KernelUnavailable { detail } => localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "codex_kernel_unavailable",
+            detail,
+        ),
+        CodexKernelFeatureError::InvalidRequest(msg) => localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            msg,
+        ),
+        CodexKernelFeatureError::Transport(ge) => {
+            let msg = ge.to_string();
+            let is_timeout = msg.to_ascii_lowercase().contains("timeout")
+                || msg.to_ascii_lowercase().contains("timed out");
+            let (status, code) = if is_timeout {
+                (504, "worker_timeout")
+            } else {
+                (502, "upstream_transport")
+            };
+            localized_error_response(WireProtocol::OpenAiResponses, status, code, msg)
+        }
+    }
+}
+
+fn check_codex_key_scope(
+    api_key: &ApiKeyAuthRecord,
+    explicit_model: Option<&str>,
+    default_model: &str,
+) -> Result<String, Response> {
+    let group_type = api_key.effective_group_type();
+    if !api_key.is_master_session() && !matches!(group_type, "all" | "openai") {
+        return Err(localized_error_response(
+            WireProtocol::OpenAiResponses,
+            403,
+            "key_group_mismatch",
+            format!("此密钥仅可调用 {group_type}"),
+        ));
+    }
+    if let Some(m) = explicit_model.map(str::trim).filter(|s| !s.is_empty()) {
+        if !api_key.allows_model(m) {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                403,
+                "model_not_allowed",
+                format!("Model '{m}' is not allowed for this API key"),
+            ));
+        }
+        return Ok(m.to_owned());
+    }
+    if api_key.allowed_models.is_empty() || api_key.allows_model(default_model) {
+        return Ok(default_model.to_owned());
+    }
+    if let Some(first_openai) = api_key.allowed_models.iter().find(|m| {
+        let lower = m.trim().to_ascii_lowercase();
+        lower == "*"
+            || lower.starts_with("gpt-")
+            || lower.starts_with("codex-")
+            || lower.starts_with("o1")
+            || lower.starts_with("o3")
+            || lower.starts_with("o4")
+    }) {
+        return Ok(if first_openai.as_str() == "*" {
+            default_model.to_owned()
+        } else {
+            first_openai.to_string()
+        });
+    }
+    Err(localized_error_response(
+        WireProtocol::OpenAiResponses,
+        403,
+        "model_not_allowed",
+        format!("Model '{default_model}' is not allowed for this API key"),
+    ))
+}
+
+fn collect_non_codex_vm_exclusions(dp: &GatewayDataPlane) -> Vec<NodeKey> {
+    dp.engine
+        .config_snapshot()
+        .raw
+        .nodes
+        .iter()
+        .filter(|n| n.node_type != NodeType::CodexVm)
+        .map(|n| n.node_key.clone())
+        .collect()
+}
+
+async fn read_bounded_decompressed_body(
+    req: Request,
+    max_bytes: usize,
+    deadline: tokio::time::Instant,
+    deadline_ms: u64,
+) -> Result<(http::request::Parts, Bytes), Response> {
+    let (mut parts, body) = req.into_parts();
+    let raw = match tokio::time::timeout_at(deadline, axum::body::to_bytes(body, max_bytes)).await {
+        Ok(Ok(b)) => b,
+        Ok(Err(e)) => {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                413,
+                "payload_too_large",
+                format!("request body error: {e}"),
+            ));
+        }
+        Err(_) => {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "gateway_timeout",
+                format!("request body deadline ({deadline_ms}ms) exceeded"),
+            ));
+        }
+    };
+    let plain = match decompress_request_body_if_encoded(&mut parts.headers, raw, max_bytes) {
+        Ok(b) => b,
+        Err(DecompressError::PayloadTooLarge(limit)) => {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                413,
+                "payload_too_large",
+                format!("decompressed request body exceeds {limit} bytes"),
+            ));
+        }
+        Err(DecompressError::UnsupportedEncoding(enc)) => {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                415,
+                "unsupported_content_encoding",
+                format!("unsupported Content-Encoding `{enc}`"),
+            ));
+        }
+        Err(e) => {
+            return Err(localized_error_response(
+                WireProtocol::OpenAiResponses,
+                400,
+                "invalid_compressed_body",
+                e.to_string(),
+            ));
+        }
+    };
+    Ok((parts, plain))
+}
+
+fn parse_codex_file_upload_payload(
+    headers: &HeaderMap,
+    plain_bytes: Bytes,
+) -> Result<(CodexFileUploadPayload, Option<String>), Response> {
+    let ct = header_trimmed(headers, "content-type").unwrap_or("");
+    let bad = |msg: String| {
+        localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            msg,
+        )
+    };
+
+    if crate::p2_routes::is_multipart_form_data(ct) {
+        let fields = crate::p2_routes::split_multipart_form(&plain_bytes, ct)
+            .ok_or_else(|| bad("multipart/form-data body is invalid".to_owned()))?;
+        let mut file_part: Option<(Vec<u8>, Option<String>, Option<String>)> = None;
+        let mut form_file_name: Option<String> = None;
+        let mut explicit_use_case: Option<String> = None;
+        let mut purpose: Option<String> = None;
+        for f in fields {
+            if f.name == "file" {
+                if !f.is_file {
+                    return Err(bad("'file' must be an uploaded file".to_owned()));
+                }
+                if file_part.is_some() {
+                    return Err(bad("Only one 'file' may be uploaded".to_owned()));
+                }
+                file_part = Some((f.data.to_vec(), f.filename, f.content_type));
+            } else if !f.is_file {
+                let text = std::str::from_utf8(f.data)
+                    .map_err(|_| bad("Form fields must be UTF-8 text".to_owned()))?
+                    .trim();
+                if !text.is_empty() {
+                    match f.name.as_str() {
+                        "file_name" | "filename" => form_file_name = Some(text.to_owned()),
+                        "use_case" => explicit_use_case = Some(text.to_owned()),
+                        "purpose" => purpose = Some(text.to_owned()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let (data, part_filename, part_ct) =
+            file_part.ok_or_else(|| bad("'file' is required".to_owned()))?;
+        if data.is_empty() {
+            return Err(bad("Uploaded file is empty".to_owned()));
+        }
+        let file_name = part_filename
+            .or(form_file_name)
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "upload.bin".to_owned());
+        let use_case = explicit_use_case.or_else(|| {
+            purpose
+                .as_deref()
+                .filter(|p| p.eq_ignore_ascii_case("codex"))
+                .map(|_| "codex".to_owned())
+        });
+        return Ok((
+            CodexFileUploadPayload::Raw {
+                bytes: Bytes::from(data),
+                content_type: part_ct,
+                file_name,
+                use_case,
+            },
+            None,
+        ));
+    }
+
+    if ct.to_ascii_lowercase().starts_with("application/json") {
+        let mut val: Value = serde_json::from_slice(&plain_bytes)
+            .map_err(|e| bad(format!("Invalid JSON body: {e}")))?;
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| bad("JSON file upload body must be an object".to_owned()))?;
+        let has_name = obj
+            .get("file_name")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_b64 = obj
+            .get("content_base64")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_name || !has_b64 {
+            return Err(bad(
+                "JSON file upload requires non-empty 'file_name' and 'content_base64'".to_owned(),
+            ));
+        }
+        // Strip internal ABI 2 account/generation fields so callers cannot spoof account routing.
+        obj.remove("account");
+        obj.remove("env_generation");
+        obj.remove("binding_generation");
+        let hosted_model = obj
+            .get("hosted_upload")
+            .and_then(|h| h.get("model"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        return Ok((CodexFileUploadPayload::Json(val), hosted_model));
+    }
+
+    let file_name = header_trimmed(headers, "x-kin-file-name")
+        .ok_or_else(|| {
+            bad("Raw binary upload requires 'x-kin-file-name' header (or use multipart/form-data / application/json)".to_owned())
+        })?
+        .to_owned();
+    if plain_bytes.is_empty() {
+        return Err(bad("Uploaded file body is empty".to_owned()));
+    }
+    let use_case = header_trimmed(headers, "x-kin-use-case").map(str::to_owned);
+    Ok((
+        CodexFileUploadPayload::Raw {
+            bytes: plain_bytes,
+            content_type: (!ct.is_empty()).then(|| ct.to_owned()),
+            file_name,
+            use_case,
+        },
+        None,
+    ))
+}
+
+fn enrich_codex_file_response(mut val: Value) -> (Option<String>, Value) {
+    let file_id = val
+        .get("file_id")
+        .or_else(|| val.get("id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let (Some(fid), Some(obj)) = (file_id.as_deref(), val.as_object_mut()) {
+        obj.entry("id".to_owned())
+            .or_insert_with(|| Value::String(fid.to_owned()));
+        obj.entry("object".to_owned())
+            .or_insert_with(|| Value::String("file".to_owned()));
+        if let Some(size) = obj.get("file_size_bytes").and_then(Value::as_u64) {
+            obj.entry("bytes".to_owned())
+                .or_insert_with(|| Value::from(size));
+        }
+        if let Some(name) = obj
+            .get("file_name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            obj.entry("filename".to_owned())
+                .or_insert_with(|| Value::String(name));
+        }
+        obj.entry("status".to_owned())
+            .or_insert_with(|| Value::String("processed".to_owned()));
+    }
+    (file_id, val)
+}
+
+fn forward_codex_json_or_raw_response(
+    status: StatusCode,
+    up_headers: &HeaderMap,
+    raw_body: Bytes,
+) -> Response {
+    let mut resp = Response::new(Body::from(raw_body));
+    *resp.status_mut() = status;
+    let out = resp.headers_mut();
+    for (k, v) in up_headers {
+        let lower = k.as_str();
+        if lower == header::CONTENT_TYPE.as_str()
+            || lower == header::LOCATION.as_str()
+            || lower == HEADER_KIN_REALTIME_CALL_ID
+            || lower.starts_with("x-codex-")
+            || lower == "x-request-id"
+            || lower == "openai-request-id"
+            || lower == "cf-ray"
+        {
+            out.append(k.clone(), v.clone());
+        }
+    }
+    if !out.contains_key(header::CONTENT_TYPE) {
+        out.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+    }
+    resp
+}
+
+/// `POST /v1/files` (and `/files`): Codex 3-stage file upload over `kin-codex-kernel` UDS with
+/// pre-body auth/scope/quota enforcement and bounded `file_id -> (api_key_id, node_key)` ownership
+/// registration for same-tenant same-account pinning.
+pub async fn handle_codex_files_upload(
+    state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let req_id = resolve_request_id(req.headers());
+    let resp = handle_codex_files_upload_inner(state, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
+}
+
+async fn handle_codex_files_upload_inner(
+    state: &GatewayHttpState,
+    req_id: CompactString,
+    req: Request,
+    _inflight: InflightGuard,
+) -> Response {
+    let Some(dp) = state.dataplane.as_ref() else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "dataplane_unwired",
+            "Rust unified dataplane is not initialized",
+        );
+    };
+    if !state.dataplane_platforms.codex {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "codex_files_disabled",
+            "Codex files upload requires the Codex dataplane platform enabled",
+        );
+    }
+    let routing = dp.fleet_store.routing();
+    if routing
+        .raw
+        .get("codex")
+        .and_then(|c| c.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "codex_disabled",
+            "Codex routing is disabled",
+        );
+    }
+
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
+    let action_deadline = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
+
+    // Security gate: authenticate, verify quota & RPM, verify key scope, and acquire concurrency
+    // BEFORE reading/buffering the uploaded file body.
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
+        dp,
+        &state.handover,
+        state.rate_limiter.as_ref(),
+        req.headers(),
+        req.uri(),
+        WireProtocol::OpenAiResponses,
+        true,
+        action_deadline,
+        format!("Codex files pre-commit deadline ({deadline_ms}ms) exceeded"),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let base_sched_model = match check_codex_key_scope(&api_key, None, "gpt-5.4") {
+        Ok(m) => m,
+        Err(resp) => {
+            if let Some(res) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    res,
+                    action_deadline,
+                )
+                .await;
+            }
+            return resp;
+        }
+    };
+
+    let _conc_permit =
+        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
+            Ok(p) => p,
+            Err(resp) => {
+                if let Some(res) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        res,
+                        action_deadline,
+                    )
+                    .await;
+                }
+                return resp;
+            }
+        };
+
+    let file_body_limit = state.max_body_bytes.clamp(1, MAX_CODEX_FILE_UPLOAD_BYTES);
+    let (parts, plain_bytes) =
+        match read_bounded_decompressed_body(req, file_body_limit, action_deadline, deadline_ms)
+            .await
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+    let (payload, hosted_model) = match parse_codex_file_upload_payload(&parts.headers, plain_bytes)
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    let sched_model = if let Some(ref hm) = hosted_model {
+        match check_codex_key_scope(&api_key, Some(hm.as_str()), "gpt-5.4") {
+            Ok(m) => m,
+            Err(resp) => return resp,
+        }
+    } else {
+        base_sched_model
+    };
+
+    let (fb_timeout, idle_timeout, max_attempts) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let mut exclude_nodes = collect_non_codex_vm_exclusions(dp);
+    let mut transient_tried: Vec<NodeKey> = Vec::new();
+    let mut active_lease: Option<LeaseGuard> = None;
+
+    for attempt_idx in 1..=max_attempts {
+        let rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let rem_ms = rem.as_millis().min(u64::MAX as u128) as u64;
+        if rem_ms == 0 {
+            if let Some(guard) = active_lease.take() {
+                let _ = guard.release_aborted(Some("files_deadline_exceeded".into()));
+            }
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "worker_timeout",
+                "Codex file upload deadline exceeded",
+            );
+        }
+        let acq_req = crate::p2_routes::build_action_acquire_request(
+            dp,
+            &api_key,
+            &parts.headers,
+            crate::p2_routes::ActionAcquireSpec {
+                request_id: req_id.clone(),
+                attempt_no: attempt_idx as u32,
+                model_family: ModelFamily::Openai,
+                protocol: "openai.files",
+                model: &sched_model,
+                default_pool: "__virtual_codex__",
+                jev_downgrade_pool_id: None,
+                exclude_nodes: exclude_nodes.clone(),
+                transient_tried_nodes: transient_tried.clone(),
+                force_no_queue: attempt_idx > 1,
+                session_id_override: header_trimmed(&parts.headers, "x-session-id")
+                    .or_else(|| header_trimmed(&parts.headers, "session-id"))
+                    .map(CompactString::from),
+                max_wait_ms: Some(rem_ms),
+            },
+        );
+        let acquired = if let Some(prev_guard) = active_lease.take() {
+            let fail = FailureReport {
+                http_status: 503,
+                error_class: ErrorClass::Transport,
+                ..FailureReport::default()
+            };
+            match prev_guard
+                .switch_to_before(fail, acq_req, action_deadline)
+                .await
+            {
+                Ok((next, next_guard)) => {
+                    active_lease = Some(next_guard);
+                    next
+                }
+                Err(sched_err) => return crate::p2_routes::schedule_error_to_response(sched_err),
+            }
+        } else {
+            match dp
+                .engine
+                .acquire_with_deadline(acq_req, Some(action_deadline))
+                .await
+            {
+                Ok(acq) => {
+                    active_lease = Some(LeaseGuard::with_node(
+                        Arc::clone(&dp.engine),
+                        acq.lease_id.clone(),
+                        acq.selected_node.node_key.clone(),
+                    ));
+                    acq
+                }
+                Err(sched_err) => return crate::p2_routes::schedule_error_to_response(sched_err),
+            }
+        };
+
+        let node = &acquired.selected_node;
+        let vm = dp
+            .fleet_store
+            .get_vm(node.node_id.as_str())
+            .map(|arc| (*arc).clone())
+            .unwrap_or_else(|| VmRuntimeRecord {
+                vm_id: node.node_id.clone(),
+                node_key: node.node_key.clone(),
+                ..Default::default()
+            });
+        let acct_ref = crate::p2_routes::codex_account_ref(&vm).to_owned();
+        let env_gen = crate::p2_routes::resolve_codex_env_generation(dp, &vm).await;
+        let upload_req = CodexFileUploadRequest {
+            account_ref: acct_ref.clone(),
+            env_generation: Some(env_gen),
+            binding_generation: None,
+            request_id: Some(format!("{req_id}-a{attempt_idx}")),
+            payload: payload.clone(),
+        };
+
+        // Blob uploads can take longer than standard chat first-byte timeouts; allow at least 5m.
+        let upload_timeout = fb_timeout.max(Duration::from_secs(300));
+        let dispatch_res = dp
+            .failover
+            .codex_client()
+            .dispatch_file_upload(&vm, upload_req, upload_timeout, idle_timeout)
+            .await;
+
+        match dispatch_res {
+            Ok(mut outcome) => {
+                let raw_resp = match outcome
+                    .response
+                    .body
+                    .collect_bounded(MAX_CODEX_FILES_RESPONSE_BYTES)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if let Some(guard) = active_lease.take() {
+                            guard.release_failure(
+                                ReleaseOutcome::Error,
+                                FailureReport {
+                                    http_status: 502,
+                                    error_class: ErrorClass::Transport,
+                                    ..FailureReport::default()
+                                },
+                                None,
+                            );
+                        }
+                        return localized_error_response(
+                            WireProtocol::OpenAiResponses,
+                            502,
+                            "upstream_transport",
+                            e.to_string(),
+                        );
+                    }
+                };
+                let upstream_sent_zero = outcome
+                    .response
+                    .headers
+                    .get("x-kin-upstream-sent")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|s| s.trim() == "0");
+                let retryable_pre_send = upstream_sent_zero
+                    && matches!(
+                        outcome.response.status,
+                        StatusCode::CONFLICT
+                            | StatusCode::TOO_MANY_REQUESTS
+                            | StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                    );
+                if retryable_pre_send && attempt_idx < max_attempts {
+                    transient_tried.push(node.node_key.clone());
+                    continue;
+                }
+                if outcome.response.status.is_success() {
+                    if let Some(guard) = active_lease.take() {
+                        guard.commit();
+                        guard.release_ok(None, None, None);
+                    }
+                    if let Ok(parsed) = serde_json::from_slice::<Value>(&raw_resp) {
+                        let (file_id_opt, enriched) = enrich_codex_file_response(parsed);
+                        if let Some(fid) = file_id_opt {
+                            dp.failover.codex_file_registry().record(
+                                &fid,
+                                CodexFileOwnership {
+                                    api_key_id: api_key.id.clone(),
+                                    node_key: node.node_key.clone(),
+                                    node_id: vm.vm_id.clone(),
+                                    account_ref: CompactString::from(acct_ref.as_str()),
+                                    env_generation: outcome.env_generation,
+                                    binding_generation: outcome.binding_generation,
+                                },
+                            );
+                        }
+                        let body_bytes =
+                            Bytes::from(serde_json::to_vec(&enriched).unwrap_or_default());
+                        return forward_codex_json_or_raw_response(
+                            outcome.response.status,
+                            &outcome.response.headers,
+                            body_bytes,
+                        );
+                    }
+                    return forward_codex_json_or_raw_response(
+                        outcome.response.status,
+                        &outcome.response.headers,
+                        raw_resp,
+                    );
+                }
+                if let Some(guard) = active_lease.take() {
+                    let st = outcome.response.status.as_u16();
+                    let cls = match st {
+                        401 | 403 => ErrorClass::AuthError,
+                        429 => ErrorClass::RateLimit429,
+                        500..=599 => ErrorClass::Server5xx,
+                        _ => ErrorClass::Client4xx,
+                    };
+                    if st >= 500 || matches!(st, 401 | 403 | 429) {
+                        guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: st,
+                                error_class: cls,
+                                ..FailureReport::default()
+                            },
+                            None,
+                        );
+                    } else {
+                        guard.release_ok(None, None, None);
+                    }
+                }
+                return forward_codex_json_or_raw_response(
+                    outcome.response.status,
+                    &outcome.response.headers,
+                    raw_resp,
+                );
+            }
+            Err(err @ CodexKernelFeatureError::UnsupportedCapability { .. })
+            | Err(err @ CodexKernelFeatureError::InvalidRequest(_)) => {
+                if let Some(guard) = active_lease.take() {
+                    guard.release_ok(None, None, None);
+                }
+                return map_codex_feature_error(err);
+            }
+            Err(err) => {
+                if attempt_idx < max_attempts {
+                    exclude_nodes.push(node.node_key.clone());
+                    continue;
+                }
+                if let Some(guard) = active_lease.take() {
+                    guard.release_failure(
+                        ReleaseOutcome::Error,
+                        FailureReport {
+                            http_status: 503,
+                            error_class: ErrorClass::Transport,
+                            ..FailureReport::default()
+                        },
+                        None,
+                    );
+                }
+                return map_codex_feature_error(err);
+            }
+        }
+    }
+
+    localized_error_response(
+        WireProtocol::OpenAiResponses,
+        503,
+        "codex_kernel_unavailable",
+        "No available Codex slot could complete file upload",
+    )
+}
+
+/// `POST /v1/realtime/calls` (and `/realtime/calls`): forwards SDP offer (`application/json`,
+/// `application/sdp`, or `multipart/form-data`) + query params to `kin-codex-kernel`, returning
+/// `Location` / `x-kin-realtime-call-id` and registering `call_id` ownership for tenant isolation.
+pub async fn handle_codex_realtime_create(
+    state: &GatewayHttpState,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let req_id = resolve_request_id(req.headers());
+    let resp = handle_codex_realtime_create_inner(state, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
+}
+
+async fn handle_codex_realtime_create_inner(
+    state: &GatewayHttpState,
+    req_id: CompactString,
+    req: Request,
+    _inflight: InflightGuard,
+) -> Response {
+    let Some(dp) = state.dataplane.as_ref() else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "dataplane_unwired",
+            "Rust unified dataplane is not initialized",
+        );
+    };
+    if !state.dataplane_platforms.codex {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "codex_realtime_disabled",
+            "Codex realtime requires the Codex dataplane platform enabled",
+        );
+    }
+    let routing = dp.fleet_store.routing();
+    if routing
+        .raw
+        .get("codex")
+        .and_then(|c| c.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false)
+    {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "codex_disabled",
+            "Codex routing is disabled",
+        );
+    }
+
+    let eff_cfg = dp.failover.config().resolve_with_routing(&routing.raw);
+    let deadline_ms = eff_cfg.total_retry_deadline_ms.max(1);
+    let action_deadline = tokio::time::Instant::now() + Duration::from_millis(deadline_ms);
+
+    let (api_key, rpm_reservation) = match authenticate_and_gate_quota_bounded(
+        dp,
+        &state.handover,
+        state.rate_limiter.as_ref(),
+        req.headers(),
+        req.uri(),
+        WireProtocol::OpenAiResponses,
+        true,
+        action_deadline,
+        format!("Codex realtime pre-commit deadline ({deadline_ms}ms) exceeded"),
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let base_sched_model = match check_codex_key_scope(&api_key, None, "gpt-realtime") {
+        Ok(m) => m,
+        Err(resp) => {
+            if let Some(res) = rpm_reservation {
+                rollback_rpm_bounded(
+                    dp,
+                    &state.handover,
+                    api_key.id.as_str(),
+                    res,
+                    action_deadline,
+                )
+                .await;
+            }
+            return resp;
+        }
+    };
+
+    let _conc_permit =
+        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
+            Ok(p) => p,
+            Err(resp) => {
+                if let Some(res) = rpm_reservation {
+                    rollback_rpm_bounded(
+                        dp,
+                        &state.handover,
+                        api_key.id.as_str(),
+                        res,
+                        action_deadline,
+                    )
+                    .await;
+                }
+                return resp;
+            }
+        };
+
+    let body_limit = state.max_body_bytes.clamp(1, MAX_REALTIME_BODY_BYTES);
+    let (parts, plain_bytes) =
+        match read_bounded_decompressed_body(req, body_limit, action_deadline, deadline_ms).await {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+    if plain_bytes.is_empty() {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            "Realtime call body must not be empty",
+        );
+    }
+
+    let ct = header_trimmed(&parts.headers, "content-type")
+        .unwrap_or("application/json")
+        .to_owned();
+    let ct_lower = ct.to_ascii_lowercase();
+    if !(ct_lower.starts_with("application/json")
+        || ct_lower.starts_with("application/sdp")
+        || ct_lower.starts_with("multipart/form-data"))
+    {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            format!(
+                "Unsupported Content-Type '{ct}' for realtime call; expected application/json, application/sdp, or multipart/form-data"
+            ),
+        );
+    }
+
+    let explicit_model = if ct_lower.starts_with("application/json") {
+        serde_json::from_slice::<Value>(&plain_bytes)
+            .ok()
+            .and_then(|v| {
+                v.pointer("/session/model")
+                    .or_else(|| v.get("model"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+    } else {
+        None
+    };
+    let sched_model = if let Some(ref m) = explicit_model {
+        match check_codex_key_scope(&api_key, Some(m.as_str()), "gpt-realtime") {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        }
+    } else {
+        base_sched_model
+    };
+
+    let query = parts
+        .uri
+        .query()
+        .map(str::trim)
+        .filter(|q| !q.is_empty())
+        .map(str::to_owned);
+
+    let (fb_timeout, idle_timeout, max_attempts) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let mut exclude_nodes = collect_non_codex_vm_exclusions(dp);
+    let mut transient_tried: Vec<NodeKey> = Vec::new();
+    let mut active_lease: Option<LeaseGuard> = None;
+
+    for attempt_idx in 1..=max_attempts {
+        let rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let rem_ms = rem.as_millis().min(u64::MAX as u128) as u64;
+        if rem_ms == 0 {
+            if let Some(guard) = active_lease.take() {
+                let _ = guard.release_aborted(Some("realtime_deadline_exceeded".into()));
+            }
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                504,
+                "worker_timeout",
+                "Codex realtime call deadline exceeded",
+            );
+        }
+        let acq_req = crate::p2_routes::build_action_acquire_request(
+            dp,
+            &api_key,
+            &parts.headers,
+            crate::p2_routes::ActionAcquireSpec {
+                request_id: req_id.clone(),
+                attempt_no: attempt_idx as u32,
+                model_family: ModelFamily::Openai,
+                protocol: "openai.realtime",
+                model: &sched_model,
+                default_pool: "__virtual_codex__",
+                jev_downgrade_pool_id: None,
+                exclude_nodes: exclude_nodes.clone(),
+                transient_tried_nodes: transient_tried.clone(),
+                force_no_queue: attempt_idx > 1,
+                session_id_override: header_trimmed(&parts.headers, "session-id")
+                    .or_else(|| header_trimmed(&parts.headers, "x-session-id"))
+                    .map(CompactString::from),
+                max_wait_ms: Some(rem_ms),
+            },
+        );
+        let acquired = if let Some(prev_guard) = active_lease.take() {
+            let fail = FailureReport {
+                http_status: 503,
+                error_class: ErrorClass::Transport,
+                ..FailureReport::default()
+            };
+            match prev_guard
+                .switch_to_before(fail, acq_req, action_deadline)
+                .await
+            {
+                Ok((next, next_guard)) => {
+                    active_lease = Some(next_guard);
+                    next
+                }
+                Err(sched_err) => return crate::p2_routes::schedule_error_to_response(sched_err),
+            }
+        } else {
+            match dp
+                .engine
+                .acquire_with_deadline(acq_req, Some(action_deadline))
+                .await
+            {
+                Ok(acq) => {
+                    active_lease = Some(LeaseGuard::with_node(
+                        Arc::clone(&dp.engine),
+                        acq.lease_id.clone(),
+                        acq.selected_node.node_key.clone(),
+                    ));
+                    acq
+                }
+                Err(sched_err) => return crate::p2_routes::schedule_error_to_response(sched_err),
+            }
+        };
+
+        let node = &acquired.selected_node;
+        let vm = dp
+            .fleet_store
+            .get_vm(node.node_id.as_str())
+            .map(|arc| (*arc).clone())
+            .unwrap_or_else(|| VmRuntimeRecord {
+                vm_id: node.node_id.clone(),
+                node_key: node.node_key.clone(),
+                ..Default::default()
+            });
+        let acct_ref = crate::p2_routes::codex_account_ref(&vm).to_owned();
+        let env_gen = crate::p2_routes::resolve_codex_env_generation(dp, &vm).await;
+        let create_req = CodexRealtimeCreateRequest {
+            account_ref: acct_ref.clone(),
+            env_generation: Some(env_gen),
+            binding_generation: None,
+            request_id: Some(format!("{req_id}-a{attempt_idx}")),
+            query: query.clone(),
+            content_type: ct.clone(),
+            body: plain_bytes.clone(),
+            extra_headers: parts.headers.clone(),
+        };
+
+        let dispatch_res = dp
+            .failover
+            .codex_client()
+            .dispatch_realtime_create_call(&vm, create_req, fb_timeout.min(rem), idle_timeout)
+            .await;
+
+        match dispatch_res {
+            Ok(mut outcome) => {
+                let raw_resp = match outcome
+                    .response
+                    .body
+                    .collect_bounded(MAX_REALTIME_BODY_BYTES)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        if let Some(guard) = active_lease.take() {
+                            guard.release_failure(
+                                ReleaseOutcome::Error,
+                                FailureReport {
+                                    http_status: 502,
+                                    error_class: ErrorClass::Transport,
+                                    ..FailureReport::default()
+                                },
+                                None,
+                            );
+                        }
+                        return localized_error_response(
+                            WireProtocol::OpenAiResponses,
+                            502,
+                            "upstream_transport",
+                            e.to_string(),
+                        );
+                    }
+                };
+                let upstream_sent_zero = outcome
+                    .response
+                    .headers
+                    .get("x-kin-upstream-sent")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|s| s.trim() == "0");
+                let retryable_pre_send = upstream_sent_zero
+                    && matches!(
+                        outcome.response.status,
+                        StatusCode::CONFLICT
+                            | StatusCode::TOO_MANY_REQUESTS
+                            | StatusCode::BAD_GATEWAY
+                            | StatusCode::SERVICE_UNAVAILABLE
+                    );
+                if retryable_pre_send && attempt_idx < max_attempts {
+                    transient_tried.push(node.node_key.clone());
+                    continue;
+                }
+                if outcome.response.status.is_success() {
+                    if let Some(guard) = active_lease.take() {
+                        guard.commit();
+                        guard.release_ok(None, None, None);
+                    }
+                    if let Some(ref cid) = outcome.call_id {
+                        dp.failover.codex_realtime_registry().register(
+                            cid,
+                            api_key.id.clone(),
+                            node.node_key.clone(),
+                            vm.vm_id.clone(),
+                            CompactString::from(acct_ref.as_str()),
+                            outcome.env_generation,
+                            outcome.binding_generation,
+                        );
+                    }
+                    let mut resp = forward_codex_json_or_raw_response(
+                        outcome.response.status,
+                        &outcome.response.headers,
+                        raw_resp,
+                    );
+                    if let Some(ref cid) = outcome.call_id {
+                        if !resp.headers().contains_key(HEADER_KIN_REALTIME_CALL_ID) {
+                            if let Ok(hv) = HeaderValue::from_str(cid) {
+                                resp.headers_mut().insert(
+                                    HeaderName::from_static(HEADER_KIN_REALTIME_CALL_ID),
+                                    hv,
+                                );
+                            }
+                        }
+                    }
+                    return resp;
+                }
+                if let Some(guard) = active_lease.take() {
+                    let st = outcome.response.status.as_u16();
+                    let cls = match st {
+                        401 | 403 => ErrorClass::AuthError,
+                        429 => ErrorClass::RateLimit429,
+                        500..=599 => ErrorClass::Server5xx,
+                        _ => ErrorClass::Client4xx,
+                    };
+                    if st >= 500 || matches!(st, 401 | 403 | 429) {
+                        guard.release_failure(
+                            ReleaseOutcome::Error,
+                            FailureReport {
+                                http_status: st,
+                                error_class: cls,
+                                ..FailureReport::default()
+                            },
+                            None,
+                        );
+                    } else {
+                        guard.release_ok(None, None, None);
+                    }
+                }
+                return forward_codex_json_or_raw_response(
+                    outcome.response.status,
+                    &outcome.response.headers,
+                    raw_resp,
+                );
+            }
+            Err(err @ CodexKernelFeatureError::UnsupportedCapability { .. })
+            | Err(err @ CodexKernelFeatureError::InvalidRequest(_)) => {
+                if let Some(guard) = active_lease.take() {
+                    guard.release_ok(None, None, None);
+                }
+                return map_codex_feature_error(err);
+            }
+            Err(err) => {
+                if attempt_idx < max_attempts {
+                    exclude_nodes.push(node.node_key.clone());
+                    continue;
+                }
+                if let Some(guard) = active_lease.take() {
+                    guard.release_failure(
+                        ReleaseOutcome::Error,
+                        FailureReport {
+                            http_status: 503,
+                            error_class: ErrorClass::Transport,
+                            ..FailureReport::default()
+                        },
+                        None,
+                    );
+                }
+                return map_codex_feature_error(err);
+            }
+        }
+    }
+
+    localized_error_response(
+        WireProtocol::OpenAiResponses,
+        503,
+        "codex_kernel_unavailable",
+        "No available Codex slot could create realtime call",
+    )
+}
+
+fn parse_realtime_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        if k == key {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// `WS /v1/realtime?call_id=...` & `WS /v1/realtime/calls/{call_id}` (and aliases):
+/// authenticates caller, enforces `call_id -> api_key_id` tenant ownership, routes to the bound
+/// Codex kernel instance/account/generation, upgrades to WebSocket over UDS, and relays frames
+/// bidirectionally until close.
+pub(crate) async fn handle_codex_realtime_sideband_ws(
+    state: &GatewayHttpState,
+    path_kind: RealtimeSidebandPath,
+    mut req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let Some(dp) = state.dataplane.as_ref() else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "dataplane_unwired",
+            "Rust unified dataplane is not initialized",
+        );
+    };
+    if !state.dataplane_platforms.codex {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "codex_realtime_disabled",
+            "Codex realtime requires the Codex dataplane platform enabled",
+        );
+    }
+
+    let query = req.uri().query().map(str::to_owned);
+    let (call_id, default_style) = match path_kind {
+        RealtimeSidebandPath::Query => {
+            let Some(cid) = parse_realtime_query_param(query.as_deref(), "call_id") else {
+                return localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    400,
+                    "invalid_request_error",
+                    "Missing required query parameter 'call_id' for realtime sideband",
+                );
+            };
+            (cid, CodexSidebandStyle::RealtimeQuery)
+        }
+        RealtimeSidebandPath::CallId(cid) => (cid, CodexSidebandStyle::RealtimeCalls),
+    };
+    if !is_valid_realtime_call_id(&call_id) {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            "Invalid realtime call_id",
+        );
+    }
+    let style = match parse_realtime_query_param(query.as_deref(), "style") {
+        Some(raw) => match CodexSidebandStyle::parse(&raw) {
+            Some(s) => s,
+            None => {
+                return localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    400,
+                    "invalid_request_error",
+                    format!("Unsupported sideband style '{raw}'"),
+                );
+            }
+        },
+        None => default_style,
+    };
+
+    let ws_version = header_trimmed(req.headers(), header::SEC_WEBSOCKET_VERSION.as_str());
+    let Some(ws_key) =
+        header_trimmed(req.headers(), header::SEC_WEBSOCKET_KEY.as_str()).map(str::to_owned)
+    else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            "Missing Sec-WebSocket-Key header",
+        );
+    };
+    if ws_version != Some("13") {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            "Unsupported Sec-WebSocket-Version; expected 13",
+        );
+    }
+
+    // Security gate: authenticate + verify quota & key scope BEFORE touching any call binding.
+    let api_key = match authenticate_and_peek_quota(
+        dp,
+        state.rate_limiter.as_ref(),
+        req.headers(),
+        req.uri(),
+        WireProtocol::OpenAiResponses,
+    )
+    .await
+    {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_codex_key_scope(&api_key, None, "gpt-realtime") {
+        return resp;
+    }
+
+    // Security Premise 2: enforce strict tenant isolation on `call_id`.
+    let binding = match dp
+        .failover
+        .codex_realtime_registry()
+        .lookup_checked(&call_id, api_key.id.as_str())
+    {
+        CodexRealtimeLookupResult::Owned(b) => b,
+        CodexRealtimeLookupResult::NotFound => {
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                404,
+                "realtime_call_not_found",
+                "Realtime call not found or expired",
+            );
+        }
+        CodexRealtimeLookupResult::ForbiddenOwner => {
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                403,
+                "realtime_call_forbidden",
+                "Realtime call belongs to a different API key",
+            );
+        }
+    };
+
+    let conc_permit =
+        match acquire_key_and_user_conc_or_429(dp, &api_key, WireProtocol::OpenAiResponses).await {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
+
+    let vm = dp
+        .fleet_store
+        .get_vm(binding.node_id.as_str())
+        .map(|arc| (*arc).clone())
+        .unwrap_or_else(|| VmRuntimeRecord {
+            vm_id: binding.node_id.clone(),
+            node_key: binding.node_key.clone(),
+            ..Default::default()
+        });
+    let req_id = resolve_request_id(req.headers());
+    let (fb_timeout, _, _) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let sideband_req = CodexRealtimeSidebandRequest {
+        call_id: call_id.clone(),
+        style,
+        account_ref: Some(binding.account_ref.to_string()),
+        env_generation: Some(binding.env_generation),
+        binding_generation: binding.binding_generation,
+        request_id: Some(req_id.to_string()),
+        sec_websocket_key: ws_key,
+        sec_websocket_protocol: header_trimmed(
+            req.headers(),
+            header::SEC_WEBSOCKET_PROTOCOL.as_str(),
+        )
+        .map(str::to_owned),
+        extra_headers: req.headers().clone(),
+    };
+
+    let connected = match dp
+        .failover
+        .codex_client()
+        .connect_realtime_sideband(&vm, sideband_req, fb_timeout)
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return map_codex_feature_error(err),
+    };
+
+    match connected {
+        CodexRealtimeSidebandOutcome::Rejected(mut err_resp) => {
+            if matches!(err_resp.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+                dp.failover
+                    .codex_realtime_registry()
+                    .remove_if_seq(&call_id, binding.registration_seq);
+            }
+            let raw = err_resp
+                .body
+                .collect_bounded(MAX_REALTIME_BODY_BYTES)
+                .await
+                .unwrap_or_default();
+            forward_codex_json_or_raw_response(err_resp.status, &err_resp.headers, raw)
+        }
+        CodexRealtimeSidebandOutcome::Upgraded {
+            headers: up_headers,
+            on_upgrade: upstream_upgrade,
+        } => {
+            let client_upgrade = hyper::upgrade::on(&mut req);
+            let registry = Arc::clone(dp.failover.codex_realtime_registry());
+            let call_id_owned = call_id;
+            let reg_seq = binding.registration_seq;
+            tokio::spawn(async move {
+                let _guards = (inflight, conc_permit);
+                if let Ok((client_upgraded, upstream_upgraded)) =
+                    tokio::try_join!(client_upgrade, upstream_upgrade)
+                {
+                    let mut client_io = TokioIo::new(client_upgraded);
+                    let mut upstream_io = TokioIo::new(upstream_upgraded);
+                    let _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await;
+                }
+                registry.touch_if_seq(&call_id_owned, reg_seq);
+            });
+
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
+            let out = resp.headers_mut();
+            out.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            out.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+            if let Some(accept) = up_headers.get(header::SEC_WEBSOCKET_ACCEPT) {
+                out.insert(header::SEC_WEBSOCKET_ACCEPT, accept.clone());
+            }
+            if let Some(proto) = up_headers.get(header::SEC_WEBSOCKET_PROTOCOL) {
+                out.insert(header::SEC_WEBSOCKET_PROTOCOL, proto.clone());
+            }
+            resp
+        }
+    }
+}
+
+/// `POST /v1/realtime/calls/{call_id}/hangup` (and alias): authenticates caller, enforces
+/// `call_id -> api_key_id` tenant isolation, forwards hangup to the bound Codex kernel account,
+/// and immediately clears registration on 2xx/404/410.
+pub async fn handle_codex_realtime_hangup(
+    state: &GatewayHttpState,
+    call_id: String,
+    req: Request,
+    inflight: InflightGuard,
+) -> Response {
+    let req_id = resolve_request_id(req.headers());
+    let resp =
+        handle_codex_realtime_hangup_inner(state, call_id, req_id.clone(), req, inflight).await;
+    stamp_dataplane_response(resp, Some(WireProtocol::OpenAiResponses), req_id.as_str()).await
+}
+
+async fn handle_codex_realtime_hangup_inner(
+    state: &GatewayHttpState,
+    call_id: String,
+    req_id: CompactString,
+    req: Request,
+    _inflight: InflightGuard,
+) -> Response {
+    let Some(dp) = state.dataplane.as_ref() else {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "dataplane_unwired",
+            "Rust unified dataplane is not initialized",
+        );
+    };
+    if !state.dataplane_platforms.codex {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            503,
+            "codex_realtime_disabled",
+            "Codex realtime requires the Codex dataplane platform enabled",
+        );
+    }
+    if !is_valid_realtime_call_id(&call_id) {
+        return localized_error_response(
+            WireProtocol::OpenAiResponses,
+            400,
+            "invalid_request_error",
+            "Invalid realtime call_id",
+        );
+    }
+
+    // Security gate: authenticate & verify ownership BEFORE reading body or calling kernel.
+    let api_key = match authenticate_and_peek_quota(
+        dp,
+        state.rate_limiter.as_ref(),
+        req.headers(),
+        req.uri(),
+        WireProtocol::OpenAiResponses,
+    )
+    .await
+    {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    if let Err(resp) = check_codex_key_scope(&api_key, None, "gpt-realtime") {
+        return resp;
+    }
+
+    let binding = match dp
+        .failover
+        .codex_realtime_registry()
+        .lookup_checked(&call_id, api_key.id.as_str())
+    {
+        CodexRealtimeLookupResult::Owned(b) => b,
+        CodexRealtimeLookupResult::NotFound => {
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                404,
+                "realtime_call_not_found",
+                "Realtime call not found or expired",
+            );
+        }
+        CodexRealtimeLookupResult::ForbiddenOwner => {
+            return localized_error_response(
+                WireProtocol::OpenAiResponses,
+                403,
+                "realtime_call_forbidden",
+                "Realtime call belongs to a different API key",
+            );
+        }
+    };
+
+    let (fb_timeout, idle_timeout, _) = crate::p2_routes::action_timeouts_for_codex(dp);
+    let body_deadline = tokio::time::Instant::now() + fb_timeout;
+    let (parts, plain_bytes) = match read_bounded_decompressed_body(
+        req,
+        MAX_REALTIME_HANGUP_BODY_BYTES,
+        body_deadline,
+        fb_timeout.as_millis().min(u64::MAX as u128) as u64,
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let vm = dp
+        .fleet_store
+        .get_vm(binding.node_id.as_str())
+        .map(|arc| (*arc).clone())
+        .unwrap_or_else(|| VmRuntimeRecord {
+            vm_id: binding.node_id.clone(),
+            node_key: binding.node_key.clone(),
+            ..Default::default()
+        });
+    let hangup_req = CodexRealtimeHangupRequest {
+        call_id: call_id.clone(),
+        account_ref: Some(binding.account_ref.to_string()),
+        env_generation: Some(binding.env_generation),
+        binding_generation: binding.binding_generation,
+        request_id: Some(req_id.to_string()),
+        content_type: header_trimmed(&parts.headers, "content-type").map(str::to_owned),
+        body: plain_bytes,
+    };
+
+    let mut resp = match dp
+        .failover
+        .codex_client()
+        .dispatch_realtime_hangup(&vm, hangup_req, fb_timeout, idle_timeout)
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => return map_codex_feature_error(err),
+    };
+
+    if resp.status.is_success() || matches!(resp.status, StatusCode::NOT_FOUND | StatusCode::GONE) {
+        dp.failover
+            .codex_realtime_registry()
+            .remove_if_seq(&call_id, binding.registration_seq);
+    }
+    let raw = resp
+        .body
+        .collect_bounded(MAX_REALTIME_BODY_BYTES)
+        .await
+        .unwrap_or_default();
+    forward_codex_json_or_raw_response(resp.status, &resp.headers, raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wav(data_len: usize) -> Vec<u8> {
+        // 16 kHz mono 16-bit PCM: byte rate 32000.
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&((36 + data_len) as u32).to_le_bytes());
+        v.extend_from_slice(b"WAVEfmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&16_000u32.to_le_bytes());
+        v.extend_from_slice(&32_000u32.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&16u16.to_le_bytes());
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&(data_len as u32).to_le_bytes());
+        v.resize(44 + data_len, 0);
+        v
+    }
+
+    fn form_body(fields: &[(&str, &str)], file: Option<(&str, &str, &[u8])>) -> (Vec<u8>, String) {
+        let b = "----kinAudio7";
+        let mut raw = Vec::new();
+        for (k, v) in fields {
+            raw.extend_from_slice(
+                format!("--{b}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n")
+                    .as_bytes(),
+            );
+        }
+        if let Some((name, ct, data)) = file {
+            raw.extend_from_slice(
+                format!("--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: {ct}\r\n\r\n")
+                    .as_bytes(),
+            );
+            raw.extend_from_slice(data);
+            raw.extend_from_slice(b"\r\n");
+        }
+        raw.extend_from_slice(format!("--{b}--\r\n").as_bytes());
+        (raw, format!("multipart/form-data; boundary={b}"))
+    }
+
+    #[test]
+    fn transcription_container_sniffing_accepts_audio_and_rejects_renamed_payloads() {
+        assert_eq!(sniff_audio_container(&wav(10)), Some("audio/wav"));
+        assert_eq!(sniff_audio_container(b"ID3\x04\x00rest"), Some("audio/mp3"));
+        assert_eq!(
+            sniff_audio_container(&[0xFF, 0xFB, 0x90, 0x00]),
+            Some("audio/mp3")
+        );
+        assert_eq!(
+            sniff_audio_container(&[0xFF, 0xF1, 0x50, 0x80]),
+            Some("audio/aac")
+        );
+        assert_eq!(sniff_audio_container(b"OggS\x00\x02"), Some("audio/ogg"));
+        assert_eq!(sniff_audio_container(b"fLaC\x00\x00"), Some("audio/flac"));
+        assert_eq!(
+            sniff_audio_container(&[0x1A, 0x45, 0xDF, 0xA3, 0x01]),
+            Some("audio/webm")
+        );
+        assert_eq!(
+            sniff_audio_container(b"\x00\x00\x00\x20ftypM4A "),
+            Some("audio/aac")
+        );
+        assert_eq!(
+            sniff_audio_container(b"FORM\x00\x00\x00\x10AIFFCOMM"),
+            Some("audio/aiff")
+        );
+        // One rejection per rule: JSON text, RIFF that is not WAVE, a lone 0xFF, PNG.
+        assert_eq!(sniff_audio_container(br#"{"api_key":"sk-secret"}"#), None);
+        assert_eq!(sniff_audio_container(b"RIFF\x24\x00\x00\x00WEBPVP8 "), None);
+        assert_eq!(sniff_audio_container(&[0xFF, 0x00]), None);
+        assert_eq!(sniff_audio_container(&[0x89, b'P', b'N', b'G']), None);
+
+        assert_eq!(audio_duration_secs(&wav(64_000)), Some(2.0));
+        assert_eq!(audio_duration_secs(b"ID3\x04\x00"), None);
+    }
+
+    #[test]
+    fn transcription_form_parses_fields_and_enforces_limits() {
+        let audio = wav(320);
+        let (raw, ct) = form_body(
+            &[
+                ("model", "whisper-1"),
+                ("language", "zh"),
+                ("prompt", "vm2api, Gemini"),
+                ("response_format", "verbose_json"),
+                ("temperature", "0.2"),
+            ],
+            Some(("talk.wav", "audio/wav", &audio)),
+        );
+        let form = parse_transcription_form(&raw, &ct, 1 << 20).unwrap();
+        assert_eq!(form.file, audio);
+        assert_eq!(form.filename.as_deref(), Some("talk.wav"));
+        assert_eq!(form.model, "whisper-1");
+        assert_eq!(form.language.as_deref(), Some("zh"));
+        assert_eq!(form.prompt.as_deref(), Some("vm2api, Gemini"));
+        assert_eq!(form.format, TranscriptionFormat::VerboseJson);
+        assert_eq!(form.temperature, Some(0.2));
+
+        let err = |fields: &[(&str, &str)], file: Option<(&str, &str, &[u8])>, max: usize| {
+            let (raw, ct) = form_body(fields, file);
+            parse_transcription_form(&raw, &ct, max).unwrap_err()
+        };
+        let m = [("model", "whisper-1")];
+        assert_eq!(err(&m, None, 1 << 20).2, "'file' is required");
+        assert_eq!(
+            err(&[], Some(("a.wav", "audio/wav", &audio)), 1 << 20).2,
+            "'model' is required"
+        );
+        let too_big = err(&m, Some(("a.wav", "audio/wav", &audio)), audio.len() - 1);
+        assert_eq!((too_big.0, too_big.1), (413, "file_too_large"));
+        assert!(
+            err(&m, Some(("a.txt", "audio/wav", &audio)), 1 << 20)
+                .2
+                .contains("Unsupported file extension '.txt'")
+        );
+        assert!(
+            err(&m, Some(("a.wav", "application/json", &audio)), 1 << 20)
+                .2
+                .contains("Unsupported file Content-Type")
+        );
+        assert!(
+            err(
+                &[("model", "whisper-1"), ("response_format", "xml")],
+                Some(("a.wav", "audio/wav", &audio)),
+                1 << 20
+            )
+            .2
+            .contains("response_format")
+        );
+        assert!(
+            err(
+                &[("model", "whisper-1"), ("temperature", "1.5")],
+                Some(("a.wav", "audio/wav", &audio)),
+                1 << 20
+            )
+            .2
+            .contains("temperature")
+        );
+        assert!(
+            parse_transcription_form(b"{}", "application/json", 1 << 20)
+                .unwrap_err()
+                .2
+                .contains("multipart/form-data")
+        );
+
+        // The file cap keeps the base64 Gemini request inside the inbound body limit: the
+        // default 32 MiB limit leaves ~24 MiB of audio, 34 MiB and above allow the full 25 MiB.
+        for limit_mib in [8usize, 32, 33, 34, 128] {
+            let limit = limit_mib * 1024 * 1024;
+            let cap = transcription_max_file_bytes(limit);
+            assert!(cap.div_ceil(3) * 4 + TRANSCRIPTION_ENVELOPE_RESERVE_BYTES <= limit);
+            assert!(
+                (cap + 3).div_ceil(3) * 4 + TRANSCRIPTION_ENVELOPE_RESERVE_BYTES > limit
+                    || cap == MAX_TRANSCRIPTION_FILE_BYTES
+            );
+            assert_eq!(
+                cap == MAX_TRANSCRIPTION_FILE_BYTES,
+                limit_mib >= 34,
+                "{limit_mib} MiB"
+            );
+        }
+    }
+
+    #[test]
+    fn transcription_model_routing_maps_openai_aliases_to_gemini_flash() {
+        for alias in ["whisper-1", "gpt-4o-transcribe", "GPT-4o-mini-transcribe"] {
+            assert_eq!(
+                resolve_transcription_model(alias).unwrap(),
+                DEFAULT_TRANSCRIPTION_MODEL
+            );
+        }
+        assert_eq!(
+            resolve_transcription_model("gemini-3.1-pro").unwrap(),
+            "gemini-3.1-pro"
+        );
+        for bad in [
+            "gpt-5.4",
+            "gemini-3.8-flash-image",
+            "gemini-embedding-001",
+            "gemini-a b",
+        ] {
+            assert!(resolve_transcription_model(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn transcription_text_drops_thoughts_and_rejects_refusals() {
+        let ok = json!({"candidates":[{"content":{"parts":[
+            {"thought": true, "text": "Let me listen first."},
+            {"text": "Hello "},
+            {"text": "world."}
+        ]}}]});
+        assert_eq!(extract_transcription_text(&ok).unwrap(), "Hello world.");
+
+        let only_thought = json!({"candidates":[{"content":{"parts":[
+            {"thought": true, "text": "Thinking about audio"}
+        ]}}]});
+        assert_eq!(
+            extract_transcription_text(&only_thought).unwrap_err().0,
+            "transcription_empty"
+        );
+        let refusal = json!({"candidates":[{"content":{"parts":[
+            {"text": "Please provide the audio file so I can transcribe it."}
+        ]}}]});
+        assert_eq!(
+            extract_transcription_text(&refusal).unwrap_err().0,
+            "transcription_refused"
+        );
+        // A long transcript that merely quotes the phrase is real speech, not a refusal.
+        let long = format!("{} please provide the audio", "word ".repeat(80));
+        let quoted = json!({"candidates":[{"content":{"parts":[{"text": long}]}}]});
+        assert!(extract_transcription_text(&quoted).is_ok());
+    }
+
+    #[test]
+    fn transcription_renders_every_openai_response_format() {
+        let audio = wav(64_000);
+        let mut form = TranscriptionForm {
+            file: audio.clone(),
+            filename: Some("a.wav".into()),
+            model: "whisper-1".into(),
+            language: Some("en".into()),
+            prompt: None,
+            format: TranscriptionFormat::Json,
+            temperature: None,
+        };
+        let usage =
+            Some(json!({"type":"tokens","input_tokens":5,"output_tokens":2,"total_tokens":7}));
+        let dur = audio_duration_secs(&audio);
+        let body = |f: &TranscriptionForm, u: Option<Value>| {
+            let (ct, b) = render_transcription(f, "Hi there", u, dur);
+            (ct, String::from_utf8(b).unwrap())
+        };
+
+        let (ct, json_out) = body(&form, usage.clone());
+        assert_eq!(ct, "application/json");
+        let v: Value = serde_json::from_str(&json_out).unwrap();
+        assert_eq!(v["text"], "Hi there");
+        assert_eq!(v["usage"]["total_tokens"], 7);
+
+        form.format = TranscriptionFormat::Text;
+        assert_eq!(
+            body(&form, None),
+            ("text/plain; charset=utf-8", "Hi there\n".into())
+        );
+
+        form.format = TranscriptionFormat::VerboseJson;
+        let v: Value = serde_json::from_str(&body(&form, usage).1).unwrap();
+        assert_eq!(v["task"], "transcribe");
+        assert_eq!(v["language"], "en");
+        assert_eq!(v["duration"], 2.0);
+        assert_eq!(v["segments"][0]["start"], 0.0);
+        assert_eq!(v["segments"][0]["end"], 2.0);
+
+        form.format = TranscriptionFormat::Srt;
+        assert_eq!(
+            body(&form, None).1,
+            "1\n00:00:00,000 --> 00:00:02,000\nHi there\n\n"
+        );
+        form.format = TranscriptionFormat::Vtt;
+        let (ct, vtt) = body(&form, None);
+        assert_eq!(ct, "text/vtt; charset=utf-8");
+        assert_eq!(vtt, "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHi there\n\n");
+
+        let gem = build_transcription_gemini_body(
+            &TranscriptionForm {
+                prompt: Some("names: Kettu".into()),
+                temperature: Some(0.3),
+                ..form
+            },
+            "audio/wav",
+        );
+        let parts = &gem["contents"][0]["parts"];
+        assert!(parts[0]["text"].as_str().unwrap().contains("'en'"));
+        assert!(parts[0]["text"].as_str().unwrap().contains("names: Kettu"));
+        assert_eq!(parts[1]["inlineData"]["mimeType"], "audio/wav");
+        assert_eq!(
+            parts[1]["inlineData"]["data"],
+            crate::p2_routes::encode_base64_std(&audio)
+        );
+        assert_eq!(gem["generationConfig"]["temperature"], 0.3);
+    }
 }

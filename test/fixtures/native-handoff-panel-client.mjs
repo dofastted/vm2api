@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import path from 'node:path'
-import { callGoWorker, streamGoWorker, workerHealth } from '../../src/lib/transport/go-worker-client.mjs'
+import { callGoWorker, streamGoWorker, workerHealth } from '../../legacy/node/src/lib/transport/go-worker-client.mjs'
 
 // Invoked by CRAG's ignored native_v2 loopback fixture. No production credentials.
 const [socketPath, tokenPath, model = 'claude-opus-5-5'] = process.argv.slice(2)

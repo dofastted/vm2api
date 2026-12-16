@@ -1,4 +1,5 @@
 pub mod cache_bridge;
+pub mod cli_ops;
 pub mod cluster_ready;
 pub mod codex_cooldown_revalidation;
 pub mod codex_supervisor;
@@ -587,18 +588,18 @@ mod tests {
 
     #[test]
     fn path_override_blank_or_absent_falls_back_to_the_default() {
-        let default = || PathBuf::from("/opt/vm2api/src/server.mjs");
+        let default = || PathBuf::from("/opt/vm2api/legacy/node/src/server.mjs");
         assert_eq!(
             resolve_path_override_from_raw(None, default),
-            PathBuf::from("/opt/vm2api/src/server.mjs")
+            PathBuf::from("/opt/vm2api/legacy/node/src/server.mjs")
         );
         assert_eq!(
             resolve_path_override_from_raw(Some(""), default),
-            PathBuf::from("/opt/vm2api/src/server.mjs")
+            PathBuf::from("/opt/vm2api/legacy/node/src/server.mjs")
         );
         assert_eq!(
             resolve_path_override_from_raw(Some("   "), default),
-            PathBuf::from("/opt/vm2api/src/server.mjs")
+            PathBuf::from("/opt/vm2api/legacy/node/src/server.mjs")
         );
     }
 

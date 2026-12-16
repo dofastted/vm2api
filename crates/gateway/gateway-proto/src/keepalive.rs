@@ -9,7 +9,9 @@ use std::sync::LazyLock;
 
 pub const CLAUDE_CODE_NOOP_DELTA_KEEPALIVE_MIN_VERSION: &str = "2.1.193";
 pub const DEFAULT_STREAM_KEEPALIVE_MS: u64 = 10_000;
-pub const DEFAULT_QUEUE_KEEPALIVE_DELAY_MS: u64 = 60_000;
+/// First pre-first-byte keepalive byte: after one sticky seat wait (45s) so a short miss still
+/// answers with a real HTTP status, and before the common 55s/60s reverse-proxy read timeouts.
+pub const DEFAULT_QUEUE_KEEPALIVE_DELAY_MS: u64 = 50_000;
 /// Hard ceiling for CF 524 (~100s) protection.
 pub const QUEUE_KEEPALIVE_DELAY_MAX_MS: u64 = 90_000;
 
@@ -30,19 +32,49 @@ pub fn build_codex_responses_keepalive() -> Bytes {
     )
 }
 
-/// Stateless raw-stream heartbeat selection; Gemini disables SSE comments
-/// (matching `src/lib/protocol/stream-keepalive.mjs`), Codex Responses uses
-/// `response.in_progress`, and other protocols retain SSE comments.
-pub fn resolve_raw_stream_keepalive(protocol: &str, user_agent: &str) -> Bytes {
+/// Native Gemini `?alt=sse` heartbeat: a `GenerateContentResponse` with one empty model
+/// candidate. Google's Go SDK (`google.golang.org/genai` `iterateResponseStream`) rejects SSE
+/// comment lines (#3732) but accepts every `data: <valid JSON>` frame; an empty `parts` array
+/// carries no text, thought, function call, finish reason or usage.
+pub const GEMINI_SSE_KEEPALIVE_FRAME: &[u8] =
+    b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"index\":0}]}\n\n";
+
+pub fn build_gemini_sse_keepalive() -> Bytes {
+    Bytes::from_static(GEMINI_SSE_KEEPALIVE_FRAME)
+}
+
+fn is_google_gemini_protocol(protocol: &str) -> bool {
     let norm = protocol.trim().to_ascii_lowercase();
-    if norm == "google.gemini" || norm == "gemini" {
-        return Bytes::new();
+    norm == "google.gemini" || norm == "gemini"
+}
+
+/// Stateless raw-stream heartbeat selection. Gemini never gets an SSE comment (#3732): it gets
+/// the empty-candidate data frame, which is only valid for `?alt=sse` streams (callers must not
+/// use it for `application/json` array streams). Codex Responses uses `response.in_progress`;
+/// other protocols retain SSE comments.
+pub fn resolve_raw_stream_keepalive(protocol: &str, user_agent: &str) -> Bytes {
+    if is_google_gemini_protocol(protocol) {
+        return build_gemini_sse_keepalive();
     }
     if protocol == "openai.responses" && should_use_codex_responses_keepalive(user_agent) {
         build_codex_responses_keepalive()
     } else {
         build_comment_keepalive()
     }
+}
+
+/// Pre-first-byte keepalive frame for an inbound stream that has not written anything yet
+/// (no open content block, so Anthropic uses `event: ping`). `alt_sse` only matters for Gemini:
+/// an `application/json` array stream has no legal heartbeat and gets `None`.
+pub fn pre_commit_keepalive_frame(
+    protocol: &str,
+    user_agent: &str,
+    alt_sse: bool,
+) -> Option<Bytes> {
+    if is_google_gemini_protocol(protocol) && !alt_sse {
+        return None;
+    }
+    KeepaliveState::default().resolve_chunk(protocol, user_agent)
 }
 
 /// Compute queue keepalive delay (ms), strictly capped at `<= 90_000` ms for Cloudflare 524 protection.
@@ -221,9 +253,8 @@ impl KeepaliveState {
     }
 
     pub fn resolve_chunk(&self, protocol: &str, user_agent: &str) -> Option<Bytes> {
-        let norm = protocol.trim().to_ascii_lowercase();
-        if norm == "google.gemini" || norm == "gemini" {
-            return None;
+        if is_google_gemini_protocol(protocol) {
+            return Some(build_gemini_sse_keepalive());
         }
         if protocol != "anthropic.messages" {
             return Some(resolve_raw_stream_keepalive(protocol, user_agent));

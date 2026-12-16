@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "min_agy_version": "1.5.20",
-  "calibrated_agy_version": "1.5.27",
+  "calibrated_agy_version": "1.5.30",
   "limits": {
     "max_acp_prompt_text_bytes": 190000,
     "prompt_overflow_policy": "truncate",
@@ -110,6 +110,48 @@
       "image/webp",
       "image/gif"
     ],
+    "native_av_min_agy_version": "1.5.27",
+    "allowed_inline_audio_mimes": [
+      "audio/wav",
+      "audio/mp3",
+      "audio/mpeg",
+      "audio/m4a",
+      "audio/mp4",
+      "audio/aac",
+      "audio/ogg",
+      "audio/opus",
+      "audio/flac",
+      "audio/aiff",
+      "audio/webm",
+      "audio/amr",
+      "audio/l16"
+    ],
+    "inline_audio_mime_aliases": {
+      "audio/x-wav": "audio/wav",
+      "audio/wave": "audio/wav",
+      "audio/vnd.wave": "audio/wav",
+      "audio/x-m4a": "audio/m4a",
+      "audio/x-flac": "audio/flac",
+      "audio/x-aiff": "audio/aiff",
+      "audio/mpga": "audio/mpeg"
+    },
+    "allowed_inline_video_mimes": [
+      "video/mp4",
+      "video/webm",
+      "video/quicktime",
+      "video/mov",
+      "video/x-msvideo",
+      "video/avi",
+      "video/x-ms-wmv",
+      "video/wmv",
+      "video/x-flv",
+      "video/3gpp",
+      "video/mpeg",
+      "video/mpg"
+    ],
+    "max_inline_media_item_bytes": 20971520,
+    "max_turn_inline_audio_bytes": 12582912,
+    "max_turn_inline_media_bytes": 31457280,
     "decodable_text_mime_prefixes": [
       "text/"
     ],

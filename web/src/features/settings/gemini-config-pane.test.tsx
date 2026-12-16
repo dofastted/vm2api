@@ -16,6 +16,7 @@ import {
   toggleUsageProbeAccountId,
 } from './gemini-config-pane'
 import {
+  DEFAULT_GOOGLE_AI_PLAN_CONFIG,
   formatTransportLabel,
   GoogleAiPlanAccountCard,
   normalizeGoogleAiPlanStatus,
@@ -261,6 +262,14 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(idleSlice).toContain('>5 分钟</button>')
     expect(idleSlice).toContain('>10 分钟</button>')
     expect(idleSlice).not.toContain('>15 秒</button>')
+  })
+
+  it('defaults the Gemini first-byte timeout and the Google AI Plan header timeout to 180s', () => {
+    expect(GEMINI_DEFAULTS.pool.first_byte_timeout_ms).toBe(180_000)
+    expect(DEFAULT_GOOGLE_AI_PLAN_CONFIG.header_timeout_ms).toBe(180_000)
+    expect(
+      normalizeGoogleAiPlanStatus({ config: {} })?.config.header_timeout_ms
+    ).toBe(180_000)
   })
 
   it('aligns GEMINI_DEFAULTS, slider ceilings, protocol mode preservation, and custom shm state (#2906, #2913)', () => {

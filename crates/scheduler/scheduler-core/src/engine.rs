@@ -749,9 +749,7 @@ impl SchedulerEngine {
             .credential_health
             .mode_for_node_type(lease.node_type);
         let eff_class = health::infer_error_class(failure);
-        if mode == CredentialHealthMode::Off
-            || health::is_request_fault(eff_class, failure.http_status)
-        {
+        if mode == CredentialHealthMode::Off || health::is_request_scoped_failure(failure) {
             return health::apply_failure(
                 lease,
                 failure,
@@ -2790,7 +2788,7 @@ impl SchedulerEngine {
 
         // 4-in-1 atomic sticky unbind (L1 session + held_seats + L2 machine) + watermark bump on node faults.
         let eff_class = health::infer_error_class(&req.failure);
-        let node_fault = !health::is_request_fault(eff_class, req.failure.http_status);
+        let node_fault = !health::is_request_scoped_failure(&req.failure);
         if node_fault {
             // R7: the failed attempt counts against the old node's quality EWMA.
             self.record_quality(&old_lease.node_key, false, None);
@@ -6781,9 +6779,7 @@ impl SchedulerEngine {
             }
         } else {
             let node_fault = outcome == ReleaseOutcome::Error
-                && failure.is_some_and(|f| {
-                    !health::is_request_fault(health::infer_error_class(f), f.http_status)
-                });
+                && failure.is_some_and(|f| !health::is_request_scoped_failure(f));
             if node_fault
                 && !lease.committed
                 && !lease.strict_session_overflow
@@ -6804,7 +6800,7 @@ impl SchedulerEngine {
                     // R7: only failures attributed to the node count against its quality
                     // (request faults and cross-node poison requests do not).
                     if matches!(verdict, FailureVerdict::Recorded)
-                        && !health::is_request_fault(health::infer_error_class(f), f.http_status)
+                        && !health::is_request_scoped_failure(f)
                     {
                         self.record_quality(&lease.node_key, false, ttft_ms);
                     }

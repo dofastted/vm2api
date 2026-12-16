@@ -221,8 +221,16 @@ export function checkAdditive({
   return { additive: reasons.length === 0, engine, reasons, files: report }
 }
 
+function resolvePgConfigModule(root) {
+  const primary = path.join(root, 'legacy/node/src/lib/db/pg/config.mjs')
+  if (fs.existsSync(primary)) return primary
+  const fallback = path.join(root, 'src/lib/db/pg/config.mjs')
+  if (fs.existsSync(fallback)) return fallback
+  return primary
+}
+
 export async function resolveEngine(root, env = process.env) {
-  const configPath = path.join(root, 'src/lib/db/pg/config.mjs')
+  const configPath = resolvePgConfigModule(root)
   if (!fs.existsSync(configPath)) {
     throw new Error(`postgres config module not found: ${configPath}`)
   }
@@ -252,7 +260,7 @@ function collectTablesFromFiles(files) {
 }
 
 async function buildPgInspector(root, tables, indexMaxRows) {
-  const configPath = path.join(root, 'src/lib/db/pg/config.mjs')
+  const configPath = resolvePgConfigModule(root)
   const { resolvePgConfig } = await import(pathToFileURL(configPath).href)
   const pgConfig = resolvePgConfig({ env: process.env })
   if (!pgConfig) throw new Error('postgres connection is not configured for migration guard')

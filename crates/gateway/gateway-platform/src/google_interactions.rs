@@ -56,7 +56,11 @@ pub const MAX_INTERACTIONS_IMAGES: usize = 3_600;
 /// Google-documented sentinel thought signature for replaying unsigned tool calls (e.g. cross-model switch).
 pub const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
 
-pub const DEFAULT_HEADER_TIMEOUT_MS: u64 = 120_000;
+/// Same as `routing.gemini.pool.first_byte_timeout_ms` (180s): both bound the wait for the
+/// first upstream byte of one Gemini turn.
+pub const DEFAULT_HEADER_TIMEOUT_MS: u64 = 180_000;
+/// Pre-180s default; every panel save persisted it, so it is treated as "not set".
+pub const LEGACY_DEFAULT_HEADER_TIMEOUT_MS: u64 = 120_000;
 pub const MIN_HEADER_TIMEOUT_MS: u64 = 5_000;
 pub const MAX_HEADER_TIMEOUT_MS: u64 = 600_000;
 
@@ -507,14 +511,26 @@ impl GoogleAiPlanConfig {
     /// Extracts and normalizes `routing.gemini.official_forward` from a raw `routing.json` Value.
     /// Falls back safely to defaults on any missing/malformed fields.
     pub fn from_routing_json(routing_raw: &Value) -> Self {
+        let mut cfg = Self::default();
+        // Without an explicit `official_forward.header_timeout_ms`, the Google AI Plan first-byte
+        // wait follows the Gemini pool's `first_byte_timeout_ms` so one setting governs both.
+        if let Some(v) = routing_raw
+            .get("gemini")
+            .and_then(|g| g.get("pool"))
+            .and_then(|p| p.get("first_byte_timeout_ms"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite() && *v > 0.0)
+        {
+            cfg.header_timeout_ms =
+                (v.round() as u64).clamp(MIN_HEADER_TIMEOUT_MS, MAX_HEADER_TIMEOUT_MS);
+        }
         let Some(obj) = routing_raw
             .get("gemini")
             .and_then(|g| g.get("official_forward"))
             .and_then(Value::as_object)
         else {
-            return Self::default();
+            return cfg;
         };
-        let mut cfg = Self::default();
         if let Some(enabled) = obj.get("enabled").and_then(Value::as_bool) {
             cfg.enabled = enabled;
         }
@@ -562,7 +578,13 @@ impl GoogleAiPlanConfig {
         if let Some(spt) = obj.get("system_prompt_text").and_then(Value::as_str) {
             cfg.system_prompt_text = spt.to_owned();
         }
-        if let Some(v) = obj.get("header_timeout_ms").and_then(Value::as_u64) {
+        // A stored 120_000 is the old default the panel always wrote back on save, not an
+        // operator choice: keep following the Gemini first-byte timeout (like `isLegacyTimeoutPair`).
+        if let Some(v) = obj
+            .get("header_timeout_ms")
+            .and_then(Value::as_u64)
+            .filter(|&v| v != LEGACY_DEFAULT_HEADER_TIMEOUT_MS)
+        {
             cfg.header_timeout_ms = v.clamp(MIN_HEADER_TIMEOUT_MS, MAX_HEADER_TIMEOUT_MS);
         }
         if let Some(v) = obj.get("stream_idle_timeout_ms").and_then(Value::as_u64) {
@@ -2338,6 +2360,52 @@ mod tests {
     }
 
     #[test]
+    fn header_timeout_defaults_to_180s_and_follows_gemini_first_byte_unless_explicit() {
+        assert_eq!(DEFAULT_HEADER_TIMEOUT_MS, 180_000);
+        assert_eq!(
+            GoogleAiPlanConfig::from_routing_json(&json!({})).header_timeout_ms,
+            180_000
+        );
+        // Inherits `gemini.pool.first_byte_timeout_ms`, with or without an `official_forward` block.
+        let pool_only = json!({"gemini": {"pool": {"first_byte_timeout_ms": 240_000}}});
+        assert_eq!(
+            GoogleAiPlanConfig::from_routing_json(&pool_only).header_timeout_ms,
+            240_000
+        );
+        let with_forward = json!({"gemini": {
+            "pool": {"first_byte_timeout_ms": 300_000},
+            "official_forward": {"enabled": true}
+        }});
+        assert_eq!(
+            GoogleAiPlanConfig::from_routing_json(&with_forward).header_timeout_ms,
+            300_000
+        );
+        // An explicit header timeout wins; inherited values stay inside the panel range.
+        let explicit = json!({"gemini": {
+            "pool": {"first_byte_timeout_ms": 300_000},
+            "official_forward": {"header_timeout_ms": 60_000}
+        }});
+        assert_eq!(
+            GoogleAiPlanConfig::from_routing_json(&explicit).header_timeout_ms,
+            60_000
+        );
+        // A stored 120_000 is the legacy panel default, not a choice: it still follows the pool.
+        let legacy = json!({"gemini": {
+            "pool": {"first_byte_timeout_ms": 180_000},
+            "official_forward": {"header_timeout_ms": 120_000}
+        }});
+        assert_eq!(
+            GoogleAiPlanConfig::from_routing_json(&legacy).header_timeout_ms,
+            180_000
+        );
+        let huge = json!({"gemini": {"pool": {"first_byte_timeout_ms": 3_600_000}}});
+        assert_eq!(
+            GoogleAiPlanConfig::from_routing_json(&huge).header_timeout_ms,
+            MAX_HEADER_TIMEOUT_MS
+        );
+    }
+
+    #[test]
     fn catalog_and_thinking_level_clamping_match_pi_12614() {
         let (hydrogen, eff) = resolve_google_ai_plan_model("gemini-4-hydrogen").unwrap();
         assert_eq!(hydrogen.id, "gemini-4-hydrogen");
@@ -2502,6 +2570,8 @@ mod tests {
                     filename: None,
                     context: None,
                     citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
                 }],
                 is_error: false,
                 loaded_tools: vec![],
