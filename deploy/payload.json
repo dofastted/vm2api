@@ -1,6 +1,6 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.12-codex-kernel-0.5.9",
+  "release": "payload-2026.12.17-codex-kernel-0.5.20",
   "crag_release": "payload-2026.12.17-crag-6.0.28",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
@@ -59,8 +59,8 @@
     {
       "path": "bin/kin-codex-kernel",
       "asset": "kin-codex-kernel",
-      "size": 16393728,
-      "sha256": "b44a46c27c42286e409ff3598da724ce14658ffcc303073c840048099e7e3537"
+      "size": 16863640,
+      "sha256": "e1a3e9bc0e54891032803322af5cc0bb732fa8edbc853e80e60dc414f3a909e1"
     },
     {
       "path": "bin/kin-oauth-auth",
