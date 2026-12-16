@@ -2526,12 +2526,19 @@ pub fn spawn_startup_shared_reconcile(
 }
 
 #[cfg(test)]
+/// Serializes `UnixListener::drop()` + `connect()` probes in `handover_tests` (write lock)
+/// against subprocess `fork()`/`execve()` in `cli_contract_tests` (read lock) so a sibling
+/// child between `fork()` and `execve()` never transiently keeps the dropped listener FD open.
+static TEST_FORK_LISTENER_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+#[cfg(test)]
 mod handover_tests {
     use super::*;
     use std::os::unix::net::UnixListener;
 
     #[tokio::test]
     async fn handover_recovers_a_dead_same_digest_socket_only_when_exclusive() {
+        let _exclusive_no_fork = TEST_FORK_LISTENER_GATE.write().await;
         let root = std::env::temp_dir().join(format!("bg-{}", Uuid::new_v4().simple()));
         let mut supervisor = CodexKernelSupervisor::new(root.clone());
         supervisor.mode = CodexKernelMode::Shared;
@@ -2904,6 +2911,7 @@ finally:
 
     #[tokio::test]
     async fn shared_start_uses_strict_cli_args_and_reconciles_account_env() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
         let root_guard = short_test_root("shared");
         let root = root_guard.0.clone();
         let argv_log = root.join("argv.log");
@@ -2994,6 +3002,7 @@ finally:
 
     #[tokio::test]
     async fn per_slot_start_uses_strict_cli_args_and_single_account_config() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
         let root_guard = short_test_root("slot");
         let root = root_guard.0.clone();
         let argv_log = root.join("argv.log");
@@ -3080,6 +3089,7 @@ finally:
 
     #[tokio::test]
     async fn probe_uses_strict_cli_args_and_detects_abi2() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
         let root_guard = short_test_root("probe");
         let root = root_guard.0.clone();
         let argv_log = root.join("argv.log");
@@ -3113,6 +3123,7 @@ finally:
 
     #[tokio::test]
     async fn upsert_on_empty_shared_registry_reconciles_cleanly() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
         let root_guard = short_test_root("upsert");
         let root = root_guard.0.clone();
         let argv_log = root.join("argv.log");
