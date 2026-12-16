@@ -4180,6 +4180,27 @@ finally:
             cred_doc["accounts"][0]["refresh_token"],
             json!("rt-rotated-1")
         );
+        // The gateway reads the refreshed access token back from this file (single writer):
+        // it must be the new token whose JWT `exp` is the ack's `expires_at`.
+        let access = cred_doc["accounts"][0]["access_token"].as_str().unwrap();
+        let claims: Value = {
+            use base64::Engine as _;
+            let payload = access
+                .split('.')
+                .nth(1)
+                .expect("refreshed access token is a JWT");
+            serde_json::from_slice(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(payload)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            claims.get("exp").and_then(Value::as_u64).map(|s| s * 1000),
+            refreshed.expires_at,
+            "read-back access token is not the refreshed one"
+        );
         eprintln!(
             "[e2e] refresh_shared_account ok credential_generation={} expires_at={:?}",
             refreshed.credential_generation, refreshed.expires_at
