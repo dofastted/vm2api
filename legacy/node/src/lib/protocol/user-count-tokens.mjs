@@ -4,14 +4,10 @@
  */
 import crypto from 'node:crypto'
 import {
-  isCragLicenseInvalidResult,
   makeError,
   mapUpstreamError,
-  resolveLicenseInvalidRetryDelayMs,
   rewriteClient503To429,
   rewritePoolErrorForClient,
-  sanitizeClientLicenseInvalidError,
-  sleepWithAbort,
   ErrorType,
   ErrorCode,
 } from '../core/errors.mjs'
@@ -21,22 +17,10 @@ import {
   formatNodeKey,
   formatSchedulerError,
 } from '../scheduler/scheduler-runtime.mjs'
-import {
-  classifyUpstream400,
-  refusalAuditIdentity,
-  requestTrustsInboundDevice,
-  riskPrincipal,
-} from '../core/refusal-guard.mjs'
+import { refusalAuditIdentity, requestTrustsInboundDevice, riskPrincipal } from '../core/refusal-guard.mjs'
 import { isDbOpen } from '../db/database.mjs'
-import { findAccount } from '../admin/panel-api.mjs'
-import { scopeAccountFromVm } from './jev-intercept.mjs'
-import { recordUpstream400SessionBlock, runProtocolIntercept } from './intercept-gate.mjs'
-import {
-  getCachedRefusalDeviceBlocksRepo,
-  readRuntimeJevConfigAsync,
-  readRuntimeRefusalPolicy,
-  resolveRiskReposAsync,
-} from './unified-pre-dispatch.mjs'
+import { runProtocolIntercept } from './intercept-gate.mjs'
+import { readRuntimeJevConfigAsync, resolveRiskReposAsync } from './unified-pre-dispatch.mjs'
 import { inboundBodyLimit, readRoutingConfigFile } from '../core/config.mjs'
 import { verifyOfficialClaudeCode } from '../identity/official-cc-verifier.mjs'
 import {
@@ -45,16 +29,12 @@ import {
   isClaudeCodeFamilyRequest,
 } from '../identity/claude-code-only.mjs'
 import { toStandardAnthropicBody } from './anthropic-policy.mjs'
-import { rectifyCrag321Request } from './crag-321-rectifier.mjs'
-import { dedupAndRelocateSystemForFixedOfficial, relocateThirdPartySystem } from './third-party-system.mjs'
+import { relocateThirdPartySystem } from './third-party-system.mjs'
 import { foldThirdPartyRoleSystemMessages } from './outbound-attempt.mjs'
-import { canCountTokens, canOfficialUsage, credentialModeOfVm, isApiKeyMode } from '../oauth/credential-mode.mjs'
+import { canOfficialUsage, credentialModeOfVm } from '../oauth/credential-mode.mjs'
 import { attachUsageFetchMeta, getUsageCache, getUsageFetchMeta } from '../oauth/usage-cache.mjs'
 import { probeAccount } from '../oauth/usage-probe.mjs'
 import { isOfficialUsageRateLimited, shouldHopOfficialUsage } from '../oauth/crs-usage-probe.mjs'
-import { countTokensViaKernel, countTokensViaWorker, extractCragCallerHeaders } from '../transport/go-worker-client.mjs'
-import { peekRustHealth } from '../transport/kernel-router.mjs'
-import { apiKeyBetaHeader, setupTokenBetaHeader } from './claude-code-betas.mjs'
 import { listQuotaFromHeaders, publicUsageWindow, usageWindowsEmpty } from '../pool/quota-window.mjs'
 import { ownerScopeFromRequest, vmMatchesOwnerScope } from '../admin/resource-owner.mjs'
 import { isHealthRealBypass } from '../admin/health-probe.mjs'
@@ -62,7 +42,6 @@ import { keyAllowsVm, keyScopeFromRequest, resolvePoolAccessForKey, vmPoolDenial
 import { resolveCragGeminiPromptPolicy } from '../gemini/system-prompt.mjs'
 import { officialFamilyBodyPassthrough } from '../identity/crs-persona.mjs'
 import { isFixedOfficialMode } from '../identity/system-prompt-spec.mjs'
-import { resolveSlotPersonaPreset } from '../vm/slot-engine.mjs'
 import { requestedPoolIdFromHeaders, resolvePoolSystemPromptPolicy } from './pool-prompt-policy.mjs'
 import { keyModelError } from '../admin/key-models.mjs'
 import { getVm, listVms } from '../vm/vm-registry.mjs'
@@ -73,13 +52,10 @@ import { detectInboundPlatform } from './platform-detect.mjs'
 import { isAntigravityRoutedModel } from '../gemini/model-catalog.mjs'
 import { getGeminiPolicyAliasMap } from './gemini-model-policy.mjs'
 import { blockedClientError, blockedClientFor } from '../identity/blocked-clients.mjs'
-import { extractCallerSession, resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
-import { getSlotSessionEpoch } from './issued-tool-replay.mjs'
-import { detectCallerCwdFromBody } from '../identity/cwd-mapping.mjs'
-import { applySlotForwardPipeline, resolveSlotMachineProfileForVm } from './slot-boundary.mjs'
+import { resolveInboundIdentity } from '../identity/identity-rewrite.mjs'
 
-export const COUNT_TOKENS_MODES = ['calibrated', 'local', 'passthrough']
-export const DEFAULT_COUNT_TOKENS_MODE = 'calibrated'
+export const COUNT_TOKENS_MODES = ['local']
+export const DEFAULT_COUNT_TOKENS_MODE = 'local'
 
 /** routing.compatibility.count_tokens — whether the count_tokens entries are served.
  *
@@ -90,12 +66,9 @@ export function countTokensEnabled(routing) {
   return routing?.compatibility?.count_tokens !== false
 }
 
-/** routing.compatibility.count_tokens_mode — 'calibrated' | 'local' | 'passthrough' (default 'calibrated'). */
-export function countTokensMode(routing) {
-  const raw = String(routing?.compatibility?.count_tokens_mode || '')
-    .trim()
-    .toLowerCase()
-  return COUNT_TOKENS_MODES.includes(raw) ? raw : DEFAULT_COUNT_TOKENS_MODE
+/** routing.compatibility.count_tokens_mode — always 'local' (legacy modes force local estimation). */
+export function countTokensMode(_routing) {
+  return DEFAULT_COUNT_TOKENS_MODE
 }
 
 export function usageUnsupportedError() {
@@ -367,91 +340,6 @@ export async function blockCountTokensBeforeHop(req, inbound, deps = {}) {
     account: deps.account || null,
   })
   return { error: decision?.action === 'block' ? decision.error : null, wait: decision.wait === true }
-}
-
-function slotCapabilitiesForCountTokens(peeked, deps) {
-  const sources = [
-    peeked?.workerStatus?.capabilities,
-    peeked?.state?.worker_status?.capabilities,
-    peeked?.exec?.workerStatus?.capabilities,
-    peeked?.vm?.workerStatus?.capabilities,
-    peeked?.vm?.worker_status?.capabilities,
-    peeked?.vm?.runtime?.capabilities,
-    peeked?.vm?.kernel_installation?.capabilities,
-    peekRustHealth(peeked?.exec, 60_000)?.health?.capabilities,
-  ]
-  for (const caps of sources) {
-    if (Array.isArray(caps) && caps.length) return caps
-  }
-  if (typeof deps?.slotCapabilities === 'function') {
-    const caps = deps.slotCapabilities(peeked)
-    if (Array.isArray(caps)) return caps
-  }
-  return []
-}
-
-function rejectedCountTokensBetas(hop) {
-  if (hop?.ok || hop?.status !== 400) return []
-  const message = hop.body?.error?.message ?? hop.body?.message ?? hop.body?.error ?? hop.body
-  if (typeof message !== 'string') return []
-  const text = message
-    .trim()
-    .toLowerCase()
-    .replace(/\. please consult our documentation at \S+ or try again without the header\.?$/, '')
-  const values =
-    /^unexpected value\(s\) (.+) for the ['"`]?anthropic-beta['"`]? header\.?$/.exec(text)?.[1] ??
-    /^(?:invalid|unsupported|unknown) (?:anthropic-)?beta(?: header)?:? (.+?)\.?$/.exec(text)?.[1]
-  if (!values) return []
-  const tokens = values.split(',').map((value) => value.trim().replace(/^['"`]|['"`]$/g, ''))
-  return tokens.every((token) => /^[a-z0-9-]+-20\d\d(?:-\d\d-\d\d|\d{4})$/.test(token)) ? tokens : []
-}
-
-function sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors = false, panelDiagnostics = false } = {}) {
-  const forwardHeaders = hop?.headers && typeof hop.headers === 'object' ? { ...hop.headers } : null
-  if (!hop?.ok) {
-    const status = hop?.status && hop.status >= 400 ? hop.status : 502
-    if (isCragLicenseInvalidResult(hop)) {
-      console.warn(
-        `[crag-license] count_tokens license_invalid (masked=${!panelDiagnostics}): ${String(hop?.body?.error?.message || '').slice(0, 200)}`,
-      )
-      if (!panelDiagnostics) {
-        const masked = sanitizeClientLicenseInvalidError(
-          { status, body: hop?.body },
-          { panelDiagnostics: false, originalBody: hop?.body },
-        )
-        if (masked.retryAfterSec) res.setHeader?.('retry-after', String(masked.retryAfterSec))
-        return json(res, masked.status, masked.body)
-      }
-    }
-    // Upstream limit / overload: same mapping and Retry-After as Messages.
-    if (status === 429 || status === 529) {
-      const mapped = mapUpstreamError(status, hop?.body, forwardHeaders || {})
-      const mergedHeaders = forwardHeaders ? { ...forwardHeaders } : {}
-      const hasRetryAfter = Object.keys(mergedHeaders).some((k) => k.toLowerCase() === 'retry-after')
-      if (mapped.retryAfterSec) {
-        if (!hasRetryAfter) mergedHeaders['retry-after'] = String(mapped.retryAfterSec)
-        res.setHeader?.('retry-after', String(mapped.retryAfterSec))
-      }
-      return forwardHeaders
-        ? json(res, mapped.status, mapped.body, mergedHeaders)
-        : json(res, mapped.status, mapped.body)
-    }
-    if (preserveOfficialErrors && hop?.body?.type === 'error' && hop.body.error && typeof hop.body.error === 'object') {
-      return forwardHeaders ? json(res, status, hop.body, forwardHeaders) : json(res, status, hop.body)
-    }
-    const err = hop?.body?.error || {}
-    const errBody = makeError({
-      type: err.type || ErrorType.UPSTREAM,
-      code: err.code || 'count_tokens_failed',
-      message: err.message || 'count_tokens 失败',
-      status,
-    }).body
-    return forwardHeaders ? json(res, status, errBody, forwardHeaders) : json(res, status, errBody)
-  }
-  const raw = hop.body && typeof hop.body === 'object' ? hop.body : {}
-  const inputTokens = Number(raw.input_tokens)
-  const payload = { ...raw, input_tokens: Number.isFinite(inputTokens) ? inputTokens : 0 }
-  return forwardHeaders ? json(res, 200, payload, forwardHeaders) : json(res, 200, payload)
 }
 
 function isCjkCodePoint(cp) {
@@ -818,15 +706,6 @@ export async function handleUserCountTokens(req, res, deps) {
     }
   }
   const effectivePool = poolAccess?.effectivePool || null
-  const poolKeyScopeOverride =
-    poolAccess && !poolAccess.legacy && effectivePool
-      ? {
-          ...keyScopeFromRequest(req),
-          vm_pool_id: effectivePool.id,
-          vm_pool_error: null,
-          allowed_vms: poolAccess.allowedVmIds || [],
-        }
-      : null
   const gate = await blockCountTokensBeforeHop(req, parsed.body, {
     ...deps,
     rawInbound: inbound,
@@ -840,252 +719,10 @@ export async function handleUserCountTokens(req, res, deps) {
     if (gate.error.retryAfterSec) res.setHeader?.('retry-after', String(gate.error.retryAfterSec))
     return json(res, gate.error.status, gate.error.body)
   }
-  const ctMode = countTokensMode(routing)
-  if (ctMode === 'local') {
-    return json(res, 200, {
-      input_tokens: estimateCountTokensLocally(parsed.body, { isGemini: targetPlatform === 'gemini' }),
-    })
-  }
-  const activePoolScheduler = typeof deps.getPoolScheduler === 'function' ? deps.getPoolScheduler() : deps.poolScheduler
-  const activeSchedulerRuntime =
-    (typeof deps.getSchedulerRuntime === 'function' ? deps.getSchedulerRuntime() : deps.schedulerRuntime) ||
-    activePoolScheduler?.schedulerRuntime ||
-    null
-  const peeked = await peekCurrentAccount({
-    poolScheduler: activePoolScheduler,
-    stickyRouter: deps.stickyRouter,
-    req,
-    inbound,
-    model: parsed.body.model,
-    usersRepo: deps.apiKeyStore?.users || null,
-    keyScopeOverride: poolKeyScopeOverride,
-    poolAccess,
-    schedulerRuntime: activeSchedulerRuntime,
+  // Always short-circuit locally after governance gates (never peek slots, bind sticky, or dial upstream).
+  return json(res, 200, {
+    input_tokens: estimateCountTokensLocally(parsed.body, { isGemini: targetPlatform === 'gemini' }),
   })
-  if (!peeked.ok) {
-    return sendPoolFail(res, json, peeked, { panelDiagnostics })
-  }
-  if (gate.wait) {
-    const again = await blockCountTokensBeforeHop(req, parsed.body, {
-      ...deps,
-      rawInbound: inbound,
-      effectivePool,
-      routing,
-      nodeProvider: targetPlatform,
-      official: officialTraffic,
-      allowPassthrough: allowOfficialPassthrough,
-      account: scopeAccountFromVm(peeked.vm, findAccount(deps.accountQuota, peeked.vm)?.unified),
-    })
-    if (again?.error) {
-      if (again.error.retryAfterSec) res.setHeader?.('retry-after', String(again.error.retryAfterSec))
-      return json(res, again.error.status, again.error.body)
-    }
-  }
-  const observeCountTokens400 = (hop) => {
-    if (!hop || hop.ok === true) return
-    const policy = readRuntimeRefusalPolicy(deps.settings || null)
-    const verdict = classifyUpstream400(hop, { phrases: policy?.risk_audit?.upstream_policy_phrases })
-    if (verdict?.category === 'beta_or_header_invalid') return
-    recordUpstream400SessionBlock({
-      inbound,
-      body: parsed.body,
-      headers: req?.headers,
-      identity: refusalAuditIdentity({
-        inbound,
-        body: parsed.body,
-        headers: req?.headers,
-        principal: riskPrincipal(req),
-        trustDevice: requestTrustsInboundDevice(req),
-      }),
-      result: hop,
-      policy,
-      devices: deps.refusalDevices || getCachedRefusalDeviceBlocksRepo(),
-    })
-  }
-  const finishCountTokens = async (hop, headers, retry, sentBody, preserveOfficialErrors = false) => {
-    let rejected = rejectedCountTokensBetas(hop)
-    if (rejected.length && !res?.destroyed && !res?.writableEnded) {
-      const retryHeaders = { ...headers }
-      const kept = (headers['anthropic-beta'] || '')
-        .split(',')
-        .map((token) => token.trim())
-        .filter((token) => token && !rejected.includes(token.toLowerCase()))
-      if (kept.length) retryHeaders['anthropic-beta'] = kept.join(',')
-      else delete retryHeaders['anthropic-beta']
-      hop = await retry(retryHeaders)
-      rejected = rejectedCountTokensBetas(hop)
-    }
-    if (!rejected.length) observeCountTokens400(hop)
-    if (!hop?.ok && ([404, 405, 501].includes(hop?.status) || (ctMode === 'calibrated' && rejected.length))) {
-      return json(res, 200, {
-        input_tokens: estimateCountTokensLocally(parsed.body, { isGemini: targetPlatform === 'gemini' }),
-      })
-    }
-    if (hop?.ok && ctMode === 'calibrated' && hop.body && typeof hop.body === 'object') {
-      hop = {
-        ...hop,
-        body: { ...hop.body, input_tokens: calibrateUpstreamCountTokens(hop.body.input_tokens, parsed.body, sentBody) },
-      }
-    }
-    return sendCountTokensHopResult(res, json, hop, { preserveOfficialErrors, panelDiagnostics })
-  }
-  const countTokensInternalCall = Boolean(req?.apiKeyKind === 'master' && isHealthRealBypass(req?.headers))
-  const countTokensPromptPolicy = resolvePoolSystemPromptPolicy(effectivePool, routing || {}, {
-    nodeProvider: targetPlatform,
-    isInternalCall: countTokensInternalCall,
-  })
-  const countTokensSlotPersona =
-    !countTokensPromptPolicy.applies && targetPlatform === 'anthropic'
-      ? resolveSlotPersonaPreset(peeked.vm, routing || {})
-      : null
-  const countTokensFixedOfficial =
-    !countTokensInternalCall &&
-    targetPlatform === 'anthropic' &&
-    isFixedOfficialMode({
-      routing: routing || {},
-      slot: peeked.vm,
-      poolPolicy: countTokensPromptPolicy.applies ? countTokensPromptPolicy : null,
-    })
-  const preserveCountTokensSystem =
-    countTokensPromptPolicy.isZeroInject === true ||
-    (countTokensPromptPolicy.applies && countTokensPromptPolicy.mode === 'passthrough') ||
-    (!countTokensPromptPolicy.applies && countTokensSlotPersona === 'zero')
-  const outboundBody =
-    countTokensFixedOfficial && !preserveCountTokensSystem
-      ? (() => {
-          const deduped = dedupAndRelocateSystemForFixedOfficial(parsed.body, {
-            officialTraffic: officialTraffic === true,
-          }).body
-          if (officialTraffic) return deduped
-          const standard = toStandardAnthropicBody(deduped, {
-            official: false,
-            rewriteTools: routing?.compatibility?.tool_name_rewrite !== false,
-            preserveToolNames: false,
-          })
-          const out = { ...standard.body }
-          delete out.max_tokens
-          return out
-        })()
-      : officialTraffic
-        ? parsed.body
-        : sanitizeThirdPartyCountTokensBody(parsed.body, {
-            routing,
-            preserveSystem: preserveCountTokensSystem,
-          })
-  const caps = slotCapabilitiesForCountTokens(peeked, deps)
-  if (caps.includes('count_tokens_v1')) {
-    const strictCountTokensPassthrough =
-      !countTokensFixedOfficial &&
-      officialTraffic === true &&
-      allowOfficialPassthrough === true &&
-      routing?.compatibility?.crag_strict_passthrough === true
-    const slotVm = peeked.vm || peeked.exec?.vm || null
-    const slotProfile = strictCountTokensPassthrough
-      ? null
-      : resolveSlotMachineProfileForVm(slotVm, { mutateVm: false })
-    const slotVmId = peeked.vmId || slotVm?.id || ''
-    const callerSession = extractCallerSession({ inbound, headers: req?.headers }) || ''
-    const slotEpoch =
-      !strictCountTokensPassthrough && slotProfile?.session_id_seed
-        ? getSlotSessionEpoch({
-            vmId: slotVmId,
-            sessionId: callerSession,
-            persistedVmEpoch: Number(slotVm?.slot_epoch) || 0,
-          })
-        : 0
-    const callerCwd = detectCallerCwdFromBody(parsed.body)
-    const slotForward =
-      slotProfile && outboundBody && typeof outboundBody === 'object'
-        ? applySlotForwardPipeline(outboundBody, {
-            profile: slotProfile,
-            callerCwd,
-            routing,
-            vm: slotVm,
-          })
-        : { body: outboundBody, mappedCallerCwd: callerCwd }
-    const forwardBody = slotForward.body
-    const mappedCallerCwd =
-      (caps.includes('caller_cwd') || caps.includes('caller_cwd_env_passthrough_v1')) && slotForward.mappedCallerCwd
-        ? slotForward.mappedCallerCwd
-        : null
-    const kernelHeaders = {}
-    if (officialTraffic) {
-      const callerHeaders = extractCragCallerHeaders(req?.headers, {
-        includeUserAgent: true,
-        sessionIdSeed: !strictCountTokensPassthrough ? slotProfile?.session_id_seed || null : null,
-        vmId: slotVmId || null,
-        slotEpoch,
-      })
-      if (callerHeaders) Object.assign(kernelHeaders, callerHeaders)
-      const beta = req?.headers?.['anthropic-beta']
-      if (typeof beta === 'string' && beta.trim()) kernelHeaders['anthropic-beta'] = beta.trim()
-    }
-    const rectifiedBody = rectifyCrag321Request(forwardBody, {
-      strictPassthrough: officialTraffic === true && !countTokensFixedOfficial,
-      fixedOfficial: countTokensFixedOfficial && !preserveCountTokensSystem,
-      countTokens: true,
-    })
-    const callCountTokens = (headers = kernelHeaders) =>
-      (deps.countTokensViaKernel || countTokensViaKernel)(peeked.exec, {
-        body: rectifiedBody,
-        headers,
-        ...(mappedCallerCwd ? { callerCwd: mappedCallerCwd } : {}),
-        timeoutMs: 45000,
-      })
-    let hop = await callCountTokens()
-    if (isCragLicenseInvalidResult(hop) && !res?.destroyed && !res?.writableEnded) {
-      const retryDelayMs = resolveLicenseInvalidRetryDelayMs({
-        licenseInvalidRetryDelayMs: deps.licenseInvalidRetryDelayMs,
-        routing,
-      })
-      console.warn(
-        `[crag-license] count_tokens vm=${peeked.vmId || peeked.vm?.id || 'unknown'} returned license_invalid; resyncing and retrying once after ${retryDelayMs}ms`,
-      )
-      try {
-        await deps.resyncCragLicense?.({ vm: peeked.vm, routing })
-      } catch (err) {
-        console.warn(`[crag-license] count_tokens resync failed: ${err?.code || err?.message || err}`)
-      }
-      const abortController = new AbortController()
-      const onClose = () => {
-        if (!abortController.signal.aborted) abortController.abort()
-      }
-      req?.once?.('aborted', onClose)
-      res?.once?.('close', onClose)
-      let waited = false
-      try {
-        waited = await sleepWithAbort(retryDelayMs, abortController.signal)
-      } finally {
-        req?.off?.('aborted', onClose)
-        res?.off?.('close', onClose)
-      }
-      if (waited && !abortController.signal.aborted && !res?.destroyed && !res?.writableEnded) {
-        hop = await callCountTokens()
-      }
-    }
-    return finishCountTokens(hop, kernelHeaders, callCountTokens, rectifiedBody, true)
-  }
-  const mode = credentialModeOfVm(peeked.vm)
-  if (!canCountTokens(mode)) {
-    const { listed, source } = await resolveUsageWindows({
-      accountQuota: deps.accountQuota,
-      accountId: peeked.accountId,
-      vmId: peeked.vmId,
-      exec: peeked.exec,
-      vm: peeked.vm,
-      usageCache: deps.usageCache,
-      probe: deps.probeAccount,
-    })
-    return json(res, 200, buildUsageView(listed, source))
-  }
-  const workerHeaders = {
-    'user-agent': 'kin-inference/1.0',
-    'anthropic-version': '2023-06-01',
-    'anthropic-beta': isApiKeyMode(mode) ? apiKeyBetaHeader('') : setupTokenBetaHeader(outboundBody.model),
-  }
-  const callWorker = (headers) =>
-    (deps.countTokensViaWorker || countTokensViaWorker)(peeked.exec, { body: outboundBody, headers, timeoutMs: 45000 })
-  return finishCountTokens(await callWorker(workerHeaders), workerHeaders, callWorker, outboundBody)
 }
 
 export async function resolveUsageWindows({

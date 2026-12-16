@@ -1,5 +1,4 @@
 import {
-  COUNT_TOKENS_MODES,
   DEFAULT_COUNT_TOKENS_MODE,
   SESSION_IDLE_TTL_SECONDS_DEFAULT,
   SESSION_IDLE_TTL_SECONDS_MAX,
@@ -17,17 +16,10 @@ export function countTokensEnabledFromCompat(
   return compat?.count_tokens !== false
 }
 
-/** `routing.compatibility.count_tokens_mode`：calibrated（默认）/ local / passthrough。 */
+/** `routing.compatibility.count_tokens_mode`：固定 local，兼容旧值 calibrated / passthrough 并保存归一化。 */
 export function countTokensModeFromCompat(
-  compat: Record<string, unknown> | undefined
+  _compat: Record<string, unknown> | undefined
 ): CountTokensMode {
-  const raw =
-    typeof compat?.count_tokens_mode === 'string'
-      ? compat.count_tokens_mode.trim().toLowerCase()
-      : ''
-  if ((COUNT_TOKENS_MODES as readonly string[]).includes(raw)) {
-    return raw as CountTokensMode
-  }
   return DEFAULT_COUNT_TOKENS_MODE
 }
 

@@ -28,8 +28,7 @@ use codex_overload::{CodexOverload, CodexReceipt};
 use crate::api_direct::{SelectedSubKey, is_api_content_policy_error_text, resolve_upstream_pool};
 use crate::codex_uds::CodexBodyStream;
 use crate::crag_uds::{
-    CragDispatchRequest, CragPromptSpec, CragUdsClient, DEFAULT_CRAG_COUNT_TOKENS_PATH,
-    DEFAULT_CRAG_MESSAGES_PATH,
+    CragDispatchRequest, CragPromptSpec, CragUdsClient, DEFAULT_CRAG_MESSAGES_PATH,
 };
 use crate::debug_log::{
     DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ResolvedRequestLog,
@@ -77,7 +76,7 @@ use gateway_platform::api_direct::{
 };
 use gateway_platform::cc_native::{
     CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig,
-    ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit, estimate_cc_count_tokens_net_overhead,
+    ClaudeUpstreamEventDecoder, build_cc_persona_mask_audit,
 };
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelopeConfig, CodexOAuthBuilder, ResponsesUpstreamEventDecoder,
@@ -115,19 +114,19 @@ use gateway_proto::wire::{
     ClientResponseRenderer, ClientStreamEncoder, RenderedClientResponse, WireError,
 };
 use gateway_proto::{
-    BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, CountTokensMode, InboundGateOutcome,
-    OfficialCcTier, OutboundSessionInput, PersonaHideConfig, PersonaResponseMaskConfig,
-    PersonaTextStreamMasker, PreCommitSseError, PreparePrefixRequest, PreparedSanitizerPrefix,
-    RawSseGateInput, SanitizerChannel, SanitizerPrefixCommit, SessionIdentityInput, SseMode,
-    SseProcessorConfig, SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome,
-    blocked_client_for, calibrate_upstream_count_tokens, claude_code_only_from_routing,
-    compute_policy_digest, compute_segment_digest, estimate_calibrated_flat_input_tokens,
-    evaluate_inbound_gates_from_parts, evaluate_raw_sse_fast_path_parity,
-    hide_persona_usage_in_place, is_count_tokens_enabled as proto_is_count_tokens_enabled,
-    is_official_auxiliary_request, is_session_side_call, is_valid_previous_response_id,
-    mask_persona_response_message_in_place, mask_persona_response_text, materialize_cached_segment,
-    outbound_session_mode_from_routing, resolve_outbound_session_id,
-    resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
+    BuildSegmentRecordInput, CacheTtl as ProtoCacheTtl, InboundGateOutcome, OfficialCcTier,
+    OutboundSessionInput, PersonaHideConfig, PersonaResponseMaskConfig, PersonaTextStreamMasker,
+    PreCommitSseError, PreparePrefixRequest, PreparedSanitizerPrefix, RawSseGateInput,
+    SanitizerChannel, SanitizerPrefixCommit, SessionIdentityInput, SseMode, SseProcessorConfig,
+    SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome, blocked_client_for,
+    claude_code_only_from_routing, compute_policy_digest, compute_segment_digest,
+    estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
+    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place,
+    is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
+    is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
+    mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
+    resolve_outbound_session_id, resolve_scheduler_session_identity_with_model,
+    session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
     ClaudeAdmissionCheck, ClaudeAdmissionOutcome, ClientClass, GEMINI_429_REFUSAL_REASON,
@@ -6889,7 +6888,7 @@ impl FailoverRunner {
         }
 
         // Step 1c1: Anthropic `/v1/messages/count_tokens` feature gate (`src/server.mjs:2946`).
-        // Off by default unless `routing.compatibility.count_tokens === true`.
+        // Open by default; disabled only when `routing.compatibility.count_tokens === false`.
         if ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens
             && !is_count_tokens_enabled(&routing_snap.raw)
         {
@@ -7816,17 +7815,11 @@ impl FailoverRunner {
             }
         };
 
-        // Step 1e: Local token-counting endpoints (`/v1/responses/input_tokens`, Gemini `:countTokens`,
-        // `count_tokens_mode == "local"`, AND Anthropic `/v1/messages/count_tokens` targeting
-        // Gemini / Google AI Plan which have no Anthropic count_tokens upstream) short-circuit
-        // cleanly with exact per-protocol response schemas (#22 Rule 6) without burning an upstream
-        // generation request.
-        let ct_mode = CountTokensMode::from_routing_json(&routing_snap.raw);
-        let local_count_tokens = ctx.endpoint_kind.is_count_tokens()
-            && (ct_mode == CountTokensMode::Local
-                || ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
-                || model_family == ModelFamily::Gemini
-                || gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly));
+        // Step 1e: All token-counting endpoints (`/v1/messages/count_tokens`,
+        // `/messages/count_tokens`, `/v1/responses/input_tokens`, Gemini `:countTokens`)
+        // unconditionally short-circuit locally via the CJK-aware calibrated estimator with exact
+        // per-protocol response schemas (#22 Rule 6) — never entering scheduling, slot selection,
+        // sticky binding, RPM accounting, billing, or upstream requests.
         let render_local_count = || {
             let mut parsed = match parsed_inbound.normalized_owned(&ctx.headers) {
                 Ok(r) => r,
@@ -7850,7 +7843,7 @@ impl FailoverRunner {
             };
             Ok(UnifiedExecutionOutcome::Immediate(rendered))
         };
-        if local_count_tokens {
+        if ctx.endpoint_kind.is_count_tokens() {
             return render_local_count();
         }
 
@@ -8025,19 +8018,17 @@ impl FailoverRunner {
         let mut allow_queue = true;
         let mut home_same_account_retries: usize = 0;
         let mut total_hops: usize = 0;
-        let mut count_tokens_rejected_betas: Vec<String> = Vec::new();
         let mut pinned_anthropic_cache_ttl: Option<ProtoCacheTtl> = None;
 
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
         let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
-        let anthropic_prompt_risk =
-            (model_family == ModelFamily::Claude && !is_anthropic_count_tokens).then(|| {
-                estimate_anthropic_large_cold(
-                    ctx.raw_body.len(),
-                    parsed_inbound.raw_json(),
-                    &routing_snap.raw,
-                )
-            });
+        let anthropic_prompt_risk = (model_family == ModelFamily::Claude).then(|| {
+            estimate_anthropic_large_cold(
+                ctx.raw_body.len(),
+                parsed_inbound.raw_json(),
+                &routing_snap.raw,
+            )
+        });
         let quota_turn = anthropic_prompt_risk.and_then(|risk| {
             if ctx.endpoint_kind != InboundEndpointKind::AnthropicMessages
                 || !has_stable_scheduler_session
@@ -8252,8 +8243,7 @@ impl FailoverRunner {
                     }
                 }
             }
-            let skip_session_gate = is_anthropic_count_tokens
-                || panel_diagnostics
+            let skip_session_gate = panel_diagnostics
                 || is_ephemeral_probe
                 || !has_stable_scheduler_session
                 || codex_skip_session_gate
@@ -8302,7 +8292,7 @@ impl FailoverRunner {
                 session_id_source: effective_session_id_source.clone(),
                 parent_session_id: effective_parent_session_id.clone(),
                 is_ephemeral_probe,
-                no_queue: is_anthropic_count_tokens || disable_queue,
+                no_queue: disable_queue,
                 is_admin_diagnostic: panel_diagnostics,
                 pin_node_key: pinned_node_key.clone(),
                 exclude_nodes: excluded,
@@ -8470,14 +8460,6 @@ impl FailoverRunner {
                     && acq_req.parent_session_id.is_none()
                     && !codex_skip_session_gate;
                 allow_queue = !acq_req.no_queue;
-                let allow_local_count = is_anthropic_count_tokens
-                    && ct_mode == CountTokensMode::Calibrated
-                    && !panel_diagnostics
-                    && pinned_node_key.is_none()
-                    && attempt_idx == 1
-                    && hard_exclude_nodes.is_empty()
-                    && transient_tried_nodes.is_empty()
-                    && jev_downgrade_pool_id.is_none();
                 match self
                     .engine()
                     .acquire_with_deadline(acq_req, Some(tokio::time::Instant::from_std(deadline)))
@@ -8496,19 +8478,6 @@ impl FailoverRunner {
                         acq
                     }
                     Err(sched_err) => {
-                        if allow_local_count
-                            && matches!(
-                                &sched_err,
-                                scheduler_proto::ScheduleError::PoolExhausted { explain, .. }
-                                    if explain.concurrency_only_exhausted
-                                        && explain.origin_pool_id == origin_pool_id
-                                        && explain.resolved_pool_id == origin_pool_id
-                                        && explain.fallback_chain.is_empty()
-                                        && !explain.is_downgraded
-                            )
-                        {
-                            return render_local_count();
-                        }
                         self.record_schedule_rejection(
                             &ctx,
                             &parsed_inbound,
@@ -8987,9 +8956,6 @@ impl FailoverRunner {
                 };
                 slot_ctx.sticky_rejected_betas =
                     self.sticky_rejected_betas_for(account_id.as_str());
-                slot_ctx
-                    .sticky_rejected_betas
-                    .extend_from_slice(&count_tokens_rejected_betas);
                 slot_ctx.needs_signature_strip = session_purified || thinking_sig_retried;
                 slot_ctx.needs_advisor_strip = advisor_result_retried;
                 anthropic_sanitizer_cfg.preserve_thinking_signatures =
@@ -9950,7 +9916,6 @@ impl FailoverRunner {
                 let attempt_outbound_capture = attempt_meta.outbound_capture;
                 let attempt_persona_hide = attempt_meta.persona_hide;
                 let attempt_persona_mask = attempt_meta.persona_mask;
-                let attempt_count_tokens_net_overhead = attempt_meta.count_tokens_net_overhead;
                 macro_rules! gemini_429_stop_loss_ctx {
                     ($outbound_cap:expr) => {
                         Gemini429StopLossLogCtx {
@@ -10116,46 +10081,11 @@ impl FailoverRunner {
                         Some(&err_text),
                     );
 
-                    let count_tokens_400 =
-                        is_anthropic_count_tokens && up_status == StatusCode::BAD_REQUEST;
-                    let mut named_beta_rejection = false;
-                    if count_tokens_400 {
-                        let message = extract_readable_upstream_error(&err_text, up_status);
-                        let rejected =
-                            rejected_count_tokens_betas(&message, &self.spec_registry().spec());
-                        named_beta_rejection = !rejected.is_empty();
-                        if named_beta_rejection && count_tokens_rejected_betas.is_empty() {
-                            count_tokens_rejected_betas = rejected;
-                            continue;
-                        }
-                    }
-                    if is_anthropic_count_tokens
-                        && (matches!(up_status.as_u16(), 404 | 405 | 501)
-                            || (named_beta_rejection && ct_mode == CountTokensMode::Calibrated))
-                    {
-                        if let Some((guard, _)) = active_lease.take() {
-                            let _ = guard.release_ok(
-                                None,
-                                None,
-                                to_scheduler_quota_headers(&up_headers),
-                            );
-                        }
-                        let est = estimate_calibrated_flat_input_tokens(
-                            &shared_flat,
-                            model_family == ModelFamily::Gemini,
-                        );
-                        return Ok(UnifiedExecutionOutcome::Immediate(
-                            render_anthropic_count_tokens(est),
-                        ));
-                    }
-
                     // Anthropic Sticky Rejected Betas 400 learning + bounded same-slot retry!
-                    if !is_anthropic_count_tokens
-                        && matches!(
-                            target_channel,
-                            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
-                        )
-                        && up_status == StatusCode::BAD_REQUEST
+                    if matches!(
+                        target_channel,
+                        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                    ) && up_status == StatusCode::BAD_REQUEST
                     {
                         let active_spec = self.spec_registry().spec();
                         let newly_rejected =
@@ -10617,20 +10547,10 @@ impl FailoverRunner {
                             "google_ai_plan_service_disabled" | "google_ai_plan_model_not_on_plan"
                         );
                     let mut replaced_with_400_copy = false;
-                    let skip_count_tokens_ban = count_tokens_400
-                        && (named_beta_rejection
-                            || classify_upstream_400_error(
-                                up_status.as_u16(),
-                                Some(canonical.code.as_str()),
-                                &err_text,
-                                None,
-                            )
-                            .is_some_and(|verdict| verdict.category == "beta_or_header_invalid"));
                     if matches!(up_status.as_u16(), 400 | 403 | 422)
                         && !is_ctx_overflow
                         && !canonical.retryable
                         && !skip_gap_refusal
-                        && !skip_count_tokens_ban
                         && !is_auto_mode_classifier
                     {
                         let risk_principal = RiskPrincipal::for_api_key(
@@ -10829,93 +10749,6 @@ impl FailoverRunner {
                     None,
                 );
                 let quota_hdrs = to_scheduler_quota_headers(&up_headers);
-
-                // Peek-only Anthropic `/v1/messages/count_tokens` 2xx response:
-                // return upstream JSON directly (zero billing, no sticky mutation), with clean
-                // fallback to local estimation only if upstream body lacks `input_tokens`.
-                if is_anthropic_count_tokens {
-                    let body_bytes = tokio::time::timeout_at(
-                        tokio::time::Instant::from_std(deadline),
-                        up_stream.collect_bounded(1024 * 1024),
-                    )
-                    .await
-                    .ok()
-                    .and_then(|res| res.ok())
-                    .unwrap_or_default();
-                    if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
-                        self.sanitizer_prefix_cache()
-                            .lock()
-                            .unwrap()
-                            .confirm_for_channel(ch, &mut commit, self.engine().now_ms(), None);
-                    }
-                    if let Some(hb) = lease_heartbeat_guard.as_mut() {
-                        hb.stop();
-                    }
-                    if let Some((guard, _)) = active_lease.take() {
-                        let _ = guard.commit();
-                        let _ = guard.release_ok(None, None, quota_hdrs);
-                    }
-                    if let Ok(mut parsed) = serde_json::from_slice::<Value>(&body_bytes) {
-                        if let Some(upstream_tokens) =
-                            parsed.get("input_tokens").and_then(Value::as_u64)
-                        {
-                            if ct_mode == CountTokensMode::Calibrated {
-                                let inbound_est = estimate_calibrated_flat_input_tokens(
-                                    &shared_flat,
-                                    model_family == ModelFamily::Gemini,
-                                );
-                                let calibrated = calibrate_upstream_count_tokens(
-                                    upstream_tokens,
-                                    inbound_est,
-                                    attempt_count_tokens_net_overhead.unwrap_or(0),
-                                );
-                                if calibrated != upstream_tokens {
-                                    if let Some(obj) = parsed.as_object_mut() {
-                                        obj.insert(
-                                            "input_tokens".to_owned(),
-                                            Value::from(calibrated),
-                                        );
-                                    }
-                                    if let Ok(modified_bytes) = serde_json::to_vec(&parsed) {
-                                        return Ok(UnifiedExecutionOutcome::Immediate(
-                                            RenderedClientResponse::json(
-                                                StatusCode::OK,
-                                                Bytes::from(modified_bytes),
-                                            ),
-                                        ));
-                                    }
-                                }
-                                return Ok(UnifiedExecutionOutcome::Immediate(
-                                    RenderedClientResponse::json(StatusCode::OK, body_bytes),
-                                ));
-                            }
-                            if let Some(ref hide_cfg) = attempt_persona_hide {
-                                if hide_cfg.is_active()
-                                    && hide_persona_usage_in_place(&mut parsed, hide_cfg)
-                                {
-                                    if let Ok(modified_bytes) = serde_json::to_vec(&parsed) {
-                                        return Ok(UnifiedExecutionOutcome::Immediate(
-                                            RenderedClientResponse::json(
-                                                StatusCode::OK,
-                                                Bytes::from(modified_bytes),
-                                            ),
-                                        ));
-                                    }
-                                }
-                            }
-                            return Ok(UnifiedExecutionOutcome::Immediate(
-                                RenderedClientResponse::json(StatusCode::OK, body_bytes),
-                            ));
-                        }
-                    }
-                    let est = estimate_calibrated_flat_input_tokens(
-                        &shared_flat,
-                        model_family == ModelFamily::Gemini,
-                    );
-                    return Ok(UnifiedExecutionOutcome::Immediate(
-                        render_anthropic_count_tokens(est),
-                    ));
-                }
 
                 let content_type_lower = up_headers
                     .get(CONTENT_TYPE)
@@ -14387,16 +14220,6 @@ impl FailoverRunner {
                     (None, None)
                 };
 
-                let count_tokens_net_overhead = draft.semantics().is_count_tokens.then(|| {
-                    estimate_cc_count_tokens_net_overhead(
-                        inbound_val,
-                        draft,
-                        slot_ctx,
-                        &outbound.payload,
-                        outbound.transport_envelope.as_ref(),
-                    )
-                });
-
                 if let Some(mock_url) = http_mock {
                     let body_bytes =
                         Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
@@ -14418,7 +14241,6 @@ impl FailoverRunner {
                         outbound_max_tokens: Some(outbound.payload.max_tokens),
                         persona_hide: attempt_persona_hide.clone(),
                         persona_mask: attempt_persona_mask.clone(),
-                        count_tokens_net_overhead,
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -14520,7 +14342,6 @@ impl FailoverRunner {
                     outbound_max_tokens: Some(outbound.payload.max_tokens),
                     persona_hide: attempt_persona_hide,
                     persona_mask: attempt_persona_mask,
-                    count_tokens_net_overhead,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -14568,11 +14389,7 @@ impl FailoverRunner {
                     request_id: ctx.request_id.clone(),
                     gateway_request_id: Some(ctx.request_id.clone()),
                     tenant_id: ctx.api_key.owner_id.clone(),
-                    request_path: if draft.semantics().is_count_tokens {
-                        DEFAULT_CRAG_COUNT_TOKENS_PATH.to_owned()
-                    } else {
-                        DEFAULT_CRAG_MESSAGES_PATH.to_owned()
-                    },
+                    request_path: DEFAULT_CRAG_MESSAGES_PATH.to_owned(),
                     stream: outbound.payload.stream,
                     delivery_mode: eff_cfg.delivery_mode,
                     headers: hdr_map,
@@ -14581,8 +14398,7 @@ impl FailoverRunner {
                     queue_wait_ms: 0,
                     first_byte_timeout_ms: fb_timeout_ms,
                     stream_idle_timeout_ms: idle_timeout_ms,
-                    native_handoff_v1: !draft.semantics().is_count_tokens
-                        && self.config().native_handoff_v1,
+                    native_handoff_v1: self.config().native_handoff_v1,
                     provider_result_v2: self.config().provider_result_v2,
                     cache_ttl: Some(uds_cache_ttl),
                     preserve_cache_breakpoints: Some(uds_preserve_breakpoints),
@@ -14731,7 +14547,6 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
-                    count_tokens_net_overhead: None,
                 };
 
                 let default_vm;
@@ -14909,7 +14724,6 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
-                    count_tokens_net_overhead: None,
                 };
                 Ok((
                     resp.status,
@@ -14975,7 +14789,6 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
-                    count_tokens_net_overhead: None,
                 };
                 Ok((
                     resp.status,
@@ -15042,28 +14855,11 @@ impl FailoverRunner {
                                 .tools
                                 .as_ref()
                                 .is_some_and(|t| !t.is_empty());
-                        let (endpoint_path, body_bytes) = if draft.semantics().is_count_tokens {
-                            let mut val = serde_json::to_value(&outbound.payload).map_err(|e| {
+                        let body_bytes =
+                            Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
                                 GatewayError::Upstream(format!("serialize outbound payload: {e}"))
-                            })?;
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.remove("max_tokens");
-                                obj.remove("stream");
-                            }
-                            let bytes = Bytes::from(serde_json::to_vec(&val).map_err(|e| {
-                                GatewayError::Upstream(format!("serialize count_tokens body: {e}"))
                             })?);
-                            ("/v1/messages/count_tokens?beta=true", bytes)
-                        } else {
-                            let bytes = Bytes::from(
-                                serde_json::to_vec(&outbound.payload).map_err(|e| {
-                                    GatewayError::Upstream(format!(
-                                        "serialize outbound payload: {e}"
-                                    ))
-                                })?,
-                            );
-                            (outbound.endpoint_path.as_str(), bytes)
-                        };
+                        let endpoint_path = outbound.endpoint_path.as_str();
                         let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                             body: serde_json::from_slice::<Value>(&body_bytes).ok(),
                             body_source: Some("gateway"),
@@ -15080,7 +14876,6 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
-                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -15158,7 +14953,6 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
-                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -15242,7 +15036,6 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
-                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -15313,7 +15106,6 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
-                            count_tokens_net_overhead: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -16682,49 +16474,6 @@ fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
     }
 }
 
-fn rejected_count_tokens_betas(message: &str, spec: &gateway_proto::ClaudeCodeSpec) -> Vec<String> {
-    let lower = message.trim().trim_end_matches('.').to_ascii_lowercase();
-    let rejection = lower
-        .strip_suffix(" or try again without the header")
-        .and_then(|text| text.split_once(". please consult our documentation at "))
-        .filter(|(_, url)| !url.contains(char::is_whitespace))
-        .map_or(lower.as_str(), |(error, _)| error);
-    let values = rejection
-        .strip_prefix("unexpected value(s) ")
-        .and_then(|rest| {
-            let (values, header) = rest.split_once(" for the ")?;
-            (header
-                .strip_suffix(" header")?
-                .trim_matches(['\'', '"', '`'])
-                == "anthropic-beta")
-                .then_some(values)
-        })
-        .or_else(|| {
-            let (reason, rest) = rejection.split_once(' ')?;
-            if !matches!(reason, "invalid" | "unknown" | "unsupported") {
-                return None;
-            }
-            let rest = rest
-                .strip_prefix("anthropic-")
-                .unwrap_or(rest)
-                .strip_prefix("beta")?;
-            let rest = rest.strip_prefix(" header").unwrap_or(rest);
-            rest.strip_prefix(": ").or_else(|| rest.strip_prefix(' '))
-        });
-    let Some(values) = values else {
-        return Vec::new();
-    };
-    let rejected = extract_rejected_betas_from_error_body(rejection, spec);
-    values
-        .split(',')
-        .map(|value| {
-            let token = value.trim().trim_matches(['\'', '"', '`']);
-            rejected.iter().find(|beta| *beta == token).cloned()
-        })
-        .collect::<Option<Vec<_>>>()
-        .unwrap_or_default()
-}
-
 fn extract_readable_upstream_error(raw: &str, status: StatusCode) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(raw) {
         if let Some(msg) = val
@@ -16857,7 +16606,6 @@ struct DispatchedAttemptMeta {
     outbound_max_tokens: Option<u32>,
     persona_hide: Option<PersonaHideConfig>,
     persona_mask: Option<PersonaResponseMaskConfig>,
-    count_tokens_net_overhead: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -25258,9 +25006,10 @@ mod tests {
             assert!(sys[0]["cache_control"].get("scope").is_none());
         }
 
-        // 3. `count_tokens` on `official_full` (`Replace`): preserves fixed `body.system` for
-        //    accurate token counting while still taking 0 DOM re-parses!
+        // 3. `count_tokens` on `official_full` (`Replace`): unconditionally short-circuits locally
+        //    with ZERO CRAG UDS calls and 0 DOM re-parses!
         fleet.vms.lock().unwrap()[0].persona_preset = Some("official_full".to_owned());
+        let uds_count_before_ct = captured_uds.lock().unwrap().len();
         let out_ct = runner
             .execute_unified(UnifiedRequestContext {
                 request_id: CompactString::const_new("req-ct-slim"),
@@ -25282,20 +25031,18 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(
-            matches!(out_ct, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK)
-        );
+        let UnifiedExecutionOutcome::Immediate(ct_resp) = out_ct else {
+            panic!("expected immediate local count_tokens response");
+        };
+        assert_eq!(ct_resp.status, StatusCode::OK);
+        let ct_json: Value = serde_json::from_slice(&ct_resp.body).unwrap();
+        assert!(ct_json["input_tokens"].as_u64().unwrap() > 0);
         assert_eq!(crag_client.dom_reparse_count(), 0);
-        {
-            let log = captured_uds.lock().unwrap();
-            assert_eq!(log[2].0, "/internal/v1/messages/count_tokens");
-            let env: Value = serde_json::from_slice(&log[2].1).unwrap();
-            assert_eq!(
-                env["body"]["system"].as_array().unwrap().len(),
-                4,
-                "count_tokens must retain 4-block system prompt for accurate counting"
-            );
-        }
+        assert_eq!(
+            captured_uds.lock().unwrap().len(),
+            uds_count_before_ct,
+            "count_tokens must short-circuit locally without dialing CRAG UDS"
+        );
 
         // 3b. Even under pool-level `SystemPromptMode::Passthrough`, CRAG CC native enforces ZERO
         //     passthrough: strips boilerplate `body.system`, relocates custom system into `messages[0]`,
@@ -25338,7 +25085,7 @@ mod tests {
         assert_eq!(crag_client.dom_reparse_count(), 0);
         {
             let log = captured_uds.lock().unwrap();
-            let env: Value = serde_json::from_slice(&log[3].1).unwrap();
+            let env: Value = serde_json::from_slice(&log[2].1).unwrap();
             assert_eq!(env["prompt_spec"]["passthrough"], false);
             assert_eq!(env["prompt_spec"]["caller_system"]["policy"], "replace");
             assert_eq!(env["cache_ttl"], "1h");

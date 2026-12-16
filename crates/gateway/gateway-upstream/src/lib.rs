@@ -4665,32 +4665,26 @@ mod tests {
         };
         assert_eq!(ct_master_resp.status, StatusCode::OK);
         let ct_json: serde_json::Value = serde_json::from_slice(&ct_master_resp.body).unwrap();
+        // `"hello"`: 4 (msg) + ceil(5/3.5)=2 + 3 (reply) = 9
         assert_eq!(
-            ct_json["input_tokens"], 777,
-            "count_tokens must forward to upstream instead of local chars/4 estimate"
+            ct_json["input_tokens"], 9,
+            "count_tokens must use local estimator even under legacy passthrough mode"
         );
         let result = runner
             .execute_unified(count_request("req_ct_passthrough"))
             .await
             .unwrap();
-        let UnifiedExecutionOutcome::Immediate(rejected) = result else {
-            panic!("expected beta 400")
+        let UnifiedExecutionOutcome::Immediate(ct_pass_resp) = result else {
+            panic!("expected immediate local response under legacy passthrough")
         };
-        assert_eq!(rejected.status, StatusCode::BAD_REQUEST);
-        assert!(!String::from_utf8_lossy(&rejected.body).contains("refusal_guard"));
+        assert_eq!(ct_pass_resp.status, StatusCode::OK);
+        let ct_pass_json: serde_json::Value = serde_json::from_slice(&ct_pass_resp.body).unwrap();
+        assert_eq!(ct_pass_json["input_tokens"], 9);
         assert!(runner.sticky_rejected_betas_for("acct-vm1").is_empty());
-        {
-            let counts = count_headers.lock().unwrap();
-            assert_eq!(counts.len(), 4);
-            assert!(counts[0].contains("cache-diagnosis-2026-04-07"));
-            assert!(!counts[1].contains("cache-diagnosis-2026-04-07"));
-            assert!(counts[2].contains("cache-diagnosis-2026-04-07"));
-            assert!(
-                counts
-                    .iter()
-                    .all(|header| !header.contains("tool-provenance"))
-            );
-        }
+        assert!(
+            count_headers.lock().unwrap().is_empty(),
+            "count_tokens must never dial upstream"
+        );
 
         // C) Turn 1 triggers Sticky Beta 400 -> auto-strips `cache-diagnosis-2026-04-07` & `diagnostics`
         //    on same-slot retry, applies `ACME_SECRET -> CLEAN_CORP` + `virtual_cwd`, and confirms `#3106` prefix cache!
@@ -4898,138 +4892,98 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn count_tokens_modes_calibrated_local_and_passthrough() {
-        #[derive(Default)]
-        struct BanRecorder(Mutex<Vec<String>>);
-        #[async_trait]
-        impl PreDispatchGate for BanRecorder {
-            async fn evaluate(
-                &self,
-                _: &PreDispatchInput<'_>,
-            ) -> Result<PreDispatchDecision, RiskError> {
-                Ok(PreDispatchDecision::Allow)
-            }
-
-            async fn record_upstream_400_refusal_or_session_ban(
-                &self,
-                _: &gateway_store::RiskPrincipal,
-                request_id: &str,
-                _: u16,
-                _: Option<&str>,
-                _: &str,
-                _: Option<&str>,
-            ) -> Result<Option<gateway_store::BanRecord>, RiskError> {
-                self.0.lock().unwrap().push(request_id.to_owned());
-                Ok(None)
-            }
-        }
-
+    async fn count_tokens_modes_all_force_local_with_zero_upstream_hits() {
         let ct_hits = Arc::new(AtomicUsize::new(0));
-        let (addr, srv) = count_tokens_upstream_with(
+        let (addr, srv) = count_tokens_upstream(
             Arc::clone(&ct_hits),
-            Arc::new(tokio::sync::Semaphore::new(1)),
-            |hit| match hit {
-                0 => (StatusCode::OK, br#"{"input_tokens":4500}"#),
-                1 | 2 => (
-                    StatusCode::BAD_REQUEST,
-                    br#"{"error":{"type":"invalid_request_error","message":"Unexpected value(s) `tool-provenance-2026-10-26` for the `anthropic-beta` header. Please consult our documentation at platform.claude.com/docs or try again without the header."}}"#,
-                ),
-                3 => (
-                    StatusCode::BAD_REQUEST,
-                    br#"{"error":{"message":"Invalid anthropic-beta header"}}"#,
-                ),
-                4 => (
-                    StatusCode::BAD_REQUEST,
-                    br#"{"error":{"message":"Invalid tool schema; requires anthropic-beta 'tool-provenance-2026-10-26'"}}"#,
-                ),
-                _ => (
-                    StatusCode::BAD_REQUEST,
-                    br#"{"error":{"message":"Invalid anthropic-beta header"}}"#,
-                ),
-            },
+            Arc::new(tokio::sync::Semaphore::new(4)),
         )
         .await;
         let engine = sample_engine_with_claude_vm();
-        let bans = Arc::new(BanRecorder::default());
-        let runner = count_tokens_runner_with_gate(
-            &engine,
-            addr,
+
+        // Missing mode, local, legacy calibrated, legacy passthrough, and unknown legacy value
+        // all short-circuit locally with CJK-aware estimate == 13 and ZERO upstream hits.
+        for (idx, mode) in [
             None,
-            Arc::default(),
-            Arc::clone(&bans) as Arc<dyn PreDispatchGate>,
-        );
-
-        // 1) Default open + calibrated mode: hits upstream (4500), deducts injected 4-block overhead -> << 4500
-        let res_cal = runner
-            .execute_unified(count_tokens_request("req_cal"))
-            .await
-            .unwrap();
-        let UnifiedExecutionOutcome::Immediate(cal_resp) = res_cal else {
-            panic!("expected immediate response");
-        };
-        assert_eq!(cal_resp.status, StatusCode::OK);
-        let cal_json: serde_json::Value = serde_json::from_slice(&cal_resp.body).unwrap();
-        let cal_tokens = cal_json["input_tokens"].as_u64().unwrap();
-        assert!(
-            cal_tokens > 0 && cal_tokens < 3000,
-            "calibrated count_tokens must deduct injected official prompt overhead from 4500, got {cal_tokens}"
-        );
-        assert_eq!(ct_hits.load(Ordering::SeqCst), 1);
-
-        // 2) `local` mode: zero upstream hits, CJK estimate == 13
-        let runner_local = count_tokens_runner(&engine, addr, Some("local"), Arc::default());
-        let res_local = runner_local
-            .execute_unified(count_tokens_request("req_local"))
-            .await
-            .unwrap();
-        let UnifiedExecutionOutcome::Immediate(local_resp) = res_local else {
-            panic!("expected immediate local response");
-        };
-        assert_eq!(local_resp.status, StatusCode::OK);
-        let local_json: serde_json::Value = serde_json::from_slice(&local_resp.body).unwrap();
-        assert_eq!(local_json["input_tokens"].as_u64(), Some(13));
+            Some("local"),
+            Some("calibrated"),
+            Some("passthrough"),
+            Some("legacy_unknown"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let logs = Arc::new(MockLogSink::default());
+            let runner = count_tokens_runner(&engine, addr, mode, Arc::clone(&logs));
+            let res = runner
+                .execute_unified(count_tokens_request(&format!("req_mode_{idx}")))
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = res else {
+                panic!("expected immediate local response for mode={mode:?}");
+            };
+            assert_eq!(resp.status, StatusCode::OK, "mode={mode:?}");
+            let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(
+                body["input_tokens"].as_u64(),
+                Some(13),
+                "mode={mode:?} must return local CJK estimate"
+            );
+            assert!(
+                logs.usage.lock().unwrap().is_empty(),
+                "count_tokens must not emit billing usage logs"
+            );
+            assert_eq!(engine.health().active_leases, 0);
+        }
         assert_eq!(
             ct_hits.load(Ordering::SeqCst),
-            1,
-            "local mode must not dial upstream"
+            0,
+            "count_tokens must never dial mock upstream under any mode"
         );
 
-        for (id, expected, hits) in [
-            ("named", 200, 3),
-            ("header", 400, 4),
-            ("schema", 400, 5),
-            ("messages", 400, 6),
-        ] {
-            let mut request = count_tokens_request(id);
-            request
-                .headers
-                .insert("x-session-id", HeaderValue::from_static("same-session"));
-            if id == "messages" {
-                request.endpoint_kind = InboundEndpointKind::AnthropicMessages;
-                request.path = "/v1/messages".to_owned();
-            }
-            let UnifiedExecutionOutcome::Immediate(response) =
-                runner.execute_unified(request).await.unwrap()
-            else {
-                panic!("expected immediate response for {id}")
-            };
-            assert_eq!(response.status.as_u16(), expected, "{id}");
-            assert_eq!(ct_hits.load(Ordering::SeqCst), hits, "{id}");
-            if id == "named" {
-                assert_eq!(
-                    serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
-                    local_json
-                );
-            }
-        }
-        assert_eq!(*bans.0.lock().unwrap(), ["schema", "messages"]);
-        assert!(runner.sticky_rejected_betas_for("acct-vm1").is_empty());
+        // Governance gates (`blocked_clients`) still apply before local short-circuit.
+        let mut blocked_fleet = MockFleetStore {
+            routing_raw: serde_json::json!({
+                "compatibility": {
+                    "claude_code_only": false,
+                    "count_tokens_mode": "calibrated",
+                    "blocked_clients": { "openclaw": true }
+                }
+            }),
+            ..MockFleetStore::default()
+        };
+        blocked_fleet.vms.clear();
+        let blocked_fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(blocked_fleet);
+        let blocked_runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&blocked_fleet_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&blocked_fleet_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+        );
+        let mut blocked_req = count_tokens_request("req_blocked_openclaw");
+        blocked_req.raw_body = Bytes::from_static(
+            br#"{"model":"claude-sonnet-4-6","system":"You are running inside OpenClaw.","messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let UnifiedExecutionOutcome::Immediate(blocked_resp) =
+            blocked_runner.execute_unified(blocked_req).await.unwrap()
+        else {
+            panic!("expected 403 for blocked client");
+        };
+        assert_eq!(blocked_resp.status, StatusCode::FORBIDDEN);
+        assert_eq!(ct_hits.load(Ordering::SeqCst), 0);
 
         srv.abort();
     }
 
     #[tokio::test]
-    async fn count_tokens_calibrated_burst_only_estimates_overflow() {
+    async fn count_tokens_local_burst_never_acquires_leases_or_hits_upstream() {
         use futures_util::stream::{FuturesUnordered, StreamExt};
 
         let hits = Arc::new(AtomicUsize::new(0));
@@ -5037,13 +4991,13 @@ mod tests {
         let (addr, srv) = count_tokens_upstream(Arc::clone(&hits), Arc::clone(&responses)).await;
         let engine = sample_engine_with_claude_vm();
         let logs = Arc::new(MockLogSink::default());
-        let runner = count_tokens_runner(&engine, addr, None, Arc::clone(&logs));
+        let runner = count_tokens_runner(&engine, addr, Some("calibrated"), Arc::clone(&logs));
         let mut burst: FuturesUnordered<_> = (0..24)
             .map(|index| runner.execute_unified(count_tokens_request(&format!("burst-{index}"))))
             .collect();
         tokio::time::timeout(Duration::from_secs(10), async {
-            for _ in 0..22 {
-                let result = burst.next().await.unwrap().expect("local overflow count");
+            for _ in 0..24 {
+                let result = burst.next().await.unwrap().expect("local count");
                 let UnifiedExecutionOutcome::Immediate(response) = result else {
                     panic!("expected local response");
                 };
@@ -5051,71 +5005,17 @@ mod tests {
                 let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
                 assert_eq!(body, serde_json::json!({"input_tokens": 13}));
             }
-            assert_eq!(engine.health().active_leases, 2);
-            assert!(logs.usage.lock().unwrap().is_empty());
-
-            let passthrough =
-                count_tokens_runner(&engine, addr, Some("passthrough"), Arc::default());
-            assert_count_tokens_rejection(
-                &passthrough,
-                count_tokens_request("pass"),
-                "pool_exhausted",
-            )
-            .await;
-            let mut pinned = count_tokens_request("pin");
-            pinned.api_key.role = "master".into();
-            pinned
-                .headers
-                .insert("x-kin-pin-vm", HeaderValue::from_static("vm1"));
-            assert_count_tokens_rejection(&runner, pinned, "node_busy").await;
-
-            let mut config = engine.config_snapshot().raw.clone();
-            let mut fallback = config.pools[0].clone();
-            fallback.id = "count-backup".into();
-            config.pools[0].fallback_pool_id = Some(fallback.id.clone());
-            config.pools.push(fallback);
-            let sync = engine.sync_config(scheduler_proto::ConfigSyncRequest {
-                config_version: 2,
-                config_snapshot: config,
-            });
-            assert!(sync.applied);
-            assert_count_tokens_rejection(
-                &runner,
-                count_tokens_request("backup"),
-                "pool_exhausted",
-            )
-            .await;
-
-            responses.add_permits(2);
-            for _ in 0..2 {
-                let result = burst.next().await.unwrap().expect("upstream count");
-                let UnifiedExecutionOutcome::Immediate(response) = result else {
-                    panic!("expected upstream response");
-                };
-                assert_eq!(response.status, StatusCode::OK);
-            }
         })
         .await
         .expect("count_tokens burst stalled");
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
         assert_eq!(engine.health().active_leases, 0);
+        assert!(logs.usage.lock().unwrap().is_empty());
         srv.abort();
     }
 
-    async fn assert_count_tokens_rejection(
-        runner: &FailoverRunner,
-        request: UnifiedRequestContext,
-        expected: &str,
-    ) {
-        let Err(GatewayError::Schedule(error)) = runner.execute_unified(request).await else {
-            panic!("expected scheduler rejection: {expected}");
-        };
-        assert_eq!(error.http_status_code(), 503);
-        assert_eq!(error.code().as_str(), expected);
-    }
-
     #[tokio::test]
-    async fn count_tokens_calibrated_rejects_non_concurrency_limits() {
+    async fn count_tokens_returns_200_locally_even_when_no_accounts_are_available() {
         for telemetry in [
             NodeTelemetryUpdate {
                 schedulable: Some(false),
@@ -5144,13 +5044,17 @@ mod tests {
             let logs = Arc::new(MockLogSink::default());
             let runner =
                 count_tokens_runner(&engine, ([127, 0, 0, 1], 1).into(), None, Arc::clone(&logs));
-            assert_count_tokens_rejection(
-                &runner,
-                count_tokens_request("unavailable"),
-                "pool_exhausted",
-            )
-            .await;
-            assert_eq!(logs.usage.lock().unwrap()[0].status, Some(503));
+            let UnifiedExecutionOutcome::Immediate(resp) = runner
+                .execute_unified(count_tokens_request("unavailable"))
+                .await
+                .unwrap()
+            else {
+                panic!("expected immediate local count_tokens response");
+            };
+            assert_eq!(resp.status, StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(body, serde_json::json!({"input_tokens": 13}));
+            assert!(logs.usage.lock().unwrap().is_empty());
             assert_eq!(engine.health().active_leases, 0);
         }
     }
