@@ -28,30 +28,42 @@ use gateway_ir::{
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 use gateway_proto::wire::openai_responses::{
     codex_encrypted_content_allowed_on_account, record_codex_encrypted_content_owner,
+    sanitize_codex_client_metadata_map, serialize_ascii_json_string,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::json;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
-/// Exact 13-header allowlist forwarded to `kin-codex-kernel` (`src/lib/protocol/handle-codex.mjs`).
-/// Authorization is attached inside `kin-codex-kernel` itself and never forwarded from callers.
-pub const CODEX_KERNEL_HEADER_ALLOWLIST: [&str; 13] = [
+/// Allowlisted downstream headers forwarded to `kin-codex-kernel` (aligned with `codex-proxy-rs`
+/// `transport/headers.rs` & `kin-codex-kernel/crates/upstream/src/headers.rs`).
+/// Authorization and installation identity are attached inside `kin-codex-kernel` itself and never
+/// forwarded verbatim from callers.
+pub const CODEX_KERNEL_HEADER_ALLOWLIST: [&str; 21] = [
     "openai-beta",
     "session-id",
     "thread-id",
+    "traceparent",
+    "tracestate",
     "x-client-request-id",
     "x-codex-beta-features",
+    "x-codex-exclude",
+    "x-codex-exclude-stream-fields",
+    "x-codex-guardian",
+    "x-codex-guardian-role",
     "x-codex-installation-id",
     "x-codex-parent-thread-id",
+    "x-codex-turn-id",
     "x-codex-turn-metadata",
     "x-codex-turn-state",
     "x-codex-window-id",
     "x-openai-internal-codex-responses-lite",
     "x-openai-memgen-request",
     "x-openai-subagent",
+    "x-responsesapi-include-timing-metrics",
 ];
 
 /// Supported active Codex reasoning effort levels (`src/lib/protocol/codex-convert.mjs`).
@@ -83,9 +95,9 @@ pub const DEFAULT_CODEX_EXCLUDE_STREAM_FIELDS: &str =
 
 /// Official Codex interactive TUI originator & wire version baseline.
 pub const DEFAULT_CODEX_ORIGINATOR: &str = "codex-tui";
-pub const DEFAULT_CODEX_VERSION: &str = "0.177.3";
+pub const DEFAULT_CODEX_VERSION: &str = "0.177.4";
 pub const DEFAULT_CODEX_USER_AGENT: &str =
-    "codex-tui/0.177.3 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.3)";
+    "codex-tui/0.177.4 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.4)";
 
 /// O(1) lookup set of managed identity, auth, and transport headers that MUST NEVER be forwarded
 /// verbatim from downstream callers (`codex-proxy-rs/transport/headers.rs` + `codex-kernel`).
@@ -127,32 +139,199 @@ pub fn is_managed_codex_header(name: &str) -> bool {
 }
 
 /// Strongly-typed Codex OAuth `/v1/responses` payload (excludes `temperature` & `max_*tokens`, C2).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+///
+/// When `raw_passthrough` is `Some`, serialization emits that order-preserving JSON map verbatim
+/// so native OpenAI Responses / Responses Lite requests retain 1:1 official Codex CLI wire layout
+/// (`developer` message array, `input[].additional_tools`, `configuration_update`, `tool_choice`,
+/// `client_metadata`, `generate: false`, etc.), while the typed fields act as synchronized views
+/// for logging, header derivation, and metadata helpers.
+#[derive(Clone, Debug, Deserialize)]
 pub struct CodexOAuthPayload {
     pub model: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub instructions: Option<String>,
+    #[serde(default)]
     pub input: Vec<Value>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub tools: Vec<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tool_choice: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub parallel_tool_calls: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub reasoning: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub text: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub service_tier: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub prompt_cache_key: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub include: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub client_metadata: Option<Value>,
+    #[serde(default)]
     pub store: bool,
+    #[serde(default)]
     pub stream: bool,
+    /// Order-preserving native OpenAI Responses / Responses Lite JSON object when passthrough
+    /// succeeded without IR reconstruction.
+    #[serde(skip)]
+    pub raw_passthrough: Option<Map<String, Value>>,
+}
+
+impl Serialize for CodexOAuthPayload {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(raw) = &self.raw_passthrough {
+            return raw.serialize(serializer);
+        }
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("model", &self.model)?;
+        if let Some(ref v) = self.instructions {
+            map.serialize_entry("instructions", v)?;
+        }
+        map.serialize_entry("input", &self.input)?;
+        if !self.tools.is_empty() {
+            map.serialize_entry("tools", &self.tools)?;
+        }
+        if let Some(ref v) = self.tool_choice {
+            map.serialize_entry("tool_choice", v)?;
+        }
+        if let Some(ref v) = self.parallel_tool_calls {
+            map.serialize_entry("parallel_tool_calls", v)?;
+        }
+        if let Some(ref v) = self.reasoning {
+            map.serialize_entry("reasoning", v)?;
+        }
+        if let Some(ref v) = self.text {
+            map.serialize_entry("text", v)?;
+        }
+        if let Some(ref v) = self.service_tier {
+            map.serialize_entry("service_tier", v)?;
+        }
+        if let Some(ref v) = self.prompt_cache_key {
+            map.serialize_entry("prompt_cache_key", v)?;
+        }
+        if !self.include.is_empty() {
+            map.serialize_entry("include", &self.include)?;
+        }
+        if let Some(ref v) = self.client_metadata {
+            map.serialize_entry("client_metadata", v)?;
+        }
+        map.serialize_entry("store", &self.store)?;
+        map.serialize_entry("stream", &self.stream)?;
+        map.end()
+    }
+}
+
+impl CodexOAuthPayload {
+    #[inline]
+    pub fn is_raw_passthrough(&self) -> bool {
+        self.raw_passthrough.is_some()
+    }
+
+    /// Synchronizes `prompt_cache_key` into both the typed field and `raw_passthrough` (if active),
+    /// optionally stripping legacy `conversation_id` / `session_id` aliases.
+    pub fn set_prompt_cache_key(&mut self, key: Option<String>, strip_session_aliases: bool) {
+        self.prompt_cache_key = key.clone();
+        if let Some(raw) = self.raw_passthrough.as_mut() {
+            match key {
+                Some(k) if !k.trim().is_empty() => {
+                    raw.insert("prompt_cache_key".to_owned(), Value::String(k));
+                }
+                _ => {
+                    raw.remove("prompt_cache_key");
+                }
+            }
+            if strip_session_aliases {
+                raw.remove("conversation_id");
+                raw.remove("session_id");
+            }
+        }
+    }
+
+    /// Returns a trimmed non-empty string value from `client_metadata[key]` across either
+    /// `raw_passthrough` or the typed `client_metadata` field.
+    pub fn client_metadata_str(&self, key: &str) -> Option<&str> {
+        let cm = self
+            .raw_passthrough
+            .as_ref()
+            .and_then(|raw| raw.get("client_metadata"))
+            .or(self.client_metadata.as_ref())
+            .and_then(Value::as_object)?;
+        cm.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Returns `true` if the payload declares tools either at top-level `tools[]` or via
+    /// `input[].type == "additional_tools"`.
+    pub fn has_any_tools(&self) -> bool {
+        if !self.tools.is_empty() {
+            return true;
+        }
+        if let Some(raw) = self.raw_passthrough.as_ref() {
+            if raw
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty())
+            {
+                return true;
+            }
+            if raw
+                .get("input")
+                .and_then(Value::as_array)
+                .is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item.get("type").and_then(Value::as_str) == Some("additional_tools")
+                            && item
+                                .get("tools")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty())
+                    })
+                })
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns the effective `reasoning` object for logging/telemetry, honoring the latest
+    /// `input[].type == "configuration_update"` override before top-level `reasoning`.
+    pub fn effective_reasoning(&self) -> Option<&Value> {
+        if let Some(raw) = self.raw_passthrough.as_ref() {
+            if let Some(items) = raw.get("input").and_then(Value::as_array) {
+                for item in items.iter().rev() {
+                    if item.get("type").and_then(Value::as_str) == Some("configuration_update") {
+                        if let Some(r) = item.get("reasoning").filter(|v| v.is_object()) {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+            if let Some(r) = raw.get("reasoning").filter(|v| v.is_object()) {
+                return Some(r);
+            }
+        }
+        self.reasoning.as_ref()
+    }
+
+    /// Returns `true` if forwarding `x-openai-internal-codex-responses-lite: true` is consistent
+    /// with this outbound body:
+    /// - Always `true` when `raw_passthrough` preserved the native Responses Lite body verbatim.
+    /// - For IR-rebuilt payloads, only `true` on native `OpenAiResponses` inputs where IR did NOT
+    ///   collapse `developer` messages into top-level `instructions` or hoist `additional_tools`
+    ///   into top-level `tools`.
+    pub fn is_responses_lite_consistent(&self, inbound_proto: WireProtocol) -> bool {
+        if self.raw_passthrough.is_some() {
+            return true;
+        }
+        inbound_proto == WireProtocol::OpenAiResponses
+            && self.instructions.is_none()
+            && self.tools.is_empty()
+    }
 }
 
 /// Session continuity block inside [`CodexKernelEnvelope`].
@@ -230,6 +409,9 @@ pub struct CodexKernelEnvelopeConfig {
     pub account: Option<CodexKernelAccount>,
     pub options: CodexKernelOptions,
     pub use_packed: bool,
+    /// Original parsed inbound JSON body for native OpenAI Responses / Responses Lite 1:1
+    /// passthrough (used only when `inbound_proto == OpenAiResponses` and `!responses_prev_expanded`).
+    pub raw_inbound_body: Option<Value>,
 }
 
 /// Step 4 Codex OAuth native Responses builder (exclusively for `kin-codex-kernel` OAuth slots, C2).
@@ -299,12 +481,13 @@ impl CodexOAuthBuilder {
         };
 
         let mut payload = payload;
-        let mut headers = build_codex_kernel_headers_for_slot(
+        let mut headers = build_codex_kernel_headers_for_slot_with_proto(
             &self.envelope_config.inbound_headers,
             &draft.passthrough().extra_fields,
             &payload,
             &session,
             Some(ctx),
+            draft.facts().inbound_proto,
         );
 
         let account = self.envelope_config.account.clone().or_else(|| {
@@ -387,6 +570,9 @@ impl CodexOAuthBuilder {
 
         // When `client_features` is explicitly enabled and we have a UUID installation_id,
         // synthesize `client_metadata` and rewrite `x-codex-turn-metadata.installation_id`.
+        // Note: intentionally leave `client_environment` / `telemetry_runtime` as `None` when
+        // unset so `codex_uds.rs::inject_codex_identity_options` can fill per-slot
+        // `computer-profile.json` values instead of stomping them with hardcoded Debian defaults.
         if opts.client_features == Some(true) {
             let seed = if !ctx.slot_id.is_empty() {
                 ctx.slot_id.as_str()
@@ -397,12 +583,6 @@ impl CodexOAuthBuilder {
             };
             let device_uuid = ensure_uuid_v4_installation_id(opts.installation_id.as_deref(), seed);
             opts.installation_id = Some(device_uuid.clone());
-            if opts.client_environment.is_none() {
-                opts.client_environment = Some(default_codex_client_environment());
-            }
-            if opts.telemetry_runtime.is_none() {
-                opts.telemetry_runtime = Some(default_codex_telemetry_runtime());
-            }
             inject_codex_client_metadata(
                 &mut payload,
                 &mut headers,
@@ -411,6 +591,16 @@ impl CodexOAuthBuilder {
                 session.session_id.as_deref(),
                 request_id.as_deref(),
                 true,
+            );
+        } else if opts.client_features == Some(false) {
+            inject_codex_client_metadata(
+                &mut payload,
+                &mut headers,
+                "",
+                DEFAULT_CODEX_ORIGINATOR,
+                session.session_id.as_deref(),
+                request_id.as_deref(),
+                false,
             );
         }
 
@@ -423,6 +613,246 @@ impl CodexOAuthBuilder {
             account,
             options: (!opts.is_empty()).then_some(opts),
         }
+    }
+
+    /// Attempts to construct a 1:1 native OpenAI Responses / Responses Lite passthrough payload
+    /// from `envelope_config.raw_inbound_body`, preserving exact wire order, separate `developer`
+    /// messages, `input[].additional_tools`, `configuration_update`, `compaction_trigger`,
+    /// `tool_choice`, `client_metadata`, `generate: false`, and unknown fields without rebuilding
+    /// through the flat IR.
+    #[allow(clippy::too_many_arguments)]
+    fn try_build_native_responses_passthrough(
+        &self,
+        draft: &AttemptDraft,
+        ctx: &SlotContext,
+        resolved_model: &str,
+        service_tier: Option<&str>,
+        target_scope: &str,
+        force_compatible_tools: bool,
+        responses_lite_header: bool,
+    ) -> Option<CodexOAuthPayload> {
+        if draft.facts().inbound_proto != WireProtocol::OpenAiResponses
+            || draft.passthrough().responses_prev_expanded
+            || ctx.redaction_enabled
+            || !draft.id_map.tool_name_restore_map().is_empty()
+            || draft.id_map.has_tool_param_rewrites()
+            || draft.id_map.has_text_rewrites()
+        {
+            return None;
+        }
+        let raw_val = self.envelope_config.raw_inbound_body.as_ref()?;
+        let mut obj = unwrap_native_responses_object(raw_val)?;
+        let is_native_responses_shape = obj.contains_key("input")
+            || obj.contains_key("previous_response_id")
+            || obj.get("generate").and_then(Value::as_bool) == Some(false);
+        if !is_native_responses_shape {
+            return None;
+        }
+
+        let switched_or_purified = ctx.slot_switched || ctx.session_purified;
+
+        // 1. Model & service_tier normalization (including `-fast` -> `priority`).
+        obj.insert("model".to_owned(), Value::String(resolved_model.to_owned()));
+        if let Some(tier) = service_tier.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("service_tier".to_owned(), Value::String(tier.to_owned()));
+        } else if obj
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("fast"))
+        {
+            obj.insert(
+                "service_tier".to_owned(),
+                Value::String("priority".to_owned()),
+            );
+        }
+
+        // 2. Strip caller-sensitive, internal control, and Codex-rejected top-level keys.
+        obj.retain(|k, _| !is_codex_passthrough_stripped_key(k));
+        if let Some(Value::Object(meta_obj)) = obj.get_mut("metadata") {
+            for sub in ["user_id", "device_id", "installation_id"] {
+                meta_obj.remove(sub);
+            }
+            if meta_obj.is_empty() {
+                obj.remove("metadata");
+            }
+        }
+        if let Some(Value::Object(so)) = obj.get_mut("stream_options") {
+            so.remove("include_usage");
+            if so.is_empty() {
+                obj.remove("stream_options");
+            }
+        }
+        if obj
+            .get("truncation")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("disabled"))
+        {
+            obj.remove("truncation");
+        }
+        if obj
+            .get("stop_sequences")
+            .and_then(Value::as_array)
+            .is_some_and(Vec::is_empty)
+        {
+            obj.remove("stop_sequences");
+        }
+        if obj
+            .get("prompt_cache_options")
+            .and_then(Value::as_object)
+            .is_some_and(Map::is_empty)
+        {
+            obj.remove("prompt_cache_options");
+        }
+
+        // 3. Session continuity & failover hygiene (`client_metadata`, `previous_response_id`,
+        //    `prompt_cache_key`).
+        if switched_or_purified {
+            obj.remove("previous_response_id");
+            obj.remove("conversation_id");
+            obj.remove("session_id");
+        }
+        if let Some(pck) = draft
+            .passthrough()
+            .prompt_cache_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            obj.insert("prompt_cache_key".to_owned(), Value::String(pck.to_owned()));
+        }
+        if let Some(Value::Object(cm_obj)) = obj.get_mut("client_metadata") {
+            sanitize_codex_client_metadata_map(cm_obj, switched_or_purified);
+            if cm_obj.is_empty() {
+                obj.remove("client_metadata");
+            }
+        }
+
+        // 4. Normalize `input` in-place while preserving item types, ordering, and unmerged
+        //    `developer` / `user` / `additional_tools` / `configuration_update` items.
+        if let Some(input_val) = obj.get_mut("input") {
+            if let Some(text) = input_val.as_str() {
+                *input_val = Value::Array(vec![json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{ "type": "input_text", "text": text }]
+                })]);
+            }
+            if let Some(items) = input_val.as_array_mut() {
+                sanitize_native_codex_input_items(
+                    items,
+                    ctx,
+                    switched_or_purified,
+                    self.unfit_cache.as_deref(),
+                    target_scope,
+                    force_compatible_tools,
+                );
+            }
+        }
+
+        // 5. Normalize `web_search_preview*` aliases and compensate missing `web_search` tool
+        //    declarations when `web_search_call` appears in `input[]`.
+        if let Some(Value::Array(tools_arr)) = obj.get_mut("tools") {
+            normalize_search_tool_aliases_in_array(tools_arr);
+            apply_unfit_strict_downgrade_in_tool_array(
+                tools_arr,
+                self.unfit_cache.as_deref(),
+                target_scope,
+                force_compatible_tools,
+            );
+        }
+        if let Some(tc_val) = obj.get_mut("tool_choice") {
+            normalize_search_tool_choice_value(tc_val);
+        }
+        let lite_from_cm = obj
+            .get("client_metadata")
+            .and_then(Value::as_object)
+            .and_then(|cm| cm.get("ws_request_header_x_openai_internal_codex_responses_lite"))
+            .and_then(Value::as_str)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+        compensate_missing_web_search_tool(&mut obj, responses_lite_header || lite_from_cm);
+
+        // 6. Reasoning capability downgrade & `none`/`off` omission (preserving official
+        //    `effort: "disabled"`, `summary`, omitted `reasoning`, and `configuration_update`).
+        let reasoning_unfit = self.unfit_cache.as_deref().is_some_and(|cache| {
+            [target_scope, "codex_vm"].iter().any(|scope| {
+                ["reasoning", "reasoning_effort"].iter().any(|field| {
+                    cache.is_unfit(&UnfitFeatureKey::UnsupportedField {
+                        target_scope: CompactString::new(*scope),
+                        model: CompactString::new(resolved_model),
+                        field_name: CompactString::const_new(field),
+                    })
+                })
+            })
+        });
+        let reasoning_explicit_omit = obj
+            .get("reasoning")
+            .and_then(Value::as_object)
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+            .is_some_and(|e| {
+                let t = e.trim();
+                t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("off")
+            });
+        if reasoning_unfit || reasoning_explicit_omit {
+            obj.remove("reasoning");
+            if let Some(Value::Array(inc)) = obj.get_mut("include") {
+                inc.retain(|v| v.as_str().map(str::trim) != Some("reasoning.encrypted_content"));
+                if inc.is_empty() {
+                    obj.remove("include");
+                }
+            }
+        }
+
+        // 7. C2 hard invariants: Codex OAuth always locks `store: false` and `stream: true`.
+        obj.insert("store".to_owned(), Value::Bool(false));
+        obj.insert("stream".to_owned(), Value::Bool(true));
+
+        // 8. Populate synchronized typed shadow fields on `CodexOAuthPayload`.
+        let effective_service_tier = obj
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let effective_pck = obj
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let effective_instructions = obj
+            .get("instructions")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let effective_reasoning = obj.get("reasoning").cloned();
+        let effective_text = obj.get("text").cloned();
+        let effective_tool_choice = obj.get("tool_choice").cloned();
+        let effective_ptc = obj.get("parallel_tool_calls").and_then(Value::as_bool);
+        let effective_client_metadata = obj.get("client_metadata").cloned();
+        let effective_include = obj
+            .get("include")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Some(CodexOAuthPayload {
+            model: resolved_model.to_owned(),
+            instructions: effective_instructions,
+            input: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: effective_tool_choice,
+            parallel_tool_calls: effective_ptc,
+            reasoning: effective_reasoning,
+            text: effective_text,
+            service_tier: effective_service_tier,
+            prompt_cache_key: effective_pck,
+            include: effective_include,
+            client_metadata: effective_client_metadata,
+            store: false,
+            stream: true,
+            raw_passthrough: Some(obj),
+        })
     }
 }
 
@@ -453,18 +883,6 @@ impl PlatformBuilder for CodexOAuthBuilder {
         let (resolved_model, fast_tier) = resolve_codex_fast_alias(raw_model);
         let service_tier = fast_tier.or_else(|| normalize_codex_service_tier(draft));
 
-        let instructions_kept = self.instructions_kept
-            || draft
-                .passthrough()
-                .extra_fields
-                .get("instructions_kept")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-
-        let (instructions, mut input) =
-            build_responses_instructions_and_input_for_slot(draft, instructions_kept, Some(ctx));
-        normalize_codex_input_items_compat(&mut input);
-
         let target_scope = if !ctx.slot_id.is_empty() {
             ctx.slot_id.as_str()
         } else {
@@ -478,49 +896,89 @@ impl PlatformBuilder for CodexOAuthBuilder {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let tools = build_codex_function_tools(
-            draft,
-            self.unfit_cache.as_deref(),
-            target_scope,
-            force_compatible_tools,
-        )?;
-        let tool_choice = build_responses_tool_choice(draft, !tools.is_empty());
         let responses_lite = has_codex_responses_lite_header(
             &self.envelope_config.inbound_headers,
             &draft.passthrough().extra_fields,
         );
-        let parallel_tool_calls = draft
-            .params()
-            .parallel_tool_calls
-            .filter(|ptc| !tools.is_empty() || (responses_lite && !*ptc));
 
-        let reasoning = build_codex_reasoning(
+        let payload = if let Some(native_payload) = self.try_build_native_responses_passthrough(
             draft,
-            self.unfit_cache.as_deref(),
-            target_scope,
+            ctx,
             &resolved_model,
-        );
-        let text = build_responses_text_config(draft);
+            service_tier.as_deref(),
+            target_scope,
+            force_compatible_tools,
+            responses_lite,
+        ) {
+            native_payload
+        } else {
+            let instructions_kept = self.instructions_kept
+                || draft
+                    .passthrough()
+                    .extra_fields
+                    .get("instructions_kept")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
 
-        let include = filter_codex_includes(&draft.passthrough().responses_include, &reasoning);
+            let (instructions, mut input) = build_responses_instructions_and_input_for_slot(
+                draft,
+                instructions_kept,
+                Some(ctx),
+            );
+            normalize_codex_input_items_compat(&mut input);
 
-        let payload = CodexOAuthPayload {
-            model: resolved_model,
-            instructions,
-            input,
-            tools,
-            tool_choice,
-            parallel_tool_calls,
-            reasoning,
-            text,
-            service_tier,
-            prompt_cache_key: draft.passthrough().prompt_cache_key.clone(),
-            include,
-            client_metadata: None,
-            // C2 hard invariants: Codex OAuth always locks `store: false` and `stream: true`,
-            // and physically omits `temperature`, `max_tokens`, and `prompt_cache_retention`.
-            store: false,
-            stream: true,
+            let mut tools = build_codex_function_tools(
+                draft,
+                self.unfit_cache.as_deref(),
+                target_scope,
+                force_compatible_tools,
+            )?;
+            normalize_search_tool_aliases_in_array(&mut tools);
+            let mut tool_choice =
+                build_responses_tool_choice(draft, !tools.is_empty() || responses_lite);
+            if let Some(tc) = tool_choice.as_mut() {
+                normalize_search_tool_choice_value(tc);
+            }
+            let parallel_tool_calls = draft
+                .params()
+                .parallel_tool_calls
+                .filter(|ptc| !tools.is_empty() || (responses_lite && !*ptc));
+
+            let reasoning = build_codex_reasoning(
+                draft,
+                self.unfit_cache.as_deref(),
+                target_scope,
+                &resolved_model,
+            );
+            let text = build_responses_text_config(draft);
+
+            let include = filter_codex_includes(&draft.passthrough().responses_include, &reasoning);
+            let client_metadata = draft
+                .passthrough()
+                .extra_fields
+                .get("client_metadata")
+                .filter(|v| v.is_object())
+                .cloned();
+
+            CodexOAuthPayload {
+                model: resolved_model,
+                instructions,
+                input,
+                tools,
+                tool_choice,
+                parallel_tool_calls,
+                reasoning,
+                text,
+                service_tier,
+                prompt_cache_key: draft.passthrough().prompt_cache_key.clone(),
+                include,
+                client_metadata,
+                // C2 hard invariants: Codex OAuth always locks `store: false` and `stream: true`,
+                // and physically omits `temperature`, `max_tokens`, and `prompt_cache_retention`.
+                store: false,
+                stream: true,
+                raw_passthrough: None,
+            }
         };
 
         let envelope = self.build_kernel_envelope(draft, ctx, payload);
@@ -630,22 +1088,16 @@ fn sanitize_turn_metadata_on_switch(raw: &str) -> Option<String> {
     ] {
         obj.remove(key);
     }
-    serde_json::to_string(&val).ok()
+    serialize_ascii_json_string(&val)
 }
 
-fn lookup_codex_inbound_header(
+fn lookup_codex_inbound_header_raw(
     inbound_headers: &HeaderMap,
     extra_fields: &BTreeMap<String, Value>,
     name: &str,
 ) -> Option<String> {
-    let from_http = inbound_headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if from_http.is_some() {
-        return from_http;
+    if let Some(v) = inbound_headers.get(name).and_then(|v| v.to_str().ok()) {
+        return Some(v.trim().to_owned());
     }
     extra_fields
         .get("inbound_headers")
@@ -653,15 +1105,20 @@ fn lookup_codex_inbound_header(
         .and_then(|m| {
             m.iter().find_map(|(k, v)| {
                 if k.eq_ignore_ascii_case(name) {
-                    v.as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
+                    v.as_str().map(|s| s.trim().to_owned())
                 } else {
                     None
                 }
             })
         })
+}
+
+fn lookup_codex_inbound_header(
+    inbound_headers: &HeaderMap,
+    extra_fields: &BTreeMap<String, Value>,
+    name: &str,
+) -> Option<String> {
+    lookup_codex_inbound_header_raw(inbound_headers, extra_fields, name).filter(|s| !s.is_empty())
 }
 
 fn has_codex_responses_lite_header(
@@ -683,6 +1140,24 @@ pub fn build_codex_kernel_headers_for_slot(
     session: &CodexKernelSession,
     slot_ctx: Option<&SlotContext>,
 ) -> BTreeMap<String, String> {
+    build_codex_kernel_headers_for_slot_with_proto(
+        inbound_headers,
+        extra_fields,
+        payload,
+        session,
+        slot_ctx,
+        WireProtocol::OpenAiResponses,
+    )
+}
+
+pub fn build_codex_kernel_headers_for_slot_with_proto(
+    inbound_headers: &HeaderMap,
+    extra_fields: &BTreeMap<String, Value>,
+    payload: &CodexOAuthPayload,
+    session: &CodexKernelSession,
+    slot_ctx: Option<&SlotContext>,
+    inbound_proto: WireProtocol,
+) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
 
     for allow_name in CODEX_KERNEL_HEADER_ALLOWLIST {
@@ -690,9 +1165,55 @@ pub fn build_codex_kernel_headers_for_slot(
             // Installation identity MUST come exclusively from the selected slot/account, never downstream.
             continue;
         }
+        if matches!(
+            allow_name,
+            "x-codex-exclude" | "x-codex-exclude-stream-fields"
+        ) {
+            // Preserve explicit empty string `""` opt-out (`codex-proxy-rs` / `kin-codex-kernel`).
+            if let Some(v) =
+                lookup_codex_inbound_header_raw(inbound_headers, extra_fields, allow_name)
+            {
+                out.insert(allow_name.to_owned(), v);
+            }
+            continue;
+        }
         if let Some(v) = lookup_codex_inbound_header(inbound_headers, extra_fields, allow_name) {
             out.insert(allow_name.to_owned(), v);
         }
+    }
+
+    // Underscore alias fallback (`session_id` -> `session-id`) when canonical `session-id` is absent.
+    if !out.contains_key("session-id") {
+        if let Some(v) = lookup_codex_inbound_header(inbound_headers, extra_fields, "session_id") {
+            out.insert("session-id".to_owned(), v);
+        }
+    }
+
+    // Fallback `body.client_metadata["x-openai-subagent"]` -> `x-openai-subagent` header.
+    if !out.contains_key("x-openai-subagent") {
+        if let Some(subagent) = payload.client_metadata_str("x-openai-subagent") {
+            out.insert("x-openai-subagent".to_owned(), subagent.to_owned());
+        }
+    }
+
+    // Responses Lite header-body consistency:
+    // - If outbound body is consistent with Responses Lite (`raw_passthrough` or non-contradictory
+    //   IR), preserve the header or promote from WS `client_metadata` on HTTP fallback.
+    // - If IR rebuild collapsed `instructions` / hoisted `tools` / translated non-Responses,
+    //   strip `x-openai-internal-codex-responses-lite` so header and body never disagree.
+    if payload.is_responses_lite_consistent(inbound_proto) {
+        if !out.contains_key("x-openai-internal-codex-responses-lite") {
+            if let Some(ws_lite) = payload
+                .client_metadata_str("ws_request_header_x_openai_internal_codex_responses_lite")
+            {
+                out.insert(
+                    "x-openai-internal-codex-responses-lite".to_owned(),
+                    ws_lite.to_owned(),
+                );
+            }
+        }
+    } else {
+        out.remove("x-openai-internal-codex-responses-lite");
     }
 
     if let Some(sid) = session
@@ -709,6 +1230,9 @@ pub fn build_codex_kernel_headers_for_slot(
         out.remove("x-codex-turn-state");
         out.remove("x-codex-installation-id");
         out.remove("x-client-request-id");
+        out.remove("x-codex-turn-id");
+        out.remove("traceparent");
+        out.remove("tracestate");
         if let Some(raw_meta) = out.remove("x-codex-turn-metadata") {
             if let Some(sanitized_meta) = sanitize_turn_metadata_on_switch(&raw_meta) {
                 out.insert("x-codex-turn-metadata".to_owned(), sanitized_meta);
@@ -732,7 +1256,7 @@ pub fn build_codex_kernel_headers_for_slot(
     }
 
     let model = payload.model.trim();
-    if !model.is_empty() {
+    if !model.is_empty() && !out.contains_key("x-codex-guardian") {
         let tier = payload
             .service_tier
             .as_deref()
@@ -938,6 +1462,320 @@ fn codex_message_has_inline_text_content(obj: &Map<String, Value>) -> bool {
         }
 }
 
+fn unwrap_native_responses_object(raw: &Value) -> Option<Map<String, Value>> {
+    let obj = raw.as_object()?;
+    if obj
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("response.create"))
+    {
+        if let Some(inner) = obj.get("response").and_then(Value::as_object) {
+            return Some(inner.clone());
+        }
+        let mut unwrapped = obj.clone();
+        unwrapped.remove("type");
+        return Some(unwrapped);
+    }
+    Some(obj.clone())
+}
+
+static CODEX_PASSTHROUGH_STRIPPED_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    HashSet::from([
+        // Caller-sensitive / identity keys
+        "base_url",
+        "custom_base_url",
+        "endpoint",
+        "hostname",
+        "api_key",
+        "apikey",
+        "authorization",
+        "thread",
+        "_kinaccountid",
+        // Codex-rejected top-level option keys (`codex-proxy-rs/compat/request.rs`)
+        "top_p",
+        "frequency_penalty",
+        "presence_penalty",
+        "chat_template_kwargs",
+        "user",
+        "safety_identifier",
+        "max_output_tokens",
+        "max_completion_tokens",
+        "max_tokens",
+        "temperature",
+        "prompt_cache_retention",
+        // Internal gateway / kernel control keys
+        "gateway_policy",
+        "codex_session_mode",
+        "session_mode",
+        "outbound_session_id",
+        "codex_compatible_tools",
+        "instructions_kept",
+        "account_ref",
+        "env_generation",
+        "binding_generation",
+        "upstream_transport",
+        "client_features",
+        "analytics",
+        "ws_replay",
+        "installation_id",
+        "client_environment",
+        "telemetry_runtime",
+        "user_agent",
+        "inbound_headers",
+        "request_id",
+    ])
+});
+
+fn is_codex_passthrough_stripped_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    CODEX_PASSTHROUGH_STRIPPED_KEYS.contains(lower.as_str())
+}
+
+fn is_gateway_marked_gemini_reasoning_item_raw(item: &Value) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    if obj.get("type").and_then(Value::as_str) != Some("reasoning") {
+        return false;
+    }
+    let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim) else {
+        return false;
+    };
+    let Some(suffix) = id.strip_prefix("rs_gemini_") else {
+        return false;
+    };
+    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_web_search_preview_alias(ty: &str) -> bool {
+    ty.eq_ignore_ascii_case("web_search_preview") || ty.starts_with("web_search_preview_")
+}
+
+fn normalize_search_tool_aliases_in_array(tools: &mut [Value]) {
+    for tool in tools.iter_mut() {
+        let Some(obj) = tool.as_object_mut() else {
+            continue;
+        };
+        if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+            if is_web_search_preview_alias(ty) {
+                obj.insert("type".to_owned(), Value::String("web_search".to_owned()));
+            } else if ty == "namespace" {
+                if let Some(Value::Array(inner)) = obj.get_mut("tools") {
+                    normalize_search_tool_aliases_in_array(inner);
+                }
+            }
+        }
+    }
+}
+
+fn normalize_search_tool_choice_value(tc: &mut Value) {
+    let Some(obj) = tc.as_object_mut() else {
+        return;
+    };
+    if let Some(ty) = obj.get("type").and_then(Value::as_str) {
+        if is_web_search_preview_alias(ty) {
+            obj.insert("type".to_owned(), Value::String("web_search".to_owned()));
+        } else if ty == "allowed_tools" {
+            if let Some(Value::Array(inner)) = obj.get_mut("tools") {
+                normalize_search_tool_aliases_in_array(inner);
+            }
+        }
+    }
+}
+
+fn tool_array_declares_web_search(tools: &[Value]) -> bool {
+    tools.iter().any(|tool| {
+        let Some(obj) = tool.as_object() else {
+            return false;
+        };
+        match obj.get("type").and_then(Value::as_str) {
+            Some("web_search") => true,
+            Some(ty) if is_web_search_preview_alias(ty) => true,
+            Some("namespace") => obj
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|inner| tool_array_declares_web_search(inner)),
+            _ => false,
+        }
+    })
+}
+
+fn compensate_missing_web_search_tool(obj: &mut Map<String, Value>, is_responses_lite: bool) {
+    let Some(items) = obj.get("input").and_then(Value::as_array) else {
+        return;
+    };
+    let has_search_call = items
+        .iter()
+        .any(|item| item.get("type").and_then(Value::as_str) == Some("web_search_call"));
+    if !has_search_call {
+        return;
+    }
+    let declared_top = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| tool_array_declares_web_search(arr));
+    let declared_additional = items.iter().any(|item| {
+        item.get("type").and_then(Value::as_str) == Some("additional_tools")
+            && item
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| tool_array_declares_web_search(arr))
+    });
+    if declared_top || declared_additional {
+        return;
+    }
+
+    let uses_additional_tools = items
+        .iter()
+        .any(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"));
+    let top_tools_empty = obj
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+
+    if is_responses_lite || (uses_additional_tools && top_tools_empty) {
+        if let Some(Value::Array(items_mut)) = obj.get_mut("input") {
+            let insert_pos = items_mut
+                .iter()
+                .rposition(|item| {
+                    item.get("type").and_then(Value::as_str) != Some("compaction_trigger")
+                })
+                .map_or(0, |idx| idx + 1);
+            items_mut.insert(
+                insert_pos,
+                json!({
+                    "type": "additional_tools",
+                    "tools": [{ "type": "web_search" }]
+                }),
+            );
+        }
+    } else if let Some(Value::Array(tools_arr)) = obj.get_mut("tools") {
+        tools_arr.push(json!({ "type": "web_search" }));
+    } else {
+        obj.insert("tools".to_owned(), json!([{ "type": "web_search" }]));
+    }
+}
+
+fn apply_unfit_strict_downgrade_in_tool_array(
+    tools: &mut [Value],
+    unfit_cache: Option<&UnfitFeatureCache>,
+    target_scope: &str,
+    force_strict_false: bool,
+) {
+    if !force_strict_false && unfit_cache.is_none() {
+        return;
+    }
+    for tool in tools.iter_mut() {
+        let Some(obj) = tool.as_object_mut() else {
+            continue;
+        };
+        let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "namespace" {
+            if let Some(Value::Array(inner)) = obj.get_mut("tools") {
+                apply_unfit_strict_downgrade_in_tool_array(
+                    inner,
+                    unfit_cache,
+                    target_scope,
+                    force_strict_false,
+                );
+            }
+            continue;
+        }
+        if ty != "function" {
+            continue;
+        }
+        let name = obj.get("name").and_then(Value::as_str).unwrap_or("");
+        let params = obj.get("parameters").cloned().unwrap_or_else(|| json!({}));
+        let downgraded = force_strict_false
+            || unfit_cache.is_some_and(|cache| {
+                let sig_hash = codex_tool_signature_hash(name, &params);
+                let scope_key = UnfitFeatureKey::UnsatisfiableToolSchema {
+                    target_scope: CompactString::new(target_scope),
+                    tool_signature_hash: sig_hash.clone(),
+                };
+                let global_key = UnfitFeatureKey::UnsatisfiableToolSchema {
+                    target_scope: CompactString::const_new("codex_vm"),
+                    tool_signature_hash: sig_hash,
+                };
+                cache.is_unfit(&scope_key) || cache.is_unfit(&global_key)
+            });
+        if downgraded {
+            obj.insert("strict".to_owned(), Value::Bool(false));
+        }
+    }
+}
+
+fn sanitize_native_codex_input_items(
+    items: &mut Vec<Value>,
+    ctx: &SlotContext,
+    switched_or_purified: bool,
+    unfit_cache: Option<&UnfitFeatureCache>,
+    target_scope: &str,
+    force_compatible_tools: bool,
+) {
+    items.retain_mut(|item| {
+        if is_gateway_marked_gemini_reasoning_item_raw(item) {
+            return false;
+        }
+        let Some(obj) = item.as_object_mut() else {
+            return true;
+        };
+        if obj.get("role").and_then(Value::as_str) == Some("system") {
+            obj.insert("role".to_owned(), Value::String("developer".to_owned()));
+        }
+        match obj.get("type").and_then(Value::as_str) {
+            Some("reasoning") => {
+                if let Some(enc) = obj
+                    .get("encrypted_content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !ctx.account_id.is_empty()
+                        && !codex_encrypted_content_allowed_on_account(
+                            enc,
+                            ctx.account_id.as_str(),
+                            switched_or_purified,
+                        )
+                    {
+                        obj.remove("encrypted_content");
+                        let has_summary = obj
+                            .get("summary")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty());
+                        let has_content = obj
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| !a.is_empty());
+                        if !has_summary && !has_content {
+                            return false;
+                        }
+                    }
+                }
+            }
+            Some("additional_tools") => {
+                if let Some(Value::Array(tools)) = obj.get_mut("tools") {
+                    normalize_search_tool_aliases_in_array(tools);
+                    apply_unfit_strict_downgrade_in_tool_array(
+                        tools,
+                        unfit_cache,
+                        target_scope,
+                        force_compatible_tools,
+                    );
+                }
+            }
+            Some("tool_search_output") => {
+                if let Some(Value::Array(tools)) = obj.get_mut("tools") {
+                    normalize_search_tool_aliases_in_array(tools);
+                }
+            }
+            _ => {}
+        }
+        true
+    });
+    normalize_codex_input_items_compat(items);
+}
+
 /// Validates canonical 8-4-4-4-12 hexadecimal UUID format (`codex-kernel/contract/config.rs`).
 pub fn looks_like_uuid(value: &str) -> bool {
     let trimmed = value.trim();
@@ -987,7 +1825,8 @@ pub fn is_codex_guardian_sampler_headers(headers: &BTreeMap<String, String>) -> 
         })
 }
 
-/// Rewrites or injects `installation_id` inside `x-codex-turn-metadata` JSON to `device_id`.
+/// Rewrites or injects `installation_id` inside `x-codex-turn-metadata` JSON to `device_id`,
+/// encoding non-ASCII characters as `\uXXXX` (official `to_ascii_json_string` parity).
 pub fn rewrite_codex_turn_metadata_installation_id(raw: Option<&str>, device_id: &str) -> String {
     if let Some(existing) = raw.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(mut val) = serde_json::from_str::<Value>(existing) {
@@ -996,18 +1835,20 @@ pub fn rewrite_codex_turn_metadata_installation_id(raw: Option<&str>, device_id:
                     "installation_id".to_owned(),
                     Value::String(device_id.to_owned()),
                 );
-                if let Ok(serialized) = serde_json::to_string(&val) {
+                if let Some(serialized) = serialize_ascii_json_string(&val) {
                     return serialized;
                 }
             }
         }
     }
-    json!({ "installation_id": device_id }).to_string()
+    serialize_ascii_json_string(&json!({ "installation_id": device_id }))
+        .unwrap_or_else(|| json!({ "installation_id": device_id }).to_string())
 }
 
 /// Injects `client_metadata` (`x-codex-installation-id`, `originator`, `session_id`, `turn_id`)
-/// into `payload` and aligns `x-codex-turn-metadata.installation_id` with `device_id`
-/// (`codex-kernel/upstream/options.rs`).
+/// into `payload` (both typed field and `raw_passthrough` when active) and aligns
+/// `x-codex-turn-metadata.installation_id` (plus nested `client_metadata` installation/turn
+/// metadata keys) with `device_id` (`codex-kernel/upstream/options.rs` & `codex-proxy-rs`).
 pub fn inject_codex_client_metadata(
     payload: &mut CodexOAuthPayload,
     headers: &mut BTreeMap<String, String>,
@@ -1019,11 +1860,14 @@ pub fn inject_codex_client_metadata(
 ) {
     if !client_features {
         payload.client_metadata = None;
+        if let Some(raw) = payload.raw_passthrough.as_mut() {
+            raw.remove("client_metadata");
+        }
         if let Some(raw) = headers.get("x-codex-turn-metadata").cloned() {
             if let Ok(mut val) = serde_json::from_str::<Value>(raw.trim()) {
                 if let Some(obj) = val.as_object_mut() {
                     obj.remove("installation_id");
-                    if let Ok(s) = serde_json::to_string(&val) {
+                    if let Some(s) = serialize_ascii_json_string(&val) {
                         headers.insert("x-codex-turn-metadata".to_owned(), s);
                     }
                 }
@@ -1033,7 +1877,12 @@ pub fn inject_codex_client_metadata(
     }
 
     let guardian_sampler = is_codex_guardian_sampler_headers(headers);
-    let mut meta = match payload.client_metadata.take() {
+    let mut meta = match payload
+        .raw_passthrough
+        .as_mut()
+        .and_then(|raw| raw.get("client_metadata").cloned())
+        .or_else(|| payload.client_metadata.take())
+    {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     };
@@ -1043,6 +1892,31 @@ pub fn inject_codex_client_metadata(
             "x-codex-installation-id".to_owned(),
             Value::String(device_id.to_owned()),
         );
+    }
+    // Rewrite any alternate installation_id keys inside `client_metadata` (`codex-proxy-rs` parity).
+    for alt_key in ["installation_id", "installationId"] {
+        if meta.get(alt_key).and_then(Value::as_str).is_some() {
+            meta.insert(alt_key.to_owned(), Value::String(device_id.to_owned()));
+        }
+    }
+    // Rewrite nested turn metadata JSON strings or objects inside `client_metadata`.
+    for tm_key in ["x-codex-turn-metadata", "turn_metadata", "turnMetadata"] {
+        if let Some(entry) = meta.get_mut(tm_key) {
+            match entry {
+                Value::String(s) => {
+                    *s = rewrite_codex_turn_metadata_installation_id(Some(s.as_str()), device_id);
+                }
+                Value::Object(obj) => {
+                    if obj.contains_key("installation_id") || !guardian_sampler {
+                        obj.insert(
+                            "installation_id".to_owned(),
+                            Value::String(device_id.to_owned()),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
     }
     if !guardian_sampler {
         meta.insert(
@@ -1056,7 +1930,11 @@ pub fn inject_codex_client_metadata(
     if let Some(tid) = turn_id.map(str::trim).filter(|s| !s.is_empty()) {
         meta.insert("turn_id".to_owned(), Value::String(tid.to_owned()));
     }
-    payload.client_metadata = Some(Value::Object(meta));
+    let meta_val = Value::Object(meta);
+    if let Some(raw) = payload.raw_passthrough.as_mut() {
+        raw.insert("client_metadata".to_owned(), meta_val.clone());
+    }
+    payload.client_metadata = Some(meta_val);
 
     let rewritten = rewrite_codex_turn_metadata_installation_id(
         headers.get("x-codex-turn-metadata").map(String::as_str),
@@ -1130,14 +2008,10 @@ pub fn assemble_codex_outbound_headers(
         }
     });
 
-    let body_subagent = envelope
+    let body_subagent = envelope.body.client_metadata_str("x-openai-subagent");
+    let body_responses_lite = envelope
         .body
-        .client_metadata
-        .as_ref()
-        .and_then(|m| m.get("x-openai-subagent"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .client_metadata_str("ws_request_header_x_openai_internal_codex_responses_lite");
 
     let routing_hint = {
         let model = envelope.body.model.trim();
@@ -1290,7 +2164,9 @@ pub fn assemble_codex_outbound_headers(
         );
         push(
             "x-openai-internal-codex-responses-lite",
-            header_non_empty("x-openai-internal-codex-responses-lite").map(str::to_owned),
+            header_non_empty("x-openai-internal-codex-responses-lite")
+                .or(body_responses_lite)
+                .map(str::to_owned),
         );
         push(
             "x-responsesapi-include-timing-metrics",
@@ -4175,6 +5051,7 @@ mod tests {
                     ..CodexKernelOptions::default()
                 },
                 use_packed: false,
+                raw_inbound_body: None,
             });
 
         let draft = AttemptDraft::from_shared(Arc::new(req));
@@ -6135,5 +7012,283 @@ mod tests {
             .expect("usage event");
         assert_eq!(usage_ev.image_input_tokens, Some(40));
         assert_eq!(usage_ev.image_output_tokens, Some(55));
+    }
+
+    #[test]
+    fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_consistency() {
+        use gateway_proto::wire::InboundParser as _;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        assert_eq!(DEFAULT_CODEX_VERSION, "0.177.4");
+        assert!(DEFAULT_CODEX_USER_AGENT.contains("0.177.4"));
+
+        let down_uuid = "11111111-2222-4333-8444-555555555555";
+        let slot_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let raw_body = json!({
+            "model": "gpt-6.3-astra",
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "dev-1"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "dev-2"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "dev-3"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "dev-4"}]},
+                {
+                    "type": "additional_tools",
+                    "tools": [
+                        {"type": "function", "name": "exec_command", "parameters": {"type": "object"}},
+                        {"type": "web_search_preview_2025_03_11"}
+                    ]
+                },
+                {"type": "configuration_update", "reasoning": {"effort": "high", "summary": "auto"}},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "user-1"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "user-2"}]}
+            ],
+            "tools": [],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true,
+            "store": false,
+            "stream": true,
+            "prompt_cache_key": "sess-astra-1",
+            "client_metadata": {
+                "x-codex-installation-id": down_uuid,
+                "installationId": down_uuid,
+                "x-codex-turn-metadata": format!(r#"{{"installation_id":"{down_uuid}","cwd":"/工作区/项目"}}"#),
+                "x-openai-subagent": "review",
+                "chatgpt-account-id": "caller-acct-leak"
+            }
+        });
+
+        let mut inbound_headers = HeaderMap::new();
+        inbound_headers.insert(
+            "x-openai-internal-codex-responses-lite",
+            "true".parse().unwrap(),
+        );
+        inbound_headers.insert("x-codex-exclude", "".parse().unwrap());
+        inbound_headers.insert("x-codex-turn-id", "turn-99".parse().unwrap());
+        inbound_headers.insert(
+            "x-responsesapi-include-timing-metrics",
+            "true".parse().unwrap(),
+        );
+        inbound_headers.insert("traceparent", "00-abc-def-01".parse().unwrap());
+        inbound_headers.insert(
+            "x-codex-turn-metadata",
+            r#"{"turn_id":"turn-99","installation_id":"11111111-2222-4333-8444-555555555555","cwd":"/工作区"}"#
+                .parse()
+                .unwrap(),
+        );
+
+        let raw_bytes = serde_json::to_vec(&raw_body).unwrap();
+        let req = OpenAiResponsesWireParser
+            .parse_normalized(&raw_bytes, &inbound_headers)
+            .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "codex-slot-astra");
+
+        let builder = CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
+            inbound_headers: inbound_headers.clone(),
+            session_id: Some("sess-astra-1".to_owned()),
+            request_id: Some("req-astra-1".to_owned()),
+            options: CodexKernelOptions {
+                installation_id: Some(slot_uuid.to_owned()),
+                client_features: Some(true),
+                ..CodexKernelOptions::default()
+            },
+            raw_inbound_body: Some(raw_body.clone()),
+            ..CodexKernelEnvelopeConfig::default()
+        });
+
+        let out = builder.fill(&draft, &ctx).unwrap();
+        assert!(out.payload.is_raw_passthrough());
+        assert!(out.payload.has_any_tools());
+        assert_eq!(
+            out.payload
+                .effective_reasoning()
+                .and_then(|r| r.get("effort"))
+                .and_then(Value::as_str),
+            Some("high")
+        );
+
+        let env_json = out.transport_envelope.expect("codex envelope");
+        let body = &env_json["body"];
+        // Native passthrough preserves 4 separate developer messages, additional_tools,
+        // configuration_update, 2 unmerged user messages, top-level tools: [], and tool_choice: "auto".
+        assert!(body.get("instructions").is_none());
+        assert_eq!(body["tools"], json!([]));
+        assert_eq!(body["tool_choice"], json!("auto"));
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 8);
+        assert_eq!(input[0]["role"], "developer");
+        assert_eq!(input[3]["role"], "developer");
+        assert_eq!(input[4]["type"], "additional_tools");
+        assert_eq!(input[4]["tools"][1]["type"], "web_search");
+        assert_eq!(input[5]["type"], "configuration_update");
+        assert_eq!(input[6]["role"], "user");
+        assert_eq!(input[7]["role"], "user");
+
+        // client_metadata preserved, cross-account key scrubbed, installation IDs rewritten.
+        let cm = body["client_metadata"].as_object().unwrap();
+        assert!(!cm.contains_key("chatgpt-account-id"));
+        assert_eq!(cm["x-codex-installation-id"], slot_uuid);
+        assert_eq!(cm["installationId"], slot_uuid);
+        assert_eq!(cm["x-openai-subagent"], "review");
+        let nested_tm = cm["x-codex-turn-metadata"].as_str().unwrap();
+        assert!(
+            nested_tm.is_ascii(),
+            "nested turn_metadata must be ASCII JSON"
+        );
+        assert!(nested_tm.contains(slot_uuid));
+        assert!(!nested_tm.contains(down_uuid));
+
+        // Headers: Responses Lite preserved, empty x-codex-exclude opt-out preserved,
+        // x-codex-turn-metadata ASCII-escaped, subagent promoted, options.client_environment not stomped.
+        let hdrs = env_json["headers"].as_object().unwrap();
+        assert_eq!(hdrs["x-openai-internal-codex-responses-lite"], "true");
+        assert_eq!(hdrs["x-codex-exclude"], "");
+        assert_eq!(hdrs["x-codex-turn-id"], "turn-99");
+        assert_eq!(hdrs["x-responsesapi-include-timing-metrics"], "true");
+        assert_eq!(hdrs["x-openai-subagent"], "review");
+        assert_eq!(hdrs["traceparent"], "00-abc-def-01");
+        let hdr_tm = hdrs["x-codex-turn-metadata"].as_str().unwrap();
+        assert!(hdr_tm.is_ascii(), "header turn_metadata must be ASCII JSON");
+        assert!(hdr_tm.contains(slot_uuid));
+        assert!(!hdr_tm.contains(down_uuid));
+        assert!(env_json["options"].get("client_environment").is_none());
+        assert!(env_json["options"].get("telemetry_runtime").is_none());
+        assert!(env_json["options"].get("user_agent").is_none());
+
+        // Outbound header assembly respects explicit empty x-codex-exclude opt-out.
+        let env: CodexKernelEnvelope = serde_json::from_value(env_json).unwrap();
+        let assembled = assemble_codex_outbound_headers(&env, Some("tok"), Some("acct"), false);
+        assert!(!assembled.iter().any(|(k, _)| k == "x-codex-exclude"));
+        assert!(
+            assembled
+                .iter()
+                .any(|(k, v)| k == "x-codex-exclude-stream-fields"
+                    && v == DEFAULT_CODEX_EXCLUDE_STREAM_FIELDS)
+        );
+        assert!(
+            assembled
+                .iter()
+                .any(|(k, v)| k == "version" && v == "0.177.4")
+        );
+
+        // On slot_switched, traceparent/x-codex-turn-id are stripped and x-codex-guardian omits routing hint.
+        let mut sw_ctx = ctx.clone();
+        sw_ctx.slot_switched = true;
+        let mut guardian_headers = inbound_headers.clone();
+        guardian_headers.insert("x-codex-guardian", "classifier".parse().unwrap());
+        let sw_builder = CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
+            inbound_headers: guardian_headers,
+            session_id: Some("sess-astra-2".to_owned()),
+            options: CodexKernelOptions {
+                installation_id: Some(slot_uuid.to_owned()),
+                client_features: Some(true),
+                ..CodexKernelOptions::default()
+            },
+            raw_inbound_body: Some(raw_body),
+            ..CodexKernelEnvelopeConfig::default()
+        });
+        let sw_out = sw_builder.fill(&draft, &sw_ctx).unwrap();
+        let sw_env = sw_out.transport_envelope.unwrap();
+        let sw_hdrs = sw_env["headers"].as_object().unwrap();
+        assert!(!sw_hdrs.contains_key("traceparent"));
+        assert!(!sw_hdrs.contains_key("x-codex-turn-id"));
+        assert_eq!(sw_hdrs["x-codex-guardian"], "classifier");
+        assert!(!sw_hdrs.contains_key("x-codex-routing-hint"));
+    }
+
+    #[test]
+    fn ir_rebuilt_body_strips_contradictory_responses_lite_header_and_preserves_tool_choice_auto() {
+        use gateway_proto::wire::InboundParser as _;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let raw = serde_json::to_vec(&json!({
+            "model": "gpt-6.3-astra",
+            "instructions": "top-level system",
+            "input": [
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "ping", "parameters": {"type": "object"}}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+            ],
+            "tools": [],
+            "tool_choice": "auto",
+            "client_metadata": {"origin_tag": "keep-me"}
+        }))
+        .unwrap();
+        let mut inbound_headers = HeaderMap::new();
+        inbound_headers.insert(
+            "x-openai-internal-codex-responses-lite",
+            "true".parse().unwrap(),
+        );
+        let req = OpenAiResponsesWireParser
+            .parse_normalized(&raw, &inbound_headers)
+            .unwrap();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "vm-ir");
+
+        // No raw_inbound_body -> IR rebuild hoists tools and sets top-level instructions, so
+        // `x-openai-internal-codex-responses-lite` MUST be stripped to avoid header-body mismatch,
+        // while explicit `tool_choice: "auto"` and `client_metadata` are preserved!
+        let out = CodexOAuthBuilder::new()
+            .with_envelope_config(CodexKernelEnvelopeConfig {
+                inbound_headers,
+                ..CodexKernelEnvelopeConfig::default()
+            })
+            .fill(&draft, &ctx)
+            .unwrap();
+        assert!(!out.payload.is_raw_passthrough());
+        assert!(out.payload.instructions.is_some());
+        assert!(!out.payload.tools.is_empty());
+        assert_eq!(out.payload.tool_choice, Some(json!("auto")));
+        assert_eq!(
+            out.payload.client_metadata,
+            Some(json!({"origin_tag": "keep-me"}))
+        );
+        assert!(
+            out.headers
+                .get("x-openai-internal-codex-responses-lite")
+                .is_none(),
+            "IR-rebuilt payload with instructions/tools must strip responses-lite header"
+        );
+    }
+
+    #[test]
+    fn native_passthrough_compensates_web_search_history_in_lite_and_standard_modes() {
+        use gateway_proto::wire::InboundParser as _;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+
+        let lite_raw = json!({
+            "model": "gpt-6.3-astra",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "search"}]},
+                {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search", "query": "rust"}},
+                {"type": "compaction_trigger"}
+            ],
+            "tools": []
+        });
+        let mut lite_hdrs = HeaderMap::new();
+        lite_hdrs.insert(
+            "x-openai-internal-codex-responses-lite",
+            "true".parse().unwrap(),
+        );
+        let req = OpenAiResponsesWireParser
+            .parse_normalized(&serde_json::to_vec(&lite_raw).unwrap(), &lite_hdrs)
+            .unwrap();
+        let out = CodexOAuthBuilder::new()
+            .with_envelope_config(CodexKernelEnvelopeConfig {
+                inbound_headers: lite_hdrs,
+                raw_inbound_body: Some(lite_raw),
+                ..CodexKernelEnvelopeConfig::default()
+            })
+            .fill(
+                &AttemptDraft::from_shared(Arc::new(req)),
+                &SlotContext::new(TargetChannel::CodexOAuth, "vm-search"),
+            )
+            .unwrap();
+        let body = out.transport_envelope.unwrap()["body"].clone();
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), 4);
+        assert_eq!(input[2]["type"], "additional_tools");
+        assert_eq!(input[2]["tools"][0]["type"], "web_search");
+        assert_eq!(input[3]["type"], "compaction_trigger");
+        assert_eq!(body["tools"], json!([]));
     }
 }

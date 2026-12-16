@@ -1722,17 +1722,19 @@ fn build_ws_response_create_frame(envelope: &CodexKernelEnvelope) -> Result<Stri
         "type".to_owned(),
         Value::String("response.create".to_owned()),
     );
-    if let Some(prev) = envelope
-        .session
-        .previous_response_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        frame.insert(
-            "previous_response_id".to_owned(),
-            Value::String(prev.to_owned()),
-        );
+    if !obj.contains_key("previous_response_id") {
+        if let Some(prev) = envelope
+            .session
+            .previous_response_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            frame.insert(
+                "previous_response_id".to_owned(),
+                Value::String(prev.to_owned()),
+            );
+        }
     }
     for (k, v) in std::mem::take(obj) {
         if k == "stream" {
@@ -1741,6 +1743,54 @@ fn build_ws_response_create_frame(envelope: &CodexKernelEnvelope) -> Result<Stri
         }
         frame.insert(k, v);
     }
+
+    // Project HTTP-only Codex turn/lite headers into `client_metadata` on WS frames
+    // (`codex-proxy-rs::project_websocket_request` & `kin-codex-kernel::project_websocket_client_metadata`).
+    if envelope.options.as_ref().and_then(|o| o.client_features) != Some(false) {
+        let header_non_empty = |name: &str| -> Option<&str> {
+            envelope
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim())
+                .filter(|v| !v.is_empty())
+        };
+        let lite_hdr = header_non_empty("x-openai-internal-codex-responses-lite");
+        let turn_state_hdr = header_non_empty("x-codex-turn-state");
+        let has_cm = frame.get("client_metadata").is_some_and(Value::is_object);
+        if has_cm || lite_hdr.is_some() || turn_state_hdr.is_some() {
+            if !has_cm {
+                frame.insert("client_metadata".to_owned(), Value::Object(Map::new()));
+            }
+            if let Some(Value::Object(cm)) = frame.get_mut("client_metadata") {
+                if let Some(lite) = lite_hdr {
+                    cm.insert(
+                        "ws_request_header_x_openai_internal_codex_responses_lite".to_owned(),
+                        Value::String(lite.to_owned()),
+                    );
+                }
+                if let Some(ts) = turn_state_hdr {
+                    cm.insert(
+                        "x-codex-turn-state".to_owned(),
+                        Value::String(ts.to_owned()),
+                    );
+                } else {
+                    cm.remove("x-codex-turn-state");
+                }
+                if !cm.contains_key("x-codex-ws-stream-request-start-ms") {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    cm.insert(
+                        "x-codex-ws-stream-request-start-ms".to_owned(),
+                        Value::String(now_ms.to_string()),
+                    );
+                }
+            }
+        }
+    }
+
     serde_json::to_string(&Value::Object(frame))
         .map_err(|e| WsClientError::Protocol(format!("encode ws frame: {e}")))
 }
@@ -1833,6 +1883,7 @@ mod tests {
                 client_metadata: None,
                 store: false,
                 stream: true,
+                raw_passthrough: None,
             },
             headers: BTreeMap::from([("session-id".to_owned(), sess.to_owned())]),
             stream: true,
@@ -2254,5 +2305,46 @@ mod tests {
         assert!(cancelled_seen.load(Ordering::Relaxed) >= 1);
 
         srv.abort();
+    }
+
+    #[test]
+    fn ws_response_create_frame_projects_lite_turn_state_and_start_ms_into_client_metadata() {
+        let mut env = sample_envelope("sess-ws-proj");
+        env.headers.insert(
+            "x-openai-internal-codex-responses-lite".to_owned(),
+            "true".to_owned(),
+        );
+        env.headers
+            .insert("x-codex-turn-state".to_owned(), "ts-live".to_owned());
+        env.body.client_metadata = Some(serde_json::json!({
+            "x-codex-installation-id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "x-codex-turn-state": "ts-stale"
+        }));
+
+        let frame_str = build_ws_response_create_frame(&env).unwrap();
+        let frame: Value = serde_json::from_str(&frame_str).unwrap();
+        assert_eq!(frame["type"], "response.create");
+        assert!(frame.get("stream").is_none());
+        let cm = frame["client_metadata"].as_object().unwrap();
+        assert_eq!(
+            cm["ws_request_header_x_openai_internal_codex_responses_lite"],
+            "true"
+        );
+        assert_eq!(cm["x-codex-turn-state"], "ts-live");
+        assert!(
+            cm["x-codex-ws-stream-request-start-ms"]
+                .as_str()
+                .is_some_and(|s| s.parse::<u128>().is_ok())
+        );
+
+        // Removing x-codex-turn-state from headers strips stale turn-state from client_metadata.
+        env.headers.remove("x-codex-turn-state");
+        let frame2: Value =
+            serde_json::from_str(&build_ws_response_create_frame(&env).unwrap()).unwrap();
+        assert!(
+            frame2["client_metadata"]
+                .get("x-codex-turn-state")
+                .is_none()
+        );
     }
 }
