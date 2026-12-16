@@ -101,6 +101,7 @@ const BETA_ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
 const BETA_MID_CONV_CLEAR_AT: &str = "mid-conversation-system-clear-at-2026-08-21";
 const BETA_EFFORT: &str = "effort-2025-11-24";
 const BETA_SERVER_SIDE_FALLBACK: &str = "server-side-fallback-2026-06-01";
+const BETA_SERVER_SIDE_FALLBACK_DEFAULT: &str = "server-side-fallback-2026-07-01";
 const BETA_FALLBACK_CREDIT: &str = "fallback-credit-2026-06-01";
 const BETA_THINKING_BINDING: &str = "thinking-binding-controls-2026-08-01";
 const BETA_THINKING_DISPLAY_UPDATES: &str = "thinking-display-updates-2026-08-18";
@@ -677,24 +678,53 @@ impl CcNativeBuilder {
             active_betas.retain(|b| !b.eq_ignore_ascii_case(BETA_ADVANCED_TOOL_USE));
         }
         let allow_inbound_beta_override = !is_crag_native_channel;
-        // Native CC 2.1.337 compaction parity: omit `extended-cache-ttl-2025-04-11` and emit
-        // `server-side-fallback-2026-06-01,fallback-credit-2026-06-01` right after `effort-2025-11-24`
-        // (or when caller supplies `fallbacks`).
-        let has_inbound_fallbacks = draft
+        // Native CC 2.1.337 compaction & server-side fallback beta parity:
+        // - Compaction omits `extended-cache-ttl-2025-04-11`.
+        // - `fallbacks == "default"` emits `server-side-fallback-2026-07-01`, whereas non-empty
+        //   array `fallbacks` (or `is_compaction_class` without `"default"`) emits
+        //   `server-side-fallback-2026-06-01` (never both).
+        // - `fallback-credit-2026-06-01` is emitted ONLY when `is_compaction_class` OR
+        //   `fallback_credit_token` is present and non-empty.
+        // - Inserted in canonical order right after `effort-2025-11-24`.
+        let fallbacks_val = draft.passthrough().extra_fields.get("fallbacks");
+        let is_default_fallbacks = fallbacks_val
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim() == "default");
+        let has_non_empty_array_fallbacks = fallbacks_val
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let server_side_fallback_beta = if is_default_fallbacks {
+            Some(BETA_SERVER_SIDE_FALLBACK_DEFAULT)
+        } else if is_compaction_class || has_non_empty_array_fallbacks {
+            Some(BETA_SERVER_SIDE_FALLBACK)
+        } else {
+            None
+        };
+        let has_fallback_credit_token = draft
             .passthrough()
             .extra_fields
-            .get("fallbacks")
-            .is_some_and(|v| !v.is_null());
+            .get("fallback_credit_token")
+            .is_some_and(|v| match v {
+                Value::Null => false,
+                Value::String(s) => !s.trim().is_empty(),
+                Value::Array(arr) => !arr.is_empty(),
+                Value::Object(map) => !map.is_empty(),
+                _ => true,
+            });
+        let emit_fallback_credit_beta = is_compaction_class || has_fallback_credit_token;
         if !is_count_tokens && is_compaction_class {
             active_betas.retain(|b| !b.eq_ignore_ascii_case(BETA_EXTENDED_CACHE_TTL));
         }
-        if !is_count_tokens && (is_compaction_class || has_inbound_fallbacks) {
+        if !is_count_tokens && (server_side_fallback_beta.is_some() || emit_fallback_credit_beta) {
             let mut insert_pos = active_betas
                 .iter()
                 .position(|b| b.eq_ignore_ascii_case(BETA_EFFORT))
                 .map(|idx| idx + 1)
                 .unwrap_or(active_betas.len());
-            for fb_beta in [BETA_SERVER_SIDE_FALLBACK, BETA_FALLBACK_CREDIT] {
+            for fb_beta in server_side_fallback_beta
+                .into_iter()
+                .chain(emit_fallback_credit_beta.then_some(BETA_FALLBACK_CREDIT))
+            {
                 if !rejected_betas.contains(fb_beta)
                     && !active_betas.iter().any(|b| b.eq_ignore_ascii_case(fb_beta))
                 {
@@ -13595,6 +13625,178 @@ mod tests {
         let forged_env = forged_out.transport_envelope.as_ref().unwrap();
         assert!(forged_env.get("builtin_task_kind").is_none());
         assert!(forged_env.get("compaction_trigger").is_none());
+    }
+
+    #[test]
+    fn cc_native_fallback_betas_distinguish_default_vs_array_and_gate_credit_beta() {
+        use gateway_proto::wire::{InboundParser, anthropic::AnthropicWireParser};
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "acc-fb");
+        ctx.account_id = "b377e96c-6bea-4480-a13e-b0d8a101927d".into();
+
+        let extract_betas = |out: &crate::OutboundRequest<CcNativeMessagesPayload>| -> Vec<String> {
+            out.headers
+                .get("anthropic-beta")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split(',')
+                .map(ToOwned::to_owned)
+                .collect()
+        };
+
+        // 1. Non-compaction with `fallbacks: "default"` and no `fallback_credit_token`:
+        //    emits ONLY `server-side-fallback-2026-07-01` right after `effort-2025-11-24`.
+        let raw_default = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4096,
+            "stream": true,
+            "fallbacks": "default",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let mut req_default = AnthropicWireParser
+            .parse(&raw_default, &HeaderMap::new())
+            .unwrap();
+        req_default.after_parse();
+        let betas_default = extract_betas(
+            &CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(req_default)), &ctx)
+                .unwrap(),
+        );
+        let effort_idx = betas_default.iter().position(|b| b == BETA_EFFORT).unwrap();
+        assert_eq!(
+            betas_default[effort_idx + 1],
+            BETA_SERVER_SIDE_FALLBACK_DEFAULT
+        );
+        assert!(!betas_default.iter().any(|b| b == BETA_SERVER_SIDE_FALLBACK));
+        assert!(!betas_default.iter().any(|b| b == BETA_FALLBACK_CREDIT));
+
+        // 2. Non-compaction with non-empty array `fallbacks` and no `fallback_credit_token`:
+        //    emits ONLY `server-side-fallback-2026-06-01` right after `effort-2025-11-24`.
+        let raw_arr = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4096,
+            "stream": true,
+            "fallbacks": [{"model": "claude-opus-5"}],
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let mut req_arr = AnthropicWireParser
+            .parse(&raw_arr, &HeaderMap::new())
+            .unwrap();
+        req_arr.after_parse();
+        let betas_arr = extract_betas(
+            &CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(req_arr)), &ctx)
+                .unwrap(),
+        );
+        let effort_idx = betas_arr.iter().position(|b| b == BETA_EFFORT).unwrap();
+        assert_eq!(betas_arr[effort_idx + 1], BETA_SERVER_SIDE_FALLBACK);
+        assert!(
+            !betas_arr
+                .iter()
+                .any(|b| b == BETA_SERVER_SIDE_FALLBACK_DEFAULT)
+        );
+        assert!(!betas_arr.iter().any(|b| b == BETA_FALLBACK_CREDIT));
+
+        // 3. Non-compaction with empty array `fallbacks: []` and empty `fallback_credit_token: ""`:
+        //    emits NO fallback betas.
+        let raw_empty = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4096,
+            "stream": true,
+            "fallbacks": [],
+            "fallback_credit_token": "   ",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let mut req_empty = AnthropicWireParser
+            .parse(&raw_empty, &HeaderMap::new())
+            .unwrap();
+        req_empty.after_parse();
+        let betas_empty = extract_betas(
+            &CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(req_empty)), &ctx)
+                .unwrap(),
+        );
+        assert!(!betas_empty.iter().any(|b| b == BETA_SERVER_SIDE_FALLBACK));
+        assert!(
+            !betas_empty
+                .iter()
+                .any(|b| b == BETA_SERVER_SIDE_FALLBACK_DEFAULT)
+        );
+        assert!(!betas_empty.iter().any(|b| b == BETA_FALLBACK_CREDIT));
+
+        // 4. Non-compaction with `fallbacks: "default"` + non-empty `fallback_credit_token`:
+        //    emits `server-side-fallback-2026-07-01,fallback-credit-2026-06-01` after `effort`.
+        let raw_credit = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4096,
+            "stream": true,
+            "fallbacks": "default",
+            "fallback_credit_token": "fct_live_123",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let mut req_credit = AnthropicWireParser
+            .parse(&raw_credit, &HeaderMap::new())
+            .unwrap();
+        req_credit.after_parse();
+        let betas_credit = extract_betas(
+            &CcNativeBuilder
+                .fill(&AttemptDraft::from_shared(Arc::new(req_credit)), &ctx)
+                .unwrap(),
+        );
+        let effort_idx = betas_credit.iter().position(|b| b == BETA_EFFORT).unwrap();
+        assert_eq!(
+            betas_credit[effort_idx + 1],
+            BETA_SERVER_SIDE_FALLBACK_DEFAULT
+        );
+        assert_eq!(betas_credit[effort_idx + 2], BETA_FALLBACK_CREDIT);
+        assert!(!betas_credit.iter().any(|b| b == BETA_SERVER_SIDE_FALLBACK));
+
+        // 5. Compaction with `fallbacks: "default"` emits `07-01` + `fallback-credit-2026-06-01`
+        //    and NEVER emits `06-01`.
+        let raw_compact_default = serde_json::to_vec(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 4096,
+            "stream": true,
+            "fallbacks": "default",
+            "system": [{"type": "text", "text": "You are a helpful AI assistant tasked with summarizing conversations."}],
+            "messages": [{"role": "user", "content": "compact conversation"}]
+        }))
+        .unwrap();
+        let mut req_compact_default = AnthropicWireParser
+            .parse(&raw_compact_default, &HeaderMap::new())
+            .unwrap();
+        req_compact_default.after_parse();
+        let betas_compact_default = extract_betas(
+            &CcNativeBuilder
+                .fill(
+                    &AttemptDraft::from_shared(Arc::new(req_compact_default)),
+                    &ctx,
+                )
+                .unwrap(),
+        );
+        let effort_idx = betas_compact_default
+            .iter()
+            .position(|b| b == BETA_EFFORT)
+            .unwrap();
+        assert_eq!(
+            betas_compact_default[effort_idx + 1],
+            BETA_SERVER_SIDE_FALLBACK_DEFAULT
+        );
+        assert_eq!(betas_compact_default[effort_idx + 2], BETA_FALLBACK_CREDIT);
+        assert!(
+            !betas_compact_default
+                .iter()
+                .any(|b| b == BETA_SERVER_SIDE_FALLBACK)
+        );
+        assert!(
+            !betas_compact_default
+                .iter()
+                .any(|b| b == BETA_EXTENDED_CACHE_TTL)
+        );
     }
 
     #[test]

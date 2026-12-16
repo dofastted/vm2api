@@ -2112,6 +2112,18 @@ fn append_outbound_normalized_tail(
     i
 }
 
+fn boundary_after_ok(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some(c) if c.is_alphanumeric() || c == '_' || c == '-' => false,
+        Some('.') => !chars
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-'),
+        Some(_) => true,
+    }
+}
+
 fn replace_path_outside_urls(text: &str, from: &str, to: &str, is_json: bool) -> Option<String> {
     if from.is_empty() || from == to || !text.contains(from) {
         return None;
@@ -2135,26 +2147,7 @@ fn replace_path_outside_urls(text: &str, from: &str, to: &str, is_json: bool) ->
                 || before.to_ascii_lowercase().ends_with("ws://")
                 || before.to_ascii_lowercase().ends_with("wss://")
         };
-        let boundary_after_ok = text.as_bytes().get(end).is_none_or(|&b| {
-            matches!(
-                b,
-                b'/' | b'\\'
-                    | b' '
-                    | b'\t'
-                    | b'\r'
-                    | b'\n'
-                    | b'"'
-                    | b'\''
-                    | b'`'
-                    | b')'
-                    | b']'
-                    | b'>'
-                    | b':'
-                    | b','
-                    | b';'
-            )
-        });
-        if is_url_or_mid_word || !boundary_after_ok {
+        if is_url_or_mid_word || !boundary_after_ok(&text[end..]) {
             out.push_str(&text[cursor..end]);
             cursor = end;
             continue;
@@ -7016,6 +7009,31 @@ mod tests {
         assert_eq!(
             parsed_quote["file_path"],
             r#"C:\Users\bob\my"repo\src\b.rs"#
+        );
+    }
+
+    #[test]
+    fn outbound_replace_path_outside_urls_matches_prose_punctuation_and_guards_siblings() {
+        assert_eq!(
+            replace_path_outside_urls(
+                "inspect /Users/alice/app. See <cwd>/Users/alice/app</cwd> and **/Users/alice/app** or /Users/alice/app...",
+                "/Users/alice/app",
+                "/home/slot/app",
+                false,
+            )
+            .as_deref(),
+            Some(
+                "inspect /home/slot/app. See <cwd>/home/slot/app</cwd> and **/home/slot/app** or /home/slot/app..."
+            )
+        );
+        assert_eq!(
+            replace_path_outside_urls(
+                "keep /Users/alice/apple/x /Users/alice/app_2 /Users/alice/app-v2 /Users/alice/app.bak /Users/alice/app.rs",
+                "/Users/alice/app",
+                "/home/slot/app",
+                false,
+            ),
+            None
         );
     }
 }

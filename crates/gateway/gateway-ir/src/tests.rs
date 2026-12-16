@@ -1321,4 +1321,45 @@ fn restore_virtual_paths_enforces_token_boundaries_without_corrupting_sibling_pr
         id_map.restore_virtual_paths_in_text("prefix_/home/slot/app/src/main.rs"),
         "prefix_/home/slot/app/src/main.rs"
     );
+
+    // Prose punctuation & markup delimiters restore cleanly, while segment continuations stay guarded.
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(
+            "Updated /home/slot/app. See /home/slot/app.\nAlso /home/slot/app... <cwd>/home/slot/app</cwd> **/home/slot/app** |/home/slot/app| /home/slot/app?q=1 /home/slot/app! /home/slot/app&a /home/slot/app#h /home/slot/app=1"
+        ),
+        "Updated /Users/alice/app. See /Users/alice/app.\nAlso /Users/alice/app... <cwd>/Users/alice/app</cwd> **/Users/alice/app** |/Users/alice/app| /Users/alice/app?q=1 /Users/alice/app! /Users/alice/app&a /Users/alice/app#h /Users/alice/app=1"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(
+            "/home/slot/app_2/x /home/slot/app-v2/x /home/slot/app.bak /home/slot/app.rs"
+        ),
+        "/home/slot/app_2/x /home/slot/app-v2/x /home/slot/app.bak /home/slot/app.rs"
+    );
+
+    // Shorter-key fallback: when `/home/slot/app` fails trailing boundary on `/home/slot/apple/x`,
+    // fall back to shorter registered prefix `/home/slot` -> `/Users/alice`.
+    let mut nested = AttemptIdMap::new();
+    nested.record_path_mapping("/Users/alice/my-app", "/home/slot/app");
+    nested.record_path_mapping("/Users/alice", "/home/slot");
+    assert_eq!(
+        nested.restore_virtual_paths_in_text(
+            "/home/slot/apple/x /home/slot/app_2/x /home/slot/app-v2/x /home/slot/app.bak /home/slot/app/src/main.rs /home/slot/app."
+        ),
+        "/Users/alice/apple/x /Users/alice/app_2/x /Users/alice/app-v2/x /Users/alice/app.bak /Users/alice/my-app/src/main.rs /Users/alice/my-app."
+    );
+    assert!(nested.is_incomplete_virtual_path_prefix("/home/slot/app"));
+    assert!(nested.is_incomplete_virtual_path_prefix("/home/slot/ap"));
+    assert!(nested.is_incomplete_virtual_path_prefix("/home/slot/app."));
+    assert!(!nested.is_incomplete_virtual_path_prefix("/home/slot/app/"));
+
+    // Cross-OS prose punctuation + shorter-key fallback (Linux slot -> Win32 caller).
+    let mut win_map = AttemptIdMap::new();
+    win_map.record_path_mapping(r"C:\Users\bob\win-repo", "/home/kvmdev/work/win-repo");
+    win_map.record_path_mapping(r"C:\Users\bob", "/home/kvmdev/work");
+    assert_eq!(
+        win_map.restore_virtual_paths_in_text(
+            "updated /home/kvmdev/work/win-repo. Also /home/kvmdev/work/win-repo-2/src/lib.rs"
+        ),
+        r"updated C:\Users\bob\win-repo. Also C:\Users\bob\win-repo-2\src\lib.rs"
+    );
 }

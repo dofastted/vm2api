@@ -399,11 +399,12 @@ fn resolve_unified_scheduler_identity(
     // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
     // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
     let is_explicit_cache = resolved.session_id_source.as_deref() == Some("explicit_cache");
-    let has_auxiliary_class_header = ctx
-        .headers
-        .get("x-claude-code-request-class")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("auxiliary"));
+    let has_auxiliary_class_header = facts.client_origin.is_verified_official_cc()
+        && ctx
+            .headers
+            .get("x-claude-code-request-class")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auxiliary"));
     let is_builtin_auxiliary_task = matches!(
         gateway_proto::wire::anthropic::classify_anthropic_builtin_task_kind(
             inbound_body_json,
@@ -14440,6 +14441,16 @@ impl FailoverRunner {
                 let uds_slot_switched = env_bool("slot_switched").unwrap_or(slot_ctx.slot_switched);
                 let uds_is_tool_continuation = env_bool("is_tool_continuation").unwrap_or(false);
                 let uds_builtin_task_kind = env_str("builtin_task_kind");
+                let uds_compaction_trigger = if uds_builtin_task_kind.as_deref() == Some("compact")
+                {
+                    env_str("compaction_trigger")
+                        .and_then(|s| {
+                            gateway_proto::wire::anthropic::normalize_compaction_trigger(&s)
+                        })
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
                 let req = CragDispatchRequest {
                     request_id: ctx.request_id.clone(),
                     gateway_request_id: Some(ctx.request_id.clone()),
@@ -14467,6 +14478,7 @@ impl FailoverRunner {
                     slot_switched: Some(uds_slot_switched),
                     is_tool_continuation: Some(uds_is_tool_continuation),
                     builtin_task_kind: uds_builtin_task_kind,
+                    compaction_trigger: uds_compaction_trigger,
                     now_sec: Some((self.engine().now_ms() / 1000) as i64),
                 };
                 *hop_request_id = correlation_id(&req.request_id);
@@ -21399,6 +21411,28 @@ mod tests {
             hdr_aux_res.effective_pre_session_id.as_deref(),
             Some(main_sid)
         );
+
+        // 4b. Anti-spoofing (N3): an unverified `ThirdParty` caller sending
+        //     `x-claude-code-request-class: auxiliary` on a main prompt MUST NOT bypass
+        //     `SessionGate` FIFO serialization (`is_ephemeral_probe == false`).
+        let mut third_party_facts =
+            gateway_ir::RoutingFacts::new(WireProtocol::Anthropic, "claude-opus-4-6", false);
+        third_party_facts.session_key = Some(main_sid.to_owned());
+        third_party_facts.client_origin = ClientOrigin::ThirdParty;
+        let third_party_spoof_res = resolve_unified_scheduler_identity(
+            &hdr_aux_ctx,
+            &third_party_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &main_body,
+            None,
+            false,
+        );
+        assert!(
+            !third_party_spoof_res.is_ephemeral_probe,
+            "ThirdParty caller spoofing x-claude-code-request-class: auxiliary on a main turn must stay serialized"
+        );
+        assert!(third_party_spoof_res.has_stable_session);
 
         let title_body = json!({
             "model": "claude-haiku-4-5",
@@ -30809,6 +30843,7 @@ mod tests {
             let env: Value = serde_json::from_slice(&log[1].1).unwrap();
             assert!(env["body"].get("system").is_none());
             assert_eq!(env["builtin_task_kind"], "compact");
+            assert_eq!(env["compaction_trigger"], "true");
             assert_eq!(env["prompt_spec"]["builtin_task_kind"], "compact");
             let msg0 = serde_json::to_string(&env["body"]["messages"][0]).unwrap();
             assert!(!msg0.contains("tasked with summarizing conversations"));
