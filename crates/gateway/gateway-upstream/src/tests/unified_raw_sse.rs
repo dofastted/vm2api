@@ -571,3 +571,87 @@ async fn raw_sse_many_non_ping_pre_commit_frames_no_channel_deadlock() {
     assert_eq!(logs.usage.lock().unwrap().len(), 1);
     server.abort();
 }
+
+#[tokio::test]
+async fn verified_quota_read_survives_short_followup_in_critical_band() {
+    use serde_json::json;
+    let engine = sample_engine_with_claude_vm();
+    let mut config = engine.config_snapshot().raw.clone();
+    config.config_version = 2;
+    config.anthropic_quota = Some(Default::default());
+    config.nodes[0].account_session_key = Some("acct-vm1".into());
+    config.pools[0].queue_wait_ms = 0;
+    assert!(
+        engine
+            .sync_config(scheduler_proto::ConfigSyncRequest {
+                config_version: 2,
+                config_snapshot: config,
+            })
+            .applied
+    );
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (url, server) = spawn_mock_http_endpoint(
+        StatusCode::OK, vec![("content-type", "text/event-stream")],
+        vec![b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_quota\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":20,\"cache_read_input_tokens\":120000,\"output_tokens\":0}}}\n\n", MESSAGE_END],
+        Arc::clone(&hits),
+    ).await;
+    let runner = count_tokens_runner(
+        &engine,
+        url.trim_start_matches("http://").parse().unwrap(),
+        None,
+        Arc::new(MockLogSink::default()),
+    );
+    let mut body = json!({"model":"claude-sonnet-4-6","max_tokens":64,"stream":true,
+        "messages":[{"role":"user","content":"a".repeat(360_000)},
+            {"role":"assistant","content":"ok"},{"role":"user","content":"continue"}]});
+    let request = |id: &str, body: &serde_json::Value| {
+        let mut ctx = raw_request(id);
+        ctx.headers.insert(
+            "x-session-id",
+            HeaderValue::from_static("22222222-3333-4444-8555-666666666666"),
+        );
+        ctx.raw_body = Bytes::from(serde_json::to_vec(body).unwrap());
+        ctx
+    };
+    let result = runner
+        .execute_unified(request("warm", &body))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Stream(mut stream) = result else {
+        panic!("{result:?}");
+    };
+    while stream.body_rx.recv().await.is_some() {}
+    engine.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: "claude_vm:vm1".into(),
+            quota_util_5h_pct: Some(82.0),
+            ..Default::default()
+        }],
+    });
+    body["stream"] = json!(false);
+    body["messages"].as_array_mut().unwrap().extend([
+        json!({"role":"assistant","content":"ok"}),
+        json!({"role":"user","content":[{"type":"text","text":"继续","cache_control":{"type":"ephemeral"}}]})
+    ]);
+    let outcome = runner
+        .execute_unified(request("follow", &body))
+        .await
+        .unwrap();
+    assert!(
+        matches!(&outcome, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
+        "{outcome:?}"
+    );
+    body["messages"][0]["content"] = json!("b".repeat(360_000));
+    let err = runner
+        .execute_unified(request("changed", &body))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, GatewayError::Schedule(scheduler_proto::ScheduleError::PoolExhausted {explain,..})
+        if explain.excluded.iter().any(|n| n.detail == "quota_guard_request_too_large")),
+        "{err:?}"
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    server.abort();
+}

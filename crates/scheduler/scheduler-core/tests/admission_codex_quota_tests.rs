@@ -2920,3 +2920,96 @@ fn pending_retry_keeps_its_reservation_if_the_first_attempt_rolls_back() {
     ledger.rollback(&key, &"retry".into());
     assert!(ledger.try_reserve(&key, 1, 0, &"other".into(), &"b".into(), false, "UTC", 1000));
 }
+
+#[test]
+fn verified_claude_read_is_local_to_the_continuing_account() {
+    use scheduler_core::admission::filter_members_for;
+    use scheduler_proto::{AnthropicQuotaPolicy, VerifiedQuotaRead};
+
+    let mut node = claude_node("home");
+    node.account_session_key = Some("account-a".into());
+    let mut peer = claude_node("other");
+    peer.account_session_key = Some("account-b".into());
+    let mut pool = pool_with(node.clone());
+    pool.members.push(pool_with(peer.clone()).members.remove(0));
+    let snap = IndexedSnapshot::from_config(ConfigSnapshot {
+        config_version: 1,
+        anthropic_quota: Some(AnthropicQuotaPolicy::default()),
+        pools: vec![pool.clone()],
+        nodes: vec![node.clone(), peer.clone()],
+        ..Default::default()
+    });
+    let nodes = DashMap::new();
+    for n in [&node, &peer] {
+        seed_node(
+            &nodes,
+            &n.node_key,
+            NodeTelemetryUpdate {
+                node_key: n.node_key.clone(),
+                quota_util_5h_pct: Some(82.0),
+                ..Default::default()
+            },
+        );
+    }
+    let mut req = make_req("claude-sonnet-4-6", ModelFamily::Claude);
+    req.is_large_cold = true;
+    req.estimated_uncached_tokens = Some(120_018);
+    req.continuing_node_keys.push(peer.node_key.clone());
+    let admitted = |req: &AcquireRequest, now, home: bool| {
+        filter_members_for(
+            &snap,
+            &pool,
+            req,
+            &nodes,
+            now,
+            home.then_some(&node.node_key),
+            None,
+        )
+        .0
+        .into_iter()
+        .map(|n| n.node_key)
+        .collect::<Vec<_>>()
+    };
+    assert!(admitted(&req, 5000, true).is_empty());
+    let read = VerifiedQuotaRead {
+        node_key: node.node_key.clone(),
+        account_id: "account-a".into(),
+        expires_at_ms: 6000,
+        uncached_tokens: 23,
+    };
+    req.verified_quota_read = Some(read.clone());
+    assert_eq!(admitted(&req, 5000, true), vec![node.node_key.clone()]);
+    assert!(admitted(&req, 6000, true).is_empty());
+    assert!(admitted(&req, 5000, false).is_empty());
+    for invalid in [
+        VerifiedQuotaRead {
+            account_id: "account-b".into(),
+            ..read.clone()
+        },
+        VerifiedQuotaRead {
+            uncached_tokens: 100_000,
+            ..read.clone()
+        },
+        VerifiedQuotaRead {
+            node_key: peer.node_key.clone(),
+            ..read.clone()
+        },
+    ] {
+        req.verified_quota_read = Some(invalid);
+        assert!(admitted(&req, 5000, true).is_empty());
+    }
+    req.verified_quota_read = Some(read);
+    req.origin_pool_id = "other-pool".into();
+    assert!(admitted(&req, 5000, true).is_empty());
+    req.origin_pool_id = pool.id.clone();
+    seed_node(
+        &nodes,
+        &node.node_key,
+        NodeTelemetryUpdate {
+            node_key: node.node_key.clone(),
+            quota_util_5h_pct: Some(99.0),
+            ..Default::default()
+        },
+    );
+    assert!(admitted(&req, 5000, true).is_empty());
+}

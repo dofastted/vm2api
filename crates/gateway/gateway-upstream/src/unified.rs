@@ -22,6 +22,7 @@
 //!    on truncated streams) or `FlatResultCollector` + `ClientResponseRenderer` + `write_error_as`.
 
 mod codex_overload;
+pub(crate) mod quota_reads;
 use codex_overload::{CodexOverload, CodexReceipt};
 
 use crate::api_direct::{SelectedSubKey, is_api_content_policy_error_text, resolve_upstream_pool};
@@ -8022,6 +8023,35 @@ impl FailoverRunner {
         let anthropic_prompt_risk = (model_family == ModelFamily::Claude
             && !is_anthropic_count_tokens)
             .then(|| estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw));
+        let quota_turn = anthropic_prompt_risk.and_then(|risk| {
+            if ctx.endpoint_kind != InboundEndpointKind::AnthropicMessages
+                || !has_stable_scheduler_session
+                || is_ephemeral_probe
+                || panel_diagnostics
+                || ctx.api_key.id.is_empty()
+                || session_id.is_empty()
+                || risk.threshold == 0
+                || risk.full < risk.threshold
+                || routing_snap.raw.pointer("/quota/guard_large_cold") == Some(&Value::Bool(false))
+            {
+                return None;
+            }
+            quota_reads::QuotaTurn::prepare(
+                &self.quota_reads,
+                &(
+                    &ctx.api_key.owner_id,
+                    &ctx.api_key.id,
+                    &origin_pool_id,
+                    routing_snap.version,
+                    self.engine().config_snapshot().config_version(),
+                    &session_id,
+                    &facts.requested_model,
+                ),
+                inbound_body_json,
+                risk.threshold,
+                self.engine().now_ms(),
+            )
+        });
         let gemini_quota_group = if model_family == ModelFamily::Gemini {
             quota_group_for_model(facts.requested_model.as_str())
         } else {
@@ -8270,6 +8300,7 @@ impl FailoverRunner {
                 quota_group: gemini_quota_group.clone(),
                 is_large_cold: anthropic_is_large_cold,
                 estimated_uncached_tokens: anthropic_uncached_tokens,
+                verified_quota_read: quota_turn.as_ref().and_then(|turn| turn.read.clone()),
                 is_tool_continuation: has_trailing_tool_results || has_previous_response_id,
                 // Matches `isFableModel` in `src/lib/pool/upstream-error-policy.mjs:208` (`cc_native.rs:939`):
                 // never misclassify `claude-opus-*` as Max-only Fable!
@@ -9877,6 +9908,25 @@ impl FailoverRunner {
                             }
                         }
                     };
+                let pending_read = quota_turn
+                    .as_ref()
+                    .filter(|_| {
+                        node.node_type == NodeType::ClaudeVm
+                            && acquired.resolved_pool_id == origin_pool_id
+                            && !is_official_aux
+                            && vm_rec
+                                .as_ref()
+                                .and_then(|v| v.account_id.as_ref())
+                                .is_some_and(|id| !id.is_empty() && id == slot_ctx.account_id)
+                    })
+                    .map(|turn| {
+                        turn.dispatch(
+                            &self.quota_reads,
+                            &node.node_key,
+                            &slot_ctx.account_id,
+                            hop_started_ms,
+                        )
+                    });
                 let upstream_model = attempt_meta.upstream_model;
                 let attempt_outbound_session_id = attempt_meta.outbound_session_id;
                 diagnostics.observe_headers(&up_headers);
@@ -11032,6 +11082,9 @@ impl FailoverRunner {
 
                         match native_res {
                             Ok(mut native) => {
+                                if let Some(read) = pending_read {
+                                    read.finish(native.usage);
+                                }
                                 if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
                                     self.sanitizer_prefix_cache()
                                         .lock()
@@ -11347,6 +11400,9 @@ impl FailoverRunner {
 
                     match collected_res {
                         Ok((mut collected, up_service_tier, extra_billing)) => {
+                            if let Some(read) = pending_read {
+                                read.finish(collected.usage);
+                            }
                             if let Some((ch, mut commit)) = pending_sanitizer_commit.take() {
                                 self.sanitizer_prefix_cache()
                                     .lock()
@@ -12664,6 +12720,12 @@ impl FailoverRunner {
                                 raw_stop_details_category = out.stop_details_category.clone();
                                 stream_err_class = out.error_class;
                             }
+                            if !truncated
+                                && stream_err_class.is_none()
+                                && let Some(read) = pending_read
+                            {
+                                read.finish(usage);
+                            }
                             if let Some(ref hide_cfg) = raw_persona_hide {
                                 apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
                             }
@@ -13612,6 +13674,12 @@ impl FailoverRunner {
                             }
                         }
 
+                        if !truncated
+                            && !saw_error_event
+                            && let Some(read) = pending_read
+                        {
+                            read.finish(mask_state.raw_usage);
+                        }
                         let mut billed_usage = mask_state.into_billed_usage();
                         if limiter_triggered && usage.output_tokens.is_some() {
                             billed_usage.output_tokens = usage.output_tokens;

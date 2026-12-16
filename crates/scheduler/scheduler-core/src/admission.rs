@@ -714,6 +714,7 @@ fn evaluate_daily_gate(
 #[allow(clippy::too_many_arguments)]
 fn evaluate_anthropic_gates(
     policy: &AnthropicQuotaPolicy,
+    pool: &PoolConfig,
     node: &BackendNodeConfig,
     st: Option<&NodeMutable>,
     metrics: &NodeMetricsSnapshot,
@@ -904,7 +905,18 @@ fn evaluate_anthropic_gates(
                 || req
                     .estimated_uncached_tokens
                     .is_some_and(|t| threshold > 0 && t >= threshold);
-            if too_large {
+            // Keep the full estimate for fallback pools, stand-ins and replaced accounts.
+            // Recheck expiry here because admission may run again after a queue wait.
+            let verified_warm = continuing_own_session
+                && pool.id == req.origin_pool_id
+                && req.verified_quota_read.as_ref().is_some_and(|read| {
+                    read.node_key == node.node_key
+                        && !read.account_id.is_empty()
+                        && node.account_session_key.as_ref() == Some(&read.account_id)
+                        && now_ms < read.expires_at_ms
+                        && read.uncached_tokens < threshold
+                });
+            if too_large && !verified_warm {
                 out.push_restrict(RestrictReason::QuotaGateReached);
                 out.restricted_band = out.restricted_band.max(2);
                 out.dispatchable_now = false;
@@ -1386,6 +1398,7 @@ pub fn classify_node_with_state(
             if let Some(policy) = snap.raw.anthropic_quota.as_ref() {
                 evaluate_anthropic_gates(
                     policy,
+                    pool,
                     node,
                     st_opt,
                     &metrics,
