@@ -218,6 +218,12 @@ pub trait ExitPort: Send + Sync {
         let _ = (vm_id, proxy_id);
         Err(ControlError::Pool("proxy_bind_failed".into()))
     }
+    /// The pool row of an exit (`proxyPool.snapshot().proxies.find(p => p.id === id)`): its
+    /// `geo` / `geo_*` / `exit_ip` columns, which `vm.proxy` does not carry.
+    fn proxy_row(&self, proxy_id: &str) -> Option<JsObject> {
+        let _ = proxy_id;
+        None
+    }
 }
 
 /// PG `vms` mirror (write-through after every record write, delete on removal).

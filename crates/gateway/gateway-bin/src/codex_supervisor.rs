@@ -1348,6 +1348,33 @@ impl CodexKernelSupervisor {
         }
     }
 
+    /// A package import's Codex credential (`writeCodexPackageCredential`): in shared mode the
+    /// kernel commits it (`push_shared_credential`) → `Ok(true)`. `Ok(false)` only where Node
+    /// falls back to the per-slot file (per-slot mode, or `upsertSharedCodexAccount` →
+    /// `bin_missing` / `abi2_unsupported`: no executable binary, or one without shared ABI 2 —
+    /// the same gate as [`Self::ensure_codex_kernel`]); the caller then writes the file itself.
+    /// Every other failure (kernel down, upsert or `CredentialPut` refused) is returned and
+    /// nothing is written: a shared kernel may own the file.
+    pub async fn import_package_credential(
+        &self,
+        vm: &Value,
+        routing: &Value,
+        account: &Map<String, Value>,
+    ) -> Result<bool, CodexKernelOpError> {
+        if self.mode() != CodexKernelMode::Shared {
+            return Ok(false);
+        }
+        if !self.kernel_supports_shared_abi2().await {
+            tracing::warn!(
+                "codex kernel binary missing or without shared ABI 2; package import writes codex-credentials.json directly"
+            );
+            return Ok(false);
+        }
+        self.push_shared_credential(vm, routing, account)
+            .await
+            .map(|_| true)
+    }
+
     /// Import or replace `vm`'s credential through the shared daemon, the single writer of
     /// `codex-credentials.json` (`PUT /internal/v1/accounts/{ref}/credential`, 0.5.9
     /// `CredentialPut { env_generation, credential, expected_credential_generation }`).
@@ -3941,6 +3968,79 @@ finally:
         .unwrap()
     }
 
+    /// Package import (`writeCodexPackageCredential`): shared mode hands the credential to the
+    /// kernel, which writes the file; per-slot mode leaves the write to the commit.
+    #[tokio::test]
+    async fn package_import_credential_goes_through_the_shared_kernel() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+        let root_guard = short_test_root("pkg");
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+        let routing = json!({});
+        let vm = json!({"id": "vm-pkg-01", "enabled": true, "proxy": {"url": "socks5h://127.0.0.1:1080"}});
+
+        let mut per_slot = CodexKernelSupervisor::new(root.clone());
+        per_slot.mode = CodexKernelMode::PerSlot;
+        assert!(
+            !per_slot
+                .import_package_credential(&vm, &routing, &test_credential("at-pkg"))
+                .await
+                .unwrap(),
+            "per-slot mode: the commit writes the file"
+        );
+        let cred_path = per_slot.per_slot_paths("vm-pkg-01").cred_path;
+        assert!(!cred_path.exists(), "per-slot mode does not touch the file");
+
+        // Shared mode without a kernel binary (`bin_missing`): Node's per-slot fallback.
+        let mut no_bin = CodexKernelSupervisor::new(root.clone());
+        no_bin.mode = CodexKernelMode::Shared;
+        no_bin.bin_override = Some(root.join("missing").join(CODEX_KERNEL_BIN));
+        assert!(
+            !no_bin
+                .import_package_credential(&vm, &routing, &test_credential("at-pkg"))
+                .await
+                .unwrap(),
+            "bin_missing: the commit writes the file"
+        );
+
+        let mut supervisor = CodexKernelSupervisor::new(root.clone());
+        supervisor.mode = CodexKernelMode::Shared;
+        supervisor.bin_override = Some(bin.clone());
+        assert!(
+            supervisor
+                .import_package_credential(&vm, &routing, &test_credential("at-pkg"))
+                .await
+                .expect("shared import"),
+            "shared mode: the kernel committed the credential"
+        );
+        let doc: Value = serde_json::from_str(&fs::read_to_string(&cred_path).unwrap()).unwrap();
+        assert_eq!(doc["kin_credential_generation"], json!(1));
+        assert_eq!(doc["accounts"][0]["access_token"], json!("at-pkg"));
+
+        // A credential the kernel refuses is an error, never a silent direct write.
+        let mut bad = test_credential("x");
+        bad.remove("access_token");
+        let err = supervisor
+            .import_package_credential(&vm, &routing, &bad)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        supervisor.stop_shared_codex_kernel().await;
+
+        // An ABI 2 binary whose shared kernel cannot be brought up is not Node's per-slot
+        // fallback (only `bin_missing` / `abi2_unsupported` are): an error, no direct write.
+        supervisor.shutting_down.store(true, Ordering::Relaxed);
+        let other = json!({"id": "vm-pkg-02", "enabled": true, "proxy": {"url": "socks5h://127.0.0.1:1080"}});
+        let err = supervisor
+            .import_package_credential(&other, &routing, &test_credential("at-down"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "codex_kernel_unavailable");
+        assert!(!supervisor.per_slot_paths("vm-pkg-02").cred_path.exists());
+    }
+
     /// The shared-mode account protocol against the 0.5.9 contract: unknown account is registered
     /// before the credential import, `CredentialPut` carries the CAS generation from health, the
     /// refresh carries `OperationRequest.env_generation`, and DELETE → re-PUT of the same ref
@@ -4305,6 +4405,27 @@ finally:
         assert_eq!(
             cred_doc["accounts"][0]["refresh_token"],
             json!("rt-rotated-1")
+        );
+        // The gateway reads the refreshed access token back from this file (single writer):
+        // it must be the new token whose JWT `exp` is the ack's `expires_at`.
+        let access = cred_doc["accounts"][0]["access_token"].as_str().unwrap();
+        let claims: Value = {
+            use base64::Engine as _;
+            let payload = access
+                .split('.')
+                .nth(1)
+                .expect("refreshed access token is a JWT");
+            serde_json::from_slice(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .decode(payload)
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            claims.get("exp").and_then(Value::as_u64).map(|s| s * 1000),
+            refreshed.expires_at,
+            "read-back access token is not the refreshed one"
         );
         eprintln!(
             "[e2e] refresh_shared_account ok credential_generation={} expires_at={:?}",

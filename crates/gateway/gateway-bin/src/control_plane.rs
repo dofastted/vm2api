@@ -1123,7 +1123,7 @@ impl ControlPlaneRuntime {
     }
 }
 
-fn collect_local_codex_vms(vm_store: &VmStore) -> Vec<Value> {
+pub(crate) fn collect_local_codex_vms(vm_store: &VmStore) -> Vec<Value> {
     scan_vm_records(&vm_store.vms_dir())
         .0
         .into_iter()

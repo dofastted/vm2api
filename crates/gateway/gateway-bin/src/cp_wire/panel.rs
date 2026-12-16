@@ -341,6 +341,37 @@ impl SlotDetailKernel {
     }
 }
 
+/// `readSanitizedCodexComputerProfile(projectRoot, vm)` of every Codex record (panel-api.mjs:308).
+fn codex_computer_profiles(
+    project_root: &std::path::Path,
+    records: &[Value],
+) -> std::collections::HashMap<String, Value> {
+    let mut out = std::collections::HashMap::new();
+    for vm in records {
+        let Some(id) = vm.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !vm2_schedcfg::codex::is_codex_vm(vm) || !vm2_slot::vm_file::is_valid_vm_id(id) {
+            continue;
+        }
+        let dir = project_root.join("data").join("computers").join(id);
+        let Some(profile) =
+            vm2_slot::identity::unified::read_computer_profile(&dir.to_string_lossy())
+        else {
+            continue;
+        };
+        if let Some(p) = vm2_slot::identity::unified::sanitize_computer_profile_for_api(
+            &JsValue::Object(profile),
+        ) {
+            out.insert(
+                id.to_owned(),
+                vm2_slot::json_bridge::to_serde(&JsValue::Object(p)),
+            );
+        }
+    }
+    out
+}
+
 impl FileSlotData {
     async fn inputs_with(
         &self,
@@ -377,6 +408,7 @@ impl FileSlotData {
         if let Some(live) = &self.live {
             live.fill_with(records, &mut inputs, live_cache_ms).await;
         }
+        inputs.codex_computer_profiles = codex_computer_profiles(&self.project_root, records);
         inputs.ipv6_enabled =
             vm2_panel::handlers::slots::view::ipv6_enabled_of(inputs.proxy_pool.as_ref());
         let t_billing = std::time::Instant::now();

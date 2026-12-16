@@ -985,80 +985,80 @@ impl SlotLifecycle {
                     &format!("初始化 Codex 槽位运行目录失败: {e}"),
                 ));
             }
-            let identity_profile =
-                match self
-                    .deps
-                    .identity
-                    .ensure_codex_identity(id, &vm, spec.explicit_geo.as_ref())
-                {
-                    Ok(Some(profile)) => Some(profile),
-                    Ok(None) => {
-                        let proxy_geo = vm.get("proxy").and_then(|p| p.get("geo")).cloned();
-                        let bound_ip = vm
-                            .get("proxy")
-                            .and_then(|p| {
-                                p.get("exit_ip")
-                                    .or_else(|| p.get("ip"))
-                                    .or_else(|| p.get("geo").and_then(|g| g.get("ip")))
-                                    .or_else(|| p.get("host"))
-                            })
+            // `resolveProxyGeoAndIp(proxyPool, allocated?.id || pickedProxyId, preboundProxy)`
+            // (panel-routes.mjs:9512): the bound exit's pool row has the geo and exit IP the
+            // identity's network section is drawn from; `vm.proxy` has neither.
+            let row = crate::exit::bound_proxy_id(&JsValue::Object(vm.clone()))
+                .and_then(|pid| self.deps.exit.proxy_row(&pid));
+            let (proxy_geo, proxy_ip) =
+                crate::exit::resolve_proxy_geo_and_ip(row.as_ref(), vm.get("proxy"));
+            let identity_profile = match self.deps.identity.ensure_codex_identity(
+                id,
+                &vm,
+                spec.explicit_geo.as_ref(),
+                proxy_geo.as_ref(),
+                proxy_ip.as_deref(),
+            ) {
+                Ok(Some(profile)) => Some(profile),
+                Ok(None) => {
+                    let bound_ip = proxy_ip
+                        .as_deref()
+                        .map(|s| js_trim(s).to_string())
+                        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
+                    let explicit_geo = spec.explicit_geo.clone().or_else(|| {
+                        vm.get("timezone")
                             .and_then(JsValue::as_str)
-                            .map(|s| js_trim(s).to_string())
-                            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
-                        let explicit_geo = spec.explicit_geo.clone().or_else(|| {
-                            vm.get("timezone")
-                                .and_then(JsValue::as_str)
-                                .filter(|s| !s.is_empty())
-                                .map(|z| {
-                                    let mut g = JsObject::new();
-                                    g.set("timezone", z);
-                                    if let Some(loc) = vm.get("locale").filter(|v| v.truthy()) {
-                                        g.set("locale", loc.clone());
-                                    }
-                                    JsValue::Object(g)
-                                })
-                        });
-                        match crate::identity::native::init_host_codex_computer_identity(
-                            &self.deps.project_root,
-                            id,
-                            bound_ip.as_deref(),
-                            proxy_geo.as_ref(),
-                            explicit_geo.as_ref(),
-                            1.0,
-                            &self.iso_now(),
-                        ) {
-                            Ok(ident) => ident.get("profile").and_then(JsValue::as_object).cloned(),
-                            Err(e) => {
-                                let comp_dir = crate::jscompat_local::path::join(&[
-                                    &self.deps.project_root,
-                                    "data",
-                                    "computers",
-                                    id,
-                                ]);
-                                let _ = std::fs::remove_dir_all(&comp_dir);
-                                self.deps.exit.release_create(id);
-                                let _ = std::fs::remove_file(self.deps.store.record_path(id));
-                                return Err(StepError::new(
-                                    400,
-                                    e.code.as_deref().unwrap_or("computer_create_failed"),
-                                    &e.message,
-                                ));
-                            }
+                            .filter(|s| !s.is_empty())
+                            .map(|z| {
+                                let mut g = JsObject::new();
+                                g.set("timezone", z);
+                                if let Some(loc) = vm.get("locale").filter(|v| v.truthy()) {
+                                    g.set("locale", loc.clone());
+                                }
+                                JsValue::Object(g)
+                            })
+                    });
+                    match crate::identity::native::init_host_codex_computer_identity(
+                        &self.deps.project_root,
+                        id,
+                        bound_ip.as_deref(),
+                        proxy_geo.as_ref(),
+                        explicit_geo.as_ref(),
+                        1.0,
+                        &self.iso_now(),
+                    ) {
+                        Ok(ident) => ident.get("profile").and_then(JsValue::as_object).cloned(),
+                        Err(e) => {
+                            let comp_dir = crate::jscompat_local::path::join(&[
+                                &self.deps.project_root,
+                                "data",
+                                "computers",
+                                id,
+                            ]);
+                            let _ = std::fs::remove_dir_all(&comp_dir);
+                            self.deps.exit.release_create(id);
+                            let _ = std::fs::remove_file(self.deps.store.record_path(id));
+                            return Err(StepError::new(
+                                400,
+                                e.code.as_deref().unwrap_or("computer_create_failed"),
+                                &e.message,
+                            ));
                         }
                     }
-                    Err(e) => {
-                        let comp_dir = crate::jscompat_local::path::join(&[
-                            &self.deps.project_root,
-                            "data",
-                            "computers",
-                            id,
-                        ]);
-                        let _ = std::fs::remove_dir_all(&comp_dir);
-                        self.deps.exit.release_create(id);
-                        let _ = std::fs::remove_file(self.deps.store.record_path(id));
-                        return Err(e);
-                    }
-                };
+                }
+                Err(e) => {
+                    let comp_dir = crate::jscompat_local::path::join(&[
+                        &self.deps.project_root,
+                        "data",
+                        "computers",
+                        id,
+                    ]);
+                    let _ = std::fs::remove_dir_all(&comp_dir);
+                    self.deps.exit.release_create(id);
+                    let _ = std::fs::remove_file(self.deps.store.record_path(id));
+                    return Err(e);
+                }
+            };
             let profile_inst = identity_profile
                 .as_ref()
                 .and_then(|p| p.get("device"))
@@ -1501,6 +1501,17 @@ mod codex_lifecycle_tests {
         }
         fn slot_deleted(&self, _vm_id: &str) {}
         fn release_create(&self, _vm_id: &str) {}
+        fn proxy_row(&self, proxy_id: &str) -> Option<JsObject> {
+            // The pool row has the exit's geo columns; the record's `vm.proxy` has none.
+            (proxy_id == "px-ok").then(|| {
+                let mut r = JsObject::new();
+                r.set("id", "px-ok");
+                r.set("host", "127.0.0.1");
+                r.set("geo_ip", "203.0.113.7");
+                r.set("geo_timezone", "Asia/Tokyo");
+                r
+            })
+        }
     }
 
     struct NoopMirror;
@@ -1575,8 +1586,30 @@ mod codex_lifecycle_tests {
         fn active_cleared(&self) {}
     }
 
+    /// The `(proxy_geo.timezone, proxy_ip)` each Codex identity creation received.
+    static CODEX_IDENTITY_NET: Mutex<Vec<(Option<String>, Option<String>)>> =
+        Mutex::new(Vec::new());
+
     struct StubIdentity;
     impl IdentitySource for StubIdentity {
+        fn ensure_codex_identity(
+            &self,
+            _id: &str,
+            _vm: &JsObject,
+            _explicit_geo: Option<&JsValue>,
+            proxy_geo: Option<&JsValue>,
+            proxy_ip: Option<&str>,
+        ) -> Result<Option<JsObject>, StepError> {
+            let tz = proxy_geo
+                .and_then(|g| g.get("timezone"))
+                .and_then(JsValue::as_str)
+                .map(str::to_owned);
+            CODEX_IDENTITY_NET
+                .lock()
+                .unwrap()
+                .push((tz, proxy_ip.map(str::to_owned)));
+            Ok(None)
+        }
         fn computer_pack(&self, _prev: &JsObject) -> Result<JsObject, StepError> {
             Ok(JsObject::new())
         }
@@ -1743,6 +1776,16 @@ mod codex_lifecycle_tests {
             .join("run")
             .join("codex-installation-id");
         assert_eq!(std::fs::read_to_string(&inst_file).unwrap().trim(), inst_id);
+        // The identity's network section is drawn from the bound exit's pool row
+        // (`resolveProxyGeoAndIp`), not from `vm.proxy` (which carries no geo).
+        assert!(
+            CODEX_IDENTITY_NET
+                .lock()
+                .unwrap()
+                .contains(&(Some("Asia/Tokyo".into()), Some("203.0.113.7".into()))),
+            "codex identity got {:?}",
+            CODEX_IDENTITY_NET.lock().unwrap()
+        );
         // Host Codex skips Claude seed_fresh_home_with, and ran start_ready.
         let ops = rt.ops.lock().unwrap().clone();
         assert!(ops.contains(&format!("start:{id}")));

@@ -81,11 +81,14 @@ pub trait IdentitySource: Send + Sync {
     /// `createUnifiedComputerIdentity({ provider: "codex", platform: "linux", ... })`.
     /// Returns `Ok(Some(profile))` when unified identity was created, `Ok(None)` when
     /// `kin-computer` is absent (caller falls back to a UUIDv4 `device_id`/`installation_id`).
+    /// `proxy_geo` / `proxy_ip`: `resolveProxyGeoAndIp` of the bound exit (pool row first).
     fn ensure_codex_identity(
         &self,
         _id: &str,
         _vm: &JsObject,
         _explicit_geo: Option<&JsValue>,
+        _proxy_geo: Option<&JsValue>,
+        _proxy_ip: Option<&str>,
     ) -> Result<Option<JsObject>, StepError> {
         Ok(None)
     }

@@ -260,21 +260,15 @@ impl IdentitySource for SlotIdentity {
     fn ensure_codex_identity(
         &self,
         id: &str,
-        vm: &JsObject,
+        _vm: &JsObject,
         explicit_geo: Option<&JsValue>,
+        proxy_geo: Option<&JsValue>,
+        proxy_ip: Option<&str>,
     ) -> Result<Option<JsObject>, StepError> {
         let out_dir =
             crate::jscompat_local::path::join(&[&self.project_root, "data", "computers", id]);
-        let proxy_geo = vm.get("proxy").and_then(|p| p.get("geo")).cloned();
-        let bound_ip_str = vm
-            .get("proxy")
-            .and_then(|p| {
-                p.get("exit_ip")
-                    .or_else(|| p.get("ip"))
-                    .or_else(|| p.get("geo").and_then(|g| g.get("ip")))
-                    .or_else(|| p.get("host"))
-            })
-            .and_then(JsValue::as_str)
+        let proxy_geo = proxy_geo.cloned();
+        let bound_ip_str = proxy_ip
             .map(|s| crate::jscompat_local::json::js_trim(s).to_string())
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("local"));
         let mut opts = JsObject::new();

@@ -43,6 +43,58 @@ pub struct HostPatchRuntime {
 }
 
 impl HostPatchRuntime {
+    /// `syncCodexProxyIdentityAndKernel({ vmId, proxyId })` (panel-routes.mjs:703) after a Codex
+    /// slot's exit changed: `syncUnifiedIdentityNetwork` of `data/computers/<id>` (request IP and
+    /// geo of the new exit, when the slot has a computer profile), then
+    /// `upsertSharedCodexAccount` so the kernel's `AccountEnv` carries the new proxy. Both are
+    /// warn-only like Node: the exit is already bound.
+    async fn sync_codex_exit(&self, vm_id: &str, proxy_id: &str, row: Option<&JsObject>) {
+        let dir = self
+            .host
+            .project_root
+            .join("data")
+            .join("computers")
+            .join(vm_id)
+            .to_string_lossy()
+            .into_owned();
+        if let Some(profile) = vm2_slot::identity::unified::read_computer_profile(&dir) {
+            let fallback = self
+                .slots
+                .vm_store
+                .read(vm_id)
+                .ok()
+                .flatten()
+                .and_then(|v| v.get("proxy").cloned());
+            let (geo, ip) = vm2_slot::exit::resolve_proxy_geo_and_ip(row, fallback.as_ref());
+            let args = vm2_slot::identity::native::SyncNetworkArgs {
+                computer_dir: Some(dir),
+                existing_profile: Some(JsValue::Object(profile)),
+                request_ip: ip.map(JsValue::from),
+                proxy_geo: geo,
+                persist: true,
+                ..Default::default()
+            };
+            if let Err(e) = vm2_slot::identity::native::sync_unified_identity_network(
+                &args,
+                &vm2_jscompat::time::now_iso(),
+                self.slots.identity.random.as_ref(),
+            ) {
+                tracing::warn!(vm_id, proxy_id, error = %e.message, "[codex-proxy-sync] syncUnifiedIdentityNetwork failed");
+            }
+        }
+        let Some(vm) = self.slots.vm_store.read(vm_id).ok().flatten() else {
+            return;
+        };
+        if let Err(e) = self
+            .host
+            .codex_supervisor
+            .upsert_shared_codex_account(&to_serde(&JsValue::Object(vm)), &(self.host.routing)())
+            .await
+        {
+            tracing::warn!(vm_id, proxy_id, error = %e, "[codex-proxy-sync] upsertSharedCodexAccount failed");
+        }
+    }
+
     fn resolve_in_policy_doc(doc: &Value, needle: &str, canonical: &str) -> Option<String> {
         let models = doc.get("models")?.as_object()?;
         for (id, entry) in models {
@@ -462,6 +514,14 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
                                 .await;
                         }
                     }
+                }
+
+                // `syncCodexProxyIdentityAndKernel` (panel-routes.mjs:703): the Codex slot's Linux
+                // computer identity follows the new exit, and the shared kernel account is
+                // re-registered with it (a stopped slot is not reloaded below).
+                if is_codex {
+                    self.sync_codex_exit(vm_id, &bound_id, bound_row.as_ref())
+                        .await;
                 }
 
                 // Reload already-running local slot on its current serial queue (avoid `execute` deadlock).
