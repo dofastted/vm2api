@@ -5085,6 +5085,10 @@ impl WsConnectionReplay {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "WS replay snapshot records turn id, input, output, session fields, defaults, chain id, and warmup flag"
+    )]
     pub(crate) fn remember(
         &mut self,
         id: impl Into<String>,

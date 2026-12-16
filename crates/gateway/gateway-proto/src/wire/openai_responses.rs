@@ -235,18 +235,23 @@ static CODEX_CLIENT_METADATA_SWITCH_STRIP_KEYS: LazyLock<HashSet<&'static str>> 
 
 fn is_codex_client_metadata_key_stripped(key: &str, switched_or_purified: bool) -> bool {
     let lower = key.trim().to_ascii_lowercase();
-    let canonical = lower
+    let ws_header_canonical = lower
         .strip_prefix("ws_request_header_")
-        .map(|rest| rest.replace('_', "-"))
-        .unwrap_or_else(|| lower.clone());
+        .map(|rest| rest.replace('_', "-"));
+    let canonical = ws_header_canonical.as_deref().unwrap_or(lower.as_str());
     if CODEX_CLIENT_METADATA_ALWAYS_STRIP_KEYS.contains(lower.as_str())
-        || CODEX_CLIENT_METADATA_ALWAYS_STRIP_KEYS.contains(canonical.as_str())
+        || CODEX_CLIENT_METADATA_ALWAYS_STRIP_KEYS.contains(canonical)
+        || (ws_header_canonical.is_some()
+            && matches!(
+                canonical,
+                "x-codex-installation-id" | "originator" | "user-agent" | "version"
+            ))
     {
         return true;
     }
     switched_or_purified
         && (CODEX_CLIENT_METADATA_SWITCH_STRIP_KEYS.contains(lower.as_str())
-            || CODEX_CLIENT_METADATA_SWITCH_STRIP_KEYS.contains(canonical.as_str()))
+            || CODEX_CLIENT_METADATA_SWITCH_STRIP_KEYS.contains(canonical))
 }
 
 /// Returns `true` if `val` is a `client_metadata` JSON object containing any key that must be
