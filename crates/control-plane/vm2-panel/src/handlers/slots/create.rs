@@ -201,6 +201,10 @@ pub async fn create(
     view["kernel"] = super::js::or_null(&[summary.get("kernel")]);
     view["dataplane"] = super::js::or_null(&[summary.get("dataplane")]);
     view["owner_user_id"] = nullish(g("owner_user_id"));
+    // Host Codex create: the sanitized Linux computer profile (`savedComputerProfile`).
+    if let Some(p) = done.extra.get("computer_profile").filter(|v| v.truthy()) {
+        view["computer_profile"] = to_serde(p);
+    }
     let row = vm
         .get("proxy")
         .and_then(|p| p.get("id"))

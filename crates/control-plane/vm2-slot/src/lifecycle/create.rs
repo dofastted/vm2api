@@ -989,6 +989,14 @@ impl SlotLifecycle {
                 self.deps
                     .identity
                     .ensure_codex_identity(id, &vm, spec.explicit_geo.as_ref())?;
+            // `savedComputerProfile` of the create answer (panel-routes.mjs:9761).
+            if let Some(p) = identity_profile.as_ref().and_then(|p| {
+                crate::identity::unified::sanitize_computer_profile_for_api(&JsValue::Object(
+                    p.clone(),
+                ))
+            }) {
+                extra.set("computer_profile", p);
+            }
             let profile_inst = identity_profile
                 .as_ref()
                 .and_then(|p| p.get("device"))
