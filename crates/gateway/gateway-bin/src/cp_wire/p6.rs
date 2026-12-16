@@ -64,17 +64,13 @@ impl HostPatchRuntime {
                 .read(vm_id)
                 .ok()
                 .flatten()
-                .and_then(|v| v.get("proxy").map(to_serde));
-            let row_v = row.map(|r| to_serde(&JsValue::Object(r.clone())));
-            let (geo, ip) = vm2_hostports::create_env::resolve_proxy_geo_and_ip(
-                row_v.as_ref(),
-                fallback.as_ref(),
-            );
+                .and_then(|v| v.get("proxy").cloned());
+            let (geo, ip) = vm2_slot::exit::resolve_proxy_geo_and_ip(row, fallback.as_ref());
             let args = vm2_slot::identity::native::SyncNetworkArgs {
                 computer_dir: Some(dir),
                 existing_profile: Some(JsValue::Object(profile)),
                 request_ip: ip.map(JsValue::from),
-                proxy_geo: geo.as_ref().map(from_serde),
+                proxy_geo: geo,
                 persist: true,
                 ..Default::default()
             };

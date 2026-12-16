@@ -291,81 +291,6 @@ pub struct HostCreateEnv {
     pub random: Arc<dyn MachineRandom + Send + Sync>,
 }
 
-/// `resolveProxyGeoAndIp(proxyPool, proxyId, fallbackProxy)` (identity/unified-identity.mjs:996)
-/// over the pool row (`row`) and the record's `proxy` (`fallback`) → `(proxyGeo, ip)`.
-pub fn resolve_proxy_geo_and_ip(
-    row: Option<&Value>,
-    fallback: Option<&Value>,
-) -> (Option<Value>, Option<String>) {
-    let truthy = |v: Option<&Value>| v.is_some_and(vm2_gemini_admin::jsv::truthy);
-    let src = row.or(fallback.filter(|f| f.is_object()));
-    let flat = src.filter(|s| {
-        [
-            "geo_country_code",
-            "geo_country",
-            "geo_timezone",
-            "geo_city",
-            "geo_ip",
-        ]
-        .iter()
-        .any(|k| truthy(s.get(*k)))
-    });
-    let flat_geo = flat.map(|s| {
-        let g = |k: &str| {
-            s.get(k)
-                .filter(|v| truthy(Some(v)))
-                .cloned()
-                .unwrap_or(Value::Null)
-        };
-        serde_json::json!({
-            "ip": g("geo_ip"),
-            "country": g("geo_country"),
-            "iso3166": g("geo_country_code"),
-            "country_code": g("geo_country_code"),
-            "region": g("geo_region"),
-            "city": g("geo_city"),
-            "timezone": g("geo_timezone"),
-        })
-    });
-    let nested = |v: Option<&Value>| {
-        v.and_then(|p| p.get("geo"))
-            .filter(|g| g.is_object())
-            .cloned()
-    };
-    let proxy_geo = nested(row).or_else(|| nested(fallback)).or(flat_geo);
-    let raw_host = row
-        .and_then(|r| r.get("host"))
-        .filter(|v| truthy(Some(v)))
-        .or_else(|| fallback.and_then(|f| f.get("host")))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("");
-    let host_ip = (!raw_host.is_empty()
-        && raw_host
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.')
-        && (raw_host.contains('.') || raw_host.contains(':')))
-    .then(|| raw_host.to_owned());
-    let pick = |v: Option<&Value>, k: &str| -> Option<String> {
-        v.and_then(|o| o.get(k))
-            .filter(|x| truthy(Some(x)))
-            .map(|x| match x {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            })
-    };
-    let ip = pick(proxy_geo.as_ref(), "ip")
-        .or_else(|| pick(row, "geo_ip"))
-        .or_else(|| pick(row, "exit_ip"))
-        .or_else(|| pick(row, "ip"))
-        .or_else(|| pick(fallback, "geo_ip"))
-        .or_else(|| pick(fallback, "exit_ip"))
-        .or_else(|| pick(fallback, "ip"))
-        .or(host_ip)
-        .map(|s| s.trim().to_owned());
-    (proxy_geo, ip)
-}
-
 /// `canBindProxyToVm(proxy, { owner_user_id }, { role })` (admin/resource-owner.mjs:199).
 pub fn can_bind_proxy_to_vm(proxy_owner: Option<&str>, vm_owner: Option<&str>, role: &str) -> bool {
     let p = proxy_owner.map(str::trim).filter(|s| !s.is_empty());
@@ -500,35 +425,5 @@ impl CreateEnv for HostCreateEnv {
 
     fn random(&self) -> &dyn MachineRandom {
         self.random.as_ref()
-    }
-}
-
-#[cfg(test)]
-mod proxy_geo_tests {
-    use super::resolve_proxy_geo_and_ip;
-    use serde_json::json;
-
-    #[test]
-    fn nested_row_geo_wins_and_supplies_the_ip() {
-        let row = json!({ "id": "px-1", "host": "1.2.3.4", "geo": { "ip": "9.9.9.9", "timezone": "Asia/Tokyo" } });
-        let fallback = json!({ "id": "px-1", "geo": { "ip": "8.8.8.8" } });
-        let (geo, ip) = resolve_proxy_geo_and_ip(Some(&row), Some(&fallback));
-        assert_eq!(geo.unwrap()["timezone"], json!("Asia/Tokyo"));
-        assert_eq!(ip.as_deref(), Some("9.9.9.9"));
-    }
-
-    #[test]
-    fn flat_geo_columns_and_ip_host_fallback() {
-        let row = json!({ "id": "px-2", "host": "5.6.7.8", "geo_country_code": "JP", "geo_timezone": "Asia/Tokyo" });
-        let (geo, ip) = resolve_proxy_geo_and_ip(Some(&row), None);
-        let geo = geo.unwrap();
-        assert_eq!(geo["country_code"], json!("JP"));
-        assert_eq!(geo["timezone"], json!("Asia/Tokyo"));
-        assert_eq!(geo["ip"], json!(null));
-        // No geo ip / exit ip: an IP-literal host is the request IP.
-        assert_eq!(ip.as_deref(), Some("5.6.7.8"));
-        // A hostname is never taken for an IP.
-        let named = json!({ "id": "px-3", "host": "proxy.example.com" });
-        assert_eq!(resolve_proxy_geo_and_ip(Some(&named), None), (None, None));
     }
 }
