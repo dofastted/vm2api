@@ -15825,6 +15825,10 @@ fn resolve_target_channel(
     }
 }
 
+fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {
+    matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.has_started_output())
+}
+
 async fn hold_until_first_stream_commit(
     diagnostics: &mut AttemptDiagnostics,
     up_stream: &mut UnifiedRawStream,
@@ -15909,7 +15913,7 @@ async fn hold_until_first_stream_commit(
                                 code: CompactString::const_new("upstream_decode_error"),
                                 message: e.to_string(),
                                 status: 502,
-                                retryable: true,
+                                retryable: !responses_output_started(decoder),
                                 is_context_length_exceeded: false,
                             })?;
                     }
@@ -15933,7 +15937,13 @@ async fn hold_until_first_stream_commit(
                     }
                 }
 
-                // Check if pre-first-content stream emitted an immediate retryable error!
+                // Drain the whole batch before handing off. A hosted tool can start and
+                // fail in the same chunk without producing a single flat content event.
+                if responses_output_started(decoder) {
+                    return Ok((buffered, false, framer, utf8_rem));
+                }
+
+                // Errors before content still go through the normal retry policy.
                 if let Some(FlatStreamEvent::Error(err)) = buffered
                     .iter()
                     .find(|e| matches!(e, FlatStreamEvent::Error(_)))
@@ -15953,9 +15963,12 @@ async fn hold_until_first_stream_commit(
                     }
                 }
 
-                let has_meaningful = buffered
-                    .iter()
-                    .any(|e| !matches!(e, FlatStreamEvent::KeepAlive));
+                // Responses opening frames also emit MessageStart. Keep it buffered
+                // until the decoder sees actual progress or a terminal event.
+                let has_meaningful = !matches!(decoder, AnyUpstreamDecoder::Responses(_))
+                    && buffered
+                        .iter()
+                        .any(|e| !matches!(e, FlatStreamEvent::KeepAlive));
                 if has_meaningful {
                     return Ok((buffered, false, framer, utf8_rem));
                 }
@@ -15979,7 +15992,7 @@ async fn hold_until_first_stream_commit(
                                 code: CompactString::const_new("upstream_decode_error"),
                                 message: e.to_string(),
                                 status: 502,
-                                retryable: true,
+                                retryable: !responses_output_started(decoder),
                                 is_context_length_exceeded: false,
                             })?;
                     }
@@ -15990,7 +16003,7 @@ async fn hold_until_first_stream_commit(
                         code: CompactString::const_new("upstream_truncated_empty"),
                         message: e.to_string(),
                         status: 502,
-                        retryable: true,
+                        retryable: !responses_output_started(decoder),
                         is_context_length_exceeded: false,
                     })?;
                 if let Some(FlatStreamEvent::Error(err)) = buffered
@@ -17350,6 +17363,34 @@ mod tests {
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
         ]))));
         assert!(!has_video(resp(json!("plain text"))));
+    }
+
+    #[tokio::test]
+    async fn responses_hosted_tools_commit_on_progress_before_any_flat_output() {
+        // One frame, then EOF. Reading again would fail as a truncated stream.
+        for frame in [
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"image_generation_call\"}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"web_search_call\"}}\n\n",
+            "data: {\"type\":\"response.image_generation_call.generating\"}\n\n",
+            "event: response.web_search_call.searching\ndata: {\"output_index\":0}\n\n",
+        ] {
+            let mut stream = UnifiedRawStream::CodexOrGemini(CodexBodyStream::Buffered(Some(
+                Bytes::from_static(frame.as_bytes()),
+            )));
+            let mut decoder = AnyUpstreamDecoder::Responses(ResponsesUpstreamEventDecoder::new());
+            let (events, eof, _, _) = hold_until_first_stream_commit(
+                &mut AttemptDiagnostics::default(),
+                &mut stream,
+                &mut decoder,
+                true,
+                "gpt-5.4",
+                Instant::now() + Duration::from_secs(2),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("{frame}: {err:?}"));
+            assert!(!eof, "{frame}");
+            assert!(events.is_empty(), "{frame}: {events:?}");
+        }
     }
 
     /// The conversion encoder is the path a Responses stream actually takes today (the raw
