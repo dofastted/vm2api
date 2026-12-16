@@ -721,7 +721,7 @@ pub async fn restart(
 // ---------------------------------------------------------------------------- warmup
 
 /// `normalizeWarmupConfig(raw)` (pool/account-warmup.mjs:45), the fields the routes read.
-fn warmup_config(raw: Option<&Value>) -> (f64, f64) {
+pub(super) fn warmup_config(raw: Option<&Value>) -> (f64, f64) {
     let clamp = |v: Option<&Value>, min: f64, max: f64, fb: f64| {
         let n = super::js::number(v);
         if !n.is_finite() || n <= 0.0 {

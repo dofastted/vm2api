@@ -659,6 +659,12 @@ export function restrictionBadgeText(vm: Vm | undefined): string | null {
   return '受限'
 }
 
+export const warmupPhaseLabel = {
+  warming: '预热中',
+  paused: '预热暂停',
+  abnormal: '预热异常',
+} satisfies Record<NonNullable<Vm['warmup']>['phase'], string>
+
 export type ScheduleStateLabel = '可用' | '不可用'
 
 export function scheduleStateLabel(vm: Vm | undefined): ScheduleStateLabel {
