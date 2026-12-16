@@ -584,3 +584,105 @@ impl SlotConsole for DockerSlotConsole {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_docker::start_mock_docker;
+    use serde_json::json;
+
+    /// The production `ConsoleSlot` wiring (gateway-bin `VmConsoleSlot`) for the path/user
+    /// resolution: `cli_bin` = `active_crag_claude_bin(.., node_id.is_some(), ..)`,
+    /// `exec_user` = `slothost::exec_user`; node slots stage nothing.
+    struct PathSlot {
+        vm: Value,
+        env: SlotEnv,
+    }
+
+    impl ConsoleSlot for PathSlot {
+        fn get(&self, _id: &str) -> Option<Value> {
+            Some(self.vm.clone())
+        }
+        fn exec_user(&self, vm: &Value) -> String {
+            crate::slothost::exec_user(vm, &self.env)
+        }
+        fn cli_bin(&self, vm: &Value) -> String {
+            crate::slothost::active_crag_claude_bin(
+                "",
+                vm,
+                crate::host::node_id(vm).is_some(),
+                crate::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
+                "x64",
+                &self.env,
+            )
+        }
+        fn local_running<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, bool> {
+            Box::pin(async { true })
+        }
+        fn stage_auth_claude(&self, _vm: &Value) -> Result<(), (String, String)> {
+            Ok(())
+        }
+        fn prepare_client_credentials<'a>(
+            &'a self,
+            _vm: &'a Value,
+        ) -> BoxFut<'a, Result<Value, ()>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+        fn import_oauth<'a>(
+            &'a self,
+            _vm_id: &'a str,
+            _existing: &'a Value,
+            _oauth: Value,
+            _actor: &'a str,
+        ) -> BoxFut<'a, Result<Value, (Option<String>, String)>> {
+            Box::pin(async { Ok(json!({ "ok": true })) })
+        }
+        fn now_ms(&self) -> i64 {
+            0
+        }
+    }
+
+    #[tokio::test]
+    async fn check_claude_probes_shared_store_claude_on_node_crag_debian13_kvm() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-hostports-console-{}-{}",
+            std::process::id(),
+            vm2_slot::slot_agent::new_request_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        // The guest's read-only EROFS root only has the shared-store claude (no /opt/kin-live).
+        let docker = start_mock_docker(&dir.join("docker.sock"), |cmd, _| {
+            let ok = cmd.last().map(String::as_str) == Some("/opt/kin/store/claude/current");
+            (if ok { 0 } else { 1 }, String::new(), String::new())
+        });
+        let vm = json!({
+            "id": "vm-7",
+            "node_id": "node-1",
+            "kernel": "crag-debian13",
+            "runtime_type": "kvm",
+            "runtime": { "type": "kvm", "user": "10007:987" },
+        });
+        let console = DockerSlotConsole::new(
+            Arc::new(PathSlot {
+                vm,
+                env: SlotEnv::empty(),
+            }),
+            docker.docker_hosts(),
+            SlotEnv::empty(),
+        );
+        let res = console.check_claude("vm-7").await;
+        let calls = docker.exec_calls.lock().unwrap().clone();
+        drop(docker);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let cmd = &calls[0].cmd;
+        assert_eq!(cmd[0], vm2_slot::slot_exec::KVM_GUEST_EXEC);
+        assert_eq!(&cmd[1..3], ["-u", "999:987"]);
+        assert_eq!(
+            cmd.last().map(String::as_str),
+            Some("/opt/kin/store/claude/current")
+        );
+        assert!(!cmd.iter().any(|a| a.contains("/opt/kin-live")), "{cmd:?}");
+        assert_eq!(res, Ok(()));
+    }
+}
