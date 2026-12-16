@@ -695,12 +695,22 @@ impl LocalSlots {
             }
             _ => None,
         };
+        let private_qemu = match vm2_slot::private_qemu::PrivateQemu::load(
+            &self.project_root,
+            &js,
+            &rjs,
+            &self.env,
+        ) {
+            Ok(qemu) => qemu,
+            Err(error) => return fail("private_qemu_configuration_invalid", error.to_string()),
+        };
         let ctx = vm2_slot::recreate::RecreateCtx {
             op: vm2_slot::recreate::RecreateOp::Start { explicit: recreate },
             vm: &js,
             routing: &rjs,
             env: &self.env,
             host: &host,
+            private_qemu: private_qemu.as_ref(),
             kernel_socket_exists: Path::new(&paths.kernel_socket).exists(),
             license_scope_host: licensed.pointer("/license/scope").and_then(Value::as_str)
                 == Some("host"),
@@ -931,6 +941,7 @@ impl LocalSlots {
                 .is_some_and(|v| v == "1")
         };
         let slot = vm2_slot::spec::SlotFacts {
+            private_qemu,
             computer_mac: computer.mac.clone(),
             computer_hostname: computer.hostname.clone(),
             wrap_kernel: wrap_kernel.exists(),
@@ -1008,12 +1019,22 @@ impl LocalSlots {
         let js = from_serde(vm);
         let host = self.host.host_facts();
         let paths = vm2_slot::naming::slot_paths(&self.root(), &id, &js, &self.env);
+        let private_qemu = match vm2_slot::private_qemu::PrivateQemu::load(
+            &self.project_root,
+            &js,
+            &rjs,
+            &self.env,
+        ) {
+            Ok(qemu) => qemu,
+            Err(error) => return fail("private_qemu_configuration_invalid", error.to_string()),
+        };
         let ctx = vm2_slot::recreate::RecreateCtx {
             op: vm2_slot::recreate::RecreateOp::Reload,
             vm: &js,
             routing: &rjs,
             env: &self.env,
             host: &host,
+            private_qemu: private_qemu.as_ref(),
             kernel_socket_exists: Path::new(&paths.kernel_socket).exists(),
             license_scope_host: false,
             target_image_id: None,

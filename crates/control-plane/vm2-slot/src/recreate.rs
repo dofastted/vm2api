@@ -200,6 +200,7 @@ pub struct RecreateCtx<'a> {
     pub routing: &'a JsValue,
     pub env: &'a SlotEnv,
     pub host: &'a HostFacts,
+    pub private_qemu: Option<&'a crate::private_qemu::PrivateQemu>,
     /// `fs.existsSync(<run>/kernel.sock)`.
     pub kernel_socket_exists: bool,
     /// `checkCragLicense(...).license.scope === 'host'`.
@@ -369,10 +370,19 @@ pub fn json_deep_equal(a: &JsValue, b: &JsValue) -> bool {
     }
 }
 
-fn seccomp_matches(opts: &[&JsValue], host: &HostFacts, profile: SeccompProfile) -> bool {
+fn seccomp_matches(
+    opts: &[&JsValue],
+    host: &HostFacts,
+    profile: SeccompProfile,
+    path: Option<&str>,
+) -> bool {
     let path_form = format!(
         "seccomp={}",
-        crate::jscompat_local::path::join(&[&host.seccomp_dir, profile.file_name()])
+        path.map(str::to_owned)
+            .unwrap_or_else(|| crate::jscompat_local::path::join(&[
+                &host.seccomp_dir,
+                profile.file_name()
+            ]))
     );
     opts.iter().any(|o| {
         let Some(s) = o.as_str() else {
@@ -398,6 +408,7 @@ pub struct SandboxProbe<'a> {
     pub apparmor_enabled: bool,
     pub userns_restricted: bool,
     pub capabilities: Option<&'a JsValue>,
+    pub private_qemu: Option<&'a crate::private_qemu::PrivateQemu>,
 }
 
 /// `nativeSlotSandboxNeedsRecreate(existing, vm, routing, options)`.
@@ -423,7 +434,18 @@ pub fn native_slot_sandbox_needs_recreate(
         });
         return legacy || !info.init;
     }
-    if !seccomp_matches(&opts, host, SeccompProfile::CragV2) {
+    let matches = if let Some(qemu) = probe.private_qemu {
+        has_opt(&opts, "no-new-privileges")
+            && seccomp_matches(
+                &opts,
+                host,
+                SeccompProfile::CragV2Private,
+                Some(&qemu.seccomp_path()),
+            )
+    } else {
+        seccomp_matches(&opts, host, SeccompProfile::CragV2, None)
+    };
+    if !matches {
         return true;
     }
     let profile = crag_docker_apparmor_profile(probe.apparmor_enabled, probe.userns_restricted);
@@ -461,7 +483,7 @@ pub fn kvm_vsock_sandbox_needs_recreate(
         return false;
     }
     let opts = security_opts(info);
-    if !seccomp_matches(&opts, host, SeccompProfile::KvmVsock) {
+    if !seccomp_matches(&opts, host, SeccompProfile::KvmVsock, None) {
         return true;
     }
     probe.apparmor_enabled && !has_opt(&opts, "apparmor=unconfined")
@@ -543,8 +565,15 @@ fn reload_reasons(c: &InspectedContainer, ctx: &RecreateCtx) -> Vec<RecreateReas
         apparmor_enabled: h.apparmor_enabled,
         userns_restricted: h.userns_restricted,
         capabilities: None,
+        private_qemu: ctx.private_qemu,
     };
-    if native_slot_sandbox_needs_recreate(info, vm, ctx.routing, h, &probe, ctx.env) {
+    let qemu_mismatch = match ctx.private_qemu {
+        Some(qemu) => !qemu.matches_container(c, h),
+        None => crate::private_qemu::PrivateQemu::has_launcher_mount(c),
+    };
+    if qemu_mismatch
+        || native_slot_sandbox_needs_recreate(info, vm, ctx.routing, h, &probe, ctx.env)
+    {
         r.push(RecreateReason::SandboxMismatch);
     }
     let vprobe = VsockProbe {
@@ -581,8 +610,15 @@ fn start_reasons(
         apparmor_enabled: h.apparmor_enabled,
         userns_restricted: h.userns_restricted,
         capabilities: None,
+        private_qemu: ctx.private_qemu,
     };
-    if native_slot_sandbox_needs_recreate(info, vm, ctx.routing, h, &probe, ctx.env) {
+    let qemu_mismatch = match ctx.private_qemu {
+        Some(qemu) => !qemu.matches_container(c, h),
+        None => crate::private_qemu::PrivateQemu::has_launcher_mount(c),
+    };
+    if qemu_mismatch
+        || native_slot_sandbox_needs_recreate(info, vm, ctx.routing, h, &probe, ctx.env)
+    {
         r.push(RecreateReason::SandboxMismatch);
     }
     let vprobe = VsockProbe {

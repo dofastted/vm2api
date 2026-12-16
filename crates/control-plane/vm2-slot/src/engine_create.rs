@@ -175,6 +175,8 @@ pub fn create_body(spec: &ContainerSpec) -> Result<JsValue, CreateBodyError> {
     let mut nano = None;
     let mut group_add: Vec<String> = Vec::new();
     let mut read_only = false;
+    let mut entrypoint = None;
+    let mut disable_core_dumps = false;
     let mut init = false;
     let mut security: Vec<String> = Vec::new();
     let mut cap_add: Vec<String> = Vec::new();
@@ -208,6 +210,8 @@ pub fn create_body(spec: &ContainerSpec) -> Result<JsValue, CreateBodyError> {
             RunArg::User(v) => user = Some(v.clone()),
             RunArg::GroupAdd(v) => group_add.push(v.clone()),
             RunArg::ReadOnly => read_only = true,
+            RunArg::Entrypoint(v) => entrypoint = Some(v.clone()),
+            RunArg::DisableCoreDumps => disable_core_dumps = true,
             RunArg::Tmpfs { path, opts } => tmpfs.set(path.clone(), opts.clone()),
             RunArg::SecurityOpt(o) => security.push(o.engine_value()),
             RunArg::Init => init = true,
@@ -275,6 +279,9 @@ pub fn create_body(spec: &ContainerSpec) -> Result<JsValue, CreateBodyError> {
     if !spec.cmd.is_empty() {
         cfg.set("Cmd", strings(&spec.cmd));
     }
+    if let Some(entrypoint) = entrypoint {
+        cfg.set("Entrypoint", strings(&[entrypoint]));
+    }
     cfg.set("Image", spec.image.image.clone());
     if let Some(w) = workdir {
         cfg.set("WorkingDir", w);
@@ -337,6 +344,17 @@ pub fn create_body(spec: &ContainerSpec) -> Result<JsValue, CreateBodyError> {
     }
     if init {
         hc.set("Init", true);
+    }
+    if disable_core_dumps {
+        hc.set(
+            "Ulimits",
+            JsValue::Array(vec![JsValue::Object(
+                JsObject::new()
+                    .with("Name", "core")
+                    .with("Soft", 0)
+                    .with("Hard", 0),
+            )]),
+        );
     }
     if let Some(m) = memory {
         hc.set("Memory", m);

@@ -1,0 +1,122 @@
+--- a/util/rcu.c
++++ b/util/rcu.c
+@@ -278,10 +278,16 @@
+     return node;
+ }
+ 
++/* Experimental static linux-user build only. */
++static QemuThread callback_worker;
++static bool callback_stop;
++static pid_t callback_tid;
++
+ static void *call_rcu_thread(void *opaque)
+ {
+     struct rcu_head *node;
+ 
++    callback_tid = gettid();
+     rcu_register_thread();
+ 
+     for (;;) {
+@@ -297,6 +303,10 @@
+             if (n) {
+                 break;
+             }
++            if (qatomic_read(&callback_stop)) {
++                rcu_unregister_thread();
++                return NULL;
++            }
+ 
+ #if defined(CONFIG_MALLOC_TRIM)
+             malloc_trim(4 * 1024 * 1024);
+@@ -422,9 +432,35 @@
+     qemu_mutex_unlock(&rcu_registry_lock);
+ }
+ 
++/* Only with a single guest CPU, outside a read-side critical
++ * section. Drain the queue, unregister, and wait for the host thread
++ * to really exit. Merely suspending a worker would not suffice. */
++void rcu_user_worker_stop(void)
++{
++    qatomic_set(&callback_stop, true);
++    qemu_event_set(&rcu_call_ready_event);
++    qemu_thread_join(&callback_worker);
++    /* pthread_join observes clear_child_tid before the kernel has
++     * necessarily removed the worker from its thread group. Wait
++     * briefly for that exact thread to disappear, not for any guest
++     * thread. Do not retry or suppress a failed unshare. */
++    for (int i = 0; i < 100; i++) {
++        if (syscall(SYS_tgkill, getpid(), callback_tid, 0) < 0) {
++            break;
++        }
++        g_usleep(100);
++    }
++}
++
++void rcu_user_worker_start(void)
++{
++    qatomic_set(&callback_stop, false);
++    qemu_thread_create(&callback_worker, "call_rcu", call_rcu_thread,
++                       NULL, QEMU_THREAD_JOINABLE);
++}
++
+ static void rcu_init_complete(void)
+ {
+-    QemuThread thread;
+ 
+     qemu_mutex_init(&rcu_registry_lock);
+     qemu_mutex_init(&rcu_sync_lock);
+@@ -435,8 +471,7 @@
+     /* The caller is assumed to have BQL, so the call_rcu thread
+      * must have been quiescent even after forking, just recreate it.
+      */
+-    qemu_thread_create(&thread, "call_rcu", call_rcu_thread,
+-                       NULL, QEMU_THREAD_DETACHED);
++    rcu_user_worker_start();
+ 
+     rcu_register_thread();
+ }
+--- a/include/qemu/rcu.h
++++ b/include/qemu/rcu.h
+@@ -124,6 +124,8 @@
+  * Reader thread registration.
+  */
+ void rcu_register_thread(void);
++void rcu_user_worker_stop(void);
++void rcu_user_worker_start(void);
+ void rcu_unregister_thread(void);
+ 
+ /*
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -14258,6 +14258,17 @@
+ #endif
+ #if defined(TARGET_NR_unshare) && defined(CONFIG_SETNS)
+     case TARGET_NR_unshare:
++        if (arg1 & CLONE_NEWUSER) {
++            pthread_mutex_lock(&clone_lock);
++            if (first_cpu && !CPU_NEXT(first_cpu) && get_ptr_rcu_reader()->depth == 0) {
++                rcu_user_worker_stop();
++                ret = get_errno(unshare(arg1));
++                rcu_user_worker_start();
++                pthread_mutex_unlock(&clone_lock);
++                return ret;
++            }
++            pthread_mutex_unlock(&clone_lock);
++        }
+         return get_errno(unshare(arg1));
+ #endif
+ #if defined(TARGET_NR_kcmp) && defined(__NR_kcmp)
+--- a/linux-user/main.c
++++ b/linux-user/main.c
+@@ -737,6 +737,11 @@
+     qemu_plugin_add_opts();
+ 
+     optind = parse_args(argc, argv);
++    /* Private arm64 48-bit VA experiment only. Child exec may have
++     * a fresh environment. Explicit guest base still takes precedence. */
++    if (!have_guest_base) {
++        handle_arg_guest_base("0x800000000000");
++    }
+ 
+     qemu_set_log_filename_flags(last_log_filename,
+                                 last_log_mask | (enable_strace * LOG_STRACE),

@@ -99,6 +99,7 @@ pub mod owner;
 pub mod package;
 pub mod package_import;
 pub mod pg_mirror;
+pub mod private_qemu;
 pub mod protocols;
 pub mod proxy_pool;
 pub mod recreate;

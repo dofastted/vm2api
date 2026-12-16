@@ -90,6 +90,8 @@ const KVM_VSOCK_SECCOMP_TEXT: &str = include_str!("../data/slotdrv/kvm-vsock-sec
 pub enum SeccompProfile {
     /// `crag-v2-seccomp.json`: CRAG v2 Docker slots (user namespaces).
     CragV2,
+    /// CRAG v2 with the mount flags required by the private QEMU launcher.
+    CragV2Private,
     /// `kvm-vsock-seccomp.json`: custom-erofs runners with vhost-vsock (Docker default + AF_VSOCK).
     KvmVsock,
 }
@@ -98,6 +100,7 @@ impl SeccompProfile {
     pub fn file_name(self) -> &'static str {
         match self {
             SeccompProfile::CragV2 => CRAG_V2_SECCOMP_FILE,
+            SeccompProfile::CragV2Private => "seccomp.json",
             SeccompProfile::KvmVsock => KVM_VSOCK_SECCOMP_FILE,
         }
     }
@@ -106,6 +109,22 @@ impl SeccompProfile {
     pub fn text(self) -> &'static str {
         match self {
             SeccompProfile::CragV2 => CRAG_V2_SECCOMP_TEXT,
+            SeccompProfile::CragV2Private => {
+                static PRIVATE: OnceLock<String> = OnceLock::new();
+                PRIVATE.get_or_init(|| {
+                    let mut profile: serde_json::Value = serde_json::from_str(CRAG_V2_SECCOMP_TEXT)
+                        .expect("bundled CRAG seccomp profile is JSON");
+                    // MS_NOSUID | MS_NODEV | MS_NOEXEC. Seccomp checks flags, not the FS type.
+                    profile["syscalls"]
+                        .as_array_mut()
+                        .expect("syscalls array")
+                        .push(serde_json::json!({
+                            "names": ["mount"], "action": "SCMP_ACT_ALLOW",
+                            "args": [{"index": 3, "value": 14, "op": "SCMP_CMP_EQ"}]
+                        }));
+                    profile.to_string()
+                })
+            }
             SeccompProfile::KvmVsock => KVM_VSOCK_SECCOMP_TEXT,
         }
     }
@@ -114,8 +133,10 @@ impl SeccompProfile {
     pub fn json(self) -> &'static JsValue {
         static CRAG: OnceLock<JsValue> = OnceLock::new();
         static VSOCK: OnceLock<JsValue> = OnceLock::new();
+        static PRIVATE: OnceLock<JsValue> = OnceLock::new();
         let cell = match self {
             SeccompProfile::CragV2 => &CRAG,
+            SeccompProfile::CragV2Private => &PRIVATE,
             SeccompProfile::KvmVsock => &VSOCK,
         };
         cell.get_or_init(|| jsjson::parse(self.text()).expect("bundled seccomp profile is JSON"))
@@ -200,6 +221,8 @@ pub enum RunArg {
     User(String),
     GroupAdd(String),
     ReadOnly,
+    Entrypoint(String),
+    DisableCoreDumps,
     Tmpfs {
         path: String,
         opts: String,
@@ -255,6 +278,8 @@ impl RunArg {
             RunArg::User(v) => flag("--user", v.clone()),
             RunArg::GroupAdd(v) => flag("--group-add", v.clone()),
             RunArg::ReadOnly => out.push("--read-only".into()),
+            RunArg::Entrypoint(v) => flag("--entrypoint", v.clone()),
+            RunArg::DisableCoreDumps => flag("--ulimit", "core=0:0".into()),
             RunArg::Tmpfs { path, opts } => flag("--tmpfs", format!("{path}:{opts}")),
             RunArg::SecurityOpt(o) => flag("--security-opt", o.render()),
             RunArg::Init => out.push("--init".into()),
@@ -651,6 +676,7 @@ impl HostFacts {
 /// Per-slot facts gathered by the driver before building.
 #[derive(Clone, Debug, Default)]
 pub struct SlotFacts {
+    pub private_qemu: Option<crate::private_qemu::PrivateQemu>,
     /// `ensureSlotComputer` result: MAC (Docker slots) and hostname.
     pub computer_mac: String,
     pub computer_hostname: String,
@@ -1068,11 +1094,21 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     if is_crag_v2(vm, routing) {
         a.push(RunArg::Init);
         if !(is_v4_custom_os_docker_slot(vm, routing, caps, env) && !native) {
-            a.push(RunArg::SecurityOpt(h.seccomp(SeccompProfile::CragV2)));
+            let seccomp = match &s.private_qemu {
+                Some(qemu) => SecurityOpt::Seccomp {
+                    profile: SeccompProfile::CragV2Private,
+                    path: qemu.seccomp_path(),
+                },
+                None => h.seccomp(SeccompProfile::CragV2),
+            };
+            a.push(RunArg::SecurityOpt(seccomp));
             if let Some(p) = crag_docker_apparmor_profile(h.apparmor_enabled, h.userns_restricted) {
                 a.push(RunArg::SecurityOpt(SecurityOpt::AppArmor(p.into())));
             }
         }
+    }
+    if let Some(qemu) = &s.private_qemu {
+        a.extend(qemu.run_args(h));
     }
     a.push(RunArg::CapDrop("ALL".into()));
     a.extend(label_args(&id, &kernel, false));
