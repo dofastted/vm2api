@@ -766,8 +766,9 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
     rfc6455_write_masked_text(&mut tcp, turn_msg).await;
     let t2_frame = rfc6455_read_server_text(&mut tcp).await;
     let t2_json: Value = serde_json::from_str(&t2_frame).unwrap();
-    assert_eq!(t2_json["type"], "response.failed");
-    assert_eq!(t2_json["response"]["error"]["code"], "quota_exhausted");
+    assert_eq!(t2_json["type"], "error");
+    assert_eq!(t2_json["status"], 429);
+    assert_eq!(t2_json["error"]["code"], "quota_exhausted");
     assert_eq!(
         codex_hits.load(Ordering::SeqCst),
         1,
@@ -793,8 +794,9 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
     rfc6455_write_masked_text(&mut tcp, turn_msg).await;
     let t3_frame = rfc6455_read_server_text(&mut tcp).await;
     let t3_json: Value = serde_json::from_str(&t3_frame).unwrap();
-    assert_eq!(t3_json["type"], "response.failed");
-    assert_eq!(t3_json["response"]["error"]["code"], "api_key_disabled");
+    assert_eq!(t3_json["type"], "error");
+    assert_eq!(t3_json["status"], 403);
+    assert_eq!(t3_json["error"]["code"], "api_key_disabled");
     assert_eq!(codex_hits.load(Ordering::SeqCst), 1);
 
     // D) Re-enable key, set `codex.upstream_transport = "http"` -> `generate: false` warmup rejected with `unsupported_prewarm`.
@@ -823,8 +825,9 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
     rfc6455_write_masked_text(&mut tcp, warmup_msg).await;
     let t4_frame = rfc6455_read_server_text(&mut tcp).await;
     let t4_json: Value = serde_json::from_str(&t4_frame).unwrap();
-    assert_eq!(t4_json["type"], "response.failed");
-    assert_eq!(t4_json["response"]["error"]["code"], "unsupported_prewarm");
+    assert_eq!(t4_json["type"], "error");
+    assert_eq!(t4_json["status"], 400);
+    assert_eq!(t4_json["error"]["code"], "unsupported_prewarm");
 
     // E) Disable WebSocket in live `routing.json` -> open connection rejects Turn 5 with `websocket_disabled`,
     //    AND new HTTP WebSocket handshake fails with HTTP 403 `websocket_disabled`!
@@ -834,8 +837,9 @@ async fn websocket_enforces_per_turn_quota_revocation_routing_gates_and_delegate
     rfc6455_write_masked_text(&mut tcp, turn_msg).await;
     let t5_frame = rfc6455_read_server_text(&mut tcp).await;
     let t5_json: Value = serde_json::from_str(&t5_frame).unwrap();
-    assert_eq!(t5_json["type"], "response.failed");
-    assert_eq!(t5_json["response"]["error"]["code"], "websocket_disabled");
+    assert_eq!(t5_json["type"], "error");
+    assert_eq!(t5_json["status"], 403);
+    assert_eq!(t5_json["error"]["code"], "websocket_disabled");
 
     let mut tcp2 = TcpStream::connect(gw_addr).await.unwrap();
     tcp2.write_all(upgrade_req.as_bytes()).await.unwrap();
