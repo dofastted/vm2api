@@ -4927,6 +4927,420 @@ async fn execute_codex_account_op_with_failover(
     }
 }
 
+/// Zero-extra-base64-allocation SSE envelope for `/v1/images/{generations,edits}` streams.
+/// Unknown fields (including multi-megabyte `b64_json` payloads) are skipped by serde without
+/// allocating strings or DOM nodes.
+#[derive(serde::Deserialize)]
+struct CodexImageStreamEnvelope {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    #[serde(default)]
+    usage: Option<Value>,
+    #[serde(default)]
+    error: Option<serde::de::IgnoredAny>,
+}
+
+/// Extract `(usage, has_error)` from a single SSE `data:` JSON payload without allocating `b64_json`.
+pub(crate) fn extract_codex_image_stream_usage(data: &str) -> Option<(Option<Value>, bool)> {
+    let trimmed = data.trim();
+    if trimmed.is_empty() || trimmed == "[DONE]" {
+        return None;
+    }
+    let env: CodexImageStreamEnvelope = serde_json::from_str(trimmed).ok()?;
+    let has_error = env.error.is_some()
+        || env
+            .kind
+            .as_deref()
+            .is_some_and(|k| k.ends_with(".failed") || k == "error");
+    let usage = env.usage.filter(Value::is_object);
+    if usage.is_some() || has_error {
+        Some((usage, has_error))
+    } else {
+        None
+    }
+}
+
+/// Forward verbatim Codex image quota headers (`x-image-gen-*`, `x-imagegen-premium-*`, etc.)
+/// from upstream response headers onto the downstream client response.
+pub(crate) fn forward_codex_image_quota_headers(src: &HeaderMap, dst: &mut HeaderMap) {
+    for (name, val) in src {
+        if gateway_upstream::is_codex_image_quota_header(name.as_str()) {
+            dst.append(name.clone(), val.clone());
+        }
+    }
+}
+
+struct CodexImageStreamStart {
+    status: StatusCode,
+    headers: HeaderMap,
+    body: gateway_upstream::CodexBodyStream,
+    lease: Option<LeaseGuard>,
+    vm_id: String,
+    account_id: String,
+    attempts: u32,
+}
+
+async fn execute_codex_account_op_stream_with_failover(
+    dp: &GatewayDataPlane,
+    api_key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    spec: CodexAccountOpSpec<'_>,
+) -> Result<CodexImageStreamStart, Response> {
+    let CodexAccountOpSpec {
+        request_id,
+        op,
+        protocol,
+        model,
+        outbound_body,
+        jev_downgrade_pool_id,
+        exclude_nodes,
+        action_deadline,
+    } = spec;
+    let (fb_timeout, idle_timeout, max_attempts) = action_timeouts_for_codex(dp);
+    let session_override = header_trimmed(headers, "x-codex-image-turn-id")
+        .map(|tid| gateway_proto::uuid_from_seed(&format!("codex-image-turn:{tid}")))
+        .or_else(|| header_trimmed(headers, "x-session-id").map(CompactString::from));
+
+    let mut hard_exclude_nodes = exclude_nodes;
+    let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
+    let mut node_attempt_counts: std::collections::HashMap<NodeKey, usize> =
+        std::collections::HashMap::new();
+    let mut queue_recovered = false;
+    let mut active_lease: Option<LeaseGuard> = None;
+    let mut last_err_resp: Option<Response> = None;
+    let mut attempts_done: u32;
+
+    for attempt_idx in 1..=max_attempts {
+        let attempt_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let attempt_rem_ms = attempt_rem.as_millis().min(u64::MAX as u128) as u64;
+        let req_acq = build_action_acquire_request(
+            dp,
+            api_key,
+            headers,
+            ActionAcquireSpec {
+                request_id: request_id.clone(),
+                attempt_no: attempt_idx as u32,
+                model_family: ModelFamily::Openai,
+                protocol,
+                model,
+                default_pool: "__virtual_codex__",
+                jev_downgrade_pool_id: jev_downgrade_pool_id.clone(),
+                exclude_nodes: hard_exclude_nodes.clone(),
+                transient_tried_nodes: transient_tried_nodes.clone(),
+                force_no_queue: queue_recovered,
+                session_id_override: session_override.clone(),
+                max_wait_ms: Some(attempt_rem_ms),
+            },
+        );
+        let acquired = if let Some(prev_guard) = active_lease.take() {
+            let prev_exit_id = prev_guard.exit_id().map(str::to_owned);
+            let fail = action_failure_report(
+                502,
+                Some("upstream_transport"),
+                None,
+                None,
+                prev_exit_id,
+                None,
+            );
+            if attempt_rem_ms == 0 {
+                prev_guard.release_failure(scheduler_proto::ReleaseOutcome::Error, fail, None);
+                if let Some(resp) = last_err_resp.take() {
+                    return Err(resp);
+                }
+                return Err(localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    504,
+                    "worker_timeout",
+                    "Codex operation retry deadline exceeded",
+                ));
+            }
+            match prev_guard
+                .switch_to_before(fail, req_acq, action_deadline)
+                .await
+            {
+                Ok((next, next_guard)) => {
+                    active_lease = Some(next_guard);
+                    next
+                }
+                Err(sched_err) => {
+                    if let Some(resp) = last_err_resp.take() {
+                        return Err(resp);
+                    }
+                    return Err(schedule_error_to_response(sched_err));
+                }
+            }
+        } else {
+            match dp
+                .engine
+                .acquire_with_deadline(req_acq, Some(action_deadline))
+                .await
+            {
+                Ok(acq) => {
+                    active_lease = Some(LeaseGuard::with_node(
+                        Arc::clone(&dp.engine),
+                        acq.lease_id.clone(),
+                        acq.selected_node.node_key.clone(),
+                    ));
+                    acq
+                }
+                Err(sched_err) => return Err(schedule_error_to_response(sched_err)),
+            }
+        };
+
+        attempts_done = attempt_idx as u32;
+        let node = &acquired.selected_node;
+        *node_attempt_counts
+            .entry(node.node_key.clone())
+            .or_insert(0) += 1;
+        if acquired.explain.affinity.why == Some(scheduler_proto::AffinityWhy::PoolFullQueueWake) {
+            queue_recovered = true;
+        }
+        let vm = dp
+            .fleet_store
+            .get_vm(node.node_id.as_str())
+            .map(|arc| (*arc).clone())
+            .unwrap_or_else(|| VmRuntimeRecord {
+                vm_id: node.node_id.clone(),
+                node_key: node.node_key.clone(),
+                ..Default::default()
+            });
+        let vm_id = vm.vm_id.to_string();
+        let vm_exit_id = vm.exit_id();
+        if let Some(ref mut guard) = active_lease {
+            guard.set_exit_id(vm_exit_id.clone());
+        }
+        let op_headers = build_sanitized_codex_op_headers(
+            headers,
+            attempt_idx > 1 || acquired.stood_in || acquired.reset_generation > 0,
+            &vm_id,
+        );
+        let acct_ref = codex_account_ref(&vm).to_owned();
+        let env_gen =
+            match tokio::time::timeout_at(action_deadline, resolve_codex_env_generation(dp, &vm))
+                .await
+            {
+                Ok(g) => g,
+                Err(_) => {
+                    if let Some(guard) = active_lease.take() {
+                        let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
+                    }
+                    return Err(last_err_resp.take().unwrap_or_else(|| {
+                        localized_error_response(
+                            WireProtocol::OpenAiResponses,
+                            504,
+                            "worker_timeout",
+                            "Codex operation retry deadline exceeded",
+                        )
+                    }));
+                }
+            };
+        let hop_rem = action_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if hop_rem.is_zero() {
+            if let Some(guard) = active_lease.take() {
+                let _ = guard.release_aborted(Some("action_deadline_exceeded".into()));
+            }
+            return Err(last_err_resp.take().unwrap_or_else(|| {
+                localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    504,
+                    "worker_timeout",
+                    "Codex operation retry deadline exceeded",
+                )
+            }));
+        }
+
+        let dispatch_fut = dp.failover.codex_client().dispatch_account_op(
+            &vm,
+            &acct_ref,
+            op,
+            env_gen,
+            Some(request_id.as_str()),
+            Some(outbound_body),
+            &op_headers,
+            fb_timeout.min(hop_rem),
+            idle_timeout.min(hop_rem),
+        );
+        let dispatch_res = match tokio::time::timeout_at(action_deadline, dispatch_fut).await {
+            Ok(res) => res,
+            Err(_) => {
+                if let Some(guard) = active_lease.take() {
+                    guard.release_failure(
+                        scheduler_proto::ReleaseOutcome::Error,
+                        action_failure_report(
+                            504,
+                            Some("worker_timeout"),
+                            Some("Codex operation retry deadline exceeded"),
+                            None,
+                            vm_exit_id.clone(),
+                            None,
+                        ),
+                        None,
+                    );
+                }
+                return Err(last_err_resp.take().unwrap_or_else(|| {
+                    localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        504,
+                        "worker_timeout",
+                        "Codex operation retry deadline exceeded",
+                    )
+                }));
+            }
+        };
+
+        match dispatch_res {
+            Ok(mut resp) => {
+                if resp.status.is_success() {
+                    return Ok(CodexImageStreamStart {
+                        status: resp.status,
+                        headers: resp.headers,
+                        body: resp.body,
+                        lease: active_lease.take(),
+                        vm_id,
+                        account_id: acct_ref,
+                        attempts: attempts_done,
+                    });
+                }
+                let raw = tokio::time::timeout_at(
+                    action_deadline,
+                    resp.body.collect_bounded(MAX_ACTION_RESPONSE_BYTES),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+                let raw_text = String::from_utf8_lossy(&raw).into_owned();
+                let _ = gateway_upstream::quota_headers::apply_upstream_response_telemetry(
+                    &dp.engine,
+                    node.node_key.clone(),
+                    resp.status,
+                    &resp.headers,
+                    Some(&raw_text),
+                );
+                let qh = gateway_upstream::quota_headers::to_scheduler_quota_headers_with_context(
+                    &resp.headers,
+                    Some(&raw_text),
+                    dp.engine.now_ms(),
+                );
+                let can_failover = is_failoverable_action_status(resp.status)
+                    && gateway_upstream::quota_headers::should_failover_header_or_body(
+                        &resp.headers,
+                        Some(&raw_text),
+                    ) != Some(false);
+                let mut payload: Value = serde_json::from_slice(&raw).unwrap_or_else(|_| {
+                    json!({
+                        "error": {
+                            "type": "api_error",
+                            "code": "upstream_error",
+                            "message": raw_text.chars().take(300).collect::<String>(),
+                        }
+                    })
+                });
+                let panel_diagnostics =
+                    gateway_upstream::unified::is_panel_diagnostics_request(api_key, headers);
+                let out_status = desensitize_action_terminal_outcome(
+                    resp.status,
+                    &mut resp.headers,
+                    &mut payload,
+                    panel_diagnostics,
+                );
+                let mut err_resp = (out_status, Json(payload.clone())).into_response();
+                if let Some(ra) = parse_retry_after_header(&resp.headers) {
+                    if let Ok(hv) = HeaderValue::from_str(&ra.to_string()) {
+                        err_resp.headers_mut().insert(header::RETRY_AFTER, hv);
+                    }
+                }
+                forward_codex_image_quota_headers(&resp.headers, err_resp.headers_mut());
+                if !can_failover || attempt_idx == max_attempts {
+                    if let Some(guard) = active_lease.take() {
+                        let ra = parse_retry_after_header(&resp.headers);
+                        let code = payload
+                            .get("error")
+                            .and_then(|e| e.get("code"))
+                            .and_then(Value::as_str);
+                        guard.release_failure(
+                            scheduler_proto::ReleaseOutcome::Error,
+                            action_failure_report(
+                                resp.status.as_u16(),
+                                code,
+                                None,
+                                ra,
+                                vm_exit_id.clone(),
+                                qh,
+                            ),
+                            None,
+                        );
+                    }
+                    return Err(err_resp);
+                }
+                classify_action_failed_node(
+                    node.node_key.clone(),
+                    resp.status.as_u16(),
+                    queue_recovered,
+                    &node_attempt_counts,
+                    &mut hard_exclude_nodes,
+                    &mut transient_tried_nodes,
+                );
+                last_err_resp = Some(err_resp);
+            }
+            Err(e) => {
+                let is_to = e.is_timeout();
+                let st = if is_to { 504 } else { 502 };
+                let code = if is_to {
+                    "worker_timeout"
+                } else {
+                    "upstream_transport"
+                };
+                if attempt_idx == max_attempts {
+                    if let Some(guard) = active_lease.take() {
+                        guard.release_failure(
+                            scheduler_proto::ReleaseOutcome::Error,
+                            action_failure_report(
+                                st,
+                                Some(code),
+                                Some(&e.to_string()),
+                                None,
+                                vm_exit_id.clone(),
+                                None,
+                            ),
+                            None,
+                        );
+                    }
+                    return Err(localized_error_response(
+                        WireProtocol::OpenAiResponses,
+                        st,
+                        code,
+                        e.to_string(),
+                    ));
+                }
+                classify_action_failed_node(
+                    node.node_key.clone(),
+                    st,
+                    queue_recovered,
+                    &node_attempt_counts,
+                    &mut hard_exclude_nodes,
+                    &mut transient_tried_nodes,
+                );
+                last_err_resp = Some(localized_error_response(
+                    WireProtocol::OpenAiResponses,
+                    st,
+                    code,
+                    e.to_string(),
+                ));
+            }
+        }
+    }
+
+    Err(last_err_resp.unwrap_or_else(|| {
+        localized_error_response(
+            WireProtocol::OpenAiResponses,
+            502,
+            "upstream_transport",
+            "Codex upstream request failed",
+        )
+    }))
+}
+
 pub async fn handle_alpha_search(
     state: &GatewayHttpState,
     dp: &GatewayDataPlane,
@@ -6069,6 +6483,189 @@ async fn handle_images_inner(
     } else {
         "images_generate"
     };
+    let wants_stream = outbound.get("stream").and_then(Value::as_bool) == Some(true);
+    if wants_stream {
+        let start = match execute_codex_account_op_stream_with_failover(
+            dp,
+            &api_key,
+            &parts.headers,
+            CodexAccountOpSpec {
+                request_id: &req_id,
+                op,
+                protocol: "openai.images",
+                model: &raw_model,
+                outbound_body: &outbound,
+                jev_downgrade_pool_id,
+                exclude_nodes: free_excluded_nodes,
+                action_deadline,
+            },
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
+
+        let status = start.status;
+        let up_headers = start.headers;
+        let mut up_body = start.body;
+        let lease_opt = start.lease;
+        let vm_id = start.vm_id;
+        let account_id = start.account_id;
+        let attempts = start.attempts;
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+
+        let dp_bg = dp.clone();
+        let api_key_bg = api_key.clone();
+        let req_headers_bg = parts.headers.clone();
+        let up_headers_bg = up_headers.clone();
+        let req_path_bg = parts.uri.path().to_owned();
+        let req_id_bg = req_id.clone();
+        let raw_model_bg = raw_model.clone();
+        let inbound_bg = body.clone();
+        let outbound_bg = outbound.clone();
+        let mut conc_bg = conc.take();
+
+        tokio::spawn(async move {
+            let mut line_buf: Vec<u8> = Vec::new();
+            let mut captured_usage: Option<Value> = None;
+            let mut stream_had_error = false;
+            let mut transport_err: Option<String> = None;
+
+            loop {
+                match up_body.next_chunk().await {
+                    Some(Ok(chunk)) => {
+                        line_buf.extend_from_slice(&chunk);
+                        while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+                            let line_bytes: Vec<u8> = line_buf.drain(..=nl).collect();
+                            if let Ok(line_str) = std::str::from_utf8(&line_bytes) {
+                                let trimmed = line_str.trim();
+                                if let Some(data) = trimmed
+                                    .strip_prefix("data:")
+                                    .or_else(|| trimmed.strip_prefix("data: "))
+                                {
+                                    if let Some((u, has_err)) =
+                                        extract_codex_image_stream_usage(data)
+                                    {
+                                        if let Some(u) = u {
+                                            captured_usage = Some(u);
+                                        }
+                                        if has_err {
+                                            stream_had_error = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    None => {
+                        if !line_buf.is_empty() {
+                            if let Ok(line_str) = std::str::from_utf8(&line_buf) {
+                                let trimmed = line_str.trim();
+                                if let Some(data) = trimmed
+                                    .strip_prefix("data:")
+                                    .or_else(|| trimmed.strip_prefix("data: "))
+                                {
+                                    if let Some((u, has_err)) =
+                                        extract_codex_image_stream_usage(data)
+                                    {
+                                        if let Some(u) = u {
+                                            captured_usage = Some(u);
+                                        }
+                                        if has_err {
+                                            stream_had_error = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Some(Err(e)) => {
+                        transport_err = Some(e.to_string());
+                        let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                        break;
+                    }
+                }
+            }
+            drop(tx);
+
+            if let Some(guard) = lease_opt {
+                if transport_err.is_none() && !stream_had_error {
+                    guard.commit();
+                    guard.release_ok(None, None, None);
+                } else {
+                    guard.release_failure(
+                        scheduler_proto::ReleaseOutcome::Error,
+                        action_failure_report(
+                            502,
+                            Some("image_stream_failed"),
+                            transport_err.as_deref(),
+                            None,
+                            None,
+                            None,
+                        ),
+                        None,
+                    );
+                }
+            }
+
+            let billing_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            record_action_billing_and_log(
+                &dp_bg,
+                &api_key_bg,
+                &req_headers_bg,
+                conc_bg.take(),
+                inflight,
+                billing_deadline,
+                ActionBillingLogSpec {
+                    request_id: &req_id_bg,
+                    method: "POST",
+                    path: &req_path_bg,
+                    protocol: "openai.images",
+                    via: "codex-images-sse",
+                    req_model: &raw_model_bg,
+                    up_model: &raw_model_bg,
+                    vm_id: Some(&vm_id),
+                    account_id: Some(&account_id),
+                    status: status.as_u16(),
+                    attempt_count: attempts as i32,
+                    duration_ms: started_at.elapsed().as_millis() as i64,
+                    usage_json: captured_usage.as_ref(),
+                    is_images: true,
+                    inbound_val: Some(&inbound_bg),
+                    outbound_val: Some(&outbound_bg),
+                    response_val: None,
+                    response_headers: Some(&up_headers_bg),
+                    error_code: transport_err
+                        .as_ref()
+                        .map(|_| "upstream_transport".to_owned()),
+                    error_message: transport_err,
+                },
+            )
+            .await;
+        });
+
+        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        let content_type = up_headers
+            .get(header::CONTENT_TYPE)
+            .cloned()
+            .unwrap_or_else(|| HeaderValue::from_static("text/event-stream; charset=utf-8"));
+        let mut resp = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, content_type)
+            .header(header::CACHE_CONTROL, "no-cache")
+            .body(Body::from_stream(body_stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
+        return resp;
+    }
+
     let (mut status, mut up_headers, mut payload, vm_id, account_id, attempts) =
         match execute_codex_account_op_with_failover(
             dp,
@@ -6159,6 +6756,7 @@ async fn handle_images_inner(
             resp.headers_mut().insert(header::RETRY_AFTER, hv);
         }
     }
+    forward_codex_image_quota_headers(&up_headers, resp.headers_mut());
     resp
 }
 
@@ -6981,5 +7579,35 @@ mod tests {
             &hdr_true,
             r#"{"data":[{"b64_json":"abc"}]}"#,
         ));
+    }
+
+    #[test]
+    fn codex_image_stream_usage_extraction_and_quota_header_forwarding() {
+        let big_b64 = "A".repeat(4096);
+        let event_json = format!(
+            r#"{{"type":"image_generation.completed","b64_json":"{big_b64}","usage":{{"input_tokens":120,"output_tokens":340,"total_tokens":460,"input_tokens_details":{{"text_tokens":20,"image_tokens":100}},"output_tokens_details":{{"image_tokens":340}}}}}}"#
+        );
+        let (usage_opt, has_err) =
+            extract_codex_image_stream_usage(&event_json).expect("usage extracted");
+        assert!(!has_err);
+        let usage = usage_opt.expect("usage object");
+        assert_eq!(usage["input_tokens_details"]["image_tokens"], 100);
+        assert_eq!(usage["output_tokens_details"]["image_tokens"], 340);
+
+        let mut src = HeaderMap::new();
+        src.insert(
+            "x-image-gen-primary-used-percent",
+            HeaderValue::from_static("42"),
+        );
+        src.insert(
+            "x-imagegen-premium-allowed",
+            HeaderValue::from_static("100"),
+        );
+        src.insert("x-internal-secret", HeaderValue::from_static("nope"));
+        let mut dst = HeaderMap::new();
+        forward_codex_image_quota_headers(&src, &mut dst);
+        assert_eq!(dst.get("x-image-gen-primary-used-percent").unwrap(), "42");
+        assert_eq!(dst.get("x-imagegen-premium-allowed").unwrap(), "100");
+        assert!(dst.get("x-internal-secret").is_none());
     }
 }

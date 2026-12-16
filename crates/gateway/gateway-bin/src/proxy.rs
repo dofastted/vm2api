@@ -4680,6 +4680,22 @@ async fn handle_responses_websocket(
     })
 }
 
+#[derive(serde::Deserialize)]
+struct WsControlFramePeek<'a> {
+    #[serde(rename = "type", default, borrow)]
+    kind: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// Inspect only the top-level `"type"` field of an incoming Responses WS frame without
+/// materializing a `serde_json::Value` DOM for large request bodies.
+pub(crate) fn peek_ws_control_frame_kind(frame_bytes: &[u8]) -> Option<String> {
+    let peek: WsControlFramePeek<'_> = serde_json::from_slice(frame_bytes).ok()?;
+    match peek.kind.as_deref() {
+        Some(k @ ("ping" | "response.cancel" | "interrupt")) => Some(k.to_owned()),
+        _ => None,
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "WebSocket session task owns socket, dataplane, auth token, rate limiter, and inflight guard"
@@ -4719,24 +4735,23 @@ async fn run_responses_ws_session(
             continue;
         }
 
-        // Ignore or acknowledge control frames (`ping`, `response.cancel`, `interrupt`).
-        if let Ok(ctrl) = serde_json::from_slice::<serde_json::Value>(&frame_bytes) {
-            if let Some(t) = ctrl.get("type").and_then(|v| v.as_str()) {
-                if t == "ping" {
-                    let _ = socket
-                        .send(WsMessage::Text(r#"{"type":"pong"}"#.into()))
-                        .await;
-                    continue;
-                }
-                if t == "response.cancel" || t == "interrupt" {
-                    let ack = json!({
-                        "type": "response.cancelled",
-                        "sequence_number": 0,
-                    })
-                    .to_string();
-                    let _ = socket.send(WsMessage::Text(ack.into())).await;
-                    continue;
-                }
+        // Lightweight zero-DOM peek for control frames (`ping`, `response.cancel`, `interrupt`)
+        // so normal turn payloads are parsed only once by `OpenAiResponsesWireParser`.
+        if let Some(kind) = peek_ws_control_frame_kind(&frame_bytes) {
+            if kind == "ping" {
+                let _ = socket
+                    .send(WsMessage::Text(r#"{"type":"pong"}"#.into()))
+                    .await;
+                continue;
+            }
+            if kind == "response.cancel" || kind == "interrupt" {
+                let ack = json!({
+                    "type": "response.cancelled",
+                    "sequence_number": 0,
+                })
+                .to_string();
+                let _ = socket.send(WsMessage::Text(ack.into())).await;
+                continue;
             }
         }
 
@@ -4906,29 +4921,98 @@ async fn run_responses_ws_session(
 
         match dp.failover.execute_unified(u_ctx).await {
             Ok(UnifiedExecutionOutcome::Stream(mut stream_resp)) => {
+                let turn_cancel = gateway_upstream::CancelToken::new();
                 let mut line_buf = Vec::new();
                 let mut client_closed = false;
-                while let Some(chunk) = stream_resp.body_rx.recv().await {
-                    line_buf.extend_from_slice(&chunk);
-                    while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
-                        let line_bytes: Vec<u8> = line_buf.drain(..=nl).collect();
-                        let line = String::from_utf8_lossy(&line_bytes);
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty()
-                            && socket
-                                .send(WsMessage::Text(trimmed.to_owned().into()))
-                                .await
-                                .is_err()
-                        {
-                            client_closed = true;
-                            break;
+                let mut turn_cancelled = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_in = socket.recv() => {
+                            match maybe_in {
+                                Some(Ok(WsMessage::Text(utf8))) => {
+                                    match peek_ws_control_frame_kind(utf8.as_bytes()).as_deref() {
+                                        Some("ping") => {
+                                            if socket
+                                                .send(WsMessage::Text(r#"{"type":"pong"}"#.into()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                turn_cancel.cancel();
+                                                client_closed = true;
+                                                break;
+                                            }
+                                        }
+                                        Some("response.cancel" | "interrupt") => {
+                                            turn_cancel.cancel();
+                                            turn_cancelled = true;
+                                            let ack = json!({
+                                                "type": "response.cancelled",
+                                                "sequence_number": 0,
+                                            })
+                                            .to_string();
+                                            if socket
+                                                .send(WsMessage::Text(ack.into()))
+                                                .await
+                                                .is_err()
+                                            {
+                                                client_closed = true;
+                                            }
+                                            break;
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                Some(Ok(WsMessage::Ping(p))) => {
+                                    if socket.send(WsMessage::Pong(p)).await.is_err() {
+                                        turn_cancel.cancel();
+                                        client_closed = true;
+                                        break;
+                                    }
+                                }
+                                Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Binary(_))) => {}
+                                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {
+                                    turn_cancel.cancel();
+                                    client_closed = true;
+                                    let _ = tokio::time::timeout(
+                                        std::time::Duration::from_secs(1),
+                                        socket.flush(),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                            }
+                        }
+                        maybe_chunk = stream_resp.body_rx.recv() => {
+                            let Some(chunk) = maybe_chunk else {
+                                break;
+                            };
+                            line_buf.extend_from_slice(&chunk);
+                            while let Some(nl) = line_buf.iter().position(|&b| b == b'\n') {
+                                let line_bytes: Vec<u8> = line_buf.drain(..=nl).collect();
+                                let line = String::from_utf8_lossy(&line_bytes);
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty()
+                                    && socket
+                                        .send(WsMessage::Text(trimmed.to_owned().into()))
+                                        .await
+                                        .is_err()
+                                {
+                                    turn_cancel.cancel();
+                                    client_closed = true;
+                                    break;
+                                }
+                            }
+                            if client_closed {
+                                break;
+                            }
                         }
                     }
-                    if client_closed {
-                        break;
-                    }
                 }
-                if !client_closed && !line_buf.is_empty() {
+                // Drop `stream_resp` before any further await so `body_rx` closes immediately,
+                // waking `tx.closed()` in `unified.rs` to cancel the upstream WS/HTTP turn.
+                drop(stream_resp);
+                if !client_closed && !turn_cancelled && !line_buf.is_empty() {
                     let rem = String::from_utf8_lossy(&line_buf);
                     let trimmed = rem.trim();
                     if !trimmed.is_empty() {
@@ -5845,6 +5929,29 @@ mod tests {
                 false,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn ws_control_frame_peek_detects_control_without_dom_parse() {
+        assert_eq!(
+            peek_ws_control_frame_kind(br#"{"type":"ping"}"#).as_deref(),
+            Some("ping")
+        );
+        assert_eq!(
+            peek_ws_control_frame_kind(br#"{"type":"response.cancel","response_id":"r1"}"#)
+                .as_deref(),
+            Some("response.cancel")
+        );
+        assert_eq!(
+            peek_ws_control_frame_kind(br#"{"type":"interrupt"}"#).as_deref(),
+            Some("interrupt")
+        );
+        assert_eq!(
+            peek_ws_control_frame_kind(
+                br#"{"type":"response.create","model":"gpt-5.4","input":[{"role":"user","content":"big payload"}]}"#
+            ),
+            None
         );
     }
 }

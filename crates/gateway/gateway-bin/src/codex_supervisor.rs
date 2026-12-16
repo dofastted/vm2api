@@ -826,12 +826,75 @@ pub fn resolve_slot_proxy(vm: &Value) -> (String, bool) {
     (url, required)
 }
 
+pub fn default_codex_ws_limits_json(routing: Option<&Value>) -> Value {
+    let mut map = Map::new();
+    map.insert("global_connecting".into(), json!(0u64));
+    map.insert("proxy_connecting".into(), json!(0u64));
+    map.insert("proxy_retries_per_second".into(), json!(8u64));
+    map.insert("proxy_connections".into(), json!(0u64));
+    map.insert("fallback_after_ms".into(), json!(800u64));
+    map.insert("read_idle_ms".into(), json!(300_000u64));
+    map.insert("max_age_ms".into(), json!(3_300_000u64));
+    map.insert("idle_ttl_ms".into(), json!(240_000u64));
+    map.insert("idle_limit".into(), json!(0u64));
+    if let Some(overrides) = routing
+        .and_then(|r| r.get("codex"))
+        .and_then(|c| c.get("ws_limits"))
+        .and_then(Value::as_object)
+    {
+        for key in [
+            "global_connecting",
+            "proxy_connecting",
+            "proxy_retries_per_second",
+            "proxy_connections",
+            "fallback_after_ms",
+            "read_idle_ms",
+            "max_age_ms",
+            "idle_ttl_ms",
+            "idle_limit",
+        ] {
+            if let Some(v) = overrides.get(key).and_then(Value::as_u64) {
+                map.insert(key.into(), json!(v));
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+pub fn default_codex_ingress_limits_json(routing: Option<&Value>) -> Value {
+    let mut map = Map::new();
+    map.insert("requests".into(), json!(128u64));
+    map.insert("body_mib".into(), json!(256u64));
+    map.insert("images".into(), json!(4u64));
+    if let Some(overrides) = routing
+        .and_then(|r| r.get("codex"))
+        .and_then(|c| c.get("ingress_limits"))
+        .and_then(Value::as_object)
+    {
+        for key in ["requests", "body_mib", "images"] {
+            if let Some(v) = overrides.get(key).and_then(Value::as_u64) {
+                map.insert(key.into(), json!(v));
+            }
+        }
+    }
+    Value::Object(map)
+}
+
 /// `SharedConfig`. `oauth_token_url` is the contract-test token endpoint (Node `oauthTokenUrl`);
 /// the kernel honours it only with `test_endpoints` on, which also forces it here.
 fn build_shared_kernel_config_doc(
     sock_path: &Path,
     token: &str,
     oauth_token_url: Option<&str>,
+) -> Value {
+    build_shared_kernel_config_doc_with_routing(sock_path, token, oauth_token_url, None)
+}
+
+pub fn build_shared_kernel_config_doc_with_routing(
+    sock_path: &Path,
+    token: &str,
+    oauth_token_url: Option<&str>,
+    routing: Option<&Value>,
 ) -> Value {
     let test_endpoints = oauth_token_url.is_some()
         || std::env::var("KIN_CODEX_TEST_ENDPOINTS").ok().as_deref() == Some("1");
@@ -840,6 +903,8 @@ fn build_shared_kernel_config_doc(
         "internal_token": token,
         "max_accounts": DEFAULT_SHARED_MAX_ACCOUNTS,
         "breaker_cooldown_ms": DEFAULT_BREAKER_COOLDOWN_MS,
+        "ws_limits": default_codex_ws_limits_json(routing),
+        "ingress_limits": default_codex_ingress_limits_json(routing),
         "test_endpoints": test_endpoints,
     });
     if let Some(url) = oauth_token_url {
@@ -2538,6 +2603,14 @@ impl CodexKernelSupervisor {
         if let Some(ce) = identity.client_environment {
             cfg_map.insert("client_environment".into(), ce);
         }
+        cfg_map.insert(
+            "ws_limits".into(),
+            default_codex_ws_limits_json(Some(routing)),
+        );
+        cfg_map.insert(
+            "ingress_limits".into(),
+            default_codex_ingress_limits_json(Some(routing)),
+        );
         cfg_map.insert("test_endpoints".into(), json!(test_endpoints));
         let cfg_doc = Value::Object(cfg_map);
         let cfg_bytes = serde_json::to_vec_pretty(&cfg_doc)
@@ -5011,5 +5084,33 @@ finally:
             .stop_per_slot_codex_kernel("vm-prof-01")
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn shared_and_per_slot_kernel_config_emit_ws_and_ingress_limits() {
+        let cfg = build_shared_kernel_config_doc(Path::new("/tmp/codex.sock"), "tok-1", None);
+        assert_eq!(cfg["ws_limits"]["fallback_after_ms"], 800);
+        assert_eq!(cfg["ws_limits"]["proxy_retries_per_second"], 8);
+        assert_eq!(cfg["ws_limits"]["read_idle_ms"], 300_000);
+        assert_eq!(cfg["ws_limits"]["max_age_ms"], 3_300_000);
+        assert_eq!(cfg["ws_limits"]["idle_ttl_ms"], 240_000);
+        assert_eq!(cfg["ingress_limits"]["requests"], 128);
+        assert_eq!(cfg["ingress_limits"]["body_mib"], 256);
+        assert_eq!(cfg["ingress_limits"]["images"], 4);
+
+        let routing = json!({
+            "codex": {
+                "ws_limits": {"fallback_after_ms": 650, "proxy_retries_per_second": 12},
+                "ingress_limits": {"requests": 256, "images": 8}
+            }
+        });
+        let ws = default_codex_ws_limits_json(Some(&routing));
+        assert_eq!(ws["fallback_after_ms"], 650);
+        assert_eq!(ws["proxy_retries_per_second"], 12);
+        assert_eq!(ws["idle_ttl_ms"], 240_000);
+        let ing = default_codex_ingress_limits_json(Some(&routing));
+        assert_eq!(ing["requests"], 256);
+        assert_eq!(ing["body_mib"], 256);
+        assert_eq!(ing["images"], 8);
     }
 }
