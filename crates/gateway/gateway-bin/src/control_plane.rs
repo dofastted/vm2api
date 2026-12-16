@@ -586,6 +586,7 @@ impl ControlPlaneRuntime {
             vm_store: Arc::clone(&vm_store),
             routing: Arc::clone(&routing),
             policy_store: Arc::clone(&policy_store),
+            gpt_policy: Arc::clone(&gpt_policy),
             credentials: Arc::clone(&credentials),
             cluster: Arc::clone(&cluster),
             engine: Arc::clone(&engine),
@@ -662,7 +663,7 @@ impl ControlPlaneRuntime {
             panel_state_slot,
             cp_routes_state: Arc::clone(&cp_routes_state),
             sched_events: Arc::clone(&sched_hub),
-            http_client: http_direct,
+            http_client: http_direct.clone(),
             pg_notify_active,
         });
 
@@ -680,6 +681,9 @@ impl ControlPlaneRuntime {
                 on_resync: Arc::clone(&on_resync),
                 store: vm2_store.clone(),
                 policy: Arc::clone(&policy_store),
+                gpt_policy: Arc::clone(&gpt_policy),
+                data_dir: cfg.data_dir.clone(),
+                http_client: http_direct,
             })
             .await,
         );
@@ -1129,7 +1133,14 @@ fn collect_local_codex_vms(vm_store: &VmStore) -> Vec<Value> {
                 .get("node_id")
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.trim().is_empty());
-            (vm2_schedcfg::codex::is_codex_vm(&val) && !is_remote).then_some(val)
+            let status = val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let hard_down = matches!(status.as_str(), "stopped" | "dead" | "error" | "disabled");
+            (vm2_schedcfg::codex::is_codex_vm(&val) && !is_remote && !hard_down).then_some(val)
         })
         .collect()
 }

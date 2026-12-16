@@ -1877,6 +1877,7 @@ pub struct ResponsesUpstreamEventDecoder {
     origin_account_id: Option<CompactString>,
     message_started: bool,
     saw_stream_activity: bool,
+    output_started: bool,
     terminated: bool,
     emitted_stop: bool,
     saw_tool_call: bool,
@@ -1911,6 +1912,12 @@ impl ResponsesUpstreamEventDecoder {
 
     pub fn has_emitted_stop(&self) -> bool {
         self.emitted_stop
+    }
+
+    /// True once replaying the request could duplicate output or a hosted tool call.
+    /// Some tool progress frames have no corresponding flat event.
+    pub fn has_started_output(&self) -> bool {
+        self.output_started
     }
 
     fn alloc_index(&mut self) -> u32 {
@@ -2619,6 +2626,7 @@ impl UpstreamEventDecoder for ResponsesUpstreamEventDecoder {
                     == ev_name
             {
                 self.saw_stream_activity = true;
+                self.output_started = true;
                 let idx_key = frame.output_index.map(|i| format!("out:{i}"));
                 let id_key = frame
                     .item_id
@@ -2783,7 +2791,9 @@ impl ResponsesUpstreamEventDecoder {
         match ev_type {
             "response.created" | "response.in_progress" => {
                 self.ensure_message_started(out);
+                return Ok(());
             }
+            "" | "ping" | "keepalive" | "response.keepalive" => return Ok(()),
             "response.output_item.added" => {
                 if let Some(item) = val.get("item") {
                     self.handle_output_item(item, output_index, item_id, false, out);
@@ -2947,6 +2957,7 @@ impl ResponsesUpstreamEventDecoder {
                 let err = extract_responses_stream_error(val);
                 self.terminated = true;
                 out.push(FlatStreamEvent::Error(err));
+                return Ok(());
             }
             "response.completed" | "response.done" | "response.incomplete" => {
                 let resp = val.get("response").unwrap_or(val);
@@ -2996,6 +3007,9 @@ impl ResponsesUpstreamEventDecoder {
             _ => {}
         }
 
+        // Only opening frames, heartbeats and failures may leave the stream replayable.
+        // Commit even on unknown progress events before a new tool is supported here.
+        self.output_started = true;
         Ok(())
     }
 }

@@ -961,20 +961,59 @@ pub fn parse_vm_runtime_record(
         .map(CompactString::from);
 
     let proxy_url = obj.get("proxy").and_then(|p| {
-        p.get("url")
+        if let Some(raw_url) = p
+            .get("url")
             .or_else(|| p.get("raw"))
             .and_then(|v| v.as_str())
-            .map(ToString::to_string)
-            .or_else(|| {
-                let host = p.get("host")?.as_str()?;
-                let port = p.get("port")?.as_u64()?;
-                let scheme = p
-                    .get("protocol")
-                    .or_else(|| p.get("scheme"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("socks5");
-                Some(format!("{scheme}://{host}:{port}"))
-            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if raw_url
+                .get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5://"))
+            {
+                return Some(format!("socks5h://{}", &raw_url[9..]));
+            }
+            if raw_url
+                .get(..10)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5h://"))
+            {
+                return Some(format!("socks5h://{}", &raw_url[10..]));
+            }
+            return Some(raw_url.to_owned());
+        }
+        let host = p.get("host")?.as_str()?.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let port = p.get("port").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+        })?;
+        if port == 0 {
+            return None;
+        }
+        let raw_scheme = p
+            .get("protocol")
+            .or_else(|| p.get("scheme"))
+            .or_else(|| p.get("type"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("socks5h");
+        let scheme = if raw_scheme.eq_ignore_ascii_case("http") {
+            "http"
+        } else if raw_scheme.eq_ignore_ascii_case("https") {
+            "https"
+        } else {
+            "socks5h"
+        };
+        let formatted_host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        };
+        Some(format!("{scheme}://{formatted_host}:{port}"))
     });
 
     // Matches `src/lib/vm/proxy-policy.mjs` (`!proxyBlockedReason(vm.proxy)`):
@@ -1071,6 +1110,98 @@ pub fn parse_vm_runtime_record(
             .map(str::to_owned)
     };
 
+    // Effective slot OS family & workspace root from `machine_profile` / `fingerprint`.
+    // Real KVM slots always run Linux (`"linux"`) and discard any stale non-Linux `work_root`.
+    let normalize_os_family = |raw: &str| -> Option<&'static str> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linux" => Some("linux"),
+            "darwin" | "macos" | "osx" => Some("darwin"),
+            "win32" | "windows" | "win" => Some("win32"),
+            _ => None,
+        }
+    };
+    let path_matches_os = |path: &str, os: &str| -> bool {
+        let trimmed = path.trim();
+        if trimmed.is_empty() || trimmed.len() > 512 || trimmed.chars().any(|c| c.is_control()) {
+            return false;
+        }
+        let b = trimmed.as_bytes();
+        let is_win = (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'))
+            || trimmed.starts_with(r"\\");
+        let is_mac = trimmed == "/Users"
+            || trimmed.starts_with("/Users/")
+            || trimmed.starts_with("/Volumes/")
+            || trimmed.starts_with("/Applications/")
+            || trimmed.starts_with("/Library/");
+        let is_linux_home = trimmed == "/home"
+            || trimmed.starts_with("/home/")
+            || trimmed == "/root"
+            || trimmed.starts_with("/root/");
+        match os {
+            "win32" => is_win,
+            "darwin" => trimmed.starts_with('/') && !is_linux_home,
+            _ => trimmed.starts_with('/') && !is_mac,
+        }
+    };
+    let raw_os_family = obj
+        .get("machine_profile")
+        .and_then(|m| m.get("os_family"))
+        .or_else(|| obj.get("fingerprint").and_then(|f| f.get("os_family")))
+        .or_else(|| obj.get("os_family"))
+        .and_then(|v| v.as_str())
+        .and_then(normalize_os_family);
+    let effective_os = if is_kvm {
+        "linux"
+    } else {
+        raw_os_family.unwrap_or("linux")
+    };
+    let slot_os_family = if is_kvm || raw_os_family.is_some() {
+        Some(CompactString::const_new(effective_os))
+    } else {
+        None
+    };
+
+    let mp_str = |key: &str| -> Option<&str> {
+        obj.get("machine_profile")
+            .and_then(|m| m.get(key))
+            .or_else(|| obj.get("fingerprint").and_then(|f| f.get(key)))
+            .or_else(|| obj.get(key))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let candidate_work_root = mp_str("effective_work_root")
+        .or_else(|| mp_str("work_root"))
+        .map(str::to_owned)
+        .or_else(|| {
+            mp_str("machine_home").map(|home| match effective_os {
+                "win32" => format!(r"{}\work", home.trim_end_matches(['\\', '/'])),
+                _ => format!("{}/work", home.trim_end_matches(['\\', '/'])),
+            })
+        })
+        .or_else(|| {
+            mp_str("username").map(|user| match effective_os {
+                "darwin" => format!("/Users/{user}/work"),
+                "win32" => format!(r"C:\Users\{user}\work"),
+                _ => format!("/home/{user}/work"),
+            })
+        });
+    let slot_work_root = candidate_work_root
+        .filter(|root| path_matches_os(root, effective_os))
+        .or_else(|| {
+            // If KVM had a stale non-Linux `work_root`, still allow `/home/<username>/work`.
+            if is_kvm {
+                mp_str("username")
+                    .map(|user| format!("/home/{user}/work"))
+                    .filter(|root| path_matches_os(root, "linux"))
+            } else {
+                None
+            }
+        });
+
     let persona_preset = obj
         .get("persona_preset")
         .and_then(|v| v.as_str())
@@ -1130,6 +1261,8 @@ pub fn parse_vm_runtime_record(
         guest_machine_id,
         is_kvm,
         virtual_cwd,
+        slot_os_family,
+        slot_work_root,
         persona_preset,
         prompt_mask_override,
         model_denied_until,
@@ -2087,6 +2220,72 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_normalizes_socks5_proxy_urls_to_socks5h() {
+        let root = Path::new("/tmp/gateway-store-proxy-norm-test");
+        let cases = [
+            (
+                serde_json::json!({
+                    "id": "vm-url-socks5",
+                    "proxy": { "id": "px-1", "url": "socks5://alice:p%40ss@1.2.3.4:1080" }
+                }),
+                Some("socks5h://alice:p%40ss@1.2.3.4:1080"),
+            ),
+            (
+                serde_json::json!({
+                    "id": "vm-url-upper-socks5",
+                    "proxy": { "url": "SOCKS5://[2001:db8::1]:1080" }
+                }),
+                Some("socks5h://[2001:db8::1]:1080"),
+            ),
+            (
+                serde_json::json!({
+                    "id": "vm-host-port-default",
+                    "proxy": { "host": "1.2.3.4", "port": 1080 }
+                }),
+                Some("socks5h://1.2.3.4:1080"),
+            ),
+            (
+                serde_json::json!({
+                    "id": "vm-host-port-socks5-ipv6",
+                    "proxy": { "host": "2001:db8::1", "port": 1080, "scheme": "socks5" }
+                }),
+                Some("socks5h://[2001:db8::1]:1080"),
+            ),
+            (
+                serde_json::json!({
+                    "id": "vm-http-preserved",
+                    "proxy": { "url": "http://127.0.0.1:8080" }
+                }),
+                Some("http://127.0.0.1:8080"),
+            ),
+            (
+                serde_json::json!({
+                    "id": "vm-https-preserved",
+                    "proxy": { "host": "proxy.example.com", "port": 8443, "protocol": "https" }
+                }),
+                Some("https://proxy.example.com:8443"),
+            ),
+        ];
+
+        for (raw, expected) in cases {
+            let rec = parse_vm_runtime_record(root, &raw, &serde_json::json!({}))
+                .expect("vm record parses");
+            assert_eq!(rec.proxy_url.as_deref(), expected, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn parse_vm_runtime_record_preserves_non_ascii_legacy_proxy_value() {
+        let raw = serde_json::json!({
+            "id": "vm-legacy-proxy",
+            "proxy": { "id": "px-legacy", "raw": "代理出口:1080" }
+        });
+        let record = parse_vm_runtime_record(Path::new("/tmp"), &raw, &serde_json::json!({}))
+            .expect("legacy VM record parses");
+        assert_eq!(record.proxy_url.as_deref(), Some("代理出口:1080"));
     }
 
     const CRED_V1: &str = r#"{"t":"v1"}"#;

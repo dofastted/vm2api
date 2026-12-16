@@ -3,40 +3,30 @@
 use gateway_ir::{FlatBlock, NormalizedFlatRequest};
 use serde_json::Value;
 
-/// Calibration mode for `/v1/messages/count_tokens` and local token counting endpoints.
+/// Execution mode for `count_tokens` endpoints.
+///
+/// Always resolves to [`Self::Local`]: missing values as well as legacy `"calibrated"`,
+/// `"passthrough"`, and any other stored values are accepted and forced to local estimation.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CountTokensMode {
-    /// Forward to upstream when supported and calibrate away gateway-injected overhead;
-    /// falls back to local calibrated estimation when upstream does not expose `count_tokens`.
-    #[default]
-    Calibrated,
     /// Compute locally using the CJK-aware calibrated estimator without dialing upstream.
+    #[default]
     Local,
-    /// Pass through upstream `input_tokens` verbatim (subject to `usage_passthrough_presets`
-    /// masking if enabled), falling back to local calibrated estimation on 404/405/501.
+    /// Legacy variant kept for compatibility; forced to [`Self::Local`] at runtime.
+    Calibrated,
+    /// Legacy variant kept for compatibility; forced to [`Self::Local`] at runtime.
     Passthrough,
 }
 
 impl CountTokensMode {
-    pub fn from_routing_json(routing_raw: &Value) -> Self {
-        match routing_raw
-            .get("compatibility")
-            .and_then(|c| c.get("count_tokens_mode"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("local") => Self::Local,
-            Some("passthrough") => Self::Passthrough,
-            _ => Self::Calibrated,
-        }
+    pub fn from_routing_json(_routing_raw: &Value) -> Self {
+        Self::Local
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Calibrated => "calibrated",
             Self::Local => "local",
+            Self::Calibrated => "calibrated",
             Self::Passthrough => "passthrough",
         }
     }
@@ -175,7 +165,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn count_tokens_enabled_defaults_open_and_mode_defaults_calibrated() {
+    fn count_tokens_enabled_defaults_open_and_mode_forces_local() {
         assert!(is_count_tokens_enabled(&json!({})));
         assert!(is_count_tokens_enabled(&json!({ "compatibility": {} })));
         assert!(is_count_tokens_enabled(
@@ -185,9 +175,10 @@ mod tests {
             &json!({ "compatibility": { "count_tokens": false } })
         ));
 
+        assert_eq!(CountTokensMode::default(), CountTokensMode::Local);
         assert_eq!(
             CountTokensMode::from_routing_json(&json!({})),
-            CountTokensMode::Calibrated
+            CountTokensMode::Local
         );
         assert_eq!(
             CountTokensMode::from_routing_json(
@@ -197,9 +188,21 @@ mod tests {
         );
         assert_eq!(
             CountTokensMode::from_routing_json(
+                &json!({ "compatibility": { "count_tokens_mode": "calibrated" } })
+            ),
+            CountTokensMode::Local
+        );
+        assert_eq!(
+            CountTokensMode::from_routing_json(
                 &json!({ "compatibility": { "count_tokens_mode": "passthrough" } })
             ),
-            CountTokensMode::Passthrough
+            CountTokensMode::Local
+        );
+        assert_eq!(
+            CountTokensMode::from_routing_json(
+                &json!({ "compatibility": { "count_tokens_mode": "legacy_custom" } })
+            ),
+            CountTokensMode::Local
         );
     }
 

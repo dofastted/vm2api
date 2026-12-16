@@ -3072,6 +3072,10 @@ async fn ephemeral_summary_and_probe_follow_session_pin_without_sticking() {
         r2.explain.affinity.why,
         Some(AffinityWhy::EphemeralFollowSession)
     );
+    assert!(
+        !r2.stood_in,
+        "EphemeralFollowSession on normal pinned slot must not set stood_in=true"
+    );
     eng.commit(CommitRequest {
         lease_id: r2.lease_id.clone(),
     });
@@ -3088,6 +3092,10 @@ async fn ephemeral_summary_and_probe_follow_session_pin_without_sticking() {
     probe.is_ephemeral_probe = true;
     let r3 = eng.acquire(probe).await.unwrap();
     assert_eq!(r3.selected_node.node_key, "claude_vm:vm2");
+    assert!(
+        !r3.stood_in,
+        "auxiliary/ephemeral probe following own pinned slot must keep stood_in=false"
+    );
     release_ok(&eng, &r3.lease_id);
 
     // The summary session left no stick: a non-ephemeral request on it ranks fresh.

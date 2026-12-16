@@ -265,9 +265,11 @@ fn rand_bytes4() -> [u8; 4] {
     b
 }
 
-/// `slotRegistry.ensureSlot(id, displayName, createdAt)` → `(slot_code, slot_seq)`.
+/// `slotRegistry.ensureSlot(id, provider, displayName, createdAt)` → `(slot_code, slot_seq)`.
 pub type EnsureSlotFn =
-    Arc<dyn Fn(&str, Option<&str>, &str) -> Option<(String, f64)> + Send + Sync>;
+    Arc<dyn Fn(&str, &str, Option<&str>, &str) -> Option<(String, f64)> + Send + Sync>;
+/// `slotRegistry.syncSlotMetadata({ rawId, provider, displayName })`.
+pub type SyncSlotDisplayNameFn = Arc<dyn Fn(&str, &str, &str) + Send + Sync>;
 /// A pool row by id (snapshot view).
 pub type ProxyRowFn = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
@@ -281,8 +283,10 @@ pub struct HostCreateEnv {
     pub package: Arc<vm2_crag::package::FsPackageTrust>,
     /// `slotRegistry.ensureSlot(...)` → `(slot_code, slot_seq)` (vm2-store slot identities).
     pub ensure_slot: EnsureSlotFn,
+    /// Optional `slotRegistry.syncSlotMetadata` callback when default slot name adopts `slot_code`.
+    pub sync_slot_name: Option<SyncSlotDisplayNameFn>,
     /// Pool row of a picked exit (`proxyPool.snapshot().proxies` view with
-    /// `bound_claude_count` / `bind_limit` / `blocked_reason`).
+    /// `bound_claude_count` / `bound_vm_ids` / `bind_limit` / `blocked_reason`).
     pub proxy_row: ProxyRowFn,
     pub random: Arc<dyn MachineRandom + Send + Sync>,
 }
@@ -369,7 +373,23 @@ impl CreateEnv for HostCreateEnv {
         display_name: Option<&str>,
         created_at: &str,
     ) -> Option<(String, f64)> {
-        (self.ensure_slot)(id, display_name, created_at)
+        (self.ensure_slot)(id, "anthropic", display_name, created_at)
+    }
+
+    fn ensure_slot_for_provider(
+        &self,
+        id: &str,
+        provider: &str,
+        display_name: Option<&str>,
+        created_at: &str,
+    ) -> Option<(String, f64)> {
+        (self.ensure_slot)(id, provider, display_name, created_at)
+    }
+
+    fn sync_slot_display_name(&self, id: &str, provider: &str, display_name: &str) {
+        if let Some(f) = &self.sync_slot_name {
+            f(id, provider, display_name);
+        }
     }
 
     /// The picked-exit check of the create route (panel-routes.mjs:9112-9130).
@@ -382,6 +402,11 @@ impl CreateEnv for HostCreateEnv {
         let used = row
             .get("bound_claude_count")
             .and_then(Value::as_f64)
+            .or_else(|| {
+                row.get("bound_vm_ids")
+                    .and_then(Value::as_array)
+                    .map(|a| a.len() as f64)
+            })
             .unwrap_or(0.0);
         let cap = row
             .get("bind_limit")

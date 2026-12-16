@@ -691,8 +691,8 @@ pub struct CustomFacts {
 /// Why no spec could be built (each maps to a Node failure).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SpecError {
-    #[error("Codex/GPT slots are not supported by the Rust control plane")]
-    CodexUnsupported,
+    #[error("host-runtime slots do not run in a Docker/KVM container")]
+    HostRuntimeNotContainer,
     #[error("{0}")]
     InvalidMachine(#[from] InvalidMachine),
     #[error("bound SOCKS5 network required; refusing host/bridge fallback")]
@@ -848,13 +848,16 @@ pub fn is_v4_custom_os_docker_slot(
     is_crag_debian13_kernel(&str_or_empty(vm.get("kernel"))) && !explicit_caps
 }
 
-/// `slotContainerCommand(vm, { wrapKernel, routing })` (Claude only).
+/// `slotContainerCommand(vm, { wrapKernel, routing })`.
 pub fn slot_container_command(
     vm: &JsValue,
     routing: &JsValue,
     wrap_kernel: bool,
     env: &SlotEnv,
 ) -> Vec<String> {
+    if is_codex_vm(vm) {
+        return vec!["sleep".into(), "infinity".into()];
+    }
     let exe = if wrap_kernel {
         format!(
             "{}/.kin/kin-kernel",
@@ -994,9 +997,6 @@ pub fn guest_machine_id_file(project_root: &str, vm: &JsValue) -> Option<String>
 
 /// Build the container spec for a local slot (Docker slot or KVM runner).
 pub fn build_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
-    if is_codex_vm(i.vm) {
-        return Err(SpecError::CodexUnsupported);
-    }
     if i.host.project_root.is_empty() {
         return Err(SpecError::ProjectRootRequired);
     }
@@ -1004,8 +1004,9 @@ pub fn build_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         return Err(SpecError::VmIdRequired);
     }
     match runtime_kind(i.vm) {
+        RuntimeKind::Host => Err(SpecError::HostRuntimeNotContainer),
         RuntimeKind::Kvm => kvm_runner_spec(i),
-        _ => docker_slot_spec(i),
+        RuntimeKind::Docker => docker_slot_spec(i),
     }
 }
 
@@ -1076,6 +1077,12 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     }
     a.push(RunArg::CapDrop("ALL".into()));
     a.extend(label_args(&id, &kernel, false));
+    if is_codex_vm(vm) {
+        a.push(RunArg::Label {
+            key: "kin.vm.role".into(),
+            value: crate::recreate::CODEX_SLOT_ROLE.into(),
+        });
+    }
     // dockerSlotUserArgs
     let user = slot_user(vm, &mode, env);
     let user_home = format!("/home/{user}");

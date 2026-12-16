@@ -75,10 +75,29 @@ struct CompiledAcTable {
     replacements: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TailSepMode {
+    /// Same OS family, `file://` URI, or `.claude/projects/<slug>` — leave trailing separators intact.
+    None,
+    /// Normalize trailing separators (`\` / JSON `\\`) to `/` (Win32 slot -> Linux/Darwin caller).
+    ToPosixSlash,
+    /// Normalize trailing separators (`/` / `\`) to `\` (prose) or `\\` (JSON) (Linux/Darwin slot -> Win32 caller).
+    ToWinBackslash,
+}
+
+struct CompiledPathAcTable {
+    ac: AhoCorasick,
+    patterns: Vec<String>,
+    replacements: Vec<String>,
+    tail_modes: Vec<TailSepMode>,
+    has_cross_os: bool,
+}
+
 #[derive(Default)]
 struct TextRewriteAcCache {
     redactions: Option<Arc<CompiledAcTable>>,
-    virtual_paths: Option<Arc<CompiledAcTable>>,
+    virtual_paths: Option<Arc<CompiledPathAcTable>>,
+    virtual_paths_json: Option<Arc<CompiledPathAcTable>>,
     git_shas: Option<Arc<CompiledAcTable>>,
 }
 
@@ -297,6 +316,7 @@ impl AttemptIdMap {
     #[inline]
     pub fn has_text_rewrites(&self) -> bool {
         !self.virtual_paths.is_empty()
+            || !self.virtual_paths.upstream_to_client.is_empty()
             || !self.git_shas.is_empty()
             || !self.redaction_placeholder_to_secret.is_empty()
     }
@@ -316,7 +336,7 @@ impl AttemptIdMap {
         }
         if !self.virtual_paths.upstream_to_client.is_empty() {
             let table = self.get_or_compile_virtual_paths_ac();
-            if let Some(replaced) = apply_compiled_ac(&cur, &table, false) {
+            if let Some(replaced) = apply_compiled_path_ac(&cur, &table, false) {
                 cur = Cow::Owned(replaced);
             }
         }
@@ -339,13 +359,29 @@ impl AttemptIdMap {
         compiled
     }
 
-    fn get_or_compile_virtual_paths_ac(&self) -> Arc<CompiledAcTable> {
+    fn get_or_compile_virtual_paths_ac(&self) -> Arc<CompiledPathAcTable> {
         let mut guard = self.ac_cache.lock();
         if let Some(ref existing) = guard.virtual_paths {
             return Arc::clone(existing);
         }
-        let compiled = Arc::new(compile_ac_table(&self.virtual_paths.upstream_to_client));
+        let compiled = Arc::new(compile_path_ac_table(
+            &self.virtual_paths.upstream_to_client,
+            false,
+        ));
         guard.virtual_paths = Some(Arc::clone(&compiled));
+        compiled
+    }
+
+    fn get_or_compile_virtual_paths_json_ac(&self) -> Arc<CompiledPathAcTable> {
+        let mut guard = self.ac_cache.lock();
+        if let Some(ref existing) = guard.virtual_paths_json {
+            return Arc::clone(existing);
+        }
+        let compiled = Arc::new(compile_path_ac_table(
+            &self.virtual_paths.upstream_to_client,
+            true,
+        ));
+        guard.virtual_paths_json = Some(Arc::clone(&compiled));
         compiled
     }
 
@@ -365,7 +401,28 @@ impl AttemptIdMap {
         slot_virtual_path: impl Into<String>,
     ) {
         self.virtual_paths.insert(client_path, slot_virtual_path);
-        self.ac_cache.get_mut().virtual_paths = None;
+        let cache = self.ac_cache.get_mut();
+        cache.virtual_paths = None;
+        cache.virtual_paths_json = None;
+    }
+
+    /// Records an additional upstream-to-client reverse path alias (e.g. JSON-escaped or
+    /// forward-slash variants of a virtual Windows slot path) without clobbering the
+    /// authoritative forward `client_to_upstream` mapping.
+    pub fn record_reverse_path_alias(
+        &mut self,
+        slot_virtual_alias: impl Into<String>,
+        client_path: impl Into<String>,
+    ) {
+        let u = slot_virtual_alias.into();
+        let c = client_path.into();
+        if u.is_empty() || c.is_empty() || u == c {
+            return;
+        }
+        self.virtual_paths.upstream_to_client.entry(u).or_insert(c);
+        let cache = self.ac_cache.get_mut();
+        cache.virtual_paths = None;
+        cache.virtual_paths_json = None;
     }
 
     pub fn to_slot_path<'a>(&'a self, client_path: &'a str) -> &'a str {
@@ -376,13 +433,75 @@ impl AttemptIdMap {
         self.virtual_paths.to_client(slot_path)
     }
 
-    /// Replaces any slot virtual path occurrences in `text` back to client paths.
+    /// Replaces any slot virtual path occurrences in `text` back to client paths, normalizing
+    /// path suffix separators (`\` <-> `/`) whenever restoring across different OS families.
     pub fn restore_virtual_paths_in_text(&self, text: &str) -> String {
         if self.virtual_paths.upstream_to_client.is_empty() || text.is_empty() {
             return text.to_owned();
         }
         let table = self.get_or_compile_virtual_paths_ac();
-        apply_compiled_ac(text, &table, false).unwrap_or_else(|| text.to_owned())
+        apply_compiled_path_ac(text, &table, false).unwrap_or_else(|| text.to_owned())
+    }
+
+    /// Replaces any slot virtual path occurrences inside raw JSON fragments (e.g. tool call
+    /// `partial_json`), properly JSON-escaping restored client paths (including UNC paths and
+    /// quotes) and normalizing cross-OS suffix separators (`\\` <-> `/`).
+    pub fn restore_virtual_paths_in_json(&self, json_text: &str) -> String {
+        if self.virtual_paths.upstream_to_client.is_empty() || json_text.is_empty() {
+            return json_text.to_owned();
+        }
+        let table = self.get_or_compile_virtual_paths_json_ac();
+        apply_compiled_path_ac(json_text, &table, true).unwrap_or_else(|| json_text.to_owned())
+    }
+
+    /// When streaming chunks across a cross-OS virtual path boundary, returns the byte offset of
+    /// a trailing cross-OS virtual path match whose path suffix has not yet hit a terminator
+    /// (capped at 512 bytes beyond the matched prefix), so the stream restorer can wait for the
+    /// remainder of the path before normalizing separators.
+    pub fn find_trailing_unterminated_cross_os_virtual_path(
+        &self,
+        text: &str,
+        is_json: bool,
+    ) -> Option<usize> {
+        if self.virtual_paths.upstream_to_client.is_empty() || text.is_empty() {
+            return None;
+        }
+        let table = if is_json {
+            self.get_or_compile_virtual_paths_json_ac()
+        } else {
+            self.get_or_compile_virtual_paths_ac()
+        };
+        if !table.has_cross_os {
+            return None;
+        }
+        const MAX_TAIL_HOLD: usize = 512;
+        let max_window = self.max_virtual_path_hold_bytes() + MAX_TAIL_HOLD;
+        let mut scan_start = text.len().saturating_sub(max_window);
+        while scan_start < text.len() && !text.is_char_boundary(scan_start) {
+            scan_start += 1;
+        }
+        let mut candidate: Option<usize> = None;
+        for m in table.ac.find_iter(&text[scan_start..]) {
+            let abs_start = scan_start + m.start();
+            let abs_end = scan_start + m.end();
+            let Some((pat, chosen_end)) =
+                resolve_path_ac_match(text, &table, abs_start, abs_end, m.pattern().as_usize())
+            else {
+                continue;
+            };
+            let mode = table.tail_modes[pat];
+            if mode == TailSepMode::None {
+                continue;
+            }
+            let tail = &text[chosen_end..];
+            if tail.len() > MAX_TAIL_HOLD {
+                continue;
+            }
+            if is_unterminated_path_tail(tail, is_json) {
+                candidate = Some(abs_start);
+            }
+        }
+        candidate
     }
 
     // --- Git SHA Mappings ---
@@ -425,15 +544,17 @@ impl AttemptIdMap {
             .unwrap_or(0)
     }
 
-    /// True if `tail` is a non-empty strict prefix of any recorded slot `virtual_path`.
+    /// True if `tail` equals or is a non-empty prefix of any recorded slot `virtual_path`
+    /// (or an exact `virtual_path` followed by a lone `.`, whose boundary depends on the next byte).
     pub fn is_incomplete_virtual_path_prefix(&self, tail: &str) -> bool {
         if tail.is_empty() {
             return false;
         }
-        self.virtual_paths
-            .upstream_to_client
-            .keys()
-            .any(|k| k.len() > tail.len() && k.starts_with(tail))
+        let exact_dot = tail.strip_suffix('.');
+        self.virtual_paths.upstream_to_client.keys().any(|k| {
+            (k.len() >= tail.len() && k.starts_with(tail))
+                || exact_dot.is_some_and(|without_dot| k == without_dot)
+        })
     }
 
     /// True if `tail` (a non-empty trailing hex run) equals or is a prefix of any recorded slot `git_sha`.
@@ -634,6 +755,314 @@ fn apply_compiled_ac(
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PathSepKind {
+    Neutral,
+    Posix,
+    WinBackslash,
+    WinForward,
+}
+
+fn classify_path_sep_kind(path: &str) -> PathSepKind {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"file://") {
+        return PathSepKind::Neutral;
+    }
+    if path.starts_with(".claude/") {
+        return PathSepKind::Neutral;
+    }
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        if bytes[2] == b'\\' {
+            return PathSepKind::WinBackslash;
+        }
+        if bytes[2] == b'/' {
+            return PathSepKind::WinForward;
+        }
+    }
+    if path.starts_with(r"\\") {
+        return PathSepKind::WinBackslash;
+    }
+    if path.starts_with('/') {
+        return PathSepKind::Posix;
+    }
+    PathSepKind::Neutral
+}
+
+fn escape_json_string_fragment(raw: &str) -> String {
+    match serde_json::to_string(raw) {
+        Ok(quoted) if quoted.len() >= 2 => quoted[1..quoted.len() - 1].to_owned(),
+        _ => raw.replace('\\', "\\\\").replace('"', "\\\""),
+    }
+}
+
+fn compile_path_ac_table(map: &HashMap<String, String>, is_json: bool) -> CompiledPathAcTable {
+    let mut pairs: Vec<(&str, &str)> = map
+        .iter()
+        .filter(|(k, v)| !k.is_empty() && k.as_str() != v.as_str())
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
+    let patterns: Vec<String> = pairs.iter().map(|(k, _)| (*k).to_owned()).collect();
+    let mut replacements = Vec::with_capacity(pairs.len());
+    let mut tail_modes = Vec::with_capacity(pairs.len());
+    let mut has_cross_os = false;
+    for &(slot_key, client_val) in &pairs {
+        let mode = match (
+            classify_path_sep_kind(slot_key),
+            classify_path_sep_kind(client_val),
+        ) {
+            (PathSepKind::WinBackslash | PathSepKind::WinForward, PathSepKind::Posix) => {
+                TailSepMode::ToPosixSlash
+            }
+            (PathSepKind::Posix, PathSepKind::WinBackslash) => TailSepMode::ToWinBackslash,
+            _ => TailSepMode::None,
+        };
+        if mode != TailSepMode::None {
+            has_cross_os = true;
+        }
+        tail_modes.push(mode);
+        replacements.push(if is_json {
+            escape_json_string_fragment(client_val)
+        } else {
+            client_val.to_owned()
+        });
+    }
+    let ac = AhoCorasick::builder()
+        .match_kind(MatchKind::LeftmostLongest)
+        .build(&patterns)
+        .expect("AhoCorasick build for AttemptIdMap virtual_paths");
+    CompiledPathAcTable {
+        ac,
+        patterns,
+        replacements,
+        tail_modes,
+        has_cross_os,
+    }
+}
+
+#[inline]
+fn is_path_tail_terminator_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'\r'
+            | b'\n'
+            | b'"'
+            | b'\''
+            | b'`'
+            | b'<'
+            | b'>'
+            | b')'
+            | b']'
+            | b'}'
+            | b','
+            | b';'
+            | b':'
+    )
+}
+
+fn is_unterminated_path_tail(tail: &str, is_json: bool) -> bool {
+    if tail.is_empty() {
+        return true;
+    }
+    let bytes = tail.as_bytes();
+    // Only hold if the tail immediately continues a path segment (starts with a path separator,
+    // or a lone trailing `\` in JSON that might become `\\` in the next chunk).
+    let starts_path = if is_json {
+        bytes[0] == b'/' || (bytes[0] == b'\\' && (bytes.len() == 1 || bytes[1] == b'\\'))
+    } else {
+        bytes[0] == b'/' || bytes[0] == b'\\'
+    };
+    if !starts_path {
+        return false;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_path_tail_terminator_byte(b) {
+            return false;
+        }
+        if is_json && b == b'\\' {
+            if i + 1 == bytes.len() {
+                // Lone trailing `\` could be first byte of `\\` in the next chunk.
+                return true;
+            }
+            if bytes[i + 1] == b'\\' {
+                i += 2;
+                continue;
+            }
+            // JSON escape sequence like `\n`, `\t`, `\"` terminates the path.
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn append_normalized_path_tail(
+    rest: &str,
+    mode: TailSepMode,
+    is_json: bool,
+    out: &mut String,
+) -> usize {
+    if mode == TailSepMode::None || rest.is_empty() {
+        return 0;
+    }
+    let bytes = rest.as_bytes();
+    let starts_sep = if is_json {
+        bytes[0] == b'/' || (bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\')
+    } else {
+        bytes[0] == b'/' || bytes[0] == b'\\'
+    };
+    if !starts_sep {
+        return 0;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_path_tail_terminator_byte(b) {
+            break;
+        }
+        if is_json {
+            if b == b'\\' {
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    match mode {
+                        TailSepMode::ToPosixSlash => out.push('/'),
+                        TailSepMode::ToWinBackslash => out.push_str(r"\\"),
+                        TailSepMode::None => out.push_str(r"\\"),
+                    }
+                    i += 2;
+                    continue;
+                }
+                // Non-`\\` JSON escape (e.g. `\n`, `\t`, `\"`) ends the path tail.
+                break;
+            }
+            if b == b'/' {
+                match mode {
+                    TailSepMode::ToPosixSlash => out.push('/'),
+                    TailSepMode::ToWinBackslash => out.push_str(r"\\"),
+                    TailSepMode::None => out.push('/'),
+                }
+                i += 1;
+                continue;
+            }
+        } else if b == b'\\' || b == b'/' {
+            match mode {
+                TailSepMode::ToPosixSlash => out.push('/'),
+                TailSepMode::ToWinBackslash => out.push('\\'),
+                TailSepMode::None => out.push(b as char),
+            }
+            i += 1;
+            continue;
+        }
+        let ch = rest[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    i
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn boundary_after_ok(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some(c) if c.is_alphanumeric() || c == '_' || c == '-' => false,
+        Some('.') => !chars
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-'),
+        Some(_) => true,
+    }
+}
+
+fn is_url_or_mid_word_before(before: &str, matched: &str) -> bool {
+    let prev_byte = before.as_bytes().last().copied();
+    if matched.len() >= 7 && matched.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+        prev_byte.is_some_and(|b| b.is_ascii_alphanumeric())
+    } else {
+        prev_byte.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+            || ends_with_ignore_ascii_case(before, "http://")
+            || ends_with_ignore_ascii_case(before, "https://")
+            || ends_with_ignore_ascii_case(before, "ws://")
+            || ends_with_ignore_ascii_case(before, "wss://")
+    }
+}
+
+fn resolve_path_ac_match(
+    text: &str,
+    table: &CompiledPathAcTable,
+    start: usize,
+    end: usize,
+    pat: usize,
+) -> Option<(usize, usize)> {
+    let before = &text[..start];
+    let matched = &text[start..end];
+    if is_url_or_mid_word_before(before, matched) {
+        return None;
+    }
+    if boundary_after_ok(&text[end..]) {
+        return Some((pat, end));
+    }
+    for alt_pat in (pat + 1)..table.patterns.len() {
+        let shorter = table.patterns[alt_pat].as_str();
+        if shorter.len() >= matched.len() || !matched.starts_with(shorter) {
+            continue;
+        }
+        if is_url_or_mid_word_before(before, shorter) {
+            continue;
+        }
+        let alt_end = start + shorter.len();
+        if boundary_after_ok(&text[alt_end..]) {
+            return Some((alt_pat, alt_end));
+        }
+    }
+    None
+}
+
+fn apply_compiled_path_ac(
+    text: &str,
+    table: &CompiledPathAcTable,
+    is_json: bool,
+) -> Option<String> {
+    if table.replacements.is_empty() || text.is_empty() {
+        return None;
+    }
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    for m in table.ac.find_iter(text) {
+        let start = m.start();
+        let end = m.end();
+        if start < last {
+            continue;
+        }
+        let Some((chosen_pat, chosen_end)) =
+            resolve_path_ac_match(text, table, start, end, m.pattern().as_usize())
+        else {
+            continue;
+        };
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[last..start]);
+        buf.push_str(&table.replacements[chosen_pat]);
+        let consumed = append_normalized_path_tail(
+            &text[chosen_end..],
+            table.tail_modes[chosen_pat],
+            is_json,
+            buf,
+        );
+        last = chosen_end + consumed;
+    }
+    if let Some(mut buf) = out {
+        buf.push_str(&text[last..]);
+        Some(buf)
+    } else {
+        None
+    }
+}
+
 #[allow(dead_code)]
 fn replace_pairs_single_pass(
     haystack: &str,
@@ -719,6 +1148,9 @@ pub struct AttemptDraft {
     /// True once the sanitizer has resolved `detected_caller_cwd` / `outbound_caller_cwd` for
     /// this attempt (distinguishing "resolved to None" from "sanitizer not yet run").
     pub caller_cwd_resolved: bool,
+    /// True when `outbound_caller_cwd` was virtualized (either via explicit `ctx.virtual_cwd`
+    /// or automatic cross-OS derivation `<effective_work_root>/<project_slug>`).
+    pub caller_cwd_virtualized: bool,
     pub id_map: AttemptIdMap,
 }
 
@@ -739,6 +1171,7 @@ impl AttemptDraft {
             detected_caller_cwd: None,
             outbound_caller_cwd: None,
             caller_cwd_resolved: false,
+            caller_cwd_virtualized: false,
             id_map: AttemptIdMap::new(),
         }
     }

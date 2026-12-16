@@ -118,6 +118,66 @@ mod tests {
                 .is_none()
         );
     }
+
+    #[test]
+    fn effective_max_concurrency_uses_live_node_and_feeds_saturation() {
+        let oauth_env = json!({
+            "id": "gemini-oauth-1",
+            "proxy_id": "proxy-01",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "models_discovered": true,
+            "models": ["gemini-4-neon"]
+        });
+        let mut opts = EnvViewInput::bare(&ViewDefaults, &ViewDefaults, 1_000_000);
+        opts.inflight = Some(json!(1));
+        opts.live_node = json!({
+            "effective_max_concurrency": 20,
+            "max_concurrency": 20,
+            "in_flight": 1,
+            "restrict_reasons": [],
+            "source": "rust-live"
+        });
+        let oauth_view = environment_view(&oauth_env, &opts).unwrap();
+        assert_eq!(oauth_view["effective_max_concurrency"], json!(20));
+        assert!(oauth_view.get("max_concurrency").is_none());
+        assert_eq!(oauth_view["inflight"], json!(1));
+        assert_eq!(oauth_view["restricted"], json!(false));
+
+        let clamped_env = json!({
+            "id": "gemini-oauth-2",
+            "proxy_id": "proxy-01",
+            "auth_state": "authorized",
+            "auth_method": "oauth",
+            "max_concurrency": 20,
+            "models_discovered": true,
+            "models": ["gemini-4-neon"]
+        });
+        opts.inflight = Some(json!(4));
+        opts.live_node = json!({
+            "effective_max_concurrency": 4,
+            "max_concurrency": 20,
+            "in_flight": 4,
+            "restrict_reasons": ["seats_full"],
+            "source": "rust-live"
+        });
+        let clamped_view = environment_view(&clamped_env, &opts).unwrap();
+        assert_eq!(clamped_view["max_concurrency"], json!(20));
+        assert_eq!(clamped_view["effective_max_concurrency"], json!(4));
+        assert_eq!(clamped_view["restricted"], json!(true));
+        assert_eq!(
+            clamped_view["restrict_reasons"],
+            json!(["concurrency_full"])
+        );
+
+        opts.inflight = None;
+        opts.live_node = Value::Null;
+        let fallback_view = environment_view(&clamped_env, &opts).unwrap();
+        assert_eq!(fallback_view["effective_max_concurrency"], json!(20));
+
+        let bare_view = environment_view(&oauth_env, &opts).unwrap();
+        assert!(bare_view.get("effective_max_concurrency").is_none());
+    }
 }
 
 static CAPABILITY: LazyLock<Regex> =
@@ -132,6 +192,15 @@ static SPECIAL_V4: LazyLock<Regex> = LazyLock::new(|| {
 /// `parseConcurrency(value)`.
 pub fn parse_concurrency(v: Option<&Value>) -> Option<i64> {
     safe_int(v).filter(|n| (1..=MAX_CONCURRENCY).contains(n))
+}
+
+/// `resolveEffectiveMaxConcurrency(value, liveNode)` (`routes.mjs:1239-1245`).
+pub fn resolve_effective_max_concurrency(value: &Value, live_node: &Value) -> Option<i64> {
+    let configured = parse_concurrency(value.get("max_concurrency"));
+    let live_max = safe_int(f(live_node, "effective_max_concurrency"))
+        .filter(|n| *n > 0)
+        .or_else(|| safe_int(f(live_node, "max_concurrency")).filter(|n| *n > 0));
+    live_max.or(configured)
 }
 
 /// `attributeGeminiSaturation(reasons, { inflight, maxConcurrency })`
@@ -628,9 +697,17 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
                 .and_then(Value::as_str)
                 == Some(sha256_hex(u).as_str())
     });
-    let inflight = safe_int(o.inflight.as_ref())
-        .filter(|n| *n >= 0)
-        .or_else(|| safe_int(value.get("active_slots")).filter(|n| *n >= 0));
+    let node_inflight = safe_int(o.inflight.as_ref()).filter(|n| *n >= 0);
+    let host_active = safe_int(value.get("active_slots")).filter(|n| *n >= 0);
+    let rust_inflight = if f(&o.live_node, "source").and_then(Value::as_str) == Some("rust-live") {
+        safe_int(f(&o.live_node, "in_flight")).filter(|n| *n >= 0)
+    } else {
+        None
+    };
+    let inflight = match rust_inflight {
+        Some(r) => Some(r.max(node_inflight.unwrap_or(0))),
+        None => node_inflight.or(host_active),
+    };
     let models = o.catalog.project_models(value);
     let raw_call_models_len = match value.get("call_models") {
         Some(Value::Array(_)) => Some(
@@ -1010,6 +1087,7 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         && effective_unsched.is_none();
     let max_conc = parse_concurrency(value.get("max_concurrency"));
     let live_node = &o.live_node;
+    let effective_max_conc = resolve_effective_max_concurrency(value, live_node);
     let mut unavailable: Vec<String> = Vec::new();
     let add = |set: &mut Vec<String>, r: &str| {
         if !set.iter().any(|x| x == r) {
@@ -1132,7 +1210,11 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let restriction = &o.restriction;
     let mut restrict: Vec<String> = Vec::new();
     if available {
-        for r in attribute_gemini_saturation(f(live_node, "restrict_reasons"), inflight, max_conc) {
+        for r in attribute_gemini_saturation(
+            f(live_node, "restrict_reasons"),
+            inflight,
+            effective_max_conc,
+        ) {
             if !r.is_empty() {
                 add(&mut restrict, &r);
             }
@@ -1356,6 +1438,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     );
     if let Some(c) = max_conc {
         put(&mut m, "max_concurrency", c);
+    }
+    if let Some(c) = effective_max_conc {
+        put(&mut m, "effective_max_concurrency", c);
     }
     if let Some(a) = safe_int(value.get("active_slots")).filter(|n| *n >= 0) {
         put(&mut m, "active_slots", a);

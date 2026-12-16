@@ -9,7 +9,8 @@
 
 use super::CpRoutesState;
 use super::codex_catalog::{
-    is_gpt_series_id, list_gpt_policy_models, list_image_tool_models, seed_gpt_policy,
+    is_gpt_series_id, list_gpt_policy_models, list_image_tool_models,
+    normalize_gpt_policy_image_tools, normalize_image_tools, seed_gpt_policy,
 };
 use super::vm_codex::{
     CODEX_DEFAULT_USER_AGENT, CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_ORIGINATOR, CODEX_OAUTH_SCOPE,
@@ -66,17 +67,62 @@ pub struct GptPolicyCache {
     handle: tokio::runtime::Handle,
 }
 
+pub fn normalize_loaded_gpt_policy(stored: Option<Value>) -> (Value, bool) {
+    match stored {
+        Some(mut v) if v.get("models").is_some_and(Value::is_object) => {
+            let changed = normalize_gpt_policy_image_tools(&mut v);
+            (v, changed)
+        }
+        _ => (seed_gpt_policy(), false),
+    }
+}
+
 impl GptPolicyCache {
-    pub async fn load(store: Vm2Store, handle: tokio::runtime::Handle) -> Arc<Self> {
-        let initial = match store.settings().get(GPT_POLICY_SETTINGS_KEY).await {
-            Ok(Some(v)) if v.get("models").is_some_and(Value::is_object) => v,
-            _ => seed_gpt_policy(),
-        };
-        Arc::new(Self {
+    pub fn from_stored(
+        stored: Option<Value>,
+        store: Vm2Store,
+        handle: tokio::runtime::Handle,
+    ) -> (Arc<Self>, bool) {
+        let (initial, needs_persist) = normalize_loaded_gpt_policy(stored);
+        let cache = Arc::new(Self {
             doc: parking_lot::RwLock::new(initial),
             store,
             handle,
-        })
+        });
+        (cache, needs_persist)
+    }
+
+    pub async fn load(store: Vm2Store, handle: tokio::runtime::Handle) -> Arc<Self> {
+        let stored = store
+            .settings()
+            .get(GPT_POLICY_SETTINGS_KEY)
+            .await
+            .ok()
+            .flatten();
+        let (cache, needs_persist) = Self::from_stored(stored, store.clone(), handle);
+        if needs_persist {
+            let snapshot = cache.policy();
+            let _ = store
+                .settings()
+                .set(GPT_POLICY_SETTINGS_KEY, &snapshot)
+                .await;
+        }
+        cache
+    }
+
+    pub fn replace_in_memory(&self, mut next: Value) {
+        normalize_gpt_policy_image_tools(&mut next);
+        *self.doc.write() = next;
+    }
+
+    pub(super) async fn persist_synced_policy(&self, next: &Value) -> vm2_store::Result<()> {
+        let stored = self
+            .store
+            .settings()
+            .set(GPT_POLICY_SETTINGS_KEY, next)
+            .await?;
+        self.replace_in_memory(stored);
+        Ok(())
     }
 
     pub fn policy(&self) -> Value {
@@ -141,21 +187,13 @@ impl GptPolicyCache {
                     }
                 }
             }
-            if let Some(tools) = in_obj.get("image_tools").and_then(Value::as_object) {
-                let cur_tools = merged_obj
-                    .entry("image_tools".to_owned())
-                    .or_insert_with(|| json!({}));
-                if let Some(ct) = cur_tools.as_object_mut() {
-                    for (k, v) in tools {
-                        if let Some(en) = v.get("enabled").and_then(Value::as_bool) {
-                            ct.insert(k.clone(), json!({ "enabled": en }));
-                        } else if let Some(en) = v.as_bool() {
-                            ct.insert(k.clone(), json!({ "enabled": en }));
-                        }
-                    }
-                }
-            }
         }
+        let prev_image_tools = merged_obj.get("image_tools").cloned();
+        let next_image_tools = next.as_object().and_then(|o| o.get("image_tools"));
+        merged_obj.insert(
+            "image_tools".into(),
+            normalize_image_tools(next_image_tools, prev_image_tools.as_ref()),
+        );
         merged_obj.insert("platform".into(), json!("openai"));
         merged_obj.insert("source".into(), json!("panel"));
         merged_obj.insert("updated_at".into(), json!(CpRoutesState::now_iso()));
@@ -480,6 +518,143 @@ impl GatewaySlotCredRuntime {
             .map_err(|e| format!("http client build failed: {e}"))
     }
 
+    /// Node panel `oauth/refresh` shared branch: `ops/refresh` on the host kernel, then mirror
+    /// the new expiry into `vm.json` (`codex.expires_at` / `refreshed_at`) and resync topology.
+    async fn refresh_via_shared_kernel(
+        &self,
+        vm_id: &str,
+        vm: &Value,
+    ) -> Result<Value, CodexCredError> {
+        let first = read_codex_accounts(&self.project_root, vm_id)
+            .into_iter()
+            .next()
+            .unwrap_or(Value::Null);
+        let has_refresh = first
+            .get("refresh_token")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || vm
+                .get("codex")
+                .and_then(|c| c.get("has_refresh"))
+                .and_then(Value::as_bool)
+                == Some(true);
+        if !has_refresh {
+            return Err(CodexCredError::new(
+                400,
+                "credential_mode_unsupported",
+                "GPT 槽没有 refresh_token，请重新导入 OAuth",
+            ));
+        }
+        let routing_cur = self.routing.current();
+        let ack = match self
+            .codex_supervisor
+            .refresh_shared_account(vm, &routing_cur)
+            .await
+        {
+            Ok(ack) => ack,
+            Err(e) => {
+                tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel refresh failed");
+                let revoked = e.code == "reauth_required";
+                return Err(if revoked {
+                    CodexCredError::new(
+                        502,
+                        "oauth_revoked",
+                        "GPT OAuth 凭证已被吊销，需重新授权导入",
+                    )
+                } else {
+                    CodexCredError::new(
+                        if e.status == 503 { 503 } else { 502 },
+                        e.code,
+                        format!("GPT OAuth 刷新失败: {}", e.message),
+                    )
+                });
+            }
+        };
+        let latest = read_codex_accounts(&self.project_root, vm_id)
+            .into_iter()
+            .next()
+            .unwrap_or(Value::Null);
+        let expires_at = ack.expires_at.or_else(|| {
+            crate::codex_supervisor::normalize_credential_expires_at_ms(latest.get("expires_at"))
+        });
+        let text = |k: &str| {
+            latest
+                .get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let (email, account_id) = (text("email"), text("chatgpt_account_id"));
+        let (plan, until) = (
+            text("chatgpt_plan_type"),
+            text("chatgpt_subscription_active_until"),
+        );
+        let now_iso = CpRoutesState::now_iso();
+        let updated = self
+            .vm_store
+            .patch(vm_id, |rec| {
+                let mut codex = match rec.get("codex") {
+                    Some(JsValue::Object(o)) => o.clone(),
+                    _ => JsObject::new(),
+                };
+                if let Some(exp) = expires_at {
+                    codex.set("expires_at", JsValue::Number(exp as f64));
+                }
+                if let Some(ref e) = email {
+                    codex.set("email", JsValue::String(e.clone()));
+                }
+                if let Some(ref a) = account_id {
+                    codex.set("chatgpt_account_id", JsValue::String(a.clone()));
+                }
+                if let Some(ref p) = plan {
+                    codex.set("chatgpt_plan_type", JsValue::String(p.clone()));
+                }
+                if let Some(ref u) = until {
+                    codex.set(
+                        "chatgpt_subscription_active_until",
+                        JsValue::String(u.clone()),
+                    );
+                }
+                codex.set("refreshed_at", JsValue::String(now_iso.clone()));
+                codex.remove("refresh_error");
+                codex.remove("refresh_error_at");
+                rec.remove("refresh_error");
+                rec.set("codex", JsValue::Object(codex));
+                let now_ms = CpRoutesState::now_ms();
+                if !vm2_slot::schedule_state::keeps_exit_released_marker(rec) {
+                    let _ = vm2_slot::schedule_state::apply_clear_unschedulable(
+                        rec,
+                        "credential_import",
+                        now_ms,
+                    );
+                }
+                vm2_slot::schedule_state::derive_schedule_fields(rec, true);
+                rec.set("updated_at", JsValue::String(now_iso.clone()));
+                Patch::Mutated
+            })
+            .map_err(|e| {
+                CodexCredError::new(500, "vm_patch_failed", format!("更新槽位记录失败: {e}"))
+            })?
+            .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
+        let _ = self.engine.unrest(UnrestRequest {
+            node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
+            model_scope: None,
+            permanent_only: false,
+            clear_ban: true,
+            credential_replaced: true,
+        });
+        self.trigger_resync("codex_credential_refreshed");
+        let updated_val = to_serde(&JsValue::Object(updated));
+        Ok(json!({
+            "ok": true,
+            "refreshed": true,
+            "source": "codex-shared-kernel",
+            "credential_generation": ack.credential_generation,
+            "vm": summarize_vm_with_routing(&updated_val, CpRoutesState::now_ms() as f64, Some(&routing_cur)),
+        }))
+    }
+
     async fn commit_codex_tokens(
         &self,
         vm_id: &str,
@@ -542,13 +717,65 @@ impl GatewaySlotCredRuntime {
         first.insert("updated_at".into(), json!(now_iso));
         first.insert("source".into(), json!(source));
 
-        let first_val = Value::Object(first);
-        if accounts.is_empty() {
-            accounts.push(first_val.clone());
+        // ABI 2 single-writer red line: in shared mode the host kernel owns
+        // `codex-credentials.json`; hand it the credential (`CredentialPut`) and only record
+        // the slot as credentialed once the kernel acknowledged the write. Without a reachable
+        // shared kernel (per-slot mode, kernel down) nothing else writes the file.
+        let kernel_ack = if self.codex_supervisor.mode() == CodexKernelMode::Shared {
+            let vm_val = self
+                .vm_store
+                .read(vm_id)
+                .map_err(|e| {
+                    CodexCredError::new(500, "vm_read_failed", format!("读取槽位记录失败: {e}"))
+                })?
+                .map(|o| to_serde(&JsValue::Object(o)))
+                .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
+            let routing_cur = self.routing.current();
+            match self
+                .codex_supervisor
+                .push_shared_credential(&vm_val, &routing_cur, &first)
+                .await
+            {
+                Ok(ack) => Some(ack),
+                Err(e)
+                    if matches!(
+                        e.code.as_str(),
+                        "codex_kernel_unavailable" | "codex_account_upsert_failed"
+                    ) =>
+                {
+                    // Node `tryUpsertSharedCodex` → `available: false`: the kernel does not
+                    // serve this account, so the file has no concurrent writer.
+                    tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel unavailable; writing codex-credentials.json directly");
+                    None
+                }
+                Err(e) => {
+                    tracing::error!(vm_id = %vm_id, error = %e, "codex shared kernel credential import failed");
+                    let status = if (400..600).contains(&e.status) {
+                        e.status
+                    } else {
+                        502
+                    };
+                    return Err(CodexCredError::new(status, e.code, e.message));
+                }
+            }
         } else {
-            accounts[0] = first_val.clone();
+            None
+        };
+        if kernel_ack.is_none() {
+            let first_val = Value::Object(first);
+            if accounts.is_empty() {
+                accounts.push(first_val);
+            } else {
+                accounts[0] = first_val;
+            }
+            write_codex_accounts(&self.project_root, vm_id, &accounts).map_err(|e| {
+                CodexCredError::new(
+                    500,
+                    "credential_write_failed",
+                    format!("写入 GPT 凭证失败: {e}"),
+                )
+            })?;
         }
-        write_codex_accounts(&self.project_root, vm_id, &accounts);
 
         let has_access = !access_token.is_empty();
         let has_refresh = !refresh_token.is_empty();
@@ -585,9 +812,16 @@ impl GatewaySlotCredRuntime {
                 codex.remove("refresh_error");
                 codex.remove("refresh_error_at");
                 rec.remove("refresh_error");
-                rec.remove("unschedulable");
-                rec.set("schedulable", JsValue::Bool(true));
                 rec.set("codex", JsValue::Object(codex));
+                let now_ms = CpRoutesState::now_ms();
+                if !vm2_slot::schedule_state::keeps_exit_released_marker(rec) {
+                    let _ = vm2_slot::schedule_state::apply_clear_unschedulable(
+                        rec,
+                        "credential_import",
+                        now_ms,
+                    );
+                }
+                vm2_slot::schedule_state::derive_schedule_fields(rec, true);
                 rec.set("updated_at", JsValue::String(now_iso.clone()));
                 Patch::Mutated
             })
@@ -597,16 +831,6 @@ impl GatewaySlotCredRuntime {
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
 
         let updated_val = to_serde(&JsValue::Object(updated));
-
-        // Best-effort live push into shared ABI 2 Codex kernel daemon when running.
-        if self.codex_supervisor.mode() == CodexKernelMode::Shared
-            && self.codex_supervisor.shared_paths().sock_path.exists()
-        {
-            let _ = self
-                .codex_supervisor
-                .push_shared_credential(vm_id, &first_val)
-                .await;
-        }
 
         // Unrest `codex_vm:<id>` in SchedulerEngine after credential replacement.
         let _ = self.engine.unrest(UnrestRequest {
@@ -671,13 +895,7 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
     }
 
     fn egress_view(&self, vm: &Value) -> EgressView {
-        if is_local_egress_proxy(vm.get("proxy")) {
-            return EgressView::Local(Ok(String::new()));
-        }
-        match host_proxy_url_for_vm(vm) {
-            Some(url) => EgressView::Bound(url),
-            None => EgressView::Unbound,
-        }
+        egress_view_for_vm(vm)
     }
 
     fn invalidate_live_credentials(&self) {
@@ -1192,30 +1410,10 @@ impl SlotCredRuntime for GatewaySlotCredRuntime {
             return Err(CodexCredError::new(400, "vm_required", "vm_id required"));
         }
 
-        // Prefer live shared ABI 2 kernel `ops/refresh` when running.
-        if self.codex_supervisor.mode() == CodexKernelMode::Shared
-            && self.codex_supervisor.shared_paths().sock_path.exists()
-        {
-            let resp = self
-                .codex_supervisor
-                .refresh_shared_account(vm_id, true)
-                .await;
-            if resp.ok {
-                let routing_cur = self.routing.current();
-                let updated = self
-                    .vm_store
-                    .read(vm_id)
-                    .ok()
-                    .flatten()
-                    .map(|o| to_serde(&JsValue::Object(o)))
-                    .unwrap_or_else(|| vm.clone());
-                return Ok(json!({
-                    "ok": true,
-                    "refreshed": true,
-                    "source": "codex-shared-kernel",
-                    "vm": summarize_vm_with_routing(&updated, CpRoutesState::now_ms() as f64, Some(&routing_cur)),
-                }));
-            }
+        // ABI 2 shared mode: the host kernel is the single writer of the credential and runs the
+        // OAuth refresh itself (`ops/refresh`); no local refresh and no fallback to one.
+        if self.codex_supervisor.mode() == CodexKernelMode::Shared {
+            return self.refresh_via_shared_kernel(vm_id, vm).await;
         }
 
         let accounts = read_codex_accounts(&self.project_root, vm_id);
@@ -1455,5 +1653,203 @@ impl SlotPatchRuntime for GatewaySlotPatchRuntime {
 
     fn scheduler_changed(&self) {
         self.trigger_resync("slot_patch_scheduler_changed");
+    }
+}
+
+pub(crate) fn egress_view_for_vm(vm: &Value) -> EgressView {
+    if is_local_egress_proxy(vm.get("proxy")) {
+        return EgressView::Local(Ok(String::new()));
+    }
+    match host_proxy_url_for_vm(vm) {
+        Some(url) => EgressView::Bound(url),
+        None => EgressView::Unbound,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cp_routes::codex_catalog::IMAGE_TOOL_MODELS;
+
+    #[test]
+    fn egress_view_for_vm_normalizes_socks5_and_respects_local_and_unbound() {
+        assert_eq!(
+            egress_view_for_vm(&json!({ "proxy": { "url": "socks5://1.2.3.4:1080" } })),
+            EgressView::Bound("socks5h://1.2.3.4:1080".to_owned())
+        );
+        assert_eq!(
+            egress_view_for_vm(
+                &json!({ "proxy": { "id": "px-local", "host": "local", "port": 0 } })
+            ),
+            EgressView::Local(Ok(String::new()))
+        );
+        assert_eq!(egress_view_for_vm(&json!({})), EgressView::Unbound);
+    }
+
+    fn dummy_vm2_store() -> Vm2Store {
+        let pool = gateway_store::build_pg_pool("postgres://127.0.0.1:1/nonexistent", 1)
+            .expect("lazy deadpool");
+        Vm2Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        )
+    }
+
+    #[tokio::test]
+    async fn gpt_policy_catalog_sync_keeps_cached_policy_if_pg_write_fails() {
+        let store = dummy_vm2_store();
+        store.db().pool(vm2_store::pool::PoolRole::Write).close();
+        let (cache, _) =
+            GptPolicyCache::from_stored(None, store, tokio::runtime::Handle::current());
+        let before = cache.policy();
+        let mut discovered = before.clone();
+        discovered["models"]["gpt-catalog-sync-test"] = json!({ "enabled": true });
+        let result = cache.persist_synced_policy(&discovered).await;
+        assert!(result.is_err(), "closed PG pool must fail to write");
+        assert_eq!(
+            cache.policy(),
+            before,
+            "failed write must not replace cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn gpt_policy_cache_upgrades_legacy_gpt_image_1_and_preserves_gpt_image_2_toggles() {
+        let legacy_only = json!({
+            "version": 1,
+            "seed_version": 3,
+            "source": "codex",
+            "platform": "openai",
+            "models": {
+                "gpt-5.4": { "id": "gpt-5.4", "enabled": true }
+            },
+            "image_tools": {
+                "gpt-image-1.5": { "enabled": false },
+                "gpt-image-1": { "enabled": true },
+                "gpt-image-1-mini": { "enabled": false }
+            }
+        });
+        let (cache, changed) = GptPolicyCache::from_stored(
+            Some(legacy_only),
+            dummy_vm2_store(),
+            tokio::runtime::Handle::current(),
+        );
+        assert!(
+            changed,
+            "legacy gpt-image-1* policy must trigger normalization"
+        );
+        let policy = cache.policy();
+        let tools_obj = policy["image_tools"].as_object().unwrap();
+        assert_eq!(tools_obj.len(), IMAGE_TOOL_MODELS.len());
+        assert!(!tools_obj.contains_key("gpt-image-1.5"));
+        assert!(!tools_obj.contains_key("gpt-image-1"));
+        assert!(!tools_obj.contains_key("gpt-image-1-mini"));
+        for spec in IMAGE_TOOL_MODELS {
+            assert_eq!(tools_obj[spec.id]["enabled"], json!(true));
+        }
+        let listed = cache.image_tools();
+        let listed_arr = listed.as_array().unwrap();
+        assert_eq!(listed_arr.len(), 5);
+        assert_eq!(listed_arr[0]["id"], "gpt-image-2.6-flare");
+        assert_eq!(listed_arr[4]["id"], "gpt-image-2");
+
+        // Partial upgrade: legacy key dropped, existing gpt-image-2 toggle preserved, missing ones default true.
+        let partial = json!({
+            "version": 1,
+            "models": { "gpt-5.4": { "id": "gpt-5.4", "enabled": true } },
+            "image_tools": {
+                "gpt-image-1.5": { "enabled": false },
+                "gpt-image-2": { "enabled": false }
+            }
+        });
+        let (cache2, changed2) = GptPolicyCache::from_stored(
+            Some(partial),
+            dummy_vm2_store(),
+            tokio::runtime::Handle::current(),
+        );
+        assert!(changed2);
+        let tools2 = cache2.policy()["image_tools"].as_object().unwrap().clone();
+        assert_eq!(tools2.len(), 5);
+        assert_eq!(tools2["gpt-image-2"]["enabled"], json!(false));
+        assert_eq!(tools2["gpt-image-2.6-flare"]["enabled"], json!(true));
+
+        // Already normalized doc does not report changed.
+        let (_, changed3) = GptPolicyCache::from_stored(
+            Some(cache2.policy()),
+            dummy_vm2_store(),
+            tokio::runtime::Handle::current(),
+        );
+        assert!(!changed3);
+    }
+
+    #[tokio::test]
+    async fn gpt_policy_cache_save_policy_preserves_toggles_and_canonicalizes() {
+        let (cache, _) =
+            GptPolicyCache::from_stored(None, dummy_vm2_store(), tokio::runtime::Handle::current());
+
+        // Toggle gpt-image-2 off while passing a legacy key; legacy key must be ignored.
+        let saved1 = cache.save_policy(&json!({
+            "image_tools": {
+                "gpt-image-2": { "enabled": false },
+                "gpt-image-1.5": { "enabled": false }
+            }
+        }));
+        let t1 = saved1["image_tools"].as_object().unwrap();
+        assert_eq!(t1.len(), 5);
+        assert_eq!(t1["gpt-image-2"]["enabled"], json!(false));
+        assert_eq!(t1["gpt-image-2.6-flare"]["enabled"], json!(true));
+        assert!(!t1.contains_key("gpt-image-1.5"));
+
+        // Save another toggle without repeating gpt-image-2; existing gpt-image-2=false must be preserved.
+        let saved2 = cache.save_policy(&json!({
+            "image_tools": {
+                "gpt-image-2.5-flare": { "enabled": false }
+            }
+        }));
+        let t2 = saved2["image_tools"].as_object().unwrap();
+        assert_eq!(t2["gpt-image-2"]["enabled"], json!(false));
+        assert_eq!(t2["gpt-image-2.5-flare"]["enabled"], json!(false));
+        assert_eq!(t2["gpt-image-2.6-flare"]["enabled"], json!(true));
+
+        // Save using only models (no image_tools field): toggles must persist.
+        let saved3 = cache.save_policy(&json!({
+            "models": { "gpt-5.4": { "enabled": true } }
+        }));
+        assert_eq!(
+            saved3["image_tools"]["gpt-image-2"]["enabled"],
+            json!(false)
+        );
+        assert_eq!(
+            saved3["image_tools"]["gpt-image-2.5-flare"]["enabled"],
+            json!(false)
+        );
+
+        // Save via snapshot id re-enables canonical gpt-image-2 without adding snapshot key.
+        let saved4 = cache.save_policy(&json!({
+            "image_tools": {
+                "gpt-image-2-2026-04-21": { "enabled": true }
+            }
+        }));
+        let t4 = saved4["image_tools"].as_object().unwrap();
+        assert_eq!(t4.len(), 5);
+        assert_eq!(t4["gpt-image-2"]["enabled"], json!(true));
+        assert!(!t4.contains_key("gpt-image-2-2026-04-21"));
+
+        // replace_in_memory normalizes stale payloads synced from PG.
+        cache.replace_in_memory(json!({
+            "version": 1,
+            "source": "codex",
+            "models": { "gpt-6.3-astra": { "id": "gpt-6.3-astra", "enabled": true } },
+            "image_tools": { "gpt-image-1": { "enabled": false } }
+        }));
+        let listed = cache.image_tools();
+        let arr = listed.as_array().unwrap();
+        assert_eq!(arr.len(), 5);
+        assert!(arr.iter().all(|item| item["enabled"] == json!(true)));
     }
 }

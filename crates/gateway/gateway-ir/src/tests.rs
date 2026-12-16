@@ -1147,3 +1147,219 @@ fn caller_cwd_validate_and_extract_match_shared_golden_fixture() {
         );
     }
 }
+
+#[test]
+fn cross_os_caller_cwd_detection_derivation_and_json_safe_restoration() {
+    assert_eq!(
+        detect_cwd_os_family("/Users/alice/my-repo"),
+        Some(CwdOsFamily::Darwin)
+    );
+    assert_eq!(
+        detect_cwd_os_family(r"C:\Users\bob\win-app"),
+        Some(CwdOsFamily::Win32)
+    );
+    assert_eq!(
+        detect_cwd_os_family("/home/carol/service"),
+        Some(CwdOsFamily::Linux)
+    );
+    assert_eq!(detect_cwd_os_family("/workspace/neutral"), None);
+
+    // Same OS -> None (no virtualization needed)
+    assert_eq!(
+        derive_cross_os_virtual_cwd("/home/carol/service", CwdOsFamily::Linux, None),
+        None
+    );
+    assert_eq!(
+        derive_cross_os_virtual_cwd("/Users/alice/my-repo", CwdOsFamily::Darwin, None),
+        None
+    );
+    assert_eq!(
+        derive_cross_os_virtual_cwd(r"C:\Users\bob\win-app", CwdOsFamily::Win32, None),
+        None
+    );
+
+    // macOS / Windows -> Linux slot (with custom effective_work_root and stale non-Linux root fallback)
+    assert_eq!(
+        derive_cross_os_virtual_cwd(
+            "/Users/alice/My Repo!",
+            CwdOsFamily::Linux,
+            Some("/home/dev/work")
+        )
+        .as_deref(),
+        Some("/home/dev/work/my-repo")
+    );
+    assert_eq!(
+        derive_cross_os_virtual_cwd(
+            r"C:\Users\bob\win-app",
+            CwdOsFamily::Linux,
+            Some("/Users/stale/work")
+        )
+        .as_deref(),
+        Some("/home/user/work/win-app")
+    );
+
+    // Linux -> virtual darwin / win32 slots
+    assert_eq!(
+        derive_cross_os_virtual_cwd(
+            "/home/carol/api-server",
+            CwdOsFamily::Darwin,
+            Some("/Users/slotdev/work")
+        )
+        .as_deref(),
+        Some("/Users/slotdev/work/api-server")
+    );
+    assert_eq!(
+        derive_cross_os_virtual_cwd(
+            "/home/carol/api-server",
+            CwdOsFamily::Win32,
+            Some(r"C:\Users\slotdev\work")
+        )
+        .as_deref(),
+        Some(r"C:\Users\slotdev\work\api-server")
+    );
+
+    // Non-ASCII basename produces deterministic ASCII fallback slug
+    let derived_unicode = derive_cross_os_virtual_cwd(
+        "/Users/alice/项目",
+        CwdOsFamily::Linux,
+        Some("/home/dev/work"),
+    )
+    .unwrap();
+    assert!(derived_unicode.starts_with("/home/dev/work/project-"));
+    assert_eq!(
+        derived_unicode,
+        derive_cross_os_virtual_cwd(
+            "/Users/alice/项目",
+            CwdOsFamily::Linux,
+            Some("/home/dev/work")
+        )
+        .unwrap()
+    );
+
+    assert_eq!(
+        detect_cwd_os_family(r"c:\users\bob\win-app"),
+        Some(CwdOsFamily::Win32)
+    );
+    // JSON-safe restoration escapes Windows backslashes and normalizes cross-OS suffix separators
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\bob\win-app", "/home/dev/work/win-app");
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("Opened /home/dev/work/win-app/src/lib.rs"),
+        r"Opened C:\Users\bob\win-app\src\lib.rs"
+    );
+    let restored_json = id_map
+        .restore_virtual_paths_in_json(r#"{"file_path":"/home/dev/work/win-app/src/lib.rs"}"#);
+    let parsed: serde_json::Value = serde_json::from_str(&restored_json).expect("valid JSON");
+    assert_eq!(parsed["file_path"], r"C:\Users\bob\win-app\src\lib.rs");
+
+    // UNC path and quote characters in client path escape validly in JSON restoration (B3)
+    let mut unc_map = AttemptIdMap::new();
+    unc_map.record_path_mapping(r"\\srv\share\proj", "/home/dev/work/proj");
+    let unc_json = unc_map.restore_virtual_paths_in_json(r#"{"p":"/home/dev/work/proj/a/b.rs"}"#);
+    let parsed_unc: serde_json::Value = serde_json::from_str(&unc_json).expect("valid UNC JSON");
+    assert_eq!(parsed_unc["p"], r"\\srv\share\proj\a\b.rs");
+
+    // Reverse path aliases keep primary forward mapping intact while restoring all upstream variants
+    let mut win_slot_map = AttemptIdMap::new();
+    win_slot_map.record_path_mapping("/home/carol/app", r"C:\Users\slot\work\app");
+    win_slot_map.record_reverse_path_alias(r"C:\\Users\\slot\\work\\app", "/home/carol/app");
+    win_slot_map.record_reverse_path_alias("C:/Users/slot/work/app", "/home/carol/app");
+    assert_eq!(
+        win_slot_map.to_slot_path("/home/carol/app"),
+        r"C:\Users\slot\work\app"
+    );
+    assert_eq!(
+        win_slot_map.restore_virtual_paths_in_text(r"Read C:\Users\slot\work\app\main.rs"),
+        "Read /home/carol/app/main.rs"
+    );
+    assert_eq!(
+        win_slot_map
+            .restore_virtual_paths_in_json(r#"{"p":"C:\\Users\\slot\\work\\app\\main.rs"}"#),
+        r#"{"p":"/home/carol/app/main.rs"}"#
+    );
+    assert_eq!(
+        win_slot_map.restore_virtual_paths_in_json(r#"{"p":"C:\\Users\\slot\\work\\app/main.rs"}"#),
+        r#"{"p":"/home/carol/app/main.rs"}"#
+    );
+    assert_eq!(
+        win_slot_map.restore_virtual_paths_in_json(
+            r#"{"text":"Read C:\\Users\\slot\\work\\app\\main.rs\nNext"}"#
+        ),
+        r#"{"text":"Read /home/carol/app/main.rs\nNext"}"#
+    );
+}
+
+#[test]
+fn restore_virtual_paths_enforces_token_boundaries_without_corrupting_sibling_prefixes() {
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping("/Users/alice/app", "/home/slot/app");
+
+    // Sibling prefix `/home/slot/apple/src/main.rs` MUST remain intact while
+    // `/home/slot/app/src/main.rs` restores cleanly in the same string.
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(
+            "Compare /home/slot/apple/src/main.rs and /home/slot/app/src/main.rs"
+        ),
+        "Compare /home/slot/apple/src/main.rs and /Users/alice/app/src/main.rs"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("/home/slot/apple/src/main.rs"),
+        "/home/slot/apple/src/main.rs"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_json(
+            r#"{"sibling":"/home/slot/apple/src/main.rs","target":"/home/slot/app/src/main.rs"}"#
+        ),
+        r#"{"sibling":"/home/slot/apple/src/main.rs","target":"/Users/alice/app/src/main.rs"}"#
+    );
+    // Preceding identifier / URL scheme guards stay intact too.
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("https:///home/slot/app/src/main.rs"),
+        "https:///home/slot/app/src/main.rs"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("prefix_/home/slot/app/src/main.rs"),
+        "prefix_/home/slot/app/src/main.rs"
+    );
+
+    // Prose punctuation & markup delimiters restore cleanly, while segment continuations stay guarded.
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(
+            "Updated /home/slot/app. See /home/slot/app.\nAlso /home/slot/app... <cwd>/home/slot/app</cwd> **/home/slot/app** |/home/slot/app| /home/slot/app?q=1 /home/slot/app! /home/slot/app&a /home/slot/app#h /home/slot/app=1"
+        ),
+        "Updated /Users/alice/app. See /Users/alice/app.\nAlso /Users/alice/app... <cwd>/Users/alice/app</cwd> **/Users/alice/app** |/Users/alice/app| /Users/alice/app?q=1 /Users/alice/app! /Users/alice/app&a /Users/alice/app#h /Users/alice/app=1"
+    );
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text(
+            "/home/slot/app_2/x /home/slot/app-v2/x /home/slot/app.bak /home/slot/app.rs"
+        ),
+        "/home/slot/app_2/x /home/slot/app-v2/x /home/slot/app.bak /home/slot/app.rs"
+    );
+
+    // Shorter-key fallback: when `/home/slot/app` fails trailing boundary on `/home/slot/apple/x`,
+    // fall back to shorter registered prefix `/home/slot` -> `/Users/alice`.
+    let mut nested = AttemptIdMap::new();
+    nested.record_path_mapping("/Users/alice/my-app", "/home/slot/app");
+    nested.record_path_mapping("/Users/alice", "/home/slot");
+    assert_eq!(
+        nested.restore_virtual_paths_in_text(
+            "/home/slot/apple/x /home/slot/app_2/x /home/slot/app-v2/x /home/slot/app.bak /home/slot/app/src/main.rs /home/slot/app."
+        ),
+        "/Users/alice/apple/x /Users/alice/app_2/x /Users/alice/app-v2/x /Users/alice/app.bak /Users/alice/my-app/src/main.rs /Users/alice/my-app."
+    );
+    assert!(nested.is_incomplete_virtual_path_prefix("/home/slot/app"));
+    assert!(nested.is_incomplete_virtual_path_prefix("/home/slot/ap"));
+    assert!(nested.is_incomplete_virtual_path_prefix("/home/slot/app."));
+    assert!(!nested.is_incomplete_virtual_path_prefix("/home/slot/app/"));
+
+    // Cross-OS prose punctuation + shorter-key fallback (Linux slot -> Win32 caller).
+    let mut win_map = AttemptIdMap::new();
+    win_map.record_path_mapping(r"C:\Users\bob\win-repo", "/home/kvmdev/work/win-repo");
+    win_map.record_path_mapping(r"C:\Users\bob", "/home/kvmdev/work");
+    assert_eq!(
+        win_map.restore_virtual_paths_in_text(
+            "updated /home/kvmdev/work/win-repo. Also /home/kvmdev/work/win-repo-2/src/lib.rs"
+        ),
+        r"updated C:\Users\bob\win-repo. Also C:\Users\bob\win-repo-2\src\lib.rs"
+    );
+}

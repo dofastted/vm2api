@@ -38,8 +38,8 @@ use crate::engine::{CragOpts, is_crag_v2, is_native_multisession_slot};
 use crate::env::SlotEnv;
 use crate::jscompat_local::json::{self as jsjson, JsValue, js_trim};
 use crate::kind::{
-    ModeOpts, RuntimeKind, is_codex_vm, is_custom_kvm_mode, is_kvm_runtime, runtime_kind,
-    str_or_empty,
+    ModeOpts, RuntimeKind, is_codex_vm, is_custom_kvm_mode, is_host_runtime, is_kvm_runtime,
+    runtime_kind, str_or_empty,
 };
 use crate::naming::{
     CRAG_HOST_MOUNT, InspectInfo, crag_subscription_public_dir, is_sha256_image_id,
@@ -49,6 +49,9 @@ use crate::spec::{
     ContainerSpec, HostFacts, ImageChoice, ImageSource, SeccompProfile,
     crag_docker_apparmor_profile, disk_serial_ok, is_v4_custom_os_docker_slot, mac_ok, start_image,
 };
+
+/// `CODEX_SLOT_ROLE` (`vm/vm-runtime.mjs`).
+pub const CODEX_SLOT_ROLE: &str = "codex";
 
 /// Why the existing container must be rebuilt (one variant per Node condition).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,6 +82,8 @@ pub enum RecreateReason {
     KvmDiskDrift { have: String, want: String },
     /// custom-erofs: the runner's baked vsock CID is now owned by another slot.
     VsockCidConflict,
+    /// Docker Codex container lacks `kin.vm.role=codex` (still runs Claude `kin-kernel`).
+    CodexContainerStale,
 }
 
 impl RecreateReason {
@@ -104,6 +109,7 @@ impl RecreateReason {
             RecreateReason::KvmEnvIncomplete => "kvm_env_incomplete",
             RecreateReason::KvmDiskDrift { .. } => "kvm_disk_drift",
             RecreateReason::VsockCidConflict => "vsock_cid_conflict",
+            RecreateReason::CodexContainerStale => "codex_container_stale",
         }
     }
 }
@@ -114,8 +120,6 @@ pub enum RecreateError {
     /// `crag_host_mount_inspect_failed` (vm-runtime.mjs:2053).
     #[error("无法确认 Docker 槽的 CRAG 宿主授权挂载")]
     CragHostMountInspectFailed,
-    #[error("Codex/GPT slots are not supported by the Rust control plane")]
-    CodexUnsupported,
 }
 
 /// What `docker inspect` says about the existing container.
@@ -241,8 +245,8 @@ pub fn evaluate(
     desired: &Desired,
     ctx: &RecreateCtx,
 ) -> Result<RecreateReport, RecreateError> {
-    if is_codex_vm(ctx.vm) {
-        return Err(RecreateError::CodexUnsupported);
+    if is_host_runtime(ctx.vm) {
+        return Ok(RecreateReport::default());
     }
     let Some(c) = current else {
         return Ok(RecreateReport::default());
@@ -279,10 +283,24 @@ pub(crate) fn assert_conservative(vm: &JsValue, reasons: &[RecreateReason]) {
     );
 }
 
-/// `slotKernelAlive(existing, paths, vm)` (Codex branch dropped).
+/// `codexContainerStale(existing, vm)` (`vm/vm-runtime.mjs:767-771`).
+pub fn codex_container_stale(info: &InspectInfo, vm: &JsValue) -> bool {
+    if !is_codex_vm(vm) {
+        return false;
+    }
+    if is_kvm_runtime(vm) || info.runtime.as_deref() == Some("kvm") {
+        return false;
+    }
+    info.role.as_deref() != Some(CODEX_SLOT_ROLE)
+}
+
+/// `slotKernelAlive(existing, paths, vm)`.
 pub fn slot_kernel_alive(info: &InspectInfo, vm: &JsValue, kernel_socket_exists: bool) -> bool {
     if is_kvm_runtime(vm) || info.runtime.as_deref() == Some("kvm") {
         return true;
+    }
+    if is_codex_vm(vm) {
+        return info.role.as_deref() == Some(CODEX_SLOT_ROLE);
     }
     kernel_socket_exists
 }
@@ -330,7 +348,7 @@ pub fn should_replace_slot_container(
     wrong_net || wrong_img || wrong_runtime
 }
 
-/// `slotWorkerNeedsRecreate(existing, vm, paths)` (:960, Codex branch dropped).
+/// `slotWorkerNeedsRecreate(existing, vm, paths)` (:960).
 pub fn slot_worker_needs_recreate(
     existing: Option<&InspectInfo>,
     vm: &JsValue,
@@ -340,6 +358,7 @@ pub fn slot_worker_needs_recreate(
         return false;
     };
     e.restarting
+        || codex_container_stale(e, vm)
         || !slot_kernel_alive(e, vm, kernel_socket_exists)
         || slot_container_network_mismatch(Some(e), vm)
 }
@@ -529,6 +548,9 @@ fn reload_reasons(c: &InspectedContainer, ctx: &RecreateCtx) -> Vec<RecreateReas
     if info.restarting {
         r.push(RecreateReason::CrashLoop);
     }
+    if codex_container_stale(info, vm) {
+        r.push(RecreateReason::CodexContainerStale);
+    }
     if !slot_kernel_alive(info, vm, ctx.kernel_socket_exists) {
         r.push(RecreateReason::KernelDead);
     }
@@ -573,6 +595,9 @@ fn start_reasons(
     }
     if info.restarting {
         r.push(RecreateReason::CrashLoop);
+    }
+    if codex_container_stale(info, vm) {
+        r.push(RecreateReason::CodexContainerStale);
     }
     if info.running && !slot_kernel_alive(info, vm, ctx.kernel_socket_exists) {
         r.push(RecreateReason::KernelDead);

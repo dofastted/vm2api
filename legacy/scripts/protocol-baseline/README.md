@@ -14,27 +14,27 @@ Modeled on the standalone CRAG `replay-standards.py` harness:
 
 ```bash
 # 1. Generate the standard >=110-case sanitized corpus
-node scripts/protocol-baseline/generate-corpus.mjs
+node legacy/scripts/protocol-baseline/generate-corpus.mjs
 
 # 2. Freeze golden baseline on Node engine
-node scripts/protocol-baseline/replay-baseline.mjs \
-  --record scripts/protocol-baseline/golden/node-dev-v0.json
+node legacy/scripts/protocol-baseline/replay-baseline.mjs \
+  --record legacy/scripts/protocol-baseline/golden/node-dev-v0.json
 
 # 3. Verify parity + improvement contracts against frozen golden
-node scripts/protocol-baseline/replay-baseline.mjs \
-  --verify scripts/protocol-baseline/golden/node-dev-v0.json
+node legacy/scripts/protocol-baseline/replay-baseline.mjs \
+  --verify legacy/scripts/protocol-baseline/golden/node-dev-v0.json
 
 # 4. Run 5-dimension pure front-end benchmark
-node scripts/protocol-baseline/replay-baseline.mjs --bench
+node legacy/scripts/protocol-baseline/replay-baseline.mjs --bench
 
 # 5. Record fresh real local client traffic (automatically sanitized)
-node scripts/protocol-baseline/capture-local.mjs \
+node legacy/scripts/protocol-baseline/capture-local.mjs \
   --listen 127.0.0.1:18787 --target http://127.0.0.1:8787 \
-  --out scripts/protocol-baseline/corpus/local-captured.json
+  --out legacy/scripts/protocol-baseline/corpus/local-captured.json
 
 # 6. Optional L2 real CRAG + CC wire parity (Linux + fixture package/license/CC ELF)
-python3 scripts/protocol-baseline/replay-l2-crag.py \
-  --node-golden scripts/protocol-baseline/golden/node-dev-v0.json \
-  --go-golden scripts/protocol-baseline/golden/go-candidate.json \
+python3 legacy/scripts/protocol-baseline/replay-l2-crag.py \
+  --node-golden legacy/scripts/protocol-baseline/golden/node-dev-v0.json \
+  --go-golden legacy/scripts/protocol-baseline/golden/go-candidate.json \
   --claude "$CC_ELF" --package "$FIXTURE/package" --license "$FIXTURE/license"
 ```

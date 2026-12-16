@@ -72,6 +72,7 @@ pub async fn create(
     State(state): State<PanelState>,
     Extension(meta): Extension<RequestMeta>,
     Extension(auth): Extension<AuthContext>,
+    token: Option<Extension<crate::IntegrationTokenId>>,
     body: Body,
 ) -> Response {
     let Some(svc) = service(&state) else {
@@ -139,7 +140,7 @@ pub async fn create(
         role: role.as_str().to_owned(),
         user_id: user_id.clone(),
         bind_subscription: bind,
-        integration_token_id: None,
+        integration_token_id: token.map(|Extension(t)| t.0),
     };
     let spec = CreateSpec {
         requested_id: body

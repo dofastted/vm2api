@@ -20,11 +20,8 @@ use gateway_ir::{CanonicalStreamError, WireProtocol};
 use gateway_proto::wire::InboundParser;
 use gateway_proto::wire::error_localize::write_error_as;
 use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws_warmup_events};
-use gateway_proto::{
-    InboundGateOutcome, RawSseGateInput, StrictOfficialUserId, evaluate_inbound_gates,
-    evaluate_raw_sse_gate, is_count_tokens_enabled, parse_anthropic_inbound,
-};
-use gateway_risk::{PreDispatchDecision, PreDispatchGate, PreDispatchInput};
+use gateway_proto::{StrictOfficialUserId, is_count_tokens_enabled};
+use gateway_risk::PreDispatchGate;
 use gateway_store::{
     ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, FleetSnapshotStore, LogSink,
     MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX, QuotaCheckVerdict, RpmCheckResult, RpmReservation,
@@ -694,14 +691,6 @@ async fn handle_gateway_request(State(state): State<GatewayHttpState>, req: Requ
         }
     }
 
-    // 5. Shadow parity mode on `/v1/messages` & `/messages`
-    if state.dataplane_mode == DataplaneMode::Shadow
-        && method == Method::POST
-        && (path == "/v1/messages" || path == "/messages")
-    {
-        return handle_anthropic_shadow(&state, req, inflight).await;
-    }
-
     // 5b. CRAG V5.1 `POST /v1/agent/sessions` (native Rust multisession streaming when Anthropic
     //     dataplane is enabled; falls back to hosted Node `:8788` otherwise).
     //     Uses WHATWG URL path normalization matching Node so dot-segments cannot bypass Rust.
@@ -1305,10 +1294,6 @@ fn extract_panel_token(headers: &http::HeaderMap) -> Option<String> {
     None
 }
 
-fn extract_api_key_token(headers: &http::HeaderMap) -> Option<String> {
-    extract_api_key_token_with_uri(headers, None)
-}
-
 pub(crate) fn extract_api_key_token_with_uri(
     headers: &http::HeaderMap,
     uri: Option<&Uri>,
@@ -1615,132 +1600,6 @@ pub(crate) fn flatten_headers_lowercase(headers: &http::HeaderMap) -> BTreeMap<S
         }
     }
     out
-}
-
-async fn handle_anthropic_shadow(
-    state: &GatewayHttpState,
-    req: Request,
-    inflight: InflightGuard,
-) -> Response {
-    let (parts, body) = req.into_parts();
-    let raw_bytes = match body.collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(e) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": { "type": "invalid_request_error", "message": format!("failed to read body: {e}") } })),
-            )
-                .into_response();
-        }
-    };
-
-    if let Some(dp) = state.dataplane.clone() {
-        let headers = parts.headers.clone();
-        let bytes_clone = raw_bytes.clone();
-        tokio::spawn(async move {
-            let routing = dp.fleet_store.routing();
-            let shadow_tail_text = gateway_proto::wire::anthropic::AnthropicWireParser
-                .extract_facts(&bytes_clone, &headers)
-                .map(|f| f.tail_text_8kb)
-                .unwrap_or_default();
-            let inbound = match parse_anthropic_inbound(bytes_clone) {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    debug!(error = %e, "shadow dataplane inbound parse failed");
-                    return;
-                }
-            };
-            let gate = evaluate_inbound_gates(&headers, &inbound, &routing.raw, false);
-            let (gate_label, strict_passthrough, device_id, is_official_cc) = match &gate {
-                InboundGateOutcome::BlockedClient(m) => (m.id, false, None, false),
-                InboundGateOutcome::ClaudeDesktopProbe => ("desktop_probe", false, None, false),
-                InboundGateOutcome::ClaudeCodeOnlyRejected { .. } => {
-                    ("claude_code_only_rejected", false, None, false)
-                }
-                InboundGateOutcome::Allowed {
-                    verdict,
-                    strict_passthrough,
-                    ..
-                } => (
-                    "allowed",
-                    *strict_passthrough,
-                    extract_device_id(&headers, verdict.user_id.as_ref()),
-                    verdict.official,
-                ),
-            };
-            let raw_sse = evaluate_raw_sse_gate(&RawSseGateInput {
-                stream: inbound.stream,
-                strict_passthrough,
-                ..RawSseGateInput::default()
-            });
-            let auth_rec = match extract_api_key_token(&headers) {
-                Some(raw) => dp
-                    .auth_store
-                    .authenticate_api_key(&raw)
-                    .await
-                    .ok()
-                    .flatten(),
-                None => None,
-            };
-            let pre_dispatch_label = if let Some(ref api_key) = auth_rec {
-                let requested_pool_hdr = headers
-                    .get("x-vm2api-pool")
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let resolved_pool_id = api_key
-                    .resolve_requested_pool_id(requested_pool_hdr)
-                    .unwrap_or_else(|| CompactString::const_new("__virtual_claude__"));
-                let pool_jev_profile = dp
-                    .engine
-                    .config_snapshot()
-                    .get_pool(resolved_pool_id.as_str())
-                    .map(|p| p.jev_profile);
-                let input = PreDispatchInput {
-                    request_id: CompactString::const_new("shadow"),
-                    protocol: CompactString::const_new("anthropic.messages"),
-                    model: inbound.model.clone(),
-                    api_key,
-                    resolved_pool_id: Some(resolved_pool_id),
-                    pool_jev_profile,
-                    session_id: if inbound.session_id.is_empty() {
-                        None
-                    } else {
-                        Some(inbound.session_id.clone())
-                    },
-                    device_id,
-                    client_ip: extract_client_ip(&headers),
-                    headers: flatten_headers_lowercase(&headers),
-                    messages_tail_text: shadow_tail_text,
-                    refusal_text: gateway_risk::refusal_user_text(&inbound.body_json),
-                    is_auto_mode_classifier:
-                        gateway_proto::inbound::is_verified_auto_mode_classifier(
-                            &inbound.body_json,
-                            is_official_cc,
-                        ),
-                };
-                match dp.pre_dispatch.evaluate(&input).await {
-                    Ok(PreDispatchDecision::Allow) => "allow",
-                    Ok(PreDispatchDecision::Downgrade { .. }) => "downgrade",
-                    Ok(PreDispatchDecision::Block { .. }) => "block",
-                    Err(_) => "error",
-                }
-            } else {
-                "skipped_unauth"
-            };
-            debug!(
-                model = %inbound.model,
-                auth_ok = auth_rec.is_some(),
-                inbound_gate = gate_label,
-                raw_sse_eligible = raw_sse.eligible,
-                pre_dispatch = pre_dispatch_label,
-                "shadow dataplane parity evaluation"
-            );
-        });
-    }
-
-    let rebuilt = Request::from_parts(parts, Body::from(raw_bytes));
-    proxy_http_streaming(state, rebuilt, inflight).await
 }
 
 pub(crate) async fn authenticate_and_check_quota(
@@ -2396,17 +2255,13 @@ async fn handle_unified_http_inner(
     // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
     // even before API-key/inbound-gate evaluation on non-owned families.
     if !is_explicit_gap && !state.dataplane_platforms.all_enabled() {
-        let mut model_probe = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
-            .ok()
-            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_owned))
-            .unwrap_or_default();
-        if model_probe.trim().is_empty() {
-            if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
-                let (parser, _, _) =
-                    gateway_proto::wire::gemini::parse_gemini_endpoint_path(path_and_query);
-                model_probe = parser.default_model.unwrap_or_default();
-            }
-        }
+        let model_probe = gateway_proto::convert::extract_inbound_facts(
+            &endpoint_kind,
+            &plain_bytes,
+            &parts.headers,
+        )
+        .map(|f| f.requested_model)
+        .unwrap_or_default();
         if let Some((fam, _)) =
             gateway_upstream::classify_model_family_and_virtual_pool(&endpoint_kind, &model_probe)
         {
@@ -4915,7 +4770,7 @@ async fn run_responses_ws_session(
             }
         };
 
-        let parsed_res = OpenAiResponsesWireParser.parse_normalized(&frame_bytes, &headers);
+        let parsed_res = OpenAiResponsesWireParser.parse(&frame_bytes, &headers);
         let mut parsed = match parsed_res {
             Ok(p) => p,
             Err(e) => {
@@ -4963,7 +4818,7 @@ async fn run_responses_ws_session(
             }
             dp.failover
                 .previous_responses()
-                .expand_into_request(&mut parsed);
+                .expand_and_finalize(&mut parsed);
             let now_ns = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())

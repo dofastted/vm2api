@@ -10,7 +10,8 @@ use crate::patterns::*;
 use crate::system::{
     OFFICIAL_CC_CHILD_PROMPT_PREFIXES, each_system_text, has_oh_my_pi_identity,
     inbound_has_openai_tool_shape, is_official_claude_code_traffic,
-    is_official_claude_security_monitor_prompt, is_official_claude_ua, looks_like_oh_my_pi_system,
+    is_official_claude_security_monitor_prompt, is_official_claude_ua,
+    is_verified_desktop_headerless_local_agent, looks_like_oh_my_pi_request,
 };
 use crate::user_id::parse_user_id;
 use serde_json::Value;
@@ -181,7 +182,9 @@ pub fn has_claude_code_client_headers(
     {
         return false;
     }
-    if headers.text("x-stainless-lang").to_lowercase() != "js" {
+    let stainless_lang = headers.text("x-stainless-lang").to_lowercase();
+    let is_python_sdk_ua = UA_SDK_PY.is_match(ua);
+    if stainless_lang != "js" && !(is_python_sdk_ua && stainless_lang == "python") {
         return false;
     }
     if headers.text("x-stainless-runtime").is_empty()
@@ -534,9 +537,7 @@ pub fn is_claude_code_family_request(
     body: &Value,
     count_tokens: bool,
 ) -> bool {
-    if looks_like_oh_my_pi_system(body_prop(body, "system"), headers)
-        || inbound_has_openai_tool_shape(body)
-    {
+    if looks_like_oh_my_pi_request(body, headers) || inbound_has_openai_tool_shape(body) {
         return false;
     }
     if !has_claude_code_client_headers(headers, false, false) {
@@ -587,7 +588,7 @@ pub fn classify_allowed_claude_client(
         return None;
     }
     let system = body_prop(body, "system");
-    if looks_like_oh_my_pi_system(system, headers) {
+    if looks_like_oh_my_pi_request(body, headers) {
         // A name in the prompt alone is insufficient; OMP 18.12.6/18.16.0 send this full envelope.
         let omp = has_oh_my_pi_identity(system)
             && has_claude_code_client_headers(headers, true, true)
@@ -599,10 +600,262 @@ pub fn classify_allowed_claude_client(
         return None;
     }
     Some(
-        if headers.get("anthropic-client-platform") == Some("desktop_app") {
+        if headers.get("anthropic-client-platform") == Some("desktop_app")
+            || is_verified_desktop_headerless_local_agent(headers, body)
+        {
             ClientClass::ClaudeDesktop
         } else {
             ClientClass::ClaudeCode
         },
     )
+}
+
+#[cfg(test)]
+mod stage3_admission_tests {
+    use super::*;
+    use crate::gate::admit_claude_client;
+    use crate::headers::NodeHeaders;
+    use crate::policy::{AdmissionRouting, ClaudeClientPolicy};
+    use crate::relay::RelayVerdict;
+    use serde_json::json;
+
+    fn mk_headers(pairs: &[(&str, &str)]) -> NodeHeaders {
+        NodeHeaders::from_raw_pairs(pairs.iter().map(|&(k, v)| (k, v.as_bytes())))
+    }
+
+    #[test]
+    fn desktop_2_1_345_headerless_local_agent_admitted_under_claude_code_policy() {
+        let sid = "11111111-2222-4333-8444-555555555555";
+        let dev = "a".repeat(64);
+        let uid = format!(r#"{{"device_id":"{dev}","account_uuid":"","session_id":"{sid}"}}"#);
+
+        let headers = mk_headers(&[
+            (
+                "user-agent",
+                "claude-cli/2.1.345 (external, local-agent, agent-sdk/0.2.84)",
+            ),
+            ("x-app", "cli"),
+            ("anthropic-version", "2023-06-01"),
+            ("anthropic-beta", "claude-code-20250219,oauth-2025-04-20"),
+            ("x-stainless-lang", "js"),
+            ("x-stainless-os", "MacOS"),
+            ("x-stainless-arch", "arm64"),
+            ("x-stainless-runtime", "node"),
+            ("x-stainless-runtime-version", "v22.14.0"),
+            ("x-stainless-package-version", "0.74.0"),
+            ("x-claude-code-session-id", sid),
+        ]);
+
+        // 1. Desktop 2.1.345+ main turn with `<application_details>` (no anthropic-client-platform header)
+        let desktop_body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 4096,
+            "metadata": { "user_id": uid },
+            "system": [
+                { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=local-agent; cch=a1b2c;" },
+                { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." },
+                { "type": "text", "text": "<application_details>\nClaude is operating as an agent inside the Claude desktop app on macOS.\n</application_details>" }
+            ],
+            "messages": [{ "role": "user", "content": "hello desktop" }]
+        });
+        assert!(!looks_like_oh_my_pi_request(&desktop_body, &headers));
+        assert!(is_verified_desktop_headerless_local_agent(
+            &headers,
+            &desktop_body
+        ));
+        assert_eq!(
+            classify_allowed_claude_client(&headers, &desktop_body, false),
+            Some(ClientClass::ClaudeDesktop)
+        );
+        let routing = AdmissionRouting {
+            policy: ClaudeClientPolicy::ClaudeCode,
+            require_trusted_relay: false,
+            blocked_clients: Vec::new(),
+        };
+        let gate_ok = admit_claude_client(&headers, &desktop_body, &routing, false, || {
+            RelayVerdict::Absent
+        });
+        assert!(
+            gate_ok.allowed,
+            "Desktop 2.1.345+ headerless local-agent must be allowed under claude_client_policy=claude_code"
+        );
+        assert_eq!(gate_ok.client, Some(ClientClass::ClaudeDesktop));
+
+        // 2. Desktop 2.1.345+ headerless local-agent subagent with official tools only
+        let subagent_body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 4096,
+            "metadata": { "user_id": uid },
+            "system": [
+                { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=local-agent; cc_is_subagent=true;" },
+                { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." },
+                { "type": "text", "text": "You are a file search specialist for Claude Code, Anthropic's official CLI for Claude." }
+            ],
+            "tools": [
+                { "name": "Read", "input_schema": { "type": "object" } },
+                { "name": "Glob", "input_schema": { "type": "object" } },
+                { "name": "mcp__cowork__search", "input_schema": { "type": "object" } }
+            ],
+            "messages": [{ "role": "user", "content": "find Cargo.toml" }]
+        });
+        assert!(!looks_like_oh_my_pi_request(&subagent_body, &headers));
+        assert_eq!(
+            classify_allowed_claude_client(&headers, &subagent_body, false),
+            Some(ClientClass::ClaudeDesktop)
+        );
+
+        // 3. Negative: non-official tool on headerless local-agent subagent still fails closed as OMP clone
+        let mut spoofed_subagent = subagent_body.clone();
+        spoofed_subagent["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "name": "read_file", "input_schema": { "type": "object" } }));
+        assert!(looks_like_oh_my_pi_request(&spoofed_subagent, &headers));
+        assert_eq!(
+            classify_allowed_claude_client(&headers, &spoofed_subagent, false),
+            None
+        );
+
+        // 4. Negative: custom system[2] on headerless local-agent subagent still fails closed
+        let mut spoofed_sys = subagent_body.clone();
+        spoofed_sys["system"][2]["text"] = json!("You are a custom third-party assistant.");
+        assert!(looks_like_oh_my_pi_request(&spoofed_sys, &headers));
+        assert_eq!(
+            classify_allowed_claude_client(&headers, &spoofed_sys, false),
+            None
+        );
+
+        // 5. Negative: unsealed cch=00000 on headerless local-agent still fails closed
+        let mut unsealed_desktop = desktop_body.clone();
+        unsealed_desktop["system"][0]["text"] = json!(
+            "x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=local-agent; cch=00000;"
+        );
+        assert!(looks_like_oh_my_pi_request(&unsealed_desktop, &headers));
+        assert_eq!(
+            classify_allowed_claude_client(&headers, &unsealed_desktop, false),
+            None
+        );
+    }
+
+    #[test]
+    fn sdk_ts_and_sdk_py_entrypoints_and_python_stainless_lang_admitted() {
+        let sid = "22222222-3333-4444-8555-666666666666";
+        let dev = "b".repeat(64);
+        let uid = format!(r#"{{"device_id":"{dev}","account_uuid":"","session_id":"{sid}"}}"#);
+
+        // 1. sdk-ts with x-stainless-lang: js
+        let ts_headers = mk_headers(&[
+            ("user-agent", "claude-cli/2.1.345 (external, sdk-ts)"),
+            ("x-app", "cli"),
+            ("anthropic-version", "2023-06-01"),
+            ("anthropic-beta", "claude-code-20250219,oauth-2025-04-20"),
+            ("x-stainless-lang", "js"),
+            ("x-stainless-os", "Linux"),
+            ("x-stainless-arch", "x64"),
+            ("x-stainless-runtime", "node"),
+            ("x-stainless-runtime-version", "v22.14.0"),
+            ("x-stainless-package-version", "0.74.0"),
+            ("x-claude-code-session-id", sid),
+        ]);
+        let ts_body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "metadata": { "user_id": uid },
+            "system": [
+                { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=sdk-ts; cch=00000;" },
+                { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." }
+            ],
+            "messages": [{ "role": "user", "content": "hi from sdk-ts" }]
+        });
+        assert_eq!(
+            classify_allowed_claude_client(&ts_headers, &ts_body, false),
+            Some(ClientClass::ClaudeCode)
+        );
+
+        // 2. sdk-py with x-stainless-lang: python
+        let py_headers = mk_headers(&[
+            (
+                "user-agent",
+                "claude-cli/2.1.345 (external, sdk-py, agent-sdk/0.1.30)",
+            ),
+            ("x-app", "cli"),
+            ("anthropic-version", "2023-06-01"),
+            ("anthropic-beta", "claude-code-20250219,oauth-2025-04-20"),
+            ("x-stainless-lang", "python"),
+            ("x-stainless-os", "Linux"),
+            ("x-stainless-arch", "x64"),
+            ("x-stainless-runtime", "CPython"),
+            ("x-stainless-runtime-version", "3.12.8"),
+            ("x-stainless-package-version", "0.49.0"),
+            ("x-claude-code-session-id", sid),
+        ]);
+        let py_body = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 1024,
+            "metadata": { "user_id": uid },
+            "system": [
+                { "type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.345.abc; cc_entrypoint=sdk-py; cch=00000;" },
+                { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." }
+            ],
+            "messages": [{ "role": "user", "content": "hi from sdk-py" }]
+        });
+        assert!(has_claude_code_client_headers(&py_headers, false, false));
+        assert_eq!(
+            classify_allowed_claude_client(&py_headers, &py_body, false),
+            Some(ClientClass::ClaudeCode)
+        );
+
+        // 2b. `sdk-py` with `agent-sdk-python/<ver>` UA tag + `x-stainless-lang: python` is accepted
+        let py_tag_headers = mk_headers(&[
+            (
+                "user-agent",
+                "claude-cli/2.1.345 (external, sdk-py, agent-sdk-python/0.1.30)",
+            ),
+            ("x-app", "cli"),
+            ("anthropic-version", "2023-06-01"),
+            ("anthropic-beta", "claude-code-20250219,oauth-2025-04-20"),
+            ("x-stainless-lang", "python"),
+            ("x-stainless-os", "Linux"),
+            ("x-stainless-arch", "x64"),
+            ("x-stainless-runtime", "CPython"),
+            ("x-stainless-runtime-version", "3.12.8"),
+            ("x-stainless-package-version", "0.49.0"),
+            ("x-claude-code-session-id", sid),
+        ]);
+        assert!(has_claude_code_client_headers(
+            &py_tag_headers,
+            false,
+            false
+        ));
+        assert_eq!(
+            classify_allowed_claude_client(&py_tag_headers, &py_body, false),
+            Some(ClientClass::ClaudeCode)
+        );
+
+        // 3. Negative: `x-stainless-lang: python` on non-`sdk-py` UAs (even with substring `python`
+        //    in workload or `agent-sdk-python/...` on `sdk-cli`) must be rejected
+        for spoof_ua in [
+            "claude-cli/2.1.345 (external, cli)",
+            "claude-cli/2.1.345 (external, cli, workload/python-tool)",
+            "claude-cli/2.1.345 (external, sdk-cli, agent-sdk-python/0.1.30)",
+        ] {
+            let bad_py_headers = mk_headers(&[
+                ("user-agent", spoof_ua),
+                ("x-app", "cli"),
+                ("anthropic-version", "2023-06-01"),
+                ("anthropic-beta", "claude-code-20250219,oauth-2025-04-20"),
+                ("x-stainless-lang", "python"),
+                ("x-stainless-os", "Linux"),
+                ("x-stainless-arch", "x64"),
+                ("x-stainless-runtime", "CPython"),
+                ("x-stainless-runtime-version", "3.12.8"),
+                ("x-stainless-package-version", "0.49.0"),
+                ("x-claude-code-session-id", sid),
+            ]);
+            assert!(
+                !has_claude_code_client_headers(&bad_py_headers, false, false),
+                "non-sdk-py UA `{spoof_ua}` must reject x-stainless-lang: python"
+            );
+        }
+    }
 }

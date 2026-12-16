@@ -130,6 +130,126 @@ fn seed_gpt_entry(
     })
 }
 
+/// 1:1 port of `legacy/node/src/lib/protocol/image-tool-models.mjs` (`IMAGE_TOOL_MODELS`).
+#[derive(Clone, Copy, Debug)]
+pub struct ImageToolModelSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub snapshots: &'static [&'static str],
+    pub upstream_default: bool,
+    pub sort: i64,
+}
+
+pub const IMAGE_TOOL_MODELS: &[ImageToolModelSpec] = &[
+    ImageToolModelSpec {
+        id: "gpt-image-2.6-flare",
+        display_name: "GPT Image 2.6 Flare",
+        snapshots: &[],
+        upstream_default: true,
+        sort: 10,
+    },
+    ImageToolModelSpec {
+        id: "gpt-image-2.6-sunburst",
+        display_name: "GPT Image 2.6 Sunburst",
+        snapshots: &[],
+        upstream_default: false,
+        sort: 20,
+    },
+    ImageToolModelSpec {
+        id: "gpt-image-2.5-flare",
+        display_name: "GPT Image 2.5 Flare",
+        snapshots: &["gpt-image-2.5-flare-2026-09-08"],
+        upstream_default: false,
+        sort: 30,
+    },
+    ImageToolModelSpec {
+        id: "gpt-image-2.5-sunburst",
+        display_name: "GPT Image 2.5 Sunburst",
+        snapshots: &["gpt-image-2.5-sunburst-2026-09-08"],
+        upstream_default: false,
+        sort: 40,
+    },
+    ImageToolModelSpec {
+        id: "gpt-image-2",
+        display_name: "GPT Image 2",
+        snapshots: &["gpt-image-2-2026-04-21"],
+        upstream_default: false,
+        sort: 50,
+    },
+];
+
+/// Canonical id for a known image model or one of its snapshots; `None` otherwise.
+/// Mirrors `canonicalImageToolModel` in `legacy/node/src/lib/protocol/image-tool-models.mjs`.
+pub fn canonical_image_tool_model(id: &str) -> Option<&'static str> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bare = trimmed
+        .split('/')
+        .rfind(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let lower = bare.to_ascii_lowercase();
+    for spec in IMAGE_TOOL_MODELS {
+        if spec.id == lower || spec.snapshots.iter().any(|s| *s == lower) {
+            return Some(spec.id);
+        }
+    }
+    None
+}
+
+fn extract_image_tool_enabled(row: &Value) -> Option<bool> {
+    row.get("enabled")
+        .and_then(Value::as_bool)
+        .or_else(|| row.as_bool())
+}
+
+/// Normalize `image_tools` to known `IMAGE_TOOL_MODELS` keys only.
+/// Mirrors `normalizeImageTools` in `legacy/node/src/lib/protocol/gpt-model-policy.mjs`:
+/// legacy/unknown keys (such as `gpt-image-1*`) are dropped, existing `gpt-image-2*`
+/// toggles in `base` are preserved unless overridden by `raw`, and newly added
+/// `gpt-image-2*` models default to `enabled: true`.
+pub fn normalize_image_tools(raw: Option<&Value>, base: Option<&Value>) -> Value {
+    let mut out = Map::new();
+    for spec in IMAGE_TOOL_MODELS {
+        out.insert(spec.id.to_owned(), json!({ "enabled": true }));
+    }
+    if let Some(base_obj) = base.and_then(Value::as_object) {
+        for (id, row) in base_obj {
+            if let (Some(canonical), Some(en)) = (
+                canonical_image_tool_model(id),
+                extract_image_tool_enabled(row),
+            ) {
+                out.insert(canonical.to_owned(), json!({ "enabled": en }));
+            }
+        }
+    }
+    if let Some(raw_obj) = raw.and_then(Value::as_object) {
+        for (id, row) in raw_obj {
+            if let (Some(canonical), Some(en)) = (
+                canonical_image_tool_model(id),
+                extract_image_tool_enabled(row),
+            ) {
+                out.insert(canonical.to_owned(), json!({ "enabled": en }));
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// Normalize `policy["image_tools"]` in place, returning `true` when it changed.
+pub fn normalize_gpt_policy_image_tools(policy: &mut Value) -> bool {
+    let Some(obj) = policy.as_object_mut() else {
+        return false;
+    };
+    let normalized = normalize_image_tools(obj.get("image_tools"), None);
+    if obj.get("image_tools") == Some(&normalized) {
+        return false;
+    }
+    obj.insert("image_tools".into(), normalized);
+    true
+}
+
 type BuiltinGptSpec<'a> = (&'a str, &'a str, i64, Option<i64>, &'a [&'a str]);
 
 pub fn seed_gpt_policy() -> Value {
@@ -161,49 +281,31 @@ pub fn seed_gpt_policy() -> Value {
         "source": "seed",
         "platform": "openai",
         "models": models,
-        "image_tools": {
-            "gpt-image-1.5": { "enabled": true },
-            "gpt-image-1": { "enabled": true },
-            "gpt-image-1-mini": { "enabled": true },
-        },
+        "image_tools": normalize_image_tools(None, None),
     })
 }
 
 pub fn list_image_tool_models(policy: &Value) -> Vec<Value> {
-    let tools = policy.get("image_tools").and_then(Value::as_object);
-    let enabled_of = |id: &str| {
-        tools
-            .and_then(|t| t.get(id))
-            .and_then(|r| r.get("enabled"))
-            .and_then(Value::as_bool)
-            != Some(false)
-    };
-    vec![
-        json!({
-            "id": "gpt-image-1.5",
-            "display_name": "GPT Image 1.5",
-            "snapshots": ["chatgpt-image-latest"],
-            "upstream_default": true,
-            "sort": 10,
-            "enabled": enabled_of("gpt-image-1.5"),
-        }),
-        json!({
-            "id": "gpt-image-1",
-            "display_name": "GPT Image 1",
-            "snapshots": [],
-            "upstream_default": false,
-            "sort": 20,
-            "enabled": enabled_of("gpt-image-1"),
-        }),
-        json!({
-            "id": "gpt-image-1-mini",
-            "display_name": "GPT Image 1 Mini",
-            "snapshots": [],
-            "upstream_default": false,
-            "sort": 30,
-            "enabled": enabled_of("gpt-image-1-mini"),
-        }),
-    ]
+    let normalized = normalize_image_tools(policy.get("image_tools"), None);
+    let tools = normalized.as_object();
+    IMAGE_TOOL_MODELS
+        .iter()
+        .map(|spec| {
+            let enabled = tools
+                .and_then(|t| t.get(spec.id))
+                .and_then(|r| r.get("enabled"))
+                .and_then(Value::as_bool)
+                != Some(false);
+            json!({
+                "id": spec.id,
+                "display_name": spec.display_name,
+                "snapshots": spec.snapshots,
+                "upstream_default": spec.upstream_default,
+                "sort": spec.sort,
+                "enabled": enabled,
+            })
+        })
+        .collect()
 }
 
 pub async fn load_gpt_model_policy(cp: &CpRoutesState) -> Value {
@@ -214,8 +316,15 @@ pub async fn load_gpt_model_policy(cp: &CpRoutesState) -> Value {
         .await
         .ok()
         .flatten();
-    if let Some(val) = stored {
+    if let Some(mut val) = stored {
         if val.get("models").is_some_and(Value::is_object) {
+            if normalize_gpt_policy_image_tools(&mut val) {
+                let _ = cp
+                    .vm2_store
+                    .settings()
+                    .set(GPT_POLICY_SETTINGS_KEY, &val)
+                    .await;
+            }
             return val;
         }
     }
@@ -404,15 +513,17 @@ fn parse_codex_model_catalog(payload: &Value) -> Vec<DiscoveredCodexModel> {
     out
 }
 
-async fn resolve_codex_catalog_version(
-    cp: &CpRoutesState,
+/// Resolve the official Codex catalog client version without coupling it to `kin-codex-kernel`.
+pub async fn resolve_codex_catalog_version_for(
+    http_direct: &reqwest::Client,
+    data_dir: &Path,
     configured: &str,
 ) -> Result<String, &'static str> {
     let trimmed = configured.trim();
     if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("auto") {
         return normalize_catalog_version(trimmed).ok_or("invalid_catalog_version");
     }
-    let cache_path = cp.data_dir.join("codex-catalog-client.json");
+    let cache_path = data_dir.join("codex-catalog-client.json");
     let cached = std::fs::read_to_string(&cache_path)
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok())
@@ -431,8 +542,7 @@ async fn resolve_codex_catalog_version(
             return Ok(ver.clone());
         }
     }
-    if let Ok(resp) = cp
-        .http_direct
+    if let Ok(resp) = http_direct
         .get(CODEX_CATALOG_VERSION_URL)
         .header("accept", "application/json")
         .timeout(Duration::from_secs(5))
@@ -453,6 +563,13 @@ async fn resolve_codex_catalog_version(
         }
     }
     Ok(fallback_codex_catalog_version(cached.map(|(v, _)| v)))
+}
+
+async fn resolve_codex_catalog_version(
+    cp: &CpRoutesState,
+    configured: &str,
+) -> Result<String, &'static str> {
+    resolve_codex_catalog_version_for(&cp.http_direct, &cp.data_dir, configured).await
 }
 
 fn fallback_codex_catalog_version(cached: Option<String>) -> String {
@@ -860,11 +977,22 @@ async fn sync_codex(
         obj.insert("updated_at".into(), json!(now_iso));
         obj.insert("source".into(), json!("codex"));
     }
-    let _ = cp
-        .vm2_store
-        .settings()
-        .set(GPT_POLICY_SETTINGS_KEY, &current_policy)
-        .await;
+    normalize_gpt_policy_image_tools(&mut current_policy);
+    if cp
+        .gpt_policy
+        .persist_synced_policy(&current_policy)
+        .await
+        .is_err()
+    {
+        return panel_json(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!({
+                "ok": false,
+                "error": { "code": "gpt_policy_persist_failed", "message": "无法保存 GPT 模型策略" },
+                "data": { "vm_id": used_vm, "catalog_version": catalog_version, "synced": 0 },
+            }),
+        );
+    }
     let catalog_sync = write_catalog_sync_entry(&cp, "ok", None, &added).await;
     cp.notify_topology_resync("model_policy_sync_codex", &["settings"]);
 
@@ -890,11 +1018,12 @@ async fn sync_codex(
     )
 }
 
-/// Build the full `gatewayModelCatalog` (`{ object: "list", data: [...], source: "model-policy" }`)
-/// combining GPT policy models, GPT image tools, and Claude official models.
-pub async fn build_gateway_model_catalog(cp: &CpRoutesState) -> Value {
-    let gpt_policy = load_gpt_model_policy(cp).await;
-    let mut data: Vec<Value> = list_gpt_policy_models(&gpt_policy)
+/// Pure assembly helper for `build_gateway_model_catalog`.
+pub fn build_gateway_model_catalog_from_policy(
+    gpt_policy: &Value,
+    claude_official: Option<&[Value]>,
+) -> Value {
+    let mut data: Vec<Value> = list_gpt_policy_models(gpt_policy)
         .into_iter()
         .map(|m| {
             let id = m.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
@@ -915,7 +1044,7 @@ pub async fn build_gateway_model_catalog(cp: &CpRoutesState) -> Value {
             })
         })
         .collect();
-    for img in list_image_tool_models(&gpt_policy) {
+    for img in list_image_tool_models(gpt_policy) {
         if img.get("enabled").and_then(Value::as_bool) == Some(true) {
             data.push(json!({
                 "id": img.get("id").cloned().unwrap_or(Value::Null),
@@ -929,7 +1058,7 @@ pub async fn build_gateway_model_catalog(cp: &CpRoutesState) -> Value {
             }));
         }
     }
-    if let Some(claude_arr) = cp.policy_store.official_models().as_array() {
+    if let Some(claude_arr) = claude_official {
         data.extend(claude_arr.iter().cloned());
     }
     json!({
@@ -937,6 +1066,19 @@ pub async fn build_gateway_model_catalog(cp: &CpRoutesState) -> Value {
         "data": data,
         "source": "model-policy",
     })
+}
+
+/// Build the full `gatewayModelCatalog` (`{ object: "list", data: [...], source: "model-policy" }`)
+/// combining GPT policy models, GPT image tools, and Claude official models.
+pub async fn build_gateway_model_catalog(cp: &CpRoutesState) -> Value {
+    let gpt_policy = load_gpt_model_policy(cp).await;
+    build_gateway_model_catalog_from_policy(
+        &gpt_policy,
+        cp.policy_store
+            .official_models()
+            .as_array()
+            .map(Vec::as_slice),
+    )
 }
 
 pub async fn read_catalog_sync_public(cp: &CpRoutesState) -> Value {
@@ -960,5 +1102,218 @@ mod tests {
             Some("0.180.0")
         );
         assert_eq!(normalize_catalog_version("auto"), None);
+    }
+
+    #[test]
+    fn seed_gpt_policy_contains_exact_five_gpt_image_2_models() {
+        let seed = seed_gpt_policy();
+        let tools = seed["image_tools"]
+            .as_object()
+            .expect("seed image_tools must be object");
+        assert_eq!(tools.len(), 5);
+        for id in [
+            "gpt-image-2.6-flare",
+            "gpt-image-2.6-sunburst",
+            "gpt-image-2.5-flare",
+            "gpt-image-2.5-sunburst",
+            "gpt-image-2",
+        ] {
+            assert_eq!(tools.get(id), Some(&json!({ "enabled": true })), "{id}");
+        }
+        for legacy in ["gpt-image-1.5", "gpt-image-1", "gpt-image-1-mini"] {
+            assert!(!tools.contains_key(legacy), "unexpected legacy {legacy}");
+        }
+    }
+
+    #[test]
+    fn list_image_tool_models_matches_image_tool_models_spec_and_toggles() {
+        let seed = seed_gpt_policy();
+        let items = list_image_tool_models(&seed);
+        assert_eq!(
+            items,
+            vec![
+                json!({
+                    "id": "gpt-image-2.6-flare",
+                    "display_name": "GPT Image 2.6 Flare",
+                    "snapshots": [],
+                    "upstream_default": true,
+                    "sort": 10,
+                    "enabled": true,
+                }),
+                json!({
+                    "id": "gpt-image-2.6-sunburst",
+                    "display_name": "GPT Image 2.6 Sunburst",
+                    "snapshots": [],
+                    "upstream_default": false,
+                    "sort": 20,
+                    "enabled": true,
+                }),
+                json!({
+                    "id": "gpt-image-2.5-flare",
+                    "display_name": "GPT Image 2.5 Flare",
+                    "snapshots": ["gpt-image-2.5-flare-2026-09-08"],
+                    "upstream_default": false,
+                    "sort": 30,
+                    "enabled": true,
+                }),
+                json!({
+                    "id": "gpt-image-2.5-sunburst",
+                    "display_name": "GPT Image 2.5 Sunburst",
+                    "snapshots": ["gpt-image-2.5-sunburst-2026-09-08"],
+                    "upstream_default": false,
+                    "sort": 40,
+                    "enabled": true,
+                }),
+                json!({
+                    "id": "gpt-image-2",
+                    "display_name": "GPT Image 2",
+                    "snapshots": ["gpt-image-2-2026-04-21"],
+                    "upstream_default": false,
+                    "sort": 50,
+                    "enabled": true,
+                }),
+            ]
+        );
+
+        let toggled = json!({
+            "image_tools": {
+                "gpt-image-1.5": { "enabled": false },
+                "gpt-image-2": { "enabled": false },
+                "gpt-image-2.5-flare": { "enabled": false }
+            }
+        });
+        let listed = list_image_tool_models(&toggled);
+        assert_eq!(listed.len(), 5);
+        assert_eq!(listed[0]["enabled"], json!(true));
+        assert_eq!(listed[1]["enabled"], json!(true));
+        assert_eq!(listed[2]["enabled"], json!(false));
+        assert_eq!(listed[3]["enabled"], json!(true));
+        assert_eq!(listed[4]["enabled"], json!(false));
+    }
+
+    #[test]
+    fn canonical_image_tool_model_resolves_ids_snapshots_and_rejects_legacy() {
+        assert_eq!(
+            canonical_image_tool_model("gpt-image-2.6-flare"),
+            Some("gpt-image-2.6-flare")
+        );
+        assert_eq!(
+            canonical_image_tool_model("gpt-image-2.5-flare-2026-09-08"),
+            Some("gpt-image-2.5-flare")
+        );
+        assert_eq!(
+            canonical_image_tool_model("gpt-image-2.5-sunburst-2026-09-08"),
+            Some("gpt-image-2.5-sunburst")
+        );
+        assert_eq!(
+            canonical_image_tool_model(" openai/GPT-IMAGE-2-2026-04-21/ "),
+            Some("gpt-image-2")
+        );
+        for legacy in [
+            "",
+            "   ",
+            "gpt-image-1.5",
+            "gpt-image-1",
+            "gpt-image-1-mini",
+            "chatgpt-image-latest",
+        ] {
+            assert_eq!(canonical_image_tool_model(legacy), None, "{legacy}");
+        }
+    }
+
+    #[test]
+    fn normalize_image_tools_upgrades_legacy_policy_and_preserves_existing_toggles() {
+        let legacy_only = json!({
+            "gpt-image-1.5": { "enabled": false },
+            "gpt-image-1": { "enabled": true },
+            "gpt-image-1-mini": { "enabled": false }
+        });
+        let upgraded = normalize_image_tools(Some(&legacy_only), None);
+        let obj = upgraded.as_object().unwrap();
+        assert_eq!(obj.len(), 5);
+        assert!(!obj.contains_key("gpt-image-1.5"));
+        assert!(!obj.contains_key("gpt-image-1"));
+        assert!(!obj.contains_key("gpt-image-1-mini"));
+        for spec in IMAGE_TOOL_MODELS {
+            assert_eq!(obj[spec.id], json!({ "enabled": true }));
+        }
+
+        let base = json!({
+            "gpt-image-2": { "enabled": false },
+            "gpt-image-2.6-sunburst": { "enabled": false },
+            "gpt-image-1.5": { "enabled": false }
+        });
+        let next = json!({
+            "gpt-image-2.5-sunburst": { "enabled": false },
+            "gpt-image-2.6-sunburst": { "enabled": true }
+        });
+        let merged = normalize_image_tools(Some(&next), Some(&base));
+        assert_eq!(merged["gpt-image-2"]["enabled"], json!(false));
+        assert_eq!(merged["gpt-image-2.5-sunburst"]["enabled"], json!(false));
+        assert_eq!(merged["gpt-image-2.6-sunburst"]["enabled"], json!(true));
+        assert_eq!(merged["gpt-image-2.6-flare"]["enabled"], json!(true));
+        assert_eq!(merged["gpt-image-2.5-flare"]["enabled"], json!(true));
+        assert!(!merged.as_object().unwrap().contains_key("gpt-image-1.5"));
+    }
+
+    #[test]
+    fn build_gateway_model_catalog_includes_enabled_gpt_image_2_models_only() {
+        let mut legacy_policy = json!({
+            "version": 1,
+            "models": {
+                "gpt-5.4": { "id": "gpt-5.4", "display_name": "GPT-5.4", "enabled": true, "sort": 80 }
+            },
+            "image_tools": {
+                "gpt-image-1.5": { "enabled": true },
+                "gpt-image-1": { "enabled": true },
+                "gpt-image-1-mini": { "enabled": true }
+            }
+        });
+        assert!(normalize_gpt_policy_image_tools(&mut legacy_policy));
+
+        let catalog = build_gateway_model_catalog_from_policy(&legacy_policy, None);
+        let data = catalog["data"].as_array().unwrap();
+        let img_ids: Vec<&str> = data
+            .iter()
+            .filter(|row| row["family"] == "gpt-image")
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        assert_eq!(
+            img_ids,
+            vec![
+                "gpt-image-2.6-flare",
+                "gpt-image-2.6-sunburst",
+                "gpt-image-2.5-flare",
+                "gpt-image-2.5-sunburst",
+                "gpt-image-2",
+            ]
+        );
+        assert!(
+            data.iter()
+                .filter(|row| row["family"] == "gpt-image")
+                .all(|row| row["owned_by"] == "openai"
+                    && row["source"] == "gpt-model-policy"
+                    && row["enabled"] == json!(true))
+        );
+
+        let mut partial_disabled = legacy_policy;
+        partial_disabled["image_tools"]["gpt-image-2"] = json!({ "enabled": false });
+        let catalog2 = build_gateway_model_catalog_from_policy(&partial_disabled, None);
+        let img_ids2: Vec<&str> = catalog2["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["family"] == "gpt-image")
+            .filter_map(|row| row["id"].as_str())
+            .collect();
+        assert_eq!(
+            img_ids2,
+            vec![
+                "gpt-image-2.6-flare",
+                "gpt-image-2.6-sunburst",
+                "gpt-image-2.5-flare",
+                "gpt-image-2.5-sunburst",
+            ]
+        );
     }
 }

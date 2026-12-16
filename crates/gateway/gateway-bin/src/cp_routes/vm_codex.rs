@@ -126,12 +126,17 @@ pub fn is_local_egress_proxy(proxy: Option<&Value>) -> bool {
         return false;
     };
     let id = obj.get("id").and_then(Value::as_str).unwrap_or("").trim();
-    if id.eq_ignore_ascii_case("local") || id.eq_ignore_ascii_case("direct") {
+    if id.eq_ignore_ascii_case("local")
+        || id.eq_ignore_ascii_case("direct")
+        || vm2_slot::naming::is_local_egress_id(id)
+    {
         return true;
     }
     let scheme = obj
         .get("scheme")
         .or_else(|| obj.get("kind"))
+        .or_else(|| obj.get("protocol"))
+        .or_else(|| obj.get("type"))
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
@@ -145,54 +150,117 @@ pub fn is_local_egress_proxy(proxy: Option<&Value>) -> bool {
     scheme == "local" || host == "local"
 }
 
+fn format_https_proxy(
+    host: &str,
+    port: &JsValue,
+    user: &str,
+    pass: &str,
+    pre_encoded: bool,
+) -> Option<String> {
+    let endpoint = vm2_slot::socks::socks_endpoint(host, port);
+    if endpoint.is_empty() {
+        return None;
+    }
+    let auth = if !user.is_empty() || (pre_encoded && !pass.is_empty()) {
+        if pre_encoded {
+            format!("{user}:{pass}@")
+        } else {
+            format!(
+                "{}:{}@",
+                vm2_slot::socks::encode_uri_component(user),
+                vm2_slot::socks::encode_uri_component(pass)
+            )
+        }
+    } else {
+        String::new()
+    };
+    Some(format!("https://{auth}{endpoint}"))
+}
+
+/// Resolve and normalize the outbound proxy URL for a VM (`socks5://` -> `socks5h://`),
+/// returning `None` for unbound or local-egress VMs.
 pub fn host_proxy_url_for_vm(vm: &Value) -> Option<String> {
     let proxy = vm.get("proxy")?;
     if is_local_egress_proxy(Some(proxy)) {
         return None;
     }
-    if let Some(url) = proxy
+    let obj = proxy.as_object()?;
+    if let Some(raw_url) = obj
         .get("url")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        return Some(url.to_owned());
+        // 非空绑定即使无效也必须保留，由内核报错，不能降级为直连。
+        let Ok(parsed) = url::Url::parse(raw_url) else {
+            return Some(raw_url.to_owned());
+        };
+        if parsed.scheme() == "https" {
+            let port = JsValue::Number(f64::from(parsed.port().unwrap_or(443)));
+            return format_https_proxy(
+                parsed.host_str().unwrap_or(""),
+                &port,
+                parsed.username(),
+                parsed.password().unwrap_or(""),
+                true,
+            )
+            .or_else(|| Some(raw_url.to_owned()));
+        }
+        let mut norm = JsObject::new();
+        if let Some(id) = obj.get("id") {
+            norm.set("id", from_serde(id));
+        }
+        norm.set("url", JsValue::String(raw_url.to_owned()));
+        return vm2_slot::socks::bound_proxy_url(Some(&JsValue::Object(norm)), true)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(raw_url.to_owned()));
     }
-    let host = proxy
-        .get("host")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let port = proxy.get("port").and_then(|p| {
-        p.as_u64()
-            .or_else(|| p.as_str().and_then(|s| s.parse().ok()))
-    })?;
-    let scheme = proxy
+
+    let scheme_val = obj
         .get("scheme")
-        .or_else(|| proxy.get("type"))
+        .or_else(|| obj.get("type"))
+        .or_else(|| obj.get("protocol"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("socks5h");
-    let user = proxy
+        .filter(|s| !s.is_empty());
+    let user = obj
         .get("username")
-        .or_else(|| proxy.get("user"))
+        .or_else(|| obj.get("user"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    let pass = proxy
+    let pass = obj
         .get("password")
-        .or_else(|| proxy.get("pass"))
+        .or_else(|| obj.get("pass"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
-    if !user.is_empty() {
-        let eu: String = url::form_urlencoded::byte_serialize(user.as_bytes()).collect();
-        let ep: String = url::form_urlencoded::byte_serialize(pass.as_bytes()).collect();
-        Some(format!("{scheme}://{eu}:{ep}@{host}:{port}"))
-    } else {
-        Some(format!("{scheme}://{host}:{port}"))
+
+    if scheme_val.is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+        let host = obj.get("host").and_then(Value::as_str).unwrap_or("");
+        let port = from_serde(obj.get("port").unwrap_or(&Value::Null));
+        return format_https_proxy(host, &port, user, pass, false);
     }
+
+    let mut norm = JsObject::new();
+    for key in ["id", "kind", "host", "port"] {
+        if let Some(v) = obj.get(key) {
+            norm.set(key, from_serde(v));
+        }
+    }
+    if let Some(scheme) = scheme_val {
+        norm.set("scheme", JsValue::String(scheme.to_owned()));
+    }
+    if !user.is_empty() {
+        norm.set("username", JsValue::String(user.to_owned()));
+        if !pass.is_empty() {
+            norm.set("password", JsValue::String(pass.to_owned()));
+        }
+    }
+    vm2_slot::socks::bound_proxy_url(Some(&JsValue::Object(norm)), true)
+        .ok()
+        .filter(|s| !s.is_empty())
 }
 
 pub fn codex_credentials_path(project_root: &Path, vm_id: &str) -> PathBuf {
@@ -217,15 +285,54 @@ pub fn read_codex_accounts(project_root: &Path, vm_id: &str) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-pub fn write_codex_accounts(project_root: &Path, vm_id: &str, accounts: &[Value]) {
+/// Summarize Codex credential presence `(has_token, has_refresh)` matching Node's
+/// `summarizeCodexSlot` (`codex-slot.mjs:680-711`).
+pub fn codex_credential_presence(project_root: &Path, vm: &Value) -> (bool, bool) {
+    let vm_id = vm
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let accounts = if vm_id.is_empty() {
+        Vec::new()
+    } else {
+        read_codex_accounts(project_root, vm_id)
+    };
+    let first = accounts.first();
+    let non_empty = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+    };
+    let has_access = non_empty(first.and_then(|a| a.get("access_token")))
+        || vm.pointer("/codex/has_access") == Some(&Value::Bool(true))
+        || non_empty(vm.pointer("/codex/access_token"));
+    let has_refresh = non_empty(first.and_then(|a| a.get("refresh_token")))
+        || vm.pointer("/codex/has_refresh") == Some(&Value::Bool(true))
+        || non_empty(vm.pointer("/codex/refresh_token"));
+    (has_access || has_refresh, has_refresh)
+}
+
+/// `vmHasSchedulableCredential` Codex branch (`vm-registry.mjs:758-770`):
+/// true when `codex-credentials.json` (`accounts[0]`) or `vm.codex` carries access or refresh token.
+pub fn has_codex_credential(project_root: &Path, vm: &Value) -> bool {
+    let (has_token, has_refresh) = codex_credential_presence(project_root, vm);
+    has_token || has_refresh
+}
+
+/// Atomically replace `codex-credentials.json` (0600). Only for slots whose credential file has
+/// no shared-kernel owner; in shared mode the kernel is the single writer.
+pub fn write_codex_accounts(
+    project_root: &Path,
+    vm_id: &str,
+    accounts: &[Value],
+) -> std::io::Result<()> {
     let path = codex_credentials_path(project_root, vm_id);
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)?;
     }
     let payload = json!({ "accounts": accounts });
-    if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
-        let _ = vm2_core::routing::atomic_write(&path, &bytes, 0o600);
-    }
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(std::io::Error::other)?;
+    vm2_core::routing::atomic_write(&path, &bytes, 0o600)
 }
 
 /// Extract `chatgpt_account_id` and `email` from an OpenAI JWT payload without signature check.
@@ -536,7 +643,10 @@ pub fn persist_refreshed_codex_tokens(cp: &CpRoutesState, vm_id: &str, outcome: 
     } else {
         accounts[0] = Value::Object(first);
     }
-    write_codex_accounts(&cp.project_root, vm_id, &accounts);
+    if let Err(e) = write_codex_accounts(&cp.project_root, vm_id, &accounts) {
+        tracing::error!(vm_id = %vm_id, error = %e, "persisting refreshed codex tokens failed");
+        return;
+    }
 
     let _ = cp.vm_store.patch(vm_id, |rec| {
         let mut codex = match rec.get("codex") {
@@ -2651,5 +2761,160 @@ mod tests {
             ),
             Some("codex_cli_rs/0.170.0 (linux x86_64)".to_owned())
         );
+    }
+
+    #[test]
+    fn host_proxy_url_for_vm_normalizes_socks5_and_preserves_http_local_auth_ipv6() {
+        // 1. Serialized `url` field: `socks5://` / `SOCKS5://` -> `socks5h://`, default ports, auth & IPv6
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "socks5://1.2.3.4:1080" } })),
+            Some("socks5h://1.2.3.4:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "url": "SOCKS5://alice:s3cr%40t@proxy.example.com:1080" } })
+            ),
+            Some("socks5h://alice:s3cr%40t@proxy.example.com:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "socks5://proxy.example.com" } })),
+            Some("socks5h://proxy.example.com:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "url": "socks5://u:pw@[2001:DB8::1]:1080" } })
+            ),
+            Some("socks5h://u:pw@[2001:db8::1]:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "socks5h://127.0.0.1:1080" } })),
+            Some("socks5h://127.0.0.1:1080".to_owned())
+        );
+
+        // 2. `http://` & `https://` URLs stay on their protocol with default ports and IPv6
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "http://10.0.0.2:8080" } })),
+            Some("http://10.0.0.2:8080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "HTTP://proxy.example.com" } })),
+            Some("http://proxy.example.com:80".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "url": "https://u:p%40ss@[2001:DB8::1]" } })),
+            Some("https://u:p%40ss@[2001:db8::1]:443".to_owned())
+        );
+
+        // 3. `host` + `port` fallback: scheme/type normalization, credentials, IPv6 bracketing
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({ "proxy": { "host": "1.2.3.4", "port": 1080 } })),
+            Some("socks5h://1.2.3.4:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "host": "1.2.3.4", "port": "1080", "scheme": "socks5" } })
+            ),
+            Some("socks5h://1.2.3.4:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({
+                "proxy": {
+                    "host": "2001:DB8::1",
+                    "port": 1080,
+                    "type": "SOCKS5",
+                    "user": "a b",
+                    "pass": "p@1"
+                }
+            })),
+            Some("socks5h://a%20b:p%401@[2001:db8::1]:1080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({
+                "proxy": { "host": "10.0.0.2", "port": 8080, "scheme": "http", "username": "u1", "password": "p1" }
+            })),
+            Some("http://u1:p1@10.0.0.2:8080".to_owned())
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(&json!({
+                "proxy": { "host": "proxy.example.com", "port": 8443, "scheme": "https", "username": "u1", "password": "p@1" }
+            })),
+            Some("https://u1:p%401@proxy.example.com:8443".to_owned())
+        );
+
+        // 4. Local egress & missing proxy return None
+        assert_eq!(host_proxy_url_for_vm(&json!({})), None);
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "id": "local", "url": "socks5://127.0.0.1:1080" } })
+            ),
+            None
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "id": "px-local", "host": "local", "port": 0 } })
+            ),
+            None
+        );
+        assert_eq!(
+            host_proxy_url_for_vm(
+                &json!({ "proxy": { "scheme": "local", "host": "1.2.3.4", "port": 1080 } })
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn has_codex_credential_reads_accounts_file_and_vm_codex_flags() {
+        let dir = std::env::temp_dir().join(format!(
+            "kin-vm-codex-cred-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root = dir.as_path();
+
+        // No credentials on disk and no vm.codex flags (even with vm.claude stub) -> false
+        let stub_vm = json!({
+            "id": "vm-cx1",
+            "codex_kernel": true,
+            "claude": { "has_access": true, "refresh_error": "credential_required" },
+            "codex": { "has_access": false, "has_refresh": false },
+        });
+        assert!(!has_codex_credential(root, &stub_vm));
+
+        // vm.codex.has_refresh = true -> true
+        let refresh_flag_vm = json!({
+            "id": "vm-cx1",
+            "codex_kernel": true,
+            "codex": { "has_access": false, "has_refresh": true },
+        });
+        assert!(has_codex_credential(root, &refresh_flag_vm));
+
+        // codex-credentials.json accounts[0] with access_token -> true even when vm.codex flags are false
+        write_codex_accounts(
+            root,
+            "vm-cx1",
+            &[json!({ "id": "acc1", "access_token": "tok-access" })],
+        )
+        .unwrap();
+        assert!(has_codex_credential(root, &stub_vm));
+
+        // codex-credentials.json accounts[0] with refresh_token only -> true
+        write_codex_accounts(
+            root,
+            "vm-cx1",
+            &[json!({ "id": "acc1", "access_token": "", "refresh_token": "rt-123" })],
+        )
+        .unwrap();
+        assert!(has_codex_credential(root, &stub_vm));
+
+        // Empty tokens in codex-credentials.json -> false
+        write_codex_accounts(
+            root,
+            "vm-cx1",
+            &[json!({ "id": "acc1", "access_token": "   ", "refresh_token": "" })],
+        )
+        .unwrap();
+        assert!(!has_codex_credential(root, &stub_vm));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

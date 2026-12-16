@@ -380,8 +380,8 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
         if is_node_slot {
             return Err("remote_egress_unsupported".to_owned());
         }
-        let is_host_codex = vm2_slot::kind::is_codex_vm(&vm_val)
-            && vm2_slot::kind::runtime_kind(&vm_val) == vm2_slot::kind::RuntimeKind::Host;
+        let uses_host_codex = vm2_slot::kind::uses_host_codex_runtime(&vm_val, &self.host.env);
+        let is_codex = vm2_slot::kind::is_codex_vm(&vm_val);
         let was_running = vm.get("status").and_then(JsValue::as_str) == Some("running");
         let prev_proxy_id = vm2_slot::exit::bound_proxy_id(&vm_val);
 
@@ -410,7 +410,7 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
                     (id, row, cfg)
                 };
 
-                if !is_host_codex {
+                if !uses_host_codex {
                     let proxy_js = bound_row.clone().map(JsValue::Object).unwrap_or_else(|| {
                         JsValue::Object(JsObject::new().with("id", bound_id.as_str()))
                     });
@@ -484,23 +484,30 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
                         .run(vm_id, vm2_slot::lifecycle::SlotCmd::Reload)
                         .await
                         .is_ok();
-                    let follows = self.host.egress.container_follows(vm_id, &bound_id).await;
-                    if follows.get("ok") == Some(&Value::Bool(false)) {
-                        self.patch_schedule(vm_id, |vm, now| {
-                            vm2_slot::schedule_state::apply_hold(
-                                vm,
-                                vm2_slot::schedule_state::HOLD_MAINTENANCE,
-                                Some(JsValue::Object(
-                                    JsObject::new().with("tag", "proxy_rebind_egress_stale"),
-                                )),
-                                now,
-                            )
-                            .is_ok()
-                        })
-                        .await;
-                    } else if reload_ok {
-                        self.restore_schedulable_if_ready(vm_id, "proxy_rebind")
+                    if uses_host_codex {
+                        if reload_ok {
+                            self.restore_schedulable_if_ready(vm_id, "proxy_rebind")
+                                .await;
+                        }
+                    } else {
+                        let follows = self.host.egress.container_follows(vm_id, &bound_id).await;
+                        if follows.get("ok") == Some(&Value::Bool(false)) {
+                            self.patch_schedule(vm_id, |vm, now| {
+                                vm2_slot::schedule_state::apply_hold(
+                                    vm,
+                                    vm2_slot::schedule_state::HOLD_MAINTENANCE,
+                                    Some(JsValue::Object(
+                                        JsObject::new().with("tag", "proxy_rebind_egress_stale"),
+                                    )),
+                                    now,
+                                )
+                                .is_ok()
+                            })
                             .await;
+                        } else if reload_ok {
+                            self.restore_schedulable_if_ready(vm_id, "proxy_rebind")
+                                .await;
+                        }
                     }
                 }
 
@@ -595,6 +602,13 @@ impl vm2_panel::handlers::slots::patch::SlotPatchRuntime for HostPatchRuntime {
                     (to_stop, ctl.pool.config.clone())
                 };
 
+                if is_codex {
+                    let _ = self
+                        .host
+                        .codex_supervisor
+                        .stop_codex_kernel_and_wait(vm_id)
+                        .await;
+                }
                 for stop_id in to_stop {
                     self.teardown_if_unused(&stop_id, &pool_config).await;
                 }

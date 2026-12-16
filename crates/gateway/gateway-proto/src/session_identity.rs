@@ -1250,10 +1250,23 @@ pub fn static_system_fingerprint(body: &Value) -> CompactString {
     CompactString::from(hex)
 }
 
-fn body_has_tools(body: &Value) -> bool {
+fn responses_input_has_additional_tools(eff: &Value) -> bool {
+    eff.get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|item| {
+                item.get("type").and_then(Value::as_str) == Some("additional_tools")
+                    && (item.get("tools").is_some_and(is_non_empty_tool_value)
+                        || item.get("tool").is_some_and(is_non_empty_tool_value))
+            })
+        })
+}
+
+pub fn body_has_tools(body: &Value) -> bool {
     let (eff, _) = unwrap_ws_response_envelope(body);
     eff.get("tools").is_some_and(is_non_empty_tool_value)
         || eff.get("functions").is_some_and(is_non_empty_tool_value)
+        || responses_input_has_additional_tools(eff)
 }
 
 fn extract_strict_text_only_content(content: &Value, allow_input_text: bool) -> Option<String> {
@@ -3199,6 +3212,48 @@ mod tests {
         });
         assert!(rp.is_ephemeral_probe);
         assert_eq!(rp.session_id_source, None);
+
+        // 4. Short user prompt + `input[].additional_tools` must set `body_has_tools=true`
+        //    and MUST NOT be misclassified as a toolless ephemeral probe.
+        let add_tools_http = json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "ping"}]},
+                {
+                    "type": "additional_tools",
+                    "role": "developer",
+                    "tools": [{
+                        "type": "namespace",
+                        "name": "mcp",
+                        "tools": [{"type": "function", "name": "search", "parameters": {"type": "object"}}]
+                    }]
+                }
+            ]
+        });
+        assert!(body_has_tools(&add_tools_http));
+        assert!(!is_short_probe_request(&add_tools_http));
+
+        let add_tools_ws = json!({
+            "type": "response.create",
+            "response": {
+                "model": "gpt-5.4",
+                "input": [
+                    {"role": "user", "content": "ping"},
+                    {"type": "additional_tools", "role": "developer", "tools": [{"type": "function", "name": "ping_tool"}]}
+                ]
+            }
+        });
+        assert!(body_has_tools(&add_tools_ws));
+        assert!(!is_short_probe_request(&add_tools_ws));
+
+        let add_tools_empty = json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"role": "user", "content": "ping"},
+                {"type": "additional_tools", "tools": []}
+            ]
+        });
+        assert!(!body_has_tools(&add_tools_empty));
     }
 
     #[test]

@@ -32,7 +32,7 @@ import {
 } from 'lucide-react'
 import { credentialRegistrationOf } from '@/lib/cred-type'
 import { fmtResetClock, resetCountdown } from '@/lib/fable-status'
-import { fmtAgo, fmtNum, fmtUsd } from '@/lib/format'
+import { fmtAgo, fmtExpiresAt, fmtNum, fmtUsd } from '@/lib/format'
 import {
   geminiAccountStatus,
   geminiBusinessEvidenceValid,
@@ -77,6 +77,7 @@ import {
   vmCredDead,
   vmManuallyOff,
   vmRequestingCount,
+  warmupPhaseLabel,
 } from '@/lib/vm-status'
 import {
   sumVmLifetimeUsage,
@@ -1390,9 +1391,9 @@ function AccountBadges({
                 ? 'bg-amber-200 text-amber-900 dark:bg-amber-400/20 dark:text-amber-300'
                 : 'bg-sky-200 text-sky-900 dark:bg-sky-400/20 dark:text-sky-300'
           )}
-          title={`预热中 · ${vm.warmup.accumulated_minutes}min · 目标 ${vm.warmup.target_rpm} RPM${vm.warmup.last_fatal_at ? ` · 近窗致命错误 ${vm.warmup.last_fatal_at}` : ''}`}
+          title={`${warmupPhaseLabel[vm.warmup.phase]} · 累计 ${vm.warmup.accumulated_minutes} 分钟 · 目标 ${vm.warmup.target_rpm} RPM${vm.warmup.last_fatal_at ? ` · 最近一次严重错误 ${fmtExpiresAt(vm.warmup.last_fatal_at)}` : ''}`}
         >
-          预热
+          {warmupPhaseLabel[vm.warmup.phase]}
         </span>
       ) : null}
       <NodePoolBadges

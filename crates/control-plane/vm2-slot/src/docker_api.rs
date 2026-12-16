@@ -267,7 +267,11 @@ impl DockerApi for MemoryDocker {
                     .iter()
                     .find(|(k, _)| *k == "kin.vm.runtime")
                     .map(|(_, v)| v.to_string()),
-                role: None,
+                role: spec
+                    .labels()
+                    .iter()
+                    .find(|(k, _)| *k == "kin.vm.role")
+                    .map(|(_, v)| v.to_string()),
                 restart_policy: None,
                 security_opts: JsValue::Array(Vec::new()),
                 init: spec.args.contains(&crate::spec::RunArg::Init),

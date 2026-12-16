@@ -751,6 +751,15 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
         Value::Null
     };
     let policy = vm.get("policy");
+    let schedulable = vm.get("schedulable") != Some(&Value::Bool(false));
+    // Read the persisted segment before projecting away the private policy.
+    let warmup = match policy {
+        Some(policy) if !is_codex && policy.get("warmup").is_some() => {
+            let (_, fatal_hours) = super::ops::warmup_config(at(routing, "warmup"));
+            super::view::warmup_summary(policy, schedulable, fatal_hours, now)
+        }
+        _ => Value::Null,
+    };
     let allowed_models = match at(policy, "allowed_models") {
         Some(Value::Array(a)) if !a.is_empty() => {
             let v: Vec<Value> = a
@@ -1026,6 +1035,7 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
                 at(policy, "rpmOverride") == Some(&Value::Bool(true))
             },
         )
+        .set("warmup", warmup)
         .set(
             "max_sessions",
             if let Some(ref eff) = openai_eff {
@@ -1157,11 +1167,8 @@ pub fn summarize_vm_with_routing(vm: &Value, now: f64, routing: Option<&Value>) 
     } else {
         Value::Null
     };
+    o.set("schedulable", schedulable);
     o.set(
-        "schedulable",
-        vm.get("schedulable") != Some(&Value::Bool(false)),
-    )
-    .set(
         "schedule_manual",
         vm.get("schedule_manual") == Some(&Value::Bool(true)),
     )

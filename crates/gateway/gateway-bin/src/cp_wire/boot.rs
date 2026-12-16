@@ -561,8 +561,23 @@ impl LocalSlots {
         let routing = self.host.routing();
         let rjs = from_serde(&routing);
         let id = s(vm, "id");
+        let js_init = from_serde(vm);
+        if vm2_slot::kind::uses_host_codex_runtime(&js_init, &self.env) {
+            let mut rt = vm
+                .get("runtime")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if vm2_slot::kind::is_host_runtime(&js_init) {
+                rt.insert("type".into(), json!("host"));
+                rt.insert("stopped".into(), json!(false));
+            }
+            vm["runtime"] = Value::Object(rt);
+            return json!({ "ok": true, "host": true, "action": "host-ready", "runtime": vm["runtime"] });
+        }
+        let is_codex = vm2_slot::kind::is_codex_vm(&js_init);
         let dataplane =
-            vm2_slot::engine::resolve_kernel_dataplane(&from_serde(vm), &rjs).map(str::to_owned);
+            vm2_slot::engine::resolve_kernel_dataplane(&js_init, &rjs).map(str::to_owned);
         let crag = dataplane.as_deref() == Some("crag");
         // :1948 a CRAG slot running an installed package keeps its tree (no layout); the package
         // must still be there.
@@ -721,7 +736,6 @@ impl LocalSlots {
                     vm2_slot::recreate::RecreateError::CragHostMountInspectFailed.to_string(),
                 );
             }
-            Err(e) => return fail("slot_recreate_refused", e.to_string()),
         };
         let replace = report.recreate();
         let accel_extra = if kvm {
@@ -791,19 +805,19 @@ impl LocalSlots {
                 verified_base_image = Some(image_id);
             }
         }
-        // :2070 the resolved kernel's layout (wrap sample / CRAG tree).
-        if !preserve_crag {
+        // :2070 the resolved kernel's layout (wrap sample / CRAG tree; Claude slots only).
+        if !is_codex && !preserve_crag {
             let dp = dataplane.clone().unwrap_or_else(|| "wrap".into());
             let laid = self.host.layout(vm, &dp, uid, gid);
             if (crag || kvm) && laid["ok"] == false {
                 return laid;
             }
         }
-        // :2084 a kernel to run.
+        // :2084 a kernel to run (Codex containers run `sleep infinity`, not Claude `kin-kernel`).
         let wrap_kernel = home.join(".kin").join("kin-kernel");
         let kernel_bin = self.env.trimmed("KIN_KERNEL_BIN");
-        let mount_kernel = !kernel_bin.is_empty() && Path::new(&kernel_bin).exists();
-        if !wrap_kernel.exists() && !mount_kernel {
+        let mount_kernel = !is_codex && !kernel_bin.is_empty() && Path::new(&kernel_bin).exists();
+        if !is_codex && !wrap_kernel.exists() && !mount_kernel {
             return refuse("kin-kernel missing; wrap CLI sample not materialized");
         }
         // :2093 worker files.
@@ -994,6 +1008,10 @@ impl LocalSlots {
 
     /// `reloadSlotWorker` (see slotexec module docs).
     pub async fn reload(&self, vm: &mut Value) -> Value {
+        let js_init = from_serde(vm);
+        if vm2_slot::kind::uses_host_codex_runtime(&js_init, &self.env) {
+            return json!({ "ok": true, "host": true, "action": "reloaded", "runtime": vm["runtime"], "restart_kernel": true });
+        }
         let id = s(vm, "id");
         let name = vm2_slot::naming::container_name(&id);
         let existing = match self.inspect(&name).await {

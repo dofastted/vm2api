@@ -1336,108 +1336,6 @@ fn gated_sse_body(rx: tokio::sync::watch::Receiver<bool>) -> Body {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn shadow_mode_runs_parity_and_forwards_streaming_response_to_node() {
-    let Some(pg) = TestPg::open("shadow_mode").await else {
-        return;
-    };
-    let tmp = TempDir::new("shadow-mode");
-    let data_dir = tmp.path.join("data");
-    let config_dir = tmp.path.join("config");
-    fs::create_dir_all(&data_dir).unwrap();
-    fs::create_dir_all(&config_dir).unwrap();
-    fs::write(
-        config_dir.join("routing.json"),
-        r#"{"claude_code_only":false,"compatibility":{"blocked_clients":{"openclaw":true}}}"#,
-    )
-    .unwrap();
-
-    let mock_node = Router::new().route(
-        "/v1/messages",
-        post(|body: Bytes| async move {
-            let echoed = String::from_utf8_lossy(&body).into_owned();
-            let chunks = vec![Ok::<Bytes, Infallible>(Bytes::from(format!(
-                "event: node_shadow_ok\ndata: {echoed}\n\n"
-            )))];
-            (
-                StatusCode::OK,
-                [(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("text/event-stream"),
-                )],
-                Body::from_stream(stream::iter(chunks)),
-            )
-        }),
-    );
-    let node_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let node_addr = node_listener.local_addr().unwrap();
-    let node_task = tokio::spawn(async move {
-        let _ = axum::serve(node_listener, mock_node).await;
-    });
-
-    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
-    let raw_key = "sk-e2e-shadow-key";
-    let cfg = GatewayConfig {
-        project_root: tmp.path.clone(),
-        data_dir: data_dir.clone(),
-        routing_file: config_dir.join("routing.json"),
-        db_driver: DbBackend::Postgres,
-        database_url: Some(pg.url.clone()),
-        pg_pool_max: 4,
-        dataplane_mode: DataplaneMode::Shadow,
-        manage_node: false,
-        ..Default::default()
-    };
-    seed_e2e_pg(&pg.pool, raw_key, "http://127.0.0.1:1").await;
-    let mut wired = WiredGatewayRuntime::open(&cfg, Arc::clone(&engine))
-        .await
-        .unwrap();
-
-    let handover = Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None));
-    let state = GatewayHttpState::new(
-        Arc::clone(&handover),
-        DataplaneMode::Shadow,
-        node_addr.to_string(),
-        Some(wired.dataplane.clone()),
-    );
-    let app = build_gateway_router(state);
-
-    let payload = r#"{"model":"claude-sonnet-4-6","stream":true,"messages":[{"role":"user","content":"shadow check"}]}"#;
-    let resp = app
-        .oneshot(
-            Request::builder()
-                .method(Method::POST)
-                .uri("/v1/messages")
-                .header("x-api-key", raw_key)
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(payload))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK);
-    let text = String::from_utf8(
-        resp.into_body()
-            .collect()
-            .await
-            .unwrap()
-            .to_bytes()
-            .to_vec(),
-    )
-    .unwrap();
-    assert!(text.contains("node_shadow_ok"));
-    assert!(text.contains(payload));
-    assert_eq!(handover.in_flight_count(), 0);
-
-    // Let background shadow task finish cleanly
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    wired.stop_background_jobs();
-    node_task.abort();
-    drop(wired);
-    pg.cleanup().await;
-}
-
-#[cfg(unix)]
-#[tokio::test]
 async fn wave4_usd_quota_sync_flush_pool_whitelist_allowed_models_and_internal_frame_strip() {
     let Some(pg) = TestPg::open("wave4_e2e").await else {
         return;
@@ -1801,7 +1699,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("routing.json"),
-        r#"{"claude_code_only":false,"compatibility":{"count_tokens":true},"redaction":{"enabled":true,"custom_rules":[{"label":"tok","mode":"literal","pattern":"SECRET_TOKEN_XYZ999"}]}}"#,
+        r#"{"claude_code_only":false,"compatibility":{"count_tokens":true,"count_tokens_mode":"calibrated"},"redaction":{"enabled":true,"custom_rules":[{"label":"tok","mode":"literal","pattern":"SECRET_TOKEN_XYZ999"}]}}"#,
     )
     .unwrap();
 
@@ -1915,6 +1813,8 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     });
 
     // 3. Real HTTP mock Anthropic upstream for cross-protocol `OpenAI Chat -> Anthropic` + `count_tokens`
+    let ant_ct_hits = Arc::new(AtomicUsize::new(0));
+    let ant_ct_hits_srv = Arc::clone(&ant_ct_hits);
     let mock_anthropic = Router::new()
         .route(
             "/v1/messages",
@@ -1939,15 +1839,19 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         )
         .route(
             "/v1/messages/count_tokens",
-            post(|| async move {
-                (
-                    StatusCode::OK,
-                    [(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("application/json"),
-                    )],
-                    Body::from(r#"{"input_tokens":4242}"#),
-                )
+            post(move || {
+                let hits = Arc::clone(&ant_ct_hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json"),
+                        )],
+                        Body::from(r#"{"input_tokens":4242}"#),
+                    )
+                }
             }),
         );
     let ant_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2380,11 +2284,39 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     assert_eq!(ant_ct.status(), StatusCode::OK);
     let ant_ct_json: Value =
         serde_json::from_slice(&ant_ct.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    // `"count my tokens please"` (22 ASCII chars): 4 (msg) + ceil(22/3.5)=7 + 3 (reply) = 14
     assert_eq!(
         ant_ct_json["input_tokens"].as_u64(),
-        Some(4242),
-        "Anthropic /v1/messages/count_tokens must forward to upstream when enabled"
+        Some(14),
+        "Anthropic /v1/messages/count_tokens must estimate locally even under legacy calibrated mode"
     );
+    assert_eq!(
+        ant_ct_hits.load(Ordering::SeqCst),
+        0,
+        "Anthropic /v1/messages/count_tokens must not hit mock upstream"
+    );
+
+    let ant_ct_alias = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/messages/count_tokens")
+                .header("x-api-key", raw_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"count my tokens please"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ant_ct_alias.status(), StatusCode::OK);
+    let ant_ct_alias_json: Value =
+        serde_json::from_slice(&ant_ct_alias.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(ant_ct_alias_json["input_tokens"].as_u64(), Some(14));
+    assert_eq!(ant_ct_hits.load(Ordering::SeqCst), 0);
 
     let resp_ct = app
         .clone()
@@ -12044,6 +11976,8 @@ async fn agent_session_never_blindly_replays_post_send_or_post_2xx_errors_and_sw
             guest_machine_id: None,
             is_kvm: false,
             virtual_cwd: None,
+            slot_os_family: None,
+            slot_work_root: None,
             persona_preset: None,
             prompt_mask_override: None,
             model_denied_until: BTreeMap::new(),
@@ -12907,6 +12841,8 @@ async fn agent_session_crag_license_variants_billing_artifacts_and_max_switches_
             guest_machine_id: None,
             is_kvm: false,
             virtual_cwd: None,
+            slot_os_family: None,
+            slot_work_root: None,
             persona_preset: None,
             prompt_mask_override: None,
             model_denied_until: BTreeMap::new(),

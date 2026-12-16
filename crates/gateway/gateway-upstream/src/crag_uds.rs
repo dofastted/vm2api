@@ -259,6 +259,19 @@ fn sanitize_native_tools_mode(raw: &str) -> String {
     }
 }
 
+fn sanitize_builtin_task_kind(raw: Option<&str>) -> Option<String> {
+    match raw.map(str::trim) {
+        Some("compact") => Some("compact".to_owned()),
+        Some("title") => Some("title".to_owned()),
+        Some("auto_mode_classifier") => Some("auto_mode_classifier".to_owned()),
+        _ => None,
+    }
+}
+
+fn sanitize_compaction_trigger(raw: Option<&str>) -> Option<&'static str> {
+    raw.and_then(gateway_proto::wire::anthropic::normalize_compaction_trigger)
+}
+
 /// Canonical CRAG 6.0.5+ `prompt_spec` v1 (`#3053` / `#3057` / `2.1.337`).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CragPromptSpec {
@@ -272,6 +285,8 @@ pub struct CragPromptSpec {
     pub passthrough: bool,
     #[serde(default = "default_native_tools_mode")]
     pub native_tools_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub builtin_task_kind: Option<String>,
 }
 
 impl Default for CragPromptSpec {
@@ -288,6 +303,7 @@ impl Default for CragPromptSpec {
             custom_blocks: None,
             passthrough: false,
             native_tools_mode: default_native_tools_mode(),
+            builtin_task_kind: None,
         }
     }
 }
@@ -312,6 +328,7 @@ impl CragPromptSpec {
             custom_blocks: None,
             passthrough: true,
             native_tools_mode: default_native_tools_mode(),
+            builtin_task_kind: None,
         }
     }
 
@@ -338,6 +355,7 @@ impl CragPromptSpec {
             custom_blocks: None,
             passthrough: false,
             native_tools_mode: default_native_tools_mode(),
+            builtin_task_kind: None,
         }
     }
 
@@ -362,11 +380,17 @@ impl CragPromptSpec {
             custom_blocks: None,
             passthrough: false,
             native_tools_mode: default_native_tools_mode(),
+            builtin_task_kind: None,
         }
     }
 
     pub fn with_native_tools_mode(mut self, mode: impl Into<String>) -> Self {
         self.native_tools_mode = sanitize_native_tools_mode(&mode.into());
+        self
+    }
+
+    pub fn with_builtin_task_kind(mut self, kind: Option<&str>) -> Self {
+        self.builtin_task_kind = sanitize_builtin_task_kind(kind);
         self
     }
 
@@ -421,6 +445,7 @@ impl CragPromptSpec {
             custom_blocks,
             passthrough: self.passthrough,
             native_tools_mode: sanitize_native_tools_mode(&self.native_tools_mode),
+            builtin_task_kind: sanitize_builtin_task_kind(self.builtin_task_kind.as_deref()),
         }
     }
 
@@ -566,6 +591,12 @@ pub struct CragDispatchRequest {
     pub first_user_prefix: Option<String>,
     pub slot_switched: Option<bool>,
     pub is_tool_continuation: Option<bool>,
+    /// Verified pure built-in fixed task kind (`"compact" | "title" | "auto_mode_classifier"`).
+    /// `None` for all custom subagents and normal turns (standard 4-block `cli` + `<system-reminder>`).
+    pub builtin_task_kind: Option<String>,
+    /// Validated compaction trigger (`"manual" | "auto" | "true"`) forwarded alongside
+    /// `builtin_task_kind == Some("compact")` for CRAG's outer dispatch envelope.
+    pub compaction_trigger: Option<String>,
     /// Optional explicit wall-clock timestamp (seconds) for deterministic license tests.
     pub now_sec: Option<i64>,
 }
@@ -608,10 +639,25 @@ impl CragDispatchRequest {
             #[serde(skip_serializing_if = "Option::is_none")]
             is_tool_continuation: Option<bool>,
             #[serde(skip_serializing_if = "Option::is_none")]
+            builtin_task_kind: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            compaction_trigger: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
             prompt_spec: Option<&'a CragPromptSpec>,
         }
 
         let clean_spec = prompt_spec.map(CragPromptSpec::sanitized);
+        let clean_builtin_task_kind = sanitize_builtin_task_kind(self.builtin_task_kind.as_deref())
+            .or_else(|| {
+                clean_spec
+                    .as_ref()
+                    .and_then(|s| s.builtin_task_kind.clone())
+            });
+        let clean_compaction_trigger = if clean_builtin_task_kind.as_deref() == Some("compact") {
+            sanitize_compaction_trigger(self.compaction_trigger.as_deref())
+        } else {
+            None
+        };
         let policy = CragGatewayPolicy {
             queue_wait_ms: self.queue_wait_ms,
             first_byte_timeout_ms: self.first_byte_timeout_ms,
@@ -644,6 +690,8 @@ impl CragDispatchRequest {
             first_user_prefix: self.first_user_prefix.as_deref().filter(|s| !s.is_empty()),
             slot_switched: self.slot_switched,
             is_tool_continuation: self.is_tool_continuation,
+            builtin_task_kind: clean_builtin_task_kind.as_deref(),
+            compaction_trigger: clean_compaction_trigger,
             prompt_spec: clean_spec.as_ref(),
         };
 
@@ -673,8 +721,7 @@ impl CragDispatchRequest {
                         serde_json::json!({})
                     };
                 if let Some(obj) = body_val.as_object_mut() {
-                    let is_count_tokens = self.request_path.contains("count_tokens");
-                    if !is_count_tokens && !spec.passthrough {
+                    if !spec.passthrough {
                         if spec.caller_system.policy == CragCallerSystemPolicy::Replace {
                             obj.remove("system");
                         } else if matches!(
@@ -1664,6 +1711,8 @@ mod tests {
             first_user_prefix: None,
             slot_switched: None,
             is_tool_continuation: None,
+            builtin_task_kind: None,
+            compaction_trigger: None,
             now_sec: Some(1_770_000_000),
         }
     }
@@ -2019,7 +2068,7 @@ mod tests {
     }
 
     #[test]
-    fn crag_prompt_spec_zero_uses_valid_angle_or_bare_never_kv_and_count_tokens_keeps_system() {
+    fn crag_prompt_spec_zero_uses_valid_angle_or_bare_never_kv_and_count_tokens_delegates_system() {
         let zero = CragPromptSpec::zero(None);
         assert_eq!(zero.mode, CragPromptSpecMode::Zero);
         assert_eq!(zero.identity.billing_key.as_deref(), Some("prompt"));
@@ -2040,7 +2089,9 @@ mod tests {
         );
 
         // `build_crag_request_envelope`:
-        // 1. `count_tokens` keeps `body.system` intact even when `caller_system.policy == Replace`.
+        // 1. Stage 3 CRAG count_tokens delegation: `count_tokens` under `Replace` removes
+        //    `body.system` so CRAG owns locked-version system assembly via `prompt_spec` +
+        //    `builtin_task_kind` instead of vm2api emitting hardcoded CC version blocks.
         let fixed_c1 = CragPromptSpec::fixed_official(
             CragPromptSpecMode::Official,
             CragPromptSectionsSpec::default(),
@@ -2053,9 +2104,10 @@ mod tests {
             .unwrap();
         let ct_json: serde_json::Value = serde_json::from_slice(&ct_env).unwrap();
         assert!(
-            ct_json["body"].get("system").is_some(),
-            "count_tokens MUST keep body.system for accurate token counting"
+            ct_json["body"].get("system").is_none(),
+            "count_tokens under Replace MUST delegate system assembly to CRAG (body.system omitted)"
         );
+        assert_eq!(ct_json["prompt_spec"]["caller_system"]["policy"], "replace");
 
         // 2. Normal `/v1/messages` with `Replace` removes `body.system` (delegated to CRAG).
         let msg_req = sample_req(raw_body);
@@ -2374,5 +2426,38 @@ mod tests {
             sys2[0]["cache_control"],
             serde_json::json!({ "type": "ephemeral", "ttl": "5m" })
         );
+    }
+
+    #[test]
+    fn crag_dispatch_envelope_forwards_validated_compaction_trigger_only_on_compact_tasks() {
+        let mut req = sample_req(br#"{"model":"claude-opus-5-5","messages":[]}"#);
+        req.builtin_task_kind = Some("compact".to_owned());
+        req.compaction_trigger = Some(" manual ".to_owned());
+        let env_manual: serde_json::Value =
+            serde_json::from_slice(&req.build_envelope_bytes().unwrap()).unwrap();
+        assert_eq!(env_manual["builtin_task_kind"], "compact");
+        assert_eq!(env_manual["compaction_trigger"], "manual");
+
+        // Invalid trigger values are dropped even on compact tasks.
+        req.compaction_trigger = Some("bogus".to_owned());
+        let env_invalid: serde_json::Value =
+            serde_json::from_slice(&req.build_envelope_bytes().unwrap()).unwrap();
+        assert_eq!(env_invalid["builtin_task_kind"], "compact");
+        assert!(env_invalid.get("compaction_trigger").is_none());
+
+        // Non-compact tasks must never emit `compaction_trigger`.
+        req.builtin_task_kind = Some("title".to_owned());
+        req.compaction_trigger = Some("auto".to_owned());
+        let env_title: serde_json::Value =
+            serde_json::from_slice(&req.build_envelope_bytes().unwrap()).unwrap();
+        assert_eq!(env_title["builtin_task_kind"], "title");
+        assert!(env_title.get("compaction_trigger").is_none());
+
+        req.builtin_task_kind = None;
+        req.compaction_trigger = Some("true".to_owned());
+        let env_main: serde_json::Value =
+            serde_json::from_slice(&req.build_envelope_bytes().unwrap()).unwrap();
+        assert!(env_main.get("builtin_task_kind").is_none());
+        assert!(env_main.get("compaction_trigger").is_none());
     }
 }

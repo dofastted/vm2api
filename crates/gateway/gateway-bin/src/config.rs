@@ -70,7 +70,6 @@ fn positive_u64_env(name: &str, default: u64) -> u64 {
 pub enum DataplaneMode {
     #[default]
     Off,
-    Shadow,
     Anthropic,
     All,
 }
@@ -78,7 +77,6 @@ pub enum DataplaneMode {
 impl DataplaneMode {
     pub fn parse_env(raw: Option<&str>) -> Self {
         match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
-            "shadow" => Self::Shadow,
             "anthropic" => Self::Anthropic,
             "all" | "*" => Self::All,
             _ => Self::Off,
@@ -88,7 +86,6 @@ impl DataplaneMode {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Shadow => "shadow",
             Self::Anthropic => "anthropic",
             Self::All => "all",
         }
@@ -159,7 +156,7 @@ impl DataplanePlatforms {
 
     pub fn from_mode(mode: DataplaneMode) -> Self {
         match mode {
-            DataplaneMode::Off | DataplaneMode::Shadow => Self::off(),
+            DataplaneMode::Off => Self::off(),
             DataplaneMode::Anthropic => Self::anthropic_default(),
             DataplaneMode::All => Self::all(),
         }

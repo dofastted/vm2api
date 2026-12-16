@@ -684,3 +684,74 @@ pub async fn get_vm(
         Err(DetailBuildFailed) => crate::response::internal_error(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::slots::detail::{DetailFacts, build_vm_detail};
+
+    #[test]
+    fn list_and_detail_report_the_saved_warmup_even_when_auto_start_is_off() {
+        let inputs = ListInputs {
+            routing: json!({"warmup": {"enabled": false, "fatal_window_hours": 2}}),
+            ..Default::default()
+        };
+        let check = |raw: &Value, now: f64, expected: &Value| {
+            let list = build_vm_list(
+                std::slice::from_ref(raw),
+                &inputs,
+                PanelRole::Admin,
+                None,
+                now,
+            );
+            let detail = build_vm_detail(
+                "vm-test",
+                Some(raw),
+                &[],
+                &inputs,
+                &DetailFacts::default(),
+                "admin",
+                None,
+                false,
+                now,
+            )
+            .unwrap();
+            for vm in [&list["data"]["items"][0], &detail["data"]["vm"]] {
+                assert_eq!(vm.get("warmup"), Some(expected));
+                assert!(vm.get("policy").is_none());
+            }
+        };
+        let started = "1970-01-01T00:00:00.000Z";
+        let one_hour = 3_600_000.0;
+        let mut record = json!({
+            "id": "vm-test", "platform": "anthropic",
+            "policy": {
+                "maxRpm": 12, "rpmOverride": true,
+                "warmup": {
+                    "started_at": started, "target_rpm": 12, "accumulated_minutes": 10,
+                    "events": [{"kind": "start"}], "base_success_requests": 42
+                }
+            }
+        });
+        let mut expected = json!({
+            "phase": "warming", "started_at": started, "target_rpm": 12,
+            "accumulated_minutes": 10, "last_fatal_at": null
+        });
+        check(&record, one_hour, &expected);
+        record["schedulable"] = json!(false);
+        expected["phase"] = json!("paused");
+        check(&record, one_hour, &expected);
+        record["schedulable"] = json!(true);
+        record["policy"]["warmup"]["last_fatal_at"] = json!(started);
+        expected["phase"] = json!("abnormal");
+        expected["last_fatal_at"] = json!(started);
+        check(&record, one_hour, &expected);
+        expected["phase"] = json!("warming");
+        check(&record, 2.0 * one_hour, &expected);
+        record["platform"] = json!("openai");
+        check(&record, one_hour, &Value::Null);
+        record["platform"] = json!("anthropic");
+        record["policy"] = json!({});
+        check(&record, one_hour, &Value::Null);
+    }
+}

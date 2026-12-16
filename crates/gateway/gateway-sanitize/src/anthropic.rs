@@ -637,7 +637,7 @@ static RE_ANCHOR_OPEN_TAG: LazyLock<Regex> = LazyLock::new(|| {
 
 static RE_ENV_PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?im)^([ \t]*(?:-\s*)?Platform:[ \t]*)(darwin|win32|windows|macos)([ \t]*(?:$|</|\r|\n))",
+        r"(?im)^([ \t]*(?:-\s*)?Platform:[ \t]*)(linux|darwin|win32|windows|macos)([ \t]*(?:$|</|\r|\n))",
     )
     .unwrap()
 });
@@ -645,8 +645,11 @@ static RE_ENV_PLATFORM: LazyLock<Regex> = LazyLock::new(|| {
 static RE_MAC_USER_HOME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"/Users/([A-Za-z0-9._-]+)(?:$|[/\\"'\s`)>\],;:])"#).unwrap());
 
+static RE_LINUX_USER_HOME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"/home/([A-Za-z0-9._-]+)(?:$|[/\\"'\s`)>\],;:])"#).unwrap());
+
 static RE_WIN_USER_HOME: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"[A-Za-z]:(?:\\\\|\\|/)Users(\\\\|\\|/)([A-Za-z0-9._-]+)((?:\\\\|\\|/)[^\\/\s"'`<>),;\r\n]+)*"#)
+    Regex::new(r#"(?i)[A-Za-z]:(?:\\\\|\\|/)Users(\\\\|\\|/)([A-Za-z0-9._-]+)((?:\\\\|\\|/)[^\\/\s"'`<>),;\r\n]+)*"#)
         .unwrap()
 });
 
@@ -1975,10 +1978,157 @@ fn detect_caller_cwd(draft: &AttemptDraft) -> Option<String> {
     gateway_ir::extract_caller_cwd_from_draft(draft)
 }
 
-fn replace_path_outside_urls(text: &str, from: &str, to: &str) -> Option<String> {
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &[u8]) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
+#[inline]
+fn preceded_by_win_drive(before: &str) -> bool {
+    let b = before.as_bytes();
+    b.len() >= 2 && b[b.len() - 1] == b':' && b[b.len() - 2].is_ascii_alphabetic()
+}
+
+#[inline]
+fn is_path_tail_stop(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t'
+            | b'\r'
+            | b'\n'
+            | b'"'
+            | b'\''
+            | b'`'
+            | b'<'
+            | b'>'
+            | b')'
+            | b']'
+            | b'}'
+            | b','
+            | b';'
+            | b':'
+    )
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OutboundTailNorm {
+    None,
+    ToPosixSlash,
+    ToWinBackslash,
+}
+
+fn classify_outbound_tail_norm(from: &str, to: &str) -> OutboundTailNorm {
+    let is_neutral = |s: &str| {
+        (s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"file://"))
+            || s.starts_with(".claude/")
+    };
+    if is_neutral(from) || is_neutral(to) {
+        return OutboundTailNorm::None;
+    }
+    let is_win_bs = |s: &str| {
+        let b = s.as_bytes();
+        (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\')
+            || s.starts_with(r"\\")
+    };
+    let is_win_any = |s: &str| {
+        let b = s.as_bytes();
+        (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+            || s.starts_with(r"\\")
+    };
+    if is_win_any(from) && to.starts_with('/') {
+        OutboundTailNorm::ToPosixSlash
+    } else if from.starts_with('/') && is_win_bs(to) {
+        OutboundTailNorm::ToWinBackslash
+    } else {
+        OutboundTailNorm::None
+    }
+}
+
+fn append_outbound_normalized_tail(
+    rest: &str,
+    mode: OutboundTailNorm,
+    is_json: bool,
+    out: &mut String,
+) -> usize {
+    if mode == OutboundTailNorm::None || rest.is_empty() {
+        return 0;
+    }
+    let bytes = rest.as_bytes();
+    let starts_sep = if is_json {
+        bytes[0] == b'/' || (bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\')
+    } else {
+        bytes[0] == b'/' || bytes[0] == b'\\'
+    };
+    if !starts_sep {
+        return 0;
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if is_path_tail_stop(b) {
+            break;
+        }
+        if is_json {
+            if b == b'\\' {
+                if bytes.get(i + 1) == Some(&b'\\') {
+                    match mode {
+                        OutboundTailNorm::ToPosixSlash => out.push('/'),
+                        OutboundTailNorm::ToWinBackslash => out.push_str(r"\\"),
+                        OutboundTailNorm::None => out.push_str(r"\\"),
+                    }
+                    i += 2;
+                    continue;
+                }
+                break;
+            }
+            if b == b'/' {
+                match mode {
+                    OutboundTailNorm::ToPosixSlash => out.push('/'),
+                    OutboundTailNorm::ToWinBackslash => out.push_str(r"\\"),
+                    OutboundTailNorm::None => out.push('/'),
+                }
+                i += 1;
+                continue;
+            }
+        } else if b == b'\\' || b == b'/' {
+            match mode {
+                OutboundTailNorm::ToPosixSlash => out.push('/'),
+                OutboundTailNorm::ToWinBackslash => out.push('\\'),
+                OutboundTailNorm::None => out.push(b as char),
+            }
+            i += 1;
+            continue;
+        }
+        let ch = rest[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    i
+}
+
+fn boundary_after_ok(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some(c) if c.is_alphanumeric() || c == '_' || c == '-' => false,
+        Some('.') => !chars
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-'),
+        Some(_) => true,
+    }
+}
+
+fn replace_path_outside_urls(text: &str, from: &str, to: &str, is_json: bool) -> Option<String> {
     if from.is_empty() || from == to || !text.contains(from) {
         return None;
     }
+    let tail_mode = classify_outbound_tail_norm(from, to);
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0usize;
     let mut changed = false;
@@ -1997,33 +2147,15 @@ fn replace_path_outside_urls(text: &str, from: &str, to: &str) -> Option<String>
                 || before.to_ascii_lowercase().ends_with("ws://")
                 || before.to_ascii_lowercase().ends_with("wss://")
         };
-        let boundary_after_ok = text.as_bytes().get(end).is_none_or(|&b| {
-            matches!(
-                b,
-                b'/' | b'\\'
-                    | b' '
-                    | b'\t'
-                    | b'\r'
-                    | b'\n'
-                    | b'"'
-                    | b'\''
-                    | b'`'
-                    | b')'
-                    | b']'
-                    | b'>'
-                    | b':'
-                    | b','
-                    | b';'
-            )
-        });
-        if is_url_or_mid_word || !boundary_after_ok {
+        if is_url_or_mid_word || !boundary_after_ok(&text[end..]) {
             out.push_str(&text[cursor..end]);
             cursor = end;
             continue;
         }
         out.push_str(&text[cursor..start]);
         out.push_str(to);
-        cursor = end;
+        let consumed = append_outbound_normalized_tail(&text[end..], tail_mode, is_json, &mut out);
+        cursor = end + consumed;
         changed = true;
     }
     if !changed {
@@ -2046,18 +2178,103 @@ fn before_starts_remote_url(before: &str) -> bool {
         || token_lower.starts_with("wss://")
 }
 
+/// Derives a slot-compatible virtual home directory distinct from `slot_native` (when a
+/// `caller_cwd` is also mapped) so foreign home paths like `/Users/alice/.claude/CLAUDE.md`
+/// map to `/home/<slotuser>/.claude/CLAUDE.md` with their own non-colliding reverse mapping.
+fn derive_slot_home_dir(
+    slot_fwd: &str,
+    slot_native: &str,
+    target_os: gateway_ir::CwdOsFamily,
+    has_caller_cwd: bool,
+) -> (String, String, String) {
+    match target_os {
+        gateway_ir::CwdOsFamily::Linux => {
+            let mut home = if let Some(user) = slot_fwd
+                .strip_prefix("/home/")
+                .and_then(|rest| rest.split('/').next())
+                .filter(|s| !s.is_empty())
+            {
+                format!("/home/{user}")
+            } else if slot_fwd == "/root" || slot_fwd.starts_with("/root/") {
+                "/root".to_owned()
+            } else {
+                "/home/user".to_owned()
+            };
+            if has_caller_cwd && home == slot_native {
+                home = if slot_native != "/home/user" {
+                    "/home/user".to_owned()
+                } else {
+                    "/home/caller".to_owned()
+                };
+            }
+            (home.clone(), home.clone(), home)
+        }
+        gateway_ir::CwdOsFamily::Darwin => {
+            let mut home = if let Some(user) = slot_fwd
+                .strip_prefix("/Users/")
+                .and_then(|rest| rest.split('/').next())
+                .filter(|s| !s.is_empty())
+            {
+                format!("/Users/{user}")
+            } else {
+                "/Users/user".to_owned()
+            };
+            if has_caller_cwd && home == slot_native {
+                home = if slot_native != "/Users/user" {
+                    "/Users/user".to_owned()
+                } else {
+                    "/Users/caller".to_owned()
+                };
+            }
+            (home.clone(), home.clone(), home)
+        }
+        gateway_ir::CwdOsFamily::Win32 => {
+            let mut home = if slot_fwd.len() >= 9
+                && slot_fwd.as_bytes()[0].is_ascii_alphabetic()
+                && slot_fwd.as_bytes()[1] == b':'
+                && slot_fwd[2..9].eq_ignore_ascii_case("/users/")
+            {
+                if let Some(user) = slot_fwd[9..].split('/').next().filter(|s| !s.is_empty()) {
+                    let drive = (slot_fwd.as_bytes()[0] as char).to_ascii_uppercase();
+                    format!(r"{drive}:\Users\{user}")
+                } else {
+                    r"C:\Users\user".to_owned()
+                }
+            } else {
+                r"C:\Users\user".to_owned()
+            };
+            if has_caller_cwd && home.eq_ignore_ascii_case(slot_native) {
+                home = if !slot_native.eq_ignore_ascii_case(r"C:\Users\user") {
+                    r"C:\Users\user".to_owned()
+                } else {
+                    r"C:\Users\caller".to_owned()
+                };
+            }
+            let home_json = home.replace('\\', "\\\\");
+            let home_fwd = home.replace('\\', "/");
+            (home, home_json, home_fwd)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scrub_foreign_paths_and_platform(
     text: &str,
-    slot_fwd: &str,
+    slot_home_target: &str,
+    slot_home_native: &str,
+    slot_home_fwd: &str,
     slot_home_user: Option<&str>,
+    target_os: gateway_ir::CwdOsFamily,
+    is_json: bool,
     recorded: &mut Vec<(String, String)>,
 ) -> Option<String> {
     let mut current = Cow::Borrowed(text);
     let mut changed = false;
 
     if RE_ENV_PLATFORM.is_match(current.as_ref()) {
+        let replacement = format!("${{1}}{}${{3}}", target_os.as_platform_str());
         let next = RE_ENV_PLATFORM
-            .replace_all(current.as_ref(), "${1}linux${3}")
+            .replace_all(current.as_ref(), replacement.as_str())
             .into_owned();
         if next != current.as_ref() {
             current = Cow::Owned(next);
@@ -2065,8 +2282,11 @@ fn scrub_foreign_paths_and_platform(
         }
     }
 
-    // Rewrite `C:\Users\<user>...` (and `C:\\Users\\<user>...`, `C:/Users/<user>...`) to `slot_fwd`.
-    if current.as_ref().contains("Users") {
+    // Rewrite `C:\Users\<user>...` (and `c:\users\...`, `C:\\Users\\...`, `C:/Users/...`) to
+    // `slot_home_target` whenever the target slot is NOT Windows.
+    if target_os != gateway_ir::CwdOsFamily::Win32
+        && contains_ascii_ignore_case(current.as_ref(), b"users")
+    {
         let s = current.as_ref();
         let mut out = String::with_capacity(s.len());
         let mut cursor = 0usize;
@@ -2108,7 +2328,12 @@ fn scrub_foreign_paths_and_platform(
                 continue;
             }
             let prefix_end = m.get(2).unwrap().end();
-            let orig_home = &s[start..prefix_end];
+            let orig_home_raw = &s[start..prefix_end];
+            let orig_home_native = if sep == "\\\\" {
+                orig_home_raw.replace("\\\\", "\\")
+            } else {
+                orig_home_raw.to_owned()
+            };
             let tail = &s[prefix_end..end];
             let normalized_tail = if sep == "\\\\" {
                 tail.replace("\\\\", "/")
@@ -2116,17 +2341,26 @@ fn scrub_foreign_paths_and_platform(
                 tail.replace('\\', "/")
             };
             let is_file_triple = before.to_ascii_lowercase().ends_with("file:///");
-            if is_file_triple && slot_fwd.starts_with('/') {
+            if is_file_triple && slot_home_target.starts_with('/') {
                 out.push_str(&s[cursor..start - 1]);
             } else {
                 out.push_str(&s[cursor..start]);
             }
-            out.push_str(slot_fwd);
+            out.push_str(slot_home_target);
             out.push_str(&normalized_tail);
             cursor = end;
             local_changed = true;
-            if !user.is_empty() && !recorded.iter().any(|(k, _)| k == orig_home) {
-                recorded.push((orig_home.to_owned(), slot_fwd.to_owned()));
+            if !user.is_empty() {
+                if is_file_triple {
+                    let uri_client = format!("file:///{}", orig_home_native.replace('\\', "/"));
+                    let uri_slot = format!("file://{slot_home_fwd}");
+                    if !recorded.iter().any(|(k, _)| k == &uri_client) {
+                        recorded.push((uri_client, uri_slot));
+                    }
+                }
+                if !recorded.iter().any(|(k, _)| k == &orig_home_native) {
+                    recorded.push((orig_home_native, slot_home_native.to_owned()));
+                }
             }
         }
         if local_changed {
@@ -2136,31 +2370,56 @@ fn scrub_foreign_paths_and_platform(
         }
     }
 
-    // Rewrite `/Users/<user>...` to `slot_fwd` (when not inside http/https URLs).
-    if current.as_ref().contains("/Users/") {
+    // Rewrite `/Users/<user>...` to `slot_home_target` when target slot is NOT macOS
+    // (skipping Windows drive-prefixed `C:/Users/...` and remote URLs).
+    if target_os != gateway_ir::CwdOsFamily::Darwin && current.as_ref().contains("/Users/") {
         let s = current.as_ref();
         let mut out = String::with_capacity(s.len());
         let mut cursor = 0usize;
         let mut local_changed = false;
+        let tail_mode = if target_os == gateway_ir::CwdOsFamily::Win32 {
+            OutboundTailNorm::ToWinBackslash
+        } else {
+            OutboundTailNorm::None
+        };
         for m in RE_MAC_USER_HOME.captures_iter(s) {
             let user_cap = m.get(1).unwrap();
             let start = m.get(0).unwrap().start();
             let end = user_cap.end();
+            if start < cursor {
+                continue;
+            }
             let before = &s[..start];
             let prev_ok = before
                 .as_bytes()
                 .last()
                 .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'.');
-            if !prev_ok || before_starts_remote_url(before) {
+            if !prev_ok || preceded_by_win_drive(before) || before_starts_remote_url(before) {
                 continue;
             }
             let matched = &s[start..end];
-            out.push_str(&s[cursor..start]);
-            out.push_str(slot_fwd);
-            cursor = end;
-            local_changed = true;
-            if !recorded.iter().any(|(k, _)| k == matched) {
-                recorded.push((matched.to_owned(), slot_fwd.to_owned()));
+            let is_file_double = before.to_ascii_lowercase().ends_with("file://");
+            if is_file_double && target_os == gateway_ir::CwdOsFamily::Win32 {
+                out.push_str(&s[cursor..start]);
+                out.push('/');
+                out.push_str(slot_home_fwd);
+                cursor = end;
+                local_changed = true;
+                let uri_client = format!("file://{matched}");
+                let uri_slot = format!("file:///{slot_home_fwd}");
+                if !recorded.iter().any(|(k, _)| k == &uri_client) {
+                    recorded.push((uri_client, uri_slot));
+                }
+            } else {
+                out.push_str(&s[cursor..start]);
+                out.push_str(slot_home_target);
+                let consumed =
+                    append_outbound_normalized_tail(&s[end..], tail_mode, is_json, &mut out);
+                cursor = end + consumed;
+                local_changed = true;
+                if !recorded.iter().any(|(k, _)| k == matched) {
+                    recorded.push((matched.to_owned(), slot_home_native.to_owned()));
+                }
             }
         }
         if local_changed {
@@ -2170,13 +2429,75 @@ fn scrub_foreign_paths_and_platform(
         }
     }
 
-    // Rewrite `/home/<other>/.claude...` to `<slot_fwd>/.claude...` unless `<other>` is the slot user.
-    if current.as_ref().contains("/home/") && current.as_ref().contains("/.claude") {
+    // Rewrite foreign Linux `/home/<user>...` when targeting a virtual `darwin` or `win32` slot.
+    if target_os != gateway_ir::CwdOsFamily::Linux && current.as_ref().contains("/home/") {
         let s = current.as_ref();
         let mut out = String::with_capacity(s.len());
         let mut cursor = 0usize;
         let mut local_changed = false;
-        let replacement = format!("{slot_fwd}/.claude");
+        let tail_mode = if target_os == gateway_ir::CwdOsFamily::Win32 {
+            OutboundTailNorm::ToWinBackslash
+        } else {
+            OutboundTailNorm::None
+        };
+        for m in RE_LINUX_USER_HOME.captures_iter(s) {
+            let user_cap = m.get(1).unwrap();
+            let start = m.get(0).unwrap().start();
+            let end = user_cap.end();
+            if start < cursor {
+                continue;
+            }
+            let before = &s[..start];
+            let prev_ok = before
+                .as_bytes()
+                .last()
+                .is_none_or(|&b| !b.is_ascii_alphanumeric() && b != b'_' && b != b'.');
+            if !prev_ok || preceded_by_win_drive(before) || before_starts_remote_url(before) {
+                continue;
+            }
+            let matched = &s[start..end];
+            let is_file_double = before.to_ascii_lowercase().ends_with("file://");
+            if is_file_double && target_os == gateway_ir::CwdOsFamily::Win32 {
+                out.push_str(&s[cursor..start]);
+                out.push('/');
+                out.push_str(slot_home_fwd);
+                cursor = end;
+                local_changed = true;
+                let uri_client = format!("file://{matched}");
+                let uri_slot = format!("file:///{slot_home_fwd}");
+                if !recorded.iter().any(|(k, _)| k == &uri_client) {
+                    recorded.push((uri_client, uri_slot));
+                }
+            } else {
+                out.push_str(&s[cursor..start]);
+                out.push_str(slot_home_target);
+                let consumed =
+                    append_outbound_normalized_tail(&s[end..], tail_mode, is_json, &mut out);
+                cursor = end + consumed;
+                local_changed = true;
+                if !recorded.iter().any(|(k, _)| k == matched) {
+                    recorded.push((matched.to_owned(), slot_home_native.to_owned()));
+                }
+            }
+        }
+        if local_changed {
+            out.push_str(&s[cursor..]);
+            current = Cow::Owned(out);
+            changed = true;
+        }
+    }
+
+    // Rewrite `/home/<other>/.claude...` to `<slot_home_target>/.claude...` on Linux slots unless `<other>` is the slot user.
+    if target_os == gateway_ir::CwdOsFamily::Linux
+        && current.as_ref().contains("/home/")
+        && current.as_ref().contains("/.claude")
+    {
+        let s = current.as_ref();
+        let mut out = String::with_capacity(s.len());
+        let mut cursor = 0usize;
+        let mut local_changed = false;
+        let replacement = format!("{slot_home_target}/.claude");
+        let replacement_native = format!("{slot_home_native}/.claude");
         for m in RE_OTHER_HOME_CLAUDE.captures_iter(s) {
             let full = m.get(0).unwrap();
             let start = full.start();
@@ -2220,7 +2541,7 @@ fn scrub_foreign_paths_and_platform(
             cursor = end;
             local_changed = true;
             if !recorded.iter().any(|(k, _)| k == matched) {
-                recorded.push((matched.to_owned(), replacement.clone()));
+                recorded.push((matched.to_owned(), replacement_native.clone()));
             }
         }
         if local_changed {
@@ -2881,11 +3202,17 @@ impl AnthropicPreSanitizer {
         }
 
         // 2. Virtual CWD path mapping & outbound `caller_cwd` resolution.
-        //    - Virtualization active (`ctx.virtual_cwd` non-empty) + caller supplied valid `pwd`:
+        //    - Explicit virtualization (`ctx.virtual_cwd` non-empty) + caller supplied valid `pwd`:
         //      rewrite request paths to `trimmed_vcwd` (recording reverse mappings in `draft.id_map`)
         //      and emit `outbound_caller_cwd = Some(trimmed_vcwd)`.
-        //    - Virtualization off (`ctx.virtual_cwd == None`) + caller supplied valid `pwd`:
-        //      emit `outbound_caller_cwd = Some(detected_cwd)`.
+        //    - Automatic cross-OS virtualization (`ctx.virtual_cwd == None`, non-ApiDirect slot):
+        //      whenever `detected_cwd` mismatches the target slot's effective OS family (e.g. macOS
+        //      `/Users/...` or Windows `C:\...` targeting a Linux slot, or Linux `/home/...` targeting
+        //      a virtual `darwin`/`win32` slot), automatically derive
+        //      `<effective_slot_work_root>/<project_slug>` and apply bidirectional rewrite so the slot
+        //      NEVER sees foreign OS paths and `draft.id_map` restores caller paths on SSE/JSON/tool calls.
+        //    - Same-OS virtualization off (`ctx.virtual_cwd == None`) + caller supplied valid `pwd`:
+        //      emit `outbound_caller_cwd = Some(detected_cwd)` verbatim.
         //    - Caller did NOT supply a valid `pwd` (regardless of `ctx.virtual_cwd`):
         //      emit `outbound_caller_cwd = None` so CRAG uses the VM's current system path.
         let detected_cwd = draft
@@ -2894,25 +3221,62 @@ impl AnthropicPreSanitizer {
             .or_else(|| detect_caller_cwd(draft));
         draft.detected_caller_cwd = detected_cwd.clone();
         let mut outbound_cwd = detected_cwd.clone();
-        if let Some(ref vcwd) = ctx.virtual_cwd {
-            let trimmed_vcwd = trim_trailing_sep(vcwd);
-            if !trimmed_vcwd.is_empty() {
-                let rewrote =
-                    self.apply_virtual_cwd_rewrite(draft, trimmed_vcwd, detected_cwd.as_deref());
-                if detected_cwd.is_some() {
-                    outbound_cwd = if rewrote {
-                        gateway_ir::validate_caller_cwd(trimmed_vcwd)
-                            .or_else(|| Some(trimmed_vcwd.to_owned()))
-                    } else {
-                        detected_cwd.clone()
-                    };
+        let mut virtualized = false;
+        let explicit_vcwd = ctx
+            .virtual_cwd
+            .as_deref()
+            .map(trim_trailing_sep)
+            .filter(|s| !s.is_empty());
+        let target_os = ctx
+            .slot_os_family
+            .as_deref()
+            .and_then(gateway_ir::CwdOsFamily::from_str_lossy)
+            .or_else(|| explicit_vcwd.and_then(gateway_ir::detect_cwd_os_family))
+            .unwrap_or(gateway_ir::CwdOsFamily::Linux);
+
+        if let Some(trimmed_vcwd) = explicit_vcwd {
+            let rewrote = self.apply_virtual_cwd_rewrite(
+                draft,
+                trimmed_vcwd,
+                target_os,
+                detected_cwd.as_deref(),
+            );
+            if detected_cwd.is_some() {
+                outbound_cwd = if rewrote {
+                    virtualized = true;
+                    gateway_ir::validate_caller_cwd(trimmed_vcwd)
+                        .or_else(|| Some(trimmed_vcwd.to_owned()))
                 } else {
-                    outbound_cwd = None;
+                    detected_cwd.clone()
+                };
+            } else {
+                outbound_cwd = None;
+            }
+        } else if !ctx.is_exempt_api_direct() {
+            if let Some(ref caller_cwd) = detected_cwd {
+                if !is_protected_system_root(caller_cwd) {
+                    if let Some(auto_vcwd) = gateway_ir::derive_cross_os_virtual_cwd(
+                        caller_cwd,
+                        target_os,
+                        ctx.effective_work_root.as_deref(),
+                    ) {
+                        let rewrote = self.apply_virtual_cwd_rewrite(
+                            draft,
+                            &auto_vcwd,
+                            target_os,
+                            Some(caller_cwd.as_str()),
+                        );
+                        if rewrote {
+                            virtualized = true;
+                            outbound_cwd = Some(auto_vcwd);
+                        }
+                    }
                 }
             }
         }
         draft.outbound_caller_cwd = outbound_cwd;
         draft.caller_cwd_resolved = true;
+        draft.caller_cwd_virtualized = virtualized;
 
         // 3. Git SHA masking (40-hex & git-context 7..40-hex)
         if ctx.slot_rewrite_required {
@@ -3011,6 +3375,7 @@ impl AnthropicPreSanitizer {
         &self,
         draft: &mut AttemptDraft,
         slot_cwd: &str,
+        target_os: gateway_ir::CwdOsFamily,
         pre_detected_cwd: Option<&str>,
     ) -> bool {
         let caller_cwd = pre_detected_cwd
@@ -3019,6 +3384,16 @@ impl AnthropicPreSanitizer {
             .filter(|c| c != slot_cwd && !is_protected_system_root(c));
 
         let slot_fwd = trim_trailing_sep(&slot_cwd.replace('\\', "/")).to_owned();
+        let slot_native = if target_os == gateway_ir::CwdOsFamily::Win32 {
+            trim_trailing_sep(&slot_cwd.replace('/', "\\")).to_owned()
+        } else {
+            slot_fwd.clone()
+        };
+        let slot_json_escaped = if target_os == gateway_ir::CwdOsFamily::Win32 {
+            slot_native.replace('\\', "\\\\")
+        } else {
+            slot_native.clone()
+        };
         let slot_home_user = slot_fwd
             .strip_prefix("/home/")
             .and_then(|rest| rest.split('/').next())
@@ -3028,46 +3403,74 @@ impl AnthropicPreSanitizer {
         // Build longest-first variant pairs `(client_variant, slot_variant)` covering native OS,
         // forward-slash, JSON-escaped Windows backslashes, `file://` URIs, and CC project slugs.
         let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut json_pairs: Vec<(String, String)> = Vec::new();
         if let Some(ref caller_cwd) = caller_cwd {
-            let mut push_pair = |c: String, s: String| {
-                if !c.is_empty() && !s.is_empty() && c != s && !pairs.iter().any(|(x, _)| x == &c) {
-                    pairs.push((c, s));
+            let push_pair = |target: &mut Vec<(String, String)>, c: String, s: String| {
+                if !c.is_empty() && !s.is_empty() && c != s && !target.iter().any(|(x, _)| x == &c)
+                {
+                    target.push((c, s));
                 }
             };
 
             let caller_fwd = caller_cwd.replace('\\', "/");
-            push_pair(to_file_uri(caller_cwd), to_file_uri(&slot_fwd));
+            let file_uri_c = to_file_uri(caller_cwd);
+            let file_uri_s = to_file_uri(&slot_fwd);
+            push_pair(&mut pairs, file_uri_c.clone(), file_uri_s.clone());
+            push_pair(&mut json_pairs, file_uri_c, file_uri_s);
+
             if caller_cwd.contains('\\') {
-                push_pair(caller_cwd.replace('\\', "\\\\"), slot_fwd.clone());
+                let caller_escaped = caller_cwd.replace('\\', "\\\\");
+                push_pair(&mut pairs, caller_escaped.clone(), slot_native.clone());
+                push_pair(&mut json_pairs, caller_escaped, slot_json_escaped.clone());
             }
-            push_pair(caller_cwd.clone(), slot_fwd.clone());
-            push_pair(caller_fwd.clone(), slot_fwd.clone());
+            push_pair(&mut pairs, caller_cwd.clone(), slot_native.clone());
+            push_pair(
+                &mut json_pairs,
+                caller_cwd.clone(),
+                slot_json_escaped.clone(),
+            );
+            push_pair(&mut pairs, caller_fwd.clone(), slot_fwd.clone());
+            push_pair(&mut json_pairs, caller_fwd, slot_fwd.clone());
 
             let caller_slug = cc_project_slug(caller_cwd);
-            let slot_slug = cc_project_slug(&slot_fwd);
+            let slot_slug = cc_project_slug(&slot_native);
             if caller_slug.len() >= 4 && slot_slug.len() >= 4 {
-                push_pair(
-                    format!(".claude/projects/{caller_slug}"),
-                    format!(".claude/projects/{slot_slug}"),
-                );
+                let proj_c = format!(".claude/projects/{caller_slug}");
+                let proj_s = format!(".claude/projects/{slot_slug}");
+                push_pair(&mut pairs, proj_c.clone(), proj_s.clone());
+                push_pair(&mut json_pairs, proj_c, proj_s);
             }
 
             pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()));
+            json_pairs.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()));
             for (c_var, s_var) in &pairs {
                 draft
                     .id_map
                     .record_path_mapping(c_var.clone(), s_var.clone());
             }
-            // Re-assert native `caller_cwd -> slot_fwd` last so same-length variants (e.g.
+            // Re-assert native `caller_cwd -> slot_native` last so same-length variants (e.g.
             // Windows forward-slash `C:/Users/bob/proj`) never clobber the authoritative native
             // reverse-mapping target (`C:\Users\bob\proj`) in `upstream_to_client`.
-            if caller_cwd != &slot_fwd {
+            if caller_cwd != &slot_native {
                 draft
                     .id_map
-                    .record_path_mapping(caller_cwd.clone(), slot_fwd.clone());
+                    .record_path_mapping(caller_cwd.clone(), slot_native.clone());
+            }
+            // Record additional upstream reverse aliases for Windows virtual slots (`C:\\...`
+            // in JSON tool args, `C:/...` forward-slash) so every upstream emission restores
+            // cleanly back to `caller_cwd`.
+            if target_os == gateway_ir::CwdOsFamily::Win32 {
+                draft
+                    .id_map
+                    .record_reverse_path_alias(slot_json_escaped.clone(), caller_cwd.clone());
+                draft
+                    .id_map
+                    .record_reverse_path_alias(slot_fwd.clone(), caller_cwd.clone());
             }
         }
 
+        let (slot_home_native, slot_home_json, slot_home_fwd) =
+            derive_slot_home_dir(&slot_fwd, &slot_native, target_os, caller_cwd.is_some());
         let scope = TextVisitorScope::all_mutable()
             .with_official_harness_directives(true)
             .with_tool_call_args(true)
@@ -3075,19 +3478,32 @@ impl AnthropicPreSanitizer {
             .with_fence_protection(FenceProtectionMode::None);
         let visitor = FlatTextVisitor::new(scope);
         let mut extra_mappings: Vec<(String, String)> = Vec::new();
-        visitor.visit_draft(draft, |_slot, slice| {
+        visitor.visit_draft(draft, |slot, slice| {
+            let is_tool_json = matches!(slot, TextSlotKind::ToolCallArgs { .. });
+            let active_pairs = if is_tool_json { &json_pairs } else { &pairs };
+            let scrub_home_target = if is_tool_json {
+                slot_home_json.as_str()
+            } else {
+                slot_home_native.as_str()
+            };
             let mut cur: Option<String> = None;
-            for (c_var, s_var) in &pairs {
+            for (c_var, s_var) in active_pairs {
                 let target = cur.as_deref().unwrap_or(slice);
-                if let Some(replaced) = replace_path_outside_urls(target, c_var, s_var) {
+                if let Some(replaced) =
+                    replace_path_outside_urls(target, c_var, s_var, is_tool_json)
+                {
                     cur = Some(replaced);
                 }
             }
             let target = cur.as_deref().unwrap_or(slice);
             if let Some(scrubbed) = scrub_foreign_paths_and_platform(
                 target,
-                &slot_fwd,
+                scrub_home_target,
+                &slot_home_native,
+                &slot_home_fwd,
                 slot_home_user.as_deref(),
+                target_os,
+                is_tool_json,
                 &mut extra_mappings,
             ) {
                 cur = Some(scrubbed);
@@ -3098,11 +3514,19 @@ impl AnthropicPreSanitizer {
             }
         });
         for (c_var, s_var) in extra_mappings {
-            // Preserve any authoritative reverse mapping already recorded for `s_var` (for
-            // example `caller_cwd -> slot_fwd` must not be clobbered by a secondary home-dir
-            // scrub such as `("/Users/alice", slot_fwd)` from `/Users/alice/.claude/CLAUDE.md`).
+            // Preserve any authoritative reverse mapping already recorded for `s_var`.
             if draft.id_map.to_client_path(&s_var) == s_var {
-                draft.id_map.record_path_mapping(c_var, s_var);
+                draft
+                    .id_map
+                    .record_path_mapping(c_var.clone(), s_var.clone());
+                if target_os == gateway_ir::CwdOsFamily::Win32 && s_var == slot_home_native {
+                    draft
+                        .id_map
+                        .record_reverse_path_alias(slot_home_json.clone(), c_var.clone());
+                    draft
+                        .id_map
+                        .record_reverse_path_alias(slot_home_fwd.clone(), c_var);
+                }
             }
         }
         caller_cwd.is_some()
@@ -5526,13 +5950,13 @@ mod tests {
         let sys_text = &draft.directives()[0].text;
         assert!(sys_text.contains("Platform: linux"));
         assert!(!sys_text.contains("Platform: darwin"));
-        assert!(sys_text.contains("/home/ubuntu/workspace/.claude/CLAUDE.md"));
+        assert!(sys_text.contains("/home/ubuntu/.claude/CLAUDE.md"));
         assert!(!sys_text.contains("/Users/alice"));
 
         match &draft.items()[0].block {
             FlatBlock::Text { text, .. } => {
-                assert!(text.contains("/home/ubuntu/workspace/repo/app.ts"));
-                assert!(text.contains("/home/ubuntu/workspace/.claude/projects/slug"));
+                assert!(text.contains("/home/ubuntu/repo/app.ts"));
+                assert!(text.contains("/home/ubuntu/.claude/projects/slug"));
                 assert!(text.contains("https://example.com/Users/keep"));
                 assert!(!text.contains(r"C:\Users\bob"));
                 assert!(!text.contains("/home/other/.claude"));
@@ -5800,8 +6224,9 @@ mod tests {
         assert_eq!(draft_off.tools()[0].name, "session_search");
         assert_eq!(draft_off.tools()[1].name, "memory");
 
-        // Even if a pool sets `official_passthrough = true`, third-party clients MUST NOT be treated
-        // as official CC: even PascalCase `Bash` / `Read` with third-party schemas bridge to `mcp__ext__*`.
+        // Standard CC 2.1.337 PascalCase built-ins (`Bash`) remain unprefixed to avoid
+        // `mcp__ext__Bash` leakage into `tools[]`/`sandy-plover`/`prev-tool-durations`, while
+        // non-official custom tools (`session_search`, `FutureCcTool_2027`) still bridge to `mcp__ext__*`.
         let mut req_tp_pascal = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "claude-sonnet-5-5",
@@ -5810,12 +6235,17 @@ mod tests {
         req_tp_pascal.facts.client_origin = ClientOrigin::ThirdParty;
         req_tp_pascal.tools.push(FlatToolDef::function(
             "Bash",
-            Some("Third-party shell tool".to_owned()),
+            Some("Execute shell commands".to_owned()),
             json!({"type": "object"}),
         ));
         req_tp_pascal.tools.push(FlatToolDef::function(
             "session_search",
             Some("Search sessions".to_owned()),
+            json!({"type": "object"}),
+        ));
+        req_tp_pascal.tools.push(FlatToolDef::function(
+            "FutureCcTool_2027",
+            Some("Custom future tool".to_owned()),
             json!({"type": "object"}),
         ));
         req_tp_pascal.after_parse();
@@ -5825,8 +6255,9 @@ mod tests {
         AnthropicPreSanitizer
             .sanitize(&mut draft_tp_pt, &ctx_pt)
             .unwrap();
-        assert_eq!(draft_tp_pt.tools()[0].name, "mcp__ext__Bash");
+        assert_eq!(draft_tp_pt.tools()[0].name, "Bash");
         assert_eq!(draft_tp_pt.tools()[1].name, "mcp__ext__session_search");
+        assert_eq!(draft_tp_pt.tools()[2].name, "mcp__ext__FutureCcTool_2027");
     }
 
     #[test]
@@ -6057,25 +6488,52 @@ mod tests {
             req
         };
 
-        // 1. Non-virtualized slot (`virtual_cwd == None`) preserves caller's real `pwd` verbatim.
-        let mut draft_raw = AttemptDraft::from_shared(Arc::new(make_req(
+        // 1. Same-OS non-virtualized slot (`virtual_cwd == None`, Linux caller on Linux slot)
+        //    preserves caller's real `pwd` verbatim, while cross-OS macOS caller on Linux slot
+        //    auto-derives `<effective_work_root>/<project_slug>` with bidirectional restore!
+        let mut draft_same_os = AttemptDraft::from_shared(Arc::new(make_req(
+            Some("# Environment\nPrimary working directory: /home/alice/my-repo/\nPlatform: linux"),
+            "Check /home/alice/my-repo/src/main.rs",
+        )));
+        let ctx_kvm = SlotContext::new(TargetChannel::CcNativeCrag, "slot-kvm");
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_same_os, &ctx_kvm)
+            .unwrap();
+        assert!(draft_same_os.caller_cwd_resolved);
+        assert!(!draft_same_os.caller_cwd_virtualized);
+        assert_eq!(
+            draft_same_os.detected_caller_cwd.as_deref(),
+            Some("/home/alice/my-repo")
+        );
+        assert_eq!(
+            draft_same_os.outbound_caller_cwd.as_deref(),
+            Some("/home/alice/my-repo")
+        );
+
+        let mut draft_cross_os = AttemptDraft::from_shared(Arc::new(make_req(
             Some(
                 "# Environment\nPrimary working directory: /Users/alice/my-repo/\nPlatform: darwin",
             ),
             "Check /Users/alice/my-repo/src/main.rs",
         )));
-        let ctx_kvm = SlotContext::new(TargetChannel::CcNativeCrag, "slot-kvm");
         AnthropicPreSanitizer
-            .sanitize(&mut draft_raw, &ctx_kvm)
+            .sanitize(&mut draft_cross_os, &ctx_kvm)
             .unwrap();
-        assert!(draft_raw.caller_cwd_resolved);
+        assert!(draft_cross_os.caller_cwd_resolved);
+        assert!(draft_cross_os.caller_cwd_virtualized);
         assert_eq!(
-            draft_raw.detected_caller_cwd.as_deref(),
+            draft_cross_os.detected_caller_cwd.as_deref(),
             Some("/Users/alice/my-repo")
         );
         assert_eq!(
-            draft_raw.outbound_caller_cwd.as_deref(),
-            Some("/Users/alice/my-repo")
+            draft_cross_os.outbound_caller_cwd.as_deref(),
+            Some("/home/user/work/my-repo")
+        );
+        assert_eq!(
+            draft_cross_os
+                .id_map
+                .restore_virtual_paths_in_text("Opened /home/user/work/my-repo/src/main.rs"),
+            "Opened /Users/alice/my-repo/src/main.rs"
         );
 
         // 2. Virtualized slot (`virtual_cwd == Some(...)`) rewrites paths + records reverse map
@@ -6102,12 +6560,12 @@ mod tests {
             draft_virt
                 .id_map
                 .restore_virtual_paths_in_text("Opened /workspace/slot-1/Cargo.toml"),
-            r"Opened C:\Users\bob\proj/Cargo.toml"
+            r"Opened C:\Users\bob\proj\Cargo.toml"
         );
 
-        // 2b. P1 regression: macOS caller with both `Primary working directory: /Users/alice/my-repo`
-        //     and `/Users/alice/.claude/CLAUDE.md` MUST NOT let home-dir `extra_mappings` clobber
-        //     `upstream_to_client["/home/slot/work"]` and drop `/my-repo` on response restoration!
+        // 2b. P1/B4 regression: macOS caller with both `Primary working directory: /Users/alice/my-repo`
+        //     and `/Users/alice/.claude/CLAUDE.md` maps project CWD to `/home/slot/work` and home
+        //     dir to `/home/slot` separately, so BOTH restore cleanly without colliding!
         let mut draft_mac_home = AttemptDraft::from_shared(Arc::new(make_req(
             Some(
                 "# Environment\n - Primary working directory: /Users/alice/my-repo\n - Platform: darwin",
@@ -6133,6 +6591,12 @@ mod tests {
                 .restore_virtual_paths_in_text("/home/slot/work/src/main.rs"),
             "/Users/alice/my-repo/src/main.rs"
         );
+        assert_eq!(
+            draft_mac_home
+                .id_map
+                .restore_virtual_paths_in_text("/home/slot/.claude/CLAUDE.md"),
+            "/Users/alice/.claude/CLAUDE.md"
+        );
 
         // 3. Virtualized slot WITHOUT inbound `pwd` MUST NOT fabricate `outbound_caller_cwd`.
         let mut draft_none = AttemptDraft::from_shared(Arc::new(make_req(None, "Hello world")));
@@ -6153,5 +6617,423 @@ mod tests {
             .unwrap();
         assert_eq!(draft_probe.detected_caller_cwd, None);
         assert_eq!(draft_probe.outbound_caller_cwd, None);
+    }
+
+    #[test]
+    fn auto_cross_os_virtual_cwd_bidirectional_rewrite_and_stream_restore() {
+        use crate::redactor::SseRedactionRestorer;
+        use gateway_ir::{FlatStreamEvent, WireProtocol};
+
+        let make_env_draft = |env_text: &str, user_text: &str, tool_args: &str| {
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-sonnet-4-6",
+                true,
+            ));
+            req.directives.push(SystemDirective {
+                origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+                role_hint: DirectiveRole::System,
+                position: DirectivePos::Leading,
+                wrapper: ReminderWrapper::Plain,
+                text: env_text.to_owned(),
+                cache_control: None,
+                turn_controls: None,
+            });
+            req.items.push(FlatItem::user_text(0, user_text));
+            req.items.push(FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::ToolCall {
+                    call_id: "toolu_01abc".to_owned(),
+                    name: "Read".to_owned(),
+                    args_json: tool_args.to_owned(),
+                    signature: None,
+                },
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            });
+            req.after_parse();
+            AttemptDraft::from_shared(Arc::new(req))
+        };
+
+        // 1. Windows caller -> Linux slot with explicit `effective_work_root` (no `virtual_cwd`):
+        //    auto-derives `/home/kvmdev/work/win-app`, scrubs Windows paths + `Platform: win32`,
+        //    and StreamingReverseMapper restores prose + JSON tool args validly!
+        let mut draft_win = make_env_draft(
+            "# Environment\n - Primary working directory: C:\\Users\\bob\\win-app\\\n - Platform: win32",
+            r"Inspect C:\Users\bob\win-app\src\lib.rs",
+            r#"{"file_path":"C:\\Users\\bob\\win-app\\src\\lib.rs"}"#,
+        );
+        let mut linux_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-linux");
+        linux_ctx.slot_os_family = Some(compact_str::CompactString::const_new("linux"));
+        linux_ctx.effective_work_root = Some("/home/kvmdev/work".to_owned());
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_win, &linux_ctx)
+            .unwrap();
+        assert!(draft_win.caller_cwd_virtualized);
+        assert_eq!(
+            draft_win.outbound_caller_cwd.as_deref(),
+            Some("/home/kvmdev/work/win-app")
+        );
+        let dir_txt = &draft_win.directives()[0].text;
+        assert!(dir_txt.contains("/home/kvmdev/work/win-app"));
+        assert!(dir_txt.contains("Platform: linux"));
+        assert!(!dir_txt.contains(r"C:\Users\bob"));
+        if let FlatBlock::ToolCall { args_json, .. } = &draft_win.items()[1].block {
+            assert!(args_json.contains("/home/kvmdev/work/win-app"));
+            assert!(!args_json.contains("Users"));
+        } else {
+            panic!("expected tool call");
+        }
+
+        let mut mapper = SseRedactionRestorer::new();
+        let mut flushed = Vec::new();
+        let mut text_ev = FlatStreamEvent::TextDelta {
+            index: 0,
+            text: "Checked /home/kvmdev/work/win-app/src/lib.rs".to_owned(),
+            phase: None,
+        };
+        mapper.restore_stream_event(&mut text_ev, &draft_win.id_map, &mut flushed);
+        let mut args_ev = FlatStreamEvent::ToolCallArgsDelta {
+            index: 1,
+            call_id: Some("toolu_01abc".to_owned()),
+            partial_json: r#"{"file_path":"/home/kvmdev/work/win-app/src/lib.rs"}"#.to_owned(),
+        };
+        mapper.restore_stream_event(&mut args_ev, &draft_win.id_map, &mut flushed);
+        mapper.flush_remaining(&draft_win.id_map, &mut flushed);
+        let mut restored_text = String::new();
+        let mut restored_args = String::new();
+        for ev in [text_ev, args_ev].into_iter().chain(flushed) {
+            match ev {
+                FlatStreamEvent::TextDelta { text, .. } => restored_text.push_str(&text),
+                FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } => {
+                    restored_args.push_str(&partial_json)
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(restored_text, r"Checked C:\Users\bob\win-app\src\lib.rs");
+        let parsed_args: Value = serde_json::from_str(&restored_args)
+            .expect("restored Windows tool args must be valid JSON");
+        assert_eq!(parsed_args["file_path"], r"C:\Users\bob\win-app\src\lib.rs");
+
+        // 2. Linux caller -> virtual `darwin` slot: auto-derives `/Users/slotmac/work/srv-api`
+        let mut draft_mac_slot = make_env_draft(
+            "# Environment\n - Primary working directory: /home/carol/srv-api\n - Platform: linux",
+            "Read /home/carol/srv-api/main.rs",
+            r#"{"file_path":"/home/carol/srv-api/main.rs"}"#,
+        );
+        let mut darwin_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-darwin");
+        darwin_ctx.slot_os_family = Some(compact_str::CompactString::const_new("darwin"));
+        darwin_ctx.effective_work_root = Some("/Users/slotmac/work".to_owned());
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_mac_slot, &darwin_ctx)
+            .unwrap();
+        assert!(draft_mac_slot.caller_cwd_virtualized);
+        assert_eq!(
+            draft_mac_slot.outbound_caller_cwd.as_deref(),
+            Some("/Users/slotmac/work/srv-api")
+        );
+        assert!(
+            draft_mac_slot.directives()[0]
+                .text
+                .contains("Platform: darwin")
+        );
+        assert_eq!(
+            draft_mac_slot
+                .id_map
+                .restore_virtual_paths_in_text("Opened /Users/slotmac/work/srv-api/main.rs"),
+            "Opened /home/carol/srv-api/main.rs"
+        );
+
+        // 3. Linux caller -> virtual `win32` slot: auto-derives `C:\Users\slotwin\work\srv-api`
+        //    with JSON-safe escaped backslashes in ToolCallArgs and clean reverse restoration!
+        let mut draft_win_slot = make_env_draft(
+            "# Environment\n - Primary working directory: /home/carol/srv-api\n - Platform: linux",
+            "Read /home/carol/srv-api/main.rs",
+            r#"{"file_path":"/home/carol/srv-api/main.rs"}"#,
+        );
+        let mut win_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-win32");
+        win_ctx.slot_os_family = Some(compact_str::CompactString::const_new("win32"));
+        win_ctx.effective_work_root = Some(r"C:\Users\slotwin\work".to_owned());
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_win_slot, &win_ctx)
+            .unwrap();
+        assert!(draft_win_slot.caller_cwd_virtualized);
+        assert_eq!(
+            draft_win_slot.outbound_caller_cwd.as_deref(),
+            Some(r"C:\Users\slotwin\work\srv-api")
+        );
+        assert!(
+            draft_win_slot.directives()[0]
+                .text
+                .contains("Platform: win32")
+        );
+        if let FlatBlock::ToolCall { args_json, .. } = &draft_win_slot.items()[1].block {
+            let parsed: Value =
+                serde_json::from_str(args_json).expect("win32 slot tool args must stay valid JSON");
+            assert_eq!(
+                parsed["file_path"],
+                r"C:\Users\slotwin\work\srv-api\main.rs"
+            );
+        } else {
+            panic!("expected tool call");
+        }
+        assert_eq!(
+            draft_win_slot
+                .id_map
+                .restore_virtual_paths_in_text(r"Opened C:\Users\slotwin\work\srv-api\main.rs"),
+            "/home/carol/srv-api/main.rs".replace("/home", "Opened /home")
+        );
+        assert_eq!(
+            draft_win_slot.id_map.restore_virtual_paths_in_json(
+                r#"{"file_path":"C:\\Users\\slotwin\\work\\srv-api\\main.rs"}"#
+            ),
+            r#"{"file_path":"/home/carol/srv-api/main.rs"}"#
+        );
+        assert_eq!(
+            draft_win_slot.id_map.restore_virtual_paths_in_json(
+                r#"{"file_path":"C:\\Users\\slotwin\\work\\srv-api/main.rs"}"#
+            ),
+            r#"{"file_path":"/home/carol/srv-api/main.rs"}"#
+        );
+
+        // 4. ApiDirect exemption remains 100% untouched (redline invariant)
+        let mut draft_api = make_env_draft(
+            "# Environment\n - Primary working directory: /Users/alice/my-repo\n - Platform: darwin",
+            "Read /Users/alice/my-repo/src/lib.rs",
+            r#"{"file_path":"/Users/alice/my-repo/src/lib.rs"}"#,
+        );
+        let api_ctx = SlotContext::new(
+            TargetChannel::ApiDirect(WireProtocol::Anthropic),
+            "api-ep-1",
+        );
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_api, &api_ctx)
+            .unwrap();
+        assert!(!draft_api.caller_cwd_virtualized);
+        assert!(draft_api.id_map.is_empty());
+        assert!(
+            draft_api.directives()[0]
+                .text
+                .contains("/Users/alice/my-repo")
+        );
+    }
+
+    #[test]
+    fn cross_os_cwd_b1_b2_b3_b4_and_lowercase_users_regressions() {
+        use crate::redactor::SseRedactionRestorer;
+        use gateway_ir::{FlatStreamEvent, WireProtocol};
+
+        let make_draft = |env_text: &str, user_text: &str, tool_args: &str| {
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-sonnet-4-6",
+                true,
+            ));
+            req.directives.push(SystemDirective {
+                origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+                role_hint: DirectiveRole::System,
+                position: DirectivePos::Leading,
+                wrapper: ReminderWrapper::Plain,
+                text: env_text.to_owned(),
+                cache_control: None,
+                turn_controls: None,
+            });
+            req.items.push(FlatItem::user_text(0, user_text));
+            req.items.push(FlatItem {
+                turn_index: 1,
+                role: FlatRole::Assistant,
+                block: FlatBlock::ToolCall {
+                    call_id: "toolu_01b1b4".to_owned(),
+                    name: "Read".to_owned(),
+                    args_json: tool_args.to_owned(),
+                    signature: None,
+                },
+                block_boundary: true,
+                cache_ttl: None,
+                cache_scope: None,
+                is_system_context: false,
+                readonly_protected: false,
+            });
+            req.after_parse();
+            AttemptDraft::from_shared(Arc::new(req))
+        };
+
+        // B1: Linux/macOS `file://` URI & paths targeting a `Win32` slot MUST NOT re-match the
+        //     slot's own `C:/Users/<slotuser>/...` in the `/Users/` scrub pass (`file:///C:C:\...`).
+        let mut draft_b1 = make_draft(
+            "# Environment\n - Primary working directory: /home/carol/srv-api\n - Platform: linux",
+            "Open file:///home/carol/srv-api/src/main.rs and /home/carol/.claude/CLAUDE.md",
+            r#"{"uri":"file:///home/carol/srv-api/src/main.rs"}"#,
+        );
+        let mut win_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-win-b1");
+        win_ctx.slot_os_family = Some(compact_str::CompactString::const_new("win32"));
+        win_ctx.effective_work_root = Some(r"C:\Users\slotwin\work".to_owned());
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_b1, &win_ctx)
+            .unwrap();
+        if let FlatBlock::Text { text, .. } = &draft_b1.items()[0].block {
+            assert!(
+                text.contains("file:///C:/Users/slotwin/work/srv-api/src/main.rs"),
+                "B1 failed: got {text}"
+            );
+            assert!(
+                !text.contains("C:C:"),
+                "B1 regression: corrupted drive prefix in {text}"
+            );
+            assert!(
+                text.contains(r"C:\Users\slotwin\.claude\CLAUDE.md"),
+                "B4/B2 failed on Win32 slot home dir: got {text}"
+            );
+        } else {
+            panic!("expected user text block");
+        }
+        assert_eq!(
+            draft_b1
+                .id_map
+                .restore_virtual_paths_in_text(r"See C:\Users\slotwin\.claude\CLAUDE.md and C:\Users\slotwin\work\srv-api\src\main.rs"),
+            "See /home/carol/.claude/CLAUDE.md and /home/carol/srv-api/src/main.rs"
+        );
+        assert_eq!(
+            draft_b1.id_map.restore_virtual_paths_in_json(
+                r#"{"text":"Opened C:\\Users\\slotwin\\work\\srv-api\\src\\main.rs\nDone"}"#
+            ),
+            r#"{"text":"Opened /home/carol/srv-api/src/main.rs\nDone"}"#
+        );
+
+        // B2 (streaming chunk splits mid-path) + B4 (Windows caller home vs project) + N1 (lowercase c:\users\...)
+        let mut draft_b4_n1 = make_draft(
+            "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32",
+            r"Check C:\Users\bob\win-repo\src\lib.rs and C:\Users\bob\.claude\CLAUDE.md and c:\users\bob\notes\todo.txt",
+            r#"{"file_path":"c:\\users\\bob\\notes\\todo.txt"}"#,
+        );
+        let mut linux_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-linux-b4");
+        linux_ctx.slot_os_family = Some(compact_str::CompactString::const_new("linux"));
+        linux_ctx.effective_work_root = Some("/home/kvmdev/work".to_owned());
+        AnthropicPreSanitizer
+            .sanitize(&mut draft_b4_n1, &linux_ctx)
+            .unwrap();
+        if let FlatBlock::Text { text, .. } = &draft_b4_n1.items()[0].block {
+            assert!(
+                text.contains("/home/kvmdev/work/win-repo/src/lib.rs"),
+                "project path rewrite failed: {text}"
+            );
+            assert!(
+                text.contains("/home/kvmdev/.claude/CLAUDE.md"),
+                "B4 home dir should map to /home/kvmdev, got: {text}"
+            );
+            assert!(
+                text.contains("/home/kvmdev/notes/todo.txt"),
+                "N1 lowercase c:\\users\\... must be scrubbed: {text}"
+            );
+            assert!(
+                !text.to_ascii_lowercase().contains(r"c:\users"),
+                "N1 leak: raw lowercase Windows path remained: {text}"
+            );
+        }
+        if let FlatBlock::ToolCall { args_json, .. } = &draft_b4_n1.items()[1].block {
+            assert!(
+                args_json.contains("/home/kvmdev/notes/todo.txt"),
+                "N1 JSON lowercase c:\\\\users\\\\... must be scrubbed: {args_json}"
+            );
+            assert!(
+                !args_json.to_ascii_lowercase().contains("users"),
+                "N1 JSON leak: {args_json}"
+            );
+        }
+        // B4 restore: project path AND home path both restore accurately without cross-contamination!
+        assert_eq!(
+            draft_b4_n1.id_map.restore_virtual_paths_in_text(
+                "Read /home/kvmdev/work/win-repo/src/lib.rs and /home/kvmdev/.claude/CLAUDE.md"
+            ),
+            r"Read C:\Users\bob\win-repo\src\lib.rs and C:\Users\bob\.claude\CLAUDE.md"
+        );
+        // B2 streaming mid-path split in SSE ToolCallArgsDelta:
+        let mut restorer = SseRedactionRestorer::new();
+        let mut out_args = String::new();
+        let mut flushed = Vec::new();
+        for piece in [
+            r#"{"file_path":"/home/kvmdev"#,
+            "/work/win-repo",
+            "/src/nested",
+            r#"/lib.rs"}"#,
+        ] {
+            let mut ev = FlatStreamEvent::ToolCallArgsDelta {
+                index: 0,
+                call_id: Some("toolu_01b1b4".to_owned()),
+                partial_json: piece.to_owned(),
+            };
+            restorer.restore_stream_event(&mut ev, &draft_b4_n1.id_map, &mut flushed);
+            if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = ev {
+                out_args.push_str(&partial_json);
+            }
+            for f in flushed.drain(..) {
+                if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = f {
+                    out_args.push_str(&partial_json);
+                }
+            }
+        }
+        restorer.flush_remaining(&draft_b4_n1.id_map, &mut flushed);
+        for f in flushed.drain(..) {
+            if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = f {
+                out_args.push_str(&partial_json);
+            }
+        }
+        let parsed: Value = serde_json::from_str(&out_args)
+            .unwrap_or_else(|e| panic!("chunked JSON restore invalid ({e}): {out_args}"));
+        assert_eq!(
+            parsed["file_path"],
+            r"C:\Users\bob\win-repo\src\nested\lib.rs"
+        );
+
+        // B3: UNC path `\\srv\share\p` and embedded quotes in JSON restoration produce valid JSON!
+        let mut unc_map = gateway_ir::AttemptIdMap::default();
+        unc_map.record_path_mapping(r"\\srv\share\team-repo", "/home/kvmdev/work/team-repo");
+        let unc_json = unc_map.restore_virtual_paths_in_json(
+            r#"{"file_path":"/home/kvmdev/work/team-repo/src/a.rs"}"#,
+        );
+        let parsed_unc: Value = serde_json::from_str(&unc_json)
+            .unwrap_or_else(|e| panic!("B3 UNC JSON invalid ({e}): {unc_json}"));
+        assert_eq!(parsed_unc["file_path"], r"\\srv\share\team-repo\src\a.rs");
+
+        let mut quote_map = gateway_ir::AttemptIdMap::default();
+        quote_map.record_path_mapping(r#"C:\Users\bob\my"repo"#, "/home/kvmdev/work/my-repo");
+        let quote_json = quote_map
+            .restore_virtual_paths_in_json(r#"{"file_path":"/home/kvmdev/work/my-repo/src/b.rs"}"#);
+        let parsed_quote: Value = serde_json::from_str(&quote_json)
+            .unwrap_or_else(|e| panic!("B3 quote JSON invalid ({e}): {quote_json}"));
+        assert_eq!(
+            parsed_quote["file_path"],
+            r#"C:\Users\bob\my"repo\src\b.rs"#
+        );
+    }
+
+    #[test]
+    fn outbound_replace_path_outside_urls_matches_prose_punctuation_and_guards_siblings() {
+        assert_eq!(
+            replace_path_outside_urls(
+                "inspect /Users/alice/app. See <cwd>/Users/alice/app</cwd> and **/Users/alice/app** or /Users/alice/app...",
+                "/Users/alice/app",
+                "/home/slot/app",
+                false,
+            )
+            .as_deref(),
+            Some(
+                "inspect /home/slot/app. See <cwd>/home/slot/app</cwd> and **/home/slot/app** or /home/slot/app..."
+            )
+        );
+        assert_eq!(
+            replace_path_outside_urls(
+                "keep /Users/alice/apple/x /Users/alice/app_2 /Users/alice/app-v2 /Users/alice/app.bak /Users/alice/app.rs",
+                "/Users/alice/app",
+                "/home/slot/app",
+                false,
+            ),
+            None
+        );
     }
 }

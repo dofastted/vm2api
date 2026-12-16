@@ -21,6 +21,7 @@ use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tower::ServiceExt as _;
@@ -147,6 +148,9 @@ pub struct Shared {
     pub on_resync: ResyncCallback,
     pub store: vm2_store::Store,
     pub policy: Arc<PolicyStore>,
+    pub gpt_policy: Arc<GptPolicyCache>,
+    pub data_dir: PathBuf,
+    pub http_client: reqwest::Client,
     pub now: Arc<dyn Fn() -> i64 + Send + Sync>,
 }
 
@@ -193,8 +197,13 @@ impl Shared {
                     model: s("model"),
                     prompt: s("prompt"),
                     max_tokens: args.get("max_tokens"),
+                    reasoning_effort: args.get("reasoning_effort").and_then(Value::as_str),
                     timeout_ms: args.get("timeout_ms"),
                     extra: &[],
+                    require_codex_terminal: args
+                        .get("require_codex_terminal")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 },
             )
             .await;
@@ -393,9 +402,37 @@ impl Shared {
     async fn test_chat(&self, vm_id: &str, args: TestArgs<'_>) -> Value {
         let routing = (self.routing)();
         let vm = self.record(vm_id);
+        let is_codex = vm
+            .as_ref()
+            .is_some_and(|v| vm2_slot::kind::is_codex_vm(&vm2_slot::json_bridge::from_serde(v)));
         let policy_now = self.policy.claude.load();
         let policy = &*policy_now;
-        let default_model = vm2_monitors::test_chat::default_test_model(policy);
+        let gpt_policy = is_codex.then(|| self.gpt_policy.policy());
+        let default_model = if let Some(ref gp) = gpt_policy {
+            vm2_monitors::test_chat::default_gpt_test_model(gp)
+        } else {
+            vm2_monitors::test_chat::default_test_model(policy)
+        };
+        let codex_has_credential = vm
+            .as_ref()
+            .filter(|_| is_codex)
+            .map(|v| crate::cp_routes::vm_codex::has_codex_credential(&self.plane.project_root, v));
+        let codex_catalog_ver = if is_codex {
+            let configured = routing
+                .pointer("/codex/catalog_client_version")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Some(
+                crate::cp_routes::codex_catalog::resolve_codex_catalog_version_for(
+                    &self.http_client,
+                    &self.data_dir,
+                    configured,
+                )
+                .await,
+            )
+        } else {
+            None
+        };
         let now = self.now.clone();
         let clock = move || now();
         vm2_monitors::test_chat::run_vm_test_chat(
@@ -404,14 +441,21 @@ impl Shared {
                 vm_id,
                 routing: &routing,
                 policy,
+                gpt_policy: gpt_policy.as_ref(),
                 api_key: &self.api_key,
                 model: args.model,
                 prompt: args.prompt,
                 max_tokens: args.max_tokens,
+                reasoning_effort: args.reasoning_effort,
                 timeout_ms: args.timeout_ms,
                 extra_headers: args.extra,
                 now: &clock,
                 default_model: default_model.as_deref(),
+                codex_has_credential,
+                codex_catalog_version: codex_catalog_ver
+                    .as_ref()
+                    .map(|r| r.as_deref().map_err(|e| *e)),
+                require_codex_terminal: args.require_codex_terminal,
             },
             self.chat.as_ref(),
         )
@@ -573,8 +617,10 @@ struct TestArgs<'a> {
     model: &'a str,
     prompt: &'a str,
     max_tokens: Option<&'a Value>,
+    reasoning_effort: Option<&'a str>,
     timeout_ms: Option<&'a Value>,
     extra: &'a [(&'a str, &'a str)],
+    require_codex_terminal: bool,
 }
 
 // ---- warm-up ---------------------------------------------------------------------------------
@@ -841,8 +887,13 @@ impl vm2_monitors::test_schedule::ScheduleWorld for ScheduleWorldImpl {
                         model,
                         prompt,
                         max_tokens: params.get("max_tokens"),
+                        reasoning_effort: params.get("reasoning_effort").and_then(Value::as_str),
                         timeout_ms: None,
                         extra: &[],
+                        require_codex_terminal: params
+                            .get("requireCodexTerminal")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
                     },
                 )
                 .await)
@@ -888,7 +939,8 @@ impl vm2_monitors::test_schedule::ScheduleWorld for ScheduleWorldImpl {
 
     fn default_test_model(&self, codex: bool) -> Option<String> {
         if codex {
-            return None;
+            let gpt = self.0.gpt_policy.policy();
+            return vm2_monitors::test_chat::default_gpt_test_model(&gpt);
         }
         vm2_monitors::test_chat::default_test_model(&self.0.policy.claude.load())
     }
@@ -952,8 +1004,10 @@ impl vm2_monitors::health_probe::HealthWorld for HealthWorldImpl {
                         model: real.get("model").and_then(Value::as_str).unwrap_or(""),
                         prompt: real.get("prompt").and_then(Value::as_str).unwrap_or(""),
                         max_tokens: real.get("max_tokens"),
+                        reasoning_effort: None,
                         timeout_ms: real.get("timeout_ms"),
                         extra: &[(vm2_monitors::health_probe::HEALTH_REAL_HEADER, "1")],
+                        require_codex_terminal: false,
                     },
                 )
                 .await)
@@ -976,6 +1030,9 @@ pub struct MonitorInputs {
     pub on_resync: ResyncCallback,
     pub store: vm2_store::Store,
     pub policy: Arc<PolicyStore>,
+    pub gpt_policy: Arc<GptPolicyCache>,
+    pub data_dir: PathBuf,
+    pub http_client: reqwest::Client,
 }
 
 /// The three monitors (`warmup`, `schedule`, `health`) and the shared loopback runner.
@@ -1003,6 +1060,9 @@ pub async fn build(i: MonitorInputs) -> Monitors {
         on_resync: i.on_resync,
         store: i.store.clone(),
         policy: i.policy,
+        gpt_policy: i.gpt_policy,
+        data_dir: i.data_dir,
+        http_client: i.http_client,
         now: now.clone(),
     };
     let doc = (i.routing)();
