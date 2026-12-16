@@ -7,9 +7,9 @@
  * mocks (zero external network traffic, zero live vms/ or data/ access).
  *
  * Usage:
- *   node scripts/protocol-baseline/replay-baseline.mjs --record golden/node-dev-v0.json
- *   node scripts/protocol-baseline/replay-baseline.mjs --verify golden/node-dev-v0.json
- *   node scripts/protocol-baseline/replay-baseline.mjs --bench
+ *   node legacy/scripts/protocol-baseline/replay-baseline.mjs --record legacy/scripts/protocol-baseline/golden/node-dev-v0.json
+ *   node legacy/scripts/protocol-baseline/replay-baseline.mjs --verify legacy/scripts/protocol-baseline/golden/node-dev-v0.json
+ *   node legacy/scripts/protocol-baseline/replay-baseline.mjs --bench
  */
 import crypto from 'node:crypto'
 import EventEmitter from 'node:events'
@@ -20,14 +20,11 @@ import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { fileURLToPath } from 'node:url'
 
-import { createGeminiPublicHandler } from '../../legacy/node/src/lib/gemini/routes.mjs'
-import { ApiScheduler } from '../../legacy/node/src/lib/pool/api-scheduler.mjs'
-import {
-  createGeminiCollector,
-  createGeminiRestoreTransform,
-} from '../../legacy/node/src/lib/protocol/gemini-convert.mjs'
-import { createHandleProtocol } from '../../legacy/node/src/lib/protocol/handle-protocol.mjs'
-import { activateFixture, seedEncryptedPackage } from '../../test/fixtures/crag-license.mjs'
+import { createGeminiPublicHandler } from '../../node/src/lib/gemini/routes.mjs'
+import { ApiScheduler } from '../../node/src/lib/pool/api-scheduler.mjs'
+import { createGeminiCollector, createGeminiRestoreTransform } from '../../node/src/lib/protocol/gemini-convert.mjs'
+import { createHandleProtocol } from '../../node/src/lib/protocol/handle-protocol.mjs'
+import { activateFixture, seedEncryptedPackage } from '../../../test/fixtures/crag-license.mjs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DEFAULT_CORPUS = path.join(__dirname, 'corpus/standard-baseline.json')

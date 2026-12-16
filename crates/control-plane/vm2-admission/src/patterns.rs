@@ -100,13 +100,33 @@ pattern!(
 pattern!(UA_LOCAL_AGENT, r"[ (,]local-agent[,)]");
 // /[ (,]agent-sdk\/\d+\.\d+\.\d+(?=[,)])/
 pattern!(UA_AGENT_SDK, r"[ (,]agent-sdk/[0-9]+\.[0-9]+\.[0-9]+[,)]");
+// Python Agent SDK UA (`ua_entrypoint == "sdk-py"`, aligned with gateway-proto `STRICT_CLAUDE_CLI_UA_RE`)
+pattern!(
+    UA_SDK_PY,
+    r"^(?i-u:claude-cli)/[0-9]+\.[0-9]+\.[0-9]+ \((?i-u:external), (?i-u:sdk-py)(?:,[{WSNL}]*(?i-u:agent-sdk(?:-python)?|client-app|workload)/[^{WS},)]+)*\)$"
+);
 // /^\d+\.\d+\.\d+$/
 pattern!(SEMVER, r"^[0-9]+\.[0-9]+\.[0-9]+$");
+// Billing header subagent flag & unsealed cch placeholder
+pattern!(
+    BILLING_SUBAGENT,
+    r"(?:^|[{WS}:;])(?i-u:cc_is_subagent=true)[{WSNL}]*(?:;|$)"
+);
+pattern!(BILLING_CCH_ZERO, r"(?-u:\b)(?i-u:cch)=00000(?:;|[{WS}]|$)");
+// Official MCP and versioned server tool identifiers (aligned with gateway-proto inbound.rs)
+pattern!(
+    OFFICIAL_MCP_TOOL,
+    r"^mcp__[A-Za-z0-9_-]+__[A-Za-z0-9_.:-]+$"
+);
+pattern!(
+    VERSIONED_SERVER_TOOL_TYPE,
+    r"^(?:(?:web_search|web_fetch|code_execution|text_editor|computer|bash|memory|advisor)_[0-9]+|tool_search_tool_[a-z0-9_]+|str_replace_based_edit_tool)$"
+);
 
 // crs-persona.mjs:147 OFFICIAL_CC_ENTRYPOINT_RE and :294 local-agent exclusion
 pattern!(
     OFFICIAL_ENTRYPOINT,
-    r"(?i-u:cc_entrypoint)[{WS}]*=[{WS}]*(?i-u:cli|sdk-cli|vscode|cowork|desktop|claude-vscode|claude-desktop(?:-3p)?)(?-u:\b)"
+    r"(?i-u:cc_entrypoint)[{WS}]*=[{WS}]*(?i-u:cli|sdk-cli|sdk-ts|sdk-py|vscode|cowork|desktop|claude-vscode|claude-desktop(?:-3p)?)(?-u:\b)"
 );
 pattern!(
     ENTRYPOINT_LOCAL_AGENT_WORD,

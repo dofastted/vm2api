@@ -16,8 +16,10 @@ fn js(vm: &Value) -> JsValue {
 }
 
 /// `slotHost(vm).execUser(vm)`:
+/// * a custom-erofs KVM slot, local or on a node: `slotGuestUidGid(vm)` — the guest user that
+///   runs crag-v2 and owns `~/.claude` (`slot-host.mjs` applies this override to node hosts
+///   too; a node's `runtime.user` is the runner container's uid, not a guest user);
 /// * a node slot: `vm.runtime.user` or the local rule;
-/// * a local custom-erofs KVM slot: `slotGuestUidGid(vm)`;
 /// * otherwise `officialCcUidGid(vm.id)` (`10000+n:987`).
 pub fn exec_user(vm: &Value, env: &SlotEnv) -> String {
     let local = || {
@@ -31,6 +33,13 @@ pub fn exec_user(vm: &Value, env: &SlotEnv) -> String {
             vm2_slot::jscompat_local::json::js_number_to_string(o.gid)
         )
     };
+    let v = js(vm);
+    if vm2_slot::kind::is_kvm_runtime(&v)
+        && vm2_slot::kind::is_custom_kvm_mode(&v, &ModeOpts::default(), env)
+    {
+        let (u, g) = vm2_slot::kind::slot_guest_uid_gid(&v, &ModeOpts::default(), env);
+        return format!("{u}:{g}");
+    }
     if crate::host::node_id(vm).is_some() {
         return vm
             .get("runtime")
@@ -38,13 +47,6 @@ pub fn exec_user(vm: &Value, env: &SlotEnv) -> String {
             .filter(|u| vm2_gemini_admin::jsv::truthy(u))
             .map(vm2_gemini_admin::jsv::to_js_string)
             .unwrap_or_else(local);
-    }
-    let v = js(vm);
-    if vm2_slot::kind::is_kvm_runtime(&v)
-        && vm2_slot::kind::is_custom_kvm_mode(&v, &ModeOpts::default(), env)
-    {
-        let (u, g) = vm2_slot::kind::slot_guest_uid_gid(&v, &ModeOpts::default(), env);
-        return format!("{u}:{g}");
     }
     local()
 }
@@ -156,9 +158,12 @@ pub fn resolve_active_crag_claude(
             .map(JsValue::Object)
         });
     let from_manifest = vm2_slot::kernel_config::resolve_manifest_claude_path(manifest.as_ref());
-    let custom_os =
-        !baked_kernel && vm2_slot::kind::is_custom_os_slot(&v, &ModeOpts::default(), env);
-    let store_version = if custom_os {
+    // A custom-OS slot (read-only EROFS root, e.g. `crag-debian13` KVM) mounts its Claude from
+    // the shared store wherever it runs; on a cluster node there is no `/opt/kin-live` inside
+    // the guest. Only the store *version* lookup is local: the control plane's
+    // share/os/shared-store is not a node's store.
+    let custom_os = vm2_slot::kind::is_custom_os_slot(&v, &ModeOpts::default(), env);
+    let store_version = if custom_os && !baked_kernel {
         read_shared_store_claude_version(project_root, env)
     } else {
         String::new()
@@ -172,15 +177,15 @@ pub fn resolve_active_crag_claude(
         .as_ref()
         .map(|(p, _)| p.clone())
         .unwrap_or_else(|| format!("claude-code-{version}/claude"));
-    let bin = if baked_kernel {
-        format!(
-            "{}/crag-v2/{relative_path}",
-            vm2_slot::kernel_config::REMOTE_LIVE_DIR
-        )
-    } else if custom_os {
+    let bin = if custom_os {
         format!(
             "{}/claude/current",
             vm2_slot::kernel_config::CUSTOM_OS_STORE_GUEST_DIR
+        )
+    } else if baked_kernel {
+        format!(
+            "{}/crag-v2/{relative_path}",
+            vm2_slot::kernel_config::REMOTE_LIVE_DIR
         )
     } else {
         format!(
@@ -243,4 +248,145 @@ pub fn active_crag_claude_bin(
         env,
     )
     .bin
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An isolated, empty `SlotEnv` (no `KIN_OS_RUNTIME_MODE` / `KIN_SHARED_STORE_DIR` /
+    /// `KIN_CRAG_V2_ROOT` from the process) and a project root with no slot files.
+    fn fixture() -> (SlotEnv, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-hostports-slothost-{}-{}",
+            std::process::id(),
+            vm2_slot::slot_agent::new_request_id()
+        ));
+        (SlotEnv::empty(), root)
+    }
+
+    fn resolve(vm: &Value, baked: bool) -> ResolvedCragClaude {
+        let (env, root) = fixture();
+        resolve_active_crag_claude(
+            &root.to_string_lossy(),
+            vm,
+            baked,
+            DEFAULT_CRAG_CLAUDE_VERSION,
+            "x64",
+            &env,
+        )
+    }
+
+    fn node_debian13_kvm() -> Value {
+        json!({
+            "id": "vm-7",
+            "node_id": "node-1",
+            "kernel": "crag-debian13",
+            "runtime_type": "kvm",
+            "runtime": { "type": "kvm", "user": "10007:987" },
+        })
+    }
+
+    #[test]
+    fn node_crag_debian13_kvm_uses_shared_store_claude() {
+        let r = resolve(&node_debian13_kvm(), true);
+        assert_eq!(r.bin, "/opt/kin/store/claude/current");
+        assert!(r.custom_os);
+        assert!(r.baked_kernel);
+        assert_eq!(r.host_bin, "");
+    }
+
+    #[test]
+    fn node_crag_debian13_kvm_ignores_control_plane_shared_store_version() {
+        // The control plane's own share/os/shared-store is not the node's store.
+        let (_, root) = fixture();
+        let store = root
+            .join("share")
+            .join("os")
+            .join("shared-store")
+            .join("claude");
+        std::fs::create_dir_all(&store).unwrap();
+        std::os::unix::fs::symlink("versions/9.9.9/claude", store.join("current")).unwrap();
+        let r = resolve_active_crag_claude(
+            &root.to_string_lossy(),
+            &node_debian13_kvm(),
+            true,
+            DEFAULT_CRAG_CLAUDE_VERSION,
+            "x64",
+            &SlotEnv::empty(),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(r.bin, "/opt/kin/store/claude/current");
+        assert_eq!(r.version, DEFAULT_CRAG_CLAUDE_VERSION);
+        assert_eq!(r.host_bin, "");
+    }
+
+    #[test]
+    fn local_crag_debian13_kvm_uses_shared_store_claude() {
+        let vm = json!({
+            "id": "vm-7",
+            "kernel": "crag-debian13",
+            "runtime_type": "kvm",
+            "runtime": { "type": "kvm" },
+        });
+        let r = resolve(&vm, false);
+        assert_eq!(r.bin, "/opt/kin/store/claude/current");
+        assert!(r.custom_os);
+        assert!(!r.baked_kernel);
+    }
+
+    #[test]
+    fn node_docker_slot_keeps_baked_live_dir() {
+        let vm = json!({
+            "id": "vm-7",
+            "node_id": "node-1",
+            "kernel": "crag",
+            "runtime_type": "docker",
+            "runtime": { "type": "docker" },
+        });
+        let r = resolve(&vm, true);
+        assert_eq!(
+            r.bin,
+            format!("/opt/kin-live/crag-v2/claude-code-{DEFAULT_CRAG_CLAUDE_VERSION}/claude")
+        );
+        assert!(!r.custom_os);
+        assert_eq!(r.host_bin, "");
+    }
+
+    #[test]
+    fn local_docker_slot_keeps_slot_home_crag_dir() {
+        let vm = json!({
+            "id": "vm-7",
+            "kernel": "crag",
+            "runtime_type": "docker",
+            "runtime": { "type": "docker" },
+        });
+        let r = resolve(&vm, false);
+        assert_eq!(
+            r.bin,
+            format!("/home/kincli/.kin/crag-v2/claude-code-{DEFAULT_CRAG_CLAUDE_VERSION}/claude")
+        );
+        assert!(!r.custom_os);
+    }
+
+    #[test]
+    fn node_crag_debian13_kvm_execs_as_guest_user_not_runner_user() {
+        // runtime.user is the runner container's uid (10000+n:987); kin-guest-exec must drop
+        // to the guest slot user that owns /home/<user>/.claude (slotGuestUidGid).
+        let (env, _) = fixture();
+        assert_eq!(exec_user(&node_debian13_kvm(), &env), "999:987");
+    }
+
+    #[test]
+    fn node_docker_slot_execs_as_runtime_user() {
+        let vm = json!({
+            "id": "vm-7",
+            "node_id": "node-1",
+            "kernel": "crag",
+            "runtime": { "type": "docker", "user": "1001:1001" },
+        });
+        let (env, _) = fixture();
+        assert_eq!(exec_user(&vm, &env), "1001:1001");
+    }
 }

@@ -574,7 +574,7 @@ impl LiveSources {
         LiveBatch {
             ctx: LiveCtx {
                 omit_dynamic_quota: false,
-                omit_gemini_dynamic: true,
+                omit_gemini_dynamic: false,
                 pool,
             },
             raw,

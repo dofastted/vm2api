@@ -86,20 +86,6 @@ fn non_empty_header<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
-fn endpoint_protocol_name(endpoint_kind: &InboundEndpointKind) -> &'static str {
-    match endpoint_kind {
-        InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens => {
-            "anthropic.messages"
-        }
-        InboundEndpointKind::OpenAiChatCompletions => "openai.chat",
-        InboundEndpointKind::OpenAiResponsesHttp
-        | InboundEndpointKind::OpenAiResponsesCompact
-        | InboundEndpointKind::OpenAiResponsesWs
-        | InboundEndpointKind::OpenAiResponsesInputTokens => "openai.responses",
-        InboundEndpointKind::Gemini { .. } => "google.gemini",
-    }
-}
-
 /// Classify a Codex caller into `claude_code`, `official_codex`, `openai_compatible`, or `unknown`.
 /// Mirrors `classifyCodexClient` in `src/lib/protocol/codex-restriction.mjs:11-33`.
 pub fn classify_codex_client(headers: &HeaderMap, raw_body: &[u8], protocol: &str) -> &'static str {
@@ -163,7 +149,7 @@ fn evaluate_gemini_routing_gate(
         });
     }
 
-    let protocol = endpoint_protocol_name(endpoint_kind);
+    let protocol = endpoint_kind.log_protocol();
     let entry = gemini
         .and_then(|g| g.get("protocols"))
         .and_then(|p| p.get(protocol));
@@ -197,7 +183,7 @@ fn evaluate_codex_routing_gate(
     routing_root: &Value,
 ) -> Result<(), CanonicalStreamError> {
     let codex = routing_root.get("codex");
-    let protocol = endpoint_protocol_name(endpoint_kind);
+    let protocol = endpoint_kind.log_protocol();
     let enabled = codex
         .and_then(|c| c.get("enabled"))
         .and_then(Value::as_bool)

@@ -712,12 +712,8 @@ export function validatePersonaRoutingPatch(body = {}) {
   if (compat.count_tokens != null && typeof compat.count_tokens !== 'boolean') {
     problems.push('count_tokens 必须是布尔')
   }
-  if (
-    compat.count_tokens_mode != null &&
-    compat.count_tokens_mode !== '' &&
-    !['calibrated', 'local', 'passthrough'].includes(String(compat.count_tokens_mode).trim().toLowerCase())
-  ) {
-    problems.push(`count_tokens_mode 必须是 calibrated / local / passthrough，收到 ${compat.count_tokens_mode}`)
+  if (compat.count_tokens_mode != null && typeof compat.count_tokens_mode !== 'string') {
+    problems.push('count_tokens_mode 必须是字符串')
   }
   if (compat.blocked_clients != null) {
     const map = compat.blocked_clients
@@ -2308,6 +2304,7 @@ function presentCompatibility(compat) {
   out.craggemini_system_placement = normalizeCragGeminiSystemPlacement(out.craggemini_system_placement)
   out.craggemini_system_prompt_tag = normalizeCragGeminiSystemPromptTag(out.craggemini_system_prompt_tag)
   out.craggemini_custom_agent_profile = normalizeCragGeminiCustomAgentProfile(out.craggemini_custom_agent_profile)
+  out.count_tokens_mode = 'local'
   out.craggemini_preserve_thought_signatures = out.craggemini_preserve_thought_signatures === true
   return out
 }

@@ -897,6 +897,12 @@ export function createRoutingRuntime(ctx) {
         )
       }
       if (
+        Object.prototype.hasOwnProperty.call(body.compatibility, 'count_tokens_mode') ||
+        draft.compatibility.count_tokens_mode != null
+      ) {
+        draft.compatibility.count_tokens_mode = 'local'
+      }
+      if (
         Object.prototype.hasOwnProperty.call(body.compatibility, 'craggemini_system_placement') ||
         draft.compatibility.craggemini_system_placement == null ||
         String(draft.compatibility.craggemini_system_placement).trim() === ''

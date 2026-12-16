@@ -2050,8 +2050,9 @@ describe('caller_cwd parity (shared golden fixture, prompt_spec, workerEnvelope,
     assert.equal(envStaleKvm.body.crag_prompt_spec.sections.environment.timezone_value, null)
   })
 
-  it('handleUserCountTokens forwards mapped callerCwd to countTokensViaKernel and omits when absent', async () => {
+  it('handleUserCountTokens always estimates locally without calling countTokensViaKernel', async () => {
     const calls = []
+    let peeks = 0
     const makeRes = () => {
       let status = 0
       let payload = null
@@ -2067,22 +2068,25 @@ describe('caller_cwd parity (shared golden fixture, prompt_spec, workerEnvelope,
         },
       }
     }
-    const makeDeps = (inboundBody) => ({
+    const makeDeps = (inboundBody, mode = 'calibrated') => ({
       requireAuth: async () => true,
       json: (res, code, body) => res._capture(code, body),
       readBody: async () => inboundBody,
       cfg: { limits: { max_body_bytes: 1024 * 1024 } },
-      getRouting: () => ({ compatibility: { count_tokens: true } }),
+      getRouting: () => ({ compatibility: { count_tokens: true, count_tokens_mode: mode } }),
       poolScheduler: {
-        peekAccount: async () => ({
-          ok: true,
-          vmId: 'vm-ct-1',
-          vm: { id: 'vm-ct-1', dataplane: 'crag', runtime: { type: 'kvm' } },
-          exec: {
+        peekAccount: async () => {
+          peeks += 1
+          return {
+            ok: true,
+            vmId: 'vm-ct-1',
             vm: { id: 'vm-ct-1', dataplane: 'crag', runtime: { type: 'kvm' } },
-            workerStatus: { capabilities: ['count_tokens_v1', 'caller_cwd_env_passthrough_v1'] },
-          },
-        }),
+            exec: {
+              vm: { id: 'vm-ct-1', dataplane: 'crag', runtime: { type: 'kvm' } },
+              workerStatus: { capabilities: ['count_tokens_v1', 'caller_cwd_env_passthrough_v1'] },
+            },
+          }
+        },
       },
       countTokensViaKernel: async (_exec, opts) => {
         calls.push(opts)
@@ -2094,27 +2098,35 @@ describe('caller_cwd parity (shared golden fixture, prompt_spec, workerEnvelope,
     await handleUserCountTokens(
       { headers: { 'content-type': 'application/json' }, apiKeyRecord: { id: 'ak-1', status: 'active' } },
       res1,
-      makeDeps({
-        model: 'claude-sonnet-4-6',
-        system: [{ type: 'text', text: '# Environment\nPrimary working directory: /Users/alice/ct-repo/\n' }],
-        messages: [{ role: 'user', content: 'count' }],
-      }),
+      makeDeps(
+        {
+          model: 'claude-sonnet-4-6',
+          system: [{ type: 'text', text: '# Environment\nPrimary working directory: /Users/alice/ct-repo/\n' }],
+          messages: [{ role: 'user', content: 'count' }],
+        },
+        'calibrated',
+      ),
     )
     assert.equal(res1.getResult().status, 200)
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].callerCwd, '/Users/alice/ct-repo')
+    assert.ok(res1.getResult().body.input_tokens > 0)
+    assert.equal(calls.length, 0)
+    assert.equal(peeks, 0)
 
     const res2 = makeRes()
     await handleUserCountTokens(
       { headers: { 'content-type': 'application/json' }, apiKeyRecord: { id: 'ak-1', status: 'active' } },
       res2,
-      makeDeps({
-        model: 'claude-sonnet-4-6',
-        messages: [{ role: 'user', content: 'count without pwd' }],
-      }),
+      makeDeps(
+        {
+          model: 'claude-sonnet-4-6',
+          messages: [{ role: 'user', content: 'count without pwd' }],
+        },
+        'passthrough',
+      ),
     )
     assert.equal(res2.getResult().status, 200)
-    assert.equal(calls.length, 2)
-    assert.equal(Object.hasOwn(calls[1], 'callerCwd'), false)
+    assert.ok(res2.getResult().body.input_tokens > 0)
+    assert.equal(calls.length, 0)
+    assert.equal(peeks, 0)
   })
 })

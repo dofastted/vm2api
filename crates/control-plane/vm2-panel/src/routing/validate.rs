@@ -1892,6 +1892,10 @@ pub fn persona(body: &Value) -> Vec<String> {
     }
     bool_field(&mut p, "claude_require_trusted_relay");
     bool_field(&mut p, "count_tokens");
+    let ct_mode = c.get("count_tokens_mode");
+    if !is_nullish(ct_mode) && !matches!(ct_mode, Some(Value::String(_))) {
+        p.push("count_tokens_mode 必须是字符串".into());
+    }
     let bc = c.get("blocked_clients");
     if !is_nullish(bc) {
         match plain_object(bc) {

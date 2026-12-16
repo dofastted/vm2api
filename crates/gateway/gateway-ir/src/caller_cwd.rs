@@ -119,6 +119,189 @@ pub fn validate_caller_cwd(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
+/// Canonical target/caller OS path family used for cross-OS `caller_cwd` virtualization.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum CwdOsFamily {
+    Linux,
+    Darwin,
+    Win32,
+}
+
+impl CwdOsFamily {
+    /// Parses `os_family` / platform strings (`linux`, `darwin`/`macos`/`osx`, `win32`/`windows`/`win`).
+    pub fn from_str_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "linux" => Some(Self::Linux),
+            "darwin" | "macos" | "osx" => Some(Self::Darwin),
+            "win32" | "windows" | "win" => Some(Self::Win32),
+            _ => None,
+        }
+    }
+
+    pub const fn as_platform_str(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Darwin => "darwin",
+            Self::Win32 => "win32",
+        }
+    }
+
+    pub const fn default_work_root(self) -> &'static str {
+        match self {
+            Self::Linux => "/home/user/work",
+            Self::Darwin => "/Users/user/work",
+            Self::Win32 => r"C:\Users\user\work",
+        }
+    }
+}
+
+/// Detects the unmistakable OS path family of a validated working directory path.
+///
+/// - Windows drive (`C:\...`, `C:/...`) or UNC (`\\server\share...`) -> `Some(CwdOsFamily::Win32)`
+/// - macOS paths (`/Users/...`, `/Volumes/...`, `/Applications/...`, `/Library/...`,
+///   `/private/var/...`, `/private/tmp/...`) -> `Some(CwdOsFamily::Darwin)`
+/// - Linux paths (`/home/...`, `/root`, `/srv/...`, `/mnt/...`, `/proc/...`, `/sys/...`) ->
+///   `Some(CwdOsFamily::Linux)`
+/// - OS-neutral POSIX paths (e.g. `/workspace/repo`, `/opt/app`, `/tmp/demo`) -> `None`.
+pub fn detect_cwd_os_family(path: &str) -> Option<CwdOsFamily> {
+    let normalized = validate_caller_cwd(path)?;
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        return Some(CwdOsFamily::Win32);
+    }
+    if normalized.starts_with(r"\\") {
+        return Some(CwdOsFamily::Win32);
+    }
+    if normalized == "/Users"
+        || normalized.starts_with("/Users/")
+        || normalized.starts_with("/Volumes/")
+        || normalized.starts_with("/Applications/")
+        || normalized.starts_with("/Library/")
+        || normalized.starts_with("/private/var/")
+        || normalized.starts_with("/private/tmp/")
+    {
+        return Some(CwdOsFamily::Darwin);
+    }
+    if normalized == "/home"
+        || normalized.starts_with("/home/")
+        || normalized == "/root"
+        || normalized.starts_with("/root/")
+        || normalized.starts_with("/srv/")
+        || normalized.starts_with("/mnt/")
+        || normalized.starts_with("/proc/")
+        || normalized.starts_with("/sys/")
+    {
+        return Some(CwdOsFamily::Linux);
+    }
+    None
+}
+
+/// True when `caller_cwd` has an OS path family incompatible with `target_os`
+/// (e.g., macOS `/Users/...` or Windows `C:\...` targeting a Linux slot, Linux `/home/...`
+/// targeting a virtual `darwin`/`win32` slot, or any Unix `/...` targeting a `win32` slot).
+pub fn cwd_mismatches_target_os(caller_cwd: &str, target_os: CwdOsFamily) -> bool {
+    let Some(normalized) = validate_caller_cwd(caller_cwd) else {
+        return false;
+    };
+    match detect_cwd_os_family(&normalized) {
+        Some(caller_os) => caller_os != target_os,
+        None => target_os == CwdOsFamily::Win32 && normalized.starts_with('/'),
+    }
+}
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in bytes {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn sanitize_project_slug(caller_cwd: &str) -> String {
+    let basename = caller_cwd
+        .rsplit(['/', '\\'])
+        .find(|seg| {
+            let s = seg.trim();
+            !s.is_empty()
+                && s != "."
+                && s != ".."
+                && !(s.len() == 2
+                    && s.as_bytes()[0].is_ascii_alphabetic()
+                    && s.as_bytes()[1] == b':')
+        })
+        .unwrap_or("");
+
+    let mut slug = String::with_capacity(basename.len().min(48));
+    let mut prev_dash = false;
+    for ch in basename.chars() {
+        if slug.len() >= 48 {
+            break;
+        }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if matches!(ch, '-' | '_' | '.') {
+            if !slug.is_empty() && !prev_dash {
+                slug.push(ch);
+                prev_dash = ch == '-';
+            }
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_matches(|c| matches!(c, '-' | '_' | '.'));
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        format!("project-{:08x}", fnv1a_32(caller_cwd.as_bytes()))
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Automatically derives a slot-compatible virtual workspace path
+/// `<effective_slot_work_root>/<project_slug>` when `caller_cwd` mismatches `target_os`.
+///
+/// Returns `None` when `caller_cwd` is invalid or already compatible with `target_os`.
+pub fn derive_cross_os_virtual_cwd(
+    caller_cwd: &str,
+    target_os: CwdOsFamily,
+    effective_work_root: Option<&str>,
+) -> Option<String> {
+    let normalized = validate_caller_cwd(caller_cwd)?;
+    if !cwd_mismatches_target_os(&normalized, target_os) {
+        return None;
+    }
+
+    let chosen_root = effective_work_root
+        .and_then(validate_caller_cwd)
+        .filter(|root| !cwd_mismatches_target_os(root, target_os))
+        .unwrap_or_else(|| target_os.default_work_root().to_owned());
+
+    let slug = sanitize_project_slug(&normalized);
+    let derived = match target_os {
+        CwdOsFamily::Win32 => {
+            let root_win = chosen_root.replace('/', "\\");
+            let trimmed_root = root_win.trim_end_matches('\\');
+            format!(r"{trimmed_root}\{slug}")
+        }
+        CwdOsFamily::Linux | CwdOsFamily::Darwin => {
+            let root_unix = chosen_root.replace('\\', "/");
+            let trimmed_root = root_unix.trim_end_matches('/');
+            if trimmed_root.is_empty() {
+                format!("/{slug}")
+            } else {
+                format!("{trimmed_root}/{slug}")
+            }
+        }
+    };
+    validate_caller_cwd(&derived)
+}
+
 /// Extracts and validates the caller's working directory across ordered text slices using
 /// strict 4-tier precedence:
 /// 1. `<cwd>...</cwd>`
