@@ -662,6 +662,14 @@ pub struct VmRuntimeRecord {
     pub is_kvm: bool,
     #[serde(default)]
     pub virtual_cwd: Option<String>,
+    /// Effective slot OS family (`"linux" | "darwin" | "win32"`) derived from
+    /// `machine_profile.os_family` (forced to `"linux"` for real KVM slots).
+    #[serde(default)]
+    pub slot_os_family: Option<CompactString>,
+    /// Effective slot workspace root (`machine_profile.work_root` / `<machine_home>/work`),
+    /// filtered to match `slot_os_family` so KVM slots never inherit stale macOS/Windows paths.
+    #[serde(default)]
+    pub slot_work_root: Option<String>,
     #[serde(default)]
     pub persona_preset: Option<String>,
     #[serde(default)]

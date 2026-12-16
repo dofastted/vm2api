@@ -266,6 +266,10 @@ pub struct CragV2Block {
     /// `Some(listen_vsock_port)` on a custom-erofs KVM slot.
     pub custom_kvm: Option<Option<f64>>,
     pub telemetry_identity: TelemetryIdentity,
+    /// True when the target CRAG kernel advertises `crag_native_tui_telemetry_v1`:
+    /// omit `upload_interval_seconds` from `kernel.json.telemetry` so companion PTY
+    /// native CC keeps its natural ~10s + GrowthBook cadence instead of a 600s batch override.
+    pub native_tui_telemetry: bool,
 }
 
 /// Resolved inputs of `writeKernelConfig`.
@@ -371,6 +375,9 @@ pub fn build_kernel_config(i: &KernelConfigInput) -> JsObject {
 
     if let Some(v2) = &i.crag_v2 {
         if let Some(JsValue::Object(t)) = c.get_mut("telemetry") {
+            if v2.native_tui_telemetry {
+                t.remove("upload_interval_seconds");
+            }
             t.set("audit_retention_days", v2.audit_retention_days.clone());
         }
         // Math.min propagates NaN (f64::min does not).
@@ -705,4 +712,118 @@ pub fn write_run_files(
         worker_changed,
         kernel_changed,
     })
+}
+
+#[cfg(test)]
+mod stage3_telemetry_cadence_tests {
+    use super::*;
+    use crate::kernel_config::{
+        CAP_CRAG_NATIVE_TUI_TELEMETRY_V1, build_native_telemetry,
+        supports_crag_native_tui_telemetry_kernel,
+    };
+
+    fn sample_kernel_input(native_tui_telemetry: bool) -> KernelConfigInput {
+        let vm = JsValue::Object(JsObject::new().with("id", "vm-1"));
+        let telemetry = build_native_telemetry(&vm, None);
+        let mut ws = JsObject::new();
+        ws.set("linux_kernel", "6.8.0-51-generic");
+        ws.set("linux_distro_id", "ubuntu");
+        ws.set("linux_distro_version", "24.04");
+        ws.set("shell", "/bin/bash");
+        ws.set("terminal", "xterm-256color");
+        ws.set("package_managers", JsValue::Array(vec![]));
+
+        KernelConfigInput {
+            vm_id: JsValue::from("vm-1"),
+            socket_path: "/run/kin/kernel.sock".to_string(),
+            credential_path: "/home/user/.claude/credentials.json".to_string(),
+            internal_token: "tok-1".to_string(),
+            idle_timeout_seconds: 300.0,
+            session_idle_ttl_seconds: JsValue::from(3600.0),
+            max_request_bytes: 16_777_216.0,
+            runtime_kind: "docker".to_string(),
+            test_endpoints: false,
+            dataplane: "crag".to_string(),
+            claude_bin: JsValue::from("claude"),
+            slots_per_worker: 2.0,
+            persona_preset: JsValue::from("official_full"),
+            system_layout: JsValue::from("default"),
+            cli_version: JsValue::from("2.1.337"),
+            default_cache_ttl: JsValue::from("1h"),
+            thinking_display: JsValue::from("updates"),
+            cc_entrypoint: JsValue::from("cli"),
+            cch_enabled: true,
+            auto_compact_window: JsValue::Null,
+            model_effort: JsValue::Object(JsObject::new()),
+            telemetry: Some(telemetry),
+            crag_v2: Some(CragV2Block {
+                audit_retention_days: JsValue::from(7.0),
+                requested_session_slots: 2.0,
+                prewarm_enabled: false,
+                shm: ShmBlock::None,
+                mode_b_builder_profile: "auto".to_string(),
+                kernel_supports_mode_b_adaptive: false,
+                mode_b_max_builders: None,
+                custom_os: None,
+                custom_kvm: None,
+                telemetry_identity: TelemetryIdentity::Workstation(ws),
+                native_tui_telemetry,
+            }),
+            machine_profile: None,
+            timezone: String::new(),
+            locale: String::new(),
+            anthropic_base_url: String::new(),
+            oauth_token_url: String::new(),
+        }
+    }
+
+    #[test]
+    fn native_tui_telemetry_capability_omits_600s_override_without_breaking_legacy_crag() {
+        let caps_with = JsValue::Array(vec![
+            JsValue::from("prompt_spec_v1"),
+            JsValue::from(CAP_CRAG_NATIVE_TUI_TELEMETRY_V1),
+        ]);
+        let caps_without = JsValue::Array(vec![JsValue::from("prompt_spec_v1")]);
+        assert!(supports_crag_native_tui_telemetry_kernel(
+            None,
+            Some(&caps_with)
+        ));
+        assert!(!supports_crag_native_tui_telemetry_kernel(
+            None,
+            Some(&caps_without)
+        ));
+
+        // Companion PTY native TUI telemetry kernel omits forced 600s `upload_interval_seconds`
+        // while keeping `audit_retention_days`, `enabled`, `proxy_url`, and `identity` intact.
+        let cfg_native = build_kernel_config(&sample_kernel_input(true));
+        let tel_native = cfg_native
+            .get("telemetry")
+            .and_then(JsValue::as_object)
+            .expect("telemetry object present");
+        assert!(
+            tel_native.get("upload_interval_seconds").is_none(),
+            "native_tui_telemetry kernel must not force 600s upload_interval_seconds override"
+        );
+        assert_eq!(
+            tel_native.get("audit_retention_days"),
+            Some(&JsValue::from(7.0))
+        );
+        assert_eq!(tel_native.get("enabled"), Some(&JsValue::Bool(true)));
+        assert!(tel_native.get("identity").is_some());
+
+        // Legacy CRAG v2 kernel retains exact 600s `upload_interval_seconds`.
+        let cfg_legacy = build_kernel_config(&sample_kernel_input(false));
+        let tel_legacy = cfg_legacy
+            .get("telemetry")
+            .and_then(JsValue::as_object)
+            .expect("telemetry object present");
+        assert_eq!(
+            tel_legacy.get("upload_interval_seconds"),
+            Some(&JsValue::from(600.0))
+        );
+        assert_eq!(
+            tel_legacy.get("audit_retention_days"),
+            Some(&JsValue::from(7.0))
+        );
+    }
 }

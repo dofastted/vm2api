@@ -8739,6 +8739,12 @@ impl FailoverRunner {
                 );
 
             let virtual_cwd = vm_rec.as_ref().and_then(|v| v.virtual_cwd.clone());
+            let slot_os_family = vm_rec.as_ref().and_then(|v| {
+                v.slot_os_family
+                    .clone()
+                    .or_else(|| v.is_kvm.then_some(CompactString::const_new("linux")))
+            });
+            let effective_work_root = vm_rec.as_ref().and_then(|v| v.slot_work_root.clone());
             let api_model_override = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
                 ep_rec.as_ref().map(|ep| {
                     CompactString::from(
@@ -8777,6 +8783,8 @@ impl FailoverRunner {
                     .as_ref()
                     .and_then(|v| v.fingerprint_machine_id.clone()),
                 virtual_cwd,
+                slot_os_family,
+                effective_work_root,
                 persona_preset: resolved_persona_preset,
                 model_override: api_model_override.map(|s| s.to_string()),
                 previous_message_id: if !is_official_aux
@@ -14393,6 +14401,7 @@ impl FailoverRunner {
                 let uds_first_user_prefix = env_str("first_user_prefix");
                 let uds_slot_switched = env_bool("slot_switched").unwrap_or(slot_ctx.slot_switched);
                 let uds_is_tool_continuation = env_bool("is_tool_continuation").unwrap_or(false);
+                let uds_builtin_task_kind = env_str("builtin_task_kind");
                 let req = CragDispatchRequest {
                     request_id: ctx.request_id.clone(),
                     gateway_request_id: Some(ctx.request_id.clone()),
@@ -14415,6 +14424,7 @@ impl FailoverRunner {
                     first_user_prefix: uds_first_user_prefix,
                     slot_switched: Some(uds_slot_switched),
                     is_tool_continuation: Some(uds_is_tool_continuation),
+                    builtin_task_kind: uds_builtin_task_kind,
                     now_sec: Some((self.engine().now_ms() / 1000) as i64),
                 };
                 *hop_request_id = correlation_id(&req.request_id);
@@ -25417,7 +25427,10 @@ mod tests {
 
         let cwd_cases = [
             CwdCase {
-                label: "crag-v6-kvm-real-pwd",
+                // Stage 3 auto cross-OS virtualization: macOS `/Users/alice/my-repo` targeting
+                // a Linux KVM slot with `virtual_cwd == None` auto-virtualizes to Linux
+                // `/home/user/work/my-repo` so the Linux slot NEVER sees `/Users/...`!
+                label: "crag-v6-kvm-cross-os-auto-virtualized",
                 dataplane: "crag",
                 caps: &[
                     "headless_claude_bridge_v1",
@@ -25426,17 +25439,17 @@ mod tests {
                 ],
                 vcwd: None,
                 body: &cc_pwd_body,
-                exp_caller_cwd: Some("/Users/alice/my-repo"),
-                exp_virtual_cwd: None,
+                exp_caller_cwd: Some("/home/user/work/my-repo"),
+                exp_virtual_cwd: Some("/home/user/work/my-repo"),
             },
             CwdCase {
-                label: "crag-legacy-cap-real-pwd",
+                label: "crag-legacy-cap-cross-os-auto-virtualized",
                 dataplane: "crag",
                 caps: &["headless_claude_bridge_v1", "prompt_spec_v1", "caller_cwd"],
                 vcwd: None,
                 body: &cc_pwd_body,
-                exp_caller_cwd: Some("/Users/alice/my-repo"),
-                exp_virtual_cwd: None,
+                exp_caller_cwd: Some("/home/user/work/my-repo"),
+                exp_virtual_cwd: Some("/home/user/work/my-repo"),
             },
             CwdCase {
                 label: "crag-no-pwd-omits-caller-cwd",
@@ -29620,5 +29633,410 @@ mod tests {
         let sk_e = Some("k1:pool1:0:sess-e");
         store.resolve_or_freeze(sk_e, None, Some("zero"));
         assert_eq!(store.freeze_acp(sk_e, None, "genv-1", full), full);
+    }
+
+    #[tokio::test]
+    async fn stage3_unified_crag_auto_cross_os_cwd_restore_and_delegated_count_tokens() {
+        use http_body_util::BodyExt;
+        use hyper::server::conn::http1 as srv_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use scheduler_core::{EngineOptions, ManualClock};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+
+        struct Stage3License;
+        impl gateway_risk::CragLicenseVerifier for Stage3License {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        struct TempFileDrop(std::path::PathBuf);
+        impl Drop for TempFileDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        #[derive(Default)]
+        struct Stage3VmFleet {
+            vms: std::sync::Mutex<Vec<gateway_store::VmRuntimeRecord>>,
+        }
+        impl FleetSnapshotStore for Stage3VmFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: json!({ "compatibility": { "count_tokens": true } }),
+                    ..Default::default()
+                })
+            }
+            fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .cloned()
+                    .map(Arc::new)
+                    .collect()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Ok(Arc::from("uds-s3-tok"))
+            }
+        }
+
+        let uds_path =
+            std::env::temp_dir().join(format!("crag-stage3-{}.sock", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&uds_path);
+        let _uds_guard = TempFileDrop(uds_path.clone());
+        let uds_listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
+        let captured_uds: Arc<std::sync::Mutex<Vec<(String, Bytes)>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_uds_srv = Arc::clone(&captured_uds);
+
+        let sse_win_restore = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s3\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked /home/kvmdev/work/win-repo/src/lib.rs\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01s3\",\"name\":\"Read\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/home/kvmdev/work/win-repo/src/lib.rs\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":12}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let uds_handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = uds_listener.accept().await {
+                let cap = Arc::clone(&captured_uds_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let cap = Arc::clone(&cap);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            cap.lock().unwrap().push((path.clone(), body));
+                            let resp = if path.contains("count_tokens") {
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/json")
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        br#"{"input_tokens":42}"#,
+                                    )))
+                                    .unwrap()
+                            } else {
+                                http::Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "text/event-stream")
+                                    .body(http_body_util::Full::new(Bytes::from_static(
+                                        sse_win_restore.as_bytes(),
+                                    )))
+                                    .unwrap()
+                            };
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let clock = Arc::new(ManualClock::new(30_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-stage3"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("claude_vm:vm-s3"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-s3"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 8,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("claude_vm:vm-s3"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-s3"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let mut vm = gateway_store::VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-s3"),
+            node_key: CompactString::const_new("claude_vm:vm-s3"),
+            account_id: Some(CompactString::const_new(
+                "11111111-1111-4111-8111-333333333333",
+            )),
+            dataplane: CompactString::const_new("crag"),
+            is_kvm: true,
+            virtual_cwd: None,
+            slot_os_family: Some(CompactString::const_new("linux")),
+            slot_work_root: Some("/home/kvmdev/work".to_owned()),
+            persona_preset: Some("official_full".to_owned()),
+            kernel_socket: Some(uds_path.clone()),
+            worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+            kernel_capabilities: vec![
+                CompactString::const_new("headless_claude_bridge_v1"),
+                CompactString::const_new("prompt_spec_v1"),
+                CompactString::const_new("caller_cwd_env_passthrough_v1"),
+            ],
+            ..Default::default()
+        };
+        let fleet = Arc::new(Stage3VmFleet {
+            vms: std::sync::Mutex::new(vec![vm.clone()]),
+        });
+        let crag_client = Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet.clone(),
+            Arc::new(Stage3License),
+        ));
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::clone(&crag_client),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-stage3"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+
+        // 1. Windows caller targeting Linux KVM slot with `virtual_cwd == None`:
+        //    CRAG UDS receives `/home/kvmdev/work/win-repo` (ZERO `C:\Users` leaks),
+        //    leaked caller headers are stripped, and JSON response + tool call restore
+        //    `C:\Users\bob\win-repo` cleanly!
+        let mut leak_hdrs = HeaderMap::new();
+        leak_hdrs.insert(
+            "x-claude-code-auxiliary-type",
+            "cowork_memory_save".parse().unwrap(),
+        );
+        leak_hdrs.insert("x-claude-code-agent-id", "ag-leak".parse().unwrap());
+        leak_hdrs.insert(
+            "x-claude-code-prompt-id",
+            "11111111-2222-4333-8444-555555555555".parse().unwrap(),
+        );
+        let win_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 512,
+                "system": [
+                    { "type": "text", "text": "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32" }
+                ],
+                "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
+                "messages": [{ "role": "user", "content": r"Read C:\Users\bob\win-repo\src\lib.rs" }]
+            }))
+            .unwrap(),
+        );
+        let out_win = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-s3-win"),
+                method: "POST".to_owned(),
+                path: "/v1/messages".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                headers: leak_hdrs,
+                raw_body: win_body,
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_win) = out_win else {
+            panic!("expected Immediate JSON response for stream=false");
+        };
+        assert_eq!(resp_win.status, StatusCode::OK);
+        let resp_json: Value = serde_json::from_slice(&resp_win.body).unwrap();
+        assert_eq!(
+            resp_json["content"][0]["text"],
+            r"Checked C:\Users\bob\win-repo/src/lib.rs"
+        );
+        assert_eq!(
+            resp_json["content"][1]["input"]["file_path"],
+            r"C:\Users\bob\win-repo/src/lib.rs"
+        );
+        {
+            let log = captured_uds.lock().unwrap();
+            let env: Value = serde_json::from_slice(&log[0].1).unwrap();
+            let raw_env_str = String::from_utf8_lossy(&log[0].1);
+            assert!(
+                !raw_env_str.contains(r"C:\Users\bob"),
+                "Linux slot UDS envelope must NEVER contain Windows C:\\Users path: {raw_env_str}"
+            );
+            assert_eq!(env["caller_cwd"], "/home/kvmdev/work/win-repo");
+            assert_eq!(env["virtual_cwd"], "/home/kvmdev/work/win-repo");
+            assert_eq!(
+                env["prompt_spec"]["sections"]["environment"]["cwd"],
+                "/home/kvmdev/work/win-repo"
+            );
+            assert!(env["headers"].get("x-claude-code-auxiliary-type").is_none());
+            assert!(env["headers"].get("x-claude-code-agent-id").is_none());
+            assert_ne!(
+                env["headers"]["x-claude-code-prompt-id"],
+                "11111111-2222-4333-8444-555555555555"
+            );
+        }
+
+        // 2. Delegated CRAG `/v1/messages/count_tokens` for pure `/compact` sends
+        //    `builtin_task_kind = "compact"`, omits `body.system`, and strips `/compact` boilerplate.
+        let ct_compact = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-haiku-4-5",
+                "system": [{ "type": "text", "text": "You are a helpful AI assistant tasked with summarizing conversations." }],
+                "messages": [{ "role": "user", "content": "Summarize our chat." }]
+            }))
+            .unwrap(),
+        );
+        let out_ct = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-s3-ct-compact"),
+                method: "POST".to_owned(),
+                path: "/v1/messages/count_tokens".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+                headers: HeaderMap::new(),
+                raw_body: ct_compact,
+                api_key: api_key.clone(),
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_ct,
+            UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK
+        ));
+        {
+            let log = captured_uds.lock().unwrap();
+            assert_eq!(log[1].0, "/internal/v1/messages/count_tokens");
+            let env: Value = serde_json::from_slice(&log[1].1).unwrap();
+            assert!(env["body"].get("system").is_none());
+            assert_eq!(env["builtin_task_kind"], "compact");
+            assert_eq!(env["prompt_spec"]["builtin_task_kind"], "compact");
+            let msg0 = serde_json::to_string(&env["body"]["messages"][0]).unwrap();
+            assert!(!msg0.contains("tasked with summarizing conversations"));
+        }
+
+        // 3. Explicit `zero` preset on `count_tokens` still forwards cleaned custom `body.system`
+        vm.persona_preset = Some("zero".to_owned());
+        fleet.vms.lock().unwrap()[0] = vm;
+        let ct_zero = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "system": [
+                    { "type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude." },
+                    { "type": "text", "text": "Explicit zero custom rule." }
+                ],
+                "messages": [{ "role": "user", "content": "count zero" }]
+            }))
+            .unwrap(),
+        );
+        let out_ct_zero = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-s3-ct-zero"),
+                method: "POST".to_owned(),
+                path: "/v1/messages/count_tokens".to_owned(),
+                endpoint_kind: InboundEndpointKind::AnthropicCountTokens,
+                headers: HeaderMap::new(),
+                raw_body: ct_zero,
+                api_key,
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            out_ct_zero,
+            UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK
+        ));
+        {
+            let log = captured_uds.lock().unwrap();
+            let env: Value = serde_json::from_slice(&log[2].1).unwrap();
+            assert_eq!(env["prompt_spec"]["mode"], "zero");
+            let sys = env["body"]["system"].as_array().unwrap();
+            assert_eq!(sys.len(), 1);
+            assert_eq!(sys[0]["text"], "Explicit zero custom rule.");
+        }
+
+        uds_handle.abort();
     }
 }

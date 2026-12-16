@@ -558,6 +558,8 @@ fn caps_of<'a>(
 }
 
 /// `supportsModeBAdaptiveBuildersKernel({ manifest, capabilities })`.
+pub const CAP_CRAG_NATIVE_TUI_TELEMETRY_V1: &str = "crag_native_tui_telemetry_v1";
+
 pub fn supports_mode_b_adaptive_builders_kernel(
     manifest: Option<&JsObject>,
     capabilities: Option<&JsValue>,
@@ -565,6 +567,18 @@ pub fn supports_mode_b_adaptive_builders_kernel(
     caps_include(
         caps_of(manifest, capabilities),
         "mode_b_adaptive_builders_v1",
+    )
+}
+
+/// True when the target CRAG kernel advertises companion PTY native TUI telemetry
+/// (`crag_native_tui_telemetry_v1`) so `kernel.json` omits the artificial 600s batching override.
+pub fn supports_crag_native_tui_telemetry_kernel(
+    manifest: Option<&JsObject>,
+    capabilities: Option<&JsValue>,
+) -> bool {
+    caps_include(
+        caps_of(manifest, capabilities),
+        CAP_CRAG_NATIVE_TUI_TELEMETRY_V1,
     )
 }
 
@@ -1307,6 +1321,16 @@ pub fn plan_kernel_config(
         };
         let supports_b =
             supports_mode_b_adaptive_builders_kernel(manifest.as_ref(), caps_arg.as_ref());
+        let native_tui_telemetry =
+            supports_crag_native_tui_telemetry_kernel(manifest.as_ref(), caps_arg.as_ref())
+                || supports_crag_native_tui_telemetry_kernel(
+                    None,
+                    target
+                        .get("capabilities")
+                        .or_else(|| get(target.get("worker_status"), "capabilities"))
+                        .or_else(|| get(target.get("workerStatus"), "capabilities"))
+                        .or_else(|| get(target.get("kernel_installation"), "capabilities")),
+                );
         let slot_custom_os = claude.custom_os
             || claude.shared_store
             || (is_crag_debian13_kernel(&str_nullish(target.get("kernel")))
@@ -1395,6 +1419,7 @@ pub fn plan_kernel_config(
             custom_os,
             custom_kvm,
             telemetry_identity,
+            native_tui_telemetry,
         }
     });
 

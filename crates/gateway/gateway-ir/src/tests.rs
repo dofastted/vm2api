@@ -1147,3 +1147,122 @@ fn caller_cwd_validate_and_extract_match_shared_golden_fixture() {
         );
     }
 }
+
+#[test]
+fn cross_os_caller_cwd_detection_derivation_and_json_safe_restoration() {
+    assert_eq!(
+        detect_cwd_os_family("/Users/alice/my-repo"),
+        Some(CwdOsFamily::Darwin)
+    );
+    assert_eq!(
+        detect_cwd_os_family(r"C:\Users\bob\win-app"),
+        Some(CwdOsFamily::Win32)
+    );
+    assert_eq!(
+        detect_cwd_os_family("/home/carol/service"),
+        Some(CwdOsFamily::Linux)
+    );
+    assert_eq!(detect_cwd_os_family("/workspace/neutral"), None);
+
+    // Same OS -> None (no virtualization needed)
+    assert_eq!(
+        derive_cross_os_virtual_cwd("/home/carol/service", CwdOsFamily::Linux, None),
+        None
+    );
+    assert_eq!(
+        derive_cross_os_virtual_cwd("/Users/alice/my-repo", CwdOsFamily::Darwin, None),
+        None
+    );
+    assert_eq!(
+        derive_cross_os_virtual_cwd(r"C:\Users\bob\win-app", CwdOsFamily::Win32, None),
+        None
+    );
+
+    // macOS / Windows -> Linux slot (with custom effective_work_root and stale non-Linux root fallback)
+    assert_eq!(
+        derive_cross_os_virtual_cwd(
+            "/Users/alice/My Repo!",
+            CwdOsFamily::Linux,
+            Some("/home/dev/work")
+        )
+        .as_deref(),
+        Some("/home/dev/work/my-repo")
+    );
+    assert_eq!(
+        derive_cross_os_virtual_cwd(
+            r"C:\Users\bob\win-app",
+            CwdOsFamily::Linux,
+            Some("/Users/stale/work")
+        )
+        .as_deref(),
+        Some("/home/user/work/win-app")
+    );
+
+    // Linux -> virtual darwin / win32 slots
+    assert_eq!(
+        derive_cross_os_virtual_cwd(
+            "/home/carol/api-server",
+            CwdOsFamily::Darwin,
+            Some("/Users/slotdev/work")
+        )
+        .as_deref(),
+        Some("/Users/slotdev/work/api-server")
+    );
+    assert_eq!(
+        derive_cross_os_virtual_cwd(
+            "/home/carol/api-server",
+            CwdOsFamily::Win32,
+            Some(r"C:\Users\slotdev\work")
+        )
+        .as_deref(),
+        Some(r"C:\Users\slotdev\work\api-server")
+    );
+
+    // Non-ASCII basename produces deterministic ASCII fallback slug
+    let derived_unicode = derive_cross_os_virtual_cwd(
+        "/Users/alice/项目",
+        CwdOsFamily::Linux,
+        Some("/home/dev/work"),
+    )
+    .unwrap();
+    assert!(derived_unicode.starts_with("/home/dev/work/project-"));
+    assert_eq!(
+        derived_unicode,
+        derive_cross_os_virtual_cwd(
+            "/Users/alice/项目",
+            CwdOsFamily::Linux,
+            Some("/home/dev/work")
+        )
+        .unwrap()
+    );
+
+    // JSON-safe restoration escapes Windows backslashes without breaking prose restoration
+    let mut id_map = AttemptIdMap::new();
+    id_map.record_path_mapping(r"C:\Users\bob\win-app", "/home/dev/work/win-app");
+    assert_eq!(
+        id_map.restore_virtual_paths_in_text("Opened /home/dev/work/win-app/src/lib.rs"),
+        r"Opened C:\Users\bob\win-app/src/lib.rs"
+    );
+    let restored_json = id_map
+        .restore_virtual_paths_in_json(r#"{"file_path":"/home/dev/work/win-app/src/lib.rs"}"#);
+    let parsed: serde_json::Value = serde_json::from_str(&restored_json).expect("valid JSON");
+    assert_eq!(parsed["file_path"], r"C:\Users\bob\win-app/src/lib.rs");
+
+    // Reverse path aliases keep primary forward mapping intact while restoring all upstream variants
+    let mut win_slot_map = AttemptIdMap::new();
+    win_slot_map.record_path_mapping("/home/carol/app", r"C:\Users\slot\work\app");
+    win_slot_map.record_reverse_path_alias(r"C:\\Users\\slot\\work\\app", "/home/carol/app");
+    win_slot_map.record_reverse_path_alias("C:/Users/slot/work/app", "/home/carol/app");
+    assert_eq!(
+        win_slot_map.to_slot_path("/home/carol/app"),
+        r"C:\Users\slot\work\app"
+    );
+    assert_eq!(
+        win_slot_map.restore_virtual_paths_in_text(r"Read C:\Users\slot\work\app\main.rs"),
+        r"Read /home/carol/app\main.rs"
+    );
+    assert_eq!(
+        win_slot_map.restore_virtual_paths_in_json(r#"{"p":"C:\\Users\\slot\\work\\app/main.rs"}"#),
+        r#"{"p":"/home/carol/app/main.rs"}"#
+    );
+}

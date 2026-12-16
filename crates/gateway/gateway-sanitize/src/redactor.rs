@@ -1045,12 +1045,12 @@ impl SseRedactionRestorer {
         {
             return chunk.to_owned();
         }
-        Self::push_into_buf(&mut self.pending, chunk, id_map)
+        Self::push_into_buf(&mut self.pending, chunk, id_map, false)
     }
 
     /// Flushes any remaining buffered bytes at the end of a text stream.
     pub fn flush(&mut self, id_map: &AttemptIdMap) -> String {
-        Self::flush_buf(&mut self.pending, id_map)
+        Self::flush_buf(&mut self.pending, id_map, false)
     }
 
     /// Restores placeholders (and virtual paths / tool IDs / tool names) on a [`FlatStreamEvent`]
@@ -1080,14 +1080,14 @@ impl SseRedactionRestorer {
                     .event_buffers
                     .entry(StreamBufKey::Text(*index))
                     .or_default();
-                *text = Self::push_into_buf(buf, text, id_map);
+                *text = Self::push_into_buf(buf, text, id_map, false);
             }
             FlatStreamEvent::ThinkingDelta { index, text } => {
                 let buf = self
                     .event_buffers
                     .entry(StreamBufKey::Thinking(*index))
                     .or_default();
-                *text = Self::push_into_buf(buf, text, id_map);
+                *text = Self::push_into_buf(buf, text, id_map, false);
             }
             FlatStreamEvent::ToolCallArgsDelta {
                 index,
@@ -1101,14 +1101,14 @@ impl SseRedactionRestorer {
                     .event_buffers
                     .entry(StreamBufKey::ToolArgs(*index))
                     .or_default();
-                *partial_json = Self::push_into_buf(buf, partial_json, id_map);
+                *partial_json = Self::push_into_buf(buf, partial_json, id_map, true);
             }
             FlatStreamEvent::ToolCallEnd { index, call_id } => {
                 if let Some(cid) = call_id {
                     *cid = restore_tool_id_for_client(id_map, cid);
                 }
                 if let Some(mut rem) = self.event_buffers.remove(&StreamBufKey::ToolArgs(*index)) {
-                    let tail = Self::flush_buf(&mut rem, id_map);
+                    let tail = Self::flush_buf(&mut rem, id_map, true);
                     if !tail.is_empty() {
                         flushed_before_terminal.push(FlatStreamEvent::ToolCallArgsDelta {
                             index: *index,
@@ -1120,7 +1120,7 @@ impl SseRedactionRestorer {
             }
             FlatStreamEvent::SealedThinking { index, sealed } => {
                 if let Some(mut rem) = self.event_buffers.remove(&StreamBufKey::Thinking(*index)) {
-                    let tail = Self::flush_buf(&mut rem, id_map);
+                    let tail = Self::flush_buf(&mut rem, id_map, false);
                     if !tail.is_empty() {
                         flushed_before_terminal.push(FlatStreamEvent::ThinkingDelta {
                             index: *index,
@@ -1149,7 +1149,8 @@ impl SseRedactionRestorer {
         let keys: Vec<StreamBufKey> = self.event_buffers.keys().copied().collect();
         for key in keys {
             if let Some(mut rem) = self.event_buffers.remove(&key) {
-                let tail = Self::flush_buf(&mut rem, id_map);
+                let is_json = matches!(key, StreamBufKey::ToolArgs(_));
+                let tail = Self::flush_buf(&mut rem, id_map, is_json);
                 if tail.is_empty() {
                     continue;
                 }
@@ -1177,7 +1178,12 @@ impl SseRedactionRestorer {
         }
     }
 
-    fn push_into_buf(buf: &mut String, chunk: &str, id_map: &AttemptIdMap) -> String {
+    fn push_into_buf(
+        buf: &mut String,
+        chunk: &str,
+        id_map: &AttemptIdMap,
+        is_json_args: bool,
+    ) -> String {
         if chunk.is_empty() && buf.is_empty() {
             return String::new();
         }
@@ -1212,7 +1218,11 @@ impl SseRedactionRestorer {
         if max_vp_hold > 0 {
             match find_trailing_incomplete_virtual_path_start(buf, id_map, max_vp_hold) {
                 Some(pos) if pos > 0 => {
-                    let head = id_map.restore_virtual_paths_in_text(&buf[..pos]);
+                    let head = if is_json_args {
+                        id_map.restore_virtual_paths_in_json(&buf[..pos])
+                    } else {
+                        id_map.restore_virtual_paths_in_text(&buf[..pos])
+                    };
                     let tail = buf[pos..].to_owned();
                     buf.clear();
                     buf.push_str(&head);
@@ -1220,7 +1230,11 @@ impl SseRedactionRestorer {
                 }
                 Some(_) => {}
                 None => {
-                    *buf = id_map.restore_virtual_paths_in_text(buf);
+                    *buf = if is_json_args {
+                        id_map.restore_virtual_paths_in_json(buf)
+                    } else {
+                        id_map.restore_virtual_paths_in_text(buf)
+                    };
                 }
             }
         }
@@ -1265,13 +1279,17 @@ impl SseRedactionRestorer {
         id_map.restore_git_shas_in_text(&ready_raw)
     }
 
-    fn flush_buf(buf: &mut String, id_map: &AttemptIdMap) -> String {
+    fn flush_buf(buf: &mut String, id_map: &AttemptIdMap, is_json_args: bool) -> String {
         if buf.is_empty() {
             return String::new();
         }
         let raw = std::mem::take(buf);
         let unmasked = id_map.unmask_redacted_text(&raw);
-        let unmasked = id_map.restore_virtual_paths_in_text(&unmasked);
+        let unmasked = if is_json_args {
+            id_map.restore_virtual_paths_in_json(&unmasked)
+        } else {
+            id_map.restore_virtual_paths_in_text(&unmasked)
+        };
         id_map.restore_git_shas_in_text(&unmasked)
     }
 }

@@ -79,6 +79,7 @@ struct CompiledAcTable {
 struct TextRewriteAcCache {
     redactions: Option<Arc<CompiledAcTable>>,
     virtual_paths: Option<Arc<CompiledAcTable>>,
+    virtual_paths_json: Option<Arc<CompiledAcTable>>,
     git_shas: Option<Arc<CompiledAcTable>>,
 }
 
@@ -297,6 +298,7 @@ impl AttemptIdMap {
     #[inline]
     pub fn has_text_rewrites(&self) -> bool {
         !self.virtual_paths.is_empty()
+            || !self.virtual_paths.upstream_to_client.is_empty()
             || !self.git_shas.is_empty()
             || !self.redaction_placeholder_to_secret.is_empty()
     }
@@ -349,6 +351,29 @@ impl AttemptIdMap {
         compiled
     }
 
+    fn get_or_compile_virtual_paths_json_ac(&self) -> Arc<CompiledAcTable> {
+        let mut guard = self.ac_cache.lock();
+        if let Some(ref existing) = guard.virtual_paths_json {
+            return Arc::clone(existing);
+        }
+        let escaped: HashMap<String, String> = self
+            .virtual_paths
+            .upstream_to_client
+            .iter()
+            .map(|(k, v)| {
+                let v_json = if v.contains('\\') && !v.contains("\\\\") {
+                    v.replace('\\', "\\\\")
+                } else {
+                    v.clone()
+                };
+                (k.clone(), v_json)
+            })
+            .collect();
+        let compiled = Arc::new(compile_ac_table(&escaped));
+        guard.virtual_paths_json = Some(Arc::clone(&compiled));
+        compiled
+    }
+
     fn get_or_compile_git_shas_ac(&self) -> Arc<CompiledAcTable> {
         let mut guard = self.ac_cache.lock();
         if let Some(ref existing) = guard.git_shas {
@@ -365,7 +390,28 @@ impl AttemptIdMap {
         slot_virtual_path: impl Into<String>,
     ) {
         self.virtual_paths.insert(client_path, slot_virtual_path);
-        self.ac_cache.get_mut().virtual_paths = None;
+        let cache = self.ac_cache.get_mut();
+        cache.virtual_paths = None;
+        cache.virtual_paths_json = None;
+    }
+
+    /// Records an additional upstream-to-client reverse path alias (e.g. JSON-escaped or
+    /// forward-slash variants of a virtual Windows slot path) without clobbering the
+    /// authoritative forward `client_to_upstream` mapping.
+    pub fn record_reverse_path_alias(
+        &mut self,
+        slot_virtual_alias: impl Into<String>,
+        client_path: impl Into<String>,
+    ) {
+        let u = slot_virtual_alias.into();
+        let c = client_path.into();
+        if u.is_empty() || c.is_empty() || u == c {
+            return;
+        }
+        self.virtual_paths.upstream_to_client.entry(u).or_insert(c);
+        let cache = self.ac_cache.get_mut();
+        cache.virtual_paths = None;
+        cache.virtual_paths_json = None;
     }
 
     pub fn to_slot_path<'a>(&'a self, client_path: &'a str) -> &'a str {
@@ -383,6 +429,17 @@ impl AttemptIdMap {
         }
         let table = self.get_or_compile_virtual_paths_ac();
         apply_compiled_ac(text, &table, false).unwrap_or_else(|| text.to_owned())
+    }
+
+    /// Replaces any slot virtual path occurrences inside raw JSON fragments (e.g. tool call
+    /// `partial_json`), escaping single backslashes in restored Windows client paths so the
+    /// JSON string remains syntactically valid.
+    pub fn restore_virtual_paths_in_json(&self, json_text: &str) -> String {
+        if self.virtual_paths.upstream_to_client.is_empty() || json_text.is_empty() {
+            return json_text.to_owned();
+        }
+        let table = self.get_or_compile_virtual_paths_json_ac();
+        apply_compiled_ac(json_text, &table, false).unwrap_or_else(|| json_text.to_owned())
     }
 
     // --- Git SHA Mappings ---
@@ -719,6 +776,9 @@ pub struct AttemptDraft {
     /// True once the sanitizer has resolved `detected_caller_cwd` / `outbound_caller_cwd` for
     /// this attempt (distinguishing "resolved to None" from "sanitizer not yet run").
     pub caller_cwd_resolved: bool,
+    /// True when `outbound_caller_cwd` was virtualized (either via explicit `ctx.virtual_cwd`
+    /// or automatic cross-OS derivation `<effective_work_root>/<project_slug>`).
+    pub caller_cwd_virtualized: bool,
     pub id_map: AttemptIdMap,
 }
 
@@ -739,6 +799,7 @@ impl AttemptDraft {
             detected_caller_cwd: None,
             outbound_caller_cwd: None,
             caller_cwd_resolved: false,
+            caller_cwd_virtualized: false,
             id_map: AttemptIdMap::new(),
         }
     }
