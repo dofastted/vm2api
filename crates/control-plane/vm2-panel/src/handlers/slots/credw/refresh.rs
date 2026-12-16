@@ -17,7 +17,7 @@ use axum::response::Response;
 use http::StatusCode;
 use serde_json::{Value, json};
 use std::sync::Arc;
-use vm2_oauth::lifecycle::{LifecycleSink, TrackerCall};
+use vm2_oauth::lifecycle::{CredentialEnded, LifecycleSink, TrackerCall};
 use vm2_oauth::mode::{is_api_key_mode, is_official_setup_token_mode, is_setup_token_mode};
 use vm2_oauth::refresh::{EnsureOptions, RefreshVmHooks, SlotRecordWriter, SlotRef, VmUpdate};
 use vm2_slot::json_bridge::from_serde;
@@ -76,7 +76,11 @@ pub async fn refresh(
         return match rt.codex_refresh_credential(&vm).await {
             Ok(data) => {
                 rt.invalidate_live_credentials();
-                let acct = path(Some(&vm), &["codex", "chatgpt_account_id"])
+                let latest = read_existing(&cx, &id);
+                let acct = latest
+                    .as_ref()
+                    .and_then(|v| path(Some(v), &["codex", "chatgpt_account_id"]))
+                    .or_else(|| path(Some(&vm), &["codex", "chatgpt_account_id"]))
                     .filter(|v| truthy(Some(v)))
                     .map(|v| string_or_empty(Some(v)))
                     .unwrap_or_else(|| id.clone());
@@ -86,6 +90,20 @@ pub async fn refresh(
                     provider: "openai".into(),
                     ok: true,
                 });
+                let refreshed_email = latest
+                    .as_ref()
+                    .and_then(|v| path(Some(v), &["codex", "email"]))
+                    .or_else(|| {
+                        data.get("vm")
+                            .and_then(|v| path(Some(v), &["codex", "email"]))
+                    })
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                if let Some(ref e) = refreshed_email {
+                    rt.sync_slot_metadata(&id, Some(e), false);
+                }
                 ok(data)
             }
             Err(e) => {
@@ -94,6 +112,17 @@ pub async fn refresh(
                     provider: "openai".into(),
                     ok: false,
                 });
+                if e.code == "oauth_revoked" {
+                    rt.lifecycle(TrackerCall::CredentialEnded(CredentialEnded {
+                        slot_id: id.clone(),
+                        provider: "openai".into(),
+                        status: "revoked".into(),
+                        reason: "oauth_revoked".into(),
+                        end_detail: Some(e.message.clone()),
+                        actor: "operator".into(),
+                    }));
+                    rt.invalidate_live_credentials();
+                }
                 if let Some(data) = e.data {
                     json(
                         super::st(e.status),
