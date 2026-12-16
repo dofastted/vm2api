@@ -8,7 +8,7 @@
 mod actions;
 mod auth;
 mod create;
-mod envs;
+pub(crate) mod envs;
 mod general;
 mod package_routes;
 mod patch;
@@ -260,7 +260,7 @@ static ENV_ROUTE: LazyLock<Regex> = LazyLock::new(|| {
         r"^/api/panel/gemini/environments/([A-Za-z0-9_-]{1,64})(?:/(authorization|auto-stop/cancel|",
         r"concurrency|credential-json|package|disable|enable|refresh|usage|schedulable|prefs|recover|",
         r"owner|supplier|import|terminal-ticket|fingerprint/reset|proxy/probe|proxy|models|test-chat|",
-        r"health|stats|crag-license(?:/(?:bind|activate|release))?)(?:/([^/]+))?)?$"
+        r"health|stats|onboarding(?:/retry)?|crag-license(?:/(?:bind|activate|release))?)(?:/([^/]+))?)?$"
     ))
     .expect("environment route regex")
 });
@@ -285,6 +285,8 @@ pub struct GeminiPanel {
     pub(crate) test_runs: Arc<crate::testchat::TestRuns>,
     /// `resolvedUsageProbeMonitor` (set by [`GeminiPanel::attach_usage_probe`]).
     pub(crate) usage_probe: Mutex<Option<Arc<crate::usage_probe::UsageProbeMonitor>>>,
+    /// Post-login onboarding drivers in flight (one per environment).
+    pub(crate) onboarding: crate::onboarding::OnboardingRuns,
 }
 
 impl GeminiPanel {
@@ -299,7 +301,14 @@ impl GeminiPanel {
             pending_seats: Mutex::new(HashMap::new()),
             auto_reservations: Mutex::new((Vec::new(), Vec::new())),
             test_runs: Arc::new(crate::testchat::TestRuns::new(clock)),
+            onboarding: crate::onboarding::OnboardingRuns::default(),
         }
+    }
+
+    /// The terminal login hook of this panel (`terminal.setOnLoginComplete(...)`): a committed
+    /// login starts the onboarding instead of releasing the environment.
+    pub fn login_complete_hook(self: &Arc<Self>) -> Arc<dyn crate::terminal::LoginComplete> {
+        Arc::new(crate::onboarding::PanelLoginComplete(Arc::downgrade(self)))
     }
 
     pub fn now(&self) -> i64 {
@@ -353,7 +362,13 @@ impl GeminiPanel {
         let mutation = match &resource {
             Some((_, sub)) if is_write => !matches!(
                 sub.as_deref(),
-                Some("/test-chat" | "/terminal-ticket" | "/proxy/probe" | "/usage")
+                Some(
+                    "/test-chat"
+                        | "/terminal-ticket"
+                        | "/proxy/probe"
+                        | "/usage"
+                        | "/onboarding/retry"
+                )
             ),
             _ => false,
         };

@@ -1082,9 +1082,11 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
     let quota = o
         .catalog
         .quota_status(value.get("account"), &models.raw_enabled, o.now_ms);
+    let gate = crate::onboarding::gate(value);
     let effective_schedulable = (o.slot_pref.is_none()
         || f(pref, "schedulable") != Some(&Value::Bool(false)))
-        && effective_unsched.is_none();
+        && effective_unsched.is_none()
+        && gate.is_none();
     let max_conc = parse_concurrency(value.get("max_concurrency"));
     let live_node = &o.live_node;
     let effective_max_conc = resolve_effective_max_concurrency(value, live_node);
@@ -1154,6 +1156,9 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         && models.visible.is_empty()
     {
         add(&mut unavailable, "offline");
+    }
+    if let Some(g) = gate {
+        add(&mut unavailable, g);
     }
     let available = !(f(live_node, "availability_state").and_then(Value::as_str)
         == Some("unavailable")
@@ -1418,6 +1423,14 @@ pub fn environment_view(value: &Value, o: &EnvViewInput<'_>) -> Result<Value, Pa
         "auto_stop".into(),
         summarize_auto_stop(f(pref, "auto_stop"), o.now_ms),
     );
+    // Post-login onboarding (absent on environments authorized before it existed).
+    if let Some(ob) = crate::onboarding::sanitized(value.get("onboarding")) {
+        m.insert("onboarding".into(), ob);
+        m.insert(
+            "onboarding_gate".into(),
+            gate.map_or(Value::Null, Value::from),
+        );
+    }
     if truthy(restriction) {
         m.insert("restriction".into(), restriction.clone());
     }
