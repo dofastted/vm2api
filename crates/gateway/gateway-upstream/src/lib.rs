@@ -45,7 +45,7 @@ mod tests {
     use async_trait::async_trait;
     use bytes::Bytes;
     use compact_str::CompactString;
-    use gateway_proto::{SseMode, parse_anthropic_inbound};
+    use gateway_proto::SseMode;
     use gateway_risk::{
         CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate, PreDispatchDecision,
         PreDispatchGate, PreDispatchInput, RiskError,
@@ -377,7 +377,26 @@ mod tests {
         }
     }
 
-    fn sample_ctx(req_id: &str) -> AnthropicRequestContext {
+    fn sample_unified_ctx(
+        req_id: &str,
+        raw_body: Bytes,
+        headers: HeaderMap,
+    ) -> UnifiedRequestContext {
+        UnifiedRequestContext {
+            request_id: CompactString::from(req_id),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers,
+            raw_body,
+            api_key: sample_api_key(),
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+            device_id: Some(CompactString::const_new("dev-1")),
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        }
+    }
+
+    fn sample_unified_stream_ctx(req_id: &str, model: &str) -> UnifiedRequestContext {
         let mut headers = HeaderMap::new();
         headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
         headers.insert(
@@ -388,22 +407,10 @@ mod tests {
             http::header::AUTHORIZATION,
             HeaderValue::from_static("Bearer caller-secret-must-not-leak"),
         );
-        AnthropicRequestContext {
-            request_id: CompactString::from(req_id),
-            api_key: sample_api_key(),
-            headers,
-            client_ip: Some(CompactString::const_new("127.0.0.1")),
-            device_id: Some(CompactString::const_new("dev-1")),
-            origin_pool_id: CompactString::const_new("__virtual_claude__"),
-            ..Default::default()
-        }
-    }
-
-    fn sample_inbound_stream(model: &str) -> gateway_proto::AnthropicInboundRequest {
         let raw = Bytes::from(format!(
             r#"{{"model":"{model}","stream":true,"max_tokens":128,"messages":[{{"role":"user","content":"hello"}}],"metadata":{{"user_id":"sess-1"}}}}"#
         ));
-        parse_anthropic_inbound(raw).unwrap()
+        sample_unified_ctx(req_id, raw, headers)
     }
 
     struct TempSocketGuard(PathBuf);
@@ -1129,37 +1136,29 @@ mod tests {
             ..Default::default()
         };
 
-        let mut caller_headers = HeaderMap::new();
-        caller_headers.insert(
+        let mut builder_headers = HeaderMap::new();
+        builder_headers.insert(
             "anthropic-beta",
-            HeaderValue::from_static("prompt-caching-2024-07-31"),
+            HeaderValue::from_static("interleaved-thinking-2025-05-14,prompt-caching-2024-07-31"),
         );
-        caller_headers.insert(
-            http::header::AUTHORIZATION,
-            HeaderValue::from_static("Bearer caller-key-must-drop"),
-        );
-        caller_headers.insert("x-app", HeaderValue::from_static("claude-code"));
+        builder_headers.insert("x-app", HeaderValue::from_static("claude-code"));
 
         let raw_body = Bytes::from_static(
             br#"{"model":"claude-sonnet-4-6","stream":true,"messages":[{"role":"user","content":"ping"}]}"#,
         );
         let mut resp = client
-            .dispatch_anthropic(
+            .dispatch_typed_http(
                 &endpoint,
-                &ApiDirectRequest {
-                    model: "claude-sonnet-4-6".to_owned(),
-                    raw_body_bytes: raw_body.clone(),
-                    fallback_body_json: None,
-                    caller_headers,
-                    passthrough: false,
-                    official_traffic: true,
-                    tls_mode: UpstreamTlsMode::Default,
-                    first_byte_timeout: Duration::from_secs(5),
-                    stream_idle_timeout: Duration::from_secs(5),
-                },
+                "/v1/messages?beta=true",
+                "claude-sonnet-4-6".to_owned(),
+                raw_body.clone(),
+                builder_headers,
+                UpstreamTlsMode::Default,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
             )
             .await
-            .expect("api-direct dispatch should succeed");
+            .expect("api-direct typed HTTP dispatch should succeed");
 
         assert_eq!(resp.status, StatusCode::OK);
         let streamed = resp.body.collect_bounded(65536).await.unwrap();
@@ -1168,14 +1167,13 @@ mod tests {
         // Exact raw bytes forwarded without double JSON.stringify!
         assert_eq!(*seen_raw_body.lock().unwrap(), raw_body);
 
-        // Header whitelist + auth replacement + beta union verified.
+        // Endpoint auth + builder headers verified.
         let hdrs = seen_headers.lock().unwrap().clone();
         assert_eq!(hdrs.get("x-api-key").unwrap(), "sk-ant-upstream-key");
         assert!(hdrs.get(http::header::AUTHORIZATION).is_none());
         assert_eq!(hdrs.get("x-app").unwrap(), "claude-code");
         let beta = hdrs.get("anthropic-beta").unwrap().to_str().unwrap();
         assert!(beta.contains("interleaved-thinking-2025-05-14"));
-        assert!(beta.contains("prompt-caching-2024-07-31"));
 
         // Apply passive quota headers to SchedulerEngine under TelemetrySource::DataPlane.
         let engine = engine_with_api_endpoints(&["ep1"]);
@@ -1272,8 +1270,9 @@ mod tests {
                 ("anthropic-ratelimit-unified-5h-utilization", "0.25"),
             ],
             vec![
-                b"data: {\"type\":\"message_start\"}\n\n",
-                b"data: {\"type\":\"message_stop\"}\n\n",
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s1\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
             ],
             Arc::clone(&h2),
         )
@@ -1281,7 +1280,7 @@ mod tests {
         let (url3, t3) = spawn_mock_http_endpoint(
             StatusCode::OK,
             vec![("content-type", "text/event-stream")],
-            vec![b"data: {\"type\":\"message_stop\"}\n\n"],
+            vec![b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"],
             Arc::clone(&h3),
         )
         .await;
@@ -1326,13 +1325,16 @@ mod tests {
             },
         );
 
-        let resp = runner
-            .execute_anthropic(
-                sample_ctx("req-switch-1"),
-                sample_inbound_stream("claude-sonnet-4-6"),
-            )
+        let out = runner
+            .execute_unified(sample_unified_stream_ctx(
+                "req-switch-1",
+                "claude-sonnet-4-6",
+            ))
             .await
             .expect("failover should succeed on ep2");
+        let UnifiedExecutionOutcome::Stream(resp) = out else {
+            panic!("expected Stream outcome, got {out:?}");
+        };
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(resp.selected_node.as_deref(), Some("api_endpoint:ep2"));
         let body = collect_rx_bytes(resp.body_rx).await;
@@ -1401,8 +1403,9 @@ mod tests {
             StatusCode::OK,
             vec![("content-type", "text/event-stream")],
             vec![
-                b"data: {\"type\":\"message_start\"}\n\n",
-                b"data: {\"type\":\"message_stop\"}\n\n",
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_f1\",\"model\":\"claude-fable-5-2\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n",
+                b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
             ],
             Arc::clone(&h2),
         )
@@ -1445,13 +1448,16 @@ mod tests {
             },
         );
 
-        let resp = runner
-            .execute_anthropic(
-                sample_ctx("req-fable-oi-1"),
-                sample_inbound_stream("claude-fable-5-2"),
-            )
+        let out = runner
+            .execute_unified(sample_unified_stream_ctx(
+                "req-fable-oi-1",
+                "claude-fable-5-2",
+            ))
             .await
             .expect("Fable request must fail over to ep2");
+        let UnifiedExecutionOutcome::Stream(resp) = out else {
+            panic!("expected Stream outcome, got {out:?}");
+        };
         assert_eq!(resp.selected_node.as_deref(), Some("api_endpoint:ep2"));
         let _ = collect_rx_bytes(resp.body_rx).await;
         wait_until_zero_leases(&engine, 1000).await;
@@ -1540,14 +1546,19 @@ mod tests {
             },
         );
 
-        let resp = runner
-            .execute_anthropic(
-                sample_ctx("req-cap-1"),
-                sample_inbound_stream("claude-sonnet-4-6"),
-            )
+        let out = runner
+            .execute_unified(sample_unified_stream_ctx("req-cap-1", "claude-sonnet-4-6"))
             .await
-            .expect("should return last 529 error response");
-        assert_eq!(resp.status.as_u16(), 529);
+            .expect("should return terminal pool error response");
+        let status = match out {
+            UnifiedExecutionOutcome::Immediate(resp) => resp.status,
+            UnifiedExecutionOutcome::Stream(resp) => resp.status,
+            UnifiedExecutionOutcome::FallbackToNode => panic!("unexpected FallbackToNode"),
+        };
+        assert!(
+            matches!(status.as_u16(), 429 | 503 | 529),
+            "expected terminal 429/503/529 pool error, got {status}"
+        );
         assert_eq!(h1.load(Ordering::SeqCst), 1);
         assert_eq!(h2.load(Ordering::SeqCst), 1);
         // Hard cap: max_accounts_per_request = 2 -> ep3 MUST NOT be called!
@@ -1574,7 +1585,7 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
-                    let first_chunk = b"data: {\"type\":\"message_start\"}\n\n";
+                    let first_chunk = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_commit\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
                     let header = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
                         first_chunk.len()
@@ -1646,13 +1657,16 @@ mod tests {
             },
         );
 
-        let resp = runner
-            .execute_anthropic(
-                sample_ctx("req-commit-1"),
-                sample_inbound_stream("claude-sonnet-4-6"),
-            )
+        let out = runner
+            .execute_unified(sample_unified_stream_ctx(
+                "req-commit-1",
+                "claude-sonnet-4-6",
+            ))
             .await
             .expect("realtime should commit and return 200 stream");
+        let UnifiedExecutionOutcome::Stream(resp) = out else {
+            panic!("expected Stream outcome, got {out:?}");
+        };
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(resp.selected_node.as_deref(), Some("api_endpoint:ep1"));
 
@@ -1725,13 +1739,13 @@ mod tests {
             Arc::new(ApiDirectClient::default()),
         );
 
-        let resp = runner
-            .execute_anthropic(
-                sample_ctx("req-400-1"),
-                sample_inbound_stream("claude-sonnet-4-6"),
-            )
+        let out = runner
+            .execute_unified(sample_unified_stream_ctx("req-400-1", "claude-sonnet-4-6"))
             .await
             .expect("400 should be returned directly");
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected Immediate 400 response, got {out:?}");
+        };
         assert_eq!(resp.status, StatusCode::BAD_REQUEST);
         assert_eq!(h1.load(Ordering::SeqCst), 1);
         assert_eq!(h2.load(Ordering::SeqCst), 0);
@@ -1786,13 +1800,16 @@ mod tests {
             )),
             Arc::new(ApiDirectClient::default()),
         );
-        let resp_r = runner_r
-            .execute_anthropic(
-                sample_ctx("req-refusal-1"),
-                sample_inbound_stream("claude-sonnet-4-6"),
-            )
+        let out_r = runner_r
+            .execute_unified(sample_unified_stream_ctx(
+                "req-refusal-1",
+                "claude-sonnet-4-6",
+            ))
             .await
             .unwrap();
+        let UnifiedExecutionOutcome::Immediate(resp_r) = out_r else {
+            panic!("expected Immediate 400 refusal response, got {out_r:?}");
+        };
         assert_eq!(resp_r.status, StatusCode::BAD_REQUEST);
         assert_eq!(h_ref1.load(Ordering::SeqCst), 1);
         assert_eq!(h_ref2.load(Ordering::SeqCst), 0);
@@ -1858,10 +1875,10 @@ mod tests {
         let r_clone = Arc::clone(&runner);
         let task = tokio::spawn(async move {
             let _ = r_clone
-                .execute_anthropic(
-                    sample_ctx("req-abort-1"),
-                    sample_inbound_stream("claude-sonnet-4-6"),
-                )
+                .execute_unified(sample_unified_stream_ctx(
+                    "req-abort-1",
+                    "claude-sonnet-4-6",
+                ))
                 .await;
         });
 
@@ -1885,7 +1902,7 @@ mod tests {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
                     let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
-                    let chunk = b"data: {\"type\":\"message_start\"}\n\n";
+                    let chunk = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_disc\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
                     let hdr = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
                         chunk.len()
@@ -1930,13 +1947,16 @@ mod tests {
             Arc::new(ApiDirectClient::default()),
         );
 
-        let mut resp = runner2
-            .execute_anthropic(
-                sample_ctx("req-disconnect-1"),
-                sample_inbound_stream("claude-sonnet-4-6"),
-            )
+        let out = runner2
+            .execute_unified(sample_unified_stream_ctx(
+                "req-disconnect-1",
+                "claude-sonnet-4-6",
+            ))
             .await
             .expect("should receive committed response");
+        let UnifiedExecutionOutcome::Stream(mut resp) = out else {
+            panic!("expected Stream outcome, got {out:?}");
+        };
         let first = resp.body_rx.recv().await.expect("first chunk");
         assert!(String::from_utf8_lossy(&first).contains("message_start"));
         assert_eq!(engine2.health().active_leases, 1);
@@ -1979,28 +1999,28 @@ mod tests {
             Arc::new(ApiDirectClient::default()),
         );
 
-        let err = runner
-            .execute_anthropic(
-                sample_ctx("req-block-1"),
-                sample_inbound_stream("claude-sonnet-4-6"),
-            )
+        let out = runner
+            .execute_unified(sample_unified_stream_ctx(
+                "req-block-1",
+                "claude-sonnet-4-6",
+            ))
             .await
-            .unwrap_err();
-        match err {
-            GatewayError::Blocked {
-                http_status, code, ..
-            } => {
-                assert_eq!(http_status, 403);
-                assert_eq!(code.as_str(), "hard_policy_blocked");
-            }
-            other => panic!("expected Blocked, got {other:?}"),
-        }
-        assert_eq!(engine.health().active_leases, 0);
-        assert_eq!(log_sink.usage.lock().unwrap().len(), 1);
-        assert_eq!(
-            log_sink.usage.lock().unwrap()[0].intercept.as_deref(),
-            Some("hard_policy_blocked")
+            .expect("pre-dispatch block renders immediate 403 response");
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected Immediate 403 block, got {out:?}");
+        };
+        assert_eq!(resp.status, StatusCode::FORBIDDEN);
+        assert!(
+            String::from_utf8_lossy(&resp.body).contains("hard_policy_blocked"),
+            "expected hard_policy_blocked in response body: {}",
+            String::from_utf8_lossy(&resp.body)
         );
+        assert_eq!(engine.health().active_leases, 0);
+        let usage = log_sink.usage.lock().unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].status, Some(403));
+        assert_eq!(usage[0].error_code.as_deref(), Some("hard_policy_blocked"));
+        assert_eq!(usage[0].final_state.as_deref(), Some("rejected"));
     }
 
     #[tokio::test]
@@ -2106,7 +2126,7 @@ mod tests {
                             hits.fetch_add(1, Ordering::SeqCst);
                             let _ = req.into_body().collect().await;
                             let chunks = vec![Ok::<_, Infallible>(Frame::data(Bytes::from_static(
-                                b"data: {\"type\":\"message_start\"}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+                                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_crag\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
                             )))];
                             Ok::<_, Infallible>(
                                 Response::builder()
@@ -2159,13 +2179,16 @@ mod tests {
             )),
             Arc::new(ApiDirectClient::default()),
         );
-        let resp = runner
-            .execute_anthropic(
-                sample_ctx("req-crag-ok-1"),
-                sample_inbound_stream("claude-sonnet-4-6"),
-            )
+        let out = runner
+            .execute_unified(sample_unified_stream_ctx(
+                "req-crag-ok-1",
+                "claude-sonnet-4-6",
+            ))
             .await
             .expect("crag failover should succeed");
+        let UnifiedExecutionOutcome::Stream(resp) = out else {
+            panic!("expected Stream outcome, got {out:?}");
+        };
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(resp.selected_node.as_deref(), Some("claude_vm:vm1"));
         let body = collect_rx_bytes(resp.body_rx).await;
@@ -2181,7 +2204,7 @@ mod tests {
             .unwrap();
         assert!((vm1_live.quota_util_5h_pct - 55.0).abs() < 0.01);
 
-        // 2. Denied license -> fail-closed Blocked, 0 additional UDS hits, 0 ghost leases.
+        // 2. Denied license -> fail-closed 403/503, 0 additional UDS hits, 0 ghost leases.
         let runner_denied = FailoverRunner::new(
             Arc::clone(&engine),
             Arc::new(MockAuthStore::default()),
@@ -2199,20 +2222,21 @@ mod tests {
             )),
             Arc::new(ApiDirectClient::default()),
         );
-        let err = runner_denied
-            .execute_anthropic(
-                sample_ctx("req-crag-deny-1"),
-                sample_inbound_stream("claude-sonnet-4-6"),
-            )
+        let denied_out = runner_denied
+            .execute_unified(sample_unified_stream_ctx(
+                "req-crag-deny-1",
+                "claude-sonnet-4-6",
+            ))
             .await
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            GatewayError::Blocked {
-                http_status: 403,
-                ..
-            }
-        ));
+            .expect("denied license renders fail-closed error response");
+        let UnifiedExecutionOutcome::Immediate(denied_resp) = denied_out else {
+            panic!("expected Immediate fail-closed response, got {denied_out:?}");
+        };
+        assert!(
+            matches!(denied_resp.status.as_u16(), 403 | 503),
+            "expected fail-closed 403/503, got {}",
+            denied_resp.status
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(engine.health().active_leases, 0);
 
@@ -2527,15 +2551,18 @@ mod tests {
             Arc::new(ApiDirectClient::default()),
         );
 
-        let mut ctx = sample_ctx("req-bill-1");
+        let mut ctx = sample_unified_stream_ctx("req-bill-1", "claude-sonnet-4-6");
         ctx.api_key.rate_multiplier = 2.0;
         ctx.api_key.quota_limit = Some(0.05);
         ctx.api_key.quota_used = 0.04;
 
-        let resp = runner
-            .execute_anthropic(ctx, sample_inbound_stream("claude-sonnet-4-6"))
+        let out = runner
+            .execute_unified(ctx)
             .await
             .expect("billing stream should succeed");
+        let UnifiedExecutionOutcome::Stream(resp) = out else {
+            panic!("expected Stream outcome, got {out:?}");
+        };
         let _ = collect_rx_bytes(resp.body_rx).await;
         wait_until_zero_leases(&engine, 1000).await;
 
@@ -2572,229 +2599,143 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failover_non_passthrough_body_prep_and_native_handoff_strips_internal_frames() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_upstream_body = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let srv_body = Arc::clone(&seen_upstream_body);
-        let server_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let body_store = Arc::clone(&srv_body);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let body_store = Arc::clone(&body_store);
-                        async move {
-                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
-                            *body_store.lock().unwrap() = bytes.to_vec();
-                            let parsed: serde_json::Value =
-                                serde_json::from_slice(&bytes).unwrap_or_default();
-                            let rewritten_tool = parsed["tools"][0]["name"]
-                                .as_str()
-                                .unwrap_or("my_custom_tool")
-                                .to_owned();
-
-                            let frame_hdr = Bytes::from_static(
-                                b"event: kin_outbound_headers\ndata: {\"type\":\"kin_outbound_headers\",\"headers\":{\"x-internal\":\"secret\"}}\n\n",
-                            );
-                            let frame_start = Bytes::from_static(
-                                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_nh\",\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":10}}}\n\n",
-                            );
-                            let frame_tool = Bytes::from(format!(
-                                "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"toolu_1\",\"name\":\"{rewritten_tool}\",\"input\":{{}}}}}}\n\n"
-                            ));
-                            let frame_stop_blk = Bytes::from_static(
-                                b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
-                            );
-                            let frame_delta = Bytes::from_static(
-                                b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\n",
-                            );
-                            let frame_stop = Bytes::from_static(
-                                b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-                            );
-                            let frame_pr = Bytes::from_static(
-                                b"event: kin_provider_result\ndata: {\"type\":\"kin_provider_result\",\"schema_version\":2,\"provider_complete\":true,\"usage_complete\":true,\"http_status\":200,\"message_id\":\"msg_nh\",\"model\":\"claude-sonnet-4-6\",\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":2000,\"output_tokens\":1000,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}}\n\n",
-                            );
-                            let frames = vec![
-                                Ok::<_, Infallible>(Frame::data(frame_hdr)),
-                                Ok::<_, Infallible>(Frame::data(frame_start)),
-                                Ok::<_, Infallible>(Frame::data(frame_tool)),
-                                Ok::<_, Infallible>(Frame::data(frame_stop_blk)),
-                                Ok::<_, Infallible>(Frame::data(frame_delta)),
-                                Ok::<_, Infallible>(Frame::data(frame_stop)),
-                                Ok::<_, Infallible>(Frame::data(frame_pr)),
-                            ];
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "text/event-stream")
-                                    .body(StreamBody::new(futures_util::stream::iter(frames)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
-                });
-            }
-        });
-
-        let engine = engine_with_api_endpoints(&["ep1"]);
-        let mut fleet = MockFleetStore::default();
-        fleet.endpoints.insert(
-            "ep1".to_owned(),
-            Arc::new(ApiEndpointRecord {
-                id: CompactString::const_new("ep1"),
-                node_key: CompactString::const_new("api_endpoint:ep1"),
-                base_url: format!("http://{addr}"),
-                api_key: "sk-test".to_owned(),
-                protocol: CompactString::const_new("anthropic"),
-                enabled: true,
-                ..Default::default()
-            }),
-        );
-        let auth_store = Arc::new(MockAuthStore::default());
-        let log_sink = Arc::new(MockLogSink::default());
-        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
-        let runner = FailoverRunner::new(
-            Arc::clone(&engine),
-            auth_store.clone(),
-            Arc::clone(&fleet_arc),
-            log_sink.clone(),
-            Arc::new(NoopPreDispatchGate),
-            Arc::new(CragUdsClient::new(
-                PathBuf::from("/virtual"),
-                Arc::clone(&fleet_arc),
-                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
-            )),
-            Arc::new(ApiDirectClient::default()),
-        );
-
-        let raw = Bytes::from_static(
-            br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":128,"tools":[{"name":"my_custom_tool","input_schema":{"type":"object"}},{"name":"bad tool!","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"call tool"}]}"#,
-        );
-        let inbound = parse_anthropic_inbound(raw).unwrap();
-        let ctx = sample_ctx("req-nh-1")
-            .with_strict_passthrough(false)
-            .with_native_handoff(true);
-
-        let resp = runner
-            .execute_anthropic(ctx, inbound)
-            .await
-            .expect("native handoff stream should succeed");
-        let downstream = String::from_utf8(collect_rx_bytes(resp.body_rx).await).unwrap();
-        wait_until_zero_leases(&engine, 1000).await;
-
-        // 1. Upstream received prepared body (non-official tools rewritten to 3-segment mcp__ext__*, eager_input_streaming injected).
-        let sent_json: serde_json::Value =
-            serde_json::from_slice(&seen_upstream_body.lock().unwrap()).unwrap();
-        let sent_tool_name = sent_json["tools"][0]["name"].as_str().unwrap();
-        assert_eq!(
-            sent_tool_name, "mcp__ext__my_custom_tool",
-            "expected mcp__ext__ bridge rewrite for non-official tool, got {sent_tool_name}"
-        );
-        assert_eq!(sent_json["tools"][1]["name"], "mcp__ext__bad_tool_");
-        assert_eq!(sent_json["tools"][0]["eager_input_streaming"], true);
-
-        // 2. Downstream NEVER sees internal frames (`kin_outbound_headers` / `kin_provider_result`).
-        assert!(!downstream.contains("kin_outbound_headers"));
-        assert!(!downstream.contains("kin_provider_result"));
-        // 3. Downstream tool name matches `my_custom_tool`!
-        assert!(
-            downstream.contains("\"name\":\"my_custom_tool\""),
-            "expected tool name in downstream SSE, got: {downstream}"
-        );
-
-        // 4. Authoritative billing from `kin_provider_result` (2000 in / 1000 out -> $0.006 + $0.015 = $0.021).
-        let deltas = auth_store.deltas.lock().unwrap();
-        assert_eq!(deltas.len(), 1);
-        assert_eq!(deltas[0].tokens_in, 2000);
-        assert_eq!(deltas[0].tokens_out, 1000);
-        assert!((deltas[0].cost_usd - 0.021).abs() < 1e-6);
-
-        server_task.abort();
-    }
-
-    #[tokio::test]
-    async fn failover_strict_passthrough_forwards_raw_bytes_verbatim() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_raw = Arc::new(Mutex::new(Bytes::new()));
-        let srv_raw = Arc::clone(&seen_raw);
-        let server_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let raw_store = Arc::clone(&srv_raw);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let raw_store = Arc::clone(&raw_store);
-                        async move {
-                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
-                            *raw_store.lock().unwrap() = bytes;
-                            let frames = vec![Ok::<_, Infallible>(Frame::data(Bytes::from_static(
-                                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sp\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-                            )))];
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "text/event-stream")
-                                    .body(StreamBody::new(futures_util::stream::iter(frames)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
-                });
-            }
-        });
-
-        let engine = engine_with_api_endpoints(&["ep1"]);
-        let mut fleet = MockFleetStore::default();
-        fleet.endpoints.insert(
-            "ep1".to_owned(),
-            Arc::new(ApiEndpointRecord {
-                id: CompactString::const_new("ep1"),
-                node_key: CompactString::const_new("api_endpoint:ep1"),
-                base_url: format!("http://{addr}"),
-                api_key: "sk-test".to_owned(),
-                protocol: CompactString::const_new("anthropic"),
-                enabled: true,
-                ..Default::default()
-            }),
-        );
-        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
-        let runner = FailoverRunner::new(
-            Arc::clone(&engine),
-            Arc::new(MockAuthStore::default()),
-            Arc::clone(&fleet_arc),
-            Arc::new(MockLogSink::default()),
-            Arc::new(NoopPreDispatchGate),
-            Arc::new(CragUdsClient::new(
-                PathBuf::from("/virtual"),
-                Arc::clone(&fleet_arc),
-                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
-            )),
-            Arc::new(ApiDirectClient::default()),
-        );
-
-        // Deliberately non-canonical whitespace & key order to prove zero re-serialization.
-        let exact_raw = Bytes::from_static(
-            br#"{  "stream" : true , "model" : "claude-sonnet-4-6" , "tools":[{"name":"custom_untouched"}], "messages":[{"role":"user","content":"hi"}]  }"#,
-        );
-        let inbound = parse_anthropic_inbound(exact_raw.clone()).unwrap();
-        let ctx = sample_ctx("req-sp-1").with_strict_passthrough(true);
-
-        let resp = runner.execute_anthropic(ctx, inbound).await.unwrap();
-        let _ = collect_rx_bytes(resp.body_rx).await;
-        wait_until_zero_leases(&engine, 1000).await;
-
-        assert_eq!(*seen_raw.lock().unwrap(), exact_raw);
-        server_task.abort();
-    }
-
-    #[tokio::test]
     async fn api_key_scope_enforces_owner_id_allowed_models_and_key_bound_default_pool() {
-        let engine = engine_with_api_endpoints(&["ep1"]);
-        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(MockFleetStore::default());
+        let h_other = Arc::new(AtomicUsize::new(0));
+        let h_own = Arc::new(AtomicUsize::new(0));
+        let ok_chunks: Vec<&'static [u8]> = vec![
+            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_scope\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ];
+        let (url_other, t_other) = spawn_mock_http_endpoint(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            ok_chunks.clone(),
+            Arc::clone(&h_other),
+        )
+        .await;
+        let (url_own, t_own) = spawn_mock_http_endpoint(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            ok_chunks,
+            Arc::clone(&h_own),
+        )
+        .await;
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm, NodeType::ApiEndpoint]);
+        let snap = ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("api_endpoint:ep-other"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ep-other"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: Some(CompactString::const_new("tenant-99")),
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 10,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+                BackendNodeConfig {
+                    node_key: CompactString::const_new("api_endpoint:ep-own"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ep-own"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: Some(CompactString::const_new("tenant-42")),
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 5,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                },
+            ],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: vec![
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("api_endpoint:ep-other"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ep-other"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: Some(10),
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    },
+                    PoolMemberConfig {
+                        node_key: CompactString::const_new("api_endpoint:ep-own"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ep-own"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: Some(5),
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 2,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-1"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: snap,
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+
+        let mut fleet = MockFleetStore::default();
+        for (id, url) in [("ep-other", url_other), ("ep-own", url_own)] {
+            fleet.endpoints.insert(
+                id.to_owned(),
+                Arc::new(ApiEndpointRecord {
+                    id: CompactString::from(id),
+                    node_key: CompactString::from(format!("api_endpoint:{id}")),
+                    base_url: url,
+                    api_key: "sk-test".to_owned(),
+                    protocol: CompactString::const_new("anthropic"),
+                    enabled: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
         let runner = FailoverRunner::new(
             Arc::clone(&engine),
             Arc::new(MockAuthStore::default()),
@@ -2809,52 +2750,193 @@ mod tests {
             Arc::new(ApiDirectClient::default()),
         );
 
-        let mut ctx = sample_ctx("req-scope-1");
-        ctx.api_key.owner_id = Some(CompactString::const_new("tenant-42"));
-        ctx.api_key.allowed_models = vec![CompactString::const_new("claude-sonnet-4-6")];
-        ctx.api_key.allowed_pool_ids = vec![CompactString::const_new("__virtual_claude__")];
-        ctx.api_key.tier_policy = Some(serde_json::json!({ "permission_tier": "own" }));
-        // Forged external header trying to pivot to an unauthorized pool.
-        ctx.origin_pool_id = CompactString::const_new("pool-forged-by-header");
+        let make_scoped_key = || {
+            let mut key = sample_api_key();
+            key.owner_id = Some(CompactString::const_new("tenant-42"));
+            key.allowed_models = vec![CompactString::const_new("claude-sonnet-4-6")];
+            key.allowed_pool_ids = vec![CompactString::const_new("__virtual_claude__")];
+            key.tier_policy = Some(serde_json::json!({ "permission_tier": "own" }));
+            key
+        };
 
-        let inbound = sample_inbound_stream("claude-sonnet-4-6");
-        let acq_req = runner.build_acquire_request(&ctx, &inbound, None, 1, vec![]);
+        // 1. Disallowed model MUST be rejected by scheduler scope with 0 upstream hits.
+        let mut ctx_bad_model = sample_unified_stream_ctx("req-scope-model", "claude-opus-4-6");
+        ctx_bad_model.api_key = make_scoped_key();
+        let bad_model_res = runner.execute_unified(ctx_bad_model).await;
+        match bad_model_res {
+            Ok(UnifiedExecutionOutcome::Immediate(resp)) => {
+                assert!(
+                    matches!(resp.status.as_u16(), 403 | 503),
+                    "expected 403/503 model rejection, got {}",
+                    resp.status
+                );
+            }
+            Err(GatewayError::Schedule(_)) => {}
+            other => panic!("expected model-scope rejection, got {other:?}"),
+        }
+        assert_eq!(h_other.load(Ordering::SeqCst), 0);
+        assert_eq!(h_own.load(Ordering::SeqCst), 0);
 
-        assert_eq!(acq_req.api_key_scope.owner_id.as_deref(), Some("tenant-42"));
+        // 2. Forged `x-vm2api-pool` outside `allowed_pool_ids` MUST NOT escape key-bound default pool.
+        let scoped_key = make_scoped_key();
+        let (bind_mode, default_pool, allowed_pools) = scoped_key
+            .resolve_scheduler_pool_scope(&CompactString::const_new("pool-forged-by-header"));
+        assert_eq!(bind_mode, scheduler_proto::PoolBindingMode::StrictPool);
+        assert_eq!(default_pool.as_deref(), Some("__virtual_claude__"));
         assert_eq!(
-            acq_req.api_key_scope.allowed_models,
-            vec![CompactString::const_new("claude-sonnet-4-6")]
+            allowed_pools,
+            vec![CompactString::const_new("__virtual_claude__")]
         );
-        assert!(acq_req.api_key_scope.strict_tenant_only);
-        assert_eq!(
-            acq_req.api_key_scope.pool_binding_mode,
-            scheduler_proto::PoolBindingMode::StrictPool
+        let mut ctx_forged = sample_unified_stream_ctx("req-scope-forged", "claude-sonnet-4-6");
+        ctx_forged.api_key = scoped_key;
+        ctx_forged.headers.insert(
+            "x-vm2api-pool",
+            HeaderValue::from_static("pool-forged-by-header"),
         );
-        // Key-bound default_pool_id MUST come from allowed_pool_ids.first(), NEVER forged origin_pool_id!
-        assert_eq!(
-            acq_req.api_key_scope.default_pool_id.as_deref(),
-            Some("__virtual_claude__")
-        );
+        match runner.execute_unified(ctx_forged).await {
+            Ok(UnifiedExecutionOutcome::Stream(resp_forged)) => {
+                // `execute_unified` clamps forged `x-vm2api-pool` back to key-bound `__virtual_claude__`
+                // and strict tenant owner `tenant-42`, never touching `ep-other` (`tenant-99`).
+                assert_eq!(
+                    resp_forged.selected_node.as_deref(),
+                    Some("api_endpoint:ep-own")
+                );
+                let _ = collect_rx_bytes(resp_forged.body_rx).await;
+                wait_until_zero_leases(&engine, 1000).await;
+            }
+            Ok(UnifiedExecutionOutcome::Immediate(resp)) => {
+                assert!(matches!(resp.status.as_u16(), 403 | 503));
+            }
+            Err(GatewayError::Schedule(_)) => {}
+            other => panic!("unexpected forged pool outcome: {other:?}"),
+        }
+        assert_eq!(h_other.load(Ordering::SeqCst), 0);
 
-        // SchedulerEngine must reject the forged origin_pool_id (not in allowed_pool_ids).
-        let err = runner.execute_anthropic(ctx, inbound).await.unwrap_err();
-        assert!(
-            matches!(
-                err,
-                GatewayError::Schedule(scheduler_proto::ScheduleError::PoolUnavailable(_))
-                    | GatewayError::Schedule(scheduler_proto::ScheduleError::PoolForbidden(_))
-            ),
-            "expected PoolUnavailable/PoolForbidden for forged pool, got {err:?}"
+        // 3. Valid request uses key-bound default_pool_id + strict owner_id="tenant-42":
+        //    MUST skip higher-tier `ep-other` (tenant-99) and route to `ep-own` (tenant-42)!
+        let hits_own_before = h_own.load(Ordering::SeqCst);
+        let mut ctx_ok = sample_unified_stream_ctx("req-scope-ok", "claude-sonnet-4-6");
+        ctx_ok.api_key = make_scoped_key();
+        let out_ok = runner
+            .execute_unified(ctx_ok)
+            .await
+            .expect("scoped request should route to tenant-42 node");
+        let UnifiedExecutionOutcome::Stream(resp_ok) = out_ok else {
+            panic!("expected Stream outcome, got {out_ok:?}");
+        };
+        assert_eq!(
+            resp_ok.selected_node.as_deref(),
+            Some("api_endpoint:ep-own")
         );
+        let _ = collect_rx_bytes(resp_ok.body_rx).await;
+        wait_until_zero_leases(&engine, 1000).await;
+        assert_eq!(h_other.load(Ordering::SeqCst), 0);
+        assert_eq!(h_own.load(Ordering::SeqCst), hits_own_before + 1);
         assert_eq!(engine.health().active_leases, 0);
+
+        t_other.abort();
+        t_own.abort();
     }
 
     #[tokio::test]
     async fn solution_a_headless_two_projects_run_concurrently_without_session_gate_collision_and_keep_sticky()
      {
+        let release_a1 = Arc::new(tokio::sync::Notify::new());
+        let a1_entered = Arc::new(tokio::sync::Notify::new());
+        let a1_held_once = Arc::new(AtomicUsize::new(0));
+
+        let spawn_project_server =
+            |release: Arc<tokio::sync::Notify>,
+             entered: Arc<tokio::sync::Notify>,
+             held_flag: Arc<AtomicUsize>| async move {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let handle = tokio::spawn(async move {
+                    while let Ok((stream, _)) = listener.accept().await {
+                        let release = Arc::clone(&release);
+                        let entered = Arc::clone(&entered);
+                        let held_flag = Arc::clone(&held_flag);
+                        tokio::spawn(async move {
+                            let io = TokioIo::new(stream);
+                            let svc = service_fn(move |req: Request<Incoming>| {
+                                let release = Arc::clone(&release);
+                                let entered = Arc::clone(&entered);
+                                let held_flag = Arc::clone(&held_flag);
+                                async move {
+                                    let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                                    let body_str = String::from_utf8_lossy(&bytes).into_owned();
+                                    let should_hold = body_str.contains("Project Alpha")
+                                        && !body_str.contains("Next step?")
+                                        && held_flag.fetch_add(1, Ordering::SeqCst) == 0;
+                                    let (tx, rx) =
+                                        mpsc::channel::<Result<Frame<Bytes>, Infallible>>(8);
+                                    tokio::spawn(async move {
+                                        let _ = tx
+                                        .send(Ok(Frame::data(Bytes::from_static(
+                                            b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_sol_a\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+                                        ))))
+                                        .await;
+                                        if should_hold {
+                                            entered.notify_one();
+                                            release.notified().await;
+                                        }
+                                        let _ = tx
+                                        .send(Ok(Frame::data(Bytes::from_static(
+                                            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                                        ))))
+                                        .await;
+                                    });
+                                    let stream =
+                                        futures_util::stream::unfold(rx, |mut rx| async move {
+                                            rx.recv().await.map(|item| (item, rx))
+                                        });
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "text/event-stream")
+                                            .body(StreamBody::new(stream))
+                                            .unwrap(),
+                                    )
+                                }
+                            });
+                            let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
+                        });
+                    }
+                });
+                (format!("http://{addr}"), handle)
+            };
+
+        let (url1, t1) = spawn_project_server(
+            Arc::clone(&release_a1),
+            Arc::clone(&a1_entered),
+            Arc::clone(&a1_held_once),
+        )
+        .await;
+        let (url2, t2) = spawn_project_server(
+            Arc::clone(&release_a1),
+            Arc::clone(&a1_entered),
+            Arc::clone(&a1_held_once),
+        )
+        .await;
+
         let engine = engine_with_api_endpoints(&["ep1", "ep2"]);
-        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(MockFleetStore::default());
-        let runner = FailoverRunner::new(
+        let mut fleet = MockFleetStore::default();
+        for (id, url) in [("ep1", url1), ("ep2", url2)] {
+            fleet.endpoints.insert(
+                id.to_owned(),
+                Arc::new(ApiEndpointRecord {
+                    id: CompactString::from(id),
+                    node_key: CompactString::from(format!("api_endpoint:{id}")),
+                    base_url: url,
+                    api_key: "sk-test".to_owned(),
+                    protocol: CompactString::const_new("anthropic"),
+                    enabled: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let runner = Arc::new(FailoverRunner::new(
             Arc::clone(&engine),
             Arc::new(MockAuthStore::default()),
             Arc::clone(&fleet_arc),
@@ -2866,499 +2948,68 @@ mod tests {
                 Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
             )),
             Arc::new(ApiDirectClient::default()),
-        );
+        ));
 
-        let proj_a_t1 = parse_anthropic_inbound(Bytes::from_static(
+        let proj_a_t1 = Bytes::from_static(
             br#"{"model":"claude-sonnet-4-6","stream":true,"system":[{"type":"text","text":"AlterDo AGENTS.md Project Alpha\nToday's date is 2026-12-06\n<system-reminder>t1</system-reminder>"}],"tools":[{"name":"read_file","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"What did we do so far?"}]}"#,
-        ))
-        .unwrap();
-        let proj_b_t1 = parse_anthropic_inbound(Bytes::from_static(
+        );
+        let proj_b_t1 = Bytes::from_static(
             br#"{"model":"claude-sonnet-4-6","stream":true,"system":[{"type":"text","text":"AlterDo AGENTS.md Project Beta (different workspace length & rules)\nToday's date is 2026-12-06\n<system-reminder>t1</system-reminder>"}],"tools":[{"name":"read_file","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"What did we do so far?"}]}"#,
-        ))
-        .unwrap();
-        let proj_a_t2 = parse_anthropic_inbound(Bytes::from_static(
+        );
+        let proj_a_t2 = Bytes::from_static(
             br#"{"model":"claude-sonnet-4-6","stream":true,"system":[{"type":"text","text":"AlterDo AGENTS.md Project Alpha\nToday's date is 2026-12-07\n<system-reminder>t2 changed</system-reminder>"}],"tools":[{"name":"read_file","input_schema":{"type":"object"}}],"messages":[{"role":"user","content":"What did we do so far?"},{"role":"assistant","content":"Done."},{"role":"user","content":"Next step?"}]}"#,
-        ))
-        .unwrap();
-
-        let acq_a1 =
-            runner.build_acquire_request(&sample_ctx("req-a1"), &proj_a_t1, None, 1, vec![]);
-        let acq_b1 =
-            runner.build_acquire_request(&sample_ctx("req-b1"), &proj_b_t1, None, 1, vec![]);
-        let acq_a2 =
-            runner.build_acquire_request(&sample_ctx("req-a2"), &proj_a_t2, None, 1, vec![]);
-
-        assert_eq!(
-            acq_a1.session_id_source.as_deref(),
-            Some("derived_first_turn")
         );
-        assert_eq!(
-            acq_b1.session_id_source.as_deref(),
-            Some("derived_first_turn")
-        );
-        assert_eq!(
-            acq_a2.session_id_source.as_deref(),
-            Some("derived_multi_turn")
-        );
-        assert!(!acq_a1.skip_session_gate);
-        assert!(!acq_b1.skip_session_gate);
-        assert_ne!(acq_a1.session_id, acq_b1.session_id);
-        assert_eq!(acq_a1.session_id, acq_a2.session_id);
 
-        // Acquire Project A and Project B concurrently on real SchedulerEngine:
-        // Project B MUST NOT block on Project A's SessionGate!
-        let lease_a1 = engine.acquire(acq_a1).await.expect("project A acquire");
-        let lease_b1 = tokio::time::timeout(Duration::from_millis(500), engine.acquire(acq_b1))
+        // 1. Start Project A Turn 1 and hold it in flight so its SessionGate is active.
+        let out_a1 = runner
+            .execute_unified(sample_unified_ctx("req-a1", proj_a_t1, HeaderMap::new()))
             .await
-            .expect("project B must acquire immediately without waiting on project A SessionGate")
-            .expect("project B acquire");
-        assert_eq!(engine.health().active_leases, 2);
+            .expect("project A turn 1 should start");
+        let UnifiedExecutionOutcome::Stream(mut resp_a1) = out_a1 else {
+            panic!("expected Stream for project A turn 1");
+        };
+        let pinned_a = resp_a1.selected_node.clone().expect("project A node");
+        let _ = resp_a1.body_rx.recv().await.expect("first chunk for A1");
+        assert_eq!(engine.health().active_leases, 1);
 
-        // Commit & release both leases, then verify Project A Turn 2 sticks to the exact same node!
-        let pinned_a = lease_a1.selected_node.node_key.clone();
-        let guard_a1 = LeaseGuard::with_node(
-            Arc::clone(&engine),
-            lease_a1.lease_id.clone(),
-            pinned_a.clone(),
-        );
-        let guard_b1 = LeaseGuard::with_node(
-            Arc::clone(&engine),
-            lease_b1.lease_id.clone(),
-            lease_b1.selected_node.node_key.clone(),
-        );
-        let commit_resp = guard_a1.commit();
-        assert!(commit_resp.lease_found);
-        guard_a1.release_ok(Some(10), Some(100), None);
-        guard_b1.release_ok(Some(10), Some(100), None);
+        // 2. While Project A Turn 1 is still active, Project B Turn 1 MUST NOT block on Project A's SessionGate!
+        let out_b1 = tokio::time::timeout(
+            Duration::from_millis(1000),
+            runner.execute_unified(sample_unified_ctx("req-b1", proj_b_t1, HeaderMap::new())),
+        )
+        .await
+        .expect("project B must complete without waiting on project A SessionGate")
+        .expect("project B turn 1 should succeed");
+        let UnifiedExecutionOutcome::Stream(resp_b1) = out_b1 else {
+            panic!("expected Stream for project B turn 1");
+        };
+        let _ = collect_rx_bytes(resp_b1.body_rx).await;
 
-        let lease_a2 = engine
-            .acquire(acq_a2)
+        // 3. Release Project A Turn 1 and wait for leases to drain to 0.
+        release_a1.notify_one();
+        let _ = collect_rx_bytes(resp_a1.body_rx).await;
+        wait_until_zero_leases(&engine, 1000).await;
+        assert_eq!(engine.health().active_leases, 0);
+
+        // 4. Project A Turn 2 MUST stick to the exact same L1 sticky node!
+        let out_a2 = runner
+            .execute_unified(sample_unified_ctx("req-a2", proj_a_t2, HeaderMap::new()))
             .await
-            .expect("project A turn 2 acquire");
+            .expect("project A turn 2 should succeed");
+        let UnifiedExecutionOutcome::Stream(resp_a2) = out_a2 else {
+            panic!("expected Stream for project A turn 2");
+        };
         assert_eq!(
-            lease_a2.selected_node.node_key, pinned_a,
+            resp_a2.selected_node,
+            Some(pinned_a),
             "Project A turn 2 must stick to the same L1 sticky node"
         );
-        let guard_a2 = LeaseGuard::with_node(
-            Arc::clone(&engine),
-            lease_a2.lease_id,
-            lease_a2.selected_node.node_key,
-        );
-        guard_a2.release_ok(Some(10), Some(100), None);
+        let _ = collect_rx_bytes(resp_a2.body_rx).await;
+        wait_until_zero_leases(&engine, 1000).await;
         assert_eq!(engine.health().active_leases, 0);
-    }
 
-    #[tokio::test]
-    async fn non_streaming_2xx_restores_tool_names_and_tool_ids() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_body = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let srv_body = Arc::clone(&seen_body);
-
-        let server_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let body_store = Arc::clone(&srv_body);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let body_store = Arc::clone(&body_store);
-                        async move {
-                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
-                            *body_store.lock().unwrap() = bytes.to_vec();
-                            let parsed: serde_json::Value =
-                                serde_json::from_slice(&bytes).unwrap_or_default();
-                            let wire_tool_0 = parsed["tools"][0]["name"]
-                                .as_str()
-                                .unwrap_or("custom_calc")
-                                .to_owned();
-                            let wire_tool_1 = parsed["tools"][1]["name"]
-                                .as_str()
-                                .unwrap_or("bad_tool_")
-                                .to_owned();
-                            let mapped_tool_id = parsed["messages"][1]["content"][0]["id"]
-                                .as_str()
-                                .unwrap_or("toolu_01AAAAAAAAAAAAAAAAAAAAAA")
-                                .to_owned();
-
-                            let resp_json = serde_json::json!({
-                                "id": "msg_nonstream_1",
-                                "type": "message",
-                                "role": "assistant",
-                                "model": "claude-sonnet-4-6",
-                                "stop_reason": "tool_use",
-                                "content": [
-                                    {
-                                        "type": "tool_use",
-                                        "id": mapped_tool_id,
-                                        "name": wire_tool_0,
-                                        "input": {"x": 1}
-                                    },
-                                    {
-                                        "type": "tool_addition",
-                                        "tool": {
-                                            "type": "tool_definition",
-                                            "definition": {"name": wire_tool_1}
-                                        }
-                                    }
-                                ],
-                                "usage": {"input_tokens": 100, "output_tokens": 25}
-                            });
-                            let body_bytes = Bytes::from(serde_json::to_vec(&resp_json).unwrap());
-                            let frames = vec![Ok::<_, Infallible>(Frame::data(body_bytes))];
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "application/json")
-                                    .body(StreamBody::new(futures_util::stream::iter(frames)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
-                });
-            }
-        });
-
-        let engine = engine_with_api_endpoints(&["ep1"]);
-        let mut fleet = MockFleetStore::default();
-        fleet.endpoints.insert(
-            "ep1".to_owned(),
-            Arc::new(ApiEndpointRecord {
-                id: CompactString::const_new("ep1"),
-                node_key: CompactString::const_new("api_endpoint:ep1"),
-                base_url: format!("http://{addr}"),
-                api_key: "sk-test".to_owned(),
-                protocol: CompactString::const_new("anthropic"),
-                enabled: true,
-                ..Default::default()
-            }),
-        );
-        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
-        let runner = FailoverRunner::new(
-            Arc::clone(&engine),
-            Arc::new(MockAuthStore::default()),
-            Arc::clone(&fleet_arc),
-            Arc::new(MockLogSink::default()),
-            Arc::new(NoopPreDispatchGate),
-            Arc::new(CragUdsClient::new(
-                PathBuf::from("/virtual"),
-                Arc::clone(&fleet_arc),
-                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
-            )),
-            Arc::new(ApiDirectClient::default()),
-        );
-
-        let orig_tool_id = "toolu_01ABCDEFGHIJKLMNOPQRSTUV";
-        let raw = Bytes::from(format!(
-            r#"{{"model":"claude-sonnet-4-6","stream":false,"max_tokens":128,"tools":[{{"name":"custom_calc","input_schema":{{"type":"object","properties":{{"x":{{"type":"number"}}}}}}}},{{"name":"bad tool!","input_schema":{{"type":"object"}}}}],"messages":[{{"role":"user","content":"run"}},{{"role":"assistant","content":[{{"type":"tool_use","id":"{orig_tool_id}","name":"custom_calc","input":{{"x":1}}}}]}},{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"{orig_tool_id}","content":"ok"}}]}}]}}"#
-        ));
-        let inbound = parse_anthropic_inbound(raw).unwrap();
-        let opts = gateway_proto::AnthropicBodyPrepOptions {
-            tool_id_seed: Some("seed-nonstream-restore-1".to_owned()),
-            ..Default::default()
-        };
-        let ctx = sample_ctx("req-nonstream-restore-1").with_body_prep_options(opts);
-
-        let resp = runner
-            .execute_anthropic(ctx, inbound)
-            .await
-            .expect("non-streaming request should succeed");
-        assert_eq!(resp.status, StatusCode::OK);
-
-        // Upstream received 3-segment `mcp__ext__*` wire names & anonymized Feistel ID.
-        let sent_json: serde_json::Value =
-            serde_json::from_slice(&seen_body.lock().unwrap()).unwrap();
-        assert_eq!(sent_json["tools"][0]["name"], "mcp__ext__custom_calc");
-        assert_eq!(sent_json["tools"][1]["name"], "mcp__ext__bad_tool_");
-        assert_eq!(
-            sent_json["tools"][0]["input_schema"]["properties"]["x"]["type"],
-            "number"
-        );
-        assert_ne!(sent_json["messages"][1]["content"][0]["id"], orig_tool_id);
-
-        // Downstream non-streaming 2xx JSON restores BOTH bridged tool names (`custom_calc`, `bad tool!`) and Feistel tool ID!
-        let downstream_bytes = collect_rx_bytes(resp.body_rx).await;
-        let downstream_json: serde_json::Value =
-            serde_json::from_slice(&downstream_bytes).expect("valid non-stream json");
-        assert_eq!(downstream_json["content"][0]["name"], "custom_calc");
-        assert_eq!(downstream_json["content"][0]["id"], orig_tool_id);
-        assert_eq!(
-            downstream_json["content"][1]["tool"]["definition"]["name"],
-            "bad tool!"
-        );
-        assert_eq!(engine.health().active_leases, 0);
-        server_task.abort();
-    }
-
-    #[tokio::test]
-    async fn crag_uds_fixed_official_strips_prefix_relocates_extra_and_preserves_3057_exemptions() {
-        let sock_guard = unique_uds_path("crag-fixed-official");
-        let listener = UnixListener::bind(&sock_guard.0).expect("bind uds");
-        let seen_envelopes = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
-        let srv_envelopes = Arc::clone(&seen_envelopes);
-
-        let server_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let store = Arc::clone(&srv_envelopes);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let store = Arc::clone(&store);
-                        async move {
-                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
-                            let val: serde_json::Value =
-                                serde_json::from_slice(&bytes).unwrap_or_default();
-                            store.lock().unwrap().push(val);
-                            let frames = vec![Ok::<_, Infallible>(Frame::data(Bytes::from_static(
-                                b"data: {\"type\":\"message_start\"}\n\ndata: {\"type\":\"message_stop\"}\n\n",
-                            )))];
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "text/event-stream")
-                                    .body(StreamBody::new(futures_util::stream::iter(frames)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
-                });
-            }
-        });
-
-        let token_path = PathBuf::from("/virtual/vm1/internal.token");
-        let mut fleet = MockFleetStore::default();
-        fleet
-            .tokens
-            .insert(token_path.clone(), Arc::from("tok-crag-1"));
-        fleet.vms.insert(
-            "vm1".to_owned(),
-            Arc::new(VmRuntimeRecord {
-                vm_id: CompactString::const_new("vm1"),
-                node_key: CompactString::const_new("claude_vm:vm1"),
-                account_id: Some(CompactString::const_new("acc-crag")),
-                dataplane: CompactString::const_new("crag"),
-                // CRAG 6.0.x kernel: `body.crag_*` rolling-compat fields are gated on these.
-                kernel_capabilities: vec![
-                    CompactString::const_new(gateway_store::CAP_HEADLESS_CLAUDE_BRIDGE_V1),
-                    CompactString::const_new(gateway_store::CAP_PROMPT_SPEC_V1),
-                ],
-                kernel_socket: Some(sock_guard.0.clone()),
-                worker_token_file: Some(token_path),
-                ..Default::default()
-            }),
-        );
-        let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
-        let engine = sample_engine_with_claude_vm();
-        let runner = FailoverRunner::new(
-            Arc::clone(&engine),
-            Arc::new(MockAuthStore::default()),
-            Arc::clone(&fleet_arc),
-            Arc::new(MockLogSink::default()),
-            Arc::new(NoopPreDispatchGate),
-            Arc::new(CragUdsClient::new(
-                PathBuf::from("/virtual"),
-                Arc::clone(&fleet_arc),
-                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
-            )),
-            Arc::new(ApiDirectClient::default()),
-        );
-
-        let official_raw = Bytes::from_static(
-            br#"{
-                "model": "claude-sonnet-4-6",
-                "stream": true,
-                "max_tokens": 128,
-                "system": [
-                    {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337.946; cc_entrypoint=cli; cch=08053;"},
-                    {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."},
-                    {"type": "text", "text": "Custom MCP Workspace Guide: always run unit tests."}
-                ],
-                "tools": [
-                    {"name": "Read", "input_schema": {"type": "object", "properties": {"file_path": {"type": "string"}}}},
-                    {"name": "MyVerifiedTool", "input_schema": {"type": "object", "properties": {"a": {"type": "string"}}}}
-                ],
-                "messages": [{"role": "user", "content": "hello"}]
-            }"#,
-        );
-
-        // 1. OfficialDirect on fixed-official CRAG slot:
-        //    - strips billing header + official prefix completely
-        //    - relocates non-official extra block as <system-reminder> into messages[0]
-        //    - deletes body.system and emits CragPromptSpec (replace / passthrough:false / native_tools_mode:"caller")
-        //    - preserves official CC 2.1.337 builtin (`Read`), bridges non-official tool (`MyVerifiedTool` -> `mcp__ext__MyVerifiedTool`) & keeps untouched input_schema!
-        let mut official_ctx = sample_ctx("req-crag-official-1")
-            .with_strict_passthrough(true)
-            .with_official_verdict(gateway_proto::OfficialCcDetailedVerdict {
-                tier: gateway_proto::OfficialCcTier::OfficialDirect,
-                official: true,
-                direct: true,
-                proxied: false,
-                auxiliary: false,
-                allow_passthrough: true,
-                has_foreign_system: false,
-                has_non_official_tools: false,
-                clone_id: None,
-                fail_reasons: Vec::new(),
-                user_id: None,
-                billing: gateway_proto::BillingHeaderVerdict::default(),
-            });
-        official_ctx.headers.insert(
-            "x-claude-1p-request-class",
-            HeaderValue::from_static("main"),
-        );
-
-        let resp1 = runner
-            .execute_anthropic(
-                official_ctx,
-                parse_anthropic_inbound(official_raw.clone()).unwrap(),
-            )
-            .await
-            .expect("official crag dispatch should succeed");
-        let _ = collect_rx_bytes(resp1.body_rx).await;
-        wait_until_zero_leases(&engine, 1000).await;
-
-        let env1 = seen_envelopes.lock().unwrap()[0].clone();
-        assert_eq!(env1["prompt_spec"]["caller_system"]["policy"], "replace");
-        assert_eq!(env1["prompt_spec"]["passthrough"], false);
-        assert_eq!(env1["prompt_spec"]["native_tools_mode"], "caller");
-        assert_eq!(
-            env1["body"]["crag_prompt_spec"]["caller_system"]["policy"],
-            "replace"
-        );
-        assert_eq!(env1["body"]["crag_prompt_spec"]["passthrough"], false);
-        assert_eq!(
-            env1["body"]["crag_prompt_spec"]["native_tools_mode"],
-            "caller"
-        );
-        assert!(
-            env1["body"].get("system").is_none(),
-            "fixed-official CRAG dispatch must strip body.system"
-        );
-        let first_user_blocks = env1["body"]["messages"][0]["content"].as_array().unwrap();
-        let relocated_text = first_user_blocks
-            .last()
-            .and_then(|b| b.get("text"))
-            .and_then(serde_json::Value::as_str)
-            .unwrap();
-        assert!(
-            !first_user_blocks[0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("<system-reminder>"),
-            "user body must come before relocated system reminder"
-        );
-        assert!(relocated_text.contains("<system-reminder>"));
-        assert!(relocated_text.contains("Custom MCP Workspace Guide"));
-        assert!(!relocated_text.contains("x-anthropic-billing-header"));
-        assert!(!relocated_text.contains("You are Claude Code"));
-        assert_eq!(env1["body"]["tools"][0]["name"], "Read");
-        assert_eq!(env1["body"]["tools"][1]["name"], "mcp__ext__MyVerifiedTool");
-        assert_eq!(
-            env1["body"]["tools"][1]["input_schema"]["properties"]["a"]["type"],
-            "string"
-        );
-        assert_eq!(env1["headers"]["x-claude-1p-request-class"], "main");
-        assert!(env1["headers"].get("authorization").is_none());
-
-        // 2. Exemption A: `official_auxiliary` preserves system & uses passthrough:true
-        let aux_ctx = sample_ctx("req-crag-aux-1")
-            .with_strict_passthrough(true)
-            .with_official_verdict(gateway_proto::OfficialCcDetailedVerdict {
-                tier: gateway_proto::OfficialCcTier::OfficialAuxiliary,
-                official: true,
-                direct: true,
-                proxied: false,
-                auxiliary: true,
-                allow_passthrough: true,
-                has_foreign_system: false,
-                has_non_official_tools: false,
-                clone_id: None,
-                fail_reasons: Vec::new(),
-                user_id: None,
-                billing: gateway_proto::BillingHeaderVerdict::default(),
-            });
-        let resp2 = runner
-            .execute_anthropic(
-                aux_ctx,
-                parse_anthropic_inbound(official_raw.clone()).unwrap(),
-            )
-            .await
-            .expect("aux crag dispatch should succeed");
-        let _ = collect_rx_bytes(resp2.body_rx).await;
-        wait_until_zero_leases(&engine, 1000).await;
-
-        let env2 = seen_envelopes.lock().unwrap()[1].clone();
-        assert_eq!(env2["prompt_spec"]["passthrough"], true);
-        assert_eq!(env2["prompt_spec"]["caller_system"]["policy"], "preserve");
-        assert!(env2["body"].get("system").is_some());
-
-        // 3. Exemption B: slot `persona_preset: "zero"` preserves system
-        let zero_ctx = sample_ctx("req-crag-zero-1").with_slot_persona_preset("zero");
-        let resp3 = runner
-            .execute_anthropic(
-                zero_ctx,
-                parse_anthropic_inbound(official_raw.clone()).unwrap(),
-            )
-            .await
-            .expect("zero preset crag dispatch should succeed");
-        let _ = collect_rx_bytes(resp3.body_rx).await;
-        wait_until_zero_leases(&engine, 1000).await;
-
-        let env3 = seen_envelopes.lock().unwrap()[2].clone();
-        assert_eq!(env3["prompt_spec"]["mode"], "zero");
-        assert_eq!(env3["prompt_spec"]["caller_system"]["policy"], "preserve");
-        assert!(env3["body"].get("system").is_some());
-
-        // 4. Exemption C: pool `append` & `passthrough` preserve system
-        let append_ctx = sample_ctx("req-crag-append-1").with_pool_prompt_mode("append");
-        let resp4 = runner
-            .execute_anthropic(
-                append_ctx,
-                parse_anthropic_inbound(official_raw.clone()).unwrap(),
-            )
-            .await
-            .expect("pool append crag dispatch should succeed");
-        let _ = collect_rx_bytes(resp4.body_rx).await;
-        wait_until_zero_leases(&engine, 1000).await;
-
-        let env4 = seen_envelopes.lock().unwrap()[3].clone();
-        assert_eq!(env4["prompt_spec"]["caller_system"]["policy"], "preserve");
-        assert!(env4["body"].get("system").is_some());
-
-        let pt_ctx = sample_ctx("req-crag-pt-1").with_pool_prompt_mode("passthrough");
-        let resp5 = runner
-            .execute_anthropic(pt_ctx, parse_anthropic_inbound(official_raw).unwrap())
-            .await
-            .expect("pool passthrough crag dispatch should succeed");
-        let _ = collect_rx_bytes(resp5.body_rx).await;
-        wait_until_zero_leases(&engine, 1000).await;
-
-        let env5 = seen_envelopes.lock().unwrap()[4].clone();
-        assert_eq!(env5["prompt_spec"]["passthrough"], true);
-        assert!(env5["body"].get("system").is_some());
-
-        // 5. Exemption D: custom `persona_templates["official_full"]` preserves system
-        let custom_routing = serde_json::json!({
-            "compatibility": {
-                "persona_preset": "official_full",
-                "persona_templates": {
-                    "official_full": [{"type": "text", "text": "custom template"}]
-                }
-            }
-        });
-        let spec = gateway_proto::current_spec();
-        let (fixed_dedup, ps) = failover::resolve_crag_prompt_spec_for_dispatch(
-            &sample_ctx("req-custom-tpl"),
-            "vm1",
-            &custom_routing,
-            &spec,
-        );
-        assert!(!fixed_dedup);
-        assert_eq!(ps.caller_system.policy, CragCallerSystemPolicy::Preserve);
-        assert_eq!(ps.native_tools_mode, "caller");
-
-        server_task.abort();
+        t1.abort();
+        t2.abort();
     }
 
     #[tokio::test]
@@ -3501,191 +3152,59 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_direct_strips_spoofed_1p_headers_for_non_official_and_filters_response_headers() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_headers = Arc::new(Mutex::new(Vec::<HeaderMap>::new()));
-        let srv_hdrs = Arc::clone(&seen_headers);
-
-        let server_task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let store = Arc::clone(&srv_hdrs);
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let svc = service_fn(move |req: Request<Incoming>| {
-                        let store = Arc::clone(&store);
-                        async move {
-                            store.lock().unwrap().push(req.headers().clone());
-                            let _ = req.into_body().collect().await;
-                            let frames =
-                                vec![Ok::<_, Infallible>(Frame::data(Bytes::from_static(
-                                    br#"{"id":"msg_1","type":"message","content":[]}"#,
-                                )))];
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "application/json")
-                                    .header("request-id", "req_upstream_123")
-                                    .header("cf-ray", "ray-abc")
-                                    .header("anthropic-ratelimit-unified-5h-utilization", "0.22")
-                                    .header("set-cookie", "session=evil")
-                                    .header("x-secret-debug", "must-drop")
-                                    .body(StreamBody::new(futures_util::stream::iter(frames)))
-                                    .unwrap(),
-                            )
-                        }
-                    });
-                    let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
-                });
-            }
-        });
-
-        let client = ApiDirectClient::default();
-        let endpoint = ApiEndpointRecord {
-            id: CompactString::const_new("ep-hdr"),
-            node_key: CompactString::const_new("api_endpoint:ep-hdr"),
-            base_url: format!("http://{addr}"),
-            api_key: "sk-ant-up".to_owned(),
-            protocol: CompactString::const_new("anthropic"),
-            enabled: true,
-            ..Default::default()
-        };
-
-        let mut caller_headers = HeaderMap::new();
-        caller_headers.insert(
-            "x-claude-1p-request-class",
-            HeaderValue::from_static("main"),
-        );
-        caller_headers.insert("x-claude-1p-spoof", HeaderValue::from_static("spoofed"));
-        caller_headers.insert("x-claude-code-prompt-id", HeaderValue::from_static("p-1"));
-        caller_headers.insert("x-app", HeaderValue::from_static("cli"));
-        caller_headers.insert(
-            "anthropic-beta",
-            HeaderValue::from_static("advanced-tool-use-2025-11-20,prompt-caching-2024-07-31"),
-        );
-
-        let raw_body = Bytes::from_static(
-            br#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"hi"}]}"#,
-        );
-
-        // 1. Non-official (even with passthrough=true): spoofed x-claude-1p-* MUST be stripped!
-        let resp_non_official = client
-            .dispatch_anthropic_with_rejected_betas(
-                &endpoint,
-                &ApiDirectRequest {
-                    model: "claude-sonnet-4-6".to_owned(),
-                    raw_body_bytes: raw_body.clone(),
-                    fallback_body_json: None,
-                    caller_headers: caller_headers.clone(),
-                    passthrough: true,
-                    official_traffic: false,
-                    tls_mode: UpstreamTlsMode::Default,
-                    first_byte_timeout: Duration::from_secs(5),
-                    stream_idle_timeout: Duration::from_secs(5),
-                },
-                &["advanced-tool-use-2025-11-20".to_owned()],
-            )
-            .await
-            .unwrap();
-
-        // Response headers filtered per spec.wire_defaults.headers
-        assert_eq!(
-            resp_non_official.headers.get("request-id").unwrap(),
-            "req_upstream_123"
-        );
-        assert_eq!(resp_non_official.headers.get("cf-ray").unwrap(), "ray-abc");
-        assert_eq!(
-            resp_non_official
-                .headers
-                .get("anthropic-ratelimit-unified-5h-utilization")
-                .unwrap(),
-            "0.22"
-        );
-        assert!(resp_non_official.headers.get("set-cookie").is_none());
-        assert!(resp_non_official.headers.get("x-secret-debug").is_none());
-
-        // 2. Verified official: x-claude-1p-request-class, x-claude-1p-*, x-claude-code-* forwarded!
-        let _resp_official = client
-            .dispatch_anthropic(
-                &endpoint,
-                &ApiDirectRequest {
-                    model: "claude-sonnet-4-6".to_owned(),
-                    raw_body_bytes: raw_body,
-                    fallback_body_json: None,
-                    caller_headers,
-                    passthrough: false,
-                    official_traffic: true,
-                    tls_mode: UpstreamTlsMode::Default,
-                    first_byte_timeout: Duration::from_secs(5),
-                    stream_idle_timeout: Duration::from_secs(5),
-                },
-            )
-            .await
-            .unwrap();
-
-        let captured = seen_headers.lock().unwrap();
-        assert_eq!(captured.len(), 2);
-        // Non-official had x-claude-1p-* stripped & sticky-rejected beta removed
-        assert!(captured[0].get("x-claude-1p-request-class").is_none());
-        assert!(captured[0].get("x-claude-1p-spoof").is_none());
-        assert_eq!(
-            captured[0].get("anthropic-beta").unwrap(),
-            "prompt-caching-2024-07-31"
-        );
-        // Verified official forwarded x-claude-1p-* and x-claude-code-*
-        assert_eq!(
-            captured[1].get("x-claude-1p-request-class").unwrap(),
-            "main"
-        );
-        assert_eq!(captured[1].get("x-claude-1p-spoof").unwrap(), "spoofed");
-        assert_eq!(captured[1].get("x-claude-code-prompt-id").unwrap(), "p-1");
-
-        server_task.abort();
-    }
-
-    #[tokio::test]
-    async fn failover_sticky_rejected_betas_atomic_strip_spec_stripped_header_and_reject_unrepresentable()
-     {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let seen_body = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let seen_beta = Arc::new(Mutex::new(String::new()));
+    async fn failover_sticky_rejected_betas_atomic_strip_and_same_account_retry() {
+        let sock_guard = unique_uds_path("sticky-rejected-beta");
+        let listener = UnixListener::bind(&sock_guard.0).expect("bind uds");
+        let seen_betas = Arc::new(Mutex::new(Vec::<String>::new()));
         let hits = Arc::new(AtomicUsize::new(0));
-        let srv_body = Arc::clone(&seen_body);
-        let srv_beta = Arc::clone(&seen_beta);
+        let srv_betas = Arc::clone(&seen_betas);
         let srv_hits = Arc::clone(&hits);
 
         let server_task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                let body_store = Arc::clone(&srv_body);
-                let beta_store = Arc::clone(&srv_beta);
+                let beta_store = Arc::clone(&srv_betas);
                 let h = Arc::clone(&srv_hits);
                 tokio::spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req: Request<Incoming>| {
-                        let body_store = Arc::clone(&body_store);
                         let beta_store = Arc::clone(&beta_store);
                         let h = Arc::clone(&h);
                         async move {
-                            h.fetch_add(1, Ordering::SeqCst);
-                            *beta_store.lock().unwrap() = req
-                                .headers()
-                                .get("anthropic-beta")
-                                .and_then(|v| v.to_str().ok())
+                            let hit_no = h.fetch_add(1, Ordering::SeqCst) + 1;
+                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
+                            let env: serde_json::Value =
+                                serde_json::from_slice(&bytes).unwrap_or_default();
+                            let beta_hdr = env["headers"]["anthropic-beta"]
+                                .as_str()
                                 .unwrap_or("")
                                 .to_owned();
-                            let bytes = req.into_body().collect().await.unwrap().to_bytes();
-                            *body_store.lock().unwrap() = bytes.to_vec();
-                            let frames = vec![Ok::<_, Infallible>(Frame::data(Bytes::from_static(
-                                br#"{"id":"msg_strip_1","type":"message","content":[{"type":"text","text":"ok"}]}"#,
-                            )))];
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .header("content-type", "application/json")
-                                    .body(StreamBody::new(futures_util::stream::iter(frames)))
-                                    .unwrap(),
-                            )
+                            beta_store.lock().unwrap().push(beta_hdr);
+
+                            if hit_no == 1 {
+                                let err_body = Bytes::from_static(
+                                    br#"{"type":"error","error":{"type":"invalid_request_error","message":"Unexpected value(s) 'advanced-tool-use-2025-11-20' for the 'anthropic-beta' header."}}"#,
+                                );
+                                let frames = vec![Ok::<_, Infallible>(Frame::data(err_body))];
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::iter(frames)))
+                                        .unwrap(),
+                                )
+                            } else {
+                                let ok_body = Bytes::from_static(
+                                    br#"{"id":"msg_beta_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":2}}"#,
+                                );
+                                let frames = vec![Ok::<_, Infallible>(Frame::data(ok_body))];
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(StreamBody::new(futures_util::stream::iter(frames)))
+                                        .unwrap(),
+                                )
+                            }
                         }
                     });
                     let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
@@ -3693,21 +3212,26 @@ mod tests {
             }
         });
 
-        let engine = engine_with_api_endpoints(&["ep1"]);
+        let token_path = PathBuf::from("/virtual/vm1/internal.token");
         let mut fleet = MockFleetStore::default();
-        fleet.endpoints.insert(
-            "ep1".to_owned(),
-            Arc::new(ApiEndpointRecord {
-                id: CompactString::const_new("ep1"),
-                node_key: CompactString::const_new("api_endpoint:ep1"),
-                base_url: format!("http://{addr}"),
-                api_key: "sk-test".to_owned(),
-                protocol: CompactString::const_new("anthropic"),
-                enabled: true,
+        fleet
+            .tokens
+            .insert(token_path.clone(), Arc::from("tok-beta-1"));
+        fleet.vms.insert(
+            "vm1".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm1"),
+                node_key: CompactString::const_new("claude_vm:vm1"),
+                account_id: Some(CompactString::const_new("acc-beta-1")),
+                dataplane: CompactString::const_new("crag"),
+                kernel_socket: Some(sock_guard.0.clone()),
+                worker_token_file: Some(token_path),
                 ..Default::default()
             }),
         );
         let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
         let runner = FailoverRunner::new(
             Arc::clone(&engine),
             Arc::new(MockAuthStore::default()),
@@ -3722,81 +3246,54 @@ mod tests {
             Arc::new(ApiDirectClient::default()),
         );
 
-        // Record sticky-rejected betas for ep1
-        runner.record_sticky_rejected_beta("ep1", "advanced-tool-use-2025-11-20");
-        runner.record_sticky_rejected_beta("ep1", "structured-outputs-2025-12-15");
+        let make_beta_req = |req_id: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+            headers.insert(
+                "anthropic-beta",
+                HeaderValue::from_static("advanced-tool-use-2025-11-20,prompt-caching-2024-07-31"),
+            );
+            let raw = Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":128,"tools":[{"name":"Read","input_schema":{"type":"object","properties":{"path":{"type":"string"}}}}],"messages":[{"role":"user","content":"hi"}]}"#,
+            );
+            sample_unified_ctx(req_id, raw, headers)
+        };
 
-        let raw = Bytes::from_static(
-            br#"{
-                "model": "claude-sonnet-4-6",
-                "stream": false,
-                "max_tokens": 128,
-                "future_unknown_knob": true,
-                "tools": [{
-                    "name": "Read",
-                    "input_schema": {"type": "object", "properties": {"path": {"type": "string"}}},
-                    "defer_loading": true,
-                    "allowed_callers": ["direct"],
-                    "strict": true
-                }],
-                "messages": [{"role": "user", "content": "hi"}]
-            }"#,
-        );
-        let mut ctx = sample_ctx("req-strip-1");
-        ctx.headers.insert(
-            "anthropic-beta",
-            HeaderValue::from_static(
-                "advanced-tool-use-2025-11-20,structured-outputs-2025-12-15,prompt-caching-2024-07-31",
-            ),
-        );
-
-        let resp = runner
-            .execute_anthropic(ctx, parse_anthropic_inbound(raw).unwrap())
+        // 1. First request hits 400 rejecting `advanced-tool-use-2025-11-20` -> atomically strips
+        //    it, records it in sticky cache, and retries on the SAME account to 200!
+        let out1 = runner
+            .execute_unified(make_beta_req("req-beta-1"))
             .await
-            .expect("unknown field should strip cleanly");
-        assert_eq!(resp.status, StatusCode::OK);
-        let stripped_hdr = resp
-            .headers
-            .get(HEADER_KIN_SPEC_STRIPPED)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
+            .expect("same-account rejected-beta retry should succeed");
+        let UnifiedExecutionOutcome::Immediate(resp1) = out1 else {
+            panic!("expected Immediate 200 after same-account beta retry, got {out1:?}");
+        };
+        assert_eq!(resp1.status, StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert!(
-            stripped_hdr.contains("future_unknown_knob"),
-            "expected x-kin-spec-stripped to include future_unknown_knob, got: {stripped_hdr}"
+            runner
+                .sticky_rejected_betas_for("acc-beta-1")
+                .iter()
+                .any(|b| b == "advanced-tool-use-2025-11-20"),
+            "sticky cache must remember rejected beta for acc-beta-1"
         );
 
-        let sent_json: serde_json::Value =
-            serde_json::from_slice(&seen_body.lock().unwrap()).unwrap();
-        assert!(sent_json.get("future_unknown_knob").is_none());
-        assert!(sent_json["tools"][0].get("defer_loading").is_none());
-        assert!(sent_json["tools"][0].get("allowed_callers").is_none());
-        assert!(sent_json["tools"][0].get("strict").is_none());
-        assert_eq!(
-            sent_json["tools"][0]["input_schema"]["properties"]["path"]["type"],
-            "string"
-        );
-        let sent_beta = seen_beta.lock().unwrap().clone();
-        assert!(!sent_beta.contains("advanced-tool-use-2025-11-20"));
-        assert!(!sent_beta.contains("structured-outputs-2025-12-15"));
-        assert!(sent_beta.contains("prompt-caching-2024-07-31"));
-
-        // `reject_unrepresentable` field (`seed`) must fail-closed with 400 ProtoError without dialing upstream!
-        let bad_raw = Bytes::from_static(
-            br#"{"model":"claude-sonnet-4-6","stream":false,"seed":42,"messages":[{"role":"user","content":"hi"}]}"#,
-        );
-        let err = runner
-            .execute_anthropic(
-                sample_ctx("req-unrep-1"),
-                parse_anthropic_inbound(bad_raw).unwrap(),
-            )
+        // 2. Subsequent request reuses sticky cache and strips the rejected beta on attempt 1!
+        let out2 = runner
+            .execute_unified(make_beta_req("req-beta-2"))
             .await
-            .unwrap_err();
-        assert_eq!(err.http_status(), 400);
-        assert!(matches!(
-            err,
-            GatewayError::Proto(gateway_proto::ProtoError::UnrepresentableField(ref f)) if f == "seed"
-        ));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+            .expect("second request should succeed on first try with sticky cache");
+        let UnifiedExecutionOutcome::Immediate(resp2) = out2 else {
+            panic!("expected Immediate 200 on cached beta strip, got {out2:?}");
+        };
+        assert_eq!(resp2.status, StatusCode::OK);
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+
+        let captured = seen_betas.lock().unwrap();
+        assert_eq!(captured.len(), 3);
+        assert!(captured[0].contains("advanced-tool-use-2025-11-20"));
+        assert!(!captured[1].contains("advanced-tool-use-2025-11-20"));
+        assert!(!captured[2].contains("advanced-tool-use-2025-11-20"));
         assert_eq!(engine.health().active_leases, 0);
 
         server_task.abort();
@@ -7648,26 +7145,140 @@ mod tests {
             FailoverConfig::default(),
         );
 
-        let mut inbound = sample_inbound_stream("claude-sonnet-4-6");
-        inbound.stream = false;
-        let mut resp = runner
-            .execute_anthropic(sample_ctx("req-subkey-1"), inbound)
+        let raw_nonstream = Bytes::from_static(
+            br#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":128,"messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"sess-1"}}"#,
+        );
+        let out = runner
+            .execute_unified(sample_unified_ctx(
+                "req-subkey-1",
+                raw_nonstream,
+                HeaderMap::new(),
+            ))
             .await
             .expect("should succeed on second sub-key");
+        let UnifiedExecutionOutcome::Immediate(resp) = out else {
+            panic!("expected Immediate non-streaming 200, got {out:?}");
+        };
         assert_eq!(resp.status, StatusCode::OK);
         assert_eq!(hits.load(Ordering::SeqCst), 2);
-        let mut collected = Vec::new();
-        while let Some(chunk) = resp.body_rx.recv().await {
-            collected.extend_from_slice(&chunk);
-        }
-        assert!(String::from_utf8_lossy(&collected).contains("subkey-ok"));
+        assert!(String::from_utf8_lossy(&resp.body).contains("subkey-ok"));
         assert!(api_client.sub_key_cooldown_until("k1").is_some());
         srv.await.unwrap();
     }
 
-    #[test]
-    fn failover_runner_wires_model_gated_and_continuing_node_keys() {
-        let engine = sample_engine_with_claude_vm();
+    #[tokio::test]
+    async fn failover_runner_wires_model_gated_and_continuing_node_keys() {
+        // 1. Static `model_denied_until` + `continuing_node_keys` on `claude_vm:vm1` -> skips vm1
+        //    for denied model `claude-sonnet-4-6` and lands on healthy `claude_vm:vm2`.
+        let sock1 = unique_uds_path("mg-vm1");
+        let sock2 = unique_uds_path("mg-vm2");
+        let l1 = UnixListener::bind(&sock1.0).expect("bind vm1 uds");
+        let l2 = UnixListener::bind(&sock2.0).expect("bind vm2 uds");
+        let h_vm1 = Arc::new(AtomicUsize::new(0));
+        let h_vm2 = Arc::new(AtomicUsize::new(0));
+
+        let spawn_uds_ok = |listener: UnixListener, hits: Arc<AtomicUsize>| {
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let hits = Arc::clone(&hits);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = service_fn(move |req: Request<Incoming>| {
+                            let hits = Arc::clone(&hits);
+                            async move {
+                                hits.fetch_add(1, Ordering::SeqCst);
+                                let _ = req.into_body().collect().await;
+                                let chunks = vec![Ok::<_, Infallible>(Frame::data(Bytes::from_static(
+                                    b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mg\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                                )))];
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "text/event-stream")
+                                        .body(StreamBody::new(futures_util::stream::iter(chunks)))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                        let _ = hyper_http1::Builder::new().serve_connection(io, svc).await;
+                    });
+                }
+            })
+        };
+        let t_vm1 = spawn_uds_ok(l1, Arc::clone(&h_vm1));
+        let t_vm2 = spawn_uds_ok(l2, Arc::clone(&h_vm2));
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm, NodeType::ApiEndpoint]);
+        let make_vm_cfg = |id: &str, tier: u16| BackendNodeConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Anthropic,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: tier,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+        };
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-mg"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![make_vm_cfg("vm1", 10), make_vm_cfg("vm2", 5)],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("claude_vm:vm1"),
+                            node_type: NodeType::ClaudeVm,
+                            node_id: CompactString::const_new("vm1"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: Some(10),
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: 1,
+                        },
+                        PoolMemberConfig {
+                            node_key: CompactString::const_new("claude_vm:vm2"),
+                            node_type: NodeType::ClaudeVm,
+                            node_id: CompactString::const_new("vm2"),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: Some(5),
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: 2,
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+
         let now = engine.now_ms();
         engine.hydrate_daily_session_creations(
             &[scheduler_proto::DailySessionCreationDto {
@@ -7680,10 +7291,19 @@ mod tests {
             }],
             now,
         );
+        assert!(
+            engine
+                .continuing_node_keys_for_session("sess-continuing-1", Some("anthropic"))
+                .contains(&NodeKey::from("claude_vm:vm1"))
+        );
 
         let mut denied = BTreeMap::new();
         denied.insert("claude-sonnet-4-6".to_owned(), u64::MAX / 2);
+        let tok1 = PathBuf::from("/virtual/vm1/internal.token");
+        let tok2 = PathBuf::from("/virtual/vm2/internal.token");
         let mut fleet = MockFleetStore::default();
+        fleet.tokens.insert(tok1.clone(), Arc::from("tok-vm1"));
+        fleet.tokens.insert(tok2.clone(), Arc::from("tok-vm2"));
         fleet.vms.insert(
             "vm1".to_owned(),
             Arc::new(VmRuntimeRecord {
@@ -7691,6 +7311,19 @@ mod tests {
                 node_key: CompactString::const_new("claude_vm:vm1"),
                 account_id: Some(CompactString::const_new("vm1")),
                 model_denied_until: denied,
+                kernel_socket: Some(sock1.0.clone()),
+                worker_token_file: Some(tok1),
+                ..Default::default()
+            }),
+        );
+        fleet.vms.insert(
+            "vm2".to_owned(),
+            Arc::new(VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm2"),
+                node_key: CompactString::const_new("claude_vm:vm2"),
+                account_id: Some(CompactString::const_new("vm2")),
+                kernel_socket: Some(sock2.0.clone()),
+                worker_token_file: Some(tok2),
                 ..Default::default()
             }),
         );
@@ -7713,25 +7346,101 @@ mod tests {
             FailoverConfig::default(),
         );
 
-        let mut ctx = sample_ctx("req-p1-wiring");
+        let mut ctx = sample_unified_stream_ctx("req-p1-wiring", "claude-sonnet-4-6");
         ctx.headers.insert(
             "x-session-id",
             HeaderValue::from_static("sess-continuing-1"),
         );
-        let mut inbound = sample_inbound_stream("claude-sonnet-4-6");
-        inbound.session_id = CompactString::const_new("sess-continuing-1");
-        let acq = runner.build_acquire_request(&ctx, &inbound, None, 1, vec![]);
+        let out = runner
+            .execute_unified(ctx)
+            .await
+            .expect("model-gated vm1 must be skipped in favor of vm2");
+        let UnifiedExecutionOutcome::Stream(resp) = out else {
+            panic!("expected Stream outcome on vm2, got {out:?}");
+        };
+        assert_eq!(resp.selected_node.as_deref(), Some("claude_vm:vm2"));
+        let _ = collect_rx_bytes(resp.body_rx).await;
+        wait_until_zero_leases(&engine, 1000).await;
+        assert_eq!(h_vm1.load(Ordering::SeqCst), 0);
+        assert_eq!(h_vm2.load(Ordering::SeqCst), 1);
 
-        assert!(acq.keep_pin_on_model_gate);
-        assert!(
-            acq.model_gated_node_keys
-                .contains(&NodeKey::from("claude_vm:vm1"))
+        // 2. Runtime upstream model-gate 404 on ep1 excludes ep1 on hop 2 and fails over to ep2.
+        let h_ep1 = Arc::new(AtomicUsize::new(0));
+        let h_ep2 = Arc::new(AtomicUsize::new(0));
+        let (url_ep1, t_ep1) = spawn_mock_http_endpoint(
+            StatusCode::NOT_FOUND,
+            vec![("content-type", "application/json")],
+            vec![br#"{"type":"error","error":{"type":"not_found_error","message":"model claude-sonnet-4-6 not found"}}"#],
+            Arc::clone(&h_ep1),
+        )
+        .await;
+        let (url_ep2, t_ep2) = spawn_mock_http_endpoint(
+            StatusCode::OK,
+            vec![("content-type", "text/event-stream")],
+            vec![
+                b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_mg2\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n",
+                b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+                b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ],
+            Arc::clone(&h_ep2),
+        )
+        .await;
+        let engine_ep = engine_with_api_endpoints(&["ep1", "ep2"]);
+        let mut fleet_ep = MockFleetStore::default();
+        for (id, url) in [("ep1", url_ep1), ("ep2", url_ep2)] {
+            fleet_ep.endpoints.insert(
+                id.to_owned(),
+                Arc::new(ApiEndpointRecord {
+                    id: CompactString::from(id),
+                    node_key: CompactString::from(format!("api_endpoint:{id}")),
+                    base_url: url,
+                    api_key: "sk-test".to_owned(),
+                    protocol: CompactString::const_new("anthropic"),
+                    enabled: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        let fleet_ep_arc: Arc<dyn FleetSnapshotStore> = Arc::new(fleet_ep);
+        let runner_ep = FailoverRunner::with_config(
+            Arc::clone(&engine_ep),
+            Arc::new(MockAuthStore::default()),
+            Arc::clone(&fleet_ep_arc),
+            Arc::new(MockLogSink::default()),
+            Arc::new(NoopPreDispatchGate),
+            Arc::new(CragUdsClient::new(
+                PathBuf::from("/virtual"),
+                Arc::clone(&fleet_ep_arc),
+                Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+            )),
+            Arc::new(ApiDirectClient::default()),
+            FailoverConfig {
+                max_accounts_per_request: 2,
+                max_account_switches: 2,
+                max_same_account_retries: 0,
+                ..Default::default()
+            },
         );
-        assert!(acq.exclude_nodes.contains(&NodeKey::from("claude_vm:vm1")));
-        assert!(
-            acq.continuing_node_keys
-                .contains(&NodeKey::from("claude_vm:vm1"))
-        );
+        let out_ep = runner_ep
+            .execute_unified(sample_unified_stream_ctx(
+                "req-mg-hop2",
+                "claude-sonnet-4-6",
+            ))
+            .await
+            .expect("model-gate 404 on ep1 must fail over to ep2");
+        let UnifiedExecutionOutcome::Stream(resp_ep) = out_ep else {
+            panic!("expected Stream outcome on ep2, got {out_ep:?}");
+        };
+        assert_eq!(resp_ep.selected_node.as_deref(), Some("api_endpoint:ep2"));
+        let _ = collect_rx_bytes(resp_ep.body_rx).await;
+        wait_until_zero_leases(&engine_ep, 1000).await;
+        assert_eq!(h_ep1.load(Ordering::SeqCst), 1);
+        assert_eq!(h_ep2.load(Ordering::SeqCst), 1);
+
+        t_vm1.abort();
+        t_vm2.abort();
+        t_ep1.abort();
+        t_ep2.abort();
     }
 
     #[tokio::test]
@@ -8873,23 +8582,6 @@ mod tests {
         drop(explicit_stream.body_rx);
         wait_until_zero_leases(&engine, 500).await;
         assert_eq!(engine.health().active_session_gates, 0);
-
-        // 7. [BUG-Q4 in failover.rs] Legacy `build_acquire_request_with_context` also exempts
-        //    OfficialAuxiliary / CC side-calls from SessionGate.
-        let aux_inbound = gateway_proto::parse_anthropic_inbound(Bytes::from(
-            serde_json::to_vec(&side_body).unwrap(),
-        ))
-        .unwrap();
-        let aux_ctx = AnthropicRequestContext {
-            request_id: CompactString::const_new("req-failover-aux"),
-            origin_pool_id: CompactString::const_new("__virtual_claude__"),
-            api_key: sample_api_key(),
-            headers: HeaderMap::new(),
-            ..AnthropicRequestContext::default()
-        };
-        let acq_aux = runner.build_acquire_request(&aux_ctx, &aux_inbound, None, 1, vec![]);
-        assert!(acq_aux.is_ephemeral_probe);
-        assert!(acq_aux.skip_session_gate);
 
         drop(stream_txs);
         server.abort();

@@ -39,7 +39,7 @@ use crate::error::{GatewayError, UpstreamStreamError};
 use crate::failover::{
     FailoverConfig, FailoverRunner, GatewayStreamResponse, acquired_with_session_pin,
     build_session_home_slot_busy_payload, emit_sideband_observability,
-    extract_rejected_betas_from_error_body, is_zero_execution_slot_busy,
+    extract_rejected_betas_from_error_body, fable_cooldown_scope, is_zero_execution_slot_busy,
 };
 use crate::lease_guard::LeaseGuard;
 use crate::log_fields::{
@@ -2297,17 +2297,6 @@ fn push_matching_endpoint_node_keys(
     }
 }
 
-/// Build `ApiKeyScope::allowed_node_keys` for unbound legacy-scope keys, preserving Fail-Closed
-/// `NO_ELIGIBLE_NODE_SENTINEL` whenever a `resource`-tier or `category = "api"` key resolves
-/// to zero authorized nodes (matching `SchedulerRuntime.#computeAllowedNodeKeys`).
-pub(crate) fn resolve_legacy_allowed_node_keys(
-    api_key: &ApiKeyAuthRecord,
-    model_family: ModelFamily,
-    fleet_store: &dyn FleetSnapshotStore,
-) -> Vec<NodeKey> {
-    resolve_legacy_allowed_node_keys_for_request(api_key, model_family, None, None, fleet_store)
-}
-
 /// Request-aware `resolve_legacy_allowed_node_keys` filtering `api_endpoints` by upstream
 /// protocol (`model_family` / `inbound_proto`) and `model_aliases`/`model_map`/`prefix`.
 pub(crate) fn resolve_legacy_allowed_node_keys_for_request(
@@ -2940,12 +2929,13 @@ impl PendingAttemptFailure {
         if is_account_side_failure_class(error_class) && !is_explicit_policy_refusal(&canonical) {
             canonical.retryable = true;
         }
+        let cooldown_scope = fable_cooldown_scope(canonical.code.as_str());
         Self {
             canonical,
             error_class,
             retry_after_sec: None,
             quota_headers,
-            cooldown_scope: None,
+            cooldown_scope,
             retry_same_account,
             wording_only_ban,
             upstream_reason,
@@ -3874,6 +3864,7 @@ fn pending_from_pre_commit_sse_error(
             CompactString::const_new("auth_dead")
         }
     });
+    let cooldown_scope = fable_cooldown_scope(sse_err.error_type.as_str());
     PendingAttemptFailure {
         canonical: CanonicalStreamError {
             code: if sse_err.error_type.is_empty() {
@@ -3893,7 +3884,7 @@ fn pending_from_pre_commit_sse_error(
         error_class: sse_err.error_class,
         retry_after_sec: None,
         quota_headers,
-        cooldown_scope: None,
+        cooldown_scope,
         retry_same_account: matches!(
             sse_err.error_class,
             ErrorClass::Overloaded529 | ErrorClass::Server5xx | ErrorClass::Timeout
@@ -10716,7 +10707,8 @@ impl FailoverRunner {
                         error_class: failure_error_class,
                         retry_after_sec: class.retry_after_sec,
                         quota_headers: non_2xx_quota_headers,
-                        cooldown_scope: gap_cooldown_scope,
+                        cooldown_scope: gap_cooldown_scope
+                            .or_else(|| fable_cooldown_scope(class.reason.as_str())),
                         retry_same_account: class.retry_same_account,
                         wording_only_ban: class.wording_only_ban,
                         upstream_reason: class.upstream_reason.clone(),
@@ -18185,43 +18177,6 @@ mod tests {
         );
         assert_eq!(pg_zero.as_deref(), Some("zero"));
         assert!(!pt_g_zero, "ZeroInject pool mode must disable passthrough");
-
-        // 5. `failover::resolve_crag_prompt_spec_for_dispatch` respects Config 1 vs Config 2 sections.
-        let spec = gateway_proto::spec::ClaudeCodeSpec::embedded();
-        let ctx_c1 = crate::failover::AnthropicRequestContext {
-            slot_persona_preset: Some(CompactString::const_new("official")),
-            ..Default::default()
-        };
-        let (fixed_c1, spec_c1) = crate::failover::resolve_crag_prompt_spec_for_dispatch(
-            &ctx_c1,
-            "vm-1",
-            &json!({}),
-            &spec,
-        );
-        assert!(fixed_c1);
-        assert_eq!(spec_c1.mode, crate::crag_uds::CragPromptSpecMode::Official);
-        assert!(spec_c1.sections.core_prompt);
-        assert!(spec_c1.sections.behavior_guidance);
-        assert!(spec_c1.sections.environment.enabled);
-
-        let ctx_c2 = crate::failover::AnthropicRequestContext {
-            slot_persona_preset: Some(CompactString::const_new("official_full")),
-            ..Default::default()
-        };
-        let (fixed_c2, spec_c2) = crate::failover::resolve_crag_prompt_spec_for_dispatch(
-            &ctx_c2,
-            "vm-2",
-            &json!({}),
-            &spec,
-        );
-        assert!(fixed_c2);
-        assert_eq!(
-            spec_c2.mode,
-            crate::crag_uds::CragPromptSpecMode::OfficialFull
-        );
-        assert!(spec_c2.sections.core_prompt);
-        assert!(spec_c2.sections.behavior_guidance);
-        assert!(spec_c2.sections.environment.enabled);
     }
 
     #[tokio::test]
