@@ -365,7 +365,7 @@ impl<'de> Visitor<'de> for ResponsesMapFactsSeed<'_> {
                         }
                     }
                 }
-                "conversation" => {
+                "conversation" | "thread" => {
                     let v = map.next_value::<Value>()?;
                     if self.facts.session_key.is_none() {
                         if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1216,18 +1216,20 @@ fn parse_responses_full(
                 })
         })
         .or_else(|| {
-            obj.get("conversation").and_then(|c| {
-                c.as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        c.get("id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    })
+            ["conversation", "thread"].iter().find_map(|k| {
+                obj.get(*k).and_then(|c| {
+                    c.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            c.get("id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                })
             })
         });
 
@@ -6026,6 +6028,64 @@ mod tests {
         assert!(
             !facts_empty.has_tools,
             "empty additional_tools.tools must not mark has_tools=true"
+        );
+    }
+
+    #[test]
+    fn responses_parser_extracts_session_key_fallback_from_codex_thread_field() {
+        let headers = HeaderMap::new();
+        let raw_obj = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "thread": {
+                "id": "thr_verify_1_5_085",
+                "source": "codex"
+            },
+            "client_metadata": {
+                "cli_version": "0.173.0"
+            },
+            "input": [
+                {"role": "user", "content": "hello"}
+            ]
+        }))
+        .unwrap();
+
+        let facts = OpenAiResponsesWireParser
+            .extract_facts(&raw_obj, &headers)
+            .unwrap();
+        assert_eq!(facts.session_key.as_deref(), Some("thr_verify_1_5_085"));
+
+        let parsed = OpenAiResponsesWireParser.parse(&raw_obj, &headers).unwrap();
+        assert_eq!(
+            parsed.facts.session_key.as_deref(),
+            Some("thr_verify_1_5_085")
+        );
+
+        // Plain string `"thread"` also resolves, while `"conversation"` still takes precedence.
+        let raw_str = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "thread": " thr_plain_085 ",
+            "input": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let parsed_str = OpenAiResponsesWireParser.parse(&raw_str, &headers).unwrap();
+        assert_eq!(
+            parsed_str.facts.session_key.as_deref(),
+            Some("thr_plain_085")
+        );
+
+        let raw_both = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "conversation": {"id": "conv_primary"},
+            "thread": {"id": "thr_secondary", "source": "codex"},
+            "input": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        let parsed_both = OpenAiResponsesWireParser
+            .parse(&raw_both, &headers)
+            .unwrap();
+        assert_eq!(
+            parsed_both.facts.session_key.as_deref(),
+            Some("conv_primary")
         );
     }
 }
