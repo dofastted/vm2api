@@ -802,9 +802,15 @@ fn three_pool_two_state_and_strategy_contract_serde() {
         r#""unavailable""#
     );
 
-    // RestrictReason exact snake_case wire names (including rate_limited_429)
+    // RestrictReason exact snake_case wire names (including rate_limited_429 and the
+    // saturation-split codes; concurrency_full keeps the #4167 panel-side string so
+    // both sides agree on one wire name)
     for (variant, wire) in [
         (RestrictReason::SeatsFull, r#""seats_full""#),
+        (RestrictReason::ConcurrencyFull, r#""concurrency_full""#),
+        (RestrictReason::SessionsFull, r#""sessions_full""#),
+        (RestrictReason::RpmFull, r#""rpm_full""#),
+        (RestrictReason::KernelBusy, r#""kernel_busy""#),
         (RestrictReason::RateLimited429, r#""rate_limited_429""#),
         (RestrictReason::QuotaGateReached, r#""quota_gate_reached""#),
         (

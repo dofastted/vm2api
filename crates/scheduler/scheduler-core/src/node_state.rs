@@ -11,7 +11,8 @@ use compact_str::CompactString;
 use parking_lot::Mutex;
 use scheduler_proto::{
     ActiveHoursWindow, BackendNodeConfig, LeaseId, ModelGroupQuotaTelemetry, NodeCapacityConfig,
-    NodeQuotaOverride, NodeTelemetryUpdate, ScopedSessionKey, TelemetrySource, TransientBanCause,
+    NodeQuotaOverride, NodeTelemetryUpdate, RestrictReason, ScopedSessionKey, TelemetrySource,
+    TransientBanCause,
 };
 use smallvec::SmallVec;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -1398,6 +1399,36 @@ impl NodeMetricsSnapshot {
             && (self.max_rpm == 0 || self.recent_rpm < self.max_rpm)
     }
 
+    /// Per-condition saturation breakdown of `!has_free_slot()`: reports the exact
+    /// cause(s) so the panel can say WHY a node is saturated. Mirrors the five
+    /// conjuncts of `has_free_slot()` one by one; a zero/unlimited cap means the
+    /// condition cannot saturate and is skipped. `max_concurrency == 0` means
+    /// "unconfigured" and saturates like `has_free_slot()` does (mirrored here)
+    /// because the node is not dispatchable in that state.
+    ///
+    /// One condition can hide another (e.g. `kernel_busy` with a full seat book):
+    /// all matching conditions are reported, same as the classifier would have
+    /// collapsed them into the single legacy `SeatsFull`.
+    pub fn saturation_reasons(&self, out: &mut SmallVec<[RestrictReason; 4]>) {
+        if self.kernel_busy {
+            out.push(RestrictReason::KernelBusy);
+        }
+        if self.max_concurrency == 0 || self.in_flight >= self.max_concurrency {
+            out.push(RestrictReason::ConcurrencyFull);
+        }
+        if self.max_sessions > 0 && self.active_sessions >= self.max_sessions {
+            out.push(RestrictReason::SessionsFull);
+        }
+        if self.max_primary_sessions > 0
+            && self.active_primary_sessions >= self.max_primary_sessions
+        {
+            out.push(RestrictReason::SeatsFull);
+        }
+        if self.max_rpm > 0 && self.recent_rpm >= self.max_rpm {
+            out.push(RestrictReason::RpmFull);
+        }
+    }
+
     /// True when the node has both a free in-flight concurrency slot AND an unoccupied execution seat
     /// (neither in-flight nor held by an idle sticky session).
     #[inline]
@@ -1520,4 +1551,211 @@ fn is_quota_park_reason(reason: Option<&str>) -> bool {
         || lower.contains("5h")
         || lower.contains("7d")
         || lower.contains("limit")
+}
+
+#[cfg(test)]
+mod saturation_split_tests {
+    use super::*;
+    use scheduler_proto::RestrictReason;
+
+    #[derive(Default)]
+    struct MetricsSpec {
+        kernel_busy: bool,
+        in_flight: u32,
+        max_concurrency: u32,
+        active_sessions: u32,
+        max_sessions: u32,
+        active_primary: u32,
+        max_primary: u32,
+        recent_rpm: u32,
+        max_rpm: u32,
+    }
+
+    impl MetricsSpec {
+        fn build(&self) -> NodeMetricsSnapshot {
+            NodeMetricsSnapshot {
+                in_flight: self.in_flight,
+                max_concurrency: self.max_concurrency,
+                active_sessions: self.active_sessions,
+                occupied_seats: self.active_sessions,
+                oldest_idle_held_ms: 0,
+                max_sessions: self.max_sessions,
+                active_primary_sessions: self.active_primary,
+                max_primary_sessions: self.max_primary,
+                recent_rpm: self.recent_rpm,
+                max_rpm: self.max_rpm,
+                quota_util_5h_pct: 0.0,
+                quota_util_7d_pct: 0.0,
+                soonest_reset_at_ms: None,
+                sink_seq: 0,
+                kernel_busy: self.kernel_busy,
+            }
+        }
+    }
+
+    fn reasons(m: &NodeMetricsSnapshot) -> Vec<RestrictReason> {
+        let mut out = SmallVec::new();
+        m.saturation_reasons(&mut out);
+        out.into_vec()
+    }
+
+    /// Free node: no saturation reasons at all (and `has_free_slot()` true).
+    #[test]
+    fn free_node_reports_nothing() {
+        let m = MetricsSpec {
+            max_concurrency: 8,
+            max_sessions: 2,
+            max_primary: 2,
+            ..Default::default()
+        }
+        .build();
+        assert!(m.has_free_slot());
+        assert!(reasons(&m).is_empty());
+    }
+
+    /// The vm-24 panel case: concurrency saturated while the seat book is nearly empty.
+    /// The split names `ConcurrencyFull` instead of the legacy misleading `SeatsFull`.
+    #[test]
+    fn concurrency_only_names_concurrency_full() {
+        let m = MetricsSpec {
+            in_flight: 8,
+            max_concurrency: 8,
+            active_sessions: 3,
+            max_sessions: 20,
+            active_primary: 2,
+            max_primary: 20,
+            recent_rpm: 11,
+            max_rpm: 80,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::ConcurrencyFull]);
+    }
+
+    /// Seat book full (active_primary_sessions at max_primary_sessions): the one
+    /// condition that legitimately reports `SeatsFull`.
+    #[test]
+    fn primary_sessions_full_names_seats_full() {
+        let m = MetricsSpec {
+            in_flight: 1,
+            max_concurrency: 8,
+            active_sessions: 4,
+            max_sessions: 20,
+            active_primary: 20,
+            max_primary: 20,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::SeatsFull]);
+    }
+
+    /// Session window full (active_sessions at max_sessions): `SessionsFull`.
+    #[test]
+    fn sessions_full_names_sessions_full() {
+        let m = MetricsSpec {
+            in_flight: 1,
+            max_concurrency: 8,
+            active_sessions: 2,
+            max_sessions: 2,
+            active_primary: 1,
+            max_primary: 20,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::SessionsFull]);
+    }
+
+    /// RPM cap reached: `RpmFull`.
+    #[test]
+    fn rpm_cap_names_rpm_full() {
+        let m = MetricsSpec {
+            in_flight: 1,
+            max_concurrency: 8,
+            active_sessions: 1,
+            max_sessions: 2,
+            active_primary: 1,
+            max_primary: 2,
+            recent_rpm: 80,
+            max_rpm: 80,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::RpmFull]);
+    }
+
+    /// Wrap kernel self-reported busy: `KernelBusy` even with all books empty.
+    #[test]
+    fn kernel_busy_names_kernel_busy() {
+        let m = MetricsSpec {
+            kernel_busy: true,
+            max_concurrency: 8,
+            max_sessions: 2,
+            max_primary: 2,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::KernelBusy]);
+    }
+
+    /// `max_concurrency == 0` (unconfigured) is not free, mirroring `has_free_slot()`.
+    #[test]
+    fn zero_concurrency_cap_saturates_like_has_free_slot() {
+        let m = MetricsSpec {
+            max_sessions: 2,
+            max_primary: 2,
+            ..Default::default()
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(reasons(&m), vec![RestrictReason::ConcurrencyFull]);
+    }
+
+    /// Multiple conditions at once: all are reported, in declaration order, so a
+    /// kernel_busy node with a full seat book shows both causes.
+    #[test]
+    fn multiple_conditions_all_reported() {
+        let m = MetricsSpec {
+            kernel_busy: true,
+            in_flight: 8,
+            max_concurrency: 8,
+            active_sessions: 20,
+            max_sessions: 20,
+            active_primary: 20,
+            max_primary: 20,
+            recent_rpm: 80,
+            max_rpm: 80,
+        }
+        .build();
+        assert!(!m.has_free_slot());
+        assert_eq!(
+            reasons(&m),
+            vec![
+                RestrictReason::KernelBusy,
+                RestrictReason::ConcurrencyFull,
+                RestrictReason::SessionsFull,
+                RestrictReason::SeatsFull,
+                RestrictReason::RpmFull,
+            ]
+        );
+    }
+
+    /// Zero caps are skipped: unlimited sessions/primary/RPM never report as saturated.
+    #[test]
+    fn unlimited_caps_are_skipped() {
+        let m = MetricsSpec {
+            max_concurrency: 8,
+            active_sessions: 999,
+            active_primary: 999,
+            recent_rpm: 999,
+            ..Default::default()
+        }
+        .build();
+        assert!(m.has_free_slot());
+        assert!(reasons(&m).is_empty());
+    }
 }

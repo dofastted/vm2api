@@ -3441,7 +3441,12 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
         PoolAvailabilityState::Available
     );
     assert!(vm1_rank.restricted);
-    assert_eq!(vm1_rank.restrict_reasons, vec![RestrictReason::SeatsFull]);
+    // vm1 has 1 in-flight against max_concurrency=1 while its session book is 1/2:
+    // the saturation split names the real cause instead of the legacy collapsed seats_full.
+    assert_eq!(
+        vm1_rank.restrict_reasons,
+        vec![RestrictReason::ConcurrencyFull]
+    );
     assert_eq!(vm1_rank.rank, Some(0));
     assert_eq!(vm1_rank.exclude_reason, None);
 

@@ -1044,6 +1044,10 @@ static RESTRICTED_SLOT: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| 
         ),
         (re(r"^node_offline$"), "节点离线"),
         (re(r"^kernel_faulted$"), "内核故障"),
+        // Scheduler saturation split: each `!has_free_slot()` conjunct reports its own
+        // code; name them here so the panel says why instead of a generic restriction.
+        (re(r"^kernel_busy$"), "内核会话槽已满"),
+        (re(r"^rpm_full$"), "每分钟请求数已满"),
         (re(r"^license_crag_host_over_quota$"), "宿主订阅满额"),
         (re(r"^worker_unhealthy$"), "槽服务异常"),
         (re(r"^maintenance$"), "维护中"),
@@ -1146,6 +1150,9 @@ pub fn map_restrict_reason_code(raw: Option<&Value>, scope: Option<&str>) -> Opt
         code.as_str(),
         "seats_full"
             | "concurrency_full"
+            | "sessions_full"
+            | "rpm_full"
+            | "kernel_busy"
             | "rate_limited_429"
             | "quota_gate_reached"
             | "new_sessions_blocked"

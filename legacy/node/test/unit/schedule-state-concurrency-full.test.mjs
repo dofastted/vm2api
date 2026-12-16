@@ -27,7 +27,9 @@ test('concurrency_full has its own panel text and is not a seat-book state', () 
 
 test('seats_full still maps to itself and stays a new-session restriction', () => {
   assert.equal(mapRestrictReasonCode('seats_full'), 'seats_full')
-  assert.equal(mapRestrictReasonCode('sessions_full'), 'seats_full')
+  // Saturation split: sessions_full is its own code (对话窗口满), no longer folded
+  // into seats_full — the two name different books.
+  assert.equal(mapRestrictReasonCode('sessions_full'), 'sessions_full')
   const state = resolveSlotState({
     vm: { schedulable: true, status: 'running' },
     seats: { used: 4, max: 4 },

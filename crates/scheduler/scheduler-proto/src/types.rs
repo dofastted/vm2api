@@ -185,7 +185,24 @@ pub enum PoolAvailabilityState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RestrictReason {
+    /// The sticky seat book is full (`occupied_seats >= max_sessions`, cap > 0).
+    /// Kept distinct from the other saturation causes so the panel can say WHY a
+    /// node is saturated instead of one `seats_full` for five different conditions.
     SeatsFull,
+    /// In-flight requests reached the enforced concurrency cap (capacity, not seats).
+    #[serde(rename = "concurrency_full")]
+    ConcurrencyFull,
+    /// Active sessions reached the per-node session cap (cap > 0).
+    #[serde(rename = "sessions_full")]
+    SessionsFull,
+    /// RPM reached the per-node rate cap (cap > 0). Request-level: saturations of
+    /// any kind block new work, so this is reported alongside the seat book.
+    #[serde(rename = "rpm_full")]
+    RpmFull,
+    /// The wrap kernel reports `ready_slots == 0` (all session slots busy). Unlike
+    /// the bookkeeping conditions this is kernel self-reported, not a count.
+    #[serde(rename = "kernel_busy")]
+    KernelBusy,
     #[serde(rename = "rate_limited_429", alias = "rate_limited429")]
     RateLimited429,
     QuotaGateReached,
@@ -197,6 +214,10 @@ impl RestrictReason {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::SeatsFull => "seats_full",
+            Self::ConcurrencyFull => "concurrency_full",
+            Self::SessionsFull => "sessions_full",
+            Self::RpmFull => "rpm_full",
+            Self::KernelBusy => "kernel_busy",
             Self::RateLimited429 => "rate_limited_429",
             Self::QuotaGateReached => "quota_gate_reached",
             Self::NewSessionsBlocked => "new_sessions_blocked",

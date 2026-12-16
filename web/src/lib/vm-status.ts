@@ -36,6 +36,9 @@ export function mainPoolOf(vm: Vm): MainPoolKind {
 export const RESTRICT_REASON_LABELS: Readonly<Record<string, string>> = {
   seats_full: '会话占位已满',
   concurrency_full: '同时请求数已满',
+  sessions_full: '对话窗口满',
+  rpm_full: '每分钟请求数已满',
+  kernel_busy: '内核会话槽已满',
   rate_limited_429: '429 限流',
   quota_gate_reached: '额度触线',
   new_sessions_blocked: '只接老会话，不开新会话',
@@ -813,6 +816,29 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
       return {
         key: 'concurrency',
         text: restrictionLabel(vm, '同时请求数已满'),
+        cls: 'caution',
+      }
+    }
+    // 饱和拆分后的单因码：内核自报会话槽全忙 / RPM 触顶 / 对话窗口满。
+    // 各自如实显示，不再落进「额度限制」兜底。
+    if (reasons.includes('kernel_busy')) {
+      return {
+        key: 'kernel_busy',
+        text: restrictionLabel(vm, '内核会话槽已满'),
+        cls: 'caution',
+      }
+    }
+    if (reasons.includes('rpm_full')) {
+      return {
+        key: 'rpm',
+        text: restrictionLabel(vm, '每分钟请求数已满'),
+        cls: 'caution',
+      }
+    }
+    if (reasons.includes('sessions_full')) {
+      return {
+        key: 'sessions',
+        text: restrictionLabel(vm, '对话窗口满'),
         cls: 'caution',
       }
     }

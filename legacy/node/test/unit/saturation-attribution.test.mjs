@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { attributeGeminiSaturation, attributeSaturation } from '../../src/lib/pool/saturation.mjs'
-import { projectTwoStateStatus } from '../../src/lib/pool/schedule-state.mjs'
+import { mapRestrictReasonCode, projectTwoStateStatus } from '../../src/lib/pool/schedule-state.mjs'
 
 const node = (overrides = {}) => ({
   active_sessions: 1,
@@ -75,4 +75,25 @@ test('projectTwoStateStatus keeps a local seat-book restriction', () => {
     liveNode: { availability_state: 'available', restricted: false, restrict_reasons: [], ...node({ active_sessions: 8 }) },
   })
   assert.deepEqual(state.restrict_reasons, ['seats_full'])
+})
+
+test('attributeSaturation never rewrites a split snapshot (post-split kernel codes)', () => {
+  // 调度器饱和拆分后内核已逐条报因；此时同报的 seats_full 是真实席位簿满，
+  // 不许再被改写成 concurrency_full（否则出现两条 concurrency_full）。
+  const split = ['concurrency_full', 'seats_full']
+  assert.deepEqual(attributeSaturation(split, node()), ['concurrency_full', 'seats_full'])
+  assert.deepEqual(attributeSaturation(['kernel_busy'], node()), ['kernel_busy'])
+  assert.deepEqual(attributeSaturation(['rpm_full', 'seats_full'], node()), ['rpm_full', 'seats_full'])
+  assert.deepEqual(attributeSaturation(['sessions_full', 'seats_full'], node()), [
+    'sessions_full',
+    'seats_full',
+  ])
+})
+
+test('mapRestrictReasonCode passes split codes through untouched', () => {
+  // 直接调映射函数验证新码不被折叠
+  assert.equal(mapRestrictReasonCode('kernel_busy'), 'kernel_busy')
+  assert.equal(mapRestrictReasonCode('rpm_full'), 'rpm_full')
+  assert.equal(mapRestrictReasonCode('sessions_full'), 'sessions_full', 'split code keeps its own identity')
+  assert.equal(mapRestrictReasonCode('concurrency_full'), 'concurrency_full')
 })

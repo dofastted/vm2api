@@ -1542,9 +1542,15 @@ export function geminiAccountStatus(
             ? '429 限流'
             : environment.restrict_reasons?.includes('concurrency_full')
               ? '同时请求数已满'
-              : environment.restrict_reasons?.includes('seats_full')
-                ? '环境名额已满'
-                : '受限')
+              : environment.restrict_reasons?.includes('kernel_busy')
+                ? '内核会话槽已满'
+                : environment.restrict_reasons?.includes('rpm_full')
+                  ? '每分钟请求数已满'
+                  : environment.restrict_reasons?.includes('sessions_full')
+                    ? '对话窗口满'
+                    : environment.restrict_reasons?.includes('seats_full')
+                      ? '环境名额已满'
+                      : '受限')
     }
     if (tone.cls === 'ok' || tone.cls === 'none') {
       tone = { key: 'cool', cls: 'caution', text: restrictReason }
