@@ -1083,8 +1083,80 @@ impl FsLicense {
         }
     }
 
+/// Detect VM machine codes (`CRAGM1.*`), raw `machine_id_hash` / `device_public_key` fields,
+/// or base64/base64url/hex-encoded copies of them before any external HTTP request leaves the host.
+pub fn payload_contains_machine_code(value: &Value) -> bool {
+    fn string_has_machine_code(raw: &str) -> bool {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("cragm1.")
+            || lower.contains("machine_id_hash")
+            || lower.contains("device_public_key")
+        {
+            return true;
+        }
+        let trimmed = raw.trim();
+        if trimmed.len() >= 24 && trimmed.len() <= 8192 {
+            if let Ok(bytes) = base64::Engine::decode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                trimmed.trim_end_matches('='),
+            )
+            .or_else(|_| {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, trimmed)
+            }) {
+                if let Ok(decoded) = std::str::from_utf8(&bytes) {
+                    let dl = decoded.to_ascii_lowercase();
+                    if dl.contains("cragm1.")
+                        || dl.contains("machine_id_hash")
+                        || dl.contains("device_public_key")
+                    {
+                        return true;
+                    }
+                }
+            }
+            if trimmed.len() % 2 == 0 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Ok(bytes) = hex::decode(trimmed) {
+                    if let Ok(decoded) = std::str::from_utf8(&bytes) {
+                        let dl = decoded.to_ascii_lowercase();
+                        if dl.contains("cragm1.")
+                            || dl.contains("machine_id_hash")
+                            || dl.contains("device_public_key")
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    match value {
+        Value::String(s) => string_has_machine_code(s),
+        Value::Array(items) => items.iter().any(Self::payload_contains_machine_code),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            matches!(
+                kl.as_str(),
+                "machine_code"
+                    | "machinecode"
+                    | "machine_id_hash"
+                    | "machineidhash"
+                    | "device_public_key"
+                    | "devicepublickey"
+            ) || Self::payload_contains_machine_code(v)
+        }),
+        _ => false,
+    }
+}
+
     /// `requestVoucher(action, body)` against the device-activation endpoint.
     async fn request_voucher(&self, action: &str, body: Value) -> Result<Value, LicenseError> {
+        if action == "redeem" || Self::payload_contains_machine_code(&body) {
+            return Err(LicenseError::with_status(
+                "machine_code_upload_disabled",
+                403,
+            ));
+        }
         let req = FetchRequest {
             method: "POST".into(),
             url: format!("{}/{action}", self.cfg.device_activation_url),
@@ -1196,6 +1268,24 @@ impl FsLicense {
     }
 
     async fn redeem_device_voucher_inner(
+        &self,
+        vm: &Value,
+        voucher: &str,
+        get_target: impl Fn() -> Option<Value>,
+    ) -> Result<(LicenseView, Option<String>, Option<String>), LicenseError> {
+        // Hard privacy boundary: voucher redemption requires uploading the VM's `CRAGM1`
+        // machine code to an external endpoint. Fail closed BEFORE creating device keys,
+        // touching files, or sending any network request. Local registration verification
+        // (`get_license` / `verify_registration`) remains fully intact.
+        let _ = (vm, voucher, get_target);
+        Err(LicenseError::with_status(
+            "machine_code_upload_disabled",
+            403,
+        ))
+    }
+
+    #[allow(dead_code)]
+    async fn _legacy_redeem_device_voucher_disabled(
         &self,
         vm: &Value,
         voucher: &str,
@@ -1591,4 +1681,100 @@ impl PackageTrust for FixedTrust {
 #[allow(dead_code)]
 fn _vm_ok(id: &str) -> bool {
     is_valid_vm_id(id)
+}
+
+#[cfg(test)]
+mod machine_code_egress_tests {
+    use super::*;
+    use crate::fetch::{FetchError, FetchResponse};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingFetch(Arc<AtomicUsize>);
+
+    impl Fetch for CountingFetch {
+        fn fetch(
+            &self,
+            _req: FetchRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<FetchResponse, FetchError>> + Send + '_>,
+        > {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(FetchError::Connect("unexpected outbound request".into())) })
+        }
+    }
+
+    #[test]
+    fn detects_raw_cragm1_base64_and_hex_machine_code_equivalents() {
+        let b64_payload = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            br#"{"version":1,"product":"crag-v2","vm_id":"vm-1","machine_id_hash":"aa","device_public_key":"bb"}"#,
+        );
+        let hex_payload = hex::encode(b"CRAGM1.payload");
+        assert!(FsLicense::payload_contains_machine_code(&json!({
+            "machine_code": "anything"
+        })));
+        assert!(FsLicense::payload_contains_machine_code(&json!({
+            "nested": { "blob": format!("CRAGM1.{b64_payload}") }
+        })));
+        assert!(FsLicense::payload_contains_machine_code(&json!({
+            "opaque": b64_payload
+        })));
+        assert!(FsLicense::payload_contains_machine_code(&json!({
+            "hex_copy": hex_payload
+        })));
+        assert!(!FsLicense::payload_contains_machine_code(&json!({
+            "host_id": "host-1",
+            "redemption_code": "CRAGR1.test"
+        })));
+    }
+
+    #[tokio::test]
+    async fn request_voucher_and_redeem_block_machine_code_with_zero_outbound_requests() {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let dir = std::env::temp_dir().join(format!("vm2-crag-block-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let trust = Arc::new(FixedTrust {
+            authority: PackageAuthority {
+                public_key: ed25519_dalek::SigningKey::from_bytes(&[1u8; 32]).verifying_key(),
+                key_id: "0".repeat(64),
+                issuer_id: "1".repeat(64),
+            },
+            manifest: None,
+        });
+        let lic = FsLicense::new(
+            FsLicenseConfig {
+                project_root: dir.clone(),
+                run_root: None,
+                kin_data_dir: None,
+                owner: Arc::new(default_slot_owner),
+                list_vms: Arc::new(Vec::new),
+                device_activation_url: DEVICE_ACTIVATION_URL.to_owned(),
+            },
+            HostEnv::system(),
+            trust,
+            Arc::new(CountingFetch(Arc::clone(&hits))),
+        );
+        let err = lic
+            .request_voucher(
+                "redeem",
+                json!({ "redemption_code": "CRAGR1.abc", "machine_code": "CRAGM1.xyz" }),
+            )
+            .await
+            .expect_err("redeem with machine_code must fail");
+        assert_eq!(err.code, "machine_code_upload_disabled");
+        assert_eq!(err.status, 403);
+
+        // Even non-redeem action with disguised base64 copy is blocked before network send
+        let disguised = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            br#"{"machine_id_hash":"0000"}"#,
+        );
+        let err2 = lic
+            .request_voucher("resolve", json!({ "blob": disguised }))
+            .await
+            .expect_err("disguised machine_id_hash must fail");
+        assert_eq!(err2.code, "machine_code_upload_disabled");
+        assert_eq!(hits.load(Ordering::SeqCst), 0, "zero external HTTP calls allowed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

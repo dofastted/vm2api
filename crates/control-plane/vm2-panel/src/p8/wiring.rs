@@ -9,7 +9,7 @@
 //!   `panelCookieSecure`) over the panel users store, the configured admin and the gateway rate
 //!   limiter.
 //! * [`boot`]: `cragSubscription.recover()` once (errors only logged, as server.mjs:3441), then
-//!   the shop polling jobs and the 15 s subscription expiry refresh (all leader-only vm2-jobs).
+//!   the leader-only shop polling jobs.
 //!
 //! Slot start wrapping (`with_runtime_admission`), `admit_inference` before a CRAG hop and
 //! `resync_slot_binding` on `license_invalid` are calls vm2d's start path / data plane make on the
@@ -231,13 +231,12 @@ pub struct CragBoot {
 }
 
 /// server.mjs:3441 + :3466-3510: `recover()` once (failure logged, never fatal), then the shop
-/// polling jobs and the subscription expiry refresh on the leader-only job runner.
+/// polling jobs on the leader-only job runner.
 pub async fn boot(b: &CragBoot, runner: &Arc<vm2_jobs::JobRunner>) {
     if let Err(e) = b.subscription.recover(false).await {
         tracing::warn!(target: "crag-subscription", code = %e.code, "startup recovery deferred");
     }
     vm2_crag::shop::jobs::register(runner, b.shop.clone(), b.gemini_shop.clone(), b.crs_mock);
-    vm2_crag::shop::jobs::register_subscription_refresh(runner, b.subscription.clone());
 }
 
 /// `cragShopActivationEnabled` (server.mjs:2116): off under `KIN_CRS_MOCK=1` or

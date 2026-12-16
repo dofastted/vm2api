@@ -28,6 +28,10 @@ pub use observability::*;
 pub use risk_store::*;
 pub use runtime_view::*;
 pub use scheduler_persistence::*;
+pub use topology_inputs::{
+    ClusterNodeObservedStatus, ClusterNodeQueryError, ClusterNodeTopologyLoad,
+    ClusterNodesSchemaCapability,
+};
 pub use traits::*;
 
 use serde::{Deserialize, Serialize};

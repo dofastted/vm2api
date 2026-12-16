@@ -1,12 +1,16 @@
 /**
  * cluster_nodes repository — SSH-reachable VPS nodes.
- * Credentials are encrypted at rest via maybeEncrypt and never leave through
- * `list()` / `get()`; only `getSecrets()` returns them, for the connector.
+ * Passwords are encrypted at rest via maybeEncrypt. Key-mode nodes store only the
+ * unencrypted literal `agent:<id>` in `private_key` with `passphrase` NULL; any other
+ * stored key material is never loaded or decrypted and reads back as `privateKey: null`
+ * with `keyRebindRequired: true`, so the connector fails closed until an admin rebinds.
+ * Credentials never leave through `list()` / `get()`; only `getSecrets()` returns them.
  */
 
 import { getDb } from '../database.mjs'
 import { notifyPrimaryTablesMutated, resolveRepoPgPool } from '../pg/repo-helper.mjs'
 import { maybeDecrypt, maybeEncrypt } from '../secure.mjs'
+import { isAgentRef } from '../../cluster/ssh-agent-ref.mjs'
 
 const PUBLIC_COLUMNS = [
   'id',
@@ -41,7 +45,45 @@ const INSERT_COLUMNS = [
   ...CREATOR_COLUMNS,
 ]
 
+function invalidCredentials(message) {
+  return Object.assign(new TypeError(message), { code: 'invalid_node_credentials' })
+}
+
+/** Write boundary: password mode carries no key; key mode carries only `agent:<id>` and no passphrase. */
+function credentialColumns(node) {
+  const privateKey = node.private_key ?? null
+  const passphrase = node.passphrase ?? null
+  if (passphrase !== null) throw invalidCredentials('cluster node passphrase must be NULL')
+  if (node.auth_type === 'password') {
+    if (privateKey !== null) throw invalidCredentials('password-mode cluster node must not carry a private key')
+    return { password: maybeEncrypt(node.password ?? null), private_key: null, passphrase: null }
+  }
+  if (node.auth_type === 'key') {
+    if (!isAgentRef(privateKey)) throw invalidCredentials('key-mode cluster node requires an agent:<id> reference')
+    if (node.password != null) throw invalidCredentials('key-mode cluster node must not carry a password')
+    return { password: null, private_key: privateKey, passphrase: null }
+  }
+  throw invalidCredentials('cluster node auth_type must be key or password')
+}
+
+/** Read boundary: only a literal agent reference is returned; anything else is not decrypted. */
+function secretsOf(row) {
+  const privateKey = isAgentRef(row.private_key) ? row.private_key : null
+  return {
+    password: row.auth_type === 'password' ? maybeDecrypt(row.password) : null,
+    privateKey,
+    passphrase: null,
+    keyRebindRequired: row.auth_type === 'key' && privateKey === null,
+  }
+}
+
+const SECRET_COLUMNS = `auth_type,
+  CASE WHEN auth_type = 'password' THEN password END AS password,
+  CASE WHEN auth_type = 'key' AND substr(private_key, 1, 6) = 'agent:'
+    AND length(private_key) BETWEEN 7 AND 54 THEN private_key END AS private_key`
+
 function nodeInsertValues(node, now) {
+  const creds = credentialColumns(node)
   return [
     node.id,
     node.label,
@@ -49,9 +91,9 @@ function nodeInsertValues(node, now) {
     node.port,
     node.username,
     node.auth_type,
-    maybeEncrypt(node.password ?? null),
-    maybeEncrypt(node.private_key ?? null),
-    maybeEncrypt(node.passphrase ?? null),
+    creds.password,
+    creds.private_key,
+    creds.passphrase,
     node.host_key_alg,
     node.host_key_sha256,
     node.jump_node_id ?? null,
@@ -82,7 +124,7 @@ export class ClusterNodesRepo {
     this._pgPool = pgPool
     this._list = db.prepare(`SELECT ${PUBLIC_COLUMNS.join(', ')} FROM cluster_nodes ORDER BY created_at, id`)
     this._get = db.prepare(`SELECT ${PUBLIC_COLUMNS.join(', ')} FROM cluster_nodes WHERE id = ?`)
-    this._secrets = db.prepare('SELECT password, private_key, passphrase FROM cluster_nodes WHERE id = ?')
+    this._secrets = db.prepare(`SELECT ${SECRET_COLUMNS} FROM cluster_nodes WHERE id = ?`)
     this._findEndpoint = db.prepare('SELECT id FROM cluster_nodes WHERE host = ? AND port = ? AND username = ?')
     this._dependents = db.prepare('SELECT id FROM cluster_nodes WHERE jump_node_id = ?')
     this._insert = db.prepare(`
@@ -172,11 +214,7 @@ export class ClusterNodesRepo {
   getSecrets(id) {
     const row = this._secrets.get(id)
     if (!row) return null
-    return {
-      password: maybeDecrypt(row.password),
-      privateKey: maybeDecrypt(row.private_key),
-      passphrase: maybeDecrypt(row.passphrase),
-    }
+    return secretsOf(row)
   }
 
   insert(node, now = new Date().toISOString()) {
@@ -186,6 +224,7 @@ export class ClusterNodesRepo {
 
   /** Replace normalized connection fields only if the caller's version is still current. */
   update(id, node, expectedUpdatedAt) {
+    const creds = credentialColumns(node)
     const now = nextUpdatedAt(expectedUpdatedAt)
     if (!now) return null
     const row = this._update.get(
@@ -194,9 +233,9 @@ export class ClusterNodesRepo {
       node.port,
       node.username,
       node.auth_type,
-      maybeEncrypt(node.password ?? null),
-      maybeEncrypt(node.private_key ?? null),
-      maybeEncrypt(node.passphrase ?? null),
+      creds.password,
+      creds.private_key,
+      creds.passphrase,
       now,
       id,
       expectedUpdatedAt,
@@ -329,16 +368,10 @@ export class ClusterNodesRepo {
   async getSecretsAsync(id) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.getSecrets(id)
-    const { rows } = await pgPool.query('SELECT password, private_key, passphrase FROM cluster_nodes WHERE id = $1', [
-      id,
-    ])
+    const { rows } = await pgPool.query(`SELECT ${SECRET_COLUMNS} FROM cluster_nodes WHERE id = $1`, [id])
     const row = rows[0]
     if (!row) return null
-    return {
-      password: maybeDecrypt(row.password),
-      privateKey: maybeDecrypt(row.private_key),
-      passphrase: maybeDecrypt(row.passphrase),
-    }
+    return secretsOf(row)
   }
 
   async insertAsync(node, now = new Date().toISOString()) {
@@ -357,6 +390,7 @@ export class ClusterNodesRepo {
   async updateAsync(id, node, expectedUpdatedAt) {
     const pgPool = this._resolvePgPool()
     if (!pgPool) return this.update(id, node, expectedUpdatedAt)
+    const creds = credentialColumns(node)
     const now = nextUpdatedAt(expectedUpdatedAt)
     if (!now) return null
     const { rows } = await pgPool.query(
@@ -370,9 +404,9 @@ export class ClusterNodesRepo {
         node.port,
         node.username,
         node.auth_type,
-        maybeEncrypt(node.password ?? null),
-        maybeEncrypt(node.private_key ?? null),
-        maybeEncrypt(node.passphrase ?? null),
+        creds.password,
+        creds.private_key,
+        creds.passphrase,
         now,
         id,
         expectedUpdatedAt,

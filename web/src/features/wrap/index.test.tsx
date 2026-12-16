@@ -685,8 +685,8 @@ describe('CRAG runtime on the kernel page', () => {
       },
     }
     const html = render({ status: 'stopped' })
-    expect(state.hostEnabled).toBe(true)
-    expect(state.hostInterval).toBe(10_000)
+    expect(state.hostEnabled).toBe(false)
+    expect(state.hostInterval).toBeUndefined()
     expect(html).toMatch(/使用中的槽位<\/span><span[^>]*>2<\/span>/)
     expect(html).not.toContain('可用运行名额')
     // 超额现在拆成「徽章=状态」+「文字=后果」两段，不再是一句连续文案。
@@ -702,7 +702,7 @@ describe('CRAG runtime on the kernel page', () => {
     expect(userHtml).not.toContain('超出订阅额度 / 暂停调度')
     expect(userHtml).not.toContain('兑换槽位')
     expect(state.hostEnabled).toBe(false)
-    expect(state.hostInterval).toBe(false)
+    expect(state.hostInterval).toBeUndefined()
   })
 
   it('keeps unknown runtime distinct from zero without blocking the page on query errors', () => {

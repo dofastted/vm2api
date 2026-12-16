@@ -121,9 +121,7 @@ export function WrapSamplePage() {
   const canEdit = me.data?.role === 'admin'
   const cragHost = useQuery({
     ...cragHostStatusQueryOptions(),
-    enabled: canEdit,
-    refetchInterval: canEdit ? 10_000 : false,
-    refetchIntervalInBackground: false,
+    enabled: false,
   })
   const cragStatus = canEdit && !cragHost.isError ? cragHost.data : undefined
   const [versionMenuOpened, setVersionMenuOpened] = useState(false)

@@ -56,19 +56,38 @@ pub enum ProxyIdLookup {
     Unavailable,
 }
 
+/// Cached schema capability for `cluster_nodes` topology fallback queries so we never emit
+/// periodic `SELECT id, status FROM cluster_nodes` errors (SQLSTATE `42703`) or re-probe catalog
+/// metadata on every 2s topology tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ClusterNodesSchemaCache {
+    pub(crate) capability: crate::topology_inputs::ClusterNodesSchemaCapability,
+    pub(crate) probed_at_ms: u64,
+}
+
 /// Dual-engine persistence layer for scheduler sticky bindings, node penalties,
 /// reset watermarks, pricing settings, and cluster direct-link targets.
 pub struct SchedulerPersistenceStore {
     db: StoreDatabase,
+    pub(crate) cluster_nodes_schema: parking_lot::RwLock<Option<ClusterNodesSchemaCache>>,
 }
 
 impl SchedulerPersistenceStore {
     pub fn new(db: StoreDatabase) -> Self {
-        Self { db }
+        Self {
+            db,
+            cluster_nodes_schema: parking_lot::RwLock::new(None),
+        }
     }
 
     pub fn db(&self) -> &StoreDatabase {
         &self.db
+    }
+
+    /// Invalidate the cached `cluster_nodes` schema capability probe (call after migrations or
+    /// pool reconnects when schema capabilities may have changed).
+    pub fn invalidate_cluster_nodes_schema_cache(&self) {
+        *self.cluster_nodes_schema.write() = None;
     }
 
     /// Load all unexpired `scheduler_sticky_bindings` rows (gracefully empty if table is absent).

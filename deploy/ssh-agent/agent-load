@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C
+
+id="${1:-}"
+case "$id" in
+  ''|*[!a-zA-Z0-9_-]*|[_-]*) exit 2 ;;
+esac
+[ "${#id}" -le 48 ] || exit 2
+
+sock="/var/lib/vm2api-ssh/agents/$id.sock"
+key="/var/lib/vm2api-ssh/keys/$id"
+
+[ -f "$key" ] && [ ! -L "$key" ] || exit 1
+
+i=0
+while [ ! -S "$sock" ]; do
+  i=$((i + 1))
+  [ "$i" -le 100 ] || exit 1
+  sleep 0.1
+done
+
+export SSH_AUTH_SOCK="$sock"
+export SSH_ASKPASS_REQUIRE=never
+ssh-add -q "$key" </dev/null
+[ "$(ssh-add -l </dev/null | wc -l)" -eq 1 ]

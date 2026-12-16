@@ -1,7 +1,8 @@
 /** Node edits preserve placement identity and verify candidates without mutating either host. */
 import { inspectContainerOrNull, sshDocker } from './docker-remote.mjs'
 import { shellQuote } from './remote-fs.mjs'
-import { ClusterError, execCollect } from './ssh-link.mjs'
+import { parseAgentRef } from './ssh-agent-ref.mjs'
+import { ClusterError, execCollect, keyRebindRequired } from './ssh-link.mjs'
 import { slotHome } from '../vm/slot-identity.mjs'
 
 const EDIT_FIELDS = new Set([
@@ -11,24 +12,31 @@ const EDIT_FIELDS = new Set([
   'username',
   'auth_type',
   'password',
-  'private_key',
-  'passphrase',
+  'ssh_key_id',
   'expected_updated_at',
 ])
+export const RAW_KEY_FIELDS = ['private_key', 'privateKey', 'passphrase']
 const has = (value, key) => Object.hasOwn(value, key)
+
+export function rawKeyRejected() {
+  return new ClusterError(400, 'raw_private_key_rejected', '不接受私钥或口令，请填写 SSH 密钥 ID')
+}
+
+export function assertNoRawKeyFields(input) {
+  if (input && typeof input === 'object' && RAW_KEY_FIELDS.some((key) => has(input, key))) throw rawKeyRejected()
+}
 
 export function nodeEditConflict() {
   return new ClusterError(409, 'node_edit_conflict', '节点配置或连接已变化，请刷新后重试')
 }
 
-/** Missing secrets retain their saved value. A new key does not inherit the old key's passphrase. */
+/** Missing or blank secrets retain their saved value; raw key material is never accepted. */
 export function validateNodeEditPatch(node, patch) {
-  if (
-    !patch ||
-    typeof patch !== 'object' ||
-    Array.isArray(patch) ||
-    Object.keys(patch).some((key) => !EDIT_FIELDS.has(key))
-  ) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new ClusterError(400, 'invalid_node_patch', '节点更新包含不支持的字段')
+  }
+  assertNoRawKeyFields(patch)
+  if (Object.keys(patch).some((key) => !EDIT_FIELDS.has(key))) {
     throw new ClusterError(400, 'invalid_node_patch', '节点更新包含不支持的字段')
   }
   if (typeof patch.expected_updated_at !== 'string' || !patch.expected_updated_at) {
@@ -45,36 +53,41 @@ export function validateNodeEditPatch(node, patch) {
   }
 }
 
+/**
+ * Returns join-form shaped input (`ssh_key_id`, never key material) for `parseNodeInput`.
+ * Omitting `ssh_key_id` keeps the saved agent id; an explicit blank `ssh_key_id` is rejected
+ * (`missing_ssh_key_id`), and a saved non-agent legacy key cannot be kept.
+ */
 export function mergeNodeEdit(node, secrets, patch) {
   validateNodeEditPatch(node, patch)
-  const before = {
-    ...node,
-    password: secrets.password,
-    private_key: secrets.privateKey,
-    passphrase: secrets.passphrase,
-  }
-  const next = { ...before, ...patch }
+  const { password: _password, private_key: _privateKey, passphrase: _passphrase, ...base } = node
+  const next = { ...base, ...patch, password: null, ssh_key_id: null }
   if (!['password', 'key'].includes(next.auth_type)) {
     throw new ClusterError(400, 'invalid_auth_type', '认证方式不合法')
   }
   if (next.auth_type === 'password') {
-    if (has(patch, 'private_key') || has(patch, 'passphrase')) {
-      throw new ClusterError(400, 'invalid_node_patch', '密码认证不能提交私钥字段')
+    if (has(patch, 'ssh_key_id')) {
+      throw new ClusterError(400, 'invalid_node_patch', '密码认证不能提交密钥字段')
     }
     if (node.auth_type !== 'password' && !patch.password) {
       throw new ClusterError(400, 'missing_password', '切换认证方式时请填写新密码')
     }
-    next.private_key = null
-    next.passphrase = null
+    next.password = has(patch, 'password') ? patch.password : secrets?.password ?? null
   } else {
     if (has(patch, 'password')) throw new ClusterError(400, 'invalid_node_patch', '私钥认证不能提交密码字段')
-    if (node.auth_type !== 'key' && !patch.private_key?.trim()) {
-      throw new ClusterError(400, 'missing_private_key', '切换认证方式时请粘贴新私钥')
+    if (has(patch, 'ssh_key_id')) {
+      const trimmed = patch.ssh_key_id.trim()
+      if (!trimmed) {
+        throw new ClusterError(400, 'missing_ssh_key_id', '请填写 SSH 密钥 ID')
+      }
+      next.ssh_key_id = patch.ssh_key_id
+    } else if (node.auth_type !== 'key') {
+      throw new ClusterError(400, 'missing_ssh_key_id', '切换认证方式时请填写 SSH 密钥 ID')
+    } else {
+      const saved = parseAgentRef(secrets?.privateKey)
+      if (!saved) throw keyRebindRequired()
+      next.ssh_key_id = saved
     }
-    if (has(patch, 'private_key') && patch.private_key.trim() !== before.private_key && !has(patch, 'passphrase')) {
-      next.passphrase = null
-    }
-    next.password = null
   }
   return next
 }

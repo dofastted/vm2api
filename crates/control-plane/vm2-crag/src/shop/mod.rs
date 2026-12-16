@@ -534,17 +534,6 @@ impl ShopService {
         Ok(r)
     }
 
-    /// `warmPlans()` (5-minute job).
-    pub async fn warm_plans(self: &Arc<Self>) {
-        let mut scopes = vec!["public"];
-        if self.cfg.pilot_enabled {
-            scopes.push("pilot");
-        }
-        for s in scopes {
-            let _ = self.revalidate_catalog(s, false).await;
-        }
-    }
-
     // ------------------------------------------------------------------ access pass
 
     fn invalidate_access_pass(&self, host_id: Option<&str>) {

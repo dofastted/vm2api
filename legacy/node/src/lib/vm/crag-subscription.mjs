@@ -8,6 +8,7 @@ import {
   cragTargetIds,
   getCragLicense,
   MAX_CRAG_HOST_ENTITLEMENT_BYTES,
+  payloadContainsMachineCode,
   prepareCragSubscriptionBinding,
   readCragSubscriptionReleaseCandidate,
   removeReclaimedCragPermit,
@@ -1702,6 +1703,9 @@ export function createCragSubscription({
     allowRecovery = true,
     { retryTransient = RETRYABLE_READ_ACTIONS.has(action) } = {},
   ) {
+    if (action === 'bind' || payloadContainsMachineCode(extra)) {
+      throw fail('machine_code_upload_disabled', 403)
+    }
     const maxAttempts = retryTransient ? 2 : 1
     let requestId
     let status
@@ -2250,20 +2254,8 @@ export function createCragSubscription({
         throw fail()
       const entry = next.roster.find((item) => item.seat === seat)
       if (entry && entry.permit_sha256 !== permit_sha256) {
-        const target = getTarget ? await getTarget(vm_id) : (await listTargets()).find(({ id }) => id === vm_id)
-        const changed = () => fail('crag_subscription_target_changed', 409)
-        if (
-          target?.id !== vm_id ||
-          cragTargetIds(projectRoot, target, { preferInstalled: false }).payloadKeyId !== payload_key_id
-        )
-          throw changed()
-        const machine_code = prepareCragSubscriptionBinding(projectRoot, target, { preferInstalled: false })
-        if (createHash('sha256').update(machine_code).digest('hex') !== machine_sha256) throw changed()
-        const binding = await authority('bind', hostId, credential(hostId), { machine_code, payload_key_id })
-        if (binding.seat !== seat || binding.entitlement !== confirmed.code) throw invalidRights()
-        publishInstallBinding(target, binding.slot_permit, seat, confirmed)
-        clearRosterIntent()
-        return confirmed
+        // Recovery reissue would upload the VM's `CRAGM1` machine_code to `bind`.
+        throw fail('machine_code_upload_disabled', 403)
       }
     }
     publish(entitlementFile, confirmed.code, 0o644)
@@ -2503,6 +2495,11 @@ export function createCragSubscription({
     assertActive(previous)
     const reissue = reissueSeat !== undefined
     const targetOptions = { preferInstalled: !install }
+    // Hard privacy boundary: slot binding requires uploading `machine_code` (`CRAGM1.*`)
+    // to the external authority. Fail closed BEFORE writing roster intent or sending HTTP.
+    void targetOptions
+    throw fail('machine_code_upload_disabled', 403)
+    /* eslint-disable no-unreachable */
     const { issuerId } = cragTargetIds(projectRoot, vm, targetOptions)
     const roster = previous.claims.version === 2
     if (roster) {

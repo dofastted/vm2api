@@ -44,6 +44,7 @@ pub const INSTALL_SCRIPT: &str = "set -e\nif [ \"$(id -u)\" = 0 ]; then S=\"\"; 
 
 /// `parseNodeInput(input, { requireHostKey })`.
 pub fn parse_node_input(input: &Value, require_host_key: bool) -> ClusterResult<NodeSpec> {
+    crate::ssh::agent_ref::assert_no_raw_key_fields(input)?;
     let s = |k: &str| -> String {
         match input.get(k) {
             None | Some(Value::Null) => String::new(),
@@ -78,36 +79,80 @@ pub fn parse_node_input(input: &Value, require_host_key: bool) -> ClusterResult<
     if crate::ssh::text::js_len(&label) > 64 {
         return Err(ClusterError::new(400, "invalid_label", "备注过长"));
     }
-    let auth_type = if input.get("auth_type").and_then(Value::as_str) == Some("password") {
-        "password"
-    } else {
-        "key"
-    };
-    let password = (auth_type == "password").then(|| s("password"));
-    let private_key =
-        (auth_type == "key").then(|| crate::ssh::text::js_trim(&s("private_key")).to_string());
-    let passphrase =
-        (auth_type == "key" && truthy(input.get("passphrase"))).then(|| s("passphrase"));
-    if auth_type == "password" && password.as_deref().is_none_or(str::is_empty) {
-        return Err(ClusterError::new(400, "missing_password", "请填写密码"));
-    }
-    if auth_type == "key" {
-        let k = private_key.as_deref().unwrap_or("");
-        if k.is_empty() {
-            return Err(ClusterError::new(400, "missing_private_key", "请粘贴私钥"));
-        }
-        if crate::ssh::text::js_len(k) > 32 * 1024 {
-            return Err(ClusterError::new(400, "invalid_private_key", "私钥过大"));
-        }
-        if let Err(e) = russh::keys::decode_secret_key(k, passphrase.as_deref()) {
-            // ssh2's parser wording differs (DIFFERENCES.md S10-01); the code is the same.
+    let auth_type = match input.get("auth_type") {
+        None | Some(Value::Null) => "key",
+        Some(Value::String(v)) if v == "password" => "password",
+        Some(Value::String(v)) if v == "key" => "key",
+        _ => {
             return Err(ClusterError::new(
                 400,
-                "invalid_private_key",
-                format!("私钥无法解析：{e}"),
+                "invalid_auth_type",
+                "认证方式不合法",
+            ));
+        }
+    };
+    let password = (auth_type == "password").then(|| s("password"));
+    if auth_type == "password" {
+        if password.as_deref().is_none_or(str::is_empty) {
+            return Err(ClusterError::new(400, "missing_password", "请填写密码"));
+        }
+        if !matches!(
+            input.get("ssh_key_id"),
+            None | Some(Value::Null)
+        ) && input.get("ssh_key_id").and_then(Value::as_str) != Some("")
+        {
+            return Err(ClusterError::new(
+                400,
+                "invalid_node_patch",
+                "密码认证不能提交密钥字段",
             ));
         }
     }
+    let private_key = if auth_type == "key" {
+        if !matches!(
+            input.get("password"),
+            None | Some(Value::Null)
+        ) && input.get("password").and_then(Value::as_str) != Some("")
+        {
+            return Err(ClusterError::new(
+                400,
+                "invalid_node_patch",
+                "私钥认证不能提交密码字段",
+            ));
+        }
+        match input.get("ssh_key_id") {
+            None | Some(Value::Null) => {
+                return Err(ClusterError::new(
+                    400,
+                    "missing_ssh_key_id",
+                    "请填写 SSH 密钥 ID",
+                ));
+            }
+            Some(Value::String(k)) if k.is_empty() => {
+                return Err(ClusterError::new(
+                    400,
+                    "missing_ssh_key_id",
+                    "请填写 SSH 密钥 ID",
+                ));
+            }
+            Some(Value::String(k)) => {
+                let ref_str = crate::ssh::agent_ref::agent_ref(k).ok_or_else(|| {
+                    ClusterError::new(400, "invalid_ssh_key_id", "SSH 密钥 ID 不合法")
+                })?;
+                Some(ref_str)
+            }
+            Some(_) => {
+                return Err(ClusterError::new(
+                    400,
+                    "invalid_ssh_key_id",
+                    "SSH 密钥 ID 不合法",
+                ));
+            }
+        }
+    } else {
+        None
+    };
+    let passphrase = None;
     let jump_node_id = truthy(input.get("jump_node_id")).then(|| s("jump_node_id"));
     let host_key_sha256 = truthy(input.get("host_key_sha256")).then(|| s("host_key_sha256"));
     if require_host_key && !is_pinned_digest(host_key_sha256.as_deref().unwrap_or("")) {

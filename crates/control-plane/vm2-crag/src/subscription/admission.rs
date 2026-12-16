@@ -158,7 +158,7 @@ impl HostSubscription {
         Ok(Some(confirmed))
     }
 
-    /// `refreshExpiredEntitlement({ forceStatusCheck })` (the 15 s leader loop and the forced
+    /// `refreshExpiredEntitlement({ forceStatusCheck })` (status requests and the forced
     /// check before a slot resync). Concurrent callers coalesce onto one probe.
     pub async fn refresh_expired_entitlement(&self, force: bool) -> CragResult<Option<Confirmed>> {
         let Ok(_probe) = self.expiry_probe.try_lock() else {

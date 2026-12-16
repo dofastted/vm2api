@@ -2803,7 +2803,9 @@ impl CodexUdsClient {
     ) -> Result<http1::SendRequest<Full<Bytes>>, GatewayError> {
         let now = Instant::now();
         loop {
-            let candidate = self.pool.get_mut(sock_path).and_then(|mut q| q.pop_front());
+            // LIFO checkout keeps hot connections warm while allowing surplus idle connections
+            // at the front of the deque to age out and close instead of refreshing forever.
+            let candidate = self.pool.get_mut(sock_path).and_then(|mut q| q.pop_back());
             let Some(mut item) = candidate else {
                 break;
             };
@@ -2847,13 +2849,44 @@ impl CodexUdsClient {
     }
 
     fn return_sender(&self, sock_path: &Path, sender: http1::SendRequest<Full<Bytes>>) {
+        let now = Instant::now();
         let mut entry = self.pool.entry(sock_path.to_path_buf()).or_default();
+        while entry
+            .front()
+            .is_some_and(|item| now.duration_since(item.returned_at) > self.idle_ttl)
+        {
+            entry.pop_front();
+        }
         if entry.len() < 8 {
             entry.push_back(PooledUdsSender {
                 sender,
-                returned_at: Instant::now(),
+                returned_at: now,
             });
         }
+    }
+
+    /// Reap expired idle HTTP/1.1 UDS connections and prune empty socket buckets + stale account
+    /// generation cache entries so `kin-codex-kernel` does not retain idle sockets/buffers after
+    /// traffic drains or slots stop.
+    pub fn reap_idle_connections(&self) -> usize {
+        let now = Instant::now();
+        let mut reaped = 0usize;
+        let mut empty_keys: Vec<PathBuf> = Vec::new();
+        for mut bucket in self.pool.iter_mut() {
+            let before = bucket.len();
+            bucket.retain(|item| now.duration_since(item.returned_at) <= self.idle_ttl);
+            reaped += before.saturating_sub(bucket.len());
+            if bucket.is_empty() {
+                empty_keys.push(bucket.key().clone());
+            }
+        }
+        for key in empty_keys {
+            self.pool.remove_if(&key, |_, q| q.is_empty());
+        }
+        let gen_ttl = Duration::from_secs(300);
+        self.shared_account_gens
+            .retain(|_, (_, _, ts)| now.duration_since(*ts) <= gen_ttl);
+        reaped
     }
 }
 
@@ -4378,5 +4411,49 @@ mod tests {
             rt_reg.lookup_checked("rtc_same", "key-a"),
             CodexRealtimeLookupResult::NotFound
         );
+    }
+
+    #[tokio::test]
+    async fn reap_idle_connections_evicts_expired_uds_senders_and_empty_buckets() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-codex-reap-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let sock = dir.join("codex-test.sock");
+        let _ = std::fs::remove_file(&sock);
+
+        let listener = tokio::net::UnixListener::bind(&sock).expect("bind test UDS");
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let _ = srv_http1::Builder::new()
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(|_req| async {
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+                        }),
+                    )
+                    .await;
+            }
+        });
+
+        let mut client = CodexUdsClient::new(
+            dir.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        );
+        client.idle_ttl = Duration::from_millis(25);
+
+        let sender = client.checkout_or_dial(&sock).await.expect("dial UDS");
+        client.return_sender(&sock, sender);
+        assert_eq!(client.pool.len(), 1);
+        assert_eq!(client.reap_idle_connections(), 0);
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(client.reap_idle_connections(), 1);
+        assert_eq!(client.pool.len(), 0);
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

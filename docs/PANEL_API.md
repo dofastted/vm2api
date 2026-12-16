@@ -779,7 +779,7 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 |------|------|------|
 | GET | `/cluster/nodes` | 节点 + `link`（`idle/connecting/ready/backoff/error`）+ `health`（SSH 往返延迟、Docker 可用性）+ `bridge`。管理员可用 `?include_created_by=1` 读取 `created_by`（`source`、`user_id`、`username`），无历史记录时为 `null` |
 | GET | `/cluster/local` | 控制面自身链路：`control`（进程 / 容器 + `network_mode`、监听地址）、`nat`（直连就绪节点看到的 `$SSH_CLIENT` 作公网出口，与本机网卡比对得 `behind_nat`；同一节点回连面板端口得 `inbound`：`open/closed/loopback`）、`docker`（本机 daemon、槽容器数）。服务端缓存 30s，`?refresh=1` 强制重测。super 可读 |
-| POST | `/cluster/nodes/probe` | `{ host, port, username, auth_type: key\|password, private_key?, passphrase?, password?, jump_node_id? }` → `{ host_key, docker, uname, existing_id }`，拨一次即断 |
+| POST | `/cluster/nodes/probe` | `{ host, port, username, auth_type: key\|password, ssh_key_id?, password?, jump_node_id? }` → `{ host_key, docker, uname, existing_id }`，拨一次即断。`auth_type: key` 时必须提供 `ssh_key_id`（格式 `[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}`），不再接受 `private_key` / `passphrase`，详见 [SSH_AGENT.md](SSH_AGENT.md)；`auth_type: password` 照旧使用 `password` |
 | POST | `/cluster/nodes` | probe 同体 + `host_key_sha256`（必须，TOFU 固定）+ `host_key_alg`、`label`。服务端根据当前登录会话或主密钥身份保存并返回 `created_by` |
 | GET / DELETE | `/cluster/nodes/:id` | 删除前不能有节点经它跳转；远端容器不动 |
 | PATCH | `/cluster/nodes/:id` | 编辑名称或 SSH 配置，必须带 `expected_updated_at`（取列表中的 `updated_at`）；返回更新后的公开节点信息 |
@@ -796,10 +796,10 @@ sessionKey / 授权码导入必须走该槽 SOCKS5。
 | GET | `/cluster/nodes/:id/docker/containers/:cid/logs?tail=` | `{ tty, lines: [{ stream, text }] }`，tail 1–5000 |
 
 - 链路：keepalive 10s × 3；断开后 1s 起指数退避（±20% 抖动，封顶 60s）。**指纹不符 / 认证失败不自动重试**，停在 `error` 等人工重连。
-- 凭证（私钥、口令、密码）存 `cluster_nodes`，设了 `VM2API_DB_SECRET` 即 AES-256-GCM 加密；任何响应都不回传。
-- 编辑只接受 `label`、`host`、`port`、`username`、`auth_type`、`password`、`private_key`、`passphrase` 与 `expected_updated_at`。仅传改动字段；版本不匹配返回 `409 node_edit_conflict`，重新读取后再编辑。节点 ID、创建时间、主机指纹和跳板配置不可通过此接口修改。
+- 凭证：密码模式的密码存 `cluster_nodes`，设了 `VM2API_DB_SECRET` 即 AES-256-GCM 加密；密钥模式只保存密钥别名 `ssh_key_id`，私钥本身不经面板 API 提交或保存，由 SSH agent 提供（见 [SSH_AGENT.md](SSH_AGENT.md)）。任何响应都不回传密码。请求中带 `private_key` 或 `passphrase` 会被拒绝。
+- 编辑只接受 `label`、`host`、`port`、`username`、`auth_type`、`password`、`ssh_key_id` 与 `expected_updated_at`。仅传改动字段；版本不匹配返回 `409 node_edit_conflict`，重新读取后再编辑。节点 ID、创建时间、主机指纹和跳板配置不可通过此接口修改。
 - 仅改名无需 SSH 连接，也不重连。SSH 配置保存时服务端会重新验证，不能以先前 probe 成功代替：先使用原指纹建立候选连接，验证成功再保存并接管原链路；失败保留原配置和连接。已有终端和转发连接可能在切换时断开，远端 VM 容器不会被重建。这里只修改控制面保存的连接配置，不修改远端 sshd、密码或 authorized_keys。
-- 省略凭证字段表示保留。切换认证方式必须提供新密码或新私钥，并清理旧方式的凭证；新私钥不继承旧私钥的口令，`passphrase: ""` 表示清空。空密码/空私钥不是“保持不变”，会校验失败；响应不返回凭证。
+- 省略凭证字段表示保留：密码模式保留原密码；密钥模式只保留已有的 `ssh_key_id` 别名。旧版以原始私钥保存的节点没有可保留的别名，省略不会沿用旧私钥，必须显式提供 `ssh_key_id` 重新绑定（参见 [SSH_AGENT.md](SSH_AGENT.md)）。切换认证方式必须提供新密码或新 `ssh_key_id`，并清理旧方式的凭证。空密码/空 `ssh_key_id` 不是“保持不变”，会校验失败；响应不返回密码。
 - 已有 VM 的节点不能修改登录用户（`node_username_in_use`）。候选连接必须仍能访问现有 VM 容器、挂载目录及匹配的 UID/GID（否则 `node_runtime_mismatch`）；不用于将已有节点迁移到另一台 VPS。被其他节点用作跳板、正在安装 Docker、构建镜像、处理调度请求或有 `withVmLock` 操作（如 VM 重置）尚未完成时拒绝修改连接配置，仍可改名。主机密钥轮换、跳板拓扑修改和 VM 迁移不在此接口范围。
 - 直连通道：默认 kernel / worker 通过 SSH 转发。对 Linux 节点执行 `PUT /direct-link` 后，控制面经 SSH 创建 `kin-slot-gate`（宿主网络、只读挂载 `<root>/vms`、监听 `0.0.0.0:<port>`），每个槽连接走独立的 TLS 1.3 通道。控制面通过已验证的 SSH 固定 gate 自签证书的 SHA-256；指纹不符不发令牌，令牌和指纹不出现在 API 响应中。gate 只连 `<root>/vms/<vm>/run/{kernel,worker}.sock`，不跟随槽内符号链接。**节点防火墙应只对控制面出口 IP 放行该端口**。
 - 可用性：控制面每 5 秒独立探测 gate，不依赖 SSH。`direct_link.state` 为 `ok`（近期探测成功）、`down`（探测失败，原因见 `error`）、`pending`（没有有效结果或未固定证书）；`gate_error` 记录部署失败原因。SSH 暂断时，已建立的 TLS 流不依赖 SSH，且新请求只有通过槽位内核健康检查才会继续走该 VM。SSH 认证或主机密钥错误不按暂断处理。Docker、终端和节点管理仍需要 SSH；gate 可达不代表出口可达。

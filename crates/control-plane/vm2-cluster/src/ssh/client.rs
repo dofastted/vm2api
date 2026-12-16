@@ -5,18 +5,22 @@
 //! (probe mode, adding a node) the key is accepted and reported so the operator can pin it.
 //! Keepalive 10 s × 6, ready timeout 20 s, auth through [`AuthPlan`].
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
 use russh::client::{self, AuthResult, DisconnectReason, Handle, KeyboardInteractiveAuthResponse};
-use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::keys::PublicKeyOrCertificate;
 use russh::{ChannelMsg, ChannelOpenFailure};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
 
 use crate::error::{ClusterError, ClusterResult, SshError};
+use crate::ssh::agent_ref::{
+    AGENT_SOCKET_DIR, agent_socket_path_in, assert_connect_auth,
+};
 use crate::ssh::auth::{AuthMethod, AuthPlan, Credentials};
 use crate::ssh::backoff::{KEEPALIVE_COUNT_MAX, KEEPALIVE_INTERVAL_MS, READY_TIMEOUT_MS};
 use crate::ssh::hostkey::{host_key_algorithm, host_key_digest};
@@ -40,6 +44,9 @@ pub struct ConnectTarget {
     /// A ready stream (jump host `direct-tcpip`) instead of a TCP connect.
     pub sock: Option<BoxIo>,
     pub ready_timeout: Duration,
+    /// Optional agent socket directory override for isolated tests; production always defaults
+    /// to `/run/vm2api-ssh`.
+    pub agent_socket_dir: Option<PathBuf>,
 }
 
 impl ConnectTarget {
@@ -56,6 +63,7 @@ impl ConnectTarget {
             expected_sha256,
             sock: None,
             ready_timeout: Duration::from_millis(READY_TIMEOUT_MS),
+            agent_socket_dir: None,
         }
     }
 }
@@ -135,6 +143,10 @@ pub async fn connect_ssh(target: ConnectTarget) -> ClusterResult<(Arc<RusshSessi
 }
 
 async fn connect_inner(target: ConnectTarget) -> ClusterResult<(Arc<RusshSession>, HostKey)> {
+    assert_connect_auth(
+        &target.credentials.auth_type,
+        target.credentials.private_key.as_deref(),
+    )?;
     let config = Arc::new(client::Config {
         keepalive_interval: Some(Duration::from_millis(KEEPALIVE_INTERVAL_MS)),
         keepalive_max: KEEPALIVE_COUNT_MAX,
@@ -195,28 +207,25 @@ async fn connect_inner(target: ConnectTarget) -> ClusterResult<(Arc<RusshSession
             return Err(auth_failed());
         };
         let r = match method {
-            AuthMethod::PublicKey { key, passphrase } => {
-                let k = russh::keys::decode_secret_key(&key, passphrase.as_deref())
-                    .map_err(|_| auth_failed())?;
-                let hash = handle
-                    .best_supported_rsa_hash()
-                    .await
-                    .ok()
-                    .flatten()
-                    .flatten();
-                handle
-                    .authenticate_publickey(
-                        &creds.username,
-                        PrivateKeyWithHashAlg::new(Arc::new(k), hash),
-                    )
-                    .await
+            AuthMethod::Agent { key_id } => {
+                authenticate_with_isolated_agent(
+                    &mut handle,
+                    &creds.username,
+                    &key_id,
+                    target.agent_socket_dir.as_deref(),
+                )
+                .await?
             }
-            AuthMethod::Password(p) => handle.authenticate_password(&creds.username, p).await,
+            AuthMethod::Password(p) => handle
+                .authenticate_password(&creds.username, p)
+                .await
+                .map_err(connect_failed)?,
             AuthMethod::KeyboardInteractive(p) => {
-                keyboard_interactive(&mut handle, &creds.username, &p).await
+                keyboard_interactive(&mut handle, &creds.username, &p)
+                    .await
+                    .map_err(connect_failed)?
             }
-        }
-        .map_err(connect_failed)?;
+        };
         match r {
             AuthResult::Success => break,
             AuthResult::Failure {
@@ -246,6 +255,91 @@ async fn connect_inner(target: ConnectTarget) -> ClusterResult<(Arc<RusshSession
         }),
         hk,
     ))
+}
+
+async fn authenticate_with_isolated_agent(
+    handle: &mut Handle<Verifier>,
+    username: &str,
+    key_id: &str,
+    socket_dir_override: Option<&std::path::Path>,
+) -> ClusterResult<AuthResult> {
+    #[cfg(not(unix))]
+    {
+        let _ = (handle, username, socket_dir_override);
+        return Err(ClusterError::new(
+            503,
+            "ssh_agent_unavailable",
+            format!("SSH 密钥 {key_id} 的 agent 仅支持 Unix 平台"),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        let dir = socket_dir_override.unwrap_or_else(|| std::path::Path::new(AGENT_SOCKET_DIR));
+        let (mut agent, pub_key) = load_single_agent_identity(dir, key_id).await?;
+        let hash_alg = if pub_key.algorithm().is_rsa() {
+            handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten()
+        } else {
+            None
+        };
+        handle
+            .authenticate_publickey_with(username, pub_key, hash_alg, &mut agent)
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.to_ascii_lowercase().contains("agent") {
+                    ClusterError::new(
+                        503,
+                        "ssh_agent_unavailable",
+                        format!("SSH 密钥 {key_id} 的 agent 签名失败：{msg}"),
+                    )
+                } else {
+                    connect_failed(e)
+                }
+            })
+    }
+}
+
+#[cfg(unix)]
+async fn load_single_agent_identity(
+    dir: &std::path::Path,
+    key_id: &str,
+) -> ClusterResult<(
+    russh::keys::agent::client::AgentClient<tokio::net::UnixStream>,
+    russh::keys::PublicKey,
+)> {
+    let sock_path = agent_socket_path_in(dir, key_id).ok_or_else(|| {
+        ClusterError::new(400, "invalid_ssh_key_id", "SSH 密钥 ID 不合法")
+    })?;
+    let mut agent = russh::keys::agent::client::AgentClient::connect_uds(&sock_path)
+        .await
+        .map_err(|_| {
+            ClusterError::new(
+                503,
+                "ssh_agent_unavailable",
+                format!("SSH 密钥 {key_id} 的 agent 不可用"),
+            )
+        })?;
+    let identities = agent.request_identities().await.map_err(|_| {
+        ClusterError::new(
+            503,
+            "ssh_agent_unavailable",
+            format!("SSH 密钥 {key_id} 的 agent 不可用"),
+        )
+    })?;
+    if identities.len() != 1 {
+        return Err(ClusterError::new(
+            422,
+            "ssh_agent_identity_invalid",
+            format!("SSH 密钥 {key_id} 的 agent 必须且只能持有一个身份"),
+        ));
+    }
+    let pub_key = identities[0].public_key().into_owned();
+    Ok((agent, pub_key))
 }
 
 async fn keyboard_interactive(
@@ -509,5 +603,130 @@ fn futures_now<F: std::future::Future>(f: F) -> Option<F::Output> {
     match f.as_mut().poll(&mut cx) {
         std::task::Poll::Ready(v) => Some(v),
         std::task::Poll::Pending => None,
+    }
+}
+
+#[cfg(all(test, unix))]
+mod agent_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    fn encode_ssh_string(bytes: &[u8], out: &mut Vec<u8>) {
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(bytes);
+    }
+
+    fn ed25519_key_blob(seed: u8) -> Vec<u8> {
+        let mut blob = Vec::new();
+        encode_ssh_string(b"ssh-ed25519", &mut blob);
+        encode_ssh_string(&[seed; 32], &mut blob);
+        blob
+    }
+
+    async fn spawn_mock_agent(sock: &std::path::Path, key_blobs: Vec<Vec<u8>>) {
+        let _ = std::fs::remove_file(sock);
+        let listener = UnixListener::bind(sock).expect("bind mock agent unix socket");
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).await.is_ok() {
+                    let n = u32::from_be_bytes(len_buf) as usize;
+                    let mut req = vec![0u8; n];
+                    if stream.read_exact(&mut req).await.is_ok() && req.first() == Some(&11u8) {
+                        let mut body = Vec::new();
+                        body.push(12u8); // SSH_AGENT_IDENTITIES_ANSWER
+                        body.extend_from_slice(&(key_blobs.len() as u32).to_be_bytes());
+                        for blob in &key_blobs {
+                            encode_ssh_string(blob, &mut body);
+                            encode_ssh_string(b"test-key", &mut body);
+                        }
+                        let mut frame = Vec::with_capacity(4 + body.len());
+                        frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+                        frame.extend_from_slice(&body);
+                        let _ = stream.write_all(&frame).await;
+                    }
+                }
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn ssh_agent_isolation_enforces_single_identity_and_pre_dial_guards() {
+        let tmp = std::env::temp_dir().join(format!("vm2-ssh-agent-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+
+        // 1. Pre-dial guard rejects legacy raw PEM key before touching any socket/TCP
+        let legacy_target = ConnectTarget::new(
+            "127.0.0.1",
+            1,
+            Credentials {
+                username: "root".into(),
+                auth_type: "key".into(),
+                password: Some("never-fallback".into()),
+                private_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----".into()),
+                passphrase: None,
+            },
+            None,
+        );
+        let err = match connect_ssh(legacy_target).await {
+            Ok(_) => panic!("legacy raw key must fail pre-dial"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, "ssh_key_rebind_required");
+        assert_eq!(err.status, 409);
+
+        // 2. AuthPlan in key mode never falls back to password
+        let mut plan = AuthPlan::new(&Credentials {
+            username: "root".into(),
+            auth_type: "key".into(),
+            password: Some("secret-pw".into()),
+            private_key: Some("agent:node1".into()),
+            passphrase: None,
+        });
+        assert!(matches!(
+            plan.next(None, false),
+            Some(AuthMethod::Agent { ref key_id }) if key_id == "node1"
+        ));
+        assert!(plan.next(Some(&["password".to_owned()]), false).is_none());
+
+        // 3. Missing agent socket -> 503 ssh_agent_unavailable
+        let err = match load_single_agent_identity(&tmp, "missing-key").await {
+            Ok(_) => panic!("missing socket must return 503"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, "ssh_agent_unavailable");
+        assert_eq!(err.status, 503);
+
+        // 4. Zero identities -> 422 ssh_agent_identity_invalid
+        spawn_mock_agent(&tmp.join("empty.sock"), vec![]).await;
+        let err = match load_single_agent_identity(&tmp, "empty").await {
+            Ok(_) => panic!("0 identities must return 422"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, "ssh_agent_identity_invalid");
+        assert_eq!(err.status, 422);
+
+        // 5. Two identities -> 422 ssh_agent_identity_invalid
+        spawn_mock_agent(
+            &tmp.join("two.sock"),
+            vec![ed25519_key_blob(1), ed25519_key_blob(2)],
+        )
+        .await;
+        let err = match load_single_agent_identity(&tmp, "two").await {
+            Ok(_) => panic!("2 identities must return 422"),
+            Err(e) => e,
+        };
+        assert_eq!(err.code, "ssh_agent_identity_invalid");
+        assert_eq!(err.status, 422);
+
+        // 6. Exactly 1 identity -> succeeds and returns public key
+        spawn_mock_agent(&tmp.join("one.sock"), vec![ed25519_key_blob(7)]).await;
+        let (_agent, pub_key) = load_single_agent_identity(&tmp, "one")
+            .await
+            .expect("single identity agent must succeed");
+        assert_eq!(pub_key.algorithm().as_str(), "ssh-ed25519");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

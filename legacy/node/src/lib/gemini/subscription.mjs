@@ -10,6 +10,7 @@ import {
   readPinnedCragGeminiPublicKeySha256,
 } from './payload.mjs'
 import { validateArtifactGrantResponse } from '../admin/artifact-grant.mjs'
+import { payloadContainsMachineCode as payloadContainsMachineCodeGemini } from '../vm/crag-license.mjs'
 
 const execFileAsync = promisify(execFile)
 
@@ -736,6 +737,9 @@ export function createGeminiCragSubscription({
     body,
     { extraHeaders = null, retryTransient = RETRYABLE_READ_ACTIONS.has(action) } = {},
   ) {
+    if (action === 'bind' || payloadContainsMachineCodeGemini(body)) {
+      throw fail('machine_code_upload_disabled', 403)
+    }
     const maxAttempts = retryTransient ? 2 : 1
     let status = 502
     let code = null
@@ -1874,6 +1878,10 @@ export function createGeminiCragSubscription({
         const identity = parseCragGeminiMachineCode(machineCode)
         if (identity.vm_id !== envId) throw fail('license_binding_mismatch', 409)
 
+        // Hard privacy boundary: binding a Gemini environment uploads its `CRAGM1` machine_code
+        // to the external authority. Fail closed BEFORE writing syncMarkerFile or calling HTTP.
+        throw fail('machine_code_upload_disabled', 403)
+        /* eslint-disable no-unreachable */
         publishFile(syncMarkerFile, 'pending\n', 0o644)
         try {
           const supportsWrapV2 = await probeSupportsWrapV2()

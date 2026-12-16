@@ -1,0 +1,14 @@
+[Unit]
+Description=vm2api restricted ssh-agent socket (%i)
+
+[Socket]
+ListenStream=/run/vm2api-ssh/%i.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+Accept=no
+
+[Install]
+WantedBy=sockets.target

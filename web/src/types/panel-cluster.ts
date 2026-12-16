@@ -155,8 +155,7 @@ export type ClusterNodeInput = {
   port: number
   username: string
   auth_type: 'key' | 'password'
-  private_key?: string
-  passphrase?: string
+  ssh_key_id?: string
   password?: string
   jump_node_id?: string | null
   host_key_sha256?: string
@@ -179,8 +178,7 @@ export type ClusterNodePatch = {
   port?: number
   username?: string
   auth_type?: 'key' | 'password'
-  private_key?: string
-  passphrase?: string
+  ssh_key_id?: string
   password?: string
 }
 

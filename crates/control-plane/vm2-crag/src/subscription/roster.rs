@@ -354,50 +354,11 @@ impl HostSubscription {
                 }
                 let seat = seat.unwrap_or(0) as u64;
                 let entry = next.roster().iter().find(|e| e.seat == seat);
-                if let Some(entry) = entry.filter(|e| Some(e.permit_sha256.as_str()) != digests[0])
+                if let Some(_entry) = entry.filter(|e| Some(e.permit_sha256.as_str()) != digests[0])
                 {
-                    let _ = entry;
-                    let changed = || fail("crag_subscription_target_changed", 409);
-                    let target = self.find_target(rvm).await?;
-                    let Some(target) = target.filter(|t| vm_id(t) == rvm) else {
-                        return Err(changed());
-                    };
-                    if Some(
-                        self.license
-                            .target_ids(Some(&target), false)?
-                            .payload_key_id
-                            .as_str(),
-                    ) != digests[1]
-                    {
-                        return Err(changed());
-                    }
-                    let machine_code = self.license.prepare_binding(&target, false)?;
-                    if Some(sha_hex(&machine_code).as_str()) != digests[2] {
-                        return Err(changed());
-                    }
-                    let mut req = Map::new();
-                    req.insert("machine_code".into(), Value::String(machine_code));
-                    req.insert(
-                        "payload_key_id".into(),
-                        Value::String(digests[1].unwrap_or("").into()),
-                    );
-                    let key = self.credential(host_id, false)?;
-                    let binding = self
-                        .authority("bind", host_id, Some(&key), Some(&req), true)
-                        .await?;
-                    if !crate::license::token::int_eq_json(seat, binding.get("seat"))
-                        || binding.get("entitlement").and_then(Value::as_str)
-                            != Some(confirmed.code.as_str())
-                    {
-                        return Err(invalid_rights());
-                    }
-                    let permit = binding
-                        .get("slot_permit")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    self.publish_install_binding(&target, permit, seat, &confirmed)?;
-                    self.clear_roster_intent()?;
-                    return Ok(confirmed);
+                    // Recovery reissue would upload the VM's `CRAGM1` machine_code to `bind`.
+                    // Fail closed before preparing bindings or issuing any external request.
+                    return Err(fail("machine_code_upload_disabled", 403));
                 }
             }
         }
@@ -668,6 +629,23 @@ impl HostSubscription {
 
     /// `bindTarget(vm, hostId, previous, machineCode, payloadKeyId, opts)`.
     pub async fn bind_target(
+        &self,
+        vm: &Value,
+        host_id: &str,
+        previous: &Previous,
+        machine_code: &str,
+        payload_key_id: &str,
+        opts: BindOpts<'_>,
+    ) -> CragResult<Bound> {
+        // Hard privacy boundary: slot binding requires uploading `machine_code` (`CRAGM1.*`)
+        // to the external subscription authority. Fail closed BEFORE writing roster intent,
+        // mutating bindings, or issuing any outbound HTTP request.
+        let _ = (vm, host_id, previous, machine_code, payload_key_id, opts);
+        Err(fail("machine_code_upload_disabled", 403))
+    }
+
+    #[allow(dead_code)]
+    async fn _legacy_bind_target_disabled(
         &self,
         vm: &Value,
         host_id: &str,

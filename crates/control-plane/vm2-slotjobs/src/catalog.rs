@@ -1,4 +1,4 @@
-//! The 61 background jobs of the Node control plane (inventory `runtime.json` `background_jobs`, scope
+//! The 59 background jobs of the Node control plane (inventory `runtime.json` `background_jobs`, scope
 //! `keep`), one entry each, in inventory order. Entries owned by S9 are implemented in this crate and
 //! registered by [`crate::register`]; the others name the package that owns them.
 //!
@@ -60,8 +60,8 @@ macro_rules! e {
 
 pub const S9: &str = "S9";
 
-/// All 61 kept jobs, inventory order.
-pub const CATALOG: [CatalogEntry; 61] = [
+/// All 59 kept jobs, inventory order.
+pub const CATALOG: [CatalogEntry; 59] = [
     e!(
         "scheduler-telemetry-push",
         "",
@@ -451,15 +451,6 @@ pub const CATALOG: [CatalogEntry; 61] = [
         "vm2d/src/foreign_load.rs"
     ),
     e!(
-        "crag-entitlement-refresh",
-        "",
-        true,
-        s(15),
-        true,
-        "S8",
-        "vm2-crag shop/jobs.rs crag_subscription_expiry_refresh"
-    ),
-    e!(
         "gemini-crag-subscription-maintain",
         "",
         true,
@@ -483,15 +474,6 @@ pub const CATALOG: [CatalogEntry; 61] = [
         true,
         s(60),
         true,
-        "S8",
-        "vm2-crag shop/jobs.rs"
-    ),
-    e!(
-        "crag-shop-catalog-warm",
-        "",
-        true,
-        s(300),
-        false,
         "S8",
         "vm2-crag shop/jobs.rs"
     ),

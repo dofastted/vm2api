@@ -2,7 +2,7 @@
 //!
 //! | Node | job | cadence |
 //! |---|---|---|
-//! | `maintainGeminiSub` (subscription recover + expired-quota refresh) | `gemini_subscription_maintain` | 15 s, first run at activation |
+//! | `maintainGeminiSub` (pending recovery) | `gemini_subscription_maintain` | 15 s, first run at activation |
 //! | `warmGemini` (`warmGeminiEnvironments` + scheduler reconcile) | `gemini_prewarm` | 30 s, first run at activation |
 //! | `runStartupGeminiWarm` (bounded retries 5/10/20 s until the host lists environments) | inside `gemini_prewarm` | once per activation |
 //! | `checkGemini` (`checkGeminiAccounts`) | `gemini_account_check` | 60 s, first run one period after activation |
@@ -615,7 +615,6 @@ pub trait SubscriptionMaintenance: Send + Sync {
     fn has_sync_pending(&self) -> bool;
     fn has_deferred_releases(&self) -> bool;
     async fn recover(&self) -> Result<(), PanelError>;
-    async fn refresh_expired_entitlement(&self) -> Result<(), PanelError>;
 }
 
 /// Prewarm's startup retry state (`runStartupGeminiWarm`'s bounded retries).
@@ -646,9 +645,6 @@ pub fn register(
                 Box::pin(async move {
                     if (sub.has_sync_pending() || sub.has_deferred_releases()) && sub.recover().await.is_err() {
                         tracing::warn!(target: "crag-gemini-subscription", "background sync-pending recovery deferred");
-                    }
-                    if sub.refresh_expired_entitlement().await.is_err() {
-                        tracing::warn!(target: "crag-gemini-subscription", "expired quota refresh deferred");
                     }
                     Ok(JobOutcome::Done)
                 })

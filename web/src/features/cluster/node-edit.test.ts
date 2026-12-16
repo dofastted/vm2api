@@ -2,11 +2,15 @@ import type { ClusterApiNode } from '@/types/panel-cluster'
 import { describe, expect, it } from 'vitest'
 import { ApiError } from '@/lib/api'
 import {
+  checkSshKeyId,
   connectionDraft,
   connectionNodePatch,
+  joinNodeInput,
   NodeEditRequests,
   nodeEditError,
   renameNodePatch,
+  SSH_KEY_ID_PATTERN,
+  type JoinNodeForm,
 } from './node-edit'
 
 const node: ClusterApiNode = {
@@ -43,9 +47,10 @@ describe('node edit payloads', () => {
     expect(draft).toMatchObject({
       replaceCredentials: false,
       password: '',
-      privateKey: '',
-      passphrase: '',
+      sshKeyId: '',
     })
+    expect(draft).not.toHaveProperty('privateKey')
+    expect(draft).not.toHaveProperty('passphrase')
     draft.host = ' new.example.net '
     draft.port = '2222'
     expect(connectionNodePatch(node, draft, { ...counts, vmCount: 2 })).toEqual(
@@ -78,12 +83,7 @@ describe('node edit payloads', () => {
     expect(
       connectionNodePatch(
         node,
-        {
-          ...draft,
-          password: ' new password ',
-          privateKey: 'unused',
-          passphrase: 'unused',
-        },
+        { ...draft, password: ' new password ', sshKeyId: 'unused' },
         counts
       )
     ).toEqual({
@@ -98,24 +98,112 @@ describe('node edit payloads', () => {
       password: 'unused',
     }
     expect(() => connectionNodePatch(passwordNode, keyDraft, counts)).toThrow(
-      '新的私钥'
+      'SSH 密钥 ID'
     )
+    expect(
+      connectionNodePatch(
+        passwordNode,
+        { ...keyDraft, sshKeyId: ' vps-east_1 ' },
+        counts
+      )
+    ).toEqual({
+      expected_updated_at: passwordNode.updated_at,
+      auth_type: 'key',
+      ssh_key_id: 'vps-east_1',
+    })
   })
 
-  it('explicit key replacement clears the old passphrase when the new one is empty', () => {
-    const draft = {
-      ...connectionDraft(node),
-      replaceCredentials: true,
-      privateKey: ' new-key ',
-    }
-    expect(connectionNodePatch(node, draft, counts)).toEqual({
-      expected_updated_at: node.updated_at,
-      private_key: 'new-key',
-      passphrase: '',
-    })
+  it('blank key id keeps the stored agent id and a new id rebinds it', () => {
+    const blank = { ...connectionDraft(node), sshKeyId: '   ', port: '2200' }
+    const kept = connectionNodePatch(node, blank, counts)
+    expect(kept).toEqual({ expected_updated_at: node.updated_at, port: 2200 })
+    expect(kept).not.toHaveProperty('ssh_key_id')
     expect(() =>
-      connectionNodePatch(node, { ...draft, privateKey: '' }, counts)
-    ).toThrow('新的私钥')
+      connectionNodePatch(node, { ...connectionDraft(node) }, counts)
+    ).toThrow('未修改')
+    expect(
+      connectionNodePatch(
+        node,
+        { ...connectionDraft(node), sshKeyId: 'Rebound-Key' },
+        counts
+      )
+    ).toEqual({ expected_updated_at: node.updated_at, ssh_key_id: 'Rebound-Key' })
+  })
+
+  it('rejects key ids outside the agent alias pattern and never emits key material', () => {
+    for (const bad of [
+      '-leading',
+      '_leading',
+      'has space',
+      'dot.name',
+      'slash/x',
+      '../escape',
+      'x'.repeat(49),
+      '-----BEGIN OPENSSH PRIVATE KEY-----',
+    ]) {
+      expect(SSH_KEY_ID_PATTERN.test(bad)).toBe(false)
+      expect(() =>
+        connectionNodePatch(
+          node,
+          { ...connectionDraft(node), sshKeyId: bad },
+          counts
+        )
+      ).toThrow('SSH 密钥 ID')
+    }
+    for (const good of ['a', 'A1', 'node_01-key', 'Z'.repeat(48)]) {
+      expect(checkSshKeyId(good)).toBe(good)
+    }
+    const patch = connectionNodePatch(
+      node,
+      { ...connectionDraft(node), sshKeyId: 'Key1' },
+      counts
+    )
+    expect(patch).not.toHaveProperty('private_key')
+    expect(patch).not.toHaveProperty('passphrase')
+    expect(patch.ssh_key_id).toBe('Key1')
+    expect(patch.ssh_key_id).not.toBe('key1')
+  })
+
+  it('builds join input with only a key id or a password', () => {
+    const form: JoinNodeForm = {
+      label: ' edge ',
+      host: ' vps.example.net ',
+      port: '22',
+      username: ' root ',
+      authType: 'key',
+      sshKeyId: ' edge-key ',
+      password: 'ignored',
+      jumpNodeId: null,
+    }
+    const keyInput = joinNodeInput(form)
+    expect(keyInput).toEqual({
+      label: 'edge',
+      host: 'vps.example.net',
+      port: 22,
+      username: 'root',
+      auth_type: 'key',
+      ssh_key_id: 'edge-key',
+      jump_node_id: null,
+    })
+    expect(keyInput).not.toHaveProperty('private_key')
+    expect(keyInput).not.toHaveProperty('passphrase')
+    expect(keyInput).not.toHaveProperty('password')
+    expect(() => joinNodeInput({ ...form, sshKeyId: '' })).toThrow(
+      'SSH 密钥 ID'
+    )
+    expect(() => joinNodeInput({ ...form, sshKeyId: 'bad id' })).toThrow(
+      'SSH 密钥 ID'
+    )
+    const pwInput = joinNodeInput({
+      ...form,
+      authType: 'password',
+      password: 'secret',
+    })
+    expect(pwInput).toMatchObject({ auth_type: 'password', password: 'secret' })
+    expect(pwInput).not.toHaveProperty('ssh_key_id')
+    expect(() =>
+      joinNodeInput({ ...form, authType: 'password', password: '' })
+    ).toThrow('密码')
   })
 
   it('prevents username changes with VMs or unknown inventory and blocks jump dependents', () => {

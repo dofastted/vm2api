@@ -4447,3 +4447,146 @@ async fn vm_prompt_mask_override_pg_overlay_and_pre032_fallback() {
     drop(view);
     pg.cleanup().await;
 }
+
+#[tokio::test]
+async fn load_topology_cluster_nodes_handles_standard_custom_and_missing_schemas_without_42703() {
+    let Some(pg) = TestPg::open("cluster_nodes_topo").await else {
+        return;
+    };
+    let store = SchedulerPersistenceStore::new(pg.db());
+
+    // 1. Missing table: returns MissingTable capability with empty map, zero SQL errors.
+    let missing = store
+        .load_topology_cluster_nodes()
+        .await
+        .expect("missing cluster_nodes table should not error");
+    assert_eq!(missing.capability, ClusterNodesSchemaCapability::MissingTable);
+    assert!(missing.nodes.is_empty());
+
+    // 2. Standard v2.0.213 schema (cluster_nodes WITHOUT status column).
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            r#"
+            CREATE TABLE cluster_nodes (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL DEFAULT 22,
+                username TEXT NOT NULL,
+                auth_type TEXT NOT NULL DEFAULT 'key',
+                host_key_alg TEXT NOT NULL DEFAULT 'ssh-ed25519',
+                host_key_sha256 TEXT NOT NULL DEFAULT 'SHA256:test',
+                created_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00Z',
+                updated_at TEXT NOT NULL DEFAULT '2026-01-01T00:00:00Z',
+                platform TEXT NOT NULL DEFAULT 'linux'
+            );
+            "#,
+        )
+        .await
+        .unwrap();
+    store.invalidate_cluster_nodes_schema_cache();
+
+    // Empty table on standard schema
+    let empty_std = store
+        .load_topology_cluster_nodes()
+        .await
+        .expect("empty standard cluster_nodes should succeed");
+    assert_eq!(empty_std.capability, ClusterNodesSchemaCapability::IdOnly);
+    assert!(empty_std.nodes.is_empty());
+
+    // Insert registered nodes; status must remain Unknown (never fabricated as Online)
+    client
+        .batch_execute(
+            r#"
+            INSERT INTO cluster_nodes (id, label, host, username)
+            VALUES ('node-a', 'Node A', '10.0.0.1', 'root'),
+                   ('node-b', 'Node B', '10.0.0.2', 'root');
+            "#,
+        )
+        .await
+        .unwrap();
+    let std_loaded = store
+        .load_topology_cluster_nodes()
+        .await
+        .expect("standard cluster_nodes query should succeed on cached capability");
+    assert_eq!(std_loaded.capability, ClusterNodesSchemaCapability::IdOnly);
+    assert_eq!(
+        std_loaded.nodes.get("node-a"),
+        Some(&ClusterNodeObservedStatus::Unknown)
+    );
+    assert_eq!(
+        std_loaded.nodes.get("node-b"),
+        Some(&ClusterNodeObservedStatus::Unknown)
+    );
+    let compat = store
+        .load_topology_cluster_node_statuses()
+        .await
+        .expect("compat wrapper should not emit 42703");
+    assert_eq!(compat.get("node-a").map(String::as_str), Some(""));
+
+    // Deleting a node removes it immediately
+    client
+        .batch_execute("DELETE FROM cluster_nodes WHERE id = 'node-b';")
+        .await
+        .unwrap();
+    let after_del = store.load_topology_cluster_nodes().await.unwrap();
+    assert!(after_del.nodes.contains_key("node-a"));
+    assert!(!after_del.nodes.contains_key("node-b"));
+
+    // 3. Custom schema with status column
+    client
+        .batch_execute(
+            r#"
+            ALTER TABLE cluster_nodes ADD COLUMN status TEXT;
+            UPDATE cluster_nodes SET status = 'online' WHERE id = 'node-a';
+            INSERT INTO cluster_nodes (id, label, host, username, status)
+            VALUES ('node-off', 'Offline', '10.0.0.3', 'root', 'offline'),
+                   ('node-dis', 'Disabled', '10.0.0.4', 'root', 'disabled'),
+                   ('node-unk', 'NullStatus', '10.0.0.5', 'root', NULL);
+            "#,
+        )
+        .await
+        .unwrap();
+    store.invalidate_cluster_nodes_schema_cache();
+    let custom = store
+        .load_topology_cluster_nodes()
+        .await
+        .expect("custom schema with status should succeed");
+    assert_eq!(custom.capability, ClusterNodesSchemaCapability::WithStatus);
+    assert_eq!(
+        custom.nodes.get("node-a"),
+        Some(&ClusterNodeObservedStatus::Online)
+    );
+    assert_eq!(
+        custom.nodes.get("node-off"),
+        Some(&ClusterNodeObservedStatus::Offline)
+    );
+    assert_eq!(
+        custom.nodes.get("node-dis"),
+        Some(&ClusterNodeObservedStatus::Disabled)
+    );
+    assert_eq!(
+        custom.nodes.get("node-unk"),
+        Some(&ClusterNodeObservedStatus::Unknown)
+    );
+
+    // 4. Dropping custom status column mid-flight invalidates cache and recovers to IdOnly
+    client
+        .batch_execute("ALTER TABLE cluster_nodes DROP COLUMN status;")
+        .await
+        .unwrap();
+    let recovered = store
+        .load_topology_cluster_nodes()
+        .await
+        .expect("dropping status column mid-flight should re-probe and recover");
+    assert_eq!(recovered.capability, ClusterNodesSchemaCapability::IdOnly);
+    assert_eq!(
+        recovered.nodes.get("node-a"),
+        Some(&ClusterNodeObservedStatus::Unknown)
+    );
+
+    drop(client);
+    drop(store);
+    pg.cleanup().await;
+}

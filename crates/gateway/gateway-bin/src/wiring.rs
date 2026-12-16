@@ -678,6 +678,8 @@ const AUTO_TIER_CHECK_INTERVAL_MS: u64 = 30_000;
 const CONFIG_SYNC_RETRY_MIN_MS: u64 = 10_000;
 const CONFIG_SYNC_RETRY_MAX_MS: u64 = 60_000;
 const HANDOVER_LOAD_MAX_AGE_MS: u64 = 15_000;
+const CLUSTER_NODE_FALLBACK_MAX_STALE_MS: u64 = 30_000;
+const CLUSTER_NODE_ERROR_WARN_INTERVAL_MS: u64 = 30_000;
 #[cfg(unix)]
 const DEFAULT_GEMINI_HOST_SOCKET: &str = "/run/vm2api-gemini/control.sock";
 #[cfg(unix)]
@@ -783,6 +785,90 @@ struct GeminiHostListView {
     oauth_runtime_issue: bool,
 }
 
+#[derive(Clone, Debug)]
+enum ClusterNodeFallbackView {
+    /// `live_sources` (`ClusterManager`) is attached; DB fallback query was intentionally skipped.
+    SkippedLiveSources,
+    /// Fresh DB snapshot from `cluster_nodes`.
+    Fresh(gateway_store::ClusterNodeTopologyLoad),
+    /// Transient PG error occurred; bounded last-known-good snapshot is temporarily retained.
+    Stale(gateway_store::ClusterNodeTopologyLoad),
+    /// DB unavailable beyond stale TTL, permission denied, or never loaded: fail closed for remote nodes.
+    Unavailable,
+}
+
+#[derive(Default)]
+struct ClusterNodeFallbackState {
+    last_valid: Option<(u64, gateway_store::ClusterNodeTopologyLoad)>,
+    consecutive_failures: u64,
+    total_failures: u64,
+    last_warn_at_ms: u64,
+}
+
+impl ClusterNodeFallbackState {
+    fn record_success(
+        &mut self,
+        now_ms: u64,
+        load: gateway_store::ClusterNodeTopologyLoad,
+    ) -> ClusterNodeFallbackView {
+        if self.consecutive_failures > 0 {
+            info!(
+                recovered_after_failures = self.consecutive_failures,
+                total_failures = self.total_failures,
+                capability = ?load.capability,
+                nodes = load.nodes.len(),
+                "rust topology: cluster_nodes fallback query recovered"
+            );
+            self.consecutive_failures = 0;
+        }
+        self.last_valid = Some((now_ms, load.clone()));
+        ClusterNodeFallbackView::Fresh(load)
+    }
+
+    fn record_error(
+        &mut self,
+        now_ms: u64,
+        err: gateway_store::ClusterNodeQueryError,
+    ) -> ClusterNodeFallbackView {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.total_failures = self.total_failures.saturating_add(1);
+        let (kind, allow_stale) = match &err {
+            gateway_store::ClusterNodeQueryError::MissingTable => ("missing_table", false),
+            gateway_store::ClusterNodeQueryError::MissingColumn(_) => ("missing_column", false),
+            gateway_store::ClusterNodeQueryError::PermissionDenied(_) => {
+                ("permission_denied", false)
+            }
+            gateway_store::ClusterNodeQueryError::Transient(_) => ("transient", true),
+        };
+        let retained_stale = if allow_stale {
+            self.last_valid
+                .as_ref()
+                .filter(|(at, _)| now_ms.saturating_sub(*at) <= CLUSTER_NODE_FALLBACK_MAX_STALE_MS)
+                .map(|(_, load)| load.clone())
+        } else {
+            self.last_valid = None;
+            None
+        };
+        let should_warn = self.consecutive_failures == 1
+            || now_ms.saturating_sub(self.last_warn_at_ms) >= CLUSTER_NODE_ERROR_WARN_INTERVAL_MS;
+        if should_warn {
+            self.last_warn_at_ms = now_ms;
+            warn!(
+                error = %err,
+                error_kind = kind,
+                consecutive_failures = self.consecutive_failures,
+                total_failures = self.total_failures,
+                retained_stale = retained_stale.is_some(),
+                "rust topology: cluster_nodes fallback query failed"
+            );
+        }
+        match retained_stale {
+            Some(load) => ClusterNodeFallbackView::Stale(load),
+            None => ClusterNodeFallbackView::Unavailable,
+        }
+    }
+}
+
 struct GatheredTopology {
     input: TopologyInput,
     records_fingerprint: u64,
@@ -796,7 +882,7 @@ struct GatheredTopology {
     ipv6_enabled: bool,
     daily_sessions_used: HashMap<String, u32>,
     daily_gate_enabled: bool,
-    cluster_node_statuses: HashMap<String, String>,
+    cluster_node_fallback: ClusterNodeFallbackView,
     pg_ok: bool,
 }
 
@@ -1064,6 +1150,7 @@ struct RustTopologyInner {
     auto_tier_checked_at: AtomicU64,
     retry: Mutex<Option<(u64, u64)>>,
     pushed: Mutex<PushedTelemetryState>,
+    cluster_node_fallback: Mutex<ClusterNodeFallbackState>,
     sync_lock: tokio::sync::Mutex<()>,
 }
 
@@ -1099,6 +1186,7 @@ impl RustTopologyController {
                 auto_tier_checked_at: AtomicU64::new(0),
                 retry: Mutex::new(None),
                 pushed: Mutex::new(PushedTelemetryState::default()),
+                cluster_node_fallback: Mutex::new(ClusterNodeFallbackState::default()),
                 sync_lock: tokio::sync::Mutex::new(()),
             }),
         }
@@ -1135,6 +1223,15 @@ impl RustTopologyController {
             .to_owned();
         let day_key = resolve_day_key_in_tz(now_u64, &reset_tz);
 
+        let has_live_sources = self.inner.live_sources.get().is_some();
+        let cluster_nodes_fut = async {
+            if has_live_sources {
+                None
+            } else {
+                Some(sched_store.load_topology_cluster_nodes().await)
+            }
+        };
+
         let (
             disk_res,
             pools_res,
@@ -1163,7 +1260,7 @@ impl RustTopologyController {
             sched_store.load_setting_json("gemini_slot_prefs"),
             sched_store.load_setting_json("credential_health_policy"),
             sched_store.load_topology_daily_sessions_used(&day_key),
-            sched_store.load_topology_cluster_node_statuses(),
+            cluster_nodes_fut,
             fetch_gemini_host_list(),
         );
 
@@ -1226,7 +1323,19 @@ impl RustTopologyController {
             }
         }
         let daily_sessions_used = daily_used_res.unwrap_or_default();
-        let cluster_node_statuses = cluster_nodes_res.unwrap_or_default();
+        let cluster_node_fallback = match cluster_nodes_res {
+            None => ClusterNodeFallbackView::SkippedLiveSources,
+            Some(Ok(load)) => self
+                .inner
+                .cluster_node_fallback
+                .lock()
+                .record_success(now_u64, load),
+            Some(Err(err)) => self
+                .inner
+                .cluster_node_fallback
+                .lock()
+                .record_error(now_u64, err),
+        };
 
         // Collect engine live 7d resets for auto-tier fallback (in-process, zero IPC).
         let live_snap = self.inner.engine.live_snapshot();
@@ -1327,7 +1436,7 @@ impl RustTopologyController {
             ipv6_enabled,
             daily_sessions_used,
             daily_gate_enabled,
-            cluster_node_statuses,
+            cluster_node_fallback,
             pg_ok,
         }
     }
@@ -1341,26 +1450,8 @@ impl RustTopologyController {
         *r = Some((now_ms.saturating_add(delay), delay));
     }
 
-    fn data_path_for(&self, vm: &Value, node_statuses: &HashMap<String, String>) -> DataPath {
-        let Some(node_id) = vm
-            .get("node_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return DataPath::Local;
-        };
-        if node_statuses
-            .get(node_id)
-            .is_some_and(|st| st == "offline" || st == "dead" || st == "disabled")
-        {
-            return DataPath::Offline;
-        }
-        if self.inner.direct_dialer.get_link(node_id).is_some() {
-            DataPath::Direct
-        } else {
-            DataPath::Ssh
-        }
+    fn data_path_for(&self, vm: &Value, fallback: &ClusterNodeFallbackView) -> DataPath {
+        resolve_fallback_data_path(&self.inner.direct_dialer, vm, fallback)
     }
 
     fn push_telemetry(&self, gathered: &GatheredTopology, diff: bool) -> usize {
@@ -1436,7 +1527,7 @@ impl RustTopologyController {
                             }
                             dp => dp,
                         },
-                        None => self.data_path_for(raw, &gathered.cluster_node_statuses),
+                        None => self.data_path_for(raw, &gathered.cluster_node_fallback),
                     };
                     SlotGate {
                         raw: raw.clone(),
@@ -1639,6 +1730,59 @@ impl RustTopologyController {
     }
 }
 
+fn resolve_fallback_data_path(
+    direct_dialer: &ClusterDirectDialer,
+    vm: &Value,
+    fallback: &ClusterNodeFallbackView,
+) -> DataPath {
+    let Some(node_id) = vm
+        .get("node_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return DataPath::Local;
+    };
+    let load = match fallback {
+        ClusterNodeFallbackView::Fresh(load) | ClusterNodeFallbackView::Stale(load) => load,
+        ClusterNodeFallbackView::SkippedLiveSources | ClusterNodeFallbackView::Unavailable => {
+            return DataPath::Offline;
+        }
+    };
+    if load.capability == gateway_store::ClusterNodesSchemaCapability::MissingTable {
+        return DataPath::Offline;
+    }
+    let Some(status) = load.nodes.get(node_id).copied() else {
+        return DataPath::Offline;
+    };
+    match status {
+        gateway_store::ClusterNodeObservedStatus::Offline
+        | gateway_store::ClusterNodeObservedStatus::Disabled => DataPath::Offline,
+        gateway_store::ClusterNodeObservedStatus::Online => {
+            if direct_dialer.get_link(node_id).is_some() {
+                DataPath::Direct
+            } else {
+                DataPath::Ssh
+            }
+        }
+        gateway_store::ClusterNodeObservedStatus::Unknown => {
+            if direct_dialer.get_link(node_id).is_some() {
+                DataPath::Direct
+            } else if vm
+                .pointer("/runtime/kernel_socket")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|sock| Path::new(sock).exists())
+            {
+                DataPath::Ssh
+            } else {
+                DataPath::Offline
+            }
+        }
+    }
+}
+
 /// Fully wired production Rust dataplane runtime connecting all workspace crates and
 /// supervising every background task via a unified `tokio::sync::watch` cancellation channel.
 pub struct WiredGatewayRuntime {
@@ -1801,7 +1945,7 @@ impl WiredGatewayRuntime {
             Arc::clone(&crag_client),
             api_direct_client,
         )
-        .with_codex_client(codex_client)
+        .with_codex_client(Arc::clone(&codex_client))
         .with_gemini_client(gemini_client)
         .with_spec_registry(Arc::clone(&spec_registry))
         .with_price_catalog(Arc::clone(&price_catalog))
@@ -1897,6 +2041,35 @@ impl WiredGatewayRuntime {
         );
         bg_tasks.push(("spec_hot_reload_watcher", spec_watcher));
         task_names.push("spec_hot_reload_watcher");
+
+        // 1c. Periodic Codex UDS idle connection reaper so idle/stopped slots do not pin
+        //     keep-alive HTTP/1.1 connections and buffers inside `kin-codex-kernel`.
+        {
+            let reaper_client = Arc::clone(&codex_client);
+            let mut rx = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(30));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let _ = ticker.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ticker.tick() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                            let _ = reaper_client.reap_idle_connections();
+                        }
+                    }
+                }
+            });
+            bg_tasks.push(("codex_uds_pool_reaper", handle));
+            task_names.push("codex_uds_pool_reaper");
+        }
 
         // 1c. Native 1.4 scheduler persistence flusher (1s interval + immediate admin-mutation wake, leader-only, ACK after DB commit).
         {
@@ -2836,5 +3009,191 @@ mod tests {
         engine.set_role(Role::Standby);
         assert!(!is_active_leader(&engine, &None));
         assert!(!is_active_leader(&engine, &coord(GatewayRole::Leader)));
+    }
+
+    #[test]
+    fn cluster_node_fallback_distinguishes_local_online_offline_disabled_unknown_deleted_and_outage()
+    {
+        let relay_dir = std::env::temp_dir().join(format!(
+            "vm2-wiring-cluster-fallback-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&relay_dir);
+        let relay_sock = relay_dir.join("relay.sock");
+        std::fs::write(&relay_sock, b"").unwrap();
+
+        let direct_dialer = ClusterDirectDialer::new();
+        direct_dialer.upsert_link(gateway_upstream::ClusterDirectLinkConfig {
+            node_id: compact_str::CompactString::const_new("node-direct"),
+            address: "10.0.0.10".to_owned(),
+            port: 7790,
+            token: "t".repeat(32),
+            cert_sha256: "a".repeat(64),
+        });
+        direct_dialer.upsert_link(gateway_upstream::ClusterDirectLinkConfig {
+            node_id: compact_str::CompactString::const_new("node-disabled-direct"),
+            address: "10.0.0.11".to_owned(),
+            port: 7790,
+            token: "t".repeat(32),
+            cert_sha256: "b".repeat(64),
+        });
+
+        let mut nodes = HashMap::new();
+        nodes.insert(
+            "node-online".to_owned(),
+            gateway_store::ClusterNodeObservedStatus::Online,
+        );
+        nodes.insert(
+            "node-direct".to_owned(),
+            gateway_store::ClusterNodeObservedStatus::Unknown,
+        );
+        nodes.insert(
+            "node-offline".to_owned(),
+            gateway_store::ClusterNodeObservedStatus::Offline,
+        );
+        nodes.insert(
+            "node-disabled-direct".to_owned(),
+            gateway_store::ClusterNodeObservedStatus::Disabled,
+        );
+        nodes.insert(
+            "node-unknown-relay".to_owned(),
+            gateway_store::ClusterNodeObservedStatus::Unknown,
+        );
+        nodes.insert(
+            "node-unknown-bare".to_owned(),
+            gateway_store::ClusterNodeObservedStatus::Unknown,
+        );
+
+        let load = gateway_store::ClusterNodeTopologyLoad {
+            capability: gateway_store::ClusterNodesSchemaCapability::WithStatus,
+            nodes,
+        };
+        let mut fb_state = ClusterNodeFallbackState::default();
+        let fresh = fb_state.record_success(10_000, load);
+
+        // Local VM stays Local regardless of DB state
+        assert_eq!(
+            resolve_fallback_data_path(&direct_dialer, &serde_json::json!({"id": "vm-loc"}), &fresh),
+            DataPath::Local
+        );
+        assert_eq!(
+            resolve_fallback_data_path(
+                &direct_dialer,
+                &serde_json::json!({"id": "vm-loc"}),
+                &ClusterNodeFallbackView::Unavailable
+            ),
+            DataPath::Local
+        );
+
+        // Remote states
+        assert_eq!(
+            resolve_fallback_data_path(
+                &direct_dialer,
+                &serde_json::json!({"id": "v1", "node_id": "node-online"}),
+                &fresh
+            ),
+            DataPath::Ssh
+        );
+        assert_eq!(
+            resolve_fallback_data_path(
+                &direct_dialer,
+                &serde_json::json!({"id": "v2", "node_id": "node-direct"}),
+                &fresh
+            ),
+            DataPath::Direct
+        );
+        assert_eq!(
+            resolve_fallback_data_path(
+                &direct_dialer,
+                &serde_json::json!({"id": "v3", "node_id": "node-offline"}),
+                &fresh
+            ),
+            DataPath::Offline
+        );
+        // Disabled node must NEVER be routed even if a stale direct link exists
+        assert_eq!(
+            resolve_fallback_data_path(
+                &direct_dialer,
+                &serde_json::json!({"id": "v4", "node_id": "node-disabled-direct"}),
+                &fresh
+            ),
+            DataPath::Offline
+        );
+        // Deleted / unregistered node fails closed
+        assert_eq!(
+            resolve_fallback_data_path(
+                &direct_dialer,
+                &serde_json::json!({"id": "v5", "node_id": "node-deleted"}),
+                &fresh
+            ),
+            DataPath::Offline
+        );
+        // Unknown status with live relay socket vs bare unknown (fail-closed)
+        assert_eq!(
+            resolve_fallback_data_path(
+                &direct_dialer,
+                &serde_json::json!({"id": "v6", "node_id": "node-unknown-relay", "runtime": {"kernel_socket": relay_sock.to_string_lossy()}}),
+                &fresh
+            ),
+            DataPath::Ssh
+        );
+        assert_eq!(
+            resolve_fallback_data_path(
+                &direct_dialer,
+                &serde_json::json!({"id": "v7", "node_id": "node-unknown-bare"}),
+                &fresh
+            ),
+            DataPath::Offline
+        );
+
+        // Transient PG outage within stale TTL retains last valid snapshot
+        let stale = fb_state.record_error(
+            20_000,
+            gateway_store::ClusterNodeQueryError::Transient("pg paused".into()),
+        );
+        assert!(matches!(stale, ClusterNodeFallbackView::Stale(_)));
+        assert_eq!(
+            resolve_fallback_data_path(
+                &direct_dialer,
+                &serde_json::json!({"id": "v1", "node_id": "node-online"}),
+                &stale
+            ),
+            DataPath::Ssh
+        );
+
+        // Once stale TTL expires (>30s), remote nodes fail closed (no permanent stale pinning)
+        let expired = fb_state.record_error(
+            50_000,
+            gateway_store::ClusterNodeQueryError::Transient("pg still down".into()),
+        );
+        assert!(matches!(expired, ClusterNodeFallbackView::Unavailable));
+        assert_eq!(
+            resolve_fallback_data_path(
+                &direct_dialer,
+                &serde_json::json!({"id": "v1", "node_id": "node-online"}),
+                &expired
+            ),
+            DataPath::Offline
+        );
+
+        // Permission error never retains stale state
+        let mut perm_state = ClusterNodeFallbackState::default();
+        let _ = perm_state.record_success(
+            10_000,
+            gateway_store::ClusterNodeTopologyLoad {
+                capability: gateway_store::ClusterNodesSchemaCapability::IdOnly,
+                nodes: HashMap::from([(
+                    "node-direct".to_owned(),
+                    gateway_store::ClusterNodeObservedStatus::Unknown,
+                )]),
+            },
+        );
+        let perm_view = perm_state.record_error(
+            12_000,
+            gateway_store::ClusterNodeQueryError::PermissionDenied("42501".into()),
+        );
+        assert!(matches!(perm_view, ClusterNodeFallbackView::Unavailable));
+
+        let _ = std::fs::remove_dir_all(&relay_dir);
     }
 }

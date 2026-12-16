@@ -712,6 +712,10 @@ impl FailoverRunner {
             body.unwrap_or(&empty),
             Some(routing_raw),
         );
+        self.pin_resolved_cache_ttl(conversation_key, wanted)
+    }
+
+    pub fn pin_resolved_cache_ttl(&self, conversation_key: &str, wanted: CacheTtl) -> CacheTtl {
         let now_ms = self.engine.now_ms();
         self.conversation_cache_ttl_pin
             .lock()

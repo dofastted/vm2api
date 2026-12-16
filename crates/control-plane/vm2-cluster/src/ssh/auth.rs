@@ -5,13 +5,13 @@
 //! server). Driven by [`AuthPlan::next`] exactly like ssh2 drives `authHandler(methodsLeft,
 //! partialSuccess, next)`.
 
+use crate::ssh::agent_ref::parse_agent_ref;
+
 /// One configured method.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthMethod {
-    PublicKey {
-        key: String,
-        passphrase: Option<String>,
-    },
+    /// Delegated signing through `/run/vm2api-ssh/<key_id>.sock` (never reads private key bytes).
+    Agent { key_id: String },
     Password(String),
     /// Every prompt is answered with the password.
     KeyboardInteractive(String),
@@ -21,7 +21,7 @@ impl AuthMethod {
     /// ssh2 / RFC 4252 method name.
     pub fn kind(&self) -> &'static str {
         match self {
-            AuthMethod::PublicKey { .. } => "publickey",
+            AuthMethod::Agent { .. } => "publickey",
             AuthMethod::Password(_) => "password",
             AuthMethod::KeyboardInteractive(_) => "keyboard-interactive",
         }
@@ -29,6 +29,7 @@ impl AuthMethod {
 }
 
 /// Stored credentials (`{ username, authType, password, privateKey, passphrase }`).
+/// In `key` mode, `private_key` MUST be a literal `agent:<id>` reference and `passphrase` is NULL.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Credentials {
     pub username: String,
@@ -51,10 +52,9 @@ impl AuthPlan {
     pub fn new(creds: &Credentials) -> Self {
         let mut methods = Vec::new();
         if creds.auth_type == "key" {
-            if let Some(k) = creds.private_key.as_ref().filter(|k| !k.is_empty()) {
-                methods.push(AuthMethod::PublicKey {
-                    key: k.clone(),
-                    passphrase: creds.passphrase.clone().filter(|p| !p.is_empty()),
+            if let Some(key_id) = creds.private_key.as_deref().and_then(parse_agent_ref) {
+                methods.push(AuthMethod::Agent {
+                    key_id: key_id.to_owned(),
                 });
             }
         }

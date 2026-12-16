@@ -38,6 +38,7 @@ const MESSAGES = {
   license_redeem_subscription:
     'This slot uses a host subscription. Its permit cannot be replaced by device redemption.',
   license_redeem_service: 'CRAG Authority is unavailable. Retry the same voucher on this slot.',
+  machine_code_upload_disabled: 'Machine code upload to external authorities is disabled.',
 }
 const STATES = {
   license_required: 'unlicensed',
@@ -1306,7 +1307,57 @@ export function activateCragLicense(projectRoot, vm, code) {
   }
 }
 
+function stringContainsMachineCode(raw) {
+  if (typeof raw !== 'string') return false
+  const lower = raw.toLowerCase()
+  if (lower.includes('cragm1.') || lower.includes('machine_id_hash') || lower.includes('device_public_key')) {
+    return true
+  }
+  const trimmed = raw.trim()
+  if (trimmed.length >= 24 && trimmed.length <= 8192) {
+    for (const enc of ['base64url', 'base64', 'hex']) {
+      try {
+        if (enc === 'hex' && (trimmed.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(trimmed))) continue
+        const decoded = Buffer.from(trimmed, enc).toString('utf8').toLowerCase()
+        if (
+          decoded.includes('cragm1.') ||
+          decoded.includes('machine_id_hash') ||
+          decoded.includes('device_public_key')
+        ) {
+          return true
+        }
+      } catch {}
+    }
+  }
+  return false
+}
+
+export function payloadContainsMachineCode(value) {
+  if (typeof value === 'string') return stringContainsMachineCode(value)
+  if (Array.isArray(value)) return value.some((item) => payloadContainsMachineCode(item))
+  if (value && typeof value === 'object') {
+    for (const [k, v] of Object.entries(value)) {
+      const kl = k.toLowerCase()
+      if (
+        kl === 'machine_code' ||
+        kl === 'machinecode' ||
+        kl === 'machine_id_hash' ||
+        kl === 'machineidhash' ||
+        kl === 'device_public_key' ||
+        kl === 'devicepublickey'
+      ) {
+        return true
+      }
+      if (payloadContainsMachineCode(v)) return true
+    }
+  }
+  return false
+}
+
 async function requestVoucher(action, body, fetchImpl) {
+  if (action === 'redeem' || payloadContainsMachineCode(body)) {
+    throw new CragLicenseError('machine_code_upload_disabled', 403)
+  }
   let response
   try {
     response = await fetchImpl(`${DEVICE_ACTIVATION_URL}/${action}`, {
@@ -1365,6 +1416,23 @@ export function resolveCragVoucherKind(projectRoot, vm, voucher, fetchImpl = glo
 }
 
 export async function redeemCragDeviceVoucher(
+  projectRoot,
+  vm,
+  voucher,
+  { fetchImpl = globalThis.fetch, getTarget } = {},
+) {
+  // Hard privacy boundary: redeeming a device voucher requires uploading the VM's `CRAGM1`
+  // machine code to an external endpoint. Fail closed before creating device keys, writing
+  // files, or making any outbound network call. Local registration verification stays intact.
+  void projectRoot
+  void vm
+  void voucher
+  void fetchImpl
+  void getTarget
+  throw new CragLicenseError('machine_code_upload_disabled', 403)
+}
+
+async function _legacyRedeemCragDeviceVoucherDisabled(
   projectRoot,
   vm,
   voucher,

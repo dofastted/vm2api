@@ -457,6 +457,9 @@ impl GeminiCragSubscription {
         body: Map<String, Value>,
         wrap_v2: bool,
     ) -> GResult<Value> {
+        if action == "bind" || payload_contains_machine_code_value(&Value::Object(body.clone())) {
+            return Err(gfail("machine_code_upload_disabled", 403));
+        }
         let mut headers = vec![
             ("content-type".to_owned(), "application/json".to_owned()),
             ("accept".to_owned(), "application/json".to_owned()),
@@ -1483,6 +1486,11 @@ impl GeminiCragSubscription {
         if parse_machine_code(&machine)? != env_id {
             return Err(gfail("license_binding_mismatch", 409));
         }
+        // Hard privacy boundary: binding a Gemini environment uploads its `CRAGM1` machine_code
+        // to the external subscription authority. Fail closed BEFORE writing `sync_marker` or
+        // making any outbound network request. Local entitlement/permit verification stays intact.
+        return Err(gfail("machine_code_upload_disabled", 403));
+        #[allow(unreachable_code)]
         publish(&self.paths.sync_marker(), "pending\n", 0o644, false)?;
         let res: GResult<Value> = async {
             let wrap = self.trust.supports_wrap_v2().await;
@@ -2427,6 +2435,70 @@ impl GeminiCragSubscription {
     }
 }
 
+fn payload_contains_machine_code_value(value: &Value) -> bool {
+    fn string_has_machine_code(raw: &str) -> bool {
+        let lower = raw.to_ascii_lowercase();
+        if lower.contains("cragm1.")
+            || lower.contains("machine_id_hash")
+            || lower.contains("device_public_key")
+        {
+            return true;
+        }
+        let trimmed = raw.trim();
+        if trimmed.len() >= 24 && trimmed.len() <= 8192 {
+            if let Ok(bytes) = base64::Engine::decode(
+                &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                trimmed.trim_end_matches('='),
+            )
+            .or_else(|_| {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, trimmed)
+            }) {
+                if let Ok(decoded) = std::str::from_utf8(&bytes) {
+                    let dl = decoded.to_ascii_lowercase();
+                    if dl.contains("cragm1.")
+                        || dl.contains("machine_id_hash")
+                        || dl.contains("device_public_key")
+                    {
+                        return true;
+                    }
+                }
+            }
+            if trimmed.len() % 2 == 0 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+                if let Ok(bytes) = hex::decode(trimmed) {
+                    if let Ok(decoded) = std::str::from_utf8(&bytes) {
+                        let dl = decoded.to_ascii_lowercase();
+                        if dl.contains("cragm1.")
+                            || dl.contains("machine_id_hash")
+                            || dl.contains("device_public_key")
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    match value {
+        Value::String(s) => string_has_machine_code(s),
+        Value::Array(items) => items.iter().any(payload_contains_machine_code_value),
+        Value::Object(map) => map.iter().any(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            matches!(
+                kl.as_str(),
+                "machine_code"
+                    | "machinecode"
+                    | "machine_id_hash"
+                    | "machineidhash"
+                    | "device_public_key"
+                    | "devicepublickey"
+            ) || payload_contains_machine_code_value(v)
+        }),
+        _ => false,
+    }
+}
+
 struct BusyGuard<'a>(&'a AtomicBool);
 
 impl Drop for BusyGuard<'_> {
@@ -2467,9 +2539,35 @@ impl crate::background::SubscriptionMaintenance for GeminiCragSubscription {
     async fn recover(&self) -> Result<(), PanelError> {
         GeminiCragSubscription::recover(self).await.map(|_| ())
     }
-    async fn refresh_expired_entitlement(&self) -> Result<(), PanelError> {
-        GeminiCragSubscription::refresh_expired_entitlement(self)
-            .await
-            .map(|_| ())
+}
+
+#[cfg(test)]
+mod machine_code_egress_tests {
+    use super::payload_contains_machine_code_value;
+    use serde_json::json;
+
+    #[test]
+    fn blocks_cragm1_and_encoded_machine_code_equivalents_but_allows_benign_payloads() {
+        let b64_payload = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            br#"{"version":1,"product":"crag-v2","vm_id":"gem-1","machine_id_hash":"aa","device_public_key":"bb"}"#,
+        );
+        let hex_payload = hex::encode(b"CRAGM1.payload");
+        assert!(payload_contains_machine_code_value(&json!({
+            "machine_code": "anything"
+        })));
+        assert!(payload_contains_machine_code_value(&json!({
+            "nested": { "blob": format!("CRAGM1.{b64_payload}") }
+        })));
+        assert!(payload_contains_machine_code_value(&json!({
+            "opaque": b64_payload
+        })));
+        assert!(payload_contains_machine_code_value(&json!({
+            "hex_copy": hex_payload
+        })));
+        assert!(!payload_contains_machine_code_value(&json!({
+            "host_id": "host-1",
+            "env_id": "gem-1"
+        })));
     }
 }

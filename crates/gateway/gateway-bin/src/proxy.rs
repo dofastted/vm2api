@@ -244,6 +244,233 @@ impl GatewayRuntimeMeta {
     }
 }
 
+/// Default global cap on in-flight buffered inbound HTTP request bodies across all connections
+/// (including requests waiting on authentication or concurrency permits). Override with
+/// `KIN_GATEWAY_MAX_INBOUND_BODY_BYTES`.
+pub const DEFAULT_MAX_INBOUND_BODY_BYTES: usize = 128 * 1024 * 1024;
+const INBOUND_BODY_BUDGET_UNIT_BYTES: usize = 4 * 1024;
+/// Initial reservation for chunked/unknown-length inbound streams before body read completes.
+const INBOUND_BODY_CHUNKED_INITIAL_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InboundBodyBudgetSnapshot {
+    pub limit_bytes: usize,
+    pub in_use_bytes: usize,
+    pub peak_bytes: usize,
+    pub waiting: usize,
+    pub rejected: u64,
+}
+
+/// Global byte-bounded admission budget for inbound HTTP request bodies before decompression
+/// and concurrency-slot queuing. Uses 4 KiB semaphore units so `u32` permit counts safely cover
+/// multi-gigabyte ceilings without overflow.
+pub struct InboundBodyBudget {
+    limit_units: u32,
+    limit_bytes: usize,
+    sem: Arc<tokio::sync::Semaphore>,
+    in_use_bytes: std::sync::atomic::AtomicUsize,
+    peak_bytes: std::sync::atomic::AtomicUsize,
+    waiting: std::sync::atomic::AtomicUsize,
+    rejected: std::sync::atomic::AtomicU64,
+}
+
+pub struct InboundBodyPermit {
+    budget: Arc<InboundBodyBudget>,
+    _permits: tokio::sync::OwnedSemaphorePermit,
+    reserved_units: u32,
+    accounted_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InboundBodyBudgetError {
+    ExceedsGlobalBudget { requested: usize, limit: usize },
+    TimedOut,
+}
+
+impl InboundBodyBudget {
+    pub fn from_env() -> Arc<Self> {
+        let limit = std::env::var("KIN_GATEWAY_MAX_INBOUND_BODY_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n >= INBOUND_BODY_BUDGET_UNIT_BYTES)
+            .unwrap_or(DEFAULT_MAX_INBOUND_BODY_BYTES);
+        Self::new(limit)
+    }
+
+    pub fn new(limit_bytes: usize) -> Arc<Self> {
+        let aligned_units = Self::bytes_to_units(limit_bytes.max(INBOUND_BODY_BUDGET_UNIT_BYTES));
+        let aligned_bytes = (aligned_units as usize).saturating_mul(INBOUND_BODY_BUDGET_UNIT_BYTES);
+        Arc::new(Self {
+            limit_units: aligned_units,
+            limit_bytes: aligned_bytes,
+            sem: Arc::new(tokio::sync::Semaphore::new(aligned_units as usize)),
+            in_use_bytes: std::sync::atomic::AtomicUsize::new(0),
+            peak_bytes: std::sync::atomic::AtomicUsize::new(0),
+            waiting: std::sync::atomic::AtomicUsize::new(0),
+            rejected: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn bytes_to_units(bytes: usize) -> u32 {
+        if bytes == 0 {
+            return 1;
+        }
+        let units = bytes.div_ceil(INBOUND_BODY_BUDGET_UNIT_BYTES);
+        u32::try_from(units).unwrap_or(u32::MAX)
+    }
+
+    pub fn snapshot(&self) -> InboundBodyBudgetSnapshot {
+        InboundBodyBudgetSnapshot {
+            limit_bytes: self.limit_bytes,
+            in_use_bytes: self.in_use_bytes.load(Ordering::Relaxed),
+            peak_bytes: self.peak_bytes.load(Ordering::Relaxed),
+            waiting: self.waiting.load(Ordering::Relaxed),
+            rejected: self.rejected.load(Ordering::Relaxed),
+        }
+    }
+
+    fn record_in_use_add(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        let prev = self.in_use_bytes.fetch_add(delta, Ordering::Relaxed);
+        let cur = prev.saturating_add(delta);
+        self.peak_bytes.fetch_max(cur, Ordering::Relaxed);
+    }
+
+    fn record_in_use_sub(&self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        let _ = self
+            .in_use_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(delta))
+            });
+    }
+
+    pub async fn reserve_before_read(
+        self: &Arc<Self>,
+        expected_bytes: usize,
+        deadline: tokio::time::Instant,
+    ) -> Result<InboundBodyPermit, InboundBodyBudgetError> {
+        let units = Self::bytes_to_units(expected_bytes);
+        if units > self.limit_units {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(InboundBodyBudgetError::ExceedsGlobalBudget {
+                requested: expected_bytes,
+                limit: self.limit_bytes,
+            });
+        }
+        let permit = match Arc::clone(&self.sem).try_acquire_many_owned(units) {
+            Ok(p) => p,
+            Err(_) => {
+                struct WaitGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+                impl Drop for WaitGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::Relaxed);
+                    }
+                }
+                self.waiting.fetch_add(1, Ordering::Relaxed);
+                let _wait_guard = WaitGuard(&self.waiting);
+                match tokio::time::timeout_at(
+                    deadline,
+                    Arc::clone(&self.sem).acquire_many_owned(units),
+                )
+                .await
+                {
+                    Ok(Ok(p)) => p,
+                    _ => {
+                        self.rejected.fetch_add(1, Ordering::Relaxed);
+                        return Err(InboundBodyBudgetError::TimedOut);
+                    }
+                }
+            }
+        };
+        let accounted_bytes = (units as usize).saturating_mul(INBOUND_BODY_BUDGET_UNIT_BYTES);
+        self.record_in_use_add(accounted_bytes);
+        Ok(InboundBodyPermit {
+            budget: Arc::clone(self),
+            _permits: permit,
+            reserved_units: units,
+            accounted_bytes,
+        })
+    }
+}
+
+impl InboundBodyPermit {
+    /// Reconcile the reservation to the actual decompressed payload length: immediately returns
+    /// excess semaphore units on overestimate, or acquires additional units bounded by `deadline`
+    /// when a compressed/chunked body expands past the initial estimate.
+    pub async fn reconcile(
+        &mut self,
+        actual_bytes: usize,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), InboundBodyBudgetError> {
+        let target_units = InboundBodyBudget::bytes_to_units(actual_bytes);
+        if target_units > self.budget.limit_units {
+            self.budget.rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(InboundBodyBudgetError::ExceedsGlobalBudget {
+                requested: actual_bytes,
+                limit: self.budget.limit_bytes,
+            });
+        }
+        if target_units < self.reserved_units {
+            let excess = self.reserved_units - target_units;
+            if let Some(split) = self._permits.split(excess as usize) {
+                drop(split);
+                self.reserved_units = target_units;
+            }
+        } else if target_units > self.reserved_units {
+            let need = target_units - self.reserved_units;
+            let extra = match Arc::clone(&self.budget.sem).try_acquire_many_owned(need) {
+                Ok(p) => p,
+                Err(_) => {
+                    struct WaitGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+                    impl Drop for WaitGuard<'_> {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    self.budget.waiting.fetch_add(1, Ordering::Relaxed);
+                    let _wait_guard = WaitGuard(&self.budget.waiting);
+                    match tokio::time::timeout_at(
+                        deadline,
+                        Arc::clone(&self.budget.sem).acquire_many_owned(need),
+                    )
+                    .await
+                    {
+                        Ok(Ok(p)) => p,
+                        _ => {
+                            self.budget.rejected.fetch_add(1, Ordering::Relaxed);
+                            return Err(InboundBodyBudgetError::TimedOut);
+                        }
+                    }
+                }
+            };
+            self._permits.merge(extra);
+            self.reserved_units = target_units;
+        }
+        let target_bytes = (self.reserved_units as usize)
+            .saturating_mul(INBOUND_BODY_BUDGET_UNIT_BYTES);
+        if target_bytes > self.accounted_bytes {
+            self.budget
+                .record_in_use_add(target_bytes - self.accounted_bytes);
+        } else if self.accounted_bytes > target_bytes {
+            self.budget
+                .record_in_use_sub(self.accounted_bytes - target_bytes);
+        }
+        self.accounted_bytes = target_bytes;
+        Ok(())
+    }
+}
+
+impl Drop for InboundBodyPermit {
+    fn drop(&mut self) {
+        self.budget.record_in_use_sub(self.accounted_bytes);
+    }
+}
+
 #[derive(Clone)]
 pub struct GatewayHttpState {
     pub handover: Arc<HandoverCoordinator>,
@@ -259,6 +486,7 @@ pub struct GatewayHttpState {
     pub rate_limiter: Option<GatewayRateLimiter>,
     pub self_rate_limiter: GatewayRateLimiter,
     pub max_body_bytes: usize,
+    pub inbound_body_budget: Arc<InboundBodyBudget>,
     pub restoring: Arc<AtomicBool>,
     pub runtime_meta: Arc<GatewayRuntimeMeta>,
     /// Route ownership manifest: classifies every request forwarded to Node (observe only).
@@ -296,6 +524,7 @@ impl GatewayHttpState {
             rate_limiter: None,
             self_rate_limiter: GatewayRateLimiter::new(60.0, 1.0, true),
             max_body_bytes: crate::config::DEFAULT_MAX_BODY_CEILING_BYTES,
+            inbound_body_budget: InboundBodyBudget::from_env(),
             restoring: Arc::new(AtomicBool::new(restoring_env)),
             runtime_meta: Arc::new(GatewayRuntimeMeta::default()),
             route_ownership: Arc::new(RouteOwnership::embedded_default()),
@@ -335,6 +564,11 @@ impl GatewayHttpState {
 
     pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
         self.max_body_bytes = max_body_bytes;
+        self
+    }
+
+    pub fn with_max_inbound_body_bytes(mut self, max_inbound_body_bytes: usize) -> Self {
+        self.inbound_body_budget = InboundBodyBudget::new(max_inbound_body_bytes);
         self
     }
 
@@ -2337,6 +2571,56 @@ async fn handle_unified_http_inner(
         }
     }
 
+    // Fast Content-Length check before allocating any body buffer.
+    let declared_content_len = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok());
+    if let Some(cl) = declared_content_len {
+        if cl > body_limit {
+            return localized_error_response(
+                proto,
+                413,
+                "payload_too_large",
+                format!("request Content-Length {cl} exceeds limit of {body_limit} bytes"),
+            );
+        }
+    }
+
+    // Reserve bounded global inbound body memory BEFORE reading or decompressing the body so
+    // burst arrivals queuing for auth/concurrency cannot exhaust host RAM.
+    let initial_reserve_bytes = declared_content_len
+        .unwrap_or(INBOUND_BODY_CHUNKED_INITIAL_BYTES)
+        .min(body_limit);
+    let mut inbound_body_permit = match state
+        .inbound_body_budget
+        .reserve_before_read(initial_reserve_bytes, pre_auth_deadline)
+        .await
+    {
+        Ok(p) => p,
+        Err(InboundBodyBudgetError::ExceedsGlobalBudget { requested, limit }) => {
+            return localized_error_response(
+                proto,
+                413,
+                "payload_too_large",
+                format!(
+                    "request body ({requested} bytes) exceeds gateway inbound memory budget ({limit} bytes)"
+                ),
+            );
+        }
+        Err(InboundBodyBudgetError::TimedOut) => {
+            return localized_error_response(
+                proto,
+                503,
+                "inbound_memory_budget_exhausted",
+                format!(
+                    "gateway inbound body memory budget saturated past pre-commit deadline ({pre_auth_deadline_ms}ms)"
+                ),
+            );
+        }
+    };
+
     let raw_bytes = match tokio::time::timeout_at(
         pre_auth_deadline,
         axum::body::to_bytes(body, body_limit),
@@ -2393,12 +2677,43 @@ async fn handle_unified_http_inner(
             }
         };
 
+    if let Err(err) = inbound_body_permit
+        .reconcile(plain_bytes.len(), pre_auth_deadline)
+        .await
+    {
+        return match err {
+            InboundBodyBudgetError::ExceedsGlobalBudget { requested, limit } => {
+                localized_error_response(
+                    proto,
+                    413,
+                    "payload_too_large",
+                    format!(
+                        "decompressed request body ({requested} bytes) exceeds gateway inbound memory budget ({limit} bytes)"
+                    ),
+                )
+            }
+            InboundBodyBudgetError::TimedOut => localized_error_response(
+                proto,
+                503,
+                "inbound_memory_budget_exhausted",
+                format!(
+                    "gateway inbound body memory budget saturated past pre-commit deadline ({pre_auth_deadline_ms}ms)"
+                ),
+            ),
+        };
+    }
+
     // Quick pre-auth platform fallback check so disabled platforms cleanly proxy to hosted Node
     // even before API-key/inbound-gate evaluation on non-owned families.
     if !is_explicit_gap && !state.dataplane_platforms.all_enabled() {
-        let mut model_probe = serde_json::from_slice::<serde_json::Value>(&plain_bytes)
+        #[derive(serde::Deserialize)]
+        struct ModelProbe {
+            #[serde(default)]
+            model: Option<String>,
+        }
+        let mut model_probe = serde_json::from_slice::<ModelProbe>(&plain_bytes)
             .ok()
-            .and_then(|v| v.get("model").and_then(|m| m.as_str()).map(str::to_owned))
+            .and_then(|v| v.model)
             .unwrap_or_default();
         if model_probe.trim().is_empty() {
             if let InboundEndpointKind::Gemini { ref path_and_query } = endpoint_kind {
@@ -2606,13 +2921,14 @@ async fn handle_unified_http_inner(
         .and_then(|v| v.to_str().ok())
         .unwrap_or_default()
         .to_owned();
+    let fallback_bytes = (!state.dataplane_platforms.all_enabled()).then(|| plain_bytes.clone());
     let u_ctx = UnifiedRequestContext {
         request_id: req_id.clone(),
         endpoint_kind,
         method: parts.method.as_str().to_owned(),
         path: parts.uri.path().to_owned(),
         headers: parts.headers.clone(),
-        raw_body: plain_bytes.clone(),
+        raw_body: plain_bytes,
         api_key,
         client_ip,
         device_id: resolved_device_id,
@@ -2624,6 +2940,7 @@ async fn handle_unified_http_inner(
     let failover = Arc::clone(&dp.failover);
     let pre_commit_keepalive = keepalive_plan.is_some();
     let exec = async move {
+        let _body_budget_permit = inbound_body_permit;
         failover
             .execute_unified_with_options(
                 u_ctx,
@@ -2682,7 +2999,10 @@ async fn handle_unified_http_inner(
             }
             let inflight_owned =
                 Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
-            let rebuilt = Request::from_parts(parts, Body::from(plain_bytes));
+            let rebuilt = Request::from_parts(
+                parts,
+                Body::from(fallback_bytes.unwrap_or_default()),
+            );
             mark_node_proxied(proxy_http_streaming(state, rebuilt, inflight_owned).await)
         }
         Ok(UnifiedExecutionOutcome::Immediate(rendered)) => rendered_to_axum_response(rendered),
@@ -2975,17 +3295,24 @@ where
         };
         match finish(res) {
             PreCommitTail::Bytes(bytes) => {
-                if !bytes.is_empty() {
+                if !bytes.is_empty() && !tx.is_closed() {
                     let _ = tx.send(bytes).await;
                 }
             }
-            PreCommitTail::Stream(mut body_rx) => {
-                while let Some(chunk) = body_rx.recv().await {
-                    if tx.send(chunk).await.is_err() {
-                        return;
+            PreCommitTail::Stream(mut body_rx) => loop {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    maybe_chunk = body_rx.recv() => match maybe_chunk {
+                        Some(chunk) => {
+                            if tx.send(chunk).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => break,
                     }
                 }
-            }
+            },
         }
     });
     PreCommitRace::Committed(rx)
@@ -4864,9 +5191,35 @@ async fn run_responses_ws_session(
             continue;
         }
 
-        // Ignore or acknowledge control frames (`ping`, `response.cancel`, `interrupt`).
-        if let Ok(ctrl) = serde_json::from_slice::<serde_json::Value>(&frame_bytes) {
-            if let Some(t) = ctrl.get("type").and_then(|v| v.as_str()) {
+        let ws_routing_snap = dp.fleet_store.routing();
+        let ws_frame_limit = crate::config::resolve_inbound_body_limit_bytes(
+            &ws_routing_snap.raw,
+            crate::config::DEFAULT_MAX_BODY_CEILING_BYTES,
+        );
+        if frame_bytes.len() > ws_frame_limit {
+            let fail_frame = ws_response_failed_frame(
+                "payload_too_large",
+                &format!("WebSocket frame exceeds limit of {ws_frame_limit} bytes"),
+            );
+            if socket
+                .send(WsMessage::Text(fail_frame.into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+
+        // Ignore or acknowledge control frames (`ping`, `response.cancel`, `interrupt`) without
+        // parsing the full multi-MB frame into a `serde_json::Value` DOM.
+        #[derive(serde::Deserialize)]
+        struct WsControlProbe {
+            #[serde(default, rename = "type")]
+            kind: Option<String>,
+        }
+        if let Ok(ctrl) = serde_json::from_slice::<WsControlProbe>(&frame_bytes) {
+            if let Some(t) = ctrl.kind.as_deref() {
                 if t == "ping" {
                     let _ = socket
                         .send(WsMessage::Text(r#"{"type":"pong"}"#.into()))
@@ -5991,5 +6344,92 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn race_pre_commit_keepalive_cancels_silent_upstream_stream_when_client_drops() {
+        let (up_tx, up_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let plan = gateway_upstream::PreCommitKeepalivePlan {
+            delay: std::time::Duration::from_millis(5),
+            interval: std::time::Duration::from_millis(50),
+            frame: Bytes::from_static(b": keepalive\n\n"),
+        };
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            up_rx
+        });
+        let race = race_pre_commit_keepalive(task, plan, |res| {
+            PreCommitTail::Stream(res.expect("join"))
+        })
+        .await;
+        let mut client_rx = match race {
+            PreCommitRace::Committed(rx) => rx,
+            PreCommitRace::Early(_) => panic!("expected keepalive to commit before task finished"),
+        };
+        // Consume initial keepalive frame and let task transition into PreCommitTail::Stream.
+        assert_eq!(
+            client_rx.recv().await.as_deref(),
+            Some(&b": keepalive\n\n"[..])
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+        assert!(!up_tx.is_closed(), "upstream must remain open while client is attached");
+
+        // Drop client receiver while upstream sends NOTHING; forwarder must drop up_rx promptly.
+        drop(client_rx);
+        tokio::time::timeout(std::time::Duration::from_millis(200), up_tx.closed())
+            .await
+            .expect("upstream stream receiver must be dropped immediately on client disconnect");
+    }
+
+    #[tokio::test]
+    async fn inbound_body_budget_enforces_limit_reconciles_and_releases_without_leaks() {
+        let budget = InboundBodyBudget::new(32 * 1024);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+
+        // Exceeding total budget fails immediately without deadlock
+        assert!(matches!(
+            budget.reserve_before_read(64 * 1024, deadline).await,
+            Err(InboundBodyBudgetError::ExceedsGlobalBudget { .. })
+        ));
+        assert_eq!(budget.snapshot().in_use_bytes, 0);
+        assert_eq!(budget.snapshot().rejected, 1);
+
+        // Reserve 24 KiB, reconcile down to 8 KiB -> frees 16 KiB immediately
+        let mut p1 = budget
+            .reserve_before_read(24 * 1024, deadline)
+            .await
+            .expect("reserve 24k");
+        assert_eq!(budget.snapshot().in_use_bytes, 24 * 1024);
+        p1.reconcile(8 * 1024, deadline).await.expect("shrink to 8k");
+        assert_eq!(budget.snapshot().in_use_bytes, 8 * 1024);
+
+        // Reserve remaining 24 KiB; third request times out cleanly without leaking
+        let p2 = budget
+            .reserve_before_read(24 * 1024, deadline)
+            .await
+            .expect("reserve 24k");
+        assert_eq!(budget.snapshot().in_use_bytes, 32 * 1024);
+        let short_dl = tokio::time::Instant::now() + std::time::Duration::from_millis(30);
+        assert_eq!(
+            budget.reserve_before_read(4 * 1024, short_dl).await.err(),
+            Some(InboundBodyBudgetError::TimedOut)
+        );
+        assert_eq!(budget.snapshot().waiting, 0);
+
+        // Reconcile upward (e.g. compressed body expands) fails if budget full, preserves accounting
+        let mut p1 = p1;
+        let short_dl2 = tokio::time::Instant::now() + std::time::Duration::from_millis(30);
+        assert_eq!(
+            p1.reconcile(16 * 1024, short_dl2).await,
+            Err(InboundBodyBudgetError::TimedOut)
+        );
+        assert_eq!(budget.snapshot().in_use_bytes, 32 * 1024);
+
+        // Drop permits -> returns cleanly to 0
+        drop(p2);
+        drop(p1);
+        let snap = budget.snapshot();
+        assert_eq!(snap.in_use_bytes, 0);
+        assert_eq!(snap.peak_bytes, 32 * 1024);
     }
 }

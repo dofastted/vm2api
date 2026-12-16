@@ -55,6 +55,9 @@ pub fn message(code: &str) -> &'static str {
         "license_redeem_service" => {
             "CRAG Authority is unavailable. Retry the same voucher on this slot."
         }
+        "machine_code_upload_disabled" => {
+            "Machine code upload to external authorities is disabled."
+        }
         _ => "The CRAG registration code or device data is invalid.",
     }
 }
@@ -79,6 +82,7 @@ pub fn known_code(code: &str) -> bool {
             | "license_redeem_target_changed"
             | "license_redeem_subscription"
             | "license_redeem_service"
+            | "machine_code_upload_disabled"
     )
 }
 

@@ -16,7 +16,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Textarea } from '@/components/ui/textarea'
 import {
   connectionDraft,
   connectionNodePatch,
@@ -31,6 +30,7 @@ import {
   probeNodeUpdate,
   updateClusterNode,
 } from './queries'
+import { SshKeyHint } from './ssh-key-hint'
 
 type EditMode = 'label' | 'connection'
 type Counts = { vmCount: number | null; dependentCount: number }
@@ -159,8 +159,7 @@ function NodeEditForm({
       ...old,
       authType,
       replaceCredentials: true,
-      privateKey: '',
-      passphrase: '',
+      sshKeyId: '',
       password: '',
     }))
   }
@@ -306,75 +305,75 @@ function NodeEditForm({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value='key'>私钥</SelectItem>
+                  <SelectItem value='key'>SSH 密钥</SelectItem>
                   <SelectItem value='password'>密码</SelectItem>
                 </SelectContent>
               </Select>
             </div>
             <div className='space-y-2 sm:col-span-2'>
-              {draft.authType === base.auth_type ? (
-                <label className='flex items-center gap-2 text-sm'>
-                  <input
-                    type='checkbox'
-                    checked={draft.replaceCredentials}
-                    onChange={(e) => {
-                      invalidate()
-                      setDraft((old) => ({
-                        ...old,
-                        replaceCredentials: e.target.checked,
-                        privateKey: '',
-                        passphrase: '',
-                        password: '',
-                      }))
-                    }}
+              {draft.authType === 'key' ? (
+                <>
+                  <Label htmlFor='node-edit-key-id'>SSH 密钥 ID</Label>
+                  <Input
+                    id='node-edit-key-id'
+                    autoComplete='off'
+                    spellCheck={false}
+                    maxLength={48}
+                    className='font-mono'
+                    placeholder={
+                      base.auth_type === 'key' ? '留空则保留当前密钥 ID' : ''
+                    }
+                    value={draft.sshKeyId}
+                    onChange={(e) => change('sshKeyId', e.target.value)}
                   />
-                  更换凭证
-                </label>
+                  <p className='text-xs text-muted-foreground'>
+                    {base.auth_type === 'key'
+                      ? '留空保留当前已绑定的密钥 ID；填写则改绑到新的 ID。'
+                      : '切换为 SSH 密钥认证需要填写密钥 ID。'}
+                  </p>
+                  <SshKeyHint />
+                </>
               ) : (
-                <p className='text-xs text-muted-foreground'>
-                  切换认证方式需要填写新凭证。
-                </p>
-              )}
-              {draft.replaceCredentials || draft.authType !== base.auth_type ? (
-                draft.authType === 'key' ? (
-                  <>
-                    <Label htmlFor='node-edit-key'>新私钥</Label>
-                    <Textarea
-                      id='node-edit-key'
-                      autoComplete='off'
-                      spellCheck={false}
-                      className='h-28 font-mono text-xs'
-                      value={draft.privateKey}
-                      onChange={(e) => change('privateKey', e.target.value)}
-                    />
-                    <Label htmlFor='node-edit-passphrase'>新私钥口令</Label>
-                    <Input
-                      id='node-edit-passphrase'
-                      type='password'
-                      autoComplete='new-password'
-                      value={draft.passphrase}
-                      onChange={(e) => change('passphrase', e.target.value)}
-                    />
+                <>
+                  {base.auth_type === 'password' ? (
+                    <label className='flex items-center gap-2 text-sm'>
+                      <input
+                        type='checkbox'
+                        checked={draft.replaceCredentials}
+                        onChange={(e) => {
+                          invalidate()
+                          setDraft((old) => ({
+                            ...old,
+                            replaceCredentials: e.target.checked,
+                            sshKeyId: '',
+                            password: '',
+                          }))
+                        }}
+                      />
+                      更换密码
+                    </label>
+                  ) : (
                     <p className='text-xs text-muted-foreground'>
-                      留空表示新私钥没有口令，并清除原口令。
+                      切换为密码认证需要填写新密码。
                     </p>
-                  </>
-                ) : (
-                  <>
-                    <Label htmlFor='node-edit-password'>新密码</Label>
-                    <Input
-                      id='node-edit-password'
-                      type='password'
-                      autoComplete='new-password'
-                      value={draft.password}
-                      onChange={(e) => change('password', e.target.value)}
-                    />
-                  </>
-                )
-              ) : (
-                <p className='text-xs text-muted-foreground'>
-                  保留已保存凭证，不读取或回显密码、私钥。
-                </p>
+                  )}
+                  {draft.replaceCredentials || base.auth_type !== 'password' ? (
+                    <>
+                      <Label htmlFor='node-edit-password'>新密码</Label>
+                      <Input
+                        id='node-edit-password'
+                        type='password'
+                        autoComplete='new-password'
+                        value={draft.password}
+                        onChange={(e) => change('password', e.target.value)}
+                      />
+                    </>
+                  ) : (
+                    <p className='text-xs text-muted-foreground'>
+                      保留已保存密码，不读取或回显。
+                    </p>
+                  )}
+                </>
               )}
             </div>
           </fieldset>

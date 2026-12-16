@@ -389,6 +389,15 @@ pub fn parse_anthropic_inbound(
     raw_body_bytes: Bytes,
 ) -> Result<AnthropicInboundRequest, ProtoError> {
     let body_json: Value = serde_json::from_slice(&raw_body_bytes)?;
+    parse_anthropic_inbound_from_value(raw_body_bytes, body_json)
+}
+
+/// Construct an [`AnthropicInboundRequest`] from an already-parsed JSON `Value` without
+/// re-parsing `raw_body_bytes` into a second `serde_json::Value` DOM.
+pub fn parse_anthropic_inbound_from_value(
+    raw_body_bytes: Bytes,
+    body_json: Value,
+) -> Result<AnthropicInboundRequest, ProtoError> {
     let obj = body_json
         .as_object()
         .ok_or_else(|| ProtoError::InvalidRequest("body must be a JSON object".to_owned()))?;

@@ -1153,11 +1153,6 @@ export function createCragShopHandler({
     })
   }
 
-  async function warmPlans() {
-    const scopes = ['public']
-    if (process.env.VM2API_CRAG_SHOP_PILOT_TOKEN_FILE) scopes.push('pilot')
-    await Promise.allSettled(scopes.map((scope) => revalidateCatalog(scope)))
-  }
   function deviceIdentity() {
     let hostId
     try {
@@ -1946,7 +1941,7 @@ export function createCragShopHandler({
     }
   }
 
-  return Object.assign(handleCragShop, { pollActivation, pollOrderExpiry, warmPlans })
+  return Object.assign(handleCragShop, { pollActivation, pollOrderExpiry })
 }
 
 export function createGeminiCragShopHandler(options) {

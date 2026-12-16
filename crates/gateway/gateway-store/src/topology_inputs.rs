@@ -515,27 +515,258 @@ impl SchedulerPersistenceStore {
         }
         Ok(out)
     }
+}
 
-    /// Cluster node id -> status (`cluster_nodes`) so remote slot `DataPath` detects offline nodes.
+const CLUSTER_NODES_MISSING_TABLE_REPROBE_MS: u64 = 60_000;
+
+/// Schema capability of `cluster_nodes` detected once per store pool (invalidated on migration,
+/// transient disconnect, or unexpected DDL change).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClusterNodesSchemaCapability {
+    /// `cluster_nodes` table does not exist in the active `search_path`.
+    MissingTable,
+    /// Standard v2.0.213 schema (`cluster_nodes` exists without a `status` column).
+    IdOnly,
+    /// Custom schema (`cluster_nodes` includes a `status` column).
+    WithStatus,
+}
+
+/// Observed state of a row in `cluster_nodes` for fallback routing when live cluster telemetry is
+/// absent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClusterNodeObservedStatus {
+    Online,
+    Offline,
+    Disabled,
+    Unknown,
+}
+
+impl ClusterNodeObservedStatus {
+    pub fn parse_raw(raw: Option<&str>) -> Self {
+        let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::Unknown;
+        };
+        match s.to_ascii_lowercase().as_str() {
+            "online" | "active" | "ready" | "connected" | "up" => Self::Online,
+            "offline" | "dead" | "down" | "disconnected" => Self::Offline,
+            "disabled" => Self::Disabled,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Online => "online",
+            Self::Offline => "offline",
+            Self::Disabled => "disabled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Result of loading `cluster_nodes` topology metadata in fallback (no-`live_sources`) mode.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClusterNodeTopologyLoad {
+    pub capability: ClusterNodesSchemaCapability,
+    pub nodes: HashMap<String, ClusterNodeObservedStatus>,
+}
+
+/// Classified error from querying `cluster_nodes` so callers can separate systematic schema or
+/// permission failures from transient connectivity outages.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClusterNodeQueryError {
+    MissingTable,
+    MissingColumn(String),
+    PermissionDenied(String),
+    Transient(String),
+}
+
+impl std::fmt::Display for ClusterNodeQueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingTable => write!(f, "cluster_nodes table missing (SQLSTATE 42P01)"),
+            Self::MissingColumn(msg) => write!(f, "cluster_nodes column missing: {msg}"),
+            Self::PermissionDenied(msg) => write!(f, "cluster_nodes permission denied: {msg}"),
+            Self::Transient(msg) => write!(f, "cluster_nodes transient DB error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ClusterNodeQueryError {}
+
+fn classify_pg_cluster_node_error(e: &tokio_postgres::Error) -> ClusterNodeQueryError {
+    if let Some(db) = e.as_db_error() {
+        let code = db.code().code();
+        let detail = db.to_string();
+        return match code {
+            "42P01" => ClusterNodeQueryError::MissingTable,
+            "42703" => ClusterNodeQueryError::MissingColumn(detail),
+            "42501" => ClusterNodeQueryError::PermissionDenied(detail),
+            _ => ClusterNodeQueryError::Transient(detail),
+        };
+    }
+    ClusterNodeQueryError::Transient(e.to_string())
+}
+
+impl SchedulerPersistenceStore {
+    async fn probe_cluster_nodes_schema(
+        &self,
+        client: &deadpool_postgres::Client,
+    ) -> Result<ClusterNodesSchemaCapability, ClusterNodeQueryError> {
+        let row = client
+            .query_one(
+                "SELECT \
+                   to_regclass('cluster_nodes') IS NOT NULL AS has_table, \
+                   EXISTS ( \
+                     SELECT 1 \
+                     FROM pg_catalog.pg_attribute a \
+                     WHERE a.attrelid = to_regclass('cluster_nodes') \
+                       AND a.attname = 'status' \
+                       AND a.attnum > 0 \
+                       AND NOT a.attisdropped \
+                   ) AS has_status",
+                &[],
+            )
+            .await
+            .map_err(|e| classify_pg_cluster_node_error(&e))?;
+        let has_table: bool = row.try_get(0).unwrap_or(false);
+        let has_status: bool = row.try_get(1).unwrap_or(false);
+        let cap = if !has_table {
+            ClusterNodesSchemaCapability::MissingTable
+        } else if has_status {
+            ClusterNodesSchemaCapability::WithStatus
+        } else {
+            ClusterNodesSchemaCapability::IdOnly
+        };
+        *self.cluster_nodes_schema.write() =
+            Some(crate::scheduler_persistence::ClusterNodesSchemaCache {
+                capability: cap,
+                probed_at_ms: current_time_ms(),
+            });
+        Ok(cap)
+    }
+
+    async fn resolve_cluster_nodes_schema(
+        &self,
+        client: &deadpool_postgres::Client,
+    ) -> Result<ClusterNodesSchemaCapability, ClusterNodeQueryError> {
+        let now_ms = current_time_ms();
+        if let Some(cached) = *self.cluster_nodes_schema.read() {
+            match cached.capability {
+                ClusterNodesSchemaCapability::IdOnly
+                | ClusterNodesSchemaCapability::WithStatus => {
+                    return Ok(cached.capability);
+                }
+                ClusterNodesSchemaCapability::MissingTable
+                    if now_ms.saturating_sub(cached.probed_at_ms)
+                        < CLUSTER_NODES_MISSING_TABLE_REPROBE_MS =>
+                {
+                    return Ok(ClusterNodesSchemaCapability::MissingTable);
+                }
+                ClusterNodesSchemaCapability::MissingTable => {}
+            }
+        }
+        self.probe_cluster_nodes_schema(client).await
+    }
+
+    async fn query_cluster_nodes_with_capability(
+        client: &deadpool_postgres::Client,
+        capability: ClusterNodesSchemaCapability,
+    ) -> Result<ClusterNodeTopologyLoad, ClusterNodeQueryError> {
+        match capability {
+            ClusterNodesSchemaCapability::MissingTable => Ok(ClusterNodeTopologyLoad {
+                capability,
+                nodes: HashMap::new(),
+            }),
+            ClusterNodesSchemaCapability::IdOnly => {
+                let rows = client
+                    .query("SELECT id FROM cluster_nodes", &[])
+                    .await
+                    .map_err(|e| classify_pg_cluster_node_error(&e))?;
+                let mut nodes = HashMap::with_capacity(rows.len());
+                for r in rows {
+                    if let Ok(id) = r.try_get::<_, String>(0) {
+                        let trimmed = id.trim();
+                        if !trimmed.is_empty() {
+                            nodes.insert(trimmed.to_owned(), ClusterNodeObservedStatus::Unknown);
+                        }
+                    }
+                }
+                Ok(ClusterNodeTopologyLoad { capability, nodes })
+            }
+            ClusterNodesSchemaCapability::WithStatus => {
+                let rows = client
+                    .query("SELECT id, status::text FROM cluster_nodes", &[])
+                    .await
+                    .map_err(|e| classify_pg_cluster_node_error(&e))?;
+                let mut nodes = HashMap::with_capacity(rows.len());
+                for r in rows {
+                    if let Ok(id) = r.try_get::<_, String>(0) {
+                        let trimmed = id.trim();
+                        if !trimmed.is_empty() {
+                            let raw_status: Option<String> = r.try_get(1).ok().flatten();
+                            nodes.insert(
+                                trimmed.to_owned(),
+                                ClusterNodeObservedStatus::parse_raw(raw_status.as_deref()),
+                            );
+                        }
+                    }
+                }
+                Ok(ClusterNodeTopologyLoad { capability, nodes })
+            }
+        }
+    }
+
+    /// Load `cluster_nodes` presence and optional custom `status` column for fallback routing
+    /// (used only when live `ClusterManager` sources are unavailable). Uses a one-time cached
+    /// catalog capability probe so standard schemas without `status` never emit SQLSTATE `42703`.
+    pub async fn load_topology_cluster_nodes(
+        &self,
+    ) -> Result<ClusterNodeTopologyLoad, ClusterNodeQueryError> {
+        let client = self
+            .topology_client()
+            .await
+            .map_err(|e| ClusterNodeQueryError::Transient(e.to_string()))?;
+        let capability = self.resolve_cluster_nodes_schema(&client).await?;
+        match Self::query_cluster_nodes_with_capability(&client, capability).await {
+            Ok(load) => Ok(load),
+            Err(ClusterNodeQueryError::MissingColumn(_))
+            | Err(ClusterNodeQueryError::MissingTable) => {
+                // Schema changed under the pool: invalidate and re-probe once.
+                self.invalidate_cluster_nodes_schema_cache();
+                let refreshed = self.probe_cluster_nodes_schema(&client).await?;
+                Self::query_cluster_nodes_with_capability(&client, refreshed).await
+            }
+            Err(ClusterNodeQueryError::Transient(msg)) => {
+                // Invalidate so a post-outage reconnect picks up any schema migration once.
+                self.invalidate_cluster_nodes_schema_cache();
+                Err(ClusterNodeQueryError::Transient(msg))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Compatibility wrapper returning explicit normalized statuses (`online`/`offline`/`disabled`)
+    /// or empty string when a registered node's status is unknown (never fabricates `online` and
+    /// never triggers SQLSTATE `42703` on standard schemas).
     pub async fn load_topology_cluster_node_statuses(
         &self,
     ) -> Result<HashMap<String, String>, StoreError> {
-        let client = self.topology_client().await?;
-        let rows = query_json_rows(&client, "SELECT id, status FROM cluster_nodes").await?;
-        let mut out = HashMap::with_capacity(rows.len());
-        for r in rows {
-            let id = r.get("id").map(value_to_key).unwrap_or_default();
-            if id.is_empty() {
-                continue;
-            }
-            let status = r
-                .get("status")
-                .and_then(Value::as_str)
-                .map(|s| s.trim().to_ascii_lowercase())
-                .unwrap_or_default();
-            out.insert(id, status);
+        match self.load_topology_cluster_nodes().await {
+            Ok(load) => Ok(load
+                .nodes
+                .into_iter()
+                .map(|(id, st)| {
+                    let s = match st {
+                        ClusterNodeObservedStatus::Unknown => String::new(),
+                        other => other.as_str().to_owned(),
+                    };
+                    (id, s)
+                })
+                .collect()),
+            Err(ClusterNodeQueryError::MissingTable) => Ok(HashMap::new()),
+            Err(e) => Err(StoreError::Database(e.to_string())),
         }
-        Ok(out)
     }
 }
 

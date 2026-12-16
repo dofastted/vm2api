@@ -26,22 +26,13 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { Textarea } from '@/components/ui/textarea'
 import { jsonBody } from '@/features/cluster/queries'
+import { joinNodeInput, type JoinNodeForm } from './node-edit'
+import { SshKeyHint } from './ssh-key-hint'
 
 const NO_JUMP = '__direct__'
 
-type Form = {
-  label: string
-  host: string
-  port: string
-  username: string
-  authType: 'key' | 'password'
-  privateKey: string
-  passphrase: string
-  password: string
-  jumpNodeId: string
-}
+type Form = Omit<JoinNodeForm, 'jumpNodeId'> & { jumpNodeId: string }
 
 const EMPTY: Form = {
   label: '',
@@ -49,26 +40,24 @@ const EMPTY: Form = {
   port: '22',
   username: 'root',
   authType: 'key',
-  privateKey: '',
-  passphrase: '',
+  sshKeyId: '',
   password: '',
   jumpNodeId: NO_JUMP,
 }
 
 function toInput(form: Form): ClusterNodeInput {
-  return {
-    label: form.label.trim() || undefined,
-    host: form.host.trim(),
-    port: Number(form.port) || 22,
-    username: form.username.trim(),
-    auth_type: form.authType,
-    ...(form.authType === 'key'
-      ? {
-          private_key: form.privateKey,
-          passphrase: form.passphrase || undefined,
-        }
-      : { password: form.password }),
-    jump_node_id: form.jumpNodeId === NO_JUMP ? null : form.jumpNodeId,
+  return joinNodeInput({
+    ...form,
+    jumpNodeId: form.jumpNodeId === NO_JUMP ? null : form.jumpNodeId,
+  })
+}
+
+function inputProblem(form: Form): string {
+  try {
+    toInput(form)
+    return ''
+  } catch (err) {
+    return err instanceof Error ? err.message : '输入无效'
   }
 }
 
@@ -137,14 +126,12 @@ export function JoinVpsDialog({
     onError: (err) => toast.error(err.message),
   })
 
-  const secretReady =
-    form.authType === 'key'
-      ? form.privateKey.trim().length > 0
-      : form.password.length > 0
+  const problem = inputProblem(form)
+  const keyIdTouched = form.sshKeyId.trim().length > 0
   const canProbe =
     form.host.trim().length > 0 &&
     form.username.trim().length > 0 &&
-    secretReady &&
+    !problem &&
     !probeMut.isPending
 
   return (
@@ -207,27 +194,26 @@ export function JoinVpsDialog({
               onValueChange={(v) => set('authType', v as Form['authType'])}
             >
               <TabsList>
-                <TabsTrigger value='key'>私钥</TabsTrigger>
+                <TabsTrigger value='key'>SSH 密钥</TabsTrigger>
                 <TabsTrigger value='password'>密码</TabsTrigger>
               </TabsList>
             </Tabs>
             {form.authType === 'key' ? (
               <div className='space-y-2'>
-                <Textarea
-                  aria-label='私钥'
-                  spellCheck={false}
-                  className='h-28 font-mono text-[11px]'
-                  placeholder='-----BEGIN OPENSSH PRIVATE KEY-----'
-                  value={form.privateKey}
-                  onChange={(e) => set('privateKey', e.target.value)}
-                />
                 <Input
-                  type='password'
+                  aria-label='SSH 密钥 ID'
                   autoComplete='off'
-                  placeholder='私钥口令（可选）'
-                  value={form.passphrase}
-                  onChange={(e) => set('passphrase', e.target.value)}
+                  spellCheck={false}
+                  maxLength={48}
+                  className='font-mono'
+                  placeholder='SSH 密钥 ID，如 vps-east'
+                  value={form.sshKeyId}
+                  onChange={(e) => set('sshKeyId', e.target.value)}
                 />
+                {keyIdTouched && problem ? (
+                  <p className='text-xs text-destructive'>{problem}</p>
+                ) : null}
+                <SshKeyHint />
               </div>
             ) : (
               <Input

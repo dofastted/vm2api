@@ -79,9 +79,8 @@ const geminiShopRoot = '/api/panel/gemini/crag-shop'
 const hostRoot = '/api/panel/crag-subscription'
 const geminiHostRoot = '/api/panel/gemini/crag-subscription'
 type ShopProduct = 'crag-v2' | 'craggemini'
-const catalogIntervalMs = 60_000
+const targetIntervalMs = 60_000
 const catalogTimeoutMs = 15_000
-const catalogFocusMinGapMs = 10_000
 const catalogCachePrefix = 'vm2api:crag-shop:catalog:v1:'
 type Catalog = {
   plans: CragPlan[]
@@ -1045,21 +1044,17 @@ function planTerms(plan: Pick<Order, 'amount_minor' | 'slot_limit'>) {
   return `${price} · ${quota}`
 }
 
-function useHostStatus(enabled: boolean) {
+function useHostStatus() {
   return useQuery({
     ...cragHostStatusQueryOptions(),
-    enabled,
-    refetchInterval: 10_000,
-    refetchIntervalInBackground: false,
+    enabled: false,
   })
 }
 
-function useGeminiHostStatus(enabled: boolean) {
+function useGeminiHostStatus() {
   return useQuery({
     ...geminiCragSubscriptionQueryOptions(),
-    enabled,
-    refetchInterval: 10_000,
-    refetchIntervalInBackground: false,
+    enabled: false,
   })
 }
 
@@ -1576,7 +1571,7 @@ function GeminiSubscriptionView({
   productSwitcher: ReactNode
 }) {
   const qc = useQueryClient()
-  const geminiHost = useGeminiHostStatus(isAdmin)
+  const geminiHost = useGeminiHostStatus()
   const refreshArtifacts = () => {
     void qc.invalidateQueries({ queryKey: ARTIFACT_ACCESS_QUERY_KEY })
     void qc.invalidateQueries({
@@ -1661,7 +1656,7 @@ type OverviewContext = {
 export function CragSubscriptionPage() {
   const me = useQuery(meQueryOptions())
   const isAdmin = me.data?.role === 'admin' && !me.isError
-  const host = useHostStatus(isAdmin)
+  const host = useHostStatus()
   const product = useSyncExternalStore(
     subscribeSelectedProduct,
     getSelectedProduct,
@@ -1835,7 +1830,7 @@ function ShopOrders({
       }),
     enabled: isAdmin && !isGemini,
     retry: false,
-    refetchInterval: catalogIntervalMs,
+    refetchInterval: targetIntervalMs,
     refetchIntervalInBackground: false,
   })
   const eligibleTargets =
@@ -1862,20 +1857,9 @@ function ShopOrders({
       ? initial.catalog_hash
       : undefined
     let hasReady = initial !== null
-    let lastCheckedAt = 0
 
     function loadCatalog(force = false) {
-      // Focus, interval and manual refresh share one bounded request.
       if (active) return
-      const now = Date.now()
-      if (
-        !force &&
-        hasReady &&
-        lastCheckedAt > 0 &&
-        now - lastCheckedAt < catalogFocusMinGapMs
-      ) {
-        return
-      }
       const controller = new AbortController()
       const timeout = window.setTimeout(() => {
         active = undefined
@@ -1898,7 +1882,6 @@ function ShopOrders({
       })
         .then((data) => {
           if (active !== catalogRequest) return
-          lastCheckedAt = Date.now()
           if (
             data &&
             typeof data === 'object' &&
@@ -1950,31 +1933,10 @@ function ShopOrders({
         })
     }
 
-    function onVisible() {
-      if (document.visibilityState === 'visible') loadCatalog(false)
-    }
-
-    function onFocus() {
-      loadCatalog(false)
-    }
-
-    refreshCatalog.current = (force = false) => loadCatalog(force)
+    refreshCatalog.current = loadCatalog
     loadCatalog(false)
-    const interval = window.setInterval(() => {
-      if (
-        typeof document === 'undefined' ||
-        document.visibilityState !== 'hidden'
-      ) {
-        loadCatalog(false)
-      }
-    }, catalogIntervalMs)
-    window.addEventListener('focus', onFocus)
-    document.addEventListener('visibilitychange', onVisible)
     return () => {
       refreshCatalog.current = null
-      window.clearInterval(interval)
-      window.removeEventListener('focus', onFocus)
-      document.removeEventListener('visibilitychange', onVisible)
       if (active) {
         window.clearTimeout(active.timeout)
         active.controller.abort()

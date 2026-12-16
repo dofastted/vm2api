@@ -15,6 +15,68 @@ use std::sync::Arc;
 
 const PUBLIC_COLUMNS: &str = "id, label, host, port, username, auth_type, host_key_alg, host_key_sha256, jump_node_id, created_at, updated_at";
 const CREATOR_COLUMNS: &str = "created_by_user_id, created_by_username, created_by_source";
+const SECRET_COLUMNS: &str = "auth_type, \
+  CASE WHEN auth_type = 'password' THEN password END AS password, \
+  CASE WHEN auth_type = 'key' AND substr(private_key, 1, 6) = 'agent:' \
+    AND length(private_key) BETWEEN 7 AND 54 THEN private_key END AS private_key";
+
+/// Strict agent reference check matching `ssh-agent-ref.mjs` (`agent:<id>` where `<id>` matches
+/// `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$`).
+fn is_agent_ref(value: &str) -> bool {
+    let Some(id) = value.strip_prefix("agent:") else {
+        return false;
+    };
+    let bytes = id.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 48
+        && bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn validate_write_credentials(
+    node: &ClusterNodeInput,
+    sb: &crate::secure::SecretBox,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    if node.passphrase.is_some() {
+        return Err(crate::error::StoreError::rejected(
+            "raw_private_key_rejected",
+            "cluster node passphrase must be NULL",
+        ));
+    }
+    match node.auth_type.as_str() {
+        "password" => {
+            if node.private_key.is_some() {
+                return Err(crate::error::StoreError::rejected(
+                    "raw_private_key_rejected",
+                    "password-mode cluster node must not carry a private key",
+                ));
+            }
+            Ok((sb.maybe_encrypt(node.password.as_deref()), None, None))
+        }
+        "key" => {
+            if node.password.is_some() {
+                return Err(crate::error::StoreError::rejected(
+                    "invalid_auth_credentials",
+                    "key-mode cluster node must not carry a password",
+                ));
+            }
+            let Some(pk) = node.private_key.as_deref().filter(|s| is_agent_ref(s)) else {
+                return Err(crate::error::StoreError::rejected(
+                    "raw_private_key_rejected",
+                    "key-mode cluster node requires an agent:<id> reference",
+                ));
+            };
+            // Store plaintext `agent:<id>` (never encrypted key material), passphrase NULL.
+            Ok((None, Some(pk.to_owned()), None))
+        }
+        _ => Err(crate::error::StoreError::rejected(
+            "invalid_auth_type",
+            "cluster node auth_type must be key or password",
+        )),
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CreatedBy {
@@ -208,23 +270,38 @@ impl ClusterNodesRepo {
         .collect())
     }
 
-    /// `getSecretsAsync(id)` (decrypted).
+    /// `getSecretsAsync(id)`: decrypts passwords only; key mode returns only a validated
+    /// plaintext `agent:<id>` reference filtered at SQL level (legacy encrypted/raw keys are
+    /// never loaded or decrypted and read back as `private_key: None`).
     pub async fn get_secrets(&self, id: &str) -> Result<Option<NodeSecrets>> {
         let c = self.store.db().hot().await?;
         let Some(r) = c
             .query_opt(
-                "SELECT password, private_key, passphrase FROM cluster_nodes WHERE id = $1",
+                &format!("SELECT {SECRET_COLUMNS} FROM cluster_nodes WHERE id = $1"),
                 &[&id],
             )
             .await?
         else {
             return Ok(None);
         };
+        let auth_type: String = r.get(0);
+        let raw_pw: Option<&str> = r.get(1);
+        let raw_pk: Option<&str> = r.get(2);
         let sb = self.store.secret();
+        let password = if auth_type == "password" {
+            sb.maybe_decrypt(raw_pw)?
+        } else {
+            None
+        };
+        let private_key = if auth_type == "key" {
+            raw_pk.filter(|s| is_agent_ref(s)).map(str::to_owned)
+        } else {
+            None
+        };
         Ok(Some(NodeSecrets {
-            password: sb.maybe_decrypt(r.get::<_, Option<&str>>(0))?,
-            private_key: sb.maybe_decrypt(r.get::<_, Option<&str>>(1))?,
-            passphrase: sb.maybe_decrypt(r.get::<_, Option<&str>>(2))?,
+            password,
+            private_key,
+            passphrase: None,
         }))
     }
 
@@ -238,6 +315,7 @@ impl ClusterNodesRepo {
             .map(str::to_string)
             .unwrap_or_else(|| self.store.now_iso());
         let sb = self.store.secret();
+        let (enc_pw, stored_pk, stored_pp) = validate_write_credentials(node, sb)?;
         let cb = node.created_by.clone().unwrap_or_default();
         let c = self.store.db().write().await?;
         let row = c
@@ -254,9 +332,9 @@ impl ClusterNodesRepo {
                     &node.port,
                     &node.username,
                     &node.auth_type,
-                    &sb.maybe_encrypt(node.password.as_deref()),
-                    &sb.maybe_encrypt(node.private_key.as_deref()),
-                    &sb.maybe_encrypt(node.passphrase.as_deref()),
+                    &enc_pw,
+                    &stored_pk,
+                    &stored_pp,
                     &node.host_key_alg,
                     &node.host_key_sha256,
                     &node.jump_node_id,
@@ -282,6 +360,7 @@ impl ClusterNodesRepo {
             return Ok(Committed::new(None, super::Invalidation::none()));
         };
         let sb = self.store.secret();
+        let (enc_pw, stored_pk, stored_pp) = validate_write_credentials(node, sb)?;
         let c = self.store.db().write().await?;
         let row = c
             .query_opt(
@@ -296,9 +375,9 @@ impl ClusterNodesRepo {
                     &node.port,
                     &node.username,
                     &node.auth_type,
-                    &sb.maybe_encrypt(node.password.as_deref()),
-                    &sb.maybe_encrypt(node.private_key.as_deref()),
-                    &sb.maybe_encrypt(node.passphrase.as_deref()),
+                    &enc_pw,
+                    &stored_pk,
+                    &stored_pp,
                     &now,
                     &id,
                     &expected_updated_at,
@@ -486,5 +565,58 @@ impl ClusterNodesRepo {
             .await?;
         self.cache().clear();
         Ok(committed_if(n > 0, n > 0, &["cluster_node_direct_links"]))
+    }
+}
+
+#[cfg(test)]
+mod credential_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn validate_write_credentials_stores_plaintext_agent_ref_and_rejects_raw_keys() {
+        let sb = crate::secure::SecretBox::new(Some("test-secret-0123456789abcdef".to_owned()));
+
+        // 1. Key mode accepts valid agent:<id>, stores plaintext (never enc:v1:), passphrase NULL
+        let ok_key = ClusterNodeInput {
+            auth_type: "key".into(),
+            private_key: Some("agent:prod_node-01".into()),
+            ..Default::default()
+        };
+        let (pw, pk, pp) = validate_write_credentials(&ok_key, &sb).expect("valid agent ref");
+        assert!(pw.is_none());
+        assert_eq!(pk.as_deref(), Some("agent:prod_node-01"));
+        assert!(pp.is_none());
+
+        // 2. Key mode rejects raw PEM private key
+        let bad_pem = ClusterNodeInput {
+            auth_type: "key".into(),
+            private_key: Some("-----BEGIN OPENSSH PRIVATE KEY-----".into()),
+            ..Default::default()
+        };
+        assert!(validate_write_credentials(&bad_pem, &sb).is_err());
+
+        // 3. Any passphrase rejected
+        let bad_pp = ClusterNodeInput {
+            auth_type: "key".into(),
+            private_key: Some("agent:prod-1".into()),
+            passphrase: Some("pass".into()),
+            ..Default::default()
+        };
+        assert!(validate_write_credentials(&bad_pp, &sb).is_err());
+
+        // 4. Password mode encrypts password and keeps private_key/passphrase NULL
+        let ok_pw = ClusterNodeInput {
+            auth_type: "password".into(),
+            password: Some("my-secret-pw".into()),
+            ..Default::default()
+        };
+        let (pw, pk, pp) = validate_write_credentials(&ok_pw, &sb).expect("valid password mode");
+        assert!(pw.as_deref().is_some_and(|s| s.starts_with("enc:v1:")));
+        assert!(pk.is_none());
+        assert!(pp.is_none());
+        assert_eq!(
+            sb.maybe_decrypt(pw.as_deref()).unwrap().as_deref(),
+            Some("my-secret-pw")
+        );
     }
 }

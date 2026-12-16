@@ -1,0 +1,44 @@
+[Unit]
+Description=vm2api isolated ssh-agent (%i)
+After=local-fs.target
+AssertPathExists=/var/lib/vm2api-ssh/keys/%i
+
+[Service]
+Type=simple
+User=vm2api-ssh
+Group=vm2api-ssh
+UMask=0077
+ExecStartPre=/bin/rm -f /var/lib/vm2api-ssh/agents/%i.sock
+ExecStart=/usr/bin/ssh-agent -D -a /var/lib/vm2api-ssh/agents/%i.sock
+ExecStartPost=/usr/local/libexec/vm2api-ssh/agent-load %i
+ExecStopPost=/bin/rm -f /var/lib/vm2api-ssh/agents/%i.sock
+Restart=always
+RestartSec=2
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/vm2api-ssh/agents
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

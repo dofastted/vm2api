@@ -13,7 +13,7 @@ Node 把这些循环全放在一个主线程上跑（`setInterval` + running 标
 - 不因镜像变化重建未钉镜像的 KVM 容器（D10–D12）；这里没有任何重建路径，只调生命周期命令。
 - 集群节点上的槽只经 S10 的钩子（`world` 里的 `NodeHooks`），远端部分归 S10。
 
-## 61 项任务清单
+## 59 项任务清单
 
 `tests/catalog.rs` 逐项核对名字、顺序、leader 标志（对照 `tests/golden/background_jobs.json`，即 inventory
 `runtime.json` 的副本），并检查每个 S9 项都以同名、同 leader 标志、同间隔注册在 `register::register_all` 里。
@@ -65,23 +65,21 @@ Node 把这些循环全放在一个主线程上跑（`setInterval` + running 标
 | 41 | cluster-socket-relays（监听器） | L | 事件 | 否 | owned by S10 | vm2-cluster |
 | 42 | foreign-load-writer | - | 1s | 是 | owned by F6 | vm2d/src/foreign_load.rs |
 | 43 | foreign-load-reader | L | 1s | 是 | owned by F6 | vm2d/src/foreign_load.rs |
-| 44 | crag-entitlement-refresh | L | 15s | 是 | owned by S8 | vm2-crag shop/jobs.rs crag_subscription_expiry_refresh |
-| 45 | gemini-crag-subscription-maintain | L | 15s | 是 | owned by G4 | gemini |
-| 46 | crag-shop-activation-poll | L | 2s | 是 | owned by S8 | vm2-crag shop/jobs.rs |
-| 47 | crag-shop-order-expiry | L | 60s | 是 | owned by S8 | vm2-crag shop/jobs.rs |
-| 48 | crag-shop-catalog-warm | L | 300s | 否 | owned by S8 | vm2-crag shop/jobs.rs |
-| 49 | gemini-warm-environments | L | 30s | 是 | owned by G4 | gemini |
-| 50 | gemini-account-check | L | 60s | 是 | owned by G4 | gemini |
-| 51 | gemini-usage-probe | L | 60s | 否 | owned by G4 | gemini |
-| 52 | lifecycle-usage-history-backfill | L | 一次性 | 是 | owned by F5 | vm2-store one-shot |
-| 53 | node-plan-sync | - | 一次性 | 否 | owned by S10 | node slot plans (vm2-cluster) |
-| 54 | restart-policy-sync | L | 一次性 | 是 | **S9** | restart_policy.rs |
-| 55 | startup-wrap-sync | L | 一次性 | 是 | owned by S6b | vm2-slot wrap-cli sync (vm2d activation hook) |
-| 56 | exclusive-pass（SIGHUP） | L | 事件 | 是 | owned by F6 | vm2d signals |
-| 57 | kernel-reload-when-idle | - | 15s | 否 | **S9** | idle_reload.rs (one 1 s sweep for all slots, 15 s poll) |
-| 58 | cache-runtime-listeners | - | 事件 | 否 | owned by F3 | vm2-store NOTIFY listeners |
-| 59 | daily-session-gate-hydrate-retry | - | 事件 | 是 | owned by D3 | dataplane daily session gate |
-| 60 | oauth-refresh-lock-renew | - | 每项 | 否 | owned by S7 | vm2-oauth lock renewal |
+| 44 | gemini-crag-subscription-maintain | L | 15s | 是 | owned by G4 | gemini |
+| 45 | crag-shop-activation-poll | L | 2s | 是 | owned by S8 | vm2-crag shop/jobs.rs |
+| 46 | crag-shop-order-expiry | L | 60s | 是 | owned by S8 | vm2-crag shop/jobs.rs |
+| 47 | gemini-warm-environments | L | 30s | 是 | owned by G4 | gemini |
+| 48 | gemini-account-check | L | 60s | 是 | owned by G4 | gemini |
+| 49 | gemini-usage-probe | L | 60s | 否 | owned by G4 | gemini |
+| 50 | lifecycle-usage-history-backfill | L | 一次性 | 是 | owned by F5 | vm2-store one-shot |
+| 51 | node-plan-sync | - | 一次性 | 否 | owned by S10 | node slot plans (vm2-cluster) |
+| 52 | restart-policy-sync | L | 一次性 | 是 | **S9** | restart_policy.rs |
+| 53 | startup-wrap-sync | L | 一次性 | 是 | owned by S6b | vm2-slot wrap-cli sync (vm2d activation hook) |
+| 54 | exclusive-pass（SIGHUP） | L | 事件 | 是 | owned by F6 | vm2d signals |
+| 55 | kernel-reload-when-idle | - | 15s | 否 | **S9** | idle_reload.rs (one 1 s sweep for all slots, 15 s poll) |
+| 56 | cache-runtime-listeners | - | 事件 | 否 | owned by F3 | vm2-store NOTIFY listeners |
+| 57 | daily-session-gate-hydrate-retry | - | 事件 | 是 | owned by D3 | dataplane daily session gate |
+| 58 | oauth-refresh-lock-renew | - | 每项 | 否 | owned by S7 | vm2-oauth lock renewal |
 
 ## 等价性与负载
 

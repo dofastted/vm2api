@@ -133,7 +133,7 @@ use gateway_proto::{
     is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
     is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
     mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
-    parse_anthropic_inbound, resolve_outbound_session_id,
+    parse_anthropic_inbound_from_value, resolve_outbound_session_id,
     resolve_scheduler_session_identity_with_model, session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
@@ -3306,6 +3306,7 @@ impl AnthropicPromptRisk {
     }
 }
 
+#[cfg(test)]
 fn estimate_anthropic_large_cold(raw_body: &[u8], routing_raw: &Value) -> AnthropicPromptRisk {
     let threshold = routing_raw
         .get("quota")
@@ -3326,6 +3327,33 @@ fn estimate_anthropic_large_cold(raw_body: &[u8], routing_raw: &Value) -> Anthro
     let Ok(val) = serde_json::from_slice::<Value>(raw_body) else {
         return fallback;
     };
+    estimate_anthropic_large_cold_from_value(&val, raw_body.len(), routing_raw)
+}
+
+fn estimate_anthropic_large_cold_from_value(
+    val: &Value,
+    raw_len: usize,
+    routing_raw: &Value,
+) -> AnthropicPromptRisk {
+    let threshold = routing_raw
+        .get("quota")
+        .and_then(|q| q.get("large_cold_uncached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(100_000);
+    let fallback = AnthropicPromptRisk {
+        full: raw_len as u64 / 4,
+        initial: raw_len as u64 / 4,
+        threshold,
+    };
+    if raw_len < 32_000 {
+        return AnthropicPromptRisk {
+            threshold: 0,
+            ..fallback
+        };
+    }
+    if !val.is_object() {
+        return fallback;
+    }
     // Only an explicit block breakpoint in the historical prefix is a hint.
     // A tool schema/property named cache_control is data, not a cache hit.
     let messages = val.get("messages").and_then(Value::as_array);
@@ -6560,12 +6588,16 @@ impl ClientCancelDropGuard {
         ctx: &UnifiedRequestContext,
         started_at: Instant,
     ) -> Self {
+        // `enqueue_client_cancelled_usage_log` never reads `raw_body`; strip it so long-context
+        // request payloads are not pinned in the drop guard across the entire request lifetime.
+        let mut guard_ctx = ctx.clone();
+        guard_ctx.raw_body = Bytes::new();
         Self {
             armed: true,
             engine,
             log_sink,
             observability,
-            ctx: ctx.clone(),
+            ctx: guard_ctx,
             started_at,
             state: ClientCancelDropState {
                 log_cfg: ResolvedRequestLog::default(),
@@ -6850,6 +6882,7 @@ impl FailoverRunner {
         routing_raw: &Value,
         official_traffic: Option<bool>,
         started_at: Instant,
+        parsed_inbound: Option<&Value>,
     ) -> Option<UnifiedExecutionOutcome> {
         let (hp_proto, model_hint, stream, gemini_alt_sse, is_ws) =
             build_health_probe_target(&ctx.endpoint_kind, &ctx.path, facts.stream)?;
@@ -6861,10 +6894,17 @@ impl FailoverRunner {
         if !ctx.api_key.allows_model(requested_or_hint) {
             return None;
         }
-        let raw_json = serde_json::from_slice::<Value>(&ctx.raw_body).ok()?;
+        let owned_json;
+        let raw_json = match parsed_inbound {
+            Some(v) => v,
+            None => {
+                owned_json = serde_json::from_slice::<Value>(&ctx.raw_body).ok()?;
+                &owned_json
+            }
+        };
         let decision = decide_health_probe_intercept(
             &ctx.headers,
-            &raw_json,
+            raw_json,
             routing_raw,
             hp_proto,
             model_hint.as_deref(),
@@ -6884,7 +6924,7 @@ impl FailoverRunner {
             decision.input_tokens as i64,
             decision.output_tokens as i64,
             started_at,
-            &raw_json,
+            raw_json,
             rendered_http.as_ref(),
         );
         if is_ws {
@@ -7654,10 +7694,17 @@ impl FailoverRunner {
             }
         }
 
+        // Parse the request JSON into `serde_json::Value` at most ONCE across all pre-dispatch
+        // gates, identity extraction, warmup/health-probe checks, and prompt-risk estimation,
+        // then explicitly drop the DOM before entering the scheduler/upstream attempt loop.
+        let mut inbound_body_json_opt: Option<Value> =
+            serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+        let mut cached_anthropic_inbound: Option<gateway_proto::AnthropicInboundRequest> = None;
+
         let mut effective_device_id = ctx.device_id.clone();
         if effective_device_id.is_none() {
-            if let Ok(raw_json) = serde_json::from_slice::<Value>(&ctx.raw_body) {
-                if let Some(dev) = extract_device_id_from_body(Some(&raw_json)) {
+            if let Some(ref raw_json) = inbound_body_json_opt {
+                if let Some(dev) = extract_device_id_from_body(Some(raw_json)) {
                     effective_device_id = Some(CompactString::from(dev));
                 }
             }
@@ -7676,9 +7723,17 @@ impl FailoverRunner {
                     .then_some(true);
             let mut device_for_probe = effective_device_id.clone();
             if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages {
-                if let Ok(inbound) = parse_anthropic_inbound(ctx.raw_body.clone()) {
+                if cached_anthropic_inbound.is_none() {
+                    if let Some(val) = inbound_body_json_opt.take() {
+                        match parse_anthropic_inbound_from_value(ctx.raw_body.clone(), val) {
+                            Ok(inbound) => cached_anthropic_inbound = Some(inbound),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                if let Some(ref inbound) = cached_anthropic_inbound {
                     if let InboundGateOutcome::Allowed { verdict, .. } =
-                        evaluate_inbound_gates(&ctx.headers, &inbound, &routing_snap.raw, false)
+                        evaluate_inbound_gates(&ctx.headers, inbound, &routing_snap.raw, false)
                     {
                         if device_for_probe.is_none() {
                             if let Some(ref uid) = verdict.user_id {
@@ -7694,6 +7749,10 @@ impl FailoverRunner {
                     }
                 }
             }
+            let probe_json_ref = cached_anthropic_inbound
+                .as_ref()
+                .map(|i| &i.body_json)
+                .or(inbound_body_json_opt.as_ref());
             if let Some(outcome) = self.try_short_circuit_health_probe(
                 &ctx,
                 &facts,
@@ -7702,6 +7761,7 @@ impl FailoverRunner {
                 &routing_snap.raw,
                 official_for_probe,
                 started_at,
+                probe_json_ref,
             ) {
                 return Ok(outcome);
             }
@@ -7741,7 +7801,16 @@ impl FailoverRunner {
         ) && !panel_diagnostics
         {
             let is_count = ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
-            if let Ok(inbound) = parse_anthropic_inbound(ctx.raw_body.clone()) {
+            if cached_anthropic_inbound.is_none() {
+                if let Some(val) = inbound_body_json_opt.take() {
+                    if let Ok(inbound) =
+                        parse_anthropic_inbound_from_value(ctx.raw_body.clone(), val)
+                    {
+                        cached_anthropic_inbound = Some(inbound);
+                    }
+                }
+            }
+            if let Some(ref inbound) = cached_anthropic_inbound {
                 let vm2_admission =
                     self.pre_dispatch()
                         .evaluate_claude_admission(&ClaudeAdmissionCheck {
@@ -8045,12 +8114,15 @@ impl FailoverRunner {
                 }
             }
         } else if !panel_diagnostics {
-            let raw_json_opt = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+            let raw_json_opt = cached_anthropic_inbound
+                .as_ref()
+                .map(|i| &i.body_json)
+                .or(inbound_body_json_opt.as_ref());
             let vm2_cross = self
                 .pre_dispatch()
                 .evaluate_claude_admission(&ClaudeAdmissionCheck {
                     headers: &ctx.headers,
-                    body: raw_json_opt.as_ref().unwrap_or(&Value::Null),
+                    body: raw_json_opt.unwrap_or(&Value::Null),
                     raw_body: ctx.raw_body.as_ref(),
                     method: ctx.method.as_str(),
                     path: ctx.path.as_str(),
@@ -8084,7 +8156,7 @@ impl FailoverRunner {
                 ClaudeAdmissionOutcome::Allowed { .. }
                 | ClaudeAdmissionOutcome::DesktopProbeAck { .. } => {}
                 ClaudeAdmissionOutcome::NotApplicable => {
-                    if let Some(ref raw_json) = raw_json_opt {
+                    if let Some(raw_json) = raw_json_opt {
                         if let Some(blocked) = blocked_client_for(raw_json, &routing_snap.raw) {
                             let err = CanonicalStreamError {
                                 code: CompactString::const_new("blocked_client"),
@@ -8118,6 +8190,12 @@ impl FailoverRunner {
             }
         }
 
+        // Move the single parsed `Value` back out of `cached_anthropic_inbound` so Step 1c2b,
+        // Step 1c3, and Step 1d reuse it with zero clones and zero additional JSON parses.
+        if let Some(inbound) = cached_anthropic_inbound.take() {
+            inbound_body_json_opt = Some(inbound.body_json);
+        }
+
         // Step 1c2b: Fallback health-probe short-circuit for non-default paths.
         if !panel_diagnostics {
             let official_traffic =
@@ -8131,6 +8209,7 @@ impl FailoverRunner {
                 &routing_snap.raw,
                 official_traffic,
                 started_at,
+                inbound_body_json_opt.as_ref(),
             ) {
                 return Ok(outcome);
             }
@@ -8149,10 +8228,10 @@ impl FailoverRunner {
                 .and_then(Value::as_bool)
                 != Some(false)
         {
-            if let Ok(raw_json) = serde_json::from_slice::<Value>(&ctx.raw_body) {
+            if let Some(ref raw_json) = inbound_body_json_opt {
                 let verified_official =
                     matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. });
-                if let Some(warmup_kind) = detect_warmup_intercept(&raw_json, verified_official) {
+                if let Some(warmup_kind) = detect_warmup_intercept(raw_json, verified_official) {
                     let rendered = if facts.stream {
                         let sse = format_warmup_sse(warmup_kind, &facts.requested_model);
                         let mut headers = http::HeaderMap::new();
@@ -8187,7 +8266,7 @@ impl FailoverRunner {
                         10,
                         warmup_kind.mock_output_tokens() as i64,
                         started_at,
-                        &raw_json,
+                        raw_json,
                         Some(&rendered),
                     );
                     return Ok(UnifiedExecutionOutcome::Immediate(rendered));
@@ -8198,8 +8277,7 @@ impl FailoverRunner {
         // Step 1d: Unified `resolveSchedulerIdentity` across ALL protocols (Anthropic, OpenAI, Gemini)
         // + `#3111` stateless `gemfp_<24hex>` strictly for Gemini refusal-guard ban keys +
         // live `UnifiedInflightGuard` (`routing` phase) + zero-slot-hold `PreDispatchGate`!
-        let inbound_body_json =
-            serde_json::from_slice::<Value>(&ctx.raw_body).unwrap_or(Value::Null);
+        let inbound_body_json = inbound_body_json_opt.unwrap_or(Value::Null);
         let inbound_parent_session_id =
             extract_inbound_parent_session_id(&ctx.headers, &ctx.raw_body);
         let is_anthropic_count_tokens =
@@ -8719,9 +8797,45 @@ impl FailoverRunner {
 
         let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
         let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
+        let inbound_req_service_tier = inbound_body_json
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let inbound_reasoning_effort =
+            reasoning_effort_of_inbound(&inbound_body_json).map(str::to_owned);
+        let inbound_anthropic_session_id =
+            extract_session_id_from_anthropic_body(Some(&inbound_body_json));
+        let inbound_wanted_cache_ttl = {
+            let header_override = ctx
+                .headers
+                .get("x-kin-cache-ttl")
+                .and_then(|v| v.to_str().ok());
+            if inbound_proto == WireProtocol::Anthropic {
+                gateway_proto::resolve_cache_ttl(
+                    header_override,
+                    &inbound_body_json,
+                    Some(&routing_snap.raw),
+                )
+            } else {
+                let empty = serde_json::Value::Object(serde_json::Map::new());
+                gateway_proto::resolve_cache_ttl(header_override, &empty, Some(&routing_snap.raw))
+            }
+        };
         let anthropic_prompt_risk = (model_family == ModelFamily::Claude
             && !is_anthropic_count_tokens)
-            .then(|| estimate_anthropic_large_cold(ctx.raw_body.as_ref(), &routing_snap.raw));
+            .then(|| {
+                estimate_anthropic_large_cold_from_value(
+                    &inbound_body_json,
+                    ctx.raw_body.len(),
+                    &routing_snap.raw,
+                )
+            });
+        // Release the full parsed JSON DOM and pre-dispatch flat IR BEFORE entering the
+        // scheduler queue / upstream attempt loop so long-context DOM trees (typically 4-8x
+        // raw JSON size) are never pinned across `.await` points during queue waits or streaming.
+        drop(pre_body_ctx);
+        drop(openai_flat_ir);
+        drop(inbound_body_json);
         let gemini_quota_group = if model_family == ModelFamily::Gemini {
             quota_group_for_model(facts.requested_model.as_str())
         } else {
@@ -9309,6 +9423,8 @@ impl FailoverRunner {
                     if err.code == "refusal_guard" {
                         rendered = with_no_retry_header(rendered);
                     }
+                    let block_body_json =
+                        serde_json::from_slice::<Value>(&ctx.raw_body).unwrap_or(Value::Null);
                     self.record_pre_dispatch_block_log(
                         &ctx,
                         &facts,
@@ -9317,7 +9433,7 @@ impl FailoverRunner {
                         effective_device_id.as_deref(),
                         gemini_ban_session_id.as_deref(),
                         started_at,
-                        &inbound_body_json,
+                        &block_body_json,
                         &err.code,
                         &err.message,
                         &rendered,
@@ -10111,17 +10227,7 @@ impl FailoverRunner {
                             .filter(|s| !s.is_empty())
                             .or_else(|| facts.session_key.as_deref().filter(|s| !s.is_empty()))
                             .unwrap_or("");
-                        let inbound_body_for_ttl = if inbound_proto == WireProtocol::Anthropic {
-                            serde_json::from_slice::<Value>(&ctx.raw_body).ok()
-                        } else {
-                            None
-                        };
-                        self.resolve_and_pin_cache_ttl(
-                            &ctx.headers,
-                            inbound_body_for_ttl.as_ref(),
-                            &routing_snap.raw,
-                            ttl_pin_key,
-                        )
+                        self.pin_resolved_cache_ttl(ttl_pin_key, inbound_wanted_cache_ttl)
                     }))
                 } else {
                     None
@@ -10149,6 +10255,7 @@ impl FailoverRunner {
                         turn_binding,
                         turn_session.as_deref(),
                         Some(deadline),
+                        inbound_anthropic_session_id.as_deref(),
                     ),
                 )
                 .await
@@ -11294,8 +11401,11 @@ impl FailoverRunner {
                                 let allow_device_ban = verdict.reason
                                     != "upstream:reasoning_extraction"
                                     || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+                                let refusal_body_json =
+                                    serde_json::from_slice::<Value>(&ctx.raw_body)
+                                        .unwrap_or(Value::Null);
                                 self.remember_vm2_upstream_refusal_bounded(
-                                    inbound_body_json.clone(),
+                                    refusal_body_json,
                                     flatten_headers_lowercase(&ctx.headers),
                                     ctx.request_id.to_string(),
                                     up_status.as_u16(),
@@ -11772,8 +11882,11 @@ impl FailoverRunner {
                                             || recorded_ban
                                                 .as_ref()
                                                 .is_some_and(|b| b.scope == "device");
+                                        let refusal_body_json =
+                                            serde_json::from_slice::<Value>(&ctx.raw_body)
+                                                .unwrap_or(Value::Null);
                                         self.remember_vm2_upstream_refusal_bounded(
-                                            inbound_body_json.clone(),
+                                            refusal_body_json,
                                             flatten_headers_lowercase(&ctx.headers),
                                             ctx.request_id.to_string(),
                                             200,
@@ -11802,14 +11915,7 @@ impl FailoverRunner {
                                         extra_billing.advisor_usage = adv;
                                     }
                                 }
-                                let req_service_tier =
-                                    serde_json::from_slice::<Value>(&ctx.raw_body)
-                                        .ok()
-                                        .and_then(|v| {
-                                            v.get("service_tier")
-                                                .and_then(Value::as_str)
-                                                .map(str::to_owned)
-                                        });
+                                let req_service_tier = inbound_req_service_tier.clone();
                                 let eff_service_tier = native
                                     .service_tier
                                     .as_deref()
@@ -11889,6 +11995,7 @@ impl FailoverRunner {
                                         inbound_device_id: effective_device_id
                                             .as_ref()
                                             .map(|s| s.to_string()),
+                                        inbound_reasoning_effort: inbound_reasoning_effort.clone(),
                                         actual_reasoning_effort: attempt_reasoning_effort.clone(),
                                         has_tools: attempt_has_tools,
                                         attempt_count: attempt_idx as i32,
@@ -12121,8 +12228,11 @@ impl FailoverRunner {
                                         || recorded_ban
                                             .as_ref()
                                             .is_some_and(|b| b.scope == "device");
+                                    let refusal_body_json =
+                                        serde_json::from_slice::<Value>(&ctx.raw_body)
+                                            .unwrap_or(Value::Null);
                                     self.remember_vm2_upstream_refusal_bounded(
-                                        inbound_body_json.clone(),
+                                        refusal_body_json,
                                         flatten_headers_lowercase(&ctx.headers),
                                         ctx.request_id.to_string(),
                                         200,
@@ -12138,13 +12248,7 @@ impl FailoverRunner {
                                 }
                             }
 
-                            let req_service_tier = serde_json::from_slice::<Value>(&ctx.raw_body)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("service_tier")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
-                                });
+                            let req_service_tier = inbound_req_service_tier.clone();
                             let eff_service_tier = up_service_tier
                                 .as_deref()
                                 .map(str::to_owned)
@@ -12258,6 +12362,8 @@ impl FailoverRunner {
                                             inbound_device_id: effective_device_id
                                                 .as_ref()
                                                 .map(|s| s.to_string()),
+                                            inbound_reasoning_effort: inbound_reasoning_effort
+                                                .clone(),
                                             actual_reasoning_effort: attempt_reasoning_effort
                                                 .clone(),
                                             has_tools: attempt_has_tools,
@@ -13055,7 +13161,13 @@ impl FailoverRunner {
                         let price_catalog = Arc::clone(self.price_catalog());
                         let observability = self.observability().cloned();
                         let log_engine = Arc::clone(self.engine());
-                        let ctx_clone = ctx.clone();
+                        let mut ctx_clone = ctx.clone();
+                        if !log_cfg.is_debug()
+                            && self.observability().is_none()
+                            && !self.pre_dispatch().has_vm2_engine()
+                        {
+                            ctx_clone.raw_body = Bytes::new();
+                        }
                         let req_model_str = facts.requested_model.clone();
                         let up_model_str = upstream_model.clone();
                         let slot_id_str = node.node_id.to_string();
@@ -13070,6 +13182,7 @@ impl FailoverRunner {
                             effective_pre_session_id.as_ref().map(|s| s.to_string());
                         let outbound_session_clone = attempt_outbound_session_id.clone();
                         let device_id_clone = effective_device_id.as_ref().map(|s| s.to_string());
+                        let inbound_reasoning_effort_clone = inbound_reasoning_effort.clone();
                         let reasoning_effort_clone = attempt_reasoning_effort.clone();
                         let attempt_count_val = attempt_idx as i32;
                         let attempt_no_val = total_hops as i32;
@@ -13077,13 +13190,7 @@ impl FailoverRunner {
                         let attempt_started_ms_val = hop_started_ms;
                         let queue_wait_ms_val = attempt_queue_wait_ms;
                         let scheduling_ms_val = attempt_scheduling_ms;
-                        let req_service_tier_clone = serde_json::from_slice::<Value>(&ctx.raw_body)
-                            .ok()
-                            .and_then(|v| {
-                                v.get("service_tier")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            });
+                        let req_service_tier_clone = inbound_req_service_tier.clone();
                         let selected_node_key = node.node_key.clone();
                         let resp_headers_for_debug = resp_headers.clone();
                         let mut raw_outbound_capture = attempt_outbound_capture;
@@ -13484,6 +13591,7 @@ impl FailoverRunner {
                                     scheduler_session_id: scheduler_session_clone,
                                     outbound_session_id: outbound_session_clone,
                                     inbound_device_id: device_id_clone,
+                                    inbound_reasoning_effort: inbound_reasoning_effort_clone,
                                     actual_reasoning_effort: reasoning_effort_clone,
                                     has_tools: attempt_has_tools,
                                     attempt_count: attempt_count_val,
@@ -13812,7 +13920,13 @@ impl FailoverRunner {
                     let price_catalog = Arc::clone(self.price_catalog());
                     let observability = self.observability().cloned();
                     let log_engine = Arc::clone(self.engine());
-                    let ctx_clone = ctx.clone();
+                    let mut ctx_clone = ctx.clone();
+                    if !log_cfg.is_debug()
+                        && self.observability().is_none()
+                        && !self.pre_dispatch().has_vm2_engine()
+                    {
+                        ctx_clone.raw_body = Bytes::new();
+                    }
                     let req_model_str = facts.requested_model.clone();
                     let up_model_str = upstream_model.clone();
                     let slot_id_str = node.node_id.to_string();
@@ -13837,15 +13951,8 @@ impl FailoverRunner {
                     let initial_service_tier = decoder
                         .upstream_service_tier()
                         .map(|s| s.to_string())
-                        .or_else(|| {
-                            serde_json::from_slice::<Value>(&ctx.raw_body)
-                                .ok()
-                                .and_then(|v| {
-                                    v.get("service_tier")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
-                                })
-                        });
+                        .or_else(|| inbound_req_service_tier.clone());
+                    let inbound_reasoning_effort_clone = inbound_reasoning_effort.clone();
                     let selected_node_key = node.node_key.clone();
                     let resp_headers_for_debug = resp_headers.clone();
                     let stream_outbound_capture = attempt_outbound_capture;
@@ -14459,6 +14566,7 @@ impl FailoverRunner {
                                         scheduler_session_id: scheduler_session_clone,
                                         outbound_session_id: effective_outbound_session,
                                         inbound_device_id: device_id_clone,
+                                        inbound_reasoning_effort: inbound_reasoning_effort_clone,
                                         actual_reasoning_effort: reasoning_effort_clone,
                                         has_tools: attempt_has_tools,
                                         attempt_count: attempt_count_val,
@@ -14623,6 +14731,7 @@ impl FailoverRunner {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -14737,6 +14846,7 @@ impl FailoverRunner {
         turn_binding: Option<&scheduler_proto::GeminiTurnBinding>,
         turn_session: Option<&str>,
         pre_commit_deadline: Option<Instant>,
+        pre_extracted_anthropic_session_id: Option<&str>,
     ) -> Result<
         (
             StatusCode,
@@ -14747,11 +14857,7 @@ impl FailoverRunner {
         ),
         GatewayError,
     > {
-        let inbound_val = if slot_ctx.channel == TargetChannel::GeminiCrag {
-            None
-        } else {
-            serde_json::from_slice::<Value>(&ctx.raw_body).ok()
-        };
+        let mut lazy_inbound_val: Option<Value> = None;
         let (raw_fb_timeout_ms, raw_idle_timeout_ms) = if slot_ctx.channel
             == TargetChannel::GeminiCrag
         {
@@ -14841,7 +14947,7 @@ impl FailoverRunner {
                 let effective_requested_ttl = self.resolve_pinned_cache_ttl_for_attempt(
                     ctx,
                     draft,
-                    inbound_val.as_ref(),
+                    None,
                     routing_raw,
                     fallback_session_seed,
                     resolved_cache_ttl,
@@ -14936,8 +15042,11 @@ impl FailoverRunner {
                     routing_raw,
                 );
                 let (attempt_persona_hide, attempt_persona_mask) = if mask_enabled {
+                    if lazy_inbound_val.is_none() {
+                        lazy_inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+                    }
                     let audit = build_cc_persona_mask_audit(
-                        inbound_val.as_ref(),
+                        lazy_inbound_val.as_ref(),
                         draft,
                         slot_ctx,
                         &outbound.payload,
@@ -14953,8 +15062,11 @@ impl FailoverRunner {
                 };
 
                 let count_tokens_net_overhead = draft.semantics().is_count_tokens.then(|| {
+                    if lazy_inbound_val.is_none() {
+                        lazy_inbound_val = serde_json::from_slice::<Value>(&ctx.raw_body).ok();
+                    }
                     estimate_cc_count_tokens_net_overhead(
-                        inbound_val.as_ref(),
+                        lazy_inbound_val.as_ref(),
                         draft,
                         slot_ctx,
                         &outbound.payload,
@@ -15562,7 +15674,7 @@ impl FailoverRunner {
                         let effective_requested_ttl = self.resolve_pinned_cache_ttl_for_attempt(
                             ctx,
                             draft,
-                            inbound_val.as_ref(),
+                            None,
                             routing_raw,
                             fallback_session_seed,
                             resolved_cache_ttl,
@@ -15590,9 +15702,9 @@ impl FailoverRunner {
                             effective_requested_ttl,
                         );
                         let upstream_model = outbound.payload.model.clone();
-                        let outbound_session_id =
-                            extract_session_id_from_anthropic_body(inbound_val.as_ref())
-                                .or_else(|| session_id_for_log(fallback_session_seed));
+                        let outbound_session_id = pre_extracted_anthropic_session_id
+                            .map(str::to_owned)
+                            .or_else(|| session_id_for_log(fallback_session_seed));
                         let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
                             outbound.payload.output_config.as_ref(),
                             None,
@@ -17433,6 +17545,7 @@ struct UnifiedUsageLogMeta {
     scheduler_session_id: Option<String>,
     outbound_session_id: Option<String>,
     inbound_device_id: Option<String>,
+    inbound_reasoning_effort: Option<String>,
     actual_reasoning_effort: Option<String>,
     has_tools: bool,
     attempt_count: i32,
@@ -17787,11 +17900,17 @@ async fn record_usage_and_billing_impl(
                 session_id: session_id_for_log(meta.client_session_id.as_deref()),
                 outbound_session_id: session_id_for_log(meta.outbound_session_id.as_deref()),
                 scheduler_session_id: session_id_for_log(meta.scheduler_session_id.as_deref()),
-                reasoning_effort: serde_json::from_slice::<Value>(&ctx.raw_body)
-                    .ok()
-                    .as_ref()
-                    .and_then(reasoning_effort_of_inbound)
-                    .map(str::to_owned),
+                reasoning_effort: meta.inbound_reasoning_effort.or_else(|| {
+                    (!ctx.raw_body.is_empty())
+                        .then(|| {
+                            serde_json::from_slice::<Value>(&ctx.raw_body)
+                                .ok()
+                                .as_ref()
+                                .and_then(reasoning_effort_of_inbound)
+                                .map(str::to_owned)
+                        })
+                        .flatten()
+                }),
                 actual_reasoning_effort: meta.actual_reasoning_effort,
                 inbound_device_id: session_id_for_log(
                     meta.inbound_device_id

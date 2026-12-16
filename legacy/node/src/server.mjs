@@ -3491,9 +3491,6 @@ server.listen(cfg.port, cfg.host, () => {
               console.warn('[crag-gemini-subscription] background sync-pending recovery deferred')
             })
           }
-          await geminiCragSubscription.refreshExpiredEntitlement?.().catch(() => {
-            console.warn('[crag-gemini-subscription] expired quota refresh deferred')
-          })
         })().finally(() => {
           maintainingGeminiSub = false
         })
@@ -3501,13 +3498,6 @@ server.listen(cfg.port, cfg.host, () => {
       const geminiSubTimer = setInterval(maintainGeminiSub, 60_000).unref()
       onLeaderStop(() => clearInterval(geminiSubTimer))
       maintainGeminiSub()
-      const refresh = () =>
-        void cragSubscription.refreshExpiredEntitlement().catch(() => {
-          console.warn('[crag-subscription] expired quota refresh deferred')
-        })
-      const timer = setInterval(refresh, 60_000).unref()
-      onLeaderStop(() => clearInterval(timer))
-      refresh()
     }
     if (cragShopActivationEnabled) {
       const poll = () =>
@@ -3533,19 +3523,6 @@ server.listen(cfg.port, cfg.host, () => {
       const timer = setInterval(expireOrders, 60_000).unref()
       onLeaderStop(() => clearInterval(timer))
       expireOrders()
-    }
-    if (process.env.KIN_CRS_MOCK !== '1' && typeof handleCragShop.warmPlans === 'function') {
-      const warmCatalog = () => {
-        void handleCragShop.warmPlans().catch(() => {
-          console.warn('[crag-shop] catalog cache warm deferred')
-        })
-        void handleGeminiCragShop.warmPlans().catch(() => {
-          console.warn('[crag-gemini-shop] catalog cache warm deferred')
-        })
-      }
-      const timer = setInterval(warmCatalog, 5 * 60_000).unref()
-      onLeaderStop(() => clearInterval(timer))
-      warmCatalog()
     }
     // A rebind that left a slot's container on its old egress network holds the slot out of the pool
     // until the container follows the bound proxy again; nothing else re-checks that hold.

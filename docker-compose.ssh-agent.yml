@@ -1,0 +1,34 @@
+services:
+  vm2api:
+    cap_add: !reset []
+    cap_drop:
+      - NET_ADMIN
+      - NET_RAW
+      - MKNOD
+      - SETFCAP
+      - SETPCAP
+      - AUDIT_WRITE
+      - SYS_CHROOT
+    security_opt:
+      - no-new-privileges:true
+    volumes: !override
+      - /run/vm2api-gemini:/run/vm2api-gemini:ro
+      - /run/vm2api-gemini-maintenance:/run/vm2api-gemini-maintenance:ro
+      - type: bind
+        source: '${VM2API_CRAG_HOST_ID_FILE:-/etc/machine-id}'
+        target: /run/crag-host-machine-id
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: /run/vm2api-ssh
+        target: /run/vm2api-ssh
+        read_only: true
+        bind:
+          create_host_path: false
+      - ./vms:/opt/vm2api/vms
+      - ./data:/opt/vm2api/data
+      - ./bin:/opt/vm2api/bin
+      - ./share:/opt/vm2api/share
+      - ./store:/opt/vm2api/store
+      - ./config:/opt/vm2api/config

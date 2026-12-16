@@ -1,0 +1,39 @@
+[Unit]
+Description=vm2api restricted ssh-agent proxy (%i)
+Requires=vm2api-ssh-agent@%i.service vm2api-ssh-proxy@%i.socket
+After=vm2api-ssh-agent@%i.service vm2api-ssh-proxy@%i.socket
+
+[Service]
+Type=simple
+User=vm2api-ssh
+Group=vm2api-ssh
+UMask=0077
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/vm2api-ssh/agent-proxy.py %i
+Restart=on-failure
+RestartSec=1
+TasksMax=48
+LimitCORE=0
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+InaccessiblePaths=/var/lib/vm2api-ssh/keys
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

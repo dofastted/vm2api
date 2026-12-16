@@ -20,6 +20,7 @@ import {
 } from './docker-remote.mjs'
 import { collectLocalStatus } from './local-status.mjs'
 import {
+  assertNoRawKeyFields,
   mergeNodeEdit,
   nodeEditConflict,
   nodePlacementVersion,
@@ -43,6 +44,7 @@ import { SocketRelay } from './socket-relay.mjs'
 import { configuredIpv6Enabled } from '../vm/proxy-policy.mjs'
 import { syncIpv6ProxyEgress } from '../vm/proxy-policy-runtime.mjs'
 import {
+  assertConnectAuth,
   ClusterError,
   connectSsh,
   execCollect,
@@ -50,10 +52,10 @@ import {
   connectUnixSocket,
   unixTransportOf,
   bridgeLongSaturated,
-  privateKeyProblem,
   READY_TIMEOUT_MS,
   SshLink,
 } from './ssh-link.mjs'
+import { agentRef, isSshKeyId } from './ssh-agent-ref.mjs'
 
 // The endpoint uniqueness guard is enforced by the database, so a concurrent writer
 // still reaches it after the pre-check. PostgreSQL reports it as SQLSTATE 23505 on
@@ -103,6 +105,7 @@ const INSTALL_SCRIPT = [
  * Normalize + validate the join form. `requireHostKey` for create (probe result pinned).
  */
 export function parseNodeInput(input = {}, { requireHostKey = false } = {}) {
+  assertNoRawKeyFields(input)
   const host = String(input.host || '').trim()
   if (!(net.isIP(host) || HOSTNAME_RE.test(host))) throw new ClusterError(400, 'invalid_host', '主机地址不合法')
   const port = input.port == null || input.port === '' ? 22 : Number(input.port)
@@ -111,16 +114,24 @@ export function parseNodeInput(input = {}, { requireHostKey = false } = {}) {
   if (!USERNAME_RE.test(username)) throw new ClusterError(400, 'invalid_username', '用户名不合法')
   const label = String(input.label || '').trim() || host
   if (label.length > 64) throw new ClusterError(400, 'invalid_label', '备注过长')
-  const authType = input.auth_type === 'password' ? 'password' : 'key'
+  const authType = input.auth_type == null ? 'key' : input.auth_type
+  if (authType !== 'password' && authType !== 'key') {
+    throw new ClusterError(400, 'invalid_auth_type', '认证方式不合法')
+  }
   const password = authType === 'password' ? String(input.password || '') : null
-  const privateKey = authType === 'key' ? String(input.private_key || '').trim() : null
-  const passphrase = authType === 'key' && input.passphrase ? String(input.passphrase) : null
   if (authType === 'password' && !password) throw new ClusterError(400, 'missing_password', '请填写密码')
+  if (authType === 'password' && input.ssh_key_id != null && input.ssh_key_id !== '') {
+    throw new ClusterError(400, 'invalid_node_patch', '密码认证不能提交密钥字段')
+  }
+  let privateKey = null
   if (authType === 'key') {
-    if (!privateKey) throw new ClusterError(400, 'missing_private_key', '请粘贴私钥')
-    if (privateKey.length > 32 * 1024) throw new ClusterError(400, 'invalid_private_key', '私钥过大')
-    const problem = privateKeyProblem(privateKey, passphrase)
-    if (problem) throw new ClusterError(400, 'invalid_private_key', `私钥无法解析：${problem}`)
+    if (input.password != null && input.password !== '') {
+      throw new ClusterError(400, 'invalid_node_patch', '私钥认证不能提交密码字段')
+    }
+    const keyId = input.ssh_key_id
+    if (keyId == null || keyId === '') throw new ClusterError(400, 'missing_ssh_key_id', '请填写 SSH 密钥 ID')
+    if (!isSshKeyId(keyId)) throw new ClusterError(400, 'invalid_ssh_key_id', 'SSH 密钥 ID 不合法')
+    privateKey = agentRef(keyId)
   }
   const jumpNodeId = input.jump_node_id ? String(input.jump_node_id) : null
   const hostKeySha256 = input.host_key_sha256 ? String(input.host_key_sha256) : null
@@ -135,7 +146,7 @@ export function parseNodeInput(input = {}, { requireHostKey = false } = {}) {
     auth_type: authType,
     password,
     private_key: privateKey,
-    passphrase,
+    passphrase: null,
     jump_node_id: jumpNodeId,
     host_key_sha256: hostKeySha256,
     host_key_alg: input.host_key_alg ? String(input.host_key_alg).slice(0, 64) : null,
@@ -327,6 +338,7 @@ export class ClusterManager {
     const node = this.repo.get(id)
     const secrets = this.repo.getSecrets(id)
     if (!node || !secrets) throw new ClusterError(404, 'node_not_found', '节点不存在')
+    assertConnectAuth(node.auth_type, secrets.privateKey)
     return {
       host: node.host,
       port: node.port,
@@ -334,7 +346,6 @@ export class ClusterManager {
       authType: node.auth_type,
       password: secrets.password,
       privateKey: secrets.privateKey,
-      passphrase: secrets.passphrase,
       expectedSha256: node.host_key_sha256,
       sock: await this._jumpSock(node.jump_node_id, node.host, node.port),
     }
@@ -722,7 +733,6 @@ export class ClusterManager {
       authType: spec.auth_type,
       password: spec.password,
       privateKey: spec.private_key,
-      passphrase: spec.passphrase,
       sock,
     })
     try {
@@ -839,7 +849,6 @@ export class ClusterManager {
       authType: edit.spec.auth_type,
       password: edit.spec.password,
       privateKey: edit.spec.private_key,
-      passphrase: edit.spec.passphrase,
       expectedSha256: edit.node.host_key_sha256,
       sock,
     })

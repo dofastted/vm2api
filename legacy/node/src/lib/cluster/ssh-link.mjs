@@ -15,6 +15,7 @@ import { EventEmitter } from 'node:events'
 import { StringDecoder } from 'node:string_decoder'
 import ssh2 from 'ssh2'
 import { createAuthHandler } from './ssh-auth.mjs'
+import { parseAgentRef } from './ssh-agent-ref.mjs'
 
 const { Client, utils: sshUtils } = ssh2
 
@@ -52,18 +53,28 @@ export function backoffDelayMs(attempt, rand = Math.random()) {
   return Math.round(base * (0.8 + 0.4 * rand))
 }
 
-/** Validate a private key the way ssh2 will read it; returns an error message or null. */
-export function privateKeyProblem(privateKey, passphrase) {
-  const parsed = sshUtils.parseKey(privateKey, passphrase || undefined)
-  if (parsed instanceof Error) return parsed.message
-  const key = Array.isArray(parsed) ? parsed[0] : parsed
-  if (!key?.isPrivateKey?.()) return 'not a private key'
-  return null
+export function keyRebindRequired() {
+  return new ClusterError(409, 'ssh_key_rebind_required', '节点私钥配置已失效，请管理员重新绑定 SSH 密钥 ID')
+}
+
+/** Rejects anything but `password` or key mode backed by a well-formed `agent:<id>` reference. */
+export function assertConnectAuth(authType, privateKey) {
+  if (authType === 'password') return
+  if (authType !== 'key') throw new ClusterError(400, 'invalid_auth_type', '认证方式不合法')
+  if (!parseAgentRef(privateKey)) throw keyRebindRequired()
+}
+
+function agentProblemError(problem, keyId) {
+  if (problem === 'identity_count') {
+    return new ClusterError(422, 'ssh_agent_identity_invalid', `SSH 密钥 ${keyId} 的 agent 必须且只能持有一个身份`)
+  }
+  return new ClusterError(503, 'ssh_agent_unavailable', `SSH 密钥 ${keyId} 的 agent 不可用`)
 }
 
 /**
  * Open and authenticate one SSH connection.
  * `expectedSha256` null = probe mode: accept and report the host key.
+ * Key mode signs through the fixed agent socket of `privateKey` = `agent:<id>` only.
  * @returns {Promise<{ client: import('ssh2').Client, hostKey: { alg: string, sha256: string } }>}
  */
 export function connectSsh({
@@ -73,15 +84,24 @@ export function connectSsh({
   authType,
   password,
   privateKey,
-  passphrase,
   expectedSha256 = null,
   sock = null,
   readyTimeoutMs = READY_TIMEOUT_MS,
+  createAgent,
 }) {
   return new Promise((resolve, reject) => {
+    try {
+      assertConnectAuth(authType, privateKey)
+    } catch (err) {
+      sock?.destroy?.()
+      reject(err)
+      return
+    }
+    const keyId = authType === 'key' ? parseAgentRef(privateKey) : null
     const client = new Client()
     let hostKey = null
     let mismatch = false
+    let agentProblem = null
     let settled = false
     const fail = (err) => {
       if (settled) return
@@ -102,6 +122,7 @@ export function connectSsh({
         )
       }
       if (err?.level === 'client-authentication') {
+        if (agentProblem) return fail(agentProblemError(agentProblem, keyId))
         // Not 401: the console reads a 401 from /api/panel/* as an expired panel session and redirects to login.
         return fail(new ClusterError(422, 'auth_failed', `SSH 认证失败（${username}@${host}）`))
       }
@@ -129,7 +150,15 @@ export function connectSsh({
           }
           return true
         },
-        authHandler: createAuthHandler({ username, authType, password, privateKey, passphrase }),
+        authHandler: createAuthHandler(
+          { username, authType, password, privateKey },
+          {
+            ...(createAgent ? { createAgent } : {}),
+            onAgentProblem: (problem) => {
+              agentProblem ??= problem
+            },
+          },
+        ),
       })
     } catch (err) {
       fail(new ClusterError(502, 'ssh_connect_failed', `SSH 连接失败：${err?.message || err}`))
@@ -525,7 +554,13 @@ export function execCollect(client, command, { timeoutMs = 30_000, maxBytes = 1 
   })
 }
 
-const FATAL_CODES = new Set(['host_key_mismatch', 'auth_failed'])
+const FATAL_CODES = new Set([
+  'host_key_mismatch',
+  'auth_failed',
+  'ssh_key_rebind_required',
+  'ssh_agent_identity_invalid',
+  'invalid_auth_type',
+])
 
 /**
  * Supervised connection. `resolveTarget()` returns connectSsh options (fresh

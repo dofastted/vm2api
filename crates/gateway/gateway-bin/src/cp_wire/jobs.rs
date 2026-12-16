@@ -9,8 +9,7 @@
 //!   `catalog-monitor` (updates shared `PriceCatalog` + PG `settings` + Redis invalidation),
 //!   `proxy-pool-probe`, `credential-refresh-monitor` (`vm2-oauth`), `restart-policy-sync`,
 //!   and `idle-reload`;
-//! - **CRAG Shop & subscription refresh** (`vm2_crag::shop::jobs::register`,
-//!   `register_subscription_refresh`);
+//! - **CRAG Shop** (`vm2_crag::shop::jobs::register`).
 //! - **Gemini background loops** (`cp_wire::gemini::register_jobs`: `gemini_subscription_maintain`,
 //!   `gemini_prewarm`, `gemini_account_check`, `gemini_usage_probe`);
 //! - **Official Claude usage probe monitor** (`usage-probe-monitor`, dynamic interval from live
@@ -1033,11 +1032,10 @@ pub fn register(
         },
     );
 
-    // CRAG shop polling + subscription expiry refresh (Leader-only).
+    // CRAG shop polling (Leader-only).
     if let Some(shop) = i.shop {
         vm2_crag::shop::jobs::register(runner, shop, i.gemini_plane.shop.clone(), i.crs_mock);
     }
-    vm2_crag::shop::jobs::register_subscription_refresh(runner, Arc::clone(&i.host.subscription));
 
     // All 4 Gemini background loops (Leader-only).
     crate::cp_wire::gemini::register_jobs(runner, i.gemini_plane, i.crs_mock);

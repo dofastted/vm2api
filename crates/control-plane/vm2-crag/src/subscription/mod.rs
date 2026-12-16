@@ -332,6 +332,15 @@ impl HostSubscription {
         extra: Option<&Map<String, Value>>,
         allow_recovery: bool,
     ) -> CragResult<Value> {
+        if action == "bind"
+            || extra.is_some_and(|m| {
+                crate::license::slot::FsLicense::payload_contains_machine_code(&Value::Object(
+                    m.clone(),
+                ))
+            })
+        {
+            return Err(fail("machine_code_upload_disabled", 403));
+        }
         let mut error = match self.authority.call(action, host_id, key, extra).await {
             Ok(v) => return Ok(v),
             Err(e) => e,

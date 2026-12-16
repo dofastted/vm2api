@@ -1,4 +1,49 @@
-import type { ClusterApiNode, ClusterNodePatch } from '@/types/panel-cluster'
+import type {
+  ClusterApiNode,
+  ClusterNodeInput,
+  ClusterNodePatch,
+} from '@/types/panel-cluster'
+
+export const SSH_KEY_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/
+
+export function checkSshKeyId(value: string): string {
+  if (!value) throw new Error('请填写 SSH 密钥 ID')
+  if (!SSH_KEY_ID_PATTERN.test(value))
+    throw new Error(
+      'SSH 密钥 ID 须以字母或数字开头，只含字母、数字、_ 或 -，最长 48 个字符'
+    )
+  return value
+}
+
+export type JoinNodeForm = {
+  label: string
+  host: string
+  port: string
+  username: string
+  authType: 'key' | 'password'
+  sshKeyId: string
+  password: string
+  jumpNodeId: string | null
+}
+
+export function joinNodeInput(form: JoinNodeForm): ClusterNodeInput {
+  const base = {
+    label: form.label.trim() || undefined,
+    host: form.host.trim(),
+    port: Number(form.port) || 22,
+    username: form.username.trim(),
+    jump_node_id: form.jumpNodeId,
+  }
+  if (form.authType === 'key') {
+    return {
+      ...base,
+      auth_type: 'key',
+      ssh_key_id: checkSshKeyId(form.sshKeyId.trim()),
+    }
+  }
+  if (!form.password) throw new Error('请填写密码')
+  return { ...base, auth_type: 'password', password: form.password }
+}
 
 export type NodeConnectionDraft = {
   host: string
@@ -6,8 +51,7 @@ export type NodeConnectionDraft = {
   username: string
   authType: 'key' | 'password'
   replaceCredentials: boolean
-  privateKey: string
-  passphrase: string
+  sshKeyId: string
   password: string
 }
 
@@ -18,8 +62,7 @@ export function connectionDraft(node: ClusterApiNode): NodeConnectionDraft {
     username: node.username,
     authType: node.auth_type,
     replaceCredentials: false,
-    privateKey: '',
-    passphrase: '',
+    sshKeyId: '',
     password: '',
   }
 }
@@ -67,16 +110,13 @@ export function connectionNodePatch(
   }
   const authChanged = draft.authType !== node.auth_type
   if (authChanged) patch.auth_type = draft.authType
-  if (authChanged || draft.replaceCredentials) {
-    if (draft.authType === 'key') {
-      if (!draft.privateKey.trim()) throw new Error('请填写新的私钥')
-      patch.private_key = draft.privateKey.trim()
-      // Empty means this replacement key has no passphrase, not "keep the old one".
-      patch.passphrase = draft.passphrase
-    } else {
-      if (!draft.password) throw new Error('请填写新的密码')
-      patch.password = draft.password
-    }
+  if (draft.authType === 'key') {
+    const keyId = draft.sshKeyId.trim()
+    if (keyId) patch.ssh_key_id = checkSshKeyId(keyId)
+    else if (authChanged) throw new Error('请填写 SSH 密钥 ID')
+  } else if (authChanged || draft.replaceCredentials) {
+    if (!draft.password) throw new Error('请填写新的密码')
+    patch.password = draft.password
   }
   if (Object.keys(patch).length === 1) throw new Error('连接配置未修改')
   return patch

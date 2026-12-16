@@ -1,0 +1,87 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C
+umask 077
+
+SVC_USER=vm2api-ssh
+KEY_DIR=/var/lib/vm2api-ssh/keys
+PROXY_DIR=/run/vm2api-ssh
+
+die() {
+  printf 'vm2api-ssh-key: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  printf '%s\n' "usage: vm2api-ssh-key add <id> | pubkey <id> | remove <id> | list" >&2
+  exit 2
+}
+
+valid_id() {
+  case "$1" in
+    ''|*[!a-zA-Z0-9_-]*|[_-]*) return 1 ;;
+  esac
+  [ "${#1}" -le 48 ]
+}
+
+[ "$(id -u)" -eq 0 ] || die "must run as root"
+[ -d "$KEY_DIR" ] && [ ! -L "$KEY_DIR" ] || die "$KEY_DIR missing; run deploy/ssh-agent/install.sh first"
+cd /
+
+cmd="${1:-}"
+case "$cmd" in
+  list)
+    [ "$#" -eq 1 ] || usage
+    for f in "$KEY_DIR"/*.pub; do
+      [ -f "$f" ] || continue
+      n="${f##*/}"
+      printf '%s\n' "${n%.pub}"
+    done
+    exit 0
+    ;;
+  add|pubkey|remove)
+    [ "$#" -eq 2 ] || usage
+    ;;
+  *)
+    usage
+    ;;
+esac
+
+id="$2"
+valid_id "$id" || die "invalid id; must match ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}\$"
+key="$KEY_DIR/$id"
+pub="$key.pub"
+
+case "$cmd" in
+  add)
+    if [ -e "$key" ] || [ -L "$key" ] || [ -e "$pub" ] || [ -L "$pub" ]; then
+      die "key '$id' already exists; refusing to overwrite"
+    fi
+    runuser -u "$SVC_USER" -- env HOME="${KEY_DIR%/keys}" ssh-keygen -q -t ed25519 -N '' -C "vm2api:$id" -f "$key" </dev/null \
+      || die "ssh-keygen failed"
+    [ -f "$key" ] && [ ! -L "$key" ] && [ "$(stat -c %U "$key")" = "$SVC_USER" ] \
+      || die "generated key has unexpected type or owner"
+    systemctl enable --now "vm2api-ssh-agent@$id.service" "vm2api-ssh-proxy@$id.socket" \
+      || die "failed to start units for '$id'; see: journalctl -u vm2api-ssh-agent@$id.service"
+    [ -S "$PROXY_DIR/$id.sock" ] || die "proxy socket $PROXY_DIR/$id.sock missing"
+    printf 'ssh_key_id: %s\n' "$id" >&2
+    printf 'socket: %s/%s.sock\n' "$PROXY_DIR" "$id" >&2
+    printf '%s\n' "append this line to ~/.ssh/authorized_keys on the VPS:" >&2
+    cat -- "$pub"
+    ;;
+  pubkey)
+    [ -f "$pub" ] && [ ! -L "$pub" ] || die "no key '$id'"
+    cat -- "$pub"
+    ;;
+  remove)
+    [ -e "$key" ] || [ -e "$pub" ] || die "no key '$id'"
+    [ -r /dev/tty ] || die "remove needs an interactive terminal"
+    printf "type '%s' again to permanently delete this key: " "$id" >/dev/tty
+    read -r answer </dev/tty || die "aborted"
+    [ "$answer" = "$id" ] || die "aborted"
+    systemctl disable --now "vm2api-ssh-proxy@$id.socket" "vm2api-ssh-agent@$id.service" || true
+    systemctl stop "vm2api-ssh-proxy@$id.service" || true
+    rm -f -- "$key" "$pub"
+    printf "key '%s' removed; also delete its line from authorized_keys on every VPS\n" "$id" >&2
+    ;;
+esac
