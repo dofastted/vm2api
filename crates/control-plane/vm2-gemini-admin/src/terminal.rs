@@ -55,13 +55,20 @@ pub fn size(cols: Option<&Value>, rows: Option<&Value>) -> (i64, i64) {
     (clamp(cols, 10, 500, 80), clamp(rows, 5, 200, 24))
 }
 
-/// `errorMessage(code, stage)` of `createGeminiTerminal`.
+/// `errorMessage(code, stage)` of `createGeminiTerminal`. `stage` is the host error's own stage
+/// when it has one (`error?.stage || stage`), else the bridge stage.
 pub fn error_message(code: &str, stage: &str) -> String {
     match code {
         "gemini_proxy_unavailable" => return "需要绑定可用的 SOCKS5 / HTTP 代理".into(),
         "gemini_environment_not_found" => return "Gemini 环境不存在".into(),
         "gemini_environment_conflict" => return "Gemini 环境状态已变化，请刷新后重试".into(),
         _ => {}
+    }
+    // routes.mjs:3122-3124: an authorization-stage failure keeps the host's stage text.
+    if crate::gemini_host::host_tables::is_auth_stage_code(code)
+        && let Some(m) = crate::error::auth_stage_message(stage)
+    {
+        return m.into();
     }
     if let Some((_, m)) = host_error(code).filter(|(_, m)| !m.is_empty()) {
         return m.into();
@@ -103,19 +110,36 @@ pub trait TerminalSocket: Send {
     }
 }
 
-/// `resolveTarget(id)`: `{ proxy_id, proxy_url, egress_options? }` of an environment the
-/// terminal may start in.
+/// `resolveTarget(id, { login })`: `{ proxy_id, proxy_url, egress_options?, proxy_sha256?,
+/// request_ip_address? }` of an environment the terminal may start in.
 #[async_trait]
 pub trait TargetResolver: Send + Sync {
-    async fn resolve(&self, id: &str) -> Result<Map<String, Value>, PanelError>;
+    async fn resolve(&self, id: &str, login: bool) -> Result<Map<String, Value>, PanelError>;
 }
+
+/// Runs after the host committed a login (`setOnLoginComplete`): returns the environment view
+/// the browser gets in its `login` frame (`None` = keep the host's view). Errors never mask a
+/// committed login.
+#[async_trait]
+pub trait LoginComplete: Send + Sync {
+    async fn on_login_complete(&self, id: &str, committed: Option<Value>) -> Option<Value>;
+}
+
+/// `OAUTH_ISSUES`: host runtime issues that make an OAuth login impossible.
+pub const OAUTH_ISSUES: &[&str] = &[
+    "gemini_oauth_tools_missing",
+    "gemini_egress_unavailable",
+    "gemini_ipv4_forwarding_unavailable",
+    "gemini_sandbox_apparmor_restricted",
+    "gemini_sandbox_unavailable",
+];
 
 /// The panel's resolver (`createGeminiTerminal({ proxyPool, geminiOwnersRepo, callHost })`).
 pub struct PanelTargets(pub Arc<GeminiPanel>);
 
 #[async_trait]
 impl TargetResolver for PanelTargets {
-    async fn resolve(&self, id: &str) -> Result<Map<String, Value>, PanelError> {
+    async fn resolve(&self, id: &str, login: bool) -> Result<Map<String, Value>, PanelError> {
         let p = &self.0;
         let env = p
             .deps
@@ -136,8 +160,21 @@ impl TargetResolver for PanelTargets {
         {
             return Err(PanelError::host(issue, status));
         }
-        if env.get("auth_method").and_then(Value::as_str) != Some("oauth")
-            || env.get("auth_state").and_then(Value::as_str) != Some("authorized")
+        if login
+            && let Some(issue) = env.get("oauth_runtime_issue").and_then(Value::as_str)
+            && OAUTH_ISSUES.contains(&issue)
+        {
+            let status = host_error(issue).map_or(503, |(s, _)| s);
+            return Err(PanelError::host(issue, status));
+        }
+        // `(environment.auth_method || 'oauth') !== 'oauth' || (!login && auth_state !== 'authorized')`.
+        let method = env
+            .get("auth_method")
+            .and_then(Value::as_str)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("oauth");
+        if method != "oauth"
+            || (!login && env.get("auth_state").and_then(Value::as_str) != Some("authorized"))
         {
             return Err(PanelError::host("gemini_terminal_requires_oauth", 409));
         }
@@ -158,14 +195,33 @@ impl TargetResolver for PanelTargets {
                 ..ProxyForOpts::default()
             },
         )?;
+        let bound_ip = env
+            .get("computer_profile")
+            .and_then(|c| c.get("egress"))
+            .and_then(|e| e.get("request_ip_address"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let mut m = Map::new();
         m.insert("proxy_id".into(), Value::from(proxy_id));
+        if login {
+            m.insert("proxy_sha256".into(), Value::from(proxy_sha256(&url)));
+            if let Some(ip) = bound_ip {
+                m.insert("request_ip_address".into(), Value::from(ip));
+            }
+        }
         m.insert("proxy_url".into(), Value::from(url));
         if let Some(e) = egress {
             m.insert("egress_options".into(), e);
         }
         Ok(m)
     }
+}
+
+/// `crypto.createHash('sha256').update(proxyUrl).digest('hex')`.
+pub fn proxy_sha256(url: &str) -> String {
+    use sha2::Digest as _;
+    hex::encode(sha2::Sha256::digest(url.as_bytes()))
 }
 
 const PAYLOAD_ISSUES: &[&str] = &[
@@ -188,6 +244,7 @@ pub enum UpgradeRejection {
 
 struct Ticket {
     id: String,
+    login: bool,
     expires_at: i64,
 }
 
@@ -200,6 +257,8 @@ pub struct TerminalBridge {
     tickets: Mutex<HashMap<String, Ticket>>,
     sessions: Mutex<Vec<String>>,
     stopping: Mutex<bool>,
+    /// `loginHandler` (`setOnLoginComplete`).
+    login_hook: Mutex<Option<Arc<dyn LoginComplete>>>,
     poll: Duration,
     heartbeat: Duration,
 }
@@ -229,9 +288,24 @@ impl TerminalBridge {
             tickets: Mutex::new(HashMap::new()),
             sessions: Mutex::new(Vec::new()),
             stopping: Mutex::new(false),
+            login_hook: Mutex::new(None),
             poll: Duration::from_millis(POLL_MS),
             heartbeat: HEARTBEAT,
         })
+    }
+
+    /// `setOnLoginComplete(fn)`.
+    pub fn set_on_login_complete(&self, hook: Option<Arc<dyn LoginComplete>>) {
+        *self.login_hook.lock() = hook;
+    }
+
+    /// Shorter poll / heartbeat for tests driving a scripted host.
+    pub fn with_timing(mut self: Arc<Self>, poll: Duration, heartbeat: Duration) -> Arc<Self> {
+        if let Some(me) = Arc::get_mut(&mut self) {
+            me.poll = poll;
+            me.heartbeat = heartbeat;
+        }
+        self
     }
 
     /// The panel's bridge (`createGeminiTerminal`).
@@ -256,17 +330,17 @@ impl TerminalBridge {
         Ok(())
     }
 
-    /// `issueTicket(id)`'s checks without minting: capacity, target, capacity again. A
-    /// transport with its own ticket store mints after this succeeds.
-    pub async fn check_ticket(&self, id: &str) -> Result<(), PanelError> {
+    /// `issueTicket(id, { login })`'s checks without minting: capacity, target, capacity again.
+    /// A transport with its own ticket store mints after this succeeds.
+    pub async fn check_ticket(&self, id: &str, login: bool) -> Result<(), PanelError> {
         self.check_capacity(id)?;
-        self.targets.resolve(id).await?;
+        self.targets.resolve(id, login).await?;
         self.check_capacity(id)
     }
 
-    /// `issueTicket(id)` -> `{ ticket, expires_in }`.
-    pub async fn issue_ticket(&self, id: &str) -> Result<Value, PanelError> {
-        self.check_ticket(id).await?;
+    /// `issueTicket(id, { login })` -> `{ ticket, expires_in, login? }`.
+    pub async fn issue_ticket(&self, id: &str, login: bool) -> Result<Value, PanelError> {
+        self.check_ticket(id, login).await?;
         let now = self.now();
         let mut tickets = self.tickets.lock();
         tickets.retain(|_, t| t.expires_at > now);
@@ -280,24 +354,23 @@ impl TerminalBridge {
             ticket.clone(),
             Ticket {
                 id: id.to_owned(),
+                login,
                 expires_at: now + TICKET_TTL_MS,
             },
         );
-        Ok(crate::answer::obj([
-            ("ticket", Value::from(ticket)),
-            ("expires_in", Value::from(TICKET_TTL_MS / 1000)),
-        ]))
+        Ok(ticket_answer(ticket, TICKET_TTL_MS / 1000, login))
     }
 
     /// The ticket check of `handleUpgrade`: burns the ticket, then admits or refuses. On
-    /// admission the session slot is taken (released when [`Self::run_session`] ends).
-    pub fn admit(&self, id: &str, ticket: &str) -> Result<(), UpgradeRejection> {
+    /// admission the session slot is taken (released when [`Self::run_session`] ends); the
+    /// ticket's `login` flag is returned for [`Self::run_session`].
+    pub fn admit(&self, id: &str, ticket: &str) -> Result<bool, UpgradeRejection> {
         let entry = self.tickets.lock().remove(ticket);
-        let ok = entry.is_some_and(|e| e.id == id && e.expires_at > self.now());
-        if !ok {
+        let Some(entry) = entry.filter(|e| e.id == id && e.expires_at > self.now()) else {
             return Err(UpgradeRejection::Unauthorized);
-        }
-        self.claim_session(id)
+        };
+        self.claim_session(id)?;
+        Ok(entry.login)
     }
 
     /// The capacity half of [`Self::admit`], for a transport that already burned and checked a
@@ -324,16 +397,29 @@ impl TerminalBridge {
         self.sessions.lock().len()
     }
 
-    /// `attach(ws, id, size)` for an admitted session; `query` is the upgrade's query string
-    /// (`cols`, `rows`).
-    pub async fn run_session(self: &Arc<Self>, id: &str, query: &str, ws: &mut dyn TerminalSocket) {
+    /// `attach(ws, id, size, { login })` for an admitted session; `query` is the upgrade's query
+    /// string (`cols`, `rows`), `login` the ticket's flag.
+    pub async fn run_session(
+        self: &Arc<Self>,
+        id: &str,
+        query: &str,
+        login: bool,
+        ws: &mut dyn TerminalSocket,
+    ) {
         let q = |k: &str| crate::request::query_param(&format!("/?{query}"), k).map(Value::from);
         let (cols, rows) = size(q("cols").as_ref(), q("rows").as_ref());
-        self.attach(ws, id, cols, rows).await;
+        self.attach(ws, id, cols, rows, login).await;
         self.sessions.lock().retain(|s| s != id);
     }
 
-    async fn attach(&self, ws: &mut dyn TerminalSocket, id: &str, cols: i64, rows: i64) {
+    async fn attach(
+        &self,
+        ws: &mut dyn TerminalSocket,
+        id: &str,
+        cols: i64,
+        rows: i64,
+        login: bool,
+    ) {
         let mut sid = [0u8; 16];
         fill_random(&mut sid);
         let session_id = hex::encode(sid);
@@ -351,7 +437,7 @@ impl TerminalBridge {
         let targets = self.targets.clone();
         let rid = id.to_owned();
         let mut pending: Pending =
-            Pending::Resolve(Box::pin(async move { targets.resolve(&rid).await }));
+            Pending::Resolve(Box::pin(async move { targets.resolve(&rid, login).await }));
         loop {
             tokio::select! {
                 biased;
@@ -374,7 +460,10 @@ impl TerminalBridge {
                     // Node runs the socket's 'message' handlers as frames arrive, so a frame that
                     // came with this reply is queued before the next request is built.
                     st.drain_now(ws).await;
-                    match self.advance(done, ws, &mut stage, &session, cols, rows, &mut st).await {
+                    match self
+                        .advance(done, ws, &mut stage, &session, (cols, rows), login, &mut st)
+                        .await
+                    {
                         Ok(Some(next)) => pending = next,
                         Ok(None) => break,
                         Err(e) => {
@@ -396,7 +485,9 @@ impl TerminalBridge {
         if let Some(e) = error
             && st.active
         {
-            let msg = error_message(e.code(), stage);
+            // `errorMessage(error?.code, error?.stage || stage)`.
+            let err_stage = e.inner.stage.as_deref().filter(|s| !s.is_empty());
+            let msg = error_message(e.code(), err_stage.unwrap_or(stage));
             fail(ws, &mut st.active, &msg).await;
         }
         if stage != "resolve" {
@@ -412,8 +503,8 @@ impl TerminalBridge {
         ws: &mut dyn TerminalSocket,
         stage: &mut &'static str,
         session: &Value,
-        cols: i64,
-        rows: i64,
+        (cols, rows): (i64, i64),
+        login: bool,
         st: &mut SessionState,
     ) -> Result<Option<Pending>, PanelError> {
         let io_call = |st: &mut SessionState| -> Pending {
@@ -440,6 +531,9 @@ impl TerminalBridge {
                 }
                 start.insert("cols".into(), Value::from(cols));
                 start.insert("rows".into(), Value::from(rows));
+                if login {
+                    start.insert("login".into(), Value::Bool(true));
+                }
                 let host = self.host.clone();
                 Ok(Some(Pending::Start(Box::pin(async move {
                     host.call("terminal-start", Value::Object(start)).await
@@ -457,6 +551,10 @@ impl TerminalBridge {
             }
             Done::Io(result) => {
                 let result = result?;
+                if result.get("login_complete") == Some(&Value::Bool(true)) {
+                    self.finish_login(ws, session, &result, st).await;
+                    return Ok(None);
+                }
                 if !st.active {
                     return Ok(None);
                 }
@@ -501,6 +599,83 @@ impl TerminalBridge {
             }
         }
     }
+
+    /// terminal.mjs:205-232: the host committed the login. The last output frame (if valid) goes
+    /// out, the login hook runs (its failure never masks a committed login), then the browser gets
+    /// `{"t":"login","ok":true,"environment":...}` and a normal close.
+    async fn finish_login(
+        &self,
+        ws: &mut dyn TerminalSocket,
+        session: &Value,
+        result: &Value,
+        st: &mut SessionState,
+    ) {
+        if st.active
+            && let Some(data) = result.get("data").and_then(Value::as_str)
+            && crate::jsv::len16(data) <= MAX_OUTPUT.div_ceil(3) * 4
+        {
+            let b64 = base64::engine::general_purpose::STANDARD;
+            if let Ok(output) = b64.decode(data)
+                && !output.is_empty()
+                && output.len() <= MAX_OUTPUT
+                && b64.encode(&output) == data
+                && ws.buffered_amount() + output.len() <= MAX_BUFFERED_OUTPUT
+            {
+                ws.send_binary(output).await;
+            }
+        }
+        let id = session.get("id").and_then(Value::as_str).unwrap_or("");
+        let mut committed = result.get("environment").filter(|e| e.is_object()).cloned();
+        let hook = self.login_hook.lock().clone();
+        if let Some(hook) = hook
+            && let Some(synced) = hook.on_login_complete(id, committed.clone()).await
+        {
+            committed = Some(synced);
+        }
+        if st.active {
+            let mut frame = Map::new();
+            frame.insert("t".into(), Value::from("login"));
+            frame.insert("ok".into(), Value::Bool(true));
+            if let Some(env) = committed {
+                frame.insert("environment".into(), env);
+            }
+            ws.send_text(Value::Object(frame).to_string()).await;
+            ws.close(1000).await;
+        }
+        st.active = false;
+    }
+}
+
+/// `{ ticket, expires_in, ...(login ? { login: true } : {}) }`.
+pub fn ticket_answer(ticket: String, expires_in: i64, login: bool) -> Value {
+    let mut m = Map::new();
+    m.insert("ticket".into(), Value::from(ticket));
+    m.insert("expires_in".into(), Value::from(expires_in));
+    if login {
+        m.insert("login".into(), Value::Bool(true));
+    }
+    Value::Object(m)
+}
+
+/// The ticket metadata a shared ticket store keeps for a Gemini terminal (`{ login: true }` or
+/// `null`) and its reading at upgrade.
+pub fn ticket_data(login: bool) -> Value {
+    if login {
+        crate::answer::obj([("login", Value::Bool(true))])
+    } else {
+        Value::Null
+    }
+}
+
+pub fn ticket_login(data: &Value) -> bool {
+    data.get("login") == Some(&Value::Bool(true))
+}
+
+/// `readBody(req, 4096).catch(() => ({}))` then `body?.login === true`.
+pub fn login_requested(req: &crate::request::PanelRequest) -> bool {
+    req.read_body(4096)
+        .ok()
+        .is_some_and(|b| b.get("login") == Some(&Value::Bool(true)))
 }
 
 /// The browser side of a session: queued input, liveness.

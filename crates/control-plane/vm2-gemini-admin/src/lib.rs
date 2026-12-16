@@ -30,6 +30,7 @@ pub mod host_api;
 pub mod inventory;
 pub mod jsv;
 pub mod oauth_import;
+pub mod onboarding;
 pub mod package;
 pub mod panel;
 pub mod prefs;

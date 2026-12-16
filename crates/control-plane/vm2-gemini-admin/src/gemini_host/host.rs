@@ -41,8 +41,8 @@ const PROTOCOL_ERROR: &str = "gemini_host_protocol_error";
 
 macro_rules! host_ops {
     ($($variant:ident => $name:literal),* $(,)?) => {
-        /// The 43 operations `gemini-host.py` accepts on control.sock (do_POST allow-list,
-        /// gemini-host.py:13964-14008). `infer` is separate: [`HostClient::infer_stream`].
+        /// The operations `gemini-host.py` accepts on control.sock (do_POST allow-list).
+        /// `infer` is separate: [`HostClient::infer_stream`].
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum HostOp { $($variant),* }
 
@@ -78,6 +78,9 @@ host_ops! {
     TerminalStart => "terminal-start",
     TerminalIo => "terminal-io",
     TerminalStop => "terminal-stop",
+    OnboardingGet => "onboarding-get",
+    OnboardingReset => "onboarding-reset",
+    OnboardingStep => "onboarding-step",
     InstallPayload => "install-payload",
     EnsurePayload => "ensure-payload",
     MaintenanceStatus => "maintenance-status",
@@ -137,6 +140,9 @@ impl HostOp {
         match self {
             HostOp::Models | HostOp::Refresh => 45_000,
             HostOp::Create | HostOp::Redeem | HostOp::TerminalStart => 60_000,
+            // One onboarding step: an account read, `agy models` or one real turn (host caps
+            // the turn at 75 s and the request socket at 180 s).
+            HostOp::OnboardingStep => 150_000,
             _ => 30_000,
         }
     }

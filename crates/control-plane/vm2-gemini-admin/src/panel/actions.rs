@@ -445,6 +445,18 @@ impl GeminiPanel {
         if let Some(a) = action.filter(|a| a.starts_with("crag-license")) {
             return self.crag_license_route(req, id, a, run_id).await.map(Some);
         }
+        match (method, action, run_id) {
+            ("GET", Some("onboarding"), None) => {
+                return self.onboarding_status(id).await.map(Some);
+            }
+            ("POST", Some("onboarding/retry"), None) => {
+                return self.onboarding_retry(req, id).await.map(Some);
+            }
+            (_, Some("onboarding" | "onboarding/retry"), _) => {
+                return Ok(Some(fail_code(404, "not_found")));
+            }
+            _ => {}
+        }
         if let Some(run) = run_id {
             if action != Some("test-chat") || !matches!(method, "GET" | "DELETE") {
                 return Ok(Some(fail_code(404, "not_found")));
@@ -560,7 +572,8 @@ impl GeminiPanel {
                 let Some(t) = self.deps.terminal.as_ref() else {
                     return Err(PanelError::host("gemini_terminal_unavailable", 503));
                 };
-                Ok(Some(ok(t.issue_ticket(id).await?)))
+                let login = crate::terminal::login_requested(req);
+                Ok(Some(ok(t.issue_ticket(id, login).await?)))
             }
             ("DELETE", None) => {
                 self.cancel_auto_stop(id, &actor, "env_deleted", None, None, true);

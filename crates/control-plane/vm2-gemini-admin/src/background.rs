@@ -146,6 +146,7 @@ impl Background {
             if env.get("auth_method").and_then(Value::as_str) == Some("api_key")
                 || env.get("oauth_imported") == Some(&Value::Bool(true))
                 || env.get("auth_state").and_then(Value::as_str) != Some("authorized")
+                || crate::onboarding::gate(env).is_some()
                 || (crag_mode
                     && env.get("crag_license").and_then(|l| l.get("valid"))
                         != Some(&Value::Bool(true)))
@@ -291,8 +292,10 @@ impl Background {
                 .and_then(Value::as_str)
                 .filter(|i| valid_id(i));
             let auth = env.get("auth_state").and_then(Value::as_str);
-            let Some(id) = id.filter(|_| matches!(auth, Some("authorized" | "reauth_required")))
-            else {
+            let Some(id) = id.filter(|_| {
+                matches!(auth, Some("authorized" | "reauth_required"))
+                    && crate::onboarding::gate(env).is_none()
+            }) else {
                 skipped += 1;
                 continue;
             };
