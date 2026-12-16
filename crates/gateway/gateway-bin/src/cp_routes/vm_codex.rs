@@ -191,7 +191,10 @@ pub fn host_proxy_url_for_vm(vm: &Value) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let parsed = url::Url::parse(raw_url).ok()?;
+        // 非空绑定即使无效也必须保留，由内核报错，不能降级为直连。
+        let Ok(parsed) = url::Url::parse(raw_url) else {
+            return Some(raw_url.to_owned());
+        };
         if parsed.scheme() == "https" {
             let port = JsValue::Number(f64::from(parsed.port().unwrap_or(443)));
             return format_https_proxy(
@@ -200,7 +203,8 @@ pub fn host_proxy_url_for_vm(vm: &Value) -> Option<String> {
                 parsed.username(),
                 parsed.password().unwrap_or(""),
                 true,
-            );
+            )
+            .or_else(|| Some(raw_url.to_owned()));
         }
         let mut norm = JsObject::new();
         if let Some(id) = obj.get("id") {
@@ -209,7 +213,8 @@ pub fn host_proxy_url_for_vm(vm: &Value) -> Option<String> {
         norm.set("url", JsValue::String(raw_url.to_owned()));
         return vm2_slot::socks::bound_proxy_url(Some(&JsValue::Object(norm)), true)
             .ok()
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(raw_url.to_owned()));
     }
 
     let scheme_val = obj

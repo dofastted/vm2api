@@ -968,10 +968,16 @@ pub fn parse_vm_runtime_record(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if raw_url.len() >= 9 && raw_url[..9].eq_ignore_ascii_case("socks5://") {
+            if raw_url
+                .get(..9)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5://"))
+            {
                 return Some(format!("socks5h://{}", &raw_url[9..]));
             }
-            if raw_url.len() >= 10 && raw_url[..10].eq_ignore_ascii_case("socks5h://") {
+            if raw_url
+                .get(..10)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("socks5h://"))
+            {
                 return Some(format!("socks5h://{}", &raw_url[10..]));
             }
             return Some(raw_url.to_owned());
