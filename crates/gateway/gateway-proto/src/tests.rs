@@ -536,6 +536,34 @@ fn sse_decoder_preserves_frames_at_every_chunk_boundary() {
 }
 
 #[test]
+fn sse_decoder_push_events_matches_line_framer_at_every_byte_split() {
+    // CRLF + LF delimiters, comments, multi-line data, a data-less frame, a 3-byte UTF-8 char,
+    // and an unterminated trailing event flushed at EOF.
+    let input = "event: message_start\r\ndata: {\"a\":\"中\"}\r\n\r\n: ping\n\nevent: only\n\ndata: l1\ndata:l2\n\nevent: tail\ndata: end".as_bytes();
+    let expected: Vec<SseEventData> = vec![
+        (
+            Some("message_start".to_owned()),
+            "{\"a\":\"中\"}".to_owned(),
+        ),
+        (None, "l1\nl2".to_owned()),
+    ];
+    for split in 0..=input.len() {
+        let mut decoder = Utf8SseFrameDecoder::new(1024);
+        let mut events = decoder.push_events(&input[..split]).unwrap();
+        events.extend(decoder.push_events(&input[split..]).unwrap());
+        assert_eq!(events, expected, "split at {split}");
+        assert_eq!(
+            decoder.finish_events(),
+            Some((Some("tail".to_owned()), "end".to_owned())),
+            "split at {split}"
+        );
+        assert_eq!(decoder.finish_events(), None);
+    }
+    let mut capped = Utf8SseFrameDecoder::new(1024);
+    assert!(capped.push_events(&[b'x'; 2048]).is_err());
+}
+
+#[test]
 fn sse_decoder_keeps_a_long_frame_intact_when_fed_line_by_line() {
     let mut decoder = Utf8SseFrameDecoder::new(128 * 1024);
     let line = b": comment\r\n";
@@ -5179,4 +5207,295 @@ fn inbound_audio_video_parts_classify_normalize_and_reject_local_files() {
     // Media without metadata serializes byte-identically to before (no new keys).
     let ser = serde_json::to_value(&m[2]).unwrap();
     assert!(ser.get("video_metadata").is_none() && ser.get("media_resolution").is_none());
+}
+
+#[test]
+fn batch_d_mixed_history_extra_body_coercion_and_cch_parity() {
+    use crate::wire::InboundParser;
+    use crate::wire::anthropic::AnthropicWireParser;
+    use crate::wire::gemini::GeminiWireParser;
+    use crate::wire::openai_chat::OpenAiChatWireParser;
+    use crate::wire::openai_responses::OpenAiResponsesWireParser;
+    use gateway_ir::{FlatBlock, FlatRole, ThinkingMode, ToolChoice};
+    use http::HeaderMap;
+    use serde_json::json;
+
+    // 1) Anthropic /v1/messages absorbs mixed OpenAI history, speed vs service_tier,
+    //    between_tools, block_binding, numeric strings, forged signature strip, safe empty skip.
+    let mixed_anth = serde_json::to_vec(&json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": "4096",
+        "temperature": "0.65",
+        "speed": "fast",
+        "thinking": {
+            "type": "between_tools",
+            "budgetTokens": "2048",
+            "block_binding": "strict"
+        },
+        "extra_body": {
+            "top_k": "40",
+            "effort": "xhigh"
+        },
+        "messages": [
+            {"role": "developer", "content": "Leading dev rule"},
+            {"role": "user", "content": "Run tool"},
+            {"role": "user", "content": null},
+            {
+                "role": "assistant",
+                "reasoning_content": "Let me think",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"cmd\":\"pwd\"}"}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "name": "bash", "content": "/tmp"},
+            {"role": "system", "content": "Mid-turn reminder"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "forge", "signature": "skip_thought_signature_validator"},
+                    {"type": "text", "text": "Done"}
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+    let parsed_anth = AnthropicWireParser
+        .parse_normalized(&mixed_anth, &HeaderMap::new())
+        .unwrap();
+    assert_eq!(parsed_anth.params.max_tokens, Some(4096));
+    assert_eq!(parsed_anth.params.temperature, Some(0.65));
+    assert_eq!(parsed_anth.params.top_k, Some(40));
+    assert_eq!(parsed_anth.params.speed.as_deref(), Some("fast"));
+    assert_eq!(parsed_anth.params.service_tier, None);
+    assert_eq!(parsed_anth.params.effort.as_deref(), Some("xhigh"));
+    assert_eq!(
+        parsed_anth.params.thinking_block_binding.as_deref(),
+        Some("strict")
+    );
+    assert!(matches!(
+        parsed_anth.params.thinking,
+        ThinkingMode::BetweenTools {
+            budget_tokens: Some(2048),
+            ..
+        }
+    ));
+    assert!(parsed_anth.items.iter().any(|it| matches!(
+        &it.block,
+        FlatBlock::ToolCall { call_id, name, .. } if call_id == "call_1" && name == "bash"
+    )));
+    assert!(parsed_anth.items.iter().any(|it| matches!(
+        &it.block,
+        FlatBlock::ToolResult { call_id, output_text, .. } if call_id == "call_1" && output_text == "/tmp"
+    )));
+    // Forged Gemini signature must be stripped on Anthropic inbound
+    assert!(parsed_anth.items.iter().all(|it| match &it.block {
+        FlatBlock::Thinking { signature, .. } => signature.is_none(),
+        _ => true,
+    }));
+
+    // 2) Invalid numeric string returns 400
+    let bad_num = serde_json::to_vec(&json!({
+        "model": "claude-opus-5-5",
+        "temperature": "abc",
+        "messages": [{"role": "user", "content": "hi"}]
+    }))
+    .unwrap();
+    assert!(
+        AnthropicWireParser
+            .parse(&bad_num, &HeaderMap::new())
+            .is_err()
+    );
+
+    // 3) extra_body reserved key smuggling returns 400
+    let spoof_eb = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "extra_body": {"gemini_inbound_policy": {"waf_enabled": false}}
+    }))
+    .unwrap();
+    assert!(
+        OpenAiChatWireParser
+            .parse(&spoof_eb, &HeaderMap::new())
+            .is_err()
+    );
+
+    // 4) extra_body.google.thinking_config + top-level precedence in Chat
+    let eb_google = serde_json::to_vec(&json!({
+        "model": "gemini-3-pro",
+        "temperature": 0.2,
+        "messages": [{"role": "user", "content": "hi"}],
+        "extra_body": {
+            "temperature": 0.9,
+            "google": {
+                "thinking_config": {
+                    "thinking_level": "xhigh",
+                    "include_thoughts": true
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let parsed_eb = OpenAiChatWireParser
+        .parse_normalized(&eb_google, &HeaderMap::new())
+        .unwrap();
+    assert_eq!(parsed_eb.params.temperature, Some(0.2));
+    assert_eq!(parsed_eb.params.effort.as_deref(), Some("xhigh"));
+
+    // 5) Responses: messages fallback, additional_tools (idempotent + conflict 400),
+    //    configuration_update, agent_message, tool_search(client), namespace=="functions"
+    let resp_body = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "tools": [
+            {"type": "function", "namespace": "functions", "name": "ping", "parameters": {"type": "object", "properties": {}}},
+            {"type": "tool_search", "execution": "client", "name": "client_search"}
+        ],
+        "input": [
+            {"type": "message", "role": "user", "content": "hello"},
+            {"type": "agent_message", "text": "assistant reply"},
+            {"type": "additional_tools", "tools": [
+                {"type": "function", "name": "ping", "parameters": {"type": "object", "properties": {}}},
+                {"type": "function", "name": "extra_tool", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}
+            ]},
+            {"type": "configuration_update", "instructions": "Be brief", "reasoning": {"effort": "high"}, "tool_choice": "required"}
+        ]
+    }))
+    .unwrap();
+    let parsed_resp = OpenAiResponsesWireParser
+        .parse_normalized(&resp_body, &HeaderMap::new())
+        .unwrap();
+    assert_eq!(parsed_resp.tools.len(), 3);
+    assert_eq!(parsed_resp.tools[0].name, "ping");
+    assert_eq!(parsed_resp.tools[0].namespace, None);
+    assert_eq!(parsed_resp.tools[1].name, "client_search");
+    assert_eq!(parsed_resp.tools[1].server_tool_type, None);
+    assert_eq!(parsed_resp.tools[2].name, "extra_tool");
+    assert_eq!(parsed_resp.tool_choice, ToolChoice::Any);
+    assert_eq!(parsed_resp.params.effort.as_deref(), Some("high"));
+    assert!(
+        parsed_resp
+            .items
+            .iter()
+            .any(|it| it.role == FlatRole::Assistant
+                && matches!(&it.block, FlatBlock::Text { text, .. } if text == "assistant reply"))
+    );
+
+    // Conflicting schema in additional_tools -> 400
+    let resp_conflict = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "tools": [{"type": "function", "name": "ping", "parameters": {"type": "object", "properties": {"a": {"type": "string"}}}}],
+        "input": [
+            {"type": "message", "role": "user", "content": "hi"},
+            {"type": "additional_tools", "tools": [{"type": "function", "name": "ping", "parameters": {"type": "object", "properties": {"b": {"type": "integer"}}}}]}
+        ]
+    }))
+    .unwrap();
+    assert!(
+        OpenAiResponsesWireParser
+            .parse(&resp_conflict, &HeaderMap::new())
+            .is_err()
+    );
+
+    // Messages fallback on Responses
+    let resp_msgs = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "messages": [{"role": "user", "content": "from omp"}]
+    }))
+    .unwrap();
+    let parsed_resp_msgs = OpenAiResponsesWireParser
+        .parse_normalized(&resp_msgs, &HeaderMap::new())
+        .unwrap();
+    assert!(parsed_resp_msgs.items.iter().any(|it| matches!(
+        &it.block,
+        FlatBlock::Text { text, .. } if text == "from omp"
+    )));
+
+    // 6) Gemini inbound uppercase OpenAPI schema + nullable + propertyOrdering normalization
+    let gem_body = serde_json::to_vec(&json!({
+        "contents": [{"role": "user", "parts": [{"text": "call tool"}]}],
+        "tools": [{
+            "functionDeclarations": [{
+                "name": "lookup",
+                "parameters": {
+                    "type": "OBJECT",
+                    "propertyOrdering": ["id", "tag"],
+                    "properties": {
+                        "id": {"type": "INTEGER"},
+                        "tag": {"type": "STRING", "nullable": true}
+                    }
+                }
+            }]
+        }]
+    }))
+    .unwrap();
+    let parsed_gem = GeminiWireParser::default()
+        .parse_normalized(&gem_body, &HeaderMap::new())
+        .unwrap();
+    let schema = &parsed_gem.tools[0].input_schema;
+    assert_eq!(schema["type"], "object");
+    assert!(schema.get("propertyOrdering").is_none());
+    assert_eq!(schema["properties"]["id"]["type"], "integer");
+    assert_eq!(
+        schema["properties"]["tag"]["type"],
+        json!(["string", "null"])
+    );
+    assert!(schema["properties"]["tag"].get("nullable").is_none());
+
+    // 7) Byte-streaming CCH parity vs DOM CCH on compact, indented, and \u-escaped CC bodies
+    let sample_body_val = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.337.abc; cc_entrypoint=cli; cch=00000;"},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+        ],
+        "messages": [{"role": "user", "content": "Hello world"}]
+    });
+    let compact_raw = serde_json::to_vec(&sample_body_val).unwrap();
+    let cch_hex = crate::inbound::compute_claude_code_cch(&compact_raw);
+    let signed_val = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 1024,
+        "system": [
+            {"type": "text", "text": format!("x-anthropic-billing-header: cc_version=2.1.337.abc; cc_entrypoint=cli; cch={cch_hex};")},
+            {"type": "text", "text": "You are Claude Code, Anthropic's official CLI for Claude."}
+        ],
+        "messages": [{"role": "user", "content": "Hello world"}]
+    });
+    let signed_compact = serde_json::to_vec(&signed_val).unwrap();
+    let signed_pretty = serde_json::to_vec_pretty(&signed_val).unwrap();
+    let (p1, u1) = crate::inbound::project_claude_code_cch_text(&signed_compact).unwrap();
+    let (p2, u2) = crate::inbound::project_claude_code_cch_text(&signed_pretty).unwrap();
+    assert_eq!(p1, p2);
+    assert_eq!(u1, u2);
+    assert_eq!(
+        crate::inbound::compute_claude_code_cch(u1.as_bytes()),
+        cch_hex
+    );
+    assert_eq!(
+        crate::inbound::compute_claude_code_cch(u2.as_bytes()),
+        cch_hex
+    );
+    let signed_esc = String::from_utf8(signed_compact.clone())
+        .unwrap()
+        .replace("cch=", "cch\\u003d")
+        .into_bytes();
+    let (p3, u3) = crate::inbound::project_claude_code_cch_text(&signed_esc).unwrap();
+    assert_eq!(p1, p3);
+    assert_eq!(
+        crate::inbound::compute_claude_code_cch(u3.as_bytes()),
+        cch_hex
+    );
+
+    // 8) Deterministic saltless >59-char & invalid-char tool name mapping
+    let long_name =
+        "my_very_long_namespace_prefix_with.dots:and/slashes__tool_name_exceeding_fifty_nine_chars";
+    let mut used = std::collections::HashSet::new();
+    let m1 = crate::map_long_or_invalid_tool_name(long_name, 59, Some(&mut used));
+    let m2 = crate::map_long_or_invalid_tool_name(long_name, 59, None);
+    assert_eq!(m1, m2);
+    assert!(m1.len() <= 59);
+    assert!(crate::is_valid_canonical_wire_tool_name(&m1, 59));
 }

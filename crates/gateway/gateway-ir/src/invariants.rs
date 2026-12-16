@@ -41,6 +41,16 @@ impl NormalizedFlatRequest {
     /// Invariant 2: Strong `ToolCall` / `ToolResult` pairing, role coercion, FIFO missing-ID
     /// backfill, orphan repair, split-call turn merging, and `AfterItem(idx)` index remapping.
     fn enforce_tool_pairing_and_turns(&mut self) {
+        let has_any_tool_block = self.items.iter().any(|it| {
+            matches!(
+                it.block,
+                FlatBlock::ToolCall { .. } | FlatBlock::ToolResult { .. }
+            )
+        });
+        if !has_any_tool_block {
+            self.recompute_turn_indices();
+            return;
+        }
         let old_items = std::mem::take(&mut self.items);
         let old_len = old_items.len();
 
@@ -273,6 +283,34 @@ impl NormalizedFlatRequest {
     /// `<pasted_content>`) and strip `cache_control.scope == "global"` on all blocks except
     /// leading `OfficialHarness(TopSystemBoilerplate)` (`#3084`).
     fn scrub_undefined_placeholders(&mut self) {
+        let any_undefined = self
+            .directives
+            .iter()
+            .any(|d| d.text.contains(UNDEFINED_PLACEHOLDER))
+            || self.items.iter().any(|it| {
+                !it.readonly_protected
+                    && !it.block.has_readonly_asset()
+                    && match &it.block {
+                        FlatBlock::Text {
+                            text,
+                            signature: None,
+                            ..
+                        } => text.contains(UNDEFINED_PLACEHOLDER),
+                        FlatBlock::ToolResult { output_text, .. } => {
+                            output_text.contains(UNDEFINED_PLACEHOLDER)
+                        }
+                        _ => false,
+                    }
+            })
+            || self.tools.iter().any(|t| {
+                t.description
+                    .as_deref()
+                    .is_some_and(|d| d.contains(UNDEFINED_PLACEHOLDER))
+            });
+        if !any_undefined {
+            return;
+        }
+
         // 1. Directives: clean `"[undefined]"` placeholders.
         for dir in &mut self.directives {
             dir.text = scrub_undefined_protected(&dir.text).into_owned();
