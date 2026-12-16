@@ -1801,7 +1801,7 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     fs::create_dir_all(&config_dir).unwrap();
     fs::write(
         config_dir.join("routing.json"),
-        r#"{"claude_code_only":false,"compatibility":{"count_tokens":true},"redaction":{"enabled":true,"custom_rules":[{"label":"tok","mode":"literal","pattern":"SECRET_TOKEN_XYZ999"}]}}"#,
+        r#"{"claude_code_only":false,"compatibility":{"count_tokens":true,"count_tokens_mode":"calibrated"},"redaction":{"enabled":true,"custom_rules":[{"label":"tok","mode":"literal","pattern":"SECRET_TOKEN_XYZ999"}]}}"#,
     )
     .unwrap();
 
@@ -1915,6 +1915,8 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     });
 
     // 3. Real HTTP mock Anthropic upstream for cross-protocol `OpenAI Chat -> Anthropic` + `count_tokens`
+    let ant_ct_hits = Arc::new(AtomicUsize::new(0));
+    let ant_ct_hits_srv = Arc::clone(&ant_ct_hits);
     let mock_anthropic = Router::new()
         .route(
             "/v1/messages",
@@ -1939,15 +1941,19 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
         )
         .route(
             "/v1/messages/count_tokens",
-            post(|| async move {
-                (
-                    StatusCode::OK,
-                    [(
-                        header::CONTENT_TYPE,
-                        HeaderValue::from_static("application/json"),
-                    )],
-                    Body::from(r#"{"input_tokens":4242}"#),
-                )
+            post(move || {
+                let hits = Arc::clone(&ant_ct_hits_srv);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::OK,
+                        [(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/json"),
+                        )],
+                        Body::from(r#"{"input_tokens":4242}"#),
+                    )
+                }
             }),
         );
     let ant_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2380,11 +2386,39 @@ async fn wave3_unified_zstd_responses_cross_proto_chat_gemini_count_tokens_and_r
     assert_eq!(ant_ct.status(), StatusCode::OK);
     let ant_ct_json: Value =
         serde_json::from_slice(&ant_ct.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    // `"count my tokens please"` (22 ASCII chars): 4 (msg) + ceil(22/3.5)=7 + 3 (reply) = 14
     assert_eq!(
         ant_ct_json["input_tokens"].as_u64(),
-        Some(4242),
-        "Anthropic /v1/messages/count_tokens must forward to upstream when enabled"
+        Some(14),
+        "Anthropic /v1/messages/count_tokens must estimate locally even under legacy calibrated mode"
     );
+    assert_eq!(
+        ant_ct_hits.load(Ordering::SeqCst),
+        0,
+        "Anthropic /v1/messages/count_tokens must not hit mock upstream"
+    );
+
+    let ant_ct_alias = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/messages/count_tokens")
+                .header("x-api-key", raw_key)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"model":"claude-sonnet-4-6","messages":[{"role":"user","content":"count my tokens please"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ant_ct_alias.status(), StatusCode::OK);
+    let ant_ct_alias_json: Value =
+        serde_json::from_slice(&ant_ct_alias.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(ant_ct_alias_json["input_tokens"].as_u64(), Some(14));
+    assert_eq!(ant_ct_hits.load(Ordering::SeqCst), 0);
 
     let resp_ct = app
         .clone()

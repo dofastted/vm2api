@@ -1533,8 +1533,13 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            // `count_tokens` defaults to enabled; with no VMs it returns 503 and burns 0 RPM.
-            assert_eq!(r_ct_default.status(), StatusCode::SERVICE_UNAVAILABLE);
+            // `count_tokens` defaults to enabled and local-only; with no VMs it returns 200 and burns 0 RPM.
+            assert_eq!(r_ct_default.status(), StatusCode::OK);
+            let ct_json: Value = serde_json::from_slice(
+                &r_ct_default.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert!(ct_json["input_tokens"].as_u64().unwrap() > 0);
         }
         let now_ms = crate::proxy::current_time_ms();
         assert_eq!(auth_store.peek_rpm_count("ak_rpm1_all", now_ms).await, 0);
