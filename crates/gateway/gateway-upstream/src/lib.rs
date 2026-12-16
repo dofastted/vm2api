@@ -933,6 +933,7 @@ mod tests {
             first_user_prefix: None,
             slot_switched: None,
             is_tool_continuation: None,
+            builtin_task_kind: None,
             now_sec: Some(1_770_000_000),
         };
 
@@ -1033,6 +1034,7 @@ mod tests {
             first_user_prefix: None,
             slot_switched: None,
             is_tool_continuation: None,
+            builtin_task_kind: None,
             now_sec: Some(1_770_000_000),
         };
 
@@ -2086,6 +2088,7 @@ mod tests {
             first_user_prefix: None,
             slot_switched: None,
             is_tool_continuation: None,
+            builtin_task_kind: None,
             now_sec: Some(1_770_000_000),
         };
 

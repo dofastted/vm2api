@@ -197,7 +197,80 @@ pub fn telemetry_disable_nonessential_traffic(routing: Option<&Value>) -> bool {
         == Some(&Value::Bool(true))
 }
 
+/// Capability advertised by CRAG kernels running companion PTY native TUI telemetry
+/// (native CC follows its natural ~10s + GrowthBook cadence without an artificial 600s batching override).
+pub const CAP_CRAG_NATIVE_TUI_TELEMETRY_V1: &str = "crag_native_tui_telemetry_v1";
+
+fn value_array_has_cap(val: Option<&Value>, cap: &str) -> bool {
+    val.and_then(Value::as_array)
+        .is_some_and(|arr| arr.iter().any(|item| item.as_str() == Some(cap)))
+}
+
+fn non_empty_value_caps_array(val: Option<&Value>) -> Option<&Value> {
+    match val {
+        Some(v @ Value::Array(arr)) if !arr.is_empty() => Some(v),
+        _ => None,
+    }
+}
+
+/// True when a CRAG VM record advertises companion PTY native TUI telemetry
+/// (`crag_native_tui_telemetry_v1`), honoring manifest precedence and skipping `null`/non-array/empty
+/// capability fields during fallback. Explicitly non-CRAG dataplanes always return `false`.
+pub fn vm_supports_crag_native_tui_telemetry(vm: &Value) -> bool {
+    if let Some(dp) = vm
+        .get("dataplane")
+        .or_else(|| vm.pointer("/runtime/dataplane"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !dp.eq_ignore_ascii_case("crag") {
+            return false;
+        }
+    }
+    // Authoritative manifest (`manifest.capabilities` or `kernel_installation.manifest.capabilities`)
+    // takes precedence over any stale persisted capability fields on the VM record.
+    for manifest_caps in [
+        vm.pointer("/manifest/capabilities"),
+        vm.pointer("/kernel_installation/manifest/capabilities"),
+    ] {
+        if let Some(caps @ Value::Array(_)) = manifest_caps {
+            return value_array_has_cap(Some(caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+        }
+    }
+    let sources = [
+        vm.get("kernel_installation"),
+        Some(vm),
+        vm.get("worker_status"),
+        vm.get("workerStatus"),
+        vm.get("runtime"),
+    ];
+    if let Some(first_caps) = sources
+        .iter()
+        .find_map(|obj| non_empty_value_caps_array(obj.and_then(|v| v.get("capabilities"))))
+    {
+        return value_array_has_cap(Some(first_caps), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1);
+    }
+    sources.iter().any(|obj| {
+        obj.and_then(|v| v.get(CAP_CRAG_NATIVE_TUI_TELEMETRY_V1)) == Some(&Value::Bool(true))
+    })
+}
+
+fn resolve_apply_crag_native_tui(
+    selected_crag: bool,
+    live_crag: bool,
+    health: Option<&Value>,
+    fresh_record: &Value,
+) -> bool {
+    let crag = selected_crag || live_crag;
+    crag && (health.is_some_and(supports_crag_native_tui_telemetry)
+        || vm_supports_crag_native_tui_telemetry(fresh_record))
+}
+
 /// `buildNativeTelemetry(vm, projectRoot, routing)` (`native-telemetry.mjs:84`).
+///
+/// For CRAG kernels advertising `crag_native_tui_telemetry_v1`, omits `upload_interval_seconds`
+/// so native CC follows its natural ~10s + GrowthBook cadence instead of an artificial 600s batch override.
 pub fn build_native_telemetry(
     vm: &Value,
     project_root: Option<&Path>,
@@ -206,12 +279,24 @@ pub fn build_native_telemetry(
 ) -> Value {
     let resolved = routing_for(routing, project_root, env);
     let proxy_id = str_trimmed(vm.get("proxy").and_then(|p| p.get("id")));
-    json!({
-        "upload_interval_seconds": telemetry_upload_interval(resolved.as_ref()),
-        "proxy_id": if proxy_id.is_empty() { Value::Null } else { Value::String(proxy_id) },
-        "proxy_url": "",
-        "proxy_required": false,
-    })
+    let mut obj = Map::new();
+    if !vm_supports_crag_native_tui_telemetry(vm) {
+        obj.insert(
+            "upload_interval_seconds".into(),
+            json!(telemetry_upload_interval(resolved.as_ref())),
+        );
+    }
+    obj.insert(
+        "proxy_id".into(),
+        if proxy_id.is_empty() {
+            Value::Null
+        } else {
+            Value::String(proxy_id)
+        },
+    );
+    obj.insert("proxy_url".into(), Value::String(String::new()));
+    obj.insert("proxy_required".into(), Value::Bool(false));
+    Value::Object(obj)
 }
 
 /// `telemetryFactHash(value)`: SHA-256 of compact `JSON.stringify(value)` as lowercase hex.
@@ -447,6 +532,15 @@ pub fn supports_crag_telemetry_audit(health: &Value) -> bool {
         && health.get("crag_telemetry_audit_v1") == Some(&Value::Bool(true))
 }
 
+/// True when a running CRAG v2 kernel advertises companion PTY native TUI telemetry
+/// (`crag_native_tui_telemetry_v1`), letting native CC manage its own ~10s + GrowthBook cadence.
+pub fn supports_crag_native_tui_telemetry(health: &Value) -> bool {
+    health.get("ok") == Some(&Value::Bool(true))
+        && crag_v2_kernel_active(health)
+        && (health.get(CAP_CRAG_NATIVE_TUI_TELEMETRY_V1) == Some(&Value::Bool(true))
+            || value_array_has_cap(health.get("capabilities"), CAP_CRAG_NATIVE_TUI_TELEMETRY_V1))
+}
+
 fn sanitize_telemetry_iso(value: Option<&Value>) -> Option<String> {
     let s = value?.as_str()?;
     vm2_oauth::js::date_parse(s).map(|_| s.to_owned())
@@ -473,17 +567,10 @@ fn sanitize_telemetry_count(value: Option<&Value>) -> Option<u64> {
 }
 
 fn sanitize_telemetry_source(value: Option<&Value>) -> Option<String> {
-    let s = value?.as_str()?;
-    let b = s.as_bytes();
-    if !b.is_empty()
-        && b.len() <= 32
-        && b[0].is_ascii_lowercase()
-        && b.iter()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
-    {
-        Some(s.to_owned())
-    } else {
-        None
+    match value?.as_str()? {
+        "native_cc" => Some("native_cc".to_owned()),
+        "crag" => Some("crag".to_owned()),
+        _ => None,
     }
 }
 
@@ -857,7 +944,13 @@ pub async fn verify_crag_telemetry_policy(
 
     let scope_ok = matches!(
         body.get("scope").and_then(Value::as_str),
-        Some("native_claude_launch" | "headless_bridge")
+        Some(
+            "native_claude_launch"
+                | "headless_bridge"
+                | "native_tui"
+                | "native_cc"
+                | "companion_pty"
+        )
     );
     let audit_ok =
         audit_retention_days.is_none_or(|d| int_exact(body.get("audit_retention_days")) == Some(d));
@@ -1711,7 +1804,6 @@ pub async fn apply_native_telemetry(
             None
         };
         let live_crag = health.as_ref().is_some_and(crag_v2_kernel_active);
-        let crag = selected_crag || live_crag;
         let supports_apply =
             selected_crag && health.as_ref().is_some_and(supports_crag_telemetry_apply);
 
@@ -1728,6 +1820,12 @@ pub async fn apply_native_telemetry(
             );
             return Value::Object(result);
         }
+        let fresh_selected_crag =
+            vm2_slot::engine::resolve_kernel_dataplane(&from_serde(&record), &from_serde(routing))
+                == Some("crag");
+        let crag = fresh_selected_crag || live_crag;
+        let supports_native_tui =
+            resolve_apply_crag_native_tui(fresh_selected_crag, live_crag, health.as_ref(), &record);
 
         let revision = publication_revision(&record);
         let pol = vm2_slot::lifecycle::remove::default_seed_policy(
@@ -1759,7 +1857,9 @@ pub async fn apply_native_telemetry(
             &WriteOpts {
                 existing_settings: Some(existing_settings),
                 replace_env,
-                crag_native_telemetry: supports_apply || (selected_crag && !retired_running),
+                crag_native_telemetry: supports_apply
+                    || supports_native_tui
+                    || (fresh_selected_crag && !retired_running),
                 routing: Some(from_serde(routing)),
                 disable_nonessential_traffic: None,
             },
@@ -2158,4 +2258,276 @@ pub async fn sync_telemetry_upload_interval(
         out["opted_in"] = json!(opted_in);
     }
     out
+}
+
+#[cfg(test)]
+mod stage3_telemetry_tests {
+    use super::*;
+    use crate::seed::{SeedCtx, WriteOpts, write_slot_seed_files};
+    use std::sync::Arc;
+    use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+    use vm2_slot::util::FixedClock;
+
+    #[test]
+    fn telemetry_upload_log_accepts_native_cc_and_crag_sources_and_drops_invalid() {
+        let raw = json!([
+            {
+                "at": "2026-12-16T10:00:00.000Z",
+                "ok": true,
+                "events": 14,
+                "error": null,
+                "source": "native_cc"
+            },
+            {
+                "at": "2026-12-16T10:01:00.000Z",
+                "ok": true,
+                "events": 3,
+                "error": null,
+                "source": "crag"
+            },
+            {
+                "at": "2026-12-16T10:02:00.000Z",
+                "ok": false,
+                "events": 0,
+                "error": "network_timeout",
+                "source": "INVALID_UPPER"
+            },
+            {
+                "at": "2026-12-16T10:03:00.000Z",
+                "ok": true,
+                "events": 5,
+                "error": null
+            },
+            {
+                "at": "2026-12-16T10:04:00.000Z",
+                "ok": true,
+                "events": 2,
+                "error": null,
+                "source": "unknown"
+            }
+        ]);
+        let entries = sanitize_crag_telemetry_log_entries(Some(&raw));
+        assert_eq!(entries.len(), 5);
+        let e0: Value = serde_json::from_str(&entries[0]).unwrap();
+        let e1: Value = serde_json::from_str(&entries[1]).unwrap();
+        let e2: Value = serde_json::from_str(&entries[2]).unwrap();
+        let e3: Value = serde_json::from_str(&entries[3]).unwrap();
+        let e4: Value = serde_json::from_str(&entries[4]).unwrap();
+        assert_eq!(e0["source"], "native_cc");
+        assert_eq!(e0["events"], 14);
+        assert_eq!(e1["source"], "crag");
+        assert_eq!(e1["events"], 3);
+        assert!(
+            e2.get("source").is_none(),
+            "invalid uppercase source must be dropped rather than forwarded"
+        );
+        assert!(
+            e3.get("source").is_none(),
+            "missing source must stay omitted cleanly"
+        );
+        assert_eq!(e3["events"], 5);
+        assert!(
+            e4.get("source").is_none(),
+            "unknown source outside native_cc|crag must be dropped"
+        );
+        assert_eq!(e4["events"], 2);
+    }
+
+    #[test]
+    fn native_tui_telemetry_omits_600s_batch_override_and_preserves_legacy_crag() {
+        let routing = json!({ "telemetry": { "upload_interval_seconds": 600 } });
+
+        let vm_native_tui = json!({
+            "id": "vm-tui-1",
+            "proxy": { "id": "px-1" },
+            "capabilities": null,
+            "worker_status": { "capabilities": [CAP_CRAG_NATIVE_TUI_TELEMETRY_V1] }
+        });
+        assert!(vm_supports_crag_native_tui_telemetry(&vm_native_tui));
+        let cfg_tui = build_native_telemetry(&vm_native_tui, None, None, Some(&routing));
+        assert!(
+            cfg_tui.get("upload_interval_seconds").is_none(),
+            "crag_native_tui_telemetry_v1 must not force 600s batching override: {cfg_tui}"
+        );
+        assert_eq!(cfg_tui["proxy_id"], "px-1");
+
+        // Empty / non-array capabilities fall through to `runtime.capabilities`
+        let vm_runtime_fallback = json!({
+            "id": "vm-tui-rt",
+            "capabilities": [],
+            "worker_status": { "capabilities": "not-an-array" },
+            "runtime": { "capabilities": [CAP_CRAG_NATIVE_TUI_TELEMETRY_V1] }
+        });
+        assert!(vm_supports_crag_native_tui_telemetry(&vm_runtime_fallback));
+
+        // Newer manifest without `crag_native_tui_telemetry_v1` overrides stale worker_status caps
+        let vm_newer_manifest = json!({
+            "id": "vm-manifest-override",
+            "manifest": { "capabilities": ["prompt_spec_v1"] },
+            "worker_status": { "capabilities": [CAP_CRAG_NATIVE_TUI_TELEMETRY_V1] }
+        });
+        assert!(
+            !vm_supports_crag_native_tui_telemetry(&vm_newer_manifest),
+            "authoritative manifest must not be overridden by stale persisted capabilities"
+        );
+
+        // Non-CRAG VM with stale caps MUST NOT enable native TUI telemetry or strip DISABLE_NONESSENTIAL_TRAFFIC
+        let vm_non_crag = json!({
+            "id": "vm-wrap-stale",
+            "dataplane": "wrap",
+            "worker_status": { "capabilities": [CAP_CRAG_NATIVE_TUI_TELEMETRY_V1] }
+        });
+        assert!(!vm_supports_crag_native_tui_telemetry(&vm_non_crag));
+        let health_tui = json!({
+            "ok": true,
+            "runtime_variant": "crag-v2",
+            "capabilities": [CAP_CRAG_NATIVE_TUI_TELEMETRY_V1]
+        });
+        assert!(
+            !resolve_apply_crag_native_tui(false, false, Some(&health_tui), &vm_native_tui),
+            "non-CRAG VM must never resolve supports_native_tui=true even with stale caps"
+        );
+        assert!(
+            resolve_apply_crag_native_tui(true, false, None, &vm_native_tui),
+            "CRAG VM with fresh record capability resolves supports_native_tui=true"
+        );
+
+        let vm_legacy = json!({
+            "id": "vm-legacy-1",
+            "proxy": { "id": "px-2" },
+            "worker_status": { "capabilities": ["prompt_spec_v1"] }
+        });
+        assert!(!vm_supports_crag_native_tui_telemetry(&vm_legacy));
+        let cfg_legacy = build_native_telemetry(&vm_legacy, None, None, Some(&routing));
+        assert_eq!(cfg_legacy["upload_interval_seconds"], 600);
+        assert_eq!(cfg_legacy["proxy_id"], "px-2");
+
+        assert!(supports_crag_native_tui_telemetry(&health_tui));
+        let health_legacy = json!({
+            "ok": true,
+            "runtime_variant": "crag-v2",
+            "capabilities": ["prompt_spec_v1"]
+        });
+        assert!(!supports_crag_native_tui_telemetry(&health_legacy));
+    }
+
+    #[tokio::test]
+    async fn verify_crag_telemetry_policy_accepts_companion_pty_native_tui_scopes() {
+        let vm = json!({ "id": "vm-pty-1" });
+        for scope in [
+            "native_tui",
+            "native_cc",
+            "companion_pty",
+            "headless_bridge",
+        ] {
+            let scope_owned = scope.to_owned();
+            let mock_apply: TelemetryApplyFn = Arc::new(move |_root, _vm, req, _timeout| {
+                let s = scope_owned.clone();
+                Box::pin(async move {
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "applied": true,
+                            "enabled": req["enabled"],
+                            "scope": s,
+                            "audit_retention_days": req["audit_retention_days"],
+                            "upload_confirmed": req["enabled"],
+                        }),
+                    )
+                })
+            });
+            let res = verify_crag_telemetry_policy(
+                Path::new("/tmp"),
+                &vm,
+                true,
+                2000,
+                Some(7),
+                Some(&mock_apply),
+            )
+            .await;
+            assert_eq!(res["ok"], true, "scope {scope} should succeed: {res}");
+            assert_eq!(res["scope"], scope);
+            assert_eq!(res["upload_confirmed"], true);
+        }
+    }
+
+    #[test]
+    fn seed_panel_telemetry_enable_disable_switch_semantics_preserved() {
+        let tmp = std::env::temp_dir().join(format!("vm2-stage3-seed-tel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let root_str = tmp.to_string_lossy().to_string();
+        let env = SlotEnv::default();
+        let clock = FixedClock(1_770_000_000_000);
+        let ctx = SeedCtx {
+            project_root: &root_str,
+            env: &env,
+            clock: &clock,
+        };
+
+        // 1. Telemetry enabled (`telemetry_disabled: false`) with `crag_native_telemetry: true`:
+        //    removes `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` and omits `CLAUDE_CODE_DISABLE_TELEMETRY`.
+        let mut pol_on = JsObject::new();
+        pol_on.set("telemetry_disabled", false);
+        let vm_on = JsObject::new()
+            .with("id", "vm-seed-on")
+            .with("seed_policy", JsValue::Object(pol_on));
+        let res_on = write_slot_seed_files(
+            &ctx,
+            &vm_on,
+            None,
+            &WriteOpts {
+                existing_settings: Some(JsValue::Object(JsObject::new())),
+                replace_env: true,
+                crag_native_telemetry: true,
+                routing: Some(JsValue::Object(JsObject::new())),
+                disable_nonessential_traffic: Some(false),
+            },
+        )
+        .unwrap();
+        let env_on = res_on
+            .get("settings")
+            .and_then(|s| s.get("env"))
+            .and_then(JsValue::as_object)
+            .unwrap();
+        assert!(
+            env_on
+                .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                .is_none()
+        );
+        assert!(env_on.get("CLAUDE_CODE_DISABLE_TELEMETRY").is_none());
+
+        // 2. Telemetry disabled (`telemetry_disabled: true`) with `crag_native_telemetry: true`:
+        //    sets `CLAUDE_CODE_DISABLE_TELEMETRY = "1"`.
+        let mut pol_off = JsObject::new();
+        pol_off.set("telemetry_disabled", true);
+        let vm_off = JsObject::new()
+            .with("id", "vm-seed-off")
+            .with("seed_policy", JsValue::Object(pol_off));
+        let res_off = write_slot_seed_files(
+            &ctx,
+            &vm_off,
+            None,
+            &WriteOpts {
+                existing_settings: Some(JsValue::Object(JsObject::new())),
+                replace_env: true,
+                crag_native_telemetry: true,
+                routing: Some(JsValue::Object(JsObject::new())),
+                disable_nonessential_traffic: Some(false),
+            },
+        )
+        .unwrap();
+        let env_off = res_off
+            .get("settings")
+            .and_then(|s| s.get("env"))
+            .and_then(JsValue::as_object)
+            .unwrap();
+        assert_eq!(
+            env_off.get("CLAUDE_CODE_DISABLE_TELEMETRY"),
+            Some(&JsValue::from("1"))
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
