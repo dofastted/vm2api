@@ -80,8 +80,7 @@ use gateway_platform::cc_native::{
 };
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelopeConfig, CodexKernelOptions, CodexOAuthBuilder,
-    ResponsesUpstreamEventDecoder, default_codex_client_environment,
-    default_codex_telemetry_runtime, ensure_uuid_v4_installation_id,
+    ResponsesUpstreamEventDecoder, ensure_uuid_v4_installation_id,
 };
 use gateway_platform::gemini_native::{
     GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
@@ -814,6 +813,7 @@ impl PreviousResponseStore {
         // Clear `previous_response_id` once materialized into full flat items so cross-protocol
         // targets (Anthropic / Gemini / Chat) receive the complete conversation without error.
         req.passthrough.previous_response_id = None;
+        req.passthrough.responses_prev_expanded = true;
         req.after_parse();
         true
     }
@@ -14898,9 +14898,18 @@ impl FailoverRunner {
                         })
                 };
                 codex_options.installation_id = Some(codex_install_id);
-                codex_options.client_environment = Some(default_codex_client_environment());
-                codex_options.telemetry_runtime = Some(default_codex_telemetry_runtime());
+                // Leave `client_environment` and `telemetry_runtime` unset here so
+                // `codex_uds.rs::inject_codex_identity_options` fills per-slot
+                // `computer-profile.json` instead of stomping it with a hardcoded Debian default.
                 codex_options.ws_replay = codex_ws_replay;
+                let raw_codex_inbound_body = if draft.facts().inbound_proto
+                    == WireProtocol::OpenAiResponses
+                    && !draft.passthrough().responses_prev_expanded
+                {
+                    inbound_val.cloned()
+                } else {
+                    None
+                };
                 let builder = CodexOAuthBuilder::new()
                     .with_instructions_kept(instructions_kept)
                     .with_unfit_cache(Arc::clone(self.unfit_cache()))
@@ -14909,6 +14918,7 @@ impl FailoverRunner {
                         session_id: Some(codex_session_id.clone()),
                         request_id: Some(ctx.request_id.to_string()),
                         options: codex_options,
+                        raw_inbound_body: raw_codex_inbound_body,
                         ..CodexKernelEnvelopeConfig::default()
                     });
                 let mut outbound = builder.fill(draft, slot_ctx).map_err(|e| {
@@ -14917,16 +14927,19 @@ impl FailoverRunner {
                 // Align Node `applyCodexRebuildBody` (`handle-codex.mjs:292`): ensure Codex always
                 // sends a slot-isolated `prompt_cache_key` under `rebuild`, after slot failover, or
                 // when upstream relays (e.g. `new-api` Chat->Responses) stripped `prompt_cache_key`.
-                if outbound_session_mode == "rebuild"
+                let force_rebuild_pck = outbound_session_mode == "rebuild"
                     || slot_ctx.slot_switched
-                    || slot_ctx.session_purified
+                    || slot_ctx.session_purified;
+                if force_rebuild_pck
                     || outbound
                         .payload
                         .prompt_cache_key
                         .as_deref()
                         .is_none_or(|s| s.trim().is_empty())
                 {
-                    outbound.payload.prompt_cache_key = Some(codex_session_id);
+                    outbound
+                        .payload
+                        .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
                 }
                 let upstream_model = outbound.payload.model.clone();
                 let envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
@@ -14937,12 +14950,18 @@ impl FailoverRunner {
                         .as_deref()
                         .or(envelope.body.prompt_cache_key.as_deref()),
                 );
-                let reasoning_effort =
-                    resolve_codex_logged_reasoning_effort(envelope.body.reasoning.as_ref(), None);
-                let has_tools = !draft.tools().is_empty() || !envelope.body.tools.is_empty();
+                let reasoning_effort = resolve_codex_logged_reasoning_effort(
+                    envelope.body.effective_reasoning(),
+                    None,
+                );
+                let has_tools = !draft.tools().is_empty() || envelope.body.has_any_tools();
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&envelope.body).ok(),
-                    body_source: Some("gateway"),
+                    body_source: Some(if envelope.body.is_raw_passthrough() {
+                        "passthrough"
+                    } else {
+                        "gateway"
+                    }),
                     headers: Some(envelope.headers.clone()),
                     cli_final_headers: None,
                 });
@@ -31810,6 +31829,294 @@ mod tests {
         );
 
         uds_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_unified_codex_astra_responses_lite_passthrough_1to1() {
+        use http_body_util::BodyExt;
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+
+        struct AstraFleetStore {
+            routing: Value,
+            vms: Vec<gateway_store::VmRuntimeRecord>,
+        }
+        impl FleetSnapshotStore for AstraFleetStore {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: self.routing.clone(),
+                    ..Default::default()
+                })
+            }
+            fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == vm_id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms.iter().cloned().map(Arc::new).collect()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                Vec::new()
+            }
+            fn read_token_cached(
+                &self,
+                path: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Err(gateway_store::StoreError::NotFound(
+                    path.display().to_string(),
+                ))
+            }
+        }
+        struct StubLicense;
+        impl gateway_risk::CragLicenseVerifier for StubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        type CapturedOutbound = (Value, BTreeMap<String, String>);
+        let captured: Arc<Mutex<Vec<CapturedOutbound>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let (mock_url, srv) = spawn_qa_mock_server(move |req| {
+            let cap = Arc::clone(&cap_srv);
+            async move {
+                let mut hdrs = BTreeMap::new();
+                for (k, v) in req.headers() {
+                    if let Ok(s) = v.to_str() {
+                        hdrs.insert(k.as_str().to_owned(), s.to_owned());
+                    }
+                }
+                let body_bytes = req
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|c| c.to_bytes())
+                    .unwrap_or_default();
+                let body_val: Value = serde_json::from_slice(&body_bytes).unwrap();
+                cap.lock().unwrap().push((body_val, hdrs));
+                let sse = concat!(
+                    "event: response.created\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_astra_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-6.3-astra\"}}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_astra_1\",\"object\":\"response\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n",
+                );
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(http_body_util::Full::new(Bytes::from(sse)))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        eng.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-astra"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm-astra"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm-astra"),
+                    provider: Provider::Openai,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 9,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_codex__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("codex_vm:cvm-astra"),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("cvm-astra"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let slot_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let down_uuid = "11111111-2222-4333-8444-555555555555";
+        let fleet = Arc::new(AstraFleetStore {
+            routing: json!({
+                "codex": {
+                    "upstream_transport": "http",
+                    "client_features": { "enabled": true }
+                }
+            }),
+            vms: vec![gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("cvm-astra"),
+                node_key: CompactString::const_new("codex_vm:cvm-astra"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-astra")),
+                fingerprint_machine_id: Some(CompactString::const_new(slot_uuid)),
+                proxy_url: Some(mock_url),
+                schedulable: true,
+                ..Default::default()
+            }],
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&eng),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet.clone(),
+                Arc::new(StubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-openai-internal-codex-responses-lite",
+            "true".parse().unwrap(),
+        );
+        hdrs.insert("originator", "codex-tui".parse().unwrap());
+        hdrs.insert(
+            http::header::USER_AGENT,
+            "codex-tui/0.177.4 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.4)"
+                .parse()
+                .unwrap(),
+        );
+        hdrs.insert(
+            "x-codex-turn-metadata",
+            format!(r#"{{"installation_id":"{down_uuid}","cwd":"/中文路径"}}"#)
+                .parse()
+                .unwrap(),
+        );
+
+        let req_body = serde_json::to_vec(&json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "tools": [],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true,
+            "client_metadata": {
+                "x-codex-installation-id": down_uuid,
+                "x-openai-subagent": "review"
+            },
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "d1"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "d2"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "d3"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "d4"}]},
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "u1"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "u2"}]}
+            ]
+        }))
+        .unwrap();
+
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-astra-e2e"),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                method: "POST".to_owned(),
+                path: "/v1/responses".to_owned(),
+                headers: hdrs,
+                raw_body: Bytes::from(req_body),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak-astra"),
+                    status: CompactString::const_new("active"),
+                    ..Default::default()
+                },
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        if let UnifiedExecutionOutcome::Stream(mut s) = out {
+            assert_eq!(s.status, StatusCode::OK);
+            while s.body_rx.recv().await.is_some() {}
+        } else {
+            panic!("expected Stream 200 OK");
+        }
+
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 1);
+        let (sent_body, sent_hdrs) = &caps[0];
+        assert!(sent_body.get("instructions").is_none());
+        assert_eq!(sent_body["tools"], json!([]));
+        assert_eq!(sent_body["tool_choice"], json!("auto"));
+        let sent_input = sent_body["input"].as_array().unwrap();
+        assert_eq!(sent_input.len(), 7);
+        assert_eq!(sent_input[0]["role"], "developer");
+        assert_eq!(sent_input[3]["role"], "developer");
+        assert_eq!(sent_input[4]["type"], "additional_tools");
+        assert_eq!(sent_input[5]["role"], "user");
+        assert_eq!(sent_input[6]["role"], "user");
+        assert_eq!(
+            sent_body["client_metadata"]["x-codex-installation-id"],
+            slot_uuid
+        );
+        assert_eq!(sent_body["client_metadata"]["x-openai-subagent"], "review");
+        assert_eq!(
+            sent_hdrs
+                .get("x-openai-internal-codex-responses-lite")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            sent_hdrs.get("version").map(String::as_str),
+            Some("0.177.4")
+        );
+        let tm_hdr = sent_hdrs.get("x-codex-turn-metadata").unwrap();
+        assert!(tm_hdr.is_ascii());
+        assert!(tm_hdr.contains(slot_uuid));
+        assert!(!tm_hdr.contains(down_uuid));
+
+        srv.abort();
     }
 
     #[test]

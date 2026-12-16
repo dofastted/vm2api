@@ -2,8 +2,10 @@
 //!
 //! Enforces Phase 2 Codex sanitization invariants without any Claude prompt/persona/brand injection:
 //! 1. Strips sensitive caller identity fields from `passthrough` (`base_url`, `custom_base_url`,
-//!    `endpoint`, `hostname`, `api_key`, `authorization`, `client_metadata`, and
-//!    `metadata.{user_id,device_id,installation_id}`).
+//!    `endpoint`, `hostname`, `api_key`, `authorization`, and
+//!    `metadata.{user_id,device_id,installation_id}`), while preserving `client_metadata` and
+//!    scrubbing only cross-account auth/identity keys (and account-bound turn/header keys on
+//!    failover/slot-switch).
 //! 2. Filters foreign reasoning blocks & cross-vendor signatures (`rs_gemini_*`, Anthropic
 //!    `redacted_thinking`, Gemini `thoughtSignature`, Anthropic `signature`), retaining only
 //!    native Responses `encrypted_content`.
@@ -17,10 +19,14 @@ use crate::{PlatformPreSanitizer, SanitizeError};
 use gateway_ir::{
     AttemptDraft, DirectivePos, FlatBlock, FlatItem, SealedBlob, SlotContext, VendorProto,
 };
+use gateway_proto::wire::openai_responses::codex_client_metadata_needs_scrub;
+pub use gateway_proto::wire::openai_responses::sanitize_codex_client_metadata_map;
 use serde_json::Value;
 
 /// Sensitive top-level passthrough keys stripped before forwarding to `kin-codex-kernel`
 /// (`src/lib/protocol/codex-convert.mjs` `IDENTITY_KEYS` + internal slot handles).
+/// Note: `client_metadata` is preserved for Codex OAuth parity (`codex-proxy-rs` /
+/// `kin-codex-kernel::scrub`) and selectively sanitized via [`sanitize_codex_client_metadata_map`].
 static SENSITIVE_PASSTHROUGH_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
     HashSet::from([
         "base_url",
@@ -30,7 +36,6 @@ static SENSITIVE_PASSTHROUGH_KEYS: LazyLock<HashSet<&'static str>> = LazyLock::n
         "api_key",
         "apikey",
         "authorization",
-        "client_metadata",
         "thread",
         "_kinaccountid",
     ])
@@ -163,8 +168,17 @@ impl CodexPreSanitizer {
     }
 
     /// Strips sensitive caller identity fields from `draft.passthrough` (`base_url`, `api_key`,
-    /// `authorization`, `client_metadata`, `metadata.{user_id,device_id,installation_id}`).
+    /// `authorization`, `metadata.{user_id,device_id,installation_id}`), and selectively scrubs
+    /// cross-account keys inside `client_metadata` while preserving official Codex metadata fields.
     pub fn strip_caller_identity(&self, draft: &mut AttemptDraft) {
+        self.strip_caller_identity_for_slot(draft, false);
+    }
+
+    pub fn strip_caller_identity_for_slot(
+        &self,
+        draft: &mut AttemptDraft,
+        switched_or_purified: bool,
+    ) {
         let passthrough = draft.passthrough();
         let has_sensitive_extra_key = passthrough
             .extra_fields
@@ -174,6 +188,10 @@ impl CodexPreSanitizer {
             .extra_fields
             .get("metadata")
             .is_some_and(metadata_has_sensitive_subkeys);
+        let has_sensitive_client_meta = passthrough
+            .extra_fields
+            .get("client_metadata")
+            .is_some_and(|v| codex_client_metadata_needs_scrub(v, switched_or_purified));
         let has_sensitive_anthropic_meta = passthrough
             .anthropic_metadata
             .as_ref()
@@ -182,6 +200,7 @@ impl CodexPreSanitizer {
 
         if !has_sensitive_extra_key
             && !has_sensitive_extra_meta
+            && !has_sensitive_client_meta
             && !has_sensitive_anthropic_meta
             && !has_anthropic_diag
         {
@@ -194,6 +213,13 @@ impl CodexPreSanitizer {
 
         if let Some(Value::Object(meta_obj)) = pt.extra_fields.get_mut("metadata") {
             scrub_metadata_map(meta_obj);
+        }
+
+        if let Some(Value::Object(cm_obj)) = pt.extra_fields.get_mut("client_metadata") {
+            sanitize_codex_client_metadata_map(cm_obj, switched_or_purified);
+            if cm_obj.is_empty() {
+                pt.extra_fields.remove("client_metadata");
+            }
         }
 
         if let Some(meta_val) = &mut pt.anthropic_metadata {
@@ -328,7 +354,7 @@ impl PlatformPreSanitizer for CodexPreSanitizer {
         if ctx.is_exempt_api_direct() {
             return Ok(());
         }
-        self.strip_caller_identity(draft);
+        self.strip_caller_identity_for_slot(draft, ctx.slot_switched || ctx.session_purified);
         normalize_codex_rejected_passthrough_options(draft);
         self.apply_session_normalization(draft, ctx);
         Ok(())
@@ -671,9 +697,17 @@ mod tests {
         req.passthrough
             .extra_fields
             .insert("Authorization".to_owned(), json!("Bearer secret"));
-        req.passthrough
-            .extra_fields
-            .insert("client_metadata".to_owned(), json!({"cli": "0.173"}));
+        req.passthrough.extra_fields.insert(
+            "client_metadata".to_owned(),
+            json!({
+                "cli": "0.177.4",
+                "x-codex-installation-id": "11111111-2222-4333-8444-555555555555",
+                "chatgpt-account-id": "acct-leak",
+                "authorization": "Bearer leak",
+                "ws_request_header_chatgpt_account_id": "acct-ws-leak",
+                "ws_request_header_x_openai_internal_codex_responses_lite": "true"
+            }),
+        );
         req.passthrough.extra_fields.insert(
             "metadata".to_owned(),
             json!({
@@ -709,19 +743,83 @@ mod tests {
             Some("OpenCode shell tool")
         );
 
-        // Sensitive identity fields stripped, benign metadata preserved:
+        // Sensitive identity fields stripped; benign `client_metadata` preserved while cross-account
+        // auth/identity subkeys inside `client_metadata` are scrubbed.
         let extra = &draft.passthrough().extra_fields;
         assert!(!extra.contains_key("base_url"));
         assert!(!extra.contains_key("custom_base_url"));
         assert!(!extra.contains_key("api_key"));
         assert!(!extra.contains_key("Authorization"));
-        assert!(!extra.contains_key("client_metadata"));
+        assert_eq!(
+            extra.get("client_metadata"),
+            Some(&json!({
+                "cli": "0.177.4",
+                "x-codex-installation-id": "11111111-2222-4333-8444-555555555555",
+                "ws_request_header_x_openai_internal_codex_responses_lite": "true"
+            }))
+        );
         assert_eq!(
             extra.get("metadata"),
             Some(&json!({"project_tag": "keep_me"}))
         );
         assert!(draft.passthrough().anthropic_metadata.is_none());
         assert!(draft.passthrough().anthropic_diagnostics.is_none());
+    }
+
+    #[test]
+    fn client_metadata_strips_account_bound_state_on_slot_switch_only() {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            "gpt-6.3-astra",
+            true,
+        ));
+        req.items.push(FlatItem::user_text(0, "hi"));
+        req.passthrough.extra_fields.insert(
+            "client_metadata".to_owned(),
+            json!({
+                "x-codex-turn-state": "ts-old",
+                "x-codex-turn-metadata": "{\"turn_id\":\"t1\"}",
+                "parent_response_id": "resp_old",
+                "traceparent": "00-aaa-bbb-01",
+                "ws_request_header_x_codex_turn_state": "ts-ws-old",
+                "ws_request_header_x_openai_internal_codex_responses_lite": "true",
+                "x-openai-subagent": "review"
+            }),
+        );
+        req.after_parse();
+
+        let shared = Arc::new(req);
+        let mut same_slot = AttemptDraft::from_shared(Arc::clone(&shared));
+        let ctx_same = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-1");
+        CodexPreSanitizer::new()
+            .sanitize(&mut same_slot, &ctx_same)
+            .unwrap();
+        let cm_same = same_slot.passthrough().extra_fields["client_metadata"]
+            .as_object()
+            .unwrap();
+        assert_eq!(cm_same.get("x-codex-turn-state"), Some(&json!("ts-old")));
+        assert_eq!(cm_same.get("parent_response_id"), Some(&json!("resp_old")));
+        assert_eq!(cm_same.get("x-openai-subagent"), Some(&json!("review")));
+
+        let mut switched = AttemptDraft::from_shared(Arc::clone(&shared));
+        let mut ctx_sw = SlotContext::new(TargetChannel::CodexOAuth, "codex-vm-2");
+        ctx_sw.slot_switched = true;
+        CodexPreSanitizer::new()
+            .sanitize(&mut switched, &ctx_sw)
+            .unwrap();
+        let cm_sw = switched.passthrough().extra_fields["client_metadata"]
+            .as_object()
+            .unwrap();
+        assert!(!cm_sw.contains_key("x-codex-turn-state"));
+        assert!(!cm_sw.contains_key("x-codex-turn-metadata"));
+        assert!(!cm_sw.contains_key("parent_response_id"));
+        assert!(!cm_sw.contains_key("traceparent"));
+        assert!(!cm_sw.contains_key("ws_request_header_x_codex_turn_state"));
+        assert_eq!(
+            cm_sw.get("ws_request_header_x_openai_internal_codex_responses_lite"),
+            Some(&json!("true"))
+        );
+        assert_eq!(cm_sw.get("x-openai-subagent"), Some(&json!("review")));
     }
 
     #[test]

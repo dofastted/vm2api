@@ -717,6 +717,7 @@ mod tests {
             client_metadata: None,
             store: false,
             stream: true,
+            raw_passthrough: None,
         };
         let codex_str = serde_json::to_string(&codex).unwrap();
         assert!(!codex_str.contains("temperature"));
