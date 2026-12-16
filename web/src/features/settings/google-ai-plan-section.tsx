@@ -167,7 +167,7 @@ export const DEFAULT_GOOGLE_AI_PLAN_CONFIG: GoogleAiPlanConfigView = {
   custom_headers: {},
   system_prompt_mode: 'passthrough',
   system_prompt_text: '',
-  header_timeout_ms: 120_000,
+  header_timeout_ms: 180_000,
   stream_idle_timeout_ms: 180_000,
   oauth_timeout_ms: 600_000,
 }
@@ -994,7 +994,10 @@ function GoogleAiPlanConfigSectionBody() {
       custom_headers: parsedHeaders,
       system_prompt_mode: draft.system_prompt_mode,
       system_prompt_text: draft.system_prompt_text,
-      header_timeout_ms: Number(draft.header_timeout_ms) || 120_000,
+      // Unchanged = keep following Gemini 首字节超时 (gemini.pool.first_byte_timeout_ms).
+      ...(Number(draft.header_timeout_ms) !== serverCfg.header_timeout_ms
+        ? { header_timeout_ms: Number(draft.header_timeout_ms) || 180_000 }
+        : {}),
       stream_idle_timeout_ms: Number(draft.stream_idle_timeout_ms) || 180_000,
       oauth_timeout_ms: Number(draft.oauth_timeout_ms) || 600_000,
     })
@@ -1250,6 +1253,9 @@ function GoogleAiPlanConfigSectionBody() {
               <Label htmlFor='gap-hdr-timeout' className='text-xs'>
                 首响应头超时 (ms)
               </Label>
+              <p className='text-[11px] text-muted-foreground'>
+                未单独设置时跟随 Gemini「首字节超时」（默认 180s）
+              </p>
               <Input
                 id='gap-hdr-timeout'
                 type='number'

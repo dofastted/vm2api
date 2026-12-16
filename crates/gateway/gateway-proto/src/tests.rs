@@ -918,7 +918,7 @@ async fn sse_stateful_single_pass_restores_tools_and_masks_persona() {
 
 #[test]
 fn keepalive_cf_524_cap_and_claude_code_noop_delta() {
-    assert_eq!(queue_keepalive_delay_ms(None, None, None), 60_000);
+    assert_eq!(queue_keepalive_delay_ms(None, None, None), 50_000);
     assert_eq!(
         queue_keepalive_delay_ms(
             Some(&json!({"failover": {"queue_keepalive_delay_ms": 150_000}})),
@@ -957,7 +957,10 @@ fn keepalive_cf_524_cap_and_claude_code_noop_delta() {
         old_chunk.as_ref(),
         b"event: ping\ndata: {\"type\":\"ping\"}\n\n"
     );
-    assert!(ks.resolve_chunk("google.gemini", "genai-go").is_none());
+    // #3732: Gemini never gets an SSE comment; it gets the empty-candidate data frame.
+    let gem = ks.resolve_chunk("google.gemini", "genai-go").unwrap();
+    assert_eq!(&gem[..], GEMINI_SSE_KEEPALIVE_FRAME);
+    assert!(!std::str::from_utf8(&gem).unwrap().contains(": keep"));
 }
 
 // --- Bounded-channel backpressure test ---
@@ -4672,7 +4675,10 @@ fn codex_responses_keepalive_is_scoped_to_protocol_and_user_agent() {
             state.resolve_chunk("openai.chat", ua).unwrap(),
             build_comment_keepalive()
         );
-        assert!(state.resolve_chunk("google.gemini", ua).is_none());
+        assert_eq!(
+            state.resolve_chunk("google.gemini", ua).unwrap(),
+            build_gemini_sse_keepalive()
+        );
         assert_eq!(
             resolve_raw_stream_keepalive("anthropic.messages", ua),
             build_comment_keepalive()

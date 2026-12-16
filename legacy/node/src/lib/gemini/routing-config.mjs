@@ -62,7 +62,7 @@ export const DEFAULT_GEMINI_ROUTING = Object.freeze({
     max_queue: 32,
     queue_timeout_ms: 20_000,
     timeout_ms: 0,
-    first_byte_timeout_ms: 90_000,
+    first_byte_timeout_ms: 180_000,
     idle_timeout_ms: 180_000,
     mcp_tool_timeout_ms: 1_800_000,
     circuit_failure_threshold: 0,

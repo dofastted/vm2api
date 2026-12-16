@@ -160,7 +160,7 @@ export const GEMINI_DEFAULTS = {
     max_queue: 32,
     queue_timeout_ms: 20_000,
     timeout_ms: 300_000,
-    first_byte_timeout_ms: 90_000,
+    first_byte_timeout_ms: 180_000,
     idle_timeout_ms: 180_000,
     circuit_failure_threshold: 0,
     circuit_open_ms: 30_000,
@@ -1075,14 +1075,14 @@ export function GeminiConfigPane({
             <SliderSetting
               id='gemini-first-byte-timeout'
               label='首字节超时'
-              desc='等待上游返回首个响应字节的最大容忍时间（含深度思考与 Prefill 阶段）。'
+              desc='等待上游返回首个响应字节的最大容忍时间（含深度思考与 Prefill 阶段）。默认 180s，同时作为 Google AI Plan 首响应头超时的默认值；等待期间流式请求会收到协议保活帧，不会被 55s 代理超时截断。'
               value={firstByteTimeoutMs}
               min={5000}
               max={600000}
               step={5000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.pool.first_byte_timeout_ms}
-              presets={[30000, 60000, 90000, 180000, 300000]}
+              presets={[60000, 120000, 180000, 300000, 600000]}
               onChange={(first_byte_timeout_ms) =>
                 updatePool({ first_byte_timeout_ms })
               }

@@ -88,6 +88,20 @@ export function buildResponsesInProgressKeepalive() {
   return 'event: response.in_progress\ndata: {"type":"response.in_progress"}\n\n'
 }
 
+/**
+ * Native Gemini `?alt=sse` heartbeat (#3732). Google's Go SDK
+ * (`google.golang.org/genai` `iterateResponseStream`) aborts on SSE comment
+ * lines, but every `data: <valid JSON>` line is a `GenerateContentResponse`.
+ * One empty model candidate carries no text, thought, function call, finish
+ * reason or usage, so clients and the gateway decoder treat it as a no-op.
+ * Never valid for the `application/json` array stream.
+ */
+export const GEMINI_SSE_KEEPALIVE_FRAME = 'data: {"candidates":[{"content":{"role":"model","parts":[]},"index":0}]}\n\n'
+
+export function buildGeminiSseKeepalive() {
+  return GEMINI_SSE_KEEPALIVE_FRAME
+}
+
 export function buildClaudeCodeNoopDeltaKeepalive(index, deltaType) {
   const field = FIELD_FOR_DELTA[deltaType]
   if (field == null || !Number.isInteger(index) || index < 0) return ''
@@ -156,11 +170,18 @@ function isGoogleGeminiProtocol(protocol = '') {
   return normalized === 'google.gemini' || normalized === 'gemini'
 }
 
-export function resolveKeepaliveChunk({ protocol = 'anthropic.messages', userAgent = '', state = {} } = {}) {
+export function resolveKeepaliveChunk({
+  protocol = 'anthropic.messages',
+  userAgent = '',
+  state = {},
+  geminiAltSse = true,
+} = {}) {
   // Google's official Go SDK (google.golang.org/genai iterateResponseStream)
   // rejects SSE comment lines (`: keepalive`) as invalid stream chunks and
-  // immediately aborts the stream (HTTP 499 gemini_inference_cancelled).
-  if (isGoogleGeminiProtocol(protocol)) return ''
+  // immediately aborts the stream (HTTP 499 gemini_inference_cancelled), so
+  // native Gemini gets a valid empty-candidate data frame instead (`?alt=sse`
+  // only; a JSON array stream has no legal heartbeat).
+  if (isGoogleGeminiProtocol(protocol)) return geminiAltSse ? buildGeminiSseKeepalive() : ''
   if (String(protocol || '') === 'openai.responses' && isCodexUserAgent(userAgent)) {
     return buildResponsesInProgressKeepalive()
   }
@@ -178,16 +199,19 @@ export function resolveKeepaliveChunk({ protocol = 'anthropic.messages', userAge
 }
 
 /**
- * @param {{ intervalMs?: number, userAgent?: string, protocol?: string, write: (chunk: string) => void }} opts
+ * `geminiAltSse` only matters for native Gemini: `false` (JSON array stream)
+ * disables the keepalive.
+ * @param {{ intervalMs?: number, userAgent?: string, protocol?: string, geminiAltSse?: boolean, write: (chunk: string) => void }} opts
  */
 export function createDownstreamKeepalive({
   intervalMs = DEFAULT_STREAM_KEEPALIVE_MS,
   userAgent = '',
   protocol = 'anthropic.messages',
+  geminiAltSse = true,
   write,
 } = {}) {
   const interval = Math.max(0, Number(intervalMs) || 0)
-  const disabled = interval <= 0 || isGoogleGeminiProtocol(protocol)
+  const disabled = interval <= 0 || (isGoogleGeminiProtocol(protocol) && !geminiAltSse)
   let state = { blockIndex: -1, deltaType: '', done: false }
   let lastWriteAt = 0
   let timer = null
@@ -217,7 +241,7 @@ export function createDownstreamKeepalive({
   const beat = () => {
     if (!due()) return
     if (typeof write !== 'function') return
-    const chunk = resolveKeepaliveChunk({ protocol, userAgent, state })
+    const chunk = resolveKeepaliveChunk({ protocol, userAgent, state, geminiAltSse })
     if (!chunk) return
     try {
       write(chunk)

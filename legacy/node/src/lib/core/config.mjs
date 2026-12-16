@@ -52,14 +52,14 @@ export function resolveStreamIdleTimeoutMs(routing, cfg) {
 }
 
 /**
- * How long a Claude stream may sit in the queue before the first downstream
- * byte. Cloudflare returns 524 when the origin writes nothing for ~100s.
- * The default is under that window and after one seat wait (fallback 30s,
- * sticky 45s), so a short miss can still answer HTTP 429/529. Values above
- * 90s are capped: the first byte has to land before the proxy gives up.
- * `0` writes the first ping immediately.
+ * How long a stream may sit in the queue (or wait for the upstream first byte)
+ * before the first downstream byte. Cloudflare returns 524 when the origin
+ * writes nothing for ~100s, and common nginx/ALB read timeouts are 60s. The
+ * default lands after one seat wait (fallback 30s, sticky 45s), so a short
+ * miss can still answer HTTP 429/529, and before a 55s/60s proxy read timeout.
+ * Values above 90s are capped. `0` writes the first ping immediately.
  */
-export const DEFAULT_QUEUE_KEEPALIVE_DELAY_MS = 60_000
+export const DEFAULT_QUEUE_KEEPALIVE_DELAY_MS = 50_000
 export const QUEUE_KEEPALIVE_DELAY_MAX_MS = 90_000
 
 export function queueKeepaliveDelayMs(routing, fallbackMs) {

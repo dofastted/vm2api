@@ -49,7 +49,8 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use scheduler_core::SchedulerEngine;
 use scheduler_daemon::auth::{INTERNAL_TOKEN_HEADER, constant_time_token_eq};
 use scheduler_proto::{
-    AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, ReleaseOutcome,
+    AcquireRequest, ApiKeyScope, ErrorClass, FailureReport, ModelFamily, NodeKey, PoolBindingMode,
+    ReleaseOutcome,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
@@ -2443,10 +2444,28 @@ async fn handle_unified_http_inner(
 
     let panel_diagnostics =
         gateway_upstream::is_panel_diagnostics_request(&api_key, &parts.headers);
-    let ingress_deadline_ms = gateway_upstream::effective_pre_commit_deadline_ms(
-        eff_cfg.total_retry_deadline_ms,
+    let keepalive_plan = gateway_upstream::plan_pre_commit_keepalive(
+        &endpoint_kind,
+        &parts.headers,
+        &plain_bytes,
+        &routing_snap.raw,
         panel_diagnostics,
     );
+    // With pre-first-byte keepalive the client is never silent, so the 55s silent cap does not
+    // apply; the runner narrows this outer bound per model family (Gemini first-byte budget).
+    let ingress_deadline_ms = if keepalive_plan.is_some() {
+        gateway_upstream::keepalive_pre_commit_deadline_ms(
+            &eff_cfg,
+            &routing_snap.raw,
+            true,
+            &plain_bytes,
+        )
+    } else {
+        gateway_upstream::effective_pre_commit_deadline_ms(
+            eff_cfg.total_retry_deadline_ms,
+            panel_diagnostics,
+        )
+    };
     let req_deadline =
         ingress_started_tokio + std::time::Duration::from_millis(ingress_deadline_ms);
     let req_deadline_std =
@@ -2528,6 +2547,13 @@ async fn handle_unified_http_inner(
     let (pool_binding_mode, _, _) =
         api_key.resolve_scheduler_pool_scope(&CompactString::const_new("__virtual_gemini__"));
     let client_ip = extract_client_ip(&parts.headers);
+    let keepalive_endpoint_kind = endpoint_kind.clone();
+    let keepalive_user_agent = parts
+        .headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
     let u_ctx = UnifiedRequestContext {
         request_id: req_id.clone(),
         endpoint_kind,
@@ -2543,16 +2569,53 @@ async fn handle_unified_http_inner(
 
     let inflight_token: Arc<dyn std::any::Any + Send + Sync> =
         Arc::clone(&inflight) as Arc<dyn std::any::Any + Send + Sync>;
-    match dp
-        .failover
-        .execute_unified_with_deadline(
-            u_ctx,
-            Some(ingress_started_at),
-            Some(req_deadline_std),
-            Some(inflight_token),
-        )
-        .await
-    {
+    let failover = Arc::clone(&dp.failover);
+    let pre_commit_keepalive = keepalive_plan.is_some();
+    let exec = async move {
+        failover
+            .execute_unified_with_options(
+                u_ctx,
+                Some(ingress_started_at),
+                Some(req_deadline_std),
+                Some(inflight_token),
+                pre_commit_keepalive,
+            )
+            .await
+    };
+    let result = match keepalive_plan {
+        None => exec.await,
+        Some(plan) => {
+            let err_ctx = PreCommitErrorCtx {
+                dp: dp.clone(),
+                proto,
+                endpoint_kind: keepalive_endpoint_kind,
+                user_agent: keepalive_user_agent,
+                pool_binding_mode,
+                is_explicit_gap,
+            };
+            let finish = move |res: Result<
+                Result<UnifiedExecutionOutcome, GatewayError>,
+                tokio::task::JoinError,
+            >| err_ctx.committed_tail(res);
+            match race_pre_commit_keepalive(tokio::spawn(exec), plan, finish).await {
+                PreCommitRace::Early(Ok(res)) => res,
+                PreCommitRace::Early(Err(join_err)) => {
+                    warn!(error = %join_err, "unified dataplane task failed before first byte");
+                    return localized_error_response(
+                        proto,
+                        502,
+                        "upstream_error",
+                        "unified dataplane task failed",
+                    );
+                }
+                PreCommitRace::Committed(rx) => {
+                    // A committed 200 stream keeps its RPM reservation, like any streamed reply.
+                    return committed_sse_response(rx, inflight, conc_permit);
+                }
+            }
+        }
+    };
+    match result {
         Ok(UnifiedExecutionOutcome::FallbackToNode) => {
             drop(conc_permit);
             if let Some(reservation) = rpm_reservation {
@@ -2588,21 +2651,43 @@ async fn handle_unified_http_inner(
                 .body(Body::from_stream(body_stream))
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
-        Err(GatewayError::Blocked {
+        Err(e) => {
+            let (canonical, retry_after) =
+                unified_error_canonical(dp, pool_binding_mode, is_explicit_gap, e);
+            let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
+            if let Some(sec) = retry_after {
+                if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+            }
+            resp
+        }
+    }
+}
+
+/// Maps a unified-dataplane error to the client error (and optional `Retry-After` seconds).
+fn unified_error_canonical(
+    dp: &GatewayDataPlane,
+    pool_binding_mode: PoolBindingMode,
+    is_explicit_gap: bool,
+    err: GatewayError,
+) -> (CanonicalStreamError, Option<u64>) {
+    match err {
+        GatewayError::Blocked {
             http_status,
             code,
             message,
-        }) => {
-            let canonical = CanonicalStreamError {
+        } => (
+            CanonicalStreamError {
                 code,
                 message,
                 status: http_status,
                 retryable: false,
                 is_context_length_exceeded: false,
-            };
-            rendered_to_axum_response(write_error_as(proto, &canonical))
-        }
-        Err(GatewayError::Schedule(sched_err)) => {
+            },
+            None,
+        ),
+        GatewayError::Schedule(sched_err) => {
             let is_model_unsupported = matches!(
                 &sched_err,
                 scheduler_proto::ScheduleError::PoolExhausted { explain, .. }
@@ -2635,32 +2720,244 @@ async fn handle_unified_http_inner(
             } else {
                 sched_err.to_string()
             };
-            let canonical = CanonicalStreamError {
-                code: CompactString::from(code_str),
-                message,
-                status,
-                retryable,
-                is_context_length_exceeded: false,
-            };
-            let mut resp = rendered_to_axum_response(write_error_as(proto, &canonical));
             let retry_after = sched_err
                 .retry_after_sec()
                 .or_else(|| is_queue_full.then_some(1));
-            if let Some(sec) = retry_after {
-                if let Ok(val) = HeaderValue::from_str(&sec.to_string()) {
-                    resp.headers_mut().insert(header::RETRY_AFTER, val);
-                }
-            }
-            resp
+            (
+                CanonicalStreamError {
+                    code: CompactString::from(code_str),
+                    message,
+                    status,
+                    retryable,
+                    is_context_length_exceeded: false,
+                },
+                retry_after,
+            )
         }
-        Err(GatewayError::Proto(proto_err)) => {
-            localized_error_response(proto, 400, "invalid_request", proto_err.to_string())
-        }
-        Err(e) => {
+        GatewayError::Proto(proto_err) => (
+            CanonicalStreamError {
+                code: CompactString::const_new("invalid_request"),
+                message: proto_err.to_string(),
+                status: 400,
+                retryable: false,
+                is_context_length_exceeded: false,
+            },
+            None,
+        ),
+        e => {
             warn!(error = %e, "unified dataplane execution error");
-            localized_error_response(proto, 502, "upstream_error", e.to_string())
+            (
+                CanonicalStreamError {
+                    code: CompactString::const_new("upstream_error"),
+                    message: e.to_string(),
+                    status: 502,
+                    retryable: true,
+                    is_context_length_exceeded: false,
+                },
+                None,
+            )
         }
     }
+}
+
+/// Everything needed to turn a late unified outcome into SSE once keepalive committed `200`.
+struct PreCommitErrorCtx {
+    dp: GatewayDataPlane,
+    proto: WireProtocol,
+    endpoint_kind: InboundEndpointKind,
+    user_agent: String,
+    pool_binding_mode: PoolBindingMode,
+    is_explicit_gap: bool,
+}
+
+impl PreCommitErrorCtx {
+    fn sse_error(&self, err: CanonicalStreamError) -> PreCommitTail {
+        PreCommitTail::Bytes(gateway_upstream::encode_pre_commit_stream_error(
+            &self.endpoint_kind,
+            &self.user_agent,
+            err,
+        ))
+    }
+
+    fn committed_tail(
+        self,
+        res: Result<Result<UnifiedExecutionOutcome, GatewayError>, tokio::task::JoinError>,
+    ) -> PreCommitTail {
+        match res {
+            Ok(Ok(UnifiedExecutionOutcome::Stream(stream_resp))) => {
+                PreCommitTail::Stream(stream_resp.body_rx)
+            }
+            Ok(Ok(UnifiedExecutionOutcome::Immediate(rendered))) => {
+                let is_sse = rendered
+                    .headers
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+                if rendered.status.is_success() && is_sse {
+                    PreCommitTail::Bytes(rendered.body)
+                } else {
+                    self.sse_error(canonical_from_rendered(self.proto, &rendered))
+                }
+            }
+            Ok(Ok(UnifiedExecutionOutcome::FallbackToNode)) => {
+                self.sse_error(CanonicalStreamError {
+                    code: CompactString::const_new("upstream_error"),
+                    message: "request cannot be served by the Rust dataplane".to_owned(),
+                    status: 502,
+                    retryable: true,
+                    is_context_length_exceeded: false,
+                })
+            }
+            Ok(Err(e)) => {
+                let (canonical, _) = unified_error_canonical(
+                    &self.dp,
+                    self.pool_binding_mode,
+                    self.is_explicit_gap,
+                    e,
+                );
+                self.sse_error(canonical)
+            }
+            Err(join_err) => {
+                warn!(error = %join_err, "unified dataplane task failed after keepalive commit");
+                self.sse_error(CanonicalStreamError {
+                    code: CompactString::const_new("upstream_error"),
+                    message: "unified dataplane task failed".to_owned(),
+                    status: 502,
+                    retryable: true,
+                    is_context_length_exceeded: false,
+                })
+            }
+        }
+    }
+}
+
+/// Recovers the canonical error from a rendered JSON error response so it can be re-encoded as
+/// the inbound protocol's SSE error event with the same status and code.
+fn canonical_from_rendered(
+    proto: WireProtocol,
+    rendered: &gateway_proto::wire::RenderedClientResponse,
+) -> CanonicalStreamError {
+    let body: Option<serde_json::Value> = serde_json::from_slice(&rendered.body).ok();
+    let err_obj = body.as_ref().and_then(|v| v.get("error"));
+    let field = |k: &str| {
+        err_obj
+            .and_then(|e| e.get(k))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    };
+    let message = field("message")
+        .unwrap_or_else(|| String::from_utf8_lossy(&rendered.body).trim().to_owned());
+    let code = match proto {
+        WireProtocol::Gemini => field("status"),
+        _ => field("code").or_else(|| field("type")),
+    }
+    .unwrap_or_else(|| "upstream_error".to_owned());
+    let status = rendered.status.as_u16();
+    CanonicalStreamError {
+        code: CompactString::from(code),
+        message,
+        status,
+        retryable: matches!(status, 429 | 502 | 503 | 504 | 529),
+        is_context_length_exceeded: false,
+    }
+}
+
+/// Rest of a pre-first-byte keepalive stream once the unified task finished.
+pub(crate) enum PreCommitTail {
+    Stream(tokio::sync::mpsc::Receiver<Bytes>),
+    Bytes(Bytes),
+}
+
+pub(crate) enum PreCommitRace<T> {
+    /// The task finished before the keepalive delay: answer with its real HTTP status.
+    Early(Result<T, tokio::task::JoinError>),
+    /// `200 text/event-stream` committed; heartbeats then the tail flow through this channel.
+    Committed(tokio::sync::mpsc::Receiver<Bytes>),
+}
+
+/// Aborts the spawned unified task when dropped, so a client disconnect drops the
+/// `execute_unified` future (its `ClientCancelDropGuard` releases the scheduler lease).
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Node `createDownstreamKeepalive().armAfter(delay)` for the Rust unified path: wait up to
+/// `plan.delay` for the task (early failures keep their HTTP status), then commit SSE and send
+/// `plan.frame` every `plan.interval` until the task yields its tail. Dropping the returned
+/// receiver aborts the task.
+pub(crate) async fn race_pre_commit_keepalive<T, F>(
+    task: tokio::task::JoinHandle<T>,
+    plan: gateway_upstream::PreCommitKeepalivePlan,
+    finish: F,
+) -> PreCommitRace<T>
+where
+    T: Send + 'static,
+    F: FnOnce(Result<T, tokio::task::JoinError>) -> PreCommitTail + Send + 'static,
+{
+    let mut task = AbortOnDrop(task);
+    tokio::select! {
+        res = &mut task.0 => return PreCommitRace::Early(res),
+        _ = tokio::time::sleep(plan.delay) => {}
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(32);
+    let _ = tx.try_send(plan.frame.clone());
+    tokio::spawn(async move {
+        let interval = plan.interval.max(std::time::Duration::from_millis(1));
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let res = loop {
+            tokio::select! {
+                _ = tx.closed() => return,
+                res = &mut task.0 => break res,
+                _ = ticker.tick() => {
+                    if tx.send(plan.frame.clone()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        };
+        match finish(res) {
+            PreCommitTail::Bytes(bytes) => {
+                if !bytes.is_empty() {
+                    let _ = tx.send(bytes).await;
+                }
+            }
+            PreCommitTail::Stream(mut body_rx) => {
+                while let Some(chunk) = body_rx.recv().await {
+                    if tx.send(chunk).await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    PreCommitRace::Committed(rx)
+}
+
+fn committed_sse_response<A: Send + 'static, B: Send + 'static>(
+    rx: tokio::sync::mpsc::Receiver<Bytes>,
+    inflight: A,
+    conc_permit: B,
+) -> Response {
+    let body_stream = stream::unfold(
+        (rx, inflight, conc_permit),
+        |(mut rx, inflight, conc_permit)| async move {
+            rx.recv()
+                .await
+                .map(|chunk| (Ok::<Bytes, Infallible>(chunk), (rx, inflight, conc_permit)))
+        },
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-cache")
+        .body(Body::from_stream(body_stream))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 struct AgentSessionBillingCtx {
@@ -5388,6 +5685,259 @@ mod tests {
         assert_eq!(
             q.ttft_ms, None,
             "stream with TerminalUsage and no prior Chunk must not fabricate TTFT from total duration"
+        );
+    }
+
+    fn test_plan(frame: &'static [u8]) -> gateway_upstream::PreCommitKeepalivePlan {
+        gateway_upstream::PreCommitKeepalivePlan {
+            delay: std::time::Duration::from_millis(50_000),
+            interval: std::time::Duration::from_millis(10_000),
+            frame: Bytes::from_static(frame),
+        }
+    }
+
+    async fn drain(mut rx: tokio::sync::mpsc::Receiver<Bytes>) -> Vec<Bytes> {
+        let mut out = Vec::new();
+        while let Some(b) = rx.recv().await {
+            out.push(b);
+        }
+        out
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_commit_keepalive_keeps_real_status_for_failures_before_the_delay() {
+        let task = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(45_000)).await;
+            429u16
+        });
+        match race_pre_commit_keepalive(task, test_plan(b": keepalive\n\n"), |_| {
+            PreCommitTail::Bytes(Bytes::new())
+        })
+        .await
+        {
+            PreCommitRace::Early(Ok(status)) => assert_eq!(status, 429),
+            _ => panic!("a failure inside the delay must stay a real HTTP status"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_commit_keepalive_outlives_the_55s_cap_and_streams_the_tail() {
+        // Upstream first byte at 170s (> 55s silent cap, < 180s first-byte budget).
+        let task = tokio::spawn(async {
+            tokio::time::sleep(std::time::Duration::from_millis(170_000)).await;
+            "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"hi\"}]}}]}\n\n"
+        });
+        let frame = gateway_proto::GEMINI_SSE_KEEPALIVE_FRAME;
+        let started = tokio::time::Instant::now();
+        let PreCommitRace::Committed(rx) = race_pre_commit_keepalive(
+            task,
+            test_plan(frame),
+            |res: Result<&'static str, tokio::task::JoinError>| {
+                PreCommitTail::Bytes(Bytes::from_static(res.unwrap().as_bytes()))
+            },
+        )
+        .await
+        else {
+            panic!("past the delay the stream must be committed");
+        };
+        assert_eq!(started.elapsed(), std::time::Duration::from_millis(50_000));
+        let chunks = drain(rx).await;
+        let (beats, tail) = chunks.split_at(chunks.len() - 1);
+        // t=50s first beat, then every 10s up to 170s: 50,60,...,170 -> 13 beats max.
+        assert!(beats.len() >= 12, "beats={}", beats.len());
+        assert!(beats.iter().all(|b| &b[..] == frame));
+        assert!(
+            !beats.iter().any(|b| b.starts_with(b":")),
+            "Gemini never gets SSE comments"
+        );
+        assert!(tail[0].starts_with(b"data: {\"candidates\""));
+        assert!(started.elapsed() >= std::time::Duration::from_millis(170_000));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_commit_keepalive_client_disconnect_aborts_the_unified_task() {
+        struct Flag(Arc<AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Flag(Arc::clone(&dropped));
+        let task = tokio::spawn(async move {
+            let _guard = guard;
+            tokio::time::sleep(std::time::Duration::from_millis(600_000)).await;
+        });
+        let PreCommitRace::Committed(mut rx) =
+            race_pre_commit_keepalive(task, test_plan(b"event: ping\ndata: {}\n\n"), |_| {
+                PreCommitTail::Bytes(Bytes::new())
+            })
+            .await
+        else {
+            panic!("expected commit");
+        };
+        assert!(rx.recv().await.is_some());
+        drop(rx);
+        tokio::time::sleep(std::time::Duration::from_millis(11_000)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "dropping the client body must abort the unified task (lease release)"
+        );
+    }
+
+    #[test]
+    fn committed_failure_is_reencoded_as_protocol_sse_error_with_original_code() {
+        let rendered = write_error_as(
+            WireProtocol::Anthropic,
+            &CanonicalStreamError {
+                code: CompactString::const_new("first_byte_timeout"),
+                message: "native first byte timed out".to_owned(),
+                status: 504,
+                retryable: true,
+                is_context_length_exceeded: false,
+            },
+        );
+        let canonical = canonical_from_rendered(WireProtocol::Anthropic, &rendered);
+        assert_eq!(canonical.status, 504);
+        assert_eq!(canonical.code.as_str(), "first_byte_timeout");
+        let sse = gateway_upstream::encode_pre_commit_stream_error(
+            &InboundEndpointKind::AnthropicMessages,
+            "",
+            canonical,
+        );
+        let text = String::from_utf8(sse.to_vec()).unwrap();
+        assert!(text.starts_with("event: error\n"), "{text}");
+        // Anthropic SSE `error` events carry `type` + `message` only.
+        assert!(text.contains("\"type\":\"timeout_error\""), "{text}");
+        assert!(text.contains("native first byte timed out"), "{text}");
+
+        let gem = write_error_as(
+            WireProtocol::Gemini,
+            &CanonicalStreamError {
+                code: CompactString::const_new("gemini_quota_exhausted"),
+                message: "quota".to_owned(),
+                status: 429,
+                retryable: true,
+                is_context_length_exceeded: false,
+            },
+        );
+        let canonical = canonical_from_rendered(WireProtocol::Gemini, &gem);
+        let sse = gateway_upstream::encode_pre_commit_stream_error(
+            &InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse"
+                    .to_owned(),
+            },
+            "",
+            canonical,
+        );
+        let text = String::from_utf8(sse.to_vec()).unwrap();
+        assert!(text.starts_with("data: {\"error\""), "{text}");
+        assert!(text.contains("\"code\":429"), "{text}");
+        assert!(text.contains("RESOURCE_EXHAUSTED"), "{text}");
+
+        for kind in [
+            InboundEndpointKind::OpenAiChatCompletions,
+            InboundEndpointKind::OpenAiResponsesHttp,
+        ] {
+            let sse = gateway_upstream::encode_pre_commit_stream_error(
+                &kind,
+                "",
+                CanonicalStreamError {
+                    code: CompactString::const_new("upstream_timeout"),
+                    message: "t".to_owned(),
+                    status: 504,
+                    retryable: true,
+                    is_context_length_exceeded: false,
+                },
+            );
+            let text = String::from_utf8(sse.to_vec()).unwrap();
+            assert!(text.contains("upstream_timeout"), "{kind:?}: {text}");
+            assert!(
+                !text.contains("[DONE]"),
+                "{kind:?}: errored stream must not end with [DONE]"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_commit_keepalive_plan_covers_streams_only_and_never_gemini_json_arrays() {
+        let routing = json!({});
+        let headers = http::HeaderMap::new();
+        let body = br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+        let plan = gateway_upstream::plan_pre_commit_keepalive(
+            &InboundEndpointKind::AnthropicMessages,
+            &headers,
+            body,
+            &routing,
+            false,
+        )
+        .expect("anthropic stream gets keepalive");
+        assert_eq!(plan.delay, std::time::Duration::from_millis(50_000));
+        assert_eq!(
+            &plan.frame[..],
+            b"event: ping\ndata: {\"type\":\"ping\"}\n\n"
+        );
+        assert!(
+            gateway_upstream::plan_pre_commit_keepalive(
+                &InboundEndpointKind::AnthropicMessages,
+                &headers,
+                body,
+                &routing,
+                true,
+            )
+            .is_none(),
+            "panel diagnostics keep their own deadline contract"
+        );
+        let non_stream = br#"{"model":"claude-sonnet-4-6","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}"#;
+        assert!(
+            gateway_upstream::plan_pre_commit_keepalive(
+                &InboundEndpointKind::AnthropicMessages,
+                &headers,
+                non_stream,
+                &routing,
+                false,
+            )
+            .is_none()
+        );
+        let gem_body = br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#;
+        let sse = gateway_upstream::plan_pre_commit_keepalive(
+            &InboundEndpointKind::Gemini {
+                path_and_query: "/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse"
+                    .to_owned(),
+            },
+            &headers,
+            gem_body,
+            &routing,
+            false,
+        )
+        .expect("gemini alt=sse gets the empty-candidate frame");
+        assert_eq!(&sse.frame[..], gateway_proto::GEMINI_SSE_KEEPALIVE_FRAME);
+        assert!(
+            gateway_upstream::plan_pre_commit_keepalive(
+                &InboundEndpointKind::Gemini {
+                    path_and_query: "/v1beta/models/gemini-3-pro:streamGenerateContent".to_owned(),
+                },
+                &headers,
+                gem_body,
+                &routing,
+                false,
+            )
+            .is_none(),
+            "JSON-array Gemini streams have no legal heartbeat"
+        );
+        let disabled = json!({"failover": {"stream_keepalive_ms": 0}});
+        assert!(
+            gateway_upstream::plan_pre_commit_keepalive(
+                &InboundEndpointKind::AnthropicMessages,
+                &headers,
+                body,
+                &disabled,
+                false,
+            )
+            .is_none()
         );
     }
 }

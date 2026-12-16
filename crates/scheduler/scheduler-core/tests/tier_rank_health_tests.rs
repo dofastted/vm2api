@@ -2629,6 +2629,106 @@ async fn normal_healthy_traffic_resets_expired_node_cooldown_step_without_cleari
 }
 
 #[tokio::test]
+async fn gemini_first_byte_timeouts_never_ban_cool_or_unschedule_the_account() {
+    let mut g1 = node_cfg("gemini_env:g1", "g1", 9, 10, 64, 64);
+    g1.node_type = NodeType::GeminiEnv;
+    g1.provider = Provider::Google;
+    let mut m1 = member("gemini_env:g1", "g1", MemberRole::Active, 1);
+    m1.node_type = NodeType::GeminiEnv;
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_gem_fb"),
+        queue_wait_ms: 0,
+        members: vec![m1],
+        ..Default::default()
+    };
+    let eng = boot_pool(EngineOptions::default(), pool, vec![g1], vec![]);
+    let gem_req_model = |rid: &str, model: &str, sid: &str| {
+        let mut r = req(rid, "p_gem_fb", model, sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r
+    };
+    let gem_req = |rid: &str, sid: &str| {
+        let mut r = req(rid, "p_gem_fb", "gemini-3-pro", sid);
+        r.model_family = ModelFamily::Gemini;
+        r.protocol = CompactString::const_new("gemini");
+        r
+    };
+
+    // Five consecutive first-byte timeouts (the escalation ladder bans at three), both the
+    // CRAGGemini `504 first_byte_timeout` and a Server5xx-classed report with the same signature.
+    for i in 0..5 {
+        let lease = eng
+            .acquire(gem_req(&format!("fb_{i}"), &format!("sess_fb_{i}")))
+            .await
+            .unwrap();
+        assert_eq!(lease.selected_node.node_key, "gemini_env:g1", "round {i}");
+        eng.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Timeout,
+            http_status: Some(504),
+            error_class: Some(ErrorClass::Timeout),
+            error_signature: Some("first_byte_timeout".to_owned()),
+            error_message: Some("native first byte timed out".to_owned()),
+            ..Default::default()
+        });
+        assert_eq!(
+            eng.node_health_snapshot("gemini_env:g1"),
+            (0, 0, false, 0),
+            "first-byte timeout #{i} must not cool, sink or count against the node"
+        );
+        assert_eq!(
+            eng.transient_ban_snapshot("gemini_env:g1").0,
+            0,
+            "first-byte timeout #{i} must not start the 30s→600s transient ban ladder"
+        );
+    }
+    let live = eng.live_snapshot();
+    let g1 = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key == "gemini_env:g1")
+        .unwrap();
+    assert_eq!(g1.active_model_cooldowns, 0, "no model cooldown either");
+
+    // Still the first pick for new traffic.
+    let next = eng
+        .acquire(gem_req("fb_next", "sess_fb_next"))
+        .await
+        .unwrap();
+    assert_eq!(next.selected_node.node_key, "gemini_env:g1");
+    release_ok(&eng, &next.lease_id);
+
+    // Ordinary pre-commit timeouts keep their staged escalation (3rd one bans the node); each
+    // uses its own model so the per-model cooldown does not hide the node.
+    for (i, model) in ["gemini-3-pro", "gemini-3-flash", "gemini-2.5-pro"]
+        .iter()
+        .enumerate()
+    {
+        let lease = eng
+            .acquire(gem_req_model(
+                &format!("to_{i}"),
+                model,
+                &format!("sess_to_{i}"),
+            ))
+            .await
+            .unwrap();
+        eng.release(ReleaseRequest {
+            lease_id: lease.lease_id,
+            outcome: ReleaseOutcome::Timeout,
+            http_status: Some(504),
+            error_class: Some(ErrorClass::Timeout),
+            error_signature: Some("gemini_inference_timeout".to_owned()),
+            ..Default::default()
+        });
+    }
+    assert!(
+        eng.transient_ban_snapshot("gemini_env:g1").0 > 0,
+        "non-first-byte timeouts must still escalate"
+    );
+}
+
+#[tokio::test]
 async fn pre_commit_timeout_steers_model_without_64_slot_node_lockdown_and_post_commit_timeout_is_noop()
  {
     let mut g1 = node_cfg("gemini_env:g1", "g1", 9, 10, 64, 64);

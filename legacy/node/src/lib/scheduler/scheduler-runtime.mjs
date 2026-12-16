@@ -1647,7 +1647,28 @@ function quotaGuardTooLargeError(explain) {
   })
 }
 
-function geminiQuotaExhaustedFromExplain(explain, req) {
+// Exclusions that say nothing about whether a Gemini account could serve this request
+// (outside this pool / key scope / tenant, disabled, or never offered the model).
+const GEMINI_STRUCTURAL_EXCLUSIONS = new Set([
+  'member_disabled',
+  'node_missing',
+  'node_disabled',
+  'key_scope_filtered',
+  'tenant_mismatch',
+  'model_unsupported',
+  'capability_mismatch',
+  'cross_prompt_fallback_blocked',
+  'inactive_hours',
+])
+
+/**
+ * "All accounts out of quota" only when nothing ranked and every excluded Gemini node that could
+ * otherwise serve the request is `quota_exhausted`. Any other exclusion (cooldown / transient ban /
+ * circuit / timeout, capacity, RPM, memory pressure, not schedulable, request-local
+ * `explicit_exclude`, ...) means the pool is unavailable for another reason. Same rule as Rust
+ * `vm2_sched_helpers::dataplane::gemini::gemini_quota_exhausted_from_explain`.
+ */
+export function geminiQuotaExhaustedFromExplain(explain, req) {
   const order = Array.isArray(explain?.order) ? explain.order : []
   if (order.length > 0) return false
   const excluded = Array.isArray(explain?.excluded) ? explain.excluded : []
@@ -1657,17 +1678,15 @@ function geminiQuotaExhaustedFromExplain(explain, req) {
     String(req?.protocol || '').startsWith('google') ||
     excluded.some((e) => String(e?.node || e?.node_key || '').startsWith('gemini_env:'))
   if (!isGeminiReq) return false
-  const hasOtherTempBlock = excluded.some((e) => {
+  let anyQuota = false
+  for (const e of excluded) {
     const key = String(e?.node || e?.node_key || '')
-    if (key && !key.startsWith('gemini_env:')) return false
-    return ['node_cooldown', 'model_cooldown', 'capacity_full', 'rpm_exceeded'].includes(String(e?.reason || ''))
-  })
-  if (hasOtherTempBlock) return false
-  return excluded.some((e) => {
-    const key = String(e?.node || e?.node_key || '')
-    if (key && !key.startsWith('gemini_env:')) return false
-    return e?.reason === 'quota_exhausted'
-  })
+    if (key && !key.startsWith('gemini_env:')) continue
+    const reason = String(e?.reason || '')
+    if (reason === 'quota_exhausted') anyQuota = true
+    else if (!GEMINI_STRUCTURAL_EXCLUSIONS.has(reason)) return false
+  }
+  return anyQuota
 }
 
 function geminiQuotaExhaustedError(explain, retryAfterSec = null) {
