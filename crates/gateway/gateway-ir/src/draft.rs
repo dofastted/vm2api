@@ -87,6 +87,7 @@ enum TailSepMode {
 
 struct CompiledPathAcTable {
     ac: AhoCorasick,
+    patterns: Vec<String>,
     replacements: Vec<String>,
     tail_modes: Vec<TailSepMode>,
     has_cross_os: bool,
@@ -481,13 +482,18 @@ impl AttemptIdMap {
         }
         let mut candidate: Option<usize> = None;
         for m in table.ac.find_iter(&text[scan_start..]) {
-            let mode = table.tail_modes[m.pattern().as_usize()];
+            let abs_start = scan_start + m.start();
+            let abs_end = scan_start + m.end();
+            let Some((pat, chosen_end)) =
+                resolve_path_ac_match(text, &table, abs_start, abs_end, m.pattern().as_usize())
+            else {
+                continue;
+            };
+            let mode = table.tail_modes[pat];
             if mode == TailSepMode::None {
                 continue;
             }
-            let abs_start = scan_start + m.start();
-            let abs_end = scan_start + m.end();
-            let tail = &text[abs_end..];
+            let tail = &text[chosen_end..];
             if tail.len() > MAX_TAIL_HOLD {
                 continue;
             }
@@ -538,15 +544,17 @@ impl AttemptIdMap {
             .unwrap_or(0)
     }
 
-    /// True if `tail` is a non-empty strict prefix of any recorded slot `virtual_path`.
+    /// True if `tail` equals or is a non-empty prefix of any recorded slot `virtual_path`
+    /// (or an exact `virtual_path` followed by a lone `.`, whose boundary depends on the next byte).
     pub fn is_incomplete_virtual_path_prefix(&self, tail: &str) -> bool {
         if tail.is_empty() {
             return false;
         }
-        self.virtual_paths
-            .upstream_to_client
-            .keys()
-            .any(|k| k.len() > tail.len() && k.starts_with(tail))
+        let exact_dot = tail.strip_suffix('.');
+        self.virtual_paths.upstream_to_client.keys().any(|k| {
+            (k.len() >= tail.len() && k.starts_with(tail))
+                || exact_dot.is_some_and(|without_dot| k == without_dot)
+        })
     }
 
     /// True if `tail` (a non-empty trailing hex run) equals or is a prefix of any recorded slot `git_sha`.
@@ -794,7 +802,7 @@ fn compile_path_ac_table(map: &HashMap<String, String>, is_json: bool) -> Compil
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
     pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(b.0)));
-    let patterns: Vec<&str> = pairs.iter().map(|(k, _)| *k).collect();
+    let patterns: Vec<String> = pairs.iter().map(|(k, _)| (*k).to_owned()).collect();
     let mut replacements = Vec::with_capacity(pairs.len());
     let mut tail_modes = Vec::with_capacity(pairs.len());
     let mut has_cross_os = false;
@@ -825,6 +833,7 @@ fn compile_path_ac_table(map: &HashMap<String, String>, is_json: bool) -> Compil
         .expect("AhoCorasick build for AttemptIdMap virtual_paths");
     CompiledPathAcTable {
         ac,
+        patterns,
         replacements,
         tail_modes,
         has_cross_os,
@@ -953,6 +962,67 @@ fn append_normalized_path_tail(
     i
 }
 
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn boundary_after_ok(rest: &str) -> bool {
+    let mut chars = rest.chars();
+    match chars.next() {
+        None => true,
+        Some(c) if c.is_alphanumeric() || c == '_' || c == '-' => false,
+        Some('.') => !chars
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-'),
+        Some(_) => true,
+    }
+}
+
+fn is_url_or_mid_word_before(before: &str, matched: &str) -> bool {
+    let prev_byte = before.as_bytes().last().copied();
+    if matched.len() >= 7 && matched.as_bytes()[..7].eq_ignore_ascii_case(b"file://") {
+        prev_byte.is_some_and(|b| b.is_ascii_alphanumeric())
+    } else {
+        prev_byte.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+            || ends_with_ignore_ascii_case(before, "http://")
+            || ends_with_ignore_ascii_case(before, "https://")
+            || ends_with_ignore_ascii_case(before, "ws://")
+            || ends_with_ignore_ascii_case(before, "wss://")
+    }
+}
+
+fn resolve_path_ac_match(
+    text: &str,
+    table: &CompiledPathAcTable,
+    start: usize,
+    end: usize,
+    pat: usize,
+) -> Option<(usize, usize)> {
+    let before = &text[..start];
+    let matched = &text[start..end];
+    if is_url_or_mid_word_before(before, matched) {
+        return None;
+    }
+    if boundary_after_ok(&text[end..]) {
+        return Some((pat, end));
+    }
+    for alt_pat in (pat + 1)..table.patterns.len() {
+        let shorter = table.patterns[alt_pat].as_str();
+        if shorter.len() >= matched.len() || !matched.starts_with(shorter) {
+            continue;
+        }
+        if is_url_or_mid_word_before(before, shorter) {
+            continue;
+        }
+        let alt_end = start + shorter.len();
+        if boundary_after_ok(&text[alt_end..]) {
+            return Some((alt_pat, alt_end));
+        }
+    }
+    None
+}
+
 fn apply_compiled_path_ac(
     text: &str,
     table: &CompiledPathAcTable,
@@ -969,13 +1039,21 @@ fn apply_compiled_path_ac(
         if start < last {
             continue;
         }
-        let pat = m.pattern().as_usize();
+        let Some((chosen_pat, chosen_end)) =
+            resolve_path_ac_match(text, table, start, end, m.pattern().as_usize())
+        else {
+            continue;
+        };
         let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
         buf.push_str(&text[last..start]);
-        buf.push_str(&table.replacements[pat]);
-        let consumed =
-            append_normalized_path_tail(&text[end..], table.tail_modes[pat], is_json, buf);
-        last = end + consumed;
+        buf.push_str(&table.replacements[chosen_pat]);
+        let consumed = append_normalized_path_tail(
+            &text[chosen_end..],
+            table.tail_modes[chosen_pat],
+            is_json,
+            buf,
+        );
+        last = chosen_end + consumed;
     }
     if let Some(mut buf) = out {
         buf.push_str(&text[last..]);

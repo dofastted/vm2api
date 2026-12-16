@@ -399,11 +399,19 @@ fn resolve_unified_scheduler_identity(
     // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
     // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
     let is_explicit_cache = resolved.session_id_source.as_deref() == Some("explicit_cache");
-    let has_auxiliary_class_header = ctx
-        .headers
-        .get("x-claude-code-request-class")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("auxiliary"));
+    let has_auxiliary_class_header = facts.client_origin.is_verified_official_cc()
+        && ctx
+            .headers
+            .get("x-claude-code-request-class")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auxiliary"));
+    let is_builtin_auxiliary_task = matches!(
+        gateway_proto::wire::anthropic::classify_anthropic_builtin_task_kind(
+            inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        ),
+        Some("title" | "auto_mode_classifier")
+    );
     let is_auxiliary_or_side_call = !is_explicit_cache
         && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesWs
         && (matches!(
@@ -413,6 +421,7 @@ fn resolve_unified_scheduler_identity(
                 ..
             }
         ) || has_auxiliary_class_header
+            || is_builtin_auxiliary_task
             || resolved.session_id_source.as_deref() == Some("summary_fork")
             || is_official_auxiliary_request(inbound_body_json, None)
             || is_session_side_call(inbound_body_json));
@@ -14432,6 +14441,16 @@ impl FailoverRunner {
                 let uds_slot_switched = env_bool("slot_switched").unwrap_or(slot_ctx.slot_switched);
                 let uds_is_tool_continuation = env_bool("is_tool_continuation").unwrap_or(false);
                 let uds_builtin_task_kind = env_str("builtin_task_kind");
+                let uds_compaction_trigger = if uds_builtin_task_kind.as_deref() == Some("compact")
+                {
+                    env_str("compaction_trigger")
+                        .and_then(|s| {
+                            gateway_proto::wire::anthropic::normalize_compaction_trigger(&s)
+                        })
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
                 let req = CragDispatchRequest {
                     request_id: ctx.request_id.clone(),
                     gateway_request_id: Some(ctx.request_id.clone()),
@@ -14459,6 +14478,7 @@ impl FailoverRunner {
                     slot_switched: Some(uds_slot_switched),
                     is_tool_continuation: Some(uds_is_tool_continuation),
                     builtin_task_kind: uds_builtin_task_kind,
+                    compaction_trigger: uds_compaction_trigger,
                     now_sec: Some((self.engine().now_ms() / 1000) as i64),
                 };
                 *hop_request_id = correlation_id(&req.request_id);
@@ -21369,6 +21389,98 @@ mod tests {
         );
         assert!(!main_res.is_ephemeral_probe);
         assert!(main_res.has_stable_session);
+
+        // 4. `x-claude-code-request-class: auxiliary` header OR pure built-in `title` /
+        //    `auto_mode_classifier` prompts MUST mark the request as ephemeral (`is_ephemeral_probe`)
+        //    while following the main session pin.
+        let mut hdr_aux_ctx = aux_ctx.clone();
+        hdr_aux_ctx
+            .headers
+            .insert("x-claude-code-request-class", "auxiliary".parse().unwrap());
+        let hdr_aux_res = resolve_unified_scheduler_identity(
+            &hdr_aux_ctx,
+            &side_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &main_body,
+            None,
+            false,
+        );
+        assert!(hdr_aux_res.is_ephemeral_probe);
+        assert_eq!(
+            hdr_aux_res.effective_pre_session_id.as_deref(),
+            Some(main_sid)
+        );
+
+        // 4b. Anti-spoofing (N3): an unverified `ThirdParty` caller sending
+        //     `x-claude-code-request-class: auxiliary` on a main prompt MUST NOT bypass
+        //     `SessionGate` FIFO serialization (`is_ephemeral_probe == false`).
+        let mut third_party_facts =
+            gateway_ir::RoutingFacts::new(WireProtocol::Anthropic, "claude-opus-4-6", false);
+        third_party_facts.session_key = Some(main_sid.to_owned());
+        third_party_facts.client_origin = ClientOrigin::ThirdParty;
+        let third_party_spoof_res = resolve_unified_scheduler_identity(
+            &hdr_aux_ctx,
+            &third_party_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &main_body,
+            None,
+            false,
+        );
+        assert!(
+            !third_party_spoof_res.is_ephemeral_probe,
+            "ThirdParty caller spoofing x-claude-code-request-class: auxiliary on a main turn must stay serialized"
+        );
+        assert!(third_party_spoof_res.has_stable_session);
+
+        let title_body = json!({
+            "model": "claude-haiku-4-5",
+            "metadata": { "user_id": format!("user_{}_account_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee_session_{main_sid}", "a".repeat(64)) },
+            "system": [{
+                "type": "text",
+                "text": "Generate a short kebab-case name (2-4 words) for this session. Return JSON with a \"name\" field."
+            }],
+            "messages": [{"role": "user", "content": "Help refactor this large Rust workspace scheduler module across multiple crates."}]
+        });
+        let title_res = resolve_unified_scheduler_identity(
+            &aux_ctx,
+            &side_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &title_body,
+            None,
+            false,
+        );
+        assert!(title_res.is_ephemeral_probe);
+        assert_eq!(
+            title_res.effective_pre_session_id.as_deref(),
+            Some(main_sid)
+        );
+
+        let sec_prompt = format!(
+            "{} {} {}",
+            gateway_proto::inbound::CLAUDE_CODE_SECURITY_MONITOR_PREFIX,
+            gateway_proto::inbound::CLAUDE_CODE_SECURITY_MONITOR_MARKERS.join(" "),
+            "x".repeat(gateway_proto::inbound::CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN)
+        );
+        let classifier_body = json!({
+            "model": "claude-haiku-4-5",
+            "metadata": { "user_id": format!("user_{}_account_aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee_session_{main_sid}", "a".repeat(64)) },
+            "system": [{"type": "text", "text": sec_prompt}],
+            "messages": [{"role": "user", "content": "<transcript>\nuser: ls\nassistant: Bash({\"command\":\"ls\"})\n</transcript>"}]
+        });
+        let clf_res = resolve_unified_scheduler_identity(
+            &aux_ctx,
+            &side_facts,
+            &PoolId::const_new("__virtual_claude__"),
+            None,
+            &classifier_body,
+            None,
+            false,
+        );
+        assert!(clf_res.is_ephemeral_probe);
+        assert_eq!(clf_res.effective_pre_session_id.as_deref(), Some(main_sid));
     }
 
     #[test]
@@ -30731,6 +30843,7 @@ mod tests {
             let env: Value = serde_json::from_slice(&log[1].1).unwrap();
             assert!(env["body"].get("system").is_none());
             assert_eq!(env["builtin_task_kind"], "compact");
+            assert_eq!(env["compaction_trigger"], "true");
             assert_eq!(env["prompt_spec"]["builtin_task_kind"], "compact");
             let msg0 = serde_json::to_string(&env["body"]["messages"][0]).unwrap();
             assert!(!msg0.contains("tasked with summarizing conversations"));
