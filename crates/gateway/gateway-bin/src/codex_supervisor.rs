@@ -409,7 +409,10 @@ fn looks_like_uuid(value: &str) -> bool {
     groups.next().is_none()
 }
 
-fn resolve_device_id(vm: &Value, path: &Path) -> String {
+fn resolve_device_id(vm: &Value, path: &Path, preferred_id: Option<&str>) -> String {
+    if let Some(pref) = preferred_id.map(str::trim).filter(|s| looks_like_uuid(s)) {
+        return pref.to_owned();
+    }
     if let Ok(raw) = fs::read_to_string(path) {
         let trimmed = raw.trim();
         if looks_like_uuid(trimmed) {
@@ -427,6 +430,106 @@ fn resolve_device_id(vm: &Value, path: &Path) -> String {
     let id = vm_candidate.unwrap_or_else(|| Uuid::new_v4().to_string());
     let _ = atomic_write_file(path, format!("{id}\n").as_bytes(), 0o600);
     id
+}
+
+#[derive(Clone, Debug)]
+struct CodexResolvedIdentity {
+    device_id: String,
+    client_environment: Option<Value>,
+    telemetry_runtime: Option<Value>,
+}
+
+/// Resolve Codex slot identity (`device_id`, `client_environment`, `telemetry_runtime`)
+/// from `<project_root>/data/computers/<vm_id>/computer-profile.json` via `vm2-slot` SSOT
+/// (`codex-kernel-supervisor.mjs:resolveCodexIdentity`).
+fn resolve_codex_identity(
+    project_root: &Path,
+    vm: &Value,
+    installation_id_path: &Path,
+) -> CodexResolvedIdentity {
+    let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    if !vm_id.is_empty() {
+        let comp_dir = project_root.join("data").join("computers").join(vm_id);
+        let comp_dir_s = comp_dir.to_string_lossy().to_string();
+        if let Some(profile) = vm2_slot::identity::unified::read_computer_profile(&comp_dir_s) {
+            let existing_id = fs::read_to_string(installation_id_path)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let profile_js = vm2_slot::jscompat_local::json::JsValue::Object(profile.clone());
+            let existing_js = existing_id
+                .as_deref()
+                .map(vm2_slot::jscompat_local::json::JsValue::from);
+            let derived = vm2_slot::identity::native::derive_codex_identity_from_computer_profile(
+                Some(&profile_js),
+                existing_js.as_ref(),
+            );
+            let derived_serde = vm2_slot::json_bridge::to_serde(
+                &vm2_slot::jscompat_local::json::JsValue::Object(derived),
+            );
+            let preferred_id = derived_serde
+                .get("deviceId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| looks_like_uuid(s));
+            let device_id = resolve_device_id(vm, installation_id_path, preferred_id);
+            let profile_serde = vm2_slot::json_bridge::to_serde(&profile_js);
+            let mut client_env = derived_serde.get("clientEnvironment").cloned();
+            if let Some(explicit) = profile_serde
+                .get("codex")
+                .and_then(|c| c.get("client_environment"))
+                .and_then(Value::as_object)
+            {
+                let mut merged = client_env
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if let Some(os_rel) = explicit.get("os_release").and_then(Value::as_object) {
+                    let mut cur_os = merged
+                        .get("os_release")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for k in ["id", "version_id"] {
+                        if let Some(v) = os_rel
+                            .get(k)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            cur_os.insert(k.into(), json!(v));
+                        }
+                    }
+                    merged.insert("os_release".into(), Value::Object(cur_os));
+                }
+                for k in ["machine", "term", "term_program", "term_program_version"] {
+                    if let Some(v) = explicit
+                        .get(k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        merged.insert(k.into(), json!(v));
+                    }
+                }
+                client_env = Some(Value::Object(merged));
+            }
+            let telemetry_runtime = derived_serde
+                .get("telemetryRuntime")
+                .filter(|v| v.is_object())
+                .cloned()
+                .or_else(|| telemetry_runtime_for_vm(vm));
+            return CodexResolvedIdentity {
+                device_id,
+                client_environment: client_env.filter(|v| v.is_object()),
+                telemetry_runtime,
+            };
+        }
+    }
+    CodexResolvedIdentity {
+        device_id: resolve_device_id(vm, installation_id_path, None),
+        client_environment: None,
+        telemetry_runtime: telemetry_runtime_for_vm(vm),
+    }
 }
 
 fn max_request_bytes_for_routing(routing: &Value) -> u64 {
@@ -1771,7 +1874,8 @@ impl CodexKernelSupervisor {
             .trim()
             .to_owned();
         let ps = self.per_slot_paths(&vm_id);
-        let device_id = resolve_device_id(vm, &ps.installation_id_path);
+        let identity = resolve_codex_identity(&self.project_root, vm, &ps.installation_id_path);
+        let device_id = identity.device_id;
         let (proxy_url, proxy_required) = resolve_slot_proxy(vm);
         let enabled = vm.get("enabled").and_then(Value::as_bool) != Some(false);
         let max_request_bytes = max_request_bytes_for_routing(routing);
@@ -1800,7 +1904,7 @@ impl CodexKernelSupervisor {
             json!(ps.cred_path.to_string_lossy()),
         );
         spec.insert("device_id".into(), json!(device_id));
-        if let Some(tr) = telemetry_runtime_for_vm(vm) {
+        if let Some(tr) = identity.telemetry_runtime {
             spec.insert("telemetry_runtime".into(), tr);
         }
         spec.insert("proxy_url".into(), json!(proxy_url));
@@ -2371,7 +2475,8 @@ impl CodexKernelSupervisor {
 
         fs::create_dir_all(&paths.run_dir)
             .map_err(|e| format!("create per-slot run dir failed: {e}"))?;
-        let device_id = resolve_device_id(vm, &paths.installation_id_path);
+        let identity = resolve_codex_identity(&self.project_root, vm, &paths.installation_id_path);
+        let device_id = identity.device_id;
         let (proxy_url, proxy_required) = resolve_slot_proxy(vm);
         let max_request_bytes = max_request_bytes_for_routing(routing);
         let upstream_transport = codex_upstream_transport(routing);
@@ -2409,8 +2514,11 @@ impl CodexKernelSupervisor {
         cfg_map.insert("user_agent".into(), json!(user_agent));
         cfg_map.insert("client_features".into(), json!(client_features));
         cfg_map.insert("analytics".into(), json!(analytics));
-        if let Some(tr) = telemetry_runtime_for_vm(vm) {
+        if let Some(tr) = identity.telemetry_runtime {
             cfg_map.insert("telemetry_runtime".into(), tr);
+        }
+        if let Some(ce) = identity.client_environment {
+            cfg_map.insert("client_environment".into(), ce);
         }
         cfg_map.insert("test_endpoints".into(), json!(test_endpoints));
         let cfg_doc = Value::Object(cfg_map);
@@ -4794,5 +4902,96 @@ finally:
         assert_eq!(del.status, 200);
         assert!(!store.exists(&vm_id));
         sup.stop_shared_codex_kernel().await;
+    }
+
+    #[tokio::test]
+    async fn shared_spec_and_per_slot_config_resolve_client_environment_from_computer_profile() {
+        let _spawn_guard = TEST_FORK_LISTENER_GATE.read().await;
+        let root_guard = short_test_root("profile-identity");
+        let root = root_guard.0.clone();
+        let argv_log = root.join("argv.log");
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        write_strict_mock_kernel(&bin, &argv_log);
+
+        let install_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let comp_dir = root.join("data").join("computers").join("vm-prof-01");
+        fs::create_dir_all(&comp_dir).unwrap();
+        fs::write(
+            comp_dir.join("computer-profile.json"),
+            json!({
+                "schema_version": 2,
+                "provider": "codex",
+                "platform": "linux",
+                "env_id": "vm-prof-01",
+                "device": {
+                    "installation_id": install_id,
+                    "os_id": "fedora",
+                    "os_version": "41",
+                    "os_release": { "id": "fedora", "version_id": "41" },
+                    "machine": "x86_64",
+                    "term": "xterm-256color"
+                },
+                "codex": {
+                    "client_environment": {
+                        "term_program": "WezTerm"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut supervisor = CodexKernelSupervisor::new(root.clone());
+        let vm = json!({
+            "id": "vm-prof-01",
+            "proxy": { "id": "px-local", "kind": "local" }
+        });
+        let routing = json!({});
+
+        // Shared AccountEnv picks up installation_id + telemetry_runtime from computer-profile.json.
+        let spec = supervisor.build_shared_account_spec(&vm, &routing);
+        assert_eq!(spec["device_id"], install_id);
+        assert_eq!(
+            spec["telemetry_runtime"],
+            json!({
+                "runtime_os": "linux",
+                "runtime_os_version": "41",
+                "runtime_arch": "x86_64"
+            })
+        );
+
+        // Per-slot codex-kernel.json also includes client_environment with codex override.
+        supervisor.mode = CodexKernelMode::PerSlot;
+        supervisor.bin_override = Some(bin);
+        let _handle = supervisor
+            .ensure_per_slot_codex_kernel(&vm, &routing)
+            .await
+            .expect("per-slot kernel with computer profile must start");
+        let cfg_raw: Value = serde_json::from_str(
+            &fs::read_to_string(&supervisor.per_slot_paths("vm-prof-01").cfg_path).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg_raw["device_id"], install_id);
+        assert_eq!(
+            cfg_raw["client_environment"],
+            json!({
+                "os_release": { "id": "fedora", "version_id": "41" },
+                "machine": "x86_64",
+                "term": "xterm-256color",
+                "term_program": "WezTerm"
+            })
+        );
+        assert_eq!(
+            cfg_raw["telemetry_runtime"],
+            json!({
+                "runtime_os": "linux",
+                "runtime_os_version": "41",
+                "runtime_arch": "x86_64"
+            })
+        );
+        supervisor
+            .stop_per_slot_codex_kernel("vm-prof-01")
+            .await
+            .unwrap();
     }
 }
