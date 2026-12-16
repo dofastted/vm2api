@@ -7,7 +7,7 @@ use crate::telemetry::{is_telemetry_path, telemetry_intercept_response};
 use crate::wiring::{GatewayStatsCollector, SpecReloadCoordinator, parse_spec_reload_request_body};
 use axum::body::Body;
 use axum::extract::FromRequestParts;
-use axum::extract::ws::{Message as WsMessage, WebSocket, WebSocketUpgrade};
+use axum::extract::ws::{CloseFrame, Message as WsMessage, WebSocket, WebSocketUpgrade};
 use axum::extract::{Request, State};
 use axum::http::header::{self, HeaderName, HeaderValue};
 use axum::http::{Method, StatusCode, Uri};
@@ -50,7 +50,7 @@ use scheduler_proto::{
     ReleaseOutcome,
 };
 use serde_json::json;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2450,6 +2450,44 @@ async fn handle_unified_http_inner(
         }
     };
 
+    // P0-12: `image-model-bridge` — when Chat Completions or Responses requests a known
+    // `gpt-image-*` model on a non-API key, serve through the unified `/v1/images/*` pipeline
+    // and render the result back in the caller's protocol (non-streaming JSON or SSE).
+    if matches!(
+        endpoint_kind,
+        InboundEndpointKind::OpenAiChatCompletions | InboundEndpointKind::OpenAiResponsesHttp
+    ) && api_key.effective_category() != "api"
+    {
+        if let Ok(inbound_val) = serde_json::from_slice::<serde_json::Value>(&plain_bytes) {
+            let req_model = inbound_val
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|m| {
+                    crate::cp_routes::codex_catalog::canonical_image_tool_model(m).is_some()
+                })
+                .map(str::to_owned);
+            if let Some(req_model) = req_model {
+                let inflight_owned =
+                    Arc::try_unwrap(inflight).unwrap_or_else(|_| state.handover.track_request());
+                return crate::p2_routes::handle_image_model_bridge(
+                    dp,
+                    proto,
+                    req_id,
+                    parts,
+                    inbound_val,
+                    req_model,
+                    api_key,
+                    conc_permit,
+                    inflight_owned,
+                    ingress_started_at,
+                    req_deadline,
+                )
+                .await;
+            }
+        }
+    }
+
     let api_key_id = api_key.id.clone();
     let (pool_binding_mode, _, _) =
         api_key.resolve_scheduler_pool_scope(&CompactString::const_new("__virtual_gemini__"));
@@ -4520,36 +4558,904 @@ fn codex_upstream_transport_is_http(routing_raw: &serde_json::Value) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("http"))
 }
 
-fn ws_response_failed_frame(code: &str, message: impl Into<String>) -> String {
-    json!({
-        "type": "response.failed",
-        "sequence_number": 0,
-        "response": {
-            "object": "response",
-            "status": "failed",
-            "error": {
-                "code": code,
-                "message": message.into(),
+pub(crate) const RESPONSES_WS_QUEUE_LIMIT: usize = 32;
+pub(crate) const RESPONSES_WS_REPLAY_MAX_ITEMS: usize = 32;
+pub(crate) const RESPONSES_WS_REPLAY_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+const WS_CALLER_SESSION_BODY_KEYS: &[&str] = &[
+    "session_id",
+    "conversation_id",
+    "prompt_cache_key",
+    "conversation",
+];
+const WS_CLIENT_METADATA_SESSION_KEYS: &[&str] =
+    &["session_id", "conversation_id", "thread_id", "turn_id"];
+const WS_INHERITED_RESPONSE_CONFIG_KEYS: &[&str] = &[
+    "instructions",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+];
+const WS_UPGRADE_SCOPED_SESSION_HEADERS: &[&str] = &[
+    "session_id",
+    "x-session-id",
+    "x-conversation-id",
+    "conversation_id",
+    "x-codex-window-id",
+    "x-codex-turn-state",
+    "x-codex-turn-metadata",
+    "x-codex-parent-thread-id",
+];
+
+pub(crate) fn ws_error_frame_value(
+    status: u16,
+    err_type: &str,
+    code: &str,
+    message: impl Into<String>,
+    param: Option<&str>,
+    details: Option<serde_json::Value>,
+    request_id: Option<&str>,
+) -> serde_json::Value {
+    let mut err = serde_json::Map::new();
+    err.insert("type".to_owned(), json!(err_type));
+    err.insert("code".to_owned(), json!(code));
+    err.insert("message".to_owned(), json!(message.into()));
+    if let Some(p) = param.filter(|s| !s.is_empty()) {
+        err.insert("param".to_owned(), json!(p));
+    }
+    if let Some(serde_json::Value::Object(d)) = details {
+        if !d.is_empty() {
+            err.insert("details".to_owned(), serde_json::Value::Object(d));
+        }
+    }
+    let mut event = serde_json::Map::new();
+    event.insert("type".to_owned(), json!("error"));
+    event.insert("status".to_owned(), json!(status));
+    event.insert("error".to_owned(), serde_json::Value::Object(err));
+    if let Some(rid) = request_id.filter(|s| !s.is_empty()) {
+        event.insert("request_id".to_owned(), json!(rid));
+        event.insert(
+            "headers".to_owned(),
+            json!({
+                "x-request-id": rid,
+                "x-gateway-request-id": rid,
+            }),
+        );
+    }
+    serde_json::Value::Object(event)
+}
+
+pub(crate) fn ws_error_frame(
+    status: u16,
+    err_type: &str,
+    code: &str,
+    message: impl Into<String>,
+    param: Option<&str>,
+    details: Option<serde_json::Value>,
+    request_id: Option<&str>,
+) -> String {
+    ws_error_frame_value(status, err_type, code, message, param, details, request_id).to_string()
+}
+
+pub(crate) fn ws_http_error_to_frame(status: u16, raw_body: &[u8]) -> serde_json::Value {
+    let parsed: Option<serde_json::Value> = serde_json::from_slice(raw_body).ok();
+    let err = parsed
+        .as_ref()
+        .and_then(|v| v.get("error").or(Some(v)))
+        .and_then(serde_json::Value::as_object);
+    if let Some(err_obj) = err {
+        let code = err_obj
+            .get("code")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty());
+        let message = err_obj
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty());
+        let err_type = err_obj
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty());
+        if code.is_some() || message.is_some() || err_type.is_some() {
+            let eff_status = if status >= 400 { status } else { 400 };
+            let param = err_obj
+                .get("param")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty());
+            let details = err_obj.get("details").filter(|v| v.is_object()).cloned();
+            return ws_error_frame_value(
+                eff_status,
+                err_type.unwrap_or("invalid_request_error"),
+                code.unwrap_or("invalid_request_error"),
+                message.unwrap_or("request failed"),
+                param,
+                details,
+                None,
+            );
+        }
+    }
+    let eff_status = if status >= 400 { status } else { 502 };
+    ws_error_frame_value(
+        eff_status,
+        "api_error",
+        "upstream_error",
+        "Upstream request failed",
+        None,
+        None,
+        None,
+    )
+}
+
+pub(crate) fn is_ws_protocol_warmup(body: &serde_json::Map<String, serde_json::Value>) -> bool {
+    body.get("generate") == Some(&serde_json::Value::Bool(false))
+        && body.get("store") != Some(&serde_json::Value::Bool(true))
+}
+
+pub(crate) fn decode_ws_response_create_frame(
+    frame_bytes: &[u8],
+) -> Result<serde_json::Map<String, serde_json::Value>, serde_json::Value> {
+    let root: serde_json::Value = serde_json::from_slice(frame_bytes).map_err(|_| {
+        ws_error_frame_value(
+            400,
+            "invalid_request_error",
+            "invalid_json",
+            "response.create frame must be valid JSON",
+            None,
+            None,
+            None,
+        )
+    })?;
+    let mut outer = match root {
+        serde_json::Value::Object(m) => m,
+        _ => {
+            return Err(ws_error_frame_value(
+                400,
+                "invalid_request_error",
+                "invalid_value",
+                "response.create frame must be a JSON object",
+                Some("type"),
+                None,
+                None,
+            ));
+        }
+    };
+    if outer.get("type").and_then(serde_json::Value::as_str) != Some("response.create") {
+        return Err(ws_error_frame_value(
+            400,
+            "invalid_request_error",
+            "invalid_value",
+            "unsupported Responses WebSocket message type",
+            Some("type"),
+            None,
+            None,
+        ));
+    }
+    if let Some(stream_val) = outer.get("stream") {
+        if stream_val != &serde_json::Value::Bool(true) {
+            return Err(ws_error_frame_value(
+                400,
+                "invalid_request_error",
+                "websocket_stream_false",
+                "Responses WebSocket requests require stream=true",
+                Some("stream"),
+                None,
+                None,
+            ));
+        }
+    }
+
+    let outer_generate = outer.get("generate").cloned();
+    let outer_store = outer.get("store").cloned();
+    let outer_prev_id = outer
+        .get("previous_response_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(inner_val) = outer.remove("response") {
+        let mut merged = match inner_val {
+            serde_json::Value::Object(m) => m,
+            _ => {
+                return Err(ws_error_frame_value(
+                    400,
+                    "invalid_request_error",
+                    "invalid_value",
+                    "`response.create` inner `response` must be an object",
+                    Some("response"),
+                    None,
+                    None,
+                ));
+            }
+        };
+        if let Some(stream_val) = merged.get("stream") {
+            if stream_val != &serde_json::Value::Bool(true) {
+                return Err(ws_error_frame_value(
+                    400,
+                    "invalid_request_error",
+                    "websocket_stream_false",
+                    "Responses WebSocket requests require stream=true",
+                    Some("stream"),
+                    None,
+                    None,
+                ));
             }
         }
-    })
-    .to_string()
+        if !merged.contains_key("generate") {
+            if let Some(g) = outer_generate {
+                merged.insert("generate".to_owned(), g);
+            }
+        }
+        if !merged.contains_key("store") {
+            if let Some(s) = outer_store {
+                merged.insert("store".to_owned(), s);
+            }
+        }
+        if !merged.contains_key("previous_response_id") {
+            if let Some(pid) = outer_prev_id {
+                merged.insert(
+                    "previous_response_id".to_owned(),
+                    serde_json::Value::String(pid),
+                );
+            }
+        }
+        merged.insert("stream".to_owned(), serde_json::Value::Bool(true));
+        return Ok(merged);
+    }
+
+    outer.remove("type");
+    outer.insert("stream".to_owned(), serde_json::Value::Bool(true));
+    Ok(outer)
+}
+
+#[derive(serde::Deserialize)]
+struct WsInterruptFramePeek<'a> {
+    #[serde(default, borrow)]
+    previous_response_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    response_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow)]
+    mode: Option<std::borrow::Cow<'a, str>>,
+}
+
+pub(crate) fn interrupt_target_response_id(frame_bytes: &[u8]) -> Option<String> {
+    let peek: WsInterruptFramePeek<'_> = serde_json::from_slice(frame_bytes).ok()?;
+    peek.previous_response_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            peek.response_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(str::to_owned)
+}
+
+pub(crate) fn response_interrupt_accepted_frame(frame_bytes: &[u8]) -> serde_json::Value {
+    let mut frame = serde_json::Map::new();
+    frame.insert("type".to_owned(), json!("response.interrupt.accepted"));
+    if let Ok(peek) = serde_json::from_slice::<WsInterruptFramePeek<'_>>(frame_bytes) {
+        let prev = peek
+            .previous_response_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let resp = peek
+            .response_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(p) = prev {
+            frame.insert("previous_response_id".to_owned(), json!(p));
+        } else if let Some(r) = resp {
+            frame.insert("response_id".to_owned(), json!(r));
+        }
+        if let Some(m) = peek.mode.as_deref().filter(|s| !s.is_empty()) {
+            frame.insert("mode".to_owned(), json!(m));
+        }
+    }
+    serde_json::Value::Object(frame)
+}
+
+fn ws_frame_body_session_fields(
+    body: &serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let mut out = serde_json::Map::new();
+    for &key in WS_CALLER_SESSION_BODY_KEYS {
+        if let Some(s) = body
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.insert(key.to_owned(), json!(s));
+        }
+    }
+    if let Some(meta) = body
+        .get("client_metadata")
+        .and_then(serde_json::Value::as_object)
+    {
+        let mut meta_out = serde_json::Map::new();
+        for &key in WS_CLIENT_METADATA_SESSION_KEYS {
+            if let Some(s) = meta
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                meta_out.insert(key.to_owned(), json!(s));
+            }
+        }
+        if !meta_out.is_empty() {
+            out.insert(
+                "client_metadata".to_owned(),
+                serde_json::Value::Object(meta_out),
+            );
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+fn ws_frame_body_session_id(body: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    for &key in WS_CALLER_SESSION_BODY_KEYS {
+        if let Some(s) = body
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    if let Some(meta) = body
+        .get("client_metadata")
+        .and_then(serde_json::Value::as_object)
+    {
+        for &key in WS_CLIENT_METADATA_SESSION_KEYS {
+            if let Some(s) = meta
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(s.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn ws_upgrade_header_session_id(headers: &http::HeaderMap) -> Option<String> {
+    for &name in &[
+        "session_id",
+        "x-session-id",
+        "x-conversation-id",
+        "conversation_id",
+        "x-codex-window-id",
+    ] {
+        if let Some(s) = headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_owned());
+        }
+    }
+    None
+}
+
+fn ws_extract_request_defaults(
+    body: &serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let mut out = serde_json::Map::new();
+    for &key in WS_INHERITED_RESPONSE_CONFIG_KEYS {
+        if let Some(v) = body.get(key) {
+            out.insert(key.to_owned(), v.clone());
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+pub(crate) fn normalize_ws_responses_input(
+    input: Option<&serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    match input {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => {
+            vec![json!({ "type": "message", "role": "user", "content": s })]
+        }
+        Some(serde_json::Value::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct WsReplaySnapshot {
+    pub(crate) input: serde_json::Value,
+    pub(crate) output: Vec<serde_json::Value>,
+    pub(crate) session_fields: Option<serde_json::Map<String, serde_json::Value>>,
+    pub(crate) request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
+    pub(crate) ws_chain_session_id: Option<String>,
+    bytes: usize,
+}
+
+pub(crate) fn expand_ws_previous_response(
+    body: &mut serde_json::Map<String, serde_json::Value>,
+    snapshot: &WsReplaySnapshot,
+) {
+    body.remove("previous_response_id");
+    if ws_frame_body_session_id(body).is_none() {
+        if let Some(ref sf) = snapshot.session_fields {
+            for &key in WS_CALLER_SESSION_BODY_KEYS {
+                if !body.contains_key(key) {
+                    if let Some(v) = sf.get(key) {
+                        body.insert(key.to_owned(), v.clone());
+                    }
+                }
+            }
+            if ws_frame_body_session_id(body).is_none() {
+                if let Some(snap_meta) = sf
+                    .get("client_metadata")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    let mut merged_meta = snap_meta.clone();
+                    if let Some(existing) = body
+                        .get("client_metadata")
+                        .and_then(serde_json::Value::as_object)
+                    {
+                        for (k, v) in existing {
+                            merged_meta.insert(k.clone(), v.clone());
+                        }
+                    }
+                    body.insert(
+                        "client_metadata".to_owned(),
+                        serde_json::Value::Object(merged_meta),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(ref defaults) = snapshot.request_defaults {
+        for &key in WS_INHERITED_RESPONSE_CONFIG_KEYS {
+            if !body.contains_key(key) {
+                if let Some(v) = defaults.get(key) {
+                    body.insert(key.to_owned(), v.clone());
+                }
+            }
+        }
+    }
+    let mut expanded = normalize_ws_responses_input(Some(&snapshot.input));
+    expanded.extend(snapshot.output.iter().cloned());
+    expanded.extend(normalize_ws_responses_input(body.get("input")));
+    body.insert("input".to_owned(), serde_json::Value::Array(expanded));
+}
+
+pub(crate) struct WsConnectionReplay {
+    max_items: usize,
+    max_bytes: usize,
+    items: HashMap<String, WsReplaySnapshot>,
+    order: VecDeque<String>,
+    last_id: Option<String>,
+    total_bytes: usize,
+}
+
+impl WsConnectionReplay {
+    pub(crate) fn new(max_items: usize, max_bytes: usize) -> Self {
+        Self {
+            max_items,
+            max_bytes,
+            items: HashMap::new(),
+            order: VecDeque::new(),
+            last_id: None,
+            total_bytes: 0,
+        }
+    }
+
+    fn forget(&mut self, id: &str) {
+        if let Some(prev) = self.items.remove(id) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+            if let Some(pos) = self.order.iter().position(|x| x == id) {
+                self.order.remove(pos);
+            }
+            if self.last_id.as_deref() == Some(id) {
+                self.last_id = self.order.back().cloned();
+            }
+        }
+    }
+
+    fn evict(&mut self) {
+        while !self.order.is_empty()
+            && (self.order.len() > self.max_items || self.total_bytes > self.max_bytes)
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(prev) = self.items.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
+                }
+                if self.last_id.as_deref() == Some(oldest.as_str()) {
+                    self.last_id = self.order.back().cloned();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn remember(
+        &mut self,
+        id: impl Into<String>,
+        input: serde_json::Value,
+        output: Vec<serde_json::Value>,
+        session_fields: Option<serde_json::Map<String, serde_json::Value>>,
+        request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
+        ws_chain_session_id: Option<String>,
+    ) {
+        let id = id.into();
+        if id.is_empty() {
+            return;
+        }
+        self.forget(&id);
+        let size_probe = json!({
+            "id": &id,
+            "input": &input,
+            "output": &output,
+            "sessionFields": &session_fields,
+            "requestDefaults": &request_defaults,
+            "wsChainSessionId": &ws_chain_session_id,
+        });
+        let entry_bytes = serde_json::to_vec(&size_probe)
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let snap = WsReplaySnapshot {
+            input,
+            output,
+            session_fields,
+            request_defaults,
+            ws_chain_session_id,
+            bytes: entry_bytes,
+        };
+        self.items.insert(id.clone(), snap);
+        self.order.push_back(id.clone());
+        self.last_id = Some(id);
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.evict();
+    }
+
+    pub(crate) fn resolve_explicit(
+        &self,
+        previous_id: &str,
+    ) -> Result<WsReplaySnapshot, serde_json::Value> {
+        self.items.get(previous_id).cloned().ok_or_else(|| {
+            ws_error_frame_value(
+                400,
+                "invalid_request_error",
+                "previous_response_not_found",
+                "previous_response_id is not from this WebSocket connection; resend the full input history without it",
+                None,
+                None,
+                None,
+            )
+        })
+    }
+
+    pub(crate) fn latest(&self) -> Option<WsReplaySnapshot> {
+        let id = self.last_id.as_deref()?;
+        self.items.get(id).cloned()
+    }
+
+    /// Expands `body` using either explicit `previous_response_id` (400 if unknown on this
+    /// connection) or implicit connection-level chaining when omitted and `body.input` does not
+    /// already contain the prior history prefix.
+    pub(crate) fn apply_to_turn(
+        &self,
+        body: &mut serde_json::Map<String, serde_json::Value>,
+        is_warmup: bool,
+    ) -> Result<Option<String>, serde_json::Value> {
+        let explicit_prev_key = body.contains_key("previous_response_id");
+        let explicit_prev_id = body
+            .get("previous_response_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(prev_id) = explicit_prev_id {
+            let snap = self.resolve_explicit(&prev_id)?;
+            let chain_sid = snap.ws_chain_session_id.clone();
+            expand_ws_previous_response(body, &snap);
+            return Ok(chain_sid);
+        }
+        if !explicit_prev_key && !is_warmup {
+            if let Some(last_snap) = self.latest() {
+                let incoming_input = normalize_ws_responses_input(body.get("input"));
+                let prev_input = normalize_ws_responses_input(Some(&last_snap.input));
+                let already_full = !prev_input.is_empty()
+                    && incoming_input.len()
+                        >= prev_input.len().saturating_add(last_snap.output.len())
+                    && incoming_input.starts_with(&prev_input);
+                if !already_full {
+                    let chain_sid = last_snap.ws_chain_session_id.clone();
+                    expand_ws_previous_response(body, &last_snap);
+                    return Ok(chain_sid);
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[derive(Default)]
+struct WsTurnObserver {
+    response_id: Option<String>,
+    done_items_by_index: BTreeMap<usize, serde_json::Value>,
+    done_items_unindexed: Vec<serde_json::Value>,
+    terminal_output: Option<Vec<serde_json::Value>>,
+    fallback_output: Option<Vec<serde_json::Value>>,
+    terminal: Option<&'static str>,
+    incomplete_reason: Option<String>,
+}
+
+impl WsTurnObserver {
+    fn observe_frame_str(&mut self, frame: &str) {
+        // Fast path: skip high-frequency text/reasoning delta frames without full DOM parse.
+        if !frame.contains("response.created")
+            && !frame.contains("response.completed")
+            && !frame.contains("response.incomplete")
+            && !frame.contains("response.failed")
+            && !frame.contains("response.output_item.done")
+            && !frame.contains("\"type\":\"error\"")
+            && !frame.contains("\"type\": \"error\"")
+        {
+            return;
+        }
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(frame) else {
+            return;
+        };
+        let Some(obj) = parsed.as_object() else {
+            return;
+        };
+        let ty = obj
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if let Some(id) = obj
+            .get("response")
+            .and_then(|r| r.get("id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            self.response_id = Some(id.to_owned());
+        }
+        if ty == "response.output_item.done" {
+            if let Some(item) = obj.get("item").filter(|v| v.is_object()) {
+                if let Some(idx) = obj.get("output_index").and_then(serde_json::Value::as_u64) {
+                    self.done_items_by_index.insert(idx as usize, item.clone());
+                } else {
+                    self.done_items_unindexed.push(item.clone());
+                }
+            }
+        }
+        if let Some(out) = obj
+            .get("response")
+            .and_then(|r| r.get("output"))
+            .and_then(serde_json::Value::as_array)
+        {
+            if matches!(
+                ty,
+                "response.completed" | "response.incomplete" | "response.failed"
+            ) {
+                self.terminal_output = Some(out.clone());
+            } else if !matches!(ty, "response.created" | "response.in_progress") && !out.is_empty()
+            {
+                self.fallback_output = Some(out.clone());
+            }
+        }
+        match ty {
+            "response.completed" => self.terminal = Some("completed"),
+            "response.failed" => self.terminal = Some("failed"),
+            "response.incomplete" => {
+                self.terminal = Some("incomplete");
+                self.incomplete_reason = obj
+                    .get("response")
+                    .and_then(|r| r.get("incomplete_details"))
+                    .and_then(|d| d.get("reason"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+            }
+            "error" => self.terminal = Some("error"),
+            _ => {}
+        }
+    }
+
+    fn resolved_output(&self) -> Vec<serde_json::Value> {
+        let mut streamed: Vec<serde_json::Value> =
+            self.done_items_by_index.values().cloned().collect();
+        streamed.extend(self.done_items_unindexed.iter().cloned());
+        if let Some(ref term) = self.terminal_output {
+            if term.len() >= streamed.len() && !term.is_empty() {
+                return term.clone();
+            }
+        }
+        if !streamed.is_empty() {
+            return streamed;
+        }
+        if let Some(ref fb) = self.fallback_output {
+            if !fb.is_empty() {
+                return fb.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    fn should_remember(&self) -> bool {
+        self.terminal == Some("completed")
+            || (self.terminal == Some("incomplete")
+                && self.incomplete_reason.as_deref() == Some("interrupted"))
+    }
+}
+
+async fn close_ws_with_code(socket: &mut WebSocket, code: u16, reason: &'static str) {
+    let _ = socket
+        .send(WsMessage::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        })))
+        .await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), socket.flush()).await;
+}
+
+enum WsIngressAction {
+    Continue,
+    InterruptActive,
+    Closed,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "WS ingress handler coordinates socket, queue, limits, and active turn state"
+)]
+async fn handle_ws_incoming_message(
+    socket: &mut WebSocket,
+    dp: &GatewayDataPlane,
+    msg: Option<Result<WsMessage, axum::Error>>,
+    pending_queue: &mut VecDeque<Vec<u8>>,
+    queued_bytes: &mut usize,
+    max_body_bytes: usize,
+    active_turn: bool,
+    active_response_id: Option<&str>,
+) -> WsIngressAction {
+    match msg {
+        Some(Ok(WsMessage::Ping(p))) => {
+            if socket.send(WsMessage::Pong(p)).await.is_err() {
+                return WsIngressAction::Closed;
+            }
+            WsIngressAction::Continue
+        }
+        Some(Ok(WsMessage::Pong(_))) => WsIngressAction::Continue,
+        Some(Ok(WsMessage::Close(_))) => {
+            // Tungstenite queued the reply while reading Close. Dropping the
+            // socket here without driving the sink makes peers observe 1006.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(1), socket.flush()).await;
+            WsIngressAction::Closed
+        }
+        Some(Ok(WsMessage::Binary(_))) => {
+            close_ws_with_code(socket, 1003, "Responses WebSocket accepts text frames only").await;
+            WsIngressAction::Closed
+        }
+        Some(Err(_)) | None => WsIngressAction::Closed,
+        Some(Ok(WsMessage::Text(utf8))) => {
+            let bytes = utf8.as_bytes();
+            if bytes.iter().all(u8::is_ascii_whitespace) {
+                return WsIngressAction::Continue;
+            }
+            if let Some(kind) = peek_ws_control_frame_kind(bytes) {
+                if kind == "ping" {
+                    if socket
+                        .send(WsMessage::Text(r#"{"type":"pong"}"#.into()))
+                        .await
+                        .is_err()
+                    {
+                        return WsIngressAction::Closed;
+                    }
+                    return WsIngressAction::Continue;
+                }
+                if matches!(
+                    kind.as_str(),
+                    "response.interrupt" | "response.cancel" | "interrupt"
+                ) {
+                    if !is_responses_websocket_enabled(&dp.fleet_store.routing().raw) {
+                        let err = ws_error_frame(
+                            403,
+                            "permission_error",
+                            "websocket_disabled",
+                            "Responses WebSocket is disabled",
+                            None,
+                            None,
+                            None,
+                        );
+                        if socket.send(WsMessage::Text(err.into())).await.is_err() {
+                            return WsIngressAction::Closed;
+                        }
+                        return WsIngressAction::Continue;
+                    }
+                    let target_id = interrupt_target_response_id(bytes);
+                    let should_abort = active_turn
+                        && match (&target_id, active_response_id) {
+                            (None, _) => true,
+                            (Some(tid), Some(aid)) => tid == aid,
+                            (Some(_), None) => true,
+                        };
+                    let ack = response_interrupt_accepted_frame(bytes).to_string();
+                    if socket.send(WsMessage::Text(ack.into())).await.is_err() {
+                        return WsIngressAction::Closed;
+                    }
+                    return if should_abort {
+                        WsIngressAction::InterruptActive
+                    } else {
+                        WsIngressAction::Continue
+                    };
+                }
+            }
+            let body_limit = crate::config::resolve_inbound_body_limit_bytes(
+                &dp.fleet_store.routing().raw,
+                max_body_bytes,
+            );
+            if queued_bytes.saturating_add(bytes.len()) > body_limit {
+                close_ws_with_code(
+                    socket,
+                    1009,
+                    "Responses WebSocket receive buffer exceeds request body limit",
+                )
+                .await;
+                return WsIngressAction::Closed;
+            }
+            if pending_queue.len() >= RESPONSES_WS_QUEUE_LIMIT {
+                let err = ws_error_frame(
+                    400,
+                    "invalid_request_error",
+                    "websocket_queue_full",
+                    "Responses WebSocket receive queue is full",
+                    None,
+                    None,
+                    None,
+                );
+                let _ = socket.send(WsMessage::Text(err.into())).await;
+                close_ws_with_code(socket, 1008, "Responses WebSocket receive queue is full").await;
+                return WsIngressAction::Closed;
+            }
+            *queued_bytes = queued_bytes.saturating_add(bytes.len());
+            pending_queue.push_back(bytes.to_vec());
+            WsIngressAction::Continue
+        }
+    }
 }
 
 async fn authenticate_ws_turn(
     dp: &GatewayDataPlane,
     rate_limiter: Option<&GatewayRateLimiter>,
     raw_token: &str,
-) -> Result<ApiKeyAuthRecord, (&'static str, String)> {
+) -> Result<ApiKeyAuthRecord, (u16, &'static str, &'static str, String)> {
     if raw_token.is_empty() {
-        return Err(("authentication_error", "Missing API key".to_owned()));
+        return Err((
+            401,
+            "authentication_error",
+            "authentication_error",
+            "Missing API key".to_owned(),
+        ));
     }
     let api_key = match dp.auth_store.authenticate_api_key(raw_token).await {
         Ok(Some(rec)) => rec,
-        Ok(None) => return Err(("authentication_error", "Invalid API key".to_owned())),
+        Ok(None) => {
+            return Err((
+                401,
+                "authentication_error",
+                "authentication_error",
+                "Invalid API key".to_owned(),
+            ));
+        }
         Err(e) => {
             warn!(error = %e, "AuthStore error on Responses WebSocket turn");
             return Err((
+                503,
+                "api_error",
                 "auth_store_unavailable",
                 "Auth store unavailable".to_owned(),
             ));
@@ -4558,6 +5464,8 @@ async fn authenticate_ws_turn(
     if let Some(limiter) = rate_limiter {
         if limiter.check_authenticated(&api_key).is_err() {
             return Err((
+                429,
+                "rate_limit_error",
                 "gateway_rate_limit",
                 "Gateway rate limit exceeded. Retry later.".to_owned(),
             ));
@@ -4567,25 +5475,41 @@ async fn authenticate_ws_turn(
     match check_api_key_quota(&api_key, now_ms) {
         QuotaCheckVerdict::Allowed => {}
         QuotaCheckVerdict::StatusDisabled { status } => {
-            return Err(("api_key_disabled", format!("API key status is {status}")));
+            return Err((
+                403,
+                "permission_error",
+                "api_key_disabled",
+                format!("API key status is {status}"),
+            ));
         }
         QuotaCheckVerdict::Expired { expires_at } => {
             return Err((
+                403,
+                "permission_error",
                 "api_key_expired",
                 format!("API key expired at {expires_at}"),
             ));
         }
         QuotaCheckVerdict::RequestsQuotaExhausted { limit, used } => {
             return Err((
+                429,
+                "rate_limit_error",
                 "api_key_quota_exhausted",
                 format!("API key request quota exhausted ({used}/{limit})"),
             ));
         }
         QuotaCheckVerdict::UsdQuotaExhausted { .. } => {
-            return Err(("quota_exhausted", "API key quota exhausted".to_owned()));
+            return Err((
+                429,
+                "rate_limit_error",
+                "quota_exhausted",
+                "API key quota exhausted".to_owned(),
+            ));
         }
         QuotaCheckVerdict::WindowExceeded { window, .. } => {
             return Err((
+                429,
+                "rate_limit_error",
                 "rate_limit_exceeded",
                 format!("API key {window} spend limit exceeded"),
             ));
@@ -4601,6 +5525,8 @@ async fn authenticate_ws_turn(
             Ok(res) if res.allowed => {}
             Ok(res) => {
                 return Err((
+                    429,
+                    "rate_limit_error",
                     "api_key_rate_limit",
                     format!("API key rate limit exceeded ({}/min)", res.limit),
                 ));
@@ -4608,6 +5534,8 @@ async fn authenticate_ws_turn(
             Err(e) => {
                 warn!(error = %e, "AuthStore RPM check error on Responses WebSocket turn");
                 return Err((
+                    503,
+                    "api_error",
                     "rate_limiter_unavailable",
                     "Rate limiter unavailable".to_owned(),
                 ));
@@ -4664,6 +5592,7 @@ async fn handle_responses_websocket(
     let path = parts.uri.path().to_owned();
     let platforms = to_enabled_target_platforms(state.dataplane_platforms);
     let rate_limiter = state.rate_limiter.clone();
+    let max_body_bytes = state.max_body_bytes;
 
     ws.on_upgrade(move |socket| async move {
         run_responses_ws_session(
@@ -4674,6 +5603,7 @@ async fn handle_responses_websocket(
             raw_token,
             rate_limiter,
             platforms,
+            max_body_bytes,
             inflight,
         )
         .await;
@@ -4691,14 +5621,16 @@ struct WsControlFramePeek<'a> {
 pub(crate) fn peek_ws_control_frame_kind(frame_bytes: &[u8]) -> Option<String> {
     let peek: WsControlFramePeek<'_> = serde_json::from_slice(frame_bytes).ok()?;
     match peek.kind.as_deref() {
-        Some(k @ ("ping" | "response.cancel" | "interrupt")) => Some(k.to_owned()),
+        Some(k @ ("ping" | "response.interrupt" | "response.cancel" | "interrupt")) => {
+            Some(k.to_owned())
+        }
         _ => None,
     }
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "WebSocket session task owns socket, dataplane, auth token, rate limiter, and inflight guard"
+    reason = "WebSocket session task owns socket, dataplane, auth token, rate limiter, limits, and inflight guard"
 )]
 async fn run_responses_ws_session(
     mut socket: WebSocket,
@@ -4708,60 +5640,71 @@ async fn run_responses_ws_session(
     raw_token: String,
     rate_limiter: Option<GatewayRateLimiter>,
     enabled_platforms: EnabledTargetPlatforms,
+    max_body_bytes: usize,
     _inflight: InflightGuard,
 ) {
     let client_ip = extract_client_ip(&headers);
     let device_id = extract_device_id(&headers, None);
     let mut turn_counter: u64 = 0;
-    while let Some(Ok(msg)) = socket.recv().await {
-        let frame_bytes: Vec<u8> = match msg {
-            WsMessage::Text(utf8) => utf8.as_bytes().to_vec(),
-            WsMessage::Binary(bin) => bin.to_vec(),
-            WsMessage::Ping(p) => {
-                let _ = socket.send(WsMessage::Pong(p)).await;
-                continue;
+    let mut pending_queue: VecDeque<Vec<u8>> = VecDeque::new();
+    let mut queued_bytes: usize = 0;
+    let mut replay =
+        WsConnectionReplay::new(RESPONSES_WS_REPLAY_MAX_ITEMS, RESPONSES_WS_REPLAY_MAX_BYTES);
+    let mut connection_session_id: Option<String> = None;
+
+    loop {
+        while pending_queue.is_empty() {
+            let msg = socket.recv().await;
+            match handle_ws_incoming_message(
+                &mut socket,
+                &dp,
+                msg,
+                &mut pending_queue,
+                &mut queued_bytes,
+                max_body_bytes,
+                false,
+                None,
+            )
+            .await
+            {
+                WsIngressAction::Continue | WsIngressAction::InterruptActive => {}
+                WsIngressAction::Closed => return,
             }
-            WsMessage::Pong(_) => continue,
-            WsMessage::Close(_) => {
-                // Tungstenite queued the reply while reading Close. Dropping the
-                // socket here without driving the sink makes peers observe 1006.
-                let _ =
-                    tokio::time::timeout(std::time::Duration::from_secs(1), socket.flush()).await;
-                break;
+        }
+
+        let Some(frame_bytes) = pending_queue.pop_front() else {
+            continue;
+        };
+        queued_bytes = queued_bytes.saturating_sub(frame_bytes.len());
+
+        let mut body_map = match decode_ws_response_create_frame(&frame_bytes) {
+            Ok(m) => m,
+            Err(err_val) => {
+                if socket
+                    .send(WsMessage::Text(err_val.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
             }
         };
-
-        if frame_bytes.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-
-        // Lightweight zero-DOM peek for control frames (`ping`, `response.cancel`, `interrupt`)
-        // so normal turn payloads are parsed only once by `OpenAiResponsesWireParser`.
-        if let Some(kind) = peek_ws_control_frame_kind(&frame_bytes) {
-            if kind == "ping" {
-                let _ = socket
-                    .send(WsMessage::Text(r#"{"type":"pong"}"#.into()))
-                    .await;
-                continue;
-            }
-            if kind == "response.cancel" || kind == "interrupt" {
-                let ack = json!({
-                    "type": "response.cancelled",
-                    "sequence_number": 0,
-                })
-                .to_string();
-                let _ = socket.send(WsMessage::Text(ack.into())).await;
-                continue;
-            }
-        }
 
         turn_counter += 1;
         let routing_snap = dp.fleet_store.routing();
         if !is_responses_websocket_enabled(&routing_snap.raw) {
-            let fail_frame =
-                ws_response_failed_frame("websocket_disabled", "Responses WebSocket is disabled");
+            let err_frame = ws_error_frame(
+                403,
+                "permission_error",
+                "websocket_disabled",
+                "Responses WebSocket is disabled",
+                None,
+                None,
+                None,
+            );
             if socket
-                .send(WsMessage::Text(fail_frame.into()))
+                .send(WsMessage::Text(err_frame.into()))
                 .await
                 .is_err()
             {
@@ -4772,10 +5715,10 @@ async fn run_responses_ws_session(
 
         let live_key = match authenticate_ws_turn(&dp, rate_limiter.as_ref(), &raw_token).await {
             Ok(rec) => rec,
-            Err((code, msg)) => {
-                let fail_frame = ws_response_failed_frame(code, msg);
+            Err((status, err_type, code, msg)) => {
+                let err_frame = ws_error_frame(status, err_type, code, msg, None, None, None);
                 if socket
-                    .send(WsMessage::Text(fail_frame.into()))
+                    .send(WsMessage::Text(err_frame.into()))
                     .await
                     .is_err()
                 {
@@ -4785,45 +5728,87 @@ async fn run_responses_ws_session(
             }
         };
 
-        let parsed_res = OpenAiResponsesWireParser.parse(&frame_bytes, &headers);
-        let mut parsed = match parsed_res {
-            Ok(p) => p,
+        let is_warmup = is_ws_protocol_warmup(&body_map);
+        if is_warmup && codex_upstream_transport_is_http(&routing_snap.raw) {
+            let err_frame = ws_error_frame(
+                400,
+                "invalid_request_error",
+                "unsupported_prewarm",
+                "generate=false warmup requires upstream WebSocket",
+                None,
+                None,
+                None,
+            );
+            if socket
+                .send(WsMessage::Text(err_frame.into()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            continue;
+        }
+
+        let mut ws_chain_session_id = match replay.apply_to_turn(&mut body_map, is_warmup) {
+            Ok(sid) => sid,
+            Err(err_val) => {
+                if socket
+                    .send(WsMessage::Text(err_val.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                continue;
+            }
+        };
+
+        let mut turn_headers = headers.clone();
+        turn_headers.remove("x-request-id");
+        turn_headers.remove("x-client-request-id");
+        let body_sid = ws_frame_body_session_id(&body_map);
+        let upgrade_sid = ws_upgrade_header_session_id(&turn_headers);
+        if let (Some(bsid), Some(usid)) = (body_sid.as_deref(), upgrade_sid.as_deref()) {
+            if bsid != usid {
+                for &hdr_name in WS_UPGRADE_SCOPED_SESSION_HEADERS {
+                    turn_headers.remove(hdr_name);
+                }
+            }
+        }
+        if ws_chain_session_id.is_none() && body_sid.is_none() && upgrade_sid.is_none() {
+            let sid = connection_session_id
+                .get_or_insert_with(|| resolve_request_id(&http::HeaderMap::new()).to_string())
+                .clone();
+            ws_chain_session_id = Some(sid);
+        }
+        if let Some(ref chain_sid) = ws_chain_session_id {
+            if body_sid.is_none() && upgrade_sid.is_none() {
+                if let Ok(hv) = HeaderValue::from_str(chain_sid) {
+                    turn_headers.insert(header::HeaderName::from_static("x-session-id"), hv);
+                }
+            }
+        }
+
+        let turn_input_snapshot = body_map
+            .get("input")
+            .cloned()
+            .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+        let turn_session_fields = ws_frame_body_session_fields(&body_map);
+        let turn_request_defaults = ws_extract_request_defaults(&body_map);
+        let normalized_bytes = match serde_json::to_vec(&serde_json::Value::Object(body_map)) {
+            Ok(b) => b,
             Err(e) => {
-                let fail_frame = json!({
-                    "type": "response.failed",
-                    "sequence_number": 0,
-                    "response": {
-                        "object": "response",
-                        "status": "failed",
-                        "error": {
-                            "code": "invalid_request",
-                            "message": e.to_string(),
-                        }
-                    }
-                })
-                .to_string();
-                if socket
-                    .send(WsMessage::Text(fail_frame.into()))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                continue;
-            }
-        };
-
-        // Handle `"generate": false` warmup frame (#22 Rule 6): synthesize bare JSON warmup events
-        // and store warmup directives/items in `PreviousResponseStore` for Turn 2 continuation!
-        if parsed.passthrough.extra_fields.get("generate") == Some(&serde_json::Value::Bool(false))
-        {
-            if codex_upstream_transport_is_http(&routing_snap.raw) {
-                let fail_frame = ws_response_failed_frame(
-                    "unsupported_prewarm",
-                    "generate=false warmup requires upstream WebSocket",
+                let err_frame = ws_error_frame(
+                    400,
+                    "invalid_request_error",
+                    "invalid_request",
+                    e.to_string(),
+                    None,
+                    None,
+                    None,
                 );
                 if socket
-                    .send(WsMessage::Text(fail_frame.into()))
+                    .send(WsMessage::Text(err_frame.into()))
                     .await
                     .is_err()
                 {
@@ -4831,6 +5816,35 @@ async fn run_responses_ws_session(
                 }
                 continue;
             }
+        };
+
+        // Handle `"generate": false` warmup frame (`store !== true`): synthesize bare JSON warmup
+        // events and store warmup directives/items in both `PreviousResponseStore` and connection
+        // `WsConnectionReplay` for Turn 2 continuation.
+        if is_warmup {
+            let mut parsed = match OpenAiResponsesWireParser.parse(&normalized_bytes, &turn_headers)
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    let err_frame = ws_error_frame(
+                        400,
+                        "invalid_request_error",
+                        "invalid_request",
+                        e.to_string(),
+                        None,
+                        None,
+                        None,
+                    );
+                    if socket
+                        .send(WsMessage::Text(err_frame.into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+            };
             dp.failover
                 .previous_responses()
                 .expand_and_finalize(&mut parsed);
@@ -4843,7 +5857,7 @@ async fn run_responses_ws_session(
             let custom_names = parsed.effective_custom_tool_names();
             let namespaced_tools = parsed.effective_namespaced_tools();
             dp.failover.previous_responses().record_turn(
-                warmup_id,
+                warmup_id.clone(),
                 parsed.directives,
                 parsed.items,
                 parsed.tools,
@@ -4851,6 +5865,14 @@ async fn run_responses_ws_session(
                 custom_names,
                 namespaced_tools,
                 None,
+            );
+            replay.remember(
+                warmup_id,
+                turn_input_snapshot,
+                Vec::new(),
+                turn_session_fields,
+                turn_request_defaults,
+                ws_chain_session_id,
             );
             let mut send_failed = false;
             for frame in frames {
@@ -4877,21 +5899,17 @@ async fn run_responses_ws_session(
         {
             Ok(p) => p,
             Err(e) => {
-                let fail_frame = json!({
-                    "type": "response.failed",
-                    "sequence_number": 0,
-                    "response": {
-                        "object": "response",
-                        "status": "failed",
-                        "error": {
-                            "code": "rate_limit_exceeded",
-                            "message": e.to_string(),
-                        }
-                    }
-                })
-                .to_string();
+                let err_frame = ws_error_frame(
+                    429,
+                    "rate_limit_error",
+                    "rate_limit_exceeded",
+                    e.to_string(),
+                    None,
+                    None,
+                    None,
+                );
                 if socket
-                    .send(WsMessage::Text(fail_frame.into()))
+                    .send(WsMessage::Text(err_frame.into()))
                     .await
                     .is_err()
                 {
@@ -4911,74 +5929,92 @@ async fn run_responses_ws_session(
             endpoint_kind: InboundEndpointKind::OpenAiResponsesWs,
             method: "WS".to_owned(),
             path: path.clone(),
-            headers: headers.clone(),
-            raw_body: Bytes::from(frame_bytes),
+            headers: turn_headers,
+            raw_body: Bytes::from(normalized_bytes),
             api_key: live_key,
             client_ip: client_ip.clone(),
             device_id: device_id.clone(),
             enabled_platforms,
         };
 
-        match dp.failover.execute_unified(u_ctx).await {
+        let mut exec_fut = Box::pin(dp.failover.execute_unified(u_ctx));
+        let mut client_closed = false;
+        let mut turn_cancelled = false;
+        let exec_outcome = loop {
+            tokio::select! {
+                biased;
+                maybe_in = socket.recv() => {
+                    match handle_ws_incoming_message(
+                        &mut socket,
+                        &dp,
+                        maybe_in,
+                        &mut pending_queue,
+                        &mut queued_bytes,
+                        max_body_bytes,
+                        true,
+                        None,
+                    ).await {
+                        WsIngressAction::Continue => {}
+                        WsIngressAction::InterruptActive => {
+                            turn_cancelled = true;
+                            break None;
+                        }
+                        WsIngressAction::Closed => {
+                            client_closed = true;
+                            break None;
+                        }
+                    }
+                }
+                res = &mut exec_fut => {
+                    break Some(res);
+                }
+            }
+        };
+        drop(exec_fut);
+        if client_closed {
+            drop(conc_permit);
+            break;
+        }
+        if turn_cancelled {
+            drop(conc_permit);
+            continue;
+        }
+        let Some(exec_res) = exec_outcome else {
+            drop(conc_permit);
+            continue;
+        };
+
+        match exec_res {
             Ok(UnifiedExecutionOutcome::Stream(mut stream_resp)) => {
                 let turn_cancel = gateway_upstream::CancelToken::new();
                 let mut line_buf = Vec::new();
-                let mut client_closed = false;
-                let mut turn_cancelled = false;
+                let mut observer = WsTurnObserver::default();
+                let mut stream_closed = false;
+                let mut stream_cancelled = false;
                 loop {
                     tokio::select! {
                         biased;
                         maybe_in = socket.recv() => {
-                            match maybe_in {
-                                Some(Ok(WsMessage::Text(utf8))) => {
-                                    match peek_ws_control_frame_kind(utf8.as_bytes()).as_deref() {
-                                        Some("ping") => {
-                                            if socket
-                                                .send(WsMessage::Text(r#"{"type":"pong"}"#.into()))
-                                                .await
-                                                .is_err()
-                                            {
-                                                turn_cancel.cancel();
-                                                client_closed = true;
-                                                break;
-                                            }
-                                        }
-                                        Some("response.cancel" | "interrupt") => {
-                                            turn_cancel.cancel();
-                                            turn_cancelled = true;
-                                            let ack = json!({
-                                                "type": "response.cancelled",
-                                                "sequence_number": 0,
-                                            })
-                                            .to_string();
-                                            if socket
-                                                .send(WsMessage::Text(ack.into()))
-                                                .await
-                                                .is_err()
-                                            {
-                                                client_closed = true;
-                                            }
-                                            break;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                Some(Ok(WsMessage::Ping(p))) => {
-                                    if socket.send(WsMessage::Pong(p)).await.is_err() {
-                                        turn_cancel.cancel();
-                                        client_closed = true;
-                                        break;
-                                    }
-                                }
-                                Some(Ok(WsMessage::Pong(_))) | Some(Ok(WsMessage::Binary(_))) => {}
-                                Some(Ok(WsMessage::Close(_))) | Some(Err(_)) | None => {
+                            let active_id = observer.response_id.clone();
+                            match handle_ws_incoming_message(
+                                &mut socket,
+                                &dp,
+                                maybe_in,
+                                &mut pending_queue,
+                                &mut queued_bytes,
+                                max_body_bytes,
+                                observer.terminal != Some("completed"),
+                                active_id.as_deref(),
+                            ).await {
+                                WsIngressAction::Continue => {}
+                                WsIngressAction::InterruptActive => {
                                     turn_cancel.cancel();
-                                    client_closed = true;
-                                    let _ = tokio::time::timeout(
-                                        std::time::Duration::from_secs(1),
-                                        socket.flush(),
-                                    )
-                                    .await;
+                                    stream_cancelled = true;
+                                    break;
+                                }
+                                WsIngressAction::Closed => {
+                                    turn_cancel.cancel();
+                                    stream_closed = true;
                                     break;
                                 }
                             }
@@ -4992,18 +6028,20 @@ async fn run_responses_ws_session(
                                 let line_bytes: Vec<u8> = line_buf.drain(..=nl).collect();
                                 let line = String::from_utf8_lossy(&line_bytes);
                                 let trimmed = line.trim();
-                                if !trimmed.is_empty()
-                                    && socket
+                                if !trimmed.is_empty() {
+                                    observer.observe_frame_str(trimmed);
+                                    if socket
                                         .send(WsMessage::Text(trimmed.to_owned().into()))
                                         .await
                                         .is_err()
-                                {
-                                    turn_cancel.cancel();
-                                    client_closed = true;
-                                    break;
+                                    {
+                                        turn_cancel.cancel();
+                                        stream_closed = true;
+                                        break;
+                                    }
                                 }
                             }
-                            if client_closed {
+                            if stream_closed {
                                 break;
                             }
                         }
@@ -5012,37 +6050,39 @@ async fn run_responses_ws_session(
                 // Drop `stream_resp` before any further await so `body_rx` closes immediately,
                 // waking `tx.closed()` in `unified.rs` to cancel the upstream WS/HTTP turn.
                 drop(stream_resp);
-                if !client_closed && !turn_cancelled && !line_buf.is_empty() {
+                if !stream_closed && !stream_cancelled && !line_buf.is_empty() {
                     let rem = String::from_utf8_lossy(&line_buf);
                     let trimmed = rem.trim();
                     if !trimmed.is_empty() {
+                        observer.observe_frame_str(trimmed);
                         let _ = socket
                             .send(WsMessage::Text(trimmed.to_owned().into()))
                             .await;
                     }
                 }
                 drop(conc_permit);
-                if client_closed {
+                if stream_closed {
                     break;
+                }
+                if !stream_cancelled && observer.should_remember() {
+                    if let Some(resp_id) = observer.response_id.clone() {
+                        replay.remember(
+                            resp_id,
+                            turn_input_snapshot,
+                            observer.resolved_output(),
+                            turn_session_fields,
+                            turn_request_defaults,
+                            ws_chain_session_id,
+                        );
+                    }
                 }
             }
             Ok(UnifiedExecutionOutcome::Immediate(rendered)) => {
                 drop(conc_permit);
-                let body_str = String::from_utf8_lossy(&rendered.body);
-                let err_val: serde_json::Value = serde_json::from_str(&body_str)
-                    .unwrap_or_else(|_| json!({ "message": body_str }));
-                let fail_frame = json!({
-                    "type": "response.failed",
-                    "sequence_number": 0,
-                    "response": {
-                        "object": "response",
-                        "status": "failed",
-                        "error": err_val.get("error").cloned().unwrap_or(err_val),
-                    }
-                })
-                .to_string();
+                let err_frame =
+                    ws_http_error_to_frame(rendered.status.as_u16(), &rendered.body).to_string();
                 if socket
-                    .send(WsMessage::Text(fail_frame.into()))
+                    .send(WsMessage::Text(err_frame.into()))
                     .await
                     .is_err()
                 {
@@ -5065,37 +6105,54 @@ async fn run_responses_ws_session(
                     &sched_err,
                     scheduler_proto::ScheduleError::PoolQueueFull { .. }
                 );
-                let code_str = if is_model_unsupported {
-                    "model_not_found"
+                let (status, err_type, code_str) = if is_model_unsupported {
+                    (404u16, "invalid_request_error", "model_not_found")
                 } else if is_queue_full {
-                    "pool_capacity_exhausted"
+                    (429u16, "overloaded_error", "pool_capacity_exhausted")
                 } else {
-                    sched_err.code().as_str()
+                    let st = sched_err.http_status_code();
+                    let ty = match st {
+                        429 => "rate_limit_error",
+                        403 => "permission_error",
+                        400 | 422 => "invalid_request_error",
+                        _ => "api_error",
+                    };
+                    (st, ty, sched_err.code().as_str())
                 };
-                let mut err_obj = json!({
-                    "code": code_str,
-                    "message": sched_err.to_string(),
-                });
-                if let Some(sec) = sched_err
+                let details = sched_err
                     .retry_after_sec()
                     .or_else(|| is_queue_full.then_some(1))
-                {
-                    if let Some(obj) = err_obj.as_object_mut() {
-                        obj.insert("retry_after_sec".to_owned(), json!(sec));
-                    }
-                }
-                let fail_frame = json!({
-                    "type": "response.failed",
-                    "sequence_number": 0,
-                    "response": {
-                        "object": "response",
-                        "status": "failed",
-                        "error": err_obj,
-                    }
-                })
-                .to_string();
+                    .map(|sec| json!({ "retry_after_sec": sec }));
+                let err_frame = ws_error_frame(
+                    status,
+                    err_type,
+                    code_str,
+                    sched_err.to_string(),
+                    None,
+                    details,
+                    None,
+                );
                 if socket
-                    .send(WsMessage::Text(fail_frame.into()))
+                    .send(WsMessage::Text(err_frame.into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(GatewayError::Proto(proto_err)) => {
+                drop(conc_permit);
+                let err_frame = ws_error_frame(
+                    400,
+                    "invalid_request_error",
+                    "invalid_request",
+                    proto_err.to_string(),
+                    None,
+                    None,
+                    None,
+                );
+                if socket
+                    .send(WsMessage::Text(err_frame.into()))
                     .await
                     .is_err()
                 {
@@ -5104,21 +6161,17 @@ async fn run_responses_ws_session(
             }
             Ok(UnifiedExecutionOutcome::FallbackToNode) | Err(_) => {
                 drop(conc_permit);
-                let fail_frame = json!({
-                    "type": "response.failed",
-                    "sequence_number": 0,
-                    "response": {
-                        "object": "response",
-                        "status": "failed",
-                        "error": {
-                            "code": "upstream_unavailable",
-                            "message": "Responses WebSocket upstream unavailable",
-                        }
-                    }
-                })
-                .to_string();
+                let err_frame = ws_error_frame(
+                    502,
+                    "api_error",
+                    "upstream_unavailable",
+                    "Responses WebSocket upstream unavailable",
+                    None,
+                    None,
+                    None,
+                );
                 if socket
-                    .send(WsMessage::Text(fail_frame.into()))
+                    .send(WsMessage::Text(err_frame.into()))
                     .await
                     .is_err()
                 {
@@ -5128,7 +6181,6 @@ async fn run_responses_ws_session(
         }
     }
 }
-
 fn wrap_streaming_body<B>(body: B, inflight: InflightGuard) -> Body
 where
     B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
@@ -5956,5 +7008,189 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn ws_control_frame_peek_also_detects_response_interrupt() {
+        assert_eq!(
+            peek_ws_control_frame_kind(
+                br#"{"type":"response.interrupt","previous_response_id":"resp_1","mode":"immediate"}"#
+            )
+            .as_deref(),
+            Some("response.interrupt")
+        );
+        let ack = response_interrupt_accepted_frame(
+            br#"{"type":"response.interrupt","previous_response_id":"resp_1","mode":"immediate"}"#,
+        );
+        assert_eq!(ack["type"], "response.interrupt.accepted");
+        assert_eq!(ack["previous_response_id"], "resp_1");
+        assert_eq!(ack["mode"], "immediate");
+        assert!(ack.get("response_id").is_none());
+
+        let ack2 = response_interrupt_accepted_frame(
+            br#"{"type":"response.cancel","response_id":"resp_2"}"#,
+        );
+        assert_eq!(ack2["type"], "response.interrupt.accepted");
+        assert_eq!(ack2["response_id"], "resp_2");
+        assert!(ack2.get("previous_response_id").is_none());
+    }
+
+    #[test]
+    fn ws_decode_response_create_enforces_type_stream_and_error_frame_contract() {
+        let bad_json = decode_ws_response_create_frame(b"{not-json").unwrap_err();
+        assert_eq!(bad_json["type"], "error");
+        assert_eq!(bad_json["status"], 400);
+        assert_eq!(bad_json["error"]["code"], "invalid_json");
+
+        let non_obj = decode_ws_response_create_frame(b"[1,2,3]").unwrap_err();
+        assert_eq!(non_obj["type"], "error");
+        assert_eq!(non_obj["status"], 400);
+        assert_eq!(non_obj["error"]["code"], "invalid_value");
+        assert_eq!(non_obj["error"]["param"], "type");
+
+        let wrong_type =
+            decode_ws_response_create_frame(br#"{"type":"response.other","model":"gpt-5.4"}"#)
+                .unwrap_err();
+        assert_eq!(wrong_type["type"], "error");
+        assert_eq!(wrong_type["status"], 400);
+        assert_eq!(wrong_type["error"]["code"], "invalid_value");
+        assert_eq!(wrong_type["error"]["param"], "type");
+
+        let missing_type =
+            decode_ws_response_create_frame(br#"{"model":"gpt-5.4","input":"hi"}"#).unwrap_err();
+        assert_eq!(missing_type["type"], "error");
+        assert_eq!(missing_type["error"]["code"], "invalid_value");
+
+        let stream_false_flat = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","stream":false,"input":"hi"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(stream_false_flat["type"], "error");
+        assert_eq!(stream_false_flat["status"], 400);
+        assert_eq!(stream_false_flat["error"]["code"], "websocket_stream_false");
+        assert_eq!(stream_false_flat["error"]["param"], "stream");
+
+        let stream_false_nested = decode_ws_response_create_frame(
+            br#"{"type":"response.create","response":{"model":"gpt-5.4","stream":false,"input":"hi"}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(stream_false_nested["type"], "error");
+        assert_eq!(stream_false_nested["status"], 400);
+        assert_eq!(
+            stream_false_nested["error"]["code"],
+            "websocket_stream_false"
+        );
+        assert_eq!(stream_false_nested["error"]["param"], "stream");
+
+        let ok = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","input":"hello"}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.get("stream"), Some(&serde_json::Value::Bool(true)));
+        assert!(ok.get("type").is_none());
+    }
+
+    #[test]
+    fn ws_protocol_warmup_checks_generate_false_and_store_not_true() {
+        let warmup_default = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","generate":false,"input":"hi"}"#,
+        )
+        .unwrap();
+        assert!(is_ws_protocol_warmup(&warmup_default));
+
+        let warmup_store_false = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","generate":false,"store":false,"input":"hi"}"#,
+        )
+        .unwrap();
+        assert!(is_ws_protocol_warmup(&warmup_store_false));
+
+        let not_warmup_store_true = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","generate":false,"store":true,"input":"hi"}"#,
+        )
+        .unwrap();
+        assert!(!is_ws_protocol_warmup(&not_warmup_store_true));
+
+        let normal = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","input":"hi"}"#,
+        )
+        .unwrap();
+        assert!(!is_ws_protocol_warmup(&normal));
+    }
+
+    #[test]
+    fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
+        let mut replay = WsConnectionReplay::new(2, 1024 * 1024);
+        let mut defaults = serde_json::Map::new();
+        defaults.insert("instructions".to_owned(), json!("Rule 1"));
+        let mut sf = serde_json::Map::new();
+        sf.insert("session_id".to_owned(), json!("sess_conn_1"));
+
+        replay.remember(
+            "resp_1",
+            json!("Hello"),
+            vec![json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Hi!"}]})],
+            Some(sf),
+            Some(defaults),
+            Some("chain_1".to_owned()),
+        );
+
+        // 1. Implicit multi-turn WITHOUT `previous_response_id` auto-chains Turn 1 + output + defaults
+        let mut turn2_implicit = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","input":"Follow up"}"#,
+        )
+        .unwrap();
+        let chain_sid = replay.apply_to_turn(&mut turn2_implicit, false).unwrap();
+        assert_eq!(chain_sid.as_deref(), Some("chain_1"));
+        assert_eq!(turn2_implicit["instructions"], "Rule 1");
+        assert_eq!(turn2_implicit["session_id"], "sess_conn_1");
+        let items = turn2_implicit["input"].as_array().unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["content"], "Hello");
+        assert_eq!(items[1]["role"], "assistant");
+        assert_eq!(items[2]["content"], "Follow up");
+
+        // 2. Full-history resend WITHOUT `previous_response_id` is NOT duplicated
+        let mut full_resend = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":"Hello"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Hi!"}]},{"type":"message","role":"user","content":"Next"}]}"#,
+        )
+        .unwrap();
+        replay.apply_to_turn(&mut full_resend, false).unwrap();
+        assert_eq!(full_resend["input"].as_array().unwrap().len(), 3);
+
+        // 3. Explicit unknown `previous_response_id` returns 400 `previous_response_not_found`
+        let mut bad_prev = decode_ws_response_create_frame(
+            br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_other_conn","input":"x"}"#,
+        )
+        .unwrap();
+        let err = replay.apply_to_turn(&mut bad_prev, false).unwrap_err();
+        assert_eq!(err["type"], "error");
+        assert_eq!(err["status"], 400);
+        assert_eq!(err["error"]["code"], "previous_response_not_found");
+
+        // 4. FIFO eviction when exceeding max_items (2)
+        replay.remember("resp_2", json!("Two"), vec![], None, None, None);
+        replay.remember("resp_3", json!("Three"), vec![], None, None, None);
+        assert!(replay.resolve_explicit("resp_1").is_err());
+        assert!(replay.resolve_explicit("resp_2").is_ok());
+        assert!(replay.resolve_explicit("resp_3").is_ok());
+    }
+
+    #[test]
+    fn ws_http_error_to_frame_formats_node_error_envelope() {
+        let frame = ws_http_error_to_frame(
+            429,
+            br#"{"error":{"type":"rate_limit_error","code":"quota_exhausted","message":"over quota","param":"key","details":{"retry_after_sec":5}}}"#,
+        );
+        assert_eq!(frame["type"], "error");
+        assert_eq!(frame["status"], 429);
+        assert_eq!(frame["error"]["type"], "rate_limit_error");
+        assert_eq!(frame["error"]["code"], "quota_exhausted");
+        assert_eq!(frame["error"]["param"], "key");
+        assert_eq!(frame["error"]["details"]["retry_after_sec"], 5);
+
+        let fallback = ws_http_error_to_frame(502, b"plain upstream error");
+        assert_eq!(fallback["type"], "error");
+        assert_eq!(fallback["status"], 502);
+        assert_eq!(fallback["error"]["code"], "upstream_error");
     }
 }
