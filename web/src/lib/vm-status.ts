@@ -3,6 +3,10 @@ import type { Vm } from '@/types/panel-vm'
 import type { StatusTone } from '@/types/status'
 import { pct } from '@/lib/format'
 import { geminiAccountStatus } from '@/lib/gemini-account-status'
+import {
+  verdictPrimaryView,
+  type VerdictPrimaryView,
+} from '@/lib/health-verdict'
 import { isCodexVm } from '@/lib/vm-kind'
 
 export const MAIN_POOL_LABELS: Readonly<Record<MainPoolKind, string>> = {
@@ -30,16 +34,18 @@ export function mainPoolOf(vm: Vm): MainPoolKind {
 }
 
 export const RESTRICT_REASON_LABELS: Readonly<Record<string, string>> = {
-  seats_full: '席位已满',
+  seats_full: '会话占位已满',
+  concurrency_full: '同时请求数已满',
   rate_limited_429: '429 限流',
   quota_gate_reached: '额度触线',
-  new_sessions_blocked: '仅续旧会话',
+  new_sessions_blocked: '只接老会话，不开新会话',
   active_hours_rest: '休息时段',
 }
 
 export const UNAVAILABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   disabled: '调度关',
   permanent_ban: '账号封禁',
+  ban_suspected: '疑似封禁(复核中)',
   auth_dead: '凭证失效',
   offline: '已离线',
   proxy_not_ready: '代理不可用',
@@ -317,13 +323,13 @@ export function vmCooldown(
   }
 }
 
-/** Claude / Gemini 席位悬浮说明。 */
+/** Claude / Gemini 会话占位悬浮说明。 */
 export function seatTitle(vm: Vm): string {
   if (vm.gemini)
     return `控制面当前在途请求 ${vm.seats_used ?? '未知'}/${vm.seats_max ?? '未知'}（单账号并发上限；不含直连分流请求）`
   const used = Number(vm.seats_used) || 0
   const queued = Number(vm.queue_depth) || 0
-  const parts = [`席位 ${used}/${Number(vm.seats_max) || 0}`]
+  const parts = [`会话占位 ${used}/${Number(vm.seats_max) || 0}`]
   const sessions = Array.isArray(vm.seat_sessions) ? vm.seat_sessions : []
   if (sessions.length) {
     const labels = sessions
@@ -352,7 +358,7 @@ export function seatTitle(vm: Vm): string {
 
 /**
  * 这台 VM 正在处理的请求数。
- * 有逐席 session 时只加总正在请求的席位（`active`，或 `inflight > 0`）。
+ * 有逐席 session 时只加总正在请求的会话占位（`active`，或 `inflight > 0`）。
  * 重启交接的 `held` 不算。`inflight` 为 0 但状态已是 active 时记 1。
  * 没有逐席明细（Codex）才回退 VM 级 `inflight`。
  * `session_active` 是空闲对话窗口，不能当成请求中。
@@ -378,7 +384,31 @@ export function vmCooldownTitle(vm: Vm): string {
   return `冷却中 ${wait}${cool.reason ? ` · ${cool.reason}` : ''}`
 }
 
+function enforcedVerdictView(vm: Vm | undefined): VerdictPrimaryView | null {
+  if (vm?.health_mode !== 'enforce' || !vm.health_verdict) return null
+  return verdictPrimaryView(vm.health_verdict)
+}
+
+function enforcedBlockedTone(vm: Vm, v: VerdictPrimaryView): StatusTone | null {
+  if (v.availability === 'unavailable') return v.tone
+  if (!vm.has_token && !vm.gemini) {
+    return { key: 'none', text: '无凭证', cls: 'none' }
+  }
+  if (vm.schedule_state === 'off' || vm.schedulable === false) {
+    return { key: 'off', text: '调度关', cls: 'off' }
+  }
+  return null
+}
+
 export function accountStatus(vm: Vm | undefined): StatusTone {
+  const v = enforcedVerdictView(vm)
+  if (v && vm) {
+    const blocked = enforcedBlockedTone(vm, v)
+    if (blocked) return { ...blocked, label: blocked.text }
+    return v.restricted
+      ? v.tone
+      : { key: 'pool', text: '可用', label: '可用', cls: 'ok' }
+  }
   if (vm?.gemini)
     return geminiAccountStatus(vm.gemini, vm.unschedulable_text).tone
   if (parkedGrantDeath(vm) || vmRevoked(vm)) return invalidCredTone(vm)
@@ -538,11 +568,19 @@ function rawRestrictedSchedule(vm: Vm | undefined): boolean {
 
 /**
  * 顶层二态（可用 / 不可用）：
- * 受限（席位满 / 429 / 额度触线 / 仅续旧会话 / 休息时段 / 冷却 / 熔断）保留在「可用」内自动沉底；
+ * 受限（会话占位已满 / 429 / 额度触线 / 只接老会话 / 休息时段 / 冷却 / 熔断）保留在「可用」内自动沉底；
  * 仅停用、无凭证、死票、不可调度归「不可用」。
  */
 export function availabilityStateOf(vm: Vm | undefined): PoolAvailabilityState {
   if (!vm) return 'unavailable'
+  const v = enforcedVerdictView(vm)
+  if (v) {
+    if (v.availability === 'unavailable') return 'unavailable'
+    if (!vm.has_token && !vm.gemini) return 'unavailable'
+    if (vm.schedule_state === 'off' || vm.schedulable === false)
+      return 'unavailable'
+    return 'available'
+  }
   if (
     vm.availability_state === 'available' ||
     vm.availability_state === 'unavailable'
@@ -568,6 +606,8 @@ export function availabilityStateOf(vm: Vm | undefined): PoolAvailabilityState {
 /** 受限标记：仅在「可用」内成立（不可用恒为 false），用于自动沉底与展示受限原因标签。 */
 export function isRestrictedSchedule(vm: Vm | undefined): boolean {
   if (!vm || availabilityStateOf(vm) === 'unavailable') return false
+  const v = enforcedVerdictView(vm)
+  if (v) return v.restricted || seatsFullTone(vm) != null
   if (vm.gemini) {
     return (
       vm.restricted === true ||
@@ -599,6 +639,11 @@ export const isVmRestricted = isRestrictedSchedule
 
 export function restrictionBadgeText(vm: Vm | undefined): string | null {
   if (!vm || !isRestrictedSchedule(vm)) return null
+  const v = enforcedVerdictView(vm)
+  if (v) {
+    if (v.badgeText) return v.badgeText
+    return seatsFullTone(vm)?.text ?? null
+  }
   if (vm.restriction_text?.trim()) return vm.restriction_text.trim()
   if (vm.gemini) {
     const g = geminiAccountStatus(vm.gemini, vm.unschedulable_text)
@@ -689,7 +734,7 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     const reason = String(
       vm.restriction_reason || vm.availability?.reason || reasons[0] || ''
     )
-    // 只拦新会话（每日新会话上限 / 席位满 / 对话窗口满 / 临近闸线）：已入座会话照常在跑。
+    // 只拦新会话（每日新会话上限 / 会话占位已满 / 窗口已满 / 临近闸线）：已入座会话照常在跑。
     if (
       vm.restriction_scope === 'new_session' ||
       reasons.includes('new_sessions_blocked')
@@ -705,7 +750,9 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         key: /draining|new_sessions_blocked/.test(reason) ? 'drain' : 'seats',
         text: restrictionLabel(
           vm,
-          reasons.includes('new_sessions_blocked') ? '仅续旧会话' : '席位满'
+          reasons.includes('new_sessions_blocked')
+            ? '只接老会话，不开新会话'
+            : '会话占位已满'
         ),
         cls: 'caution',
       }
@@ -758,7 +805,14 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
     ) {
       return {
         key: 'seats',
-        text: restrictionLabel(vm, '席位已满'),
+        text: restrictionLabel(vm, isCodexVm(vm) ? '窗口已满' : '会话占位已满'),
+        cls: 'caution',
+      }
+    }
+    if (reasons.includes('concurrency_full')) {
+      return {
+        key: 'concurrency',
+        text: restrictionLabel(vm, '同时请求数已满'),
         cls: 'caution',
       }
     }
@@ -774,20 +828,28 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
   return null
 }
 
-/** 席位全占：新设备会排队，但这台 VM 照常在调度，不是受限。 */
+/** 会话占位全占：新设备会排队，但这台 VM 照常在调度，不是受限。 */
 function seatsFullTone(vm: Vm | undefined): StatusTone | null {
   if (!vm || vm.seats_max == null) return null
   const max = Number(vm.seats_max) || 0
   if (max <= 0 || (Number(vm.seats_used) || 0) < max) return null
-  return { key: 'seats', text: '席位满', cls: 'caution' }
+  return { key: 'seats', text: '会话占位已满', cls: 'caution' }
 }
 
 /**
  * 状态优先级：吊销/废票 → 不可调度 → 受限（额度 / 门禁 → 熔断 → 冷却 →
- * 临近闸线 → 席位满，后端 `resolveSlotState` 已排好）→ 调度关 → 其余。
+ * 临近闸线 → 会话占位已满，后端 `resolveSlotState` 已排好）→ 调度关 → 其余。
  * 受限、不可调度与调度关互斥（后端先判调度关）。
  */
 export function poolStatus(vm: Vm | undefined): StatusTone {
+  const v = enforcedVerdictView(vm)
+  if (v && vm) {
+    const blocked = enforcedBlockedTone(vm, v)
+    if (blocked) return blocked
+    return v.restricted
+      ? v.tone
+      : seatsFullTone(vm) || { key: 'pool', text: '在池', cls: 'ok' }
+  }
   if (vm?.gemini)
     return geminiAccountStatus(vm.gemini, vm.unschedulable_text).tone
   // 吊销 / 废票先判：它可能同时带着 off / quota 的 availability.key，照 key
@@ -894,7 +956,7 @@ export function vmRunning(vm: Vm | undefined): boolean {
   )
 }
 
-/** Same mapping as codex-proxy-rs `plan_type_display`; unknown raw values pass through. */
+/** Distinguish individual Pro plans as in the Codex CLI; preserve unknown ids. */
 export function openaiPlanLabel(planType: unknown): string {
   const raw = String(planType || '').trim()
   switch (raw.toLowerCase()) {
@@ -908,9 +970,12 @@ export function openaiPlanLabel(planType: unknown): string {
       return 'Go'
     case 'plus':
       return 'Plus'
-    case 'pro':
     case 'prolite':
-      return 'Pro'
+      return 'Pro 100'
+    case 'pro':
+      return 'Pro 200'
+    case 'promax':
+      return 'Pro 500'
     case 'team':
     case 'self_serve_business_prolite':
     case 'self_serve_business_usage_based':

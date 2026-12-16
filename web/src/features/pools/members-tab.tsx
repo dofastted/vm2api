@@ -4,6 +4,7 @@ import type { ApiEndpoint } from '@/types/panel-api-endpoints'
 import type {
   MemberRole,
   PoolNodeType,
+  PromptMaskMode,
   SchedulerPool,
   SchedulerPoolMember,
   SchedulerPoolMemberInput,
@@ -28,7 +29,7 @@ import {
   slotDisplayTitle,
   slotRawEmail,
 } from '@/lib/vm-kind'
-import { restrictReasonLabel } from '@/lib/vm-status'
+import { restrictReasonLabel, unavailableReasonLabel } from '@/lib/vm-status'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -62,10 +63,11 @@ import {
   analyzeMemberConflicts,
   NODE_TYPE_LABELS,
   nodeKeyOf,
+  normalizePromptMaskOverride,
 } from './pool-rules'
 import { SCHEDULER_POOLS_KEY, schedulerPoolDetailKey } from './queries'
 
-type CandidateNode = {
+export type CandidateNode = {
   node_type: PoolNodeType
   node_id: string
   node_key: string
@@ -117,7 +119,7 @@ export function isPoolMemberUnavailable(
   return !healthy
 }
 
-function buildCandidates(
+export function buildCandidates(
   vms: Vm[],
   geminiEnvs: GeminiEnvironment[],
   endpoints: ApiEndpoint[]
@@ -241,6 +243,7 @@ function toMemberInputs(
     member_role: m.member_role === 'standby' ? 'standby' : 'active',
     weight_tier_override: m.weight_tier_override ?? null,
     sub_weight_override: m.sub_weight_override ?? null,
+    prompt_mask_override: normalizePromptMaskOverride(m.prompt_mask_override),
     member_order: Number.isFinite(m.member_order) ? m.member_order : index,
   }))
 }
@@ -633,9 +636,30 @@ export function PoolMembersTab({
                           {isUnavailable ? (
                             <Badge
                               variant='destructive'
-                              className='text-[10px]'
+                              className='max-w-[260px] truncate text-[10px]'
+                              title={
+                                row.member.unavailable_reasons
+                                  ?.map(unavailableReasonLabel)
+                                  .join(' / ') ||
+                                row.member.unschedulable_reason ||
+                                row.cooldownReason ||
+                                undefined
+                              }
                             >
-                              不可用
+                              {(() => {
+                                const detail =
+                                  row.member.unschedulable_reason ||
+                                  (row.member.unavailable_reasons?.[0]
+                                    ? unavailableReasonLabel(
+                                        row.member.unavailable_reasons[0]
+                                      )
+                                    : '') ||
+                                  row.cooldownReason ||
+                                  ''
+                                return detail && detail !== '不可用'
+                                  ? `不可用 · ${detail}`
+                                  : '不可用'
+                              })()}
                             </Badge>
                           ) : null}
                           {row.conflict.level === 'warning' ? (
@@ -721,6 +745,32 @@ export function PoolMembersTab({
                             className='h-8 w-20 font-mono text-xs tabular-nums'
                           />
                         </div>
+
+                        <Select
+                          value={
+                            normalizePromptMaskOverride(
+                              row.member.prompt_mask_override
+                            ) ?? 'inherit'
+                          }
+                          onValueChange={(v) =>
+                            updateMember(row.key, {
+                              prompt_mask_override:
+                                v === 'inherit' ? null : (v as PromptMaskMode),
+                            })
+                          }
+                        >
+                          <SelectTrigger
+                            className='h-8 w-28 text-xs'
+                            aria-label='提示词遮蔽覆盖'
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            <SelectItem value='inherit'>跟随池/槽位</SelectItem>
+                            <SelectItem value='on'>遮蔽开启</SelectItem>
+                            <SelectItem value='off'>遮蔽关闭</SelectItem>
+                          </SelectContent>
+                        </Select>
 
                         <Select
                           value={
@@ -815,6 +865,7 @@ export function PoolMembersTab({
               member_role: 'active',
               weight_tier_override: null,
               sub_weight_override: null,
+              prompt_mask_override: null,
               member_order: next.length,
             })
           }

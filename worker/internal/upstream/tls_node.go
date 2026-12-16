@@ -6,7 +6,7 @@ import (
 	utls "github.com/refraction-networking/utls"
 )
 
-func node24ClientHelloSpecValue() utls.ClientHelloSpec {
+func node24ClientHelloSpecWithALPN(alpn []string) utls.ClientHelloSpec {
 	return utls.ClientHelloSpec{
 		TLSVersMin: tls.VersionTLS12,
 		TLSVersMax: tls.VersionTLS13,
@@ -35,7 +35,7 @@ func node24ClientHelloSpecValue() utls.ClientHelloSpec {
 			}},
 			&utls.SupportedPointsExtension{SupportedPoints: []byte{0}},
 			&utls.SessionTicketExtension{},
-			&utls.ALPNExtension{AlpnProtocols: []string{"h2", "http/1.1"}},
+			&utls.ALPNExtension{AlpnProtocols: alpn},
 			&utls.StatusRequestExtension{},
 			&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
 				utls.ECDSAWithP256AndSHA256,
@@ -58,4 +58,12 @@ func node24ClientHelloSpecValue() utls.ClientHelloSpec {
 			}},
 		},
 	}
+}
+
+func node24ClientHelloSpecValue() utls.ClientHelloSpec {
+	return node24ClientHelloSpecWithALPN([]string{"h2", "http/1.1"})
+}
+
+func node24HTTP1ClientHelloSpecValue() utls.ClientHelloSpec {
+	return node24ClientHelloSpecWithALPN([]string{"http/1.1"})
 }

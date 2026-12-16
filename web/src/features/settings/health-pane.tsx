@@ -360,7 +360,7 @@ export function HealthPane(props: HealthPaneProps) {
         <CardHeader>
           <CardTitle>{title}</CardTitle>
           <p className='text-xs text-muted-foreground'>
-            探测和测试请求在进入调度前就地应答，不占并发、并发位与粘性绑定。
+            探测和测试请求在进入调度前就地应答，不占并发、会话占位与粘性绑定。
           </p>
         </CardHeader>
         <CardContent className='divide-y'>
@@ -1426,18 +1426,16 @@ function SignatureRepairCard({ failover }: { failover: Obj }) {
             时，清理思考历史后重试一次；最终结果取决于重试。
           </p>
           <p>
-            关闭则保留同账号的 thinking / signature
-            块（缺少字段时补齐空字段），把 400 原样透传；切账号的清理和 cli-node
-            自身行为不受此开关改变。 其它修复（搜索 / 预填 / 工具配对 / schema /
-            自适应）不受此开关影响。
+            关闭自动修复时不因签名错误重试。入站和切槽时是否保留历史签名，请在「设置
+            → 思考签名」中分别配置。
           </p>
         </div>
         <Link
           to='/settings/$tab'
-          params={{ tab: 'pool' }}
+          params={{ tab: 'thinking-signatures' }}
           className='inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline'
         >
-          前往「账号池 → 重试与切号」调整
+          前往「设置 → 思考签名」调整
           <ArrowRight className='size-3' aria-hidden />
         </Link>
       </CardContent>

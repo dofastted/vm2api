@@ -1,0 +1,4213 @@
+//! P6 / P6b slot-route runtimes (`sched`, `fleet`, `ops`, `create`, `cred`) ported from
+//! `vm2d/src/wire/p6r.rs` onto `kin-gateway`'s shared foundations:
+//!
+//! - Self-contained [`AccountQuotaBook`] backed by `vm2-sched-helpers::dataplane::{window,
+//!   quota_oauth}` and `vm2_store::flushers::QuotaFlusher` (zero `vm2-dataplane` dependency);
+//! - Real `HostCredentialsService` wired into `host_sync_credentials`, `host_wipe_credentials`,
+//!   and `credentials_sync` (keeps cluster-node RFPUB and custom-erofs KVM projection working);
+//! - PR #4294 Codex support preserved end-to-end: Codex-aware `node_key` (`codex_vm:<id>` vs
+//!   `claude_vm:<id>`), `unrest_node_with_options(clear_ban)`, `GptPolicyCache` in `test_models`
+//!   and `platform_catalog`, and delegation of all five `codex_*` OAuth credential methods to
+//!   [`GatewaySlotCredRuntime`];
+//! - `diagnose` delegates directly to [`crate::cp_wire::diagnose::diagnose_slot`].
+
+use crate::cp_routes::codex_cred_runtime::{GatewaySlotCredRuntime, GptPolicyCache};
+use crate::cp_wire::host::HostPlane;
+use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
+use async_trait::async_trait;
+use parking_lot::Mutex;
+use scheduler_core::SchedulerEngine;
+use scheduler_proto::{NodeKey, UnrestRequest};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use vm2_hostports::credentials::HostCredentialsService;
+use vm2_oauth::lifecycle::{LifecycleSink as _, TrackerCall};
+use vm2_panel::handlers::slots::create::SlotCreateRuntime;
+use vm2_panel::handlers::slots::credw::port::{
+    CodexCredError, Grant, HelperError, ProfileEnsured, ProxyRefusal, ServiceOutcome,
+    SlotCredRuntime,
+};
+use vm2_panel::handlers::slots::fleet::SlotFleetRuntime;
+use vm2_panel::handlers::slots::ops::{Answer, OpsError, SlotOpsRuntime};
+use vm2_panel::handlers::slots::sched::SlotSchedRuntime;
+use vm2_panel::p8::wiring::KernelInstaller as _;
+use vm2_sched_helpers::dataplane::{quota_oauth, window};
+use vm2_slot::jscompat_local::json::{JsObject, JsValue};
+use vm2_slot::json_bridge::{from_serde, to_serde};
+use vm2_store::flushers::QuotaFlusher;
+
+// ----------------------------------------------------------------------------- small helpers
+
+const DRAIN_POLL_MS: u64 = 250;
+
+fn now_ms() -> i64 {
+    vm2_jscompat::time::now_millis() as i64
+}
+
+/// SAFEFIX H1: ids of the pool rows listing the slot whose id is not the record's exit.
+fn foreign_rows(vm: &Value, rows: &[JsObject]) -> Vec<String> {
+    let rec = record_proxy_id(vm);
+    rows.iter()
+        .filter_map(|r| r.get("id").map(JsValue::to_js_string))
+        .filter(|i| *i != rec)
+        .collect()
+}
+
+/// SAFEFIX H1: refresh the record's exit fields from the row with the record's own `proxy.id`
+/// (`rows` = the rows listing the slot); a record without an exit adopts nothing. Returns the
+/// foreign rows (left alone).
+fn adopt_own_row(existing: &mut Value, rows: &[JsObject]) -> Vec<String> {
+    let rec = record_proxy_id(existing);
+    if !rec.is_empty() {
+        if let Some(row) = rows
+            .iter()
+            .find(|r| r.get("id").map(JsValue::to_js_string).as_deref() == Some(rec.as_str()))
+        {
+            existing["proxy"] = val(&vm2_slot::exit_control::with_auth(row));
+        }
+    }
+    foreign_rows(existing, rows)
+}
+
+/// The record's bound exit id (`vm.proxy.id`, trimmed; `""` when the record has none).
+fn record_proxy_id(vm: &Value) -> String {
+    vm.get("proxy")
+        .and_then(|p| p.get("id"))
+        .map(|v| match v {
+            Value::String(x) => x.trim().to_owned(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+fn obj(v: &Value) -> JsObject {
+    match from_serde(v) {
+        JsValue::Object(o) => o,
+        _ => JsObject::new(),
+    }
+}
+
+fn val(o: &JsObject) -> Value {
+    to_serde(&JsValue::Object(o.clone()))
+}
+
+fn s(v: &Value, k: &str) -> String {
+    v.get(k)
+        .map(|x| match x {
+            Value::String(s) => s.clone(),
+            Value::Null => String::new(),
+            other => other.to_string(),
+        })
+        .unwrap_or_default()
+}
+
+/// Run an async store call from a synchronous trait method (`None` outside a multi-thread runtime).
+fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<T> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Some(tokio::task::block_in_place(|| h.block_on(f)))
+        }
+        _ => None,
+    }
+}
+
+/// `Number(v)` for the account fields (`null` / missing → `NaN`).
+fn num(v: Option<&Value>) -> f64 {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
+        Some(Value::String(s)) => s.trim().parse().unwrap_or(f64::NAN),
+        Some(Value::Bool(b)) => f64::from(u8::from(*b)),
+        Some(Value::Null) => 0.0,
+        _ => f64::NAN,
+    }
+}
+
+fn json_num(n: f64) -> Value {
+    if n.fract() == 0.0 && n.abs() < 9.0e15 {
+        Value::from(n as i64)
+    } else {
+        Value::from(n)
+    }
+}
+
+// ----------------------------------------------------------------------------- self-contained AccountQuotaBook
+
+/// Inputs of one `ingestOAuthUsage` call that live outside the account row.
+#[derive(Clone, Debug, Default)]
+pub struct OauthIngestOpts {
+    pub now: Option<Value>,
+    pub started_at: Option<Value>,
+    pub reset_generations: Option<Value>,
+    pub active_calibration: bool,
+    pub force_reconcile: bool,
+    pub inflight: f64,
+}
+
+/// What `ingestOAuthUsage` did besides updating the account row.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OauthIngestOutcome {
+    pub rate_limited: bool,
+    pub usage_ok: bool,
+    pub calibration: Value,
+}
+
+struct AccountEntry {
+    acc: Map<String, Value>,
+    last_used_ms: Option<f64>,
+}
+
+/// Process-local hot cache of account quota rows with per-account locking and write-behind
+/// persistence through `vm2_store::flushers::QuotaFlusher`.
+///
+/// Replaces `vm2_dataplane::quota::QuotaBook` using `vm2_sched_helpers::dataplane::{window,
+/// quota_oauth}` so the control plane has zero dependency on `vm2-dataplane`.
+pub struct AccountQuotaBook {
+    entries: Mutex<HashMap<String, Arc<Mutex<AccountEntry>>>>,
+    flusher: Option<QuotaFlusher>,
+}
+
+impl AccountQuotaBook {
+    pub fn new(flusher: Option<QuotaFlusher>) -> Arc<Self> {
+        Arc::new(Self {
+            entries: Mutex::new(HashMap::new()),
+            flusher,
+        })
+    }
+
+    fn slot_lock(&self, id: &str) -> Option<Arc<Mutex<AccountEntry>>> {
+        self.entries.lock().get(id).cloned()
+    }
+
+    pub fn load(&self, acc: Map<String, Value>) {
+        let Some(id) = acc
+            .get("account_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let used = window::parse_timestamp_ms(acc.get("last_used"))
+            .or_else(|| window::parse_timestamp_ms(acc.get("last_used_at")));
+        let mut map = self.entries.lock();
+        if let Some(entry) = map.get(&id) {
+            let mut g = entry.lock();
+            g.acc = acc;
+            if let Some(u) = used {
+                g.last_used_ms = Some(g.last_used_ms.map_or(u, |prev| prev.max(u)));
+            }
+        } else {
+            map.insert(
+                id,
+                Arc::new(Mutex::new(AccountEntry {
+                    acc,
+                    last_used_ms: used,
+                })),
+            );
+        }
+    }
+
+    pub fn account(&self, id: &str) -> Option<Map<String, Value>> {
+        self.slot_lock(id).map(|e| e.lock().acc.clone())
+    }
+
+    pub fn last_used_ms(&self, id: &str) -> Option<f64> {
+        let entry = self.slot_lock(id)?;
+        let g = entry.lock();
+        g.last_used_ms
+            .or_else(|| window::parse_timestamp_ms(g.acc.get("last_used")))
+            .or_else(|| window::parse_timestamp_ms(g.acc.get("last_used_at")))
+    }
+
+    pub fn reset_generations(&self, id: &str) -> Value {
+        let acc = self.account(id);
+        quota_oauth::reset_generations(acc.as_ref())
+    }
+
+    pub fn record_quota_reset(
+        &self,
+        id: &str,
+        cleared: &[String],
+        at_v: Option<&Value>,
+        operation_id: Option<&str>,
+        now: f64,
+        replayed: bool,
+    ) -> Option<(bool, bool, Vec<&'static str>)> {
+        let entry = self.slot_lock(id)?;
+        let mut g = entry.lock();
+        let (applied, rep, windows, saved) =
+            quota_oauth::record_quota_reset(&mut g.acc, cleared, at_v, operation_id, now, replayed);
+        if saved {
+            if let Some(f) = &self.flusher {
+                f.account(g.acc.clone());
+            }
+        }
+        Some((applied, rep, windows))
+    }
+
+    pub fn ingest_oauth_usage(
+        &self,
+        id: &str,
+        probe: &Value,
+        opts: &OauthIngestOpts,
+        wall: f64,
+    ) -> Option<(Map<String, Value>, OauthIngestOutcome)> {
+        let entry = self.slot_lock(id)?;
+        let mut g = entry.lock();
+        let outcome = apply_oauth_usage(&mut g.acc, probe, opts, wall);
+        let saved = g.acc.clone();
+        if let Some(f) = &self.flusher {
+            f.account(saved.clone());
+        }
+        Some((saved, outcome))
+    }
+
+    /// `recordLastProbe(accountId, probe)` on a loaded account: a test probe never overwrites a
+    /// newer good non-test probe; otherwise `last_probe` (and `unified.last_probe`) becomes
+    /// `{ at, ok, source, error, transport, status }` and the row is queued on `QuotaFlusher`.
+    pub fn record_last_probe(&self, id: &str, probe: &Value) -> Option<Map<String, Value>> {
+        const TEST_SOURCES: [&str; 4] = [
+            "test-chat",
+            "kin-console-test",
+            "health-probe",
+            "kin-health-probe",
+        ];
+        let is_test = |p: Option<&Value>| {
+            let s = p
+                .and_then(|p| p.get("source"))
+                .filter(|v| truthy_v(Some(v)))
+                .map(|v| vm2_core::jscompat_local::value::to_js_string(Some(v)))
+                .unwrap_or_default();
+            TEST_SOURCES.contains(&s.trim().to_lowercase().as_str())
+        };
+        if id.is_empty() {
+            return None;
+        }
+        let entry = self.slot_lock(id)?;
+        let mut g = entry.lock();
+        let acc = &mut g.acc;
+        let prev = acc
+            .get("last_probe")
+            .filter(|v| truthy_v(Some(v)))
+            .or_else(|| {
+                acc.get("unified")
+                    .and_then(|u| u.get("last_probe"))
+                    .filter(|v| truthy_v(Some(v)))
+            })
+            .cloned();
+        if is_test(Some(probe))
+            && prev.as_ref().and_then(|p| p.get("ok")) == Some(&Value::Bool(true))
+            && !is_test(prev.as_ref())
+        {
+            return Some(acc.clone());
+        }
+        let or_null = |k: &str| {
+            probe
+                .get(k)
+                .filter(|v| truthy_v(Some(v)))
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let at = probe
+            .get("at")
+            .filter(|v| truthy_v(Some(v)))
+            .cloned()
+            .unwrap_or_else(|| Value::String(window::iso(vm2_jscompat::time::now_millis())));
+        let lp = json!({
+            "at": at,
+            "ok": truthy_v(probe.get("ok")),
+            "source": probe.get("source").filter(|v| truthy_v(Some(v))).cloned().unwrap_or(json!("test-chat")),
+            "error": or_null("error"),
+            "transport": truthy_v(probe.get("transport")),
+            "status": or_null("status"),
+        });
+        acc.insert("last_probe".into(), lp.clone());
+        match acc.get_mut("unified") {
+            Some(Value::Object(u)) => {
+                u.insert("last_probe".into(), lp);
+            }
+            _ => {
+                let mut u = Map::new();
+                u.insert("last_probe".into(), lp);
+                acc.insert("unified".into(), Value::Object(u));
+            }
+        }
+        let saved = acc.clone();
+        if let Some(f) = &self.flusher {
+            f.account(saved.clone());
+        }
+        Some(saved)
+    }
+}
+
+fn truthy_v(v: Option<&Value>) -> bool {
+    vm2_core::jscompat_local::value::truthy(v)
+}
+
+fn first_v<'a>(vals: &[Option<&'a Value>]) -> Option<&'a Value> {
+    let mut last = None;
+    for v in vals {
+        if truthy_v(*v) {
+            return *v;
+        }
+        last = *v;
+    }
+    last
+}
+
+fn write_official_win(
+    acc: &mut Map<String, Value>,
+    key: &str,
+    inc: &Value,
+    updated_at: &str,
+    observed_at: Option<&str>,
+) -> bool {
+    let Some(next) = quota_oauth::apply_official_window(inc) else {
+        return false;
+    };
+    let stale = truthy_v(next.get("stale"));
+    window::record_quota_observation(acc, "official", key, if stale { None } else { observed_at });
+    let u = window::unified_mut(acc);
+    if !truthy_v(u.get("official")) {
+        u.insert("official".into(), json!({}));
+    }
+    if let Some(Value::Object(o)) = u.get_mut("official") {
+        o.insert(key.into(), next.clone());
+        o.insert("updated_at".into(), json!(updated_at));
+    }
+    u.insert(key.into(), next);
+    true
+}
+
+fn apply_oauth_usage(
+    acc: &mut Map<String, Value>,
+    probe: &Value,
+    opts: &OauthIngestOpts,
+    wall: f64,
+) -> OauthIngestOutcome {
+    window::preserve_quota_observation_times(acc);
+    let p = |k: &str| probe.get(k);
+    let now_ms = window::parse_timestamp_ms(
+        opts.now
+            .as_ref()
+            .filter(|v| !v.is_null())
+            .or_else(|| p("now")),
+    )
+    .unwrap_or(wall);
+    let started_src = opts
+        .started_at
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .or_else(|| window::nn(p("started_at")).or_else(|| p("request_started_at")));
+    let started_ms = window::parse_timestamp_ms(started_src);
+    let probed_ms = window::parse_timestamp_ms(p("probed_at"));
+    let gens = opts
+        .reset_generations
+        .as_ref()
+        .filter(|v| !v.is_null())
+        .or_else(|| window::nn(p("reset_generations")));
+    let c5 = quota_oauth::check_reset_window_write(acc, "5h", gens, started_ms, probed_ms, true);
+    let c7 = quota_oauth::check_reset_window_write(acc, "7d", gens, started_ms, probed_ms, true);
+    let coi =
+        quota_oauth::check_reset_window_write(acc, "7d_oi", gens, started_ms, probed_ms, true);
+
+    let tier = p("account_tier").and_then(Value::as_str).unwrap_or("");
+    if p("account_tier_source") == Some(&json!("profile")) && (tier == "pro" || tier == "max") {
+        let u = window::unified_mut(acc);
+        u.insert("account_tier".into(), json!(tier));
+        u.insert("account_tier_source".into(), json!("profile"));
+    }
+
+    let now_iso = p("probed_at")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| window::iso(now_ms));
+
+    let org_disabled = quota_oauth::is_organization_disabled_usage_result(probe);
+    let mut out = OauthIngestOutcome::default();
+    if quota_oauth::is_official_usage_rate_limited(probe) && !org_disabled {
+        let retry = num(p("retry_after_ms"));
+        let backoff = if retry.is_finite() && retry > 0.0 {
+            retry.clamp(60_000.0, 30.0 * 60_000.0)
+        } else {
+            15.0 * 60_000.0
+        };
+        let u = window::unified_mut(acc);
+        u.insert(
+            "usage_rate_limited_until".into(),
+            json!(window::iso(now_ms + backoff)),
+        );
+        u.insert("usage_probe_attempted_at".into(), json!(now_iso));
+        let prev = first_v(&[
+            acc.get("last_probe"),
+            window::at(acc.get("unified"), "last_probe"),
+        ])
+        .filter(|v| truthy_v(Some(v)))
+        .cloned()
+        .unwrap_or(json!({}));
+        let prev_ok = prev.get("ok") == Some(&Value::Bool(true));
+        let mut lp = prev.as_object().cloned().unwrap_or_default();
+        let at_v = first_v(&[prev.get("at"), prev.get("probed_at")])
+            .filter(|v| truthy_v(Some(v)))
+            .cloned()
+            .unwrap_or_else(|| json!(now_iso));
+        lp.insert("at".into(), at_v);
+        lp.insert("ok".into(), json!(prev_ok));
+        lp.insert(
+            "source".into(),
+            first_v(&[prev.get("source"), p("source")])
+                .filter(|v| truthy_v(Some(v)))
+                .cloned()
+                .unwrap_or_else(|| json!("official-cc-usage")),
+        );
+        lp.insert(
+            "error".into(),
+            if prev_ok {
+                Value::Null
+            } else {
+                window::or_null(prev.get("error"))
+            },
+        );
+        lp.insert("rate_limited".into(), json!(true));
+        lp.insert("attempted_at".into(), json!(now_iso));
+        acc.insert("last_probe".into(), Value::Object(lp.clone()));
+        window::unified_mut(acc).insert("last_probe".into(), Value::Object(lp));
+        out.rate_limited = true;
+        out.calibration = Value::Null;
+        return out;
+    }
+
+    if let Some(Value::Object(u)) = acc.get_mut("unified") {
+        u.shift_remove("usage_rate_limited_until");
+    }
+
+    let usage_status = num(p("usage_status"));
+    let usage_ok =
+        p("ok") == Some(&Value::Bool(true)) || (usage_status > 0.0 && usage_status < 400.0);
+    let official = window::at(p("interpretations"), "official").filter(|v| truthy_v(Some(v)));
+    let empty = json!({});
+    let w5 = first_v(&[window::at(official, "five_hour"), p("five_hour")])
+        .filter(|v| truthy_v(Some(v)))
+        .unwrap_or(&empty)
+        .clone();
+    let w7 = first_v(&[window::at(official, "seven_day"), p("seven_day")])
+        .filter(|v| truthy_v(Some(v)))
+        .unwrap_or(&empty)
+        .clone();
+
+    let observed = if usage_ok {
+        Some(now_iso.as_str())
+    } else {
+        None
+    };
+    let mut fresh = [false; 3];
+    if c5.allowed && write_official_win(acc, "5h", &w5, &now_iso, observed) {
+        fresh[0] = true;
+    }
+    if c7.allowed && write_official_win(acc, "7d", &w7, &now_iso, observed) {
+        fresh[1] = true;
+    }
+    if let Some(son) = p("seven_day_sonnet").filter(|v| truthy_v(Some(v))) {
+        window::unified_mut(acc).insert(
+            "seven_day_sonnet".into(),
+            json!({
+                "utilization": window::nn(son.get("utilization")).cloned().unwrap_or(Value::Null),
+                "reset": window::or_null(son.get("resets_at")),
+                "status": window::or_null(son.get("status")),
+            }),
+        );
+    }
+    if let Some(e) = p("extra_usage").filter(|v| truthy_v(Some(v))) {
+        if truthy_v(e.get("status")) {
+            window::unified_mut(acc).insert("overage_status".into(), e["status"].clone());
+        }
+        window::unified_mut(acc).insert("extra_usage".into(), e.clone());
+    }
+
+    let fable = p("fable").filter(|v| truthy_v(Some(v)));
+    let fable_transport = quota_oauth::is_fable_transport_failure(probe);
+    if let Some(fb) = fable {
+        window::unified_mut(acc).insert("fable_probe_attempted_at".into(), json!(now_iso));
+        if !fable_transport {
+            let mut next_fb = fb.as_object().cloned().unwrap_or_default();
+            if quota_oauth::is_fable_plan_denied(fb) {
+                next_fb.insert("plan_denied".into(), json!(true));
+            }
+            if quota_oauth::is_fable_credits_required_message(fb.get("error")) {
+                next_fb.insert(
+                    "credits_denied_until".into(),
+                    json!(window::iso(now_ms + quota_oauth::FABLE_CREDITS_DENY_MS)),
+                );
+            }
+            window::unified_mut(acc).insert("fable".into(), Value::Object(next_fb));
+        }
+    }
+
+    let oi = first_v(&[
+        p("seven_day_oi"),
+        p("seven_day_overage_included"),
+        window::at(fable, "seven_day_oi"),
+    ])
+    .filter(|v| truthy_v(Some(v)))
+    .cloned();
+    if let Some(oi_val) = oi {
+        if coi.allowed && !fable_transport {
+            let invented =
+                fable.is_some_and(|fb| quota_oauth::is_invented_fable_window(fb, &oi_val));
+            if !invented && write_official_win(acc, "7d_oi", &oi_val, &now_iso, observed) {
+                fresh[2] = true;
+            }
+        }
+    }
+
+    // Reconcile pending reset boundaries and mirror fresh official windows into `headers` when
+    // headers have no live reading or active calibration/force_reconcile was requested.
+    let active = opts.active_calibration
+        && p("ok") == Some(&Value::Bool(true))
+        && usage_status == 200.0
+        && p("limits_present") == Some(&Value::Bool(true));
+    let mut reconciled_windows = Vec::new();
+    for (idx, (key, chk)) in [("5h", c5), ("7d", c7), ("7d_oi", coi)]
+        .into_iter()
+        .enumerate()
+    {
+        if !fresh[idx] {
+            continue;
+        }
+        let off = window::at(window::at(acc.get("unified"), "official"), key).cloned();
+        let Some(off_obj) = off.filter(|v| v.is_object()) else {
+            continue;
+        };
+        let hdr_existing = window::at(window::at(acc.get("unified"), "headers"), key).cloned();
+        let hdr_empty = !window::window_has_data(hdr_existing.as_ref());
+        let hdr_reset_elapsed = hdr_existing.as_ref().is_some_and(|h| {
+            let r = window::parse_reset_ms(h.get("reset"));
+            r.is_finite() && r <= now_ms
+        });
+        let should_write_header =
+            hdr_empty || hdr_reset_elapsed || chk.pending_reset || (active && opts.force_reconcile);
+        if should_write_header {
+            let u = window::unified_mut(acc);
+            if !u.get("headers").is_some_and(Value::is_object) {
+                u.insert("headers".into(), json!({}));
+            }
+            let mut hw = off_obj.as_object().cloned().unwrap_or_default();
+            hw.insert("sampled_at".into(), json!(now_iso));
+            if let Some(Value::Object(h)) = u.get_mut("headers") {
+                h.insert(key.into(), Value::Object(hw));
+                h.insert("sampled_at".into(), json!(now_iso));
+            }
+            if chk.pending_reset {
+                if let Some(Value::Object(b)) = u
+                    .get_mut("reset_boundaries")
+                    .and_then(Value::as_object_mut)
+                    .and_then(|m| m.get_mut(key))
+                {
+                    b.insert("reconciled".into(), json!(true));
+                    b.insert("reconciled_at".into(), json!(now_iso));
+                }
+                reconciled_windows.push(key);
+            }
+        }
+    }
+
+    // Record `last_probe` and `updated_at`.
+    let source = p("source")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("official-cc-usage");
+    let err = if usage_ok {
+        Value::Null
+    } else {
+        first_v(&[p("usage_error"), p("error"), p("message")])
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let lp = json!({
+        "at": now_iso,
+        "ok": usage_ok,
+        "source": source,
+        "error": err,
+        "rate_limited": false,
+        "attempted_at": now_iso,
+    });
+    acc.insert("last_probe".into(), lp.clone());
+    let u = window::unified_mut(acc);
+    u.insert("last_probe".into(), lp);
+    u.insert("source".into(), json!(source));
+    u.insert("usage_probe_attempted_at".into(), json!(now_iso));
+    u.insert("updated_at".into(), json!(now_iso));
+
+    out.usage_ok = usage_ok;
+    out.calibration = if active {
+        json!({
+            "active": true,
+            "force_reconcile": opts.force_reconcile,
+            "reconciled_windows": reconciled_windows,
+            "inflight": opts.inflight,
+            "at": now_iso,
+        })
+    } else {
+        Value::Null
+    };
+    out
+}
+
+// ----------------------------------------------------------------------------- account rows
+
+/// Account-row transforms of Node's `AccountQuota` / `clearVmCooldown`.
+pub mod acct {
+    use super::{json_num, num};
+    use serde_json::{Map, Value, json};
+
+    /// `setMaxRpm(id, n, { override })` / `setMaxRpmForVm` row write.
+    pub fn set_max_rpm(acc: &mut Map<String, Value>, n: f64, override_: bool) {
+        let v = if n.is_finite() { n } else { 0.0 }.clamp(0.0, 1e6);
+        acc.insert("max_rpm".into(), json_num(v));
+        acc.insert("rpm_override".into(), json!(i32::from(override_)));
+    }
+
+    /// `setMaxConcurrency(id, n, { override })`.
+    pub fn set_max_concurrency(acc: &mut Map<String, Value>, n: f64, override_: bool) {
+        let v = if n.is_finite() { n } else { 0.0 }.clamp(0.0, 256.0);
+        acc.insert("max_concurrency".into(), json_num(v));
+        acc.insert("concurrency_override".into(), json!(i32::from(override_)));
+    }
+
+    /// `ensure(account)`'s new row (`max_concurrency` / `max_rpm` = the configured defaults).
+    pub fn new_row(
+        id: &str,
+        vm_id: Option<&str>,
+        email: Option<&str>,
+        default_max: f64,
+        default_rpm: f64,
+    ) -> Map<String, Value> {
+        let mut m = Map::new();
+        m.insert("account_id".into(), json!(id));
+        m.insert("vm_id".into(), json!(vm_id));
+        m.insert("email".into(), json!(email));
+        m.insert("type".into(), json!("oauth"));
+        m.insert("max_concurrency".into(), json_num(default_max));
+        m.insert("concurrency_override".into(), json!(0));
+        m.insert("max_rpm".into(), json_num(default_rpm));
+        m.insert("rpm_override".into(), json!(0));
+        for k in ["requests", "tokens_in", "tokens_out"] {
+            m.insert(k.into(), json!(0));
+        }
+        m.insert(
+            "unified".into(),
+            json!({
+                "5h": { "utilization": 0, "reset": null, "status": "active" },
+                "7d": { "utilization": 0, "reset": null, "status": "active" },
+                "representative_claim": null,
+                "overage_status": null,
+                "updated_at": null,
+            }),
+        );
+        m.insert("last_blocked".into(), Value::Null);
+        m.insert("last_error".into(), Value::Null);
+        m
+    }
+
+    /// `rebindToVm`'s row change → whether it changed.
+    pub fn rebind(acc: &mut Map<String, Value>, vm_id: &str, email: Option<&str>) -> bool {
+        let same_vm = acc.get("vm_id").and_then(Value::as_str) == Some(vm_id);
+        let same_mail = email.is_none_or(|e| acc.get("email").and_then(Value::as_str) == Some(e));
+        if same_vm && same_mail {
+            return false;
+        }
+        acc.insert("vm_id".into(), json!(vm_id));
+        if let Some(e) = email {
+            acc.insert("email".into(), json!(e));
+        }
+        true
+    }
+
+    /// `releaseStaleHeaderBlock(unified)` (panel-api.mjs:540).
+    pub fn release_stale_header_block(unified: &mut Value) -> bool {
+        let Some(headers) = unified.get_mut("headers").and_then(Value::as_object_mut) else {
+            return false;
+        };
+        let mut changed = false;
+        for key in ["5h", "7d"] {
+            let Some(w) = headers.get(key).filter(|w| w.is_object()).cloned() else {
+                continue;
+            };
+            let status = match w.get("status") {
+                Some(Value::String(s)) => s.to_lowercase(),
+                Some(Value::Null) | None => String::new(),
+                Some(other) => other.to_string().to_lowercase(),
+            };
+            let util = num(w.get("utilization"));
+            let blocked = status == "rejected"
+                || status == "rate_limited"
+                || (util.is_finite() && util >= 1.0);
+            if !blocked {
+                continue;
+            }
+            headers.insert(
+                key.into(),
+                json!({
+                    "utilization": 0,
+                    "status": "allowed",
+                    "reset": w.get("reset").cloned().unwrap_or(Value::Null),
+                    "stale": true,
+                    "stale_reason": "operator_clear",
+                }),
+            );
+            changed = true;
+        }
+        changed
+    }
+
+    /// The account half of `clearVmCooldown` for one row: drop the `/usage` 429 flag and release
+    /// stale header blocks → `(usage_flag_cleared, headers_refreshed)`; `None` = no `unified`.
+    pub fn clear_usage_flags(acc: &mut Map<String, Value>) -> Option<(bool, bool)> {
+        let unified = acc.get_mut("unified").filter(|u| u.is_object())?;
+        let truthy = |v: Option<&Value>| match v {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+            _ => true,
+        };
+        let mut flag = false;
+        let limited = truthy(unified.get("usage_rate_limited_until"));
+        let probe_limited = truthy(
+            unified
+                .get("last_probe")
+                .and_then(|p| p.get("rate_limited")),
+        );
+        if limited || probe_limited {
+            if let Some(u) = unified.as_object_mut() {
+                u.shift_remove("usage_rate_limited_until");
+                if probe_limited {
+                    if let Some(Value::Object(lp)) = u.get_mut("last_probe") {
+                        lp.insert("rate_limited".into(), Value::Bool(false));
+                    }
+                }
+            }
+            flag = true;
+        }
+        let headers = release_stale_header_block(unified);
+        Some((flag, headers))
+    }
+
+    fn text_of(v: Option<&Value>) -> String {
+        match v {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Bool(false)) => String::new(),
+            Some(other) => other.to_string(),
+        }
+    }
+
+    fn revoke_text(s: &str) -> bool {
+        let l = s.to_lowercase();
+        [
+            "token has been revoked",
+            "token_revoked",
+            "invalidated oauth token",
+            "oauth_revoked",
+        ]
+        .iter()
+        .any(|p| l.contains(p))
+    }
+
+    /// `clearGrantRevokeLeftover(accountId)` (account-quota.mjs:2709).
+    pub fn clear_grant_revoke_leftover(acc: &mut Map<String, Value>, now_iso: &str) -> bool {
+        let truthy = |v: Option<&Value>| match v {
+            None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+            Some(Value::String(s)) => !s.is_empty(),
+            Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+            _ => true,
+        };
+        let mut u = match acc.get("unified") {
+            Some(Value::Object(m)) => m.clone(),
+            _ => Map::new(),
+        };
+        let lp = u
+            .get("last_probe")
+            .filter(|v| truthy(Some(v)))
+            .or_else(|| acc.get("last_probe").filter(|v| truthy(Some(v))))
+            .cloned();
+        let fb = u.get("fable").filter(|v| truthy(Some(v))).cloned();
+        let mut changed = false;
+        if let Some(lp) = lp {
+            let msg = lp
+                .get("error")
+                .filter(|v| truthy(Some(v)))
+                .or_else(|| lp.get("message"));
+            if revoke_text(&text_of(msg)) {
+                let mut next = lp.as_object().cloned().unwrap_or_default();
+                next.insert("ok".into(), Value::Bool(true));
+                next.insert("error".into(), Value::Null);
+                acc.insert("last_probe".into(), Value::Object(next.clone()));
+                u.insert("last_probe".into(), Value::Object(next));
+                changed = true;
+            }
+        }
+        if let Some(fb) = fb {
+            let err = text_of(fb.get("error").filter(|v| truthy(Some(v))));
+            let revoked = revoke_text(&err);
+            if truthy(fb.get("banned")) || revoked {
+                let mut next = fb.as_object().cloned().unwrap_or_default();
+                next.insert("banned".into(), Value::Bool(false));
+                next.insert(
+                    "plan_denied".into(),
+                    Value::Bool(!revoked && truthy(fb.get("plan_denied"))),
+                );
+                next.insert(
+                    "error".into(),
+                    if revoked {
+                        Value::Null
+                    } else {
+                        fb.get("error")
+                            .filter(|v| truthy(Some(v)))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    },
+                );
+                u.insert("fable".into(), Value::Object(next));
+                changed = true;
+            }
+        }
+        if !changed {
+            return false;
+        }
+        acc.insert("unified".into(), Value::Object(u));
+        vm2_sched_helpers::dataplane::window::preserve_quota_observation_times(acc);
+        if let Some(Value::Object(u)) = acc.get_mut("unified") {
+            u.insert("updated_at".into(), json!(now_iso));
+        }
+        true
+    }
+
+    /// `accountQuota.repo.get(id)` → `repo.save({ ...row, email: null, name: id })`.
+    pub fn clear_email(acc: &mut Map<String, Value>, id: &str) {
+        acc.insert("email".into(), Value::Null);
+        acc.insert("name".into(), json!(id));
+    }
+
+    /// The account rows `AccountQuota` works on (`this.repo` + its configured defaults).
+    pub trait AccountRows {
+        fn get(&self, id: &str) -> Option<Map<String, Value>>;
+        fn list(&self) -> Vec<Map<String, Value>>;
+        fn save(&self, acc: Map<String, Value>);
+        fn defaults(&self) -> (f64, f64);
+    }
+
+    /// `ensure({ account_id, vm_id, email })`.
+    pub fn ensure(
+        rows: &dyn AccountRows,
+        id: &str,
+        vm_id: Option<&str>,
+        email: Option<&str>,
+    ) -> Map<String, Value> {
+        match rows.get(id) {
+            Some(mut acc) => {
+                if let Some(v) =
+                    vm_id.filter(|v| acc.get("vm_id").and_then(Value::as_str) != Some(*v))
+                {
+                    acc.insert("vm_id".into(), json!(v));
+                    rows.save(acc.clone());
+                }
+                acc
+            }
+            None => {
+                let (max, rpm) = rows.defaults();
+                let row = new_row(id, vm_id, email, max, rpm);
+                rows.save(row.clone());
+                row
+            }
+        }
+    }
+
+    pub fn set_max_rpm_of(rows: &dyn AccountRows, id: &str, n: f64, override_: bool) {
+        let mut a = ensure(rows, id, None, None);
+        set_max_rpm(&mut a, n, override_);
+        rows.save(a);
+    }
+
+    pub fn set_max_concurrency_of(rows: &dyn AccountRows, id: &str, n: f64, override_: bool) {
+        let mut a = ensure(rows, id, None, None);
+        set_max_concurrency(&mut a, n, override_);
+        rows.save(a);
+    }
+
+    pub fn set_max_rpm_for_vm(rows: &dyn AccountRows, vm_id: &str, n: f64, override_: bool) {
+        let mut hit = false;
+        for mut a in rows.list() {
+            if a.get("vm_id").and_then(Value::as_str) == Some(vm_id)
+                || a.get("account_id").and_then(Value::as_str) == Some(vm_id)
+            {
+                set_max_rpm(&mut a, n, override_);
+                rows.save(a);
+                hit = true;
+            }
+        }
+        if !hit {
+            set_max_rpm_of(rows, vm_id, n, override_);
+        }
+    }
+
+    pub fn rebind_to_vm(rows: &dyn AccountRows, uuid: &str, vm_id: &str, email: Option<&str>) {
+        if uuid.is_empty() || vm_id.is_empty() {
+            return;
+        }
+        let mut acc = ensure(rows, uuid, Some(vm_id), email);
+        if rebind(&mut acc, vm_id, email) {
+            rows.save(acc);
+        }
+    }
+}
+
+/// `accountQuota` over `AccountQuotaBook` (hot copy) + PG `accounts` + shared `QuotaFlusher`.
+pub struct Accounts {
+    pub quota: Arc<AccountQuotaBook>,
+    pub flusher: QuotaFlusher,
+    pub store: vm2_store::Store,
+    pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
+}
+
+impl acct::AccountRows for Accounts {
+    fn get(&self, id: &str) -> Option<Map<String, Value>> {
+        Accounts::get(self, id)
+    }
+    fn list(&self) -> Vec<Map<String, Value>> {
+        Accounts::list(self)
+    }
+    fn save(&self, acc: Map<String, Value>) {
+        Accounts::save(self, acc);
+    }
+    fn defaults(&self) -> (f64, f64) {
+        (self.default_max(), self.default_rpm())
+    }
+}
+
+impl Accounts {
+    fn record_map(r: &vm2_store::repos::accounts::AccountRecord) -> Option<Map<String, Value>> {
+        match serde_json::to_value(r) {
+            Ok(Value::Object(m)) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<Map<String, Value>> {
+        if id.is_empty() {
+            return None;
+        }
+        if let Some(a) = self.quota.account(id) {
+            return Some(a);
+        }
+        let store = self.store.clone();
+        let id = id.to_owned();
+        block(async move { store.accounts().get(&id).await })
+            .and_then(Result::ok)
+            .flatten()
+            .as_ref()
+            .and_then(Self::record_map)
+    }
+
+    pub fn list(&self) -> Vec<Map<String, Value>> {
+        let store = self.store.clone();
+        let rows = block(async move { store.accounts().list().await })
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        rows.iter()
+            .filter_map(|r| {
+                self.quota
+                    .account(&r.account_id)
+                    .or_else(|| Self::record_map(r))
+            })
+            .collect()
+    }
+
+    pub fn save(&self, acc: Map<String, Value>) {
+        self.quota.load(acc.clone());
+        self.flusher.account(acc);
+    }
+
+    fn default_max(&self) -> f64 {
+        let r = (self.routing)();
+        let c = r.get("concurrency");
+        let n = c
+            .and_then(|c| c.get("default_max_per_account"))
+            .filter(|v| !v.is_null())
+            .or_else(|| c.and_then(|c| c.get("default_key_concurrency")))
+            .filter(|v| !v.is_null())
+            .map(|v| num(Some(v)))
+            .unwrap_or(2.0);
+        if n.is_finite() && n >= 0.0 { n } else { 2.0 }
+    }
+
+    fn default_rpm(&self) -> f64 {
+        let r = (self.routing)();
+        let n = r
+            .get("concurrency")
+            .and_then(|c| c.get("default_max_rpm"))
+            .filter(|v| !v.is_null())
+            .map(|v| num(Some(v)))
+            .unwrap_or(0.0);
+        if n.is_finite() && n >= 0.0 { n } else { 0.0 }
+    }
+
+    pub fn ensure(&self, id: &str, vm_id: Option<&str>, email: Option<&str>) -> Map<String, Value> {
+        acct::ensure(self, id, vm_id, email)
+    }
+
+    pub fn set_max_rpm_for_vm(&self, vm_id: &str, n: f64, override_: bool) {
+        acct::set_max_rpm_for_vm(self, vm_id, n, override_);
+    }
+
+    pub fn set_max_rpm(&self, id: &str, n: f64, override_: bool) {
+        acct::set_max_rpm_of(self, id, n, override_);
+    }
+
+    pub fn set_max_concurrency(&self, id: &str, n: f64, override_: bool) {
+        acct::set_max_concurrency_of(self, id, n, override_);
+    }
+}
+
+// ----------------------------------------------------------------------------- slot registry
+
+struct PgSlotRegistry {
+    store: vm2_store::Store,
+}
+
+fn store_to_slot(
+    r: vm2_store::repos::slot_identities::SlotIdentity,
+) -> vm2_slot::slot_code::SlotIdentity {
+    vm2_slot::slot_code::SlotIdentity {
+        slot_id: r.slot_id,
+        raw_id: r.raw_id,
+        provider: r.provider,
+        slot_seq: u64::try_from(r.slot_seq).unwrap_or(0),
+        slot_code: r.slot_code,
+        email: r.email,
+        display_name: r.display_name,
+        active: r.active,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
+}
+
+impl vm2_slot::slot_code::SlotIdentityRepo for PgSlotRegistry {
+    fn get(&self, slot_id: &str) -> Option<vm2_slot::slot_code::SlotIdentity> {
+        let st = self.store.clone();
+        let id = slot_id.to_owned();
+        block(async move { st.slot_identities().get(&id).await })
+            .and_then(Result::ok)
+            .flatten()
+            .map(store_to_slot)
+    }
+    fn get_by_raw_id(&self, raw_id: &str) -> Option<vm2_slot::slot_code::SlotIdentity> {
+        let st = self.store.clone();
+        let id = raw_id.to_owned();
+        block(async move { st.slot_identities().get_by_raw_id(&id).await })
+            .and_then(Result::ok)
+            .flatten()
+            .map(store_to_slot)
+    }
+    fn get_by_code(
+        &self,
+        code: &str,
+        active_only: bool,
+    ) -> Option<vm2_slot::slot_code::SlotIdentity> {
+        let st = self.store.clone();
+        let c = code.to_owned();
+        block(async move { st.slot_identities().get_by_code(&c, active_only).await })
+            .and_then(Result::ok)
+            .flatten()
+            .map(store_to_slot)
+    }
+    fn upsert(
+        &mut self,
+        row: vm2_slot::slot_code::SlotIdentity,
+    ) -> vm2_slot::slot_code::SlotIdentity {
+        let mut m = Map::new();
+        m.insert("slot_id".into(), json!(row.slot_id));
+        m.insert("raw_id".into(), json!(row.raw_id));
+        m.insert("provider".into(), json!(row.provider));
+        m.insert("slot_seq".into(), json!(row.slot_seq));
+        m.insert("slot_code".into(), json!(row.slot_code));
+        m.insert("email".into(), json!(row.email));
+        m.insert("display_name".into(), json!(row.display_name));
+        m.insert("active".into(), json!(row.active));
+        m.insert("created_at".into(), json!(row.created_at));
+        m.insert("updated_at".into(), json!(row.updated_at));
+        let st = self.store.clone();
+        let saved = block(async move {
+            let c = st.slot_identities().upsert(&m, true).await.ok()?;
+            let v = c.value().clone();
+            c.publish(st.cache().as_ref());
+            v
+        })
+        .flatten();
+        saved.map(store_to_slot).unwrap_or(row)
+    }
+    fn mark_inactive(&mut self, slot_id: &str, now_iso: &str) -> bool {
+        let st = self.store.clone();
+        let (id, at) = (slot_id.to_owned(), now_iso.to_owned());
+        block(async move {
+            let c = st
+                .slot_identities()
+                .mark_inactive(&id, Some(&at))
+                .await
+                .ok()?;
+            let v = *c.value();
+            c.publish(st.cache().as_ref());
+            Some(v)
+        })
+        .flatten()
+        .unwrap_or(false)
+    }
+    fn saved_counters(&self) -> [f64; 3] {
+        let st = self.store.clone();
+        let saved = block(async move {
+            st.settings()
+                .get(vm2_slot::slot_code::SLOT_CODE_SEQ_SETTING_KEY)
+                .await
+        })
+        .and_then(Result::ok)
+        .flatten()
+        .unwrap_or(Value::Null);
+        let g = |k: &str| {
+            let n = num(saved.get(k));
+            if n.is_finite() { n } else { 0.0 }
+        };
+        [g("anthropic"), g("openai"), g("gemini")]
+    }
+    fn max_seq_by_provider(&self) -> [f64; 3] {
+        let st = self.store.clone();
+        let m = block(async move { st.slot_identities().max_seq_by_provider().await })
+            .and_then(Result::ok)
+            .unwrap_or_default();
+        let g = |k: &str| m.get(k).copied().unwrap_or(0) as f64;
+        [g("anthropic"), g("openai"), g("gemini")]
+    }
+    fn write_counters(&mut self, counters: [u64; 3]) {
+        let st = self.store.clone();
+        let v = json!({ "anthropic": counters[0], "openai": counters[1], "gemini": counters[2] });
+        let _ = block(async move {
+            st.settings()
+                .set(vm2_slot::slot_code::SLOT_CODE_SEQ_SETTING_KEY, &v)
+                .await
+        });
+    }
+}
+
+static REGISTRY_LOCK: Mutex<()> = Mutex::new(());
+
+fn ensure_slot_code(
+    store: &vm2_store::Store,
+    vm_id: &str,
+    email: Option<&str>,
+    display_name: Option<&str>,
+    created_at: Option<&str>,
+) -> Option<vm2_slot::slot_code::SlotIdentity> {
+    let _g = REGISTRY_LOCK.lock();
+    let mut repo = PgSlotRegistry {
+        store: store.clone(),
+    };
+    let args = vm2_slot::slot_code::EnsureSlot {
+        raw_id: Some(vm_id.to_owned()),
+        provider: "anthropic".into(),
+        email: email.map(str::to_owned),
+        display_name: display_name.map(str::to_owned),
+        created_at: created_at.map(str::to_owned),
+        ..Default::default()
+    };
+    vm2_slot::slot_code::ensure_slot(&mut repo, &args, &vm2_jscompat::time::now_iso()).ok()
+}
+
+// ----------------------------------------------------------------------------- tenant gate
+
+/// The panel's tenant gate sources (`denyIfUserMissesVm` / `denyIfUserMissesProxy`).
+pub struct SlotOwnership {
+    pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
+    pub proxies: Arc<vm2_panel::handlers::proxies::ProxyService>,
+}
+
+#[async_trait]
+impl vm2_panel::services::OwnershipResolver for SlotOwnership {
+    async fn vm_owner(
+        &self,
+        vm_id: &str,
+    ) -> Result<Option<Option<String>>, vm2_panel::store::StoreError> {
+        if !vm2_slot::vm_file::is_valid_vm_id(vm_id) {
+            return Ok(None);
+        }
+        Ok(self
+            .vm_store
+            .read(vm_id)
+            .ok()
+            .flatten()
+            .map(|o| vm2_panel::handlers::proxy_view::vm_owner(&val(&o))))
+    }
+
+    async fn proxy_owner(
+        &self,
+        proxy_id: &str,
+    ) -> Result<Option<Option<String>>, vm2_panel::store::StoreError> {
+        let ctl = self.proxies.ctl.lock().await;
+        Ok(ctl
+            .pool
+            .rows()
+            .iter()
+            .find(|r| r.get("id").map(JsValue::to_js_string).as_deref() == Some(proxy_id))
+            .map(
+                |r| match vm2_slot::proxy_pool::normalize_owner_id(r.get("owner_user_id")) {
+                    JsValue::String(s) => Some(s.to_string()),
+                    _ => None,
+                },
+            ))
+    }
+}
+
+// ----------------------------------------------------------------------------- package parts
+
+/// Exit rows for package export (`proxyPool.getProxyByIdWithAuth` / `labelOf`).
+pub struct PoolProxies(pub Arc<vm2_panel::handlers::proxies::ProxyService>);
+
+impl PoolProxies {
+    fn row(&self, proxy_id: &str) -> Option<JsObject> {
+        let svc = self.0.clone();
+        let id = proxy_id.to_owned();
+        block(async move {
+            let ctl = svc.ctl.lock().await;
+            ctl.pool
+                .rows()
+                .iter()
+                .find(|r| r.get("id").map(JsValue::to_js_string).as_deref() == Some(id.as_str()))
+                .cloned()
+        })
+        .flatten()
+    }
+
+    fn row_for_vm(&self, vm_id: &str) -> Option<JsObject> {
+        self.rows_for_vm(vm_id).into_iter().next()
+    }
+
+    fn rows_for_vm(&self, vm_id: &str) -> Vec<JsObject> {
+        let svc = self.0.clone();
+        let id = vm_id.to_owned();
+        block(async move {
+            let ctl = svc.ctl.lock().await;
+            ctl.pool
+                .rows()
+                .iter()
+                .filter(|r| {
+                    r.get("bound_vm_id").map(JsValue::to_js_string).as_deref() == Some(id.as_str())
+                        || r.get("bound_vm_ids").is_some_and(|ids| match ids {
+                            JsValue::Array(a) => a.iter().any(|x| x.to_js_string() == id),
+                            _ => false,
+                        })
+                })
+                .cloned()
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+    }
+
+    fn ipv6_enabled(&self) -> bool {
+        let svc = self.0.clone();
+        block(async move {
+            let ctl = svc.ctl.lock().await;
+            ctl.pool.config.get("ipv6_enabled") == Some(&JsValue::Bool(true))
+        })
+        .unwrap_or(false)
+    }
+}
+
+impl vm2_slot::package::PackageProxies for PoolProxies {
+    fn with_auth(&self, proxy_id: &str) -> Option<JsObject> {
+        self.row(proxy_id)
+            .map(|r| vm2_slot::exit_control::with_auth(&r))
+    }
+    fn label_of(&self, proxy_id: &str) -> Option<String> {
+        self.row(proxy_id).and_then(|r| {
+            r.get("label")
+                .filter(|v| v.truthy())
+                .map(JsValue::to_js_string)
+        })
+    }
+}
+
+struct PackageRest {
+    project_root: PathBuf,
+    env: vm2_slot::env::SlotEnv,
+    store: vm2_store::Store,
+    tracker: Arc<vm2_oauth::lifecycle::LifecycleTracker>,
+}
+
+impl vm2_slot::package_import::PackageIdentity for PackageRest {
+    fn computer_pack(
+        &self,
+        _id: &str,
+        _kernel: &str,
+        _timezone: &JsValue,
+        _locale: &JsValue,
+        _runtime: &str,
+    ) -> Result<JsObject, vm2_slot::package_import::PkgError> {
+        Err(vm2_slot::package_import::PkgError {
+            status: 500,
+            code: "computer_create_failed".into(),
+            message: "identity source unavailable".into(),
+        })
+    }
+    fn machine_spec(&self, _runtime: &str) -> JsObject {
+        JsObject::new()
+    }
+    fn restore_machine_profile(
+        &self,
+        _imported: &JsObject,
+        _account_uuid: Option<&str>,
+        _email: Option<&str>,
+        _timezone_hint: Option<&str>,
+        _fallback_seed: &str,
+    ) -> Option<JsObject> {
+        None
+    }
+    fn project_profile(&self, _profile: &JsObject, fingerprint: &JsObject) -> JsObject {
+        fingerprint.clone()
+    }
+    fn ensure_profile(&self, _vm: &mut JsObject, _a: Option<&str>, _e: Option<&str>) {}
+    fn kernel_supports_profile(&self, vm: &JsObject) -> bool {
+        kernel_supports_profile(
+            &self.project_root,
+            &JsValue::Object(vm.clone()),
+            &self.env,
+            None,
+        )
+    }
+    fn sync_claude_profile(&self, vm: &JsObject, wipe_account_state: bool) {
+        sync_claude_profile_json(
+            &self.project_root,
+            &JsValue::Object(vm.clone()),
+            &self.env,
+            wipe_account_state,
+        );
+    }
+    fn seed_fresh_home(&self, vm: &JsObject) {
+        tracing::warn!(
+            vm = %vm.get("id").map(JsValue::to_js_string).unwrap_or_default(),
+            "[p6r] seedFreshCliHome is not ported; package import continues without it"
+        );
+    }
+    fn ensure_slot(&self, id: &str, display_name: Option<&str>) -> Option<(String, f64)> {
+        ensure_slot_code(&self.store, id, None, display_name, None)
+            .map(|r| (r.slot_code, r.slot_seq as f64))
+    }
+    fn lifecycle(&self, event: JsObject) {
+        package_lifecycle(&self.tracker, event);
+    }
+}
+
+fn package_lifecycle(tracker: &Arc<vm2_oauth::lifecycle::LifecycleTracker>, e: JsObject) {
+    if e.get("kind").map(JsValue::to_js_string).as_deref() == Some("credential_loaded") {
+        let st = |k: &str| e.get(k).filter(|v| v.truthy()).map(JsValue::to_js_string);
+        tracker.call(TrackerCall::CredentialLoaded(
+            vm2_oauth::lifecycle::CredentialLoaded {
+                slot_id: st("slotId").unwrap_or_default(),
+                provider: st("provider").unwrap_or_else(|| "anthropic".into()),
+                credential_key: st("credentialKey").unwrap_or_default(),
+                auth_method: st("authMethod").unwrap_or_else(|| "oauth".into()),
+                external_account_id: st("externalAccountId"),
+                email: st("email"),
+                owner_user_id: st("ownerUserId"),
+                load_source: st("loadSource"),
+                actor: st("actor"),
+                slot_code: st("slotCode"),
+                healthy: e.get("isHealthy") != Some(&JsValue::Bool(false)),
+            },
+        ));
+        return;
+    }
+    vm2_slot::lifecycle::LifecycleSink::record_event(
+        &crate::cp_wire::slots::TrackerSink(tracker.clone()),
+        e,
+    );
+}
+
+fn kernel_supports_profile(
+    root: &std::path::Path,
+    vm: &JsValue,
+    env: &vm2_slot::env::SlotEnv,
+    health: Option<&Value>,
+) -> bool {
+    let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+    let home = root.join("vms").join(&id).join("cli-home");
+    let manifest = vm2_slot::kernel_config::active_crag_manifest_for_slot(
+        &root.to_string_lossy(),
+        vm,
+        &home.to_string_lossy(),
+        env,
+        process_arch(),
+    );
+    let caps = health
+        .and_then(|h| h.get("capabilities"))
+        .map(from_serde)
+        .or_else(|| {
+            vm.get("workerStatus")
+                .and_then(|w| w.get("capabilities"))
+                .cloned()
+        });
+    let version = health
+        .and_then(|h| h.get("crag_version").or_else(|| h.get("version")))
+        .map(from_serde);
+    vm2_slot::kernel_config::supports_slot_machine_profile_kernel(
+        manifest.as_ref(),
+        caps.as_ref(),
+        version.as_ref(),
+    )
+}
+
+fn sync_claude_profile_json(
+    root: &std::path::Path,
+    vm: &JsValue,
+    env: &vm2_slot::env::SlotEnv,
+    wipe: bool,
+) {
+    let id = vm.get("id").map(JsValue::to_js_string).unwrap_or_default();
+    if id.is_empty() {
+        return;
+    }
+    let home = root.join("vms").join(&id).join("cli-home");
+    if wipe {
+        for f in [
+            home.join(".claude.json"),
+            home.join(".claude").join(".claude.json"),
+        ] {
+            if std::fs::symlink_metadata(&f).is_ok_and(|m| m.is_file()) {
+                let _ = std::fs::remove_file(&f);
+            }
+        }
+    }
+    let owner = vm2_slot::owner::runtime_file_owner(vm, env);
+    let container_home = vm2_slot::kind::slot_home(vm, &vm2_slot::kind::ModeOpts::default(), env);
+    if let Err(e) = vm2_slot::kernel_config::sync_slot_claude_profile_json(
+        &home.to_string_lossy(),
+        vm,
+        "/run/kin/work",
+        &container_home,
+        owner,
+        vm2_slot::runfiles::Privilege::current(),
+        &vm2_slot::util::SystemClock,
+    ) {
+        tracing::warn!(vm = %id, error = %e, "[p6r] .claude.json sync failed");
+    }
+}
+
+fn process_arch() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        _ => "x64",
+    }
+}
+
+// ----------------------------------------------------------------------------- the runtime
+
+/// Read the proxy geo already recorded in `vm.proxy.geo`, the live proxy pool, or PG `proxies`.
+/// Never initiates an active geo probe.
+pub async fn lookup_recorded_proxy_geo(
+    proxies: &vm2_panel::handlers::proxies::ProxyService,
+    store: &vm2_store::Store,
+    vm: &Value,
+) -> Option<Value> {
+    if let Some(px) = vm.get("proxy") {
+        if let Some(geo) = vm2_hostports::telemetry::proxy_geo_from_row(px) {
+            return Some(geo);
+        }
+    }
+    let vm_id = s(vm, "id");
+    let bound = record_proxy_id(vm);
+    let node_local_id = vm2_hostports::host::node_id(vm).and_then(|nid| {
+        vm2_slot::naming::is_local_egress_proxy(from_serde(vm).get("proxy"))
+            .then(|| vm2_slot::naming::local_egress_id_for_node(&nid))
+    });
+    let target_id = node_local_id.as_deref().unwrap_or(bound.as_str());
+
+    let from_pool = {
+        let ctl = proxies.ctl.lock().await;
+        let rows = ctl.pool.rows();
+        let matched = if !target_id.is_empty() {
+            rows.iter()
+                .find(|r| r.get("id").map(JsValue::to_js_string).as_deref() == Some(target_id))
+                .or_else(|| {
+                    (!bound.is_empty() && Some(bound.as_str()) != node_local_id.as_deref()).then(
+                        || {
+                            rows.iter().find(|r| {
+                                r.get("id").map(JsValue::to_js_string).as_deref()
+                                    == Some(bound.as_str())
+                            })
+                        },
+                    )?
+                })
+        } else if !vm_id.is_empty() {
+            rows.iter().find(|r| {
+                r.get("bound_vm_id").map(JsValue::to_js_string).as_deref() == Some(vm_id.as_str())
+                    || r.get("bound_vm_ids").is_some_and(|ids| match ids {
+                        JsValue::Array(a) => a.iter().any(|x| x.to_js_string() == vm_id),
+                        _ => false,
+                    })
+            })
+        } else {
+            None
+        };
+        matched.and_then(|r| vm2_hostports::telemetry::proxy_geo_from_row(&val(r)))
+    };
+    if from_pool.is_some() {
+        return from_pool;
+    }
+
+    let pg_rows = store.proxies().load_all().await.ok()?;
+    let matched = if !target_id.is_empty() {
+        pg_rows
+            .iter()
+            .find(|r| r.get("id").and_then(Value::as_str) == Some(target_id))
+            .or_else(|| {
+                (!bound.is_empty() && Some(bound.as_str()) != node_local_id.as_deref()).then(
+                    || {
+                        pg_rows
+                            .iter()
+                            .find(|r| r.get("id").and_then(Value::as_str) == Some(bound.as_str()))
+                    },
+                )?
+            })
+    } else if !vm_id.is_empty() {
+        pg_rows
+            .iter()
+            .find(|r| vm2_store::repos::proxies::bound_vm_ids_of(r).contains(&vm_id))
+    } else {
+        None
+    };
+    matched.and_then(|r| vm2_hostports::telemetry::proxy_geo_from_row(&Value::Object(r.clone())))
+}
+
+/// The five P6 / P6b runtimes wired into `SlotsService`.
+pub struct P6Runtime {
+    pub slots: Arc<SlotPlane>,
+    pub host: Arc<HostPlane>,
+    pub engine: Arc<SchedulerEngine>,
+    pub on_resync: ResyncCallback,
+    pub store: vm2_store::Store,
+    pub accounts: Accounts,
+    pub credentials: Arc<HostCredentialsService>,
+    pub codex_cred: Arc<GatewaySlotCredRuntime>,
+    pub gpt_policy: Arc<GptPolicyCache>,
+    p6: vm2_hostports::p6::P6Host,
+    proxies_view: PoolProxies,
+    package_exit: vm2_hostports::package_exit::ControllerPackageExit,
+    package_identity: vm2_slot::identity::source::IdentityPackage,
+    package_credentials: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials,
+    create_env: Arc<vm2_slot::identity::source::IdentityCreateEnv>,
+    /// The Gemini host (`listGeminiEnvs` for `/suppliers`), set once the Gemini panel exists.
+    pub gemini_host: OnceLock<Arc<dyn vm2_gemini_admin::host_api::HostApi>>,
+    crs_mock: bool,
+    /// OAUTH2: the usage probe, its monitor, and reset cards.
+    pub usage: OnceLock<Arc<crate::cp_wire::usage::Usage>>,
+    /// The model policy store behind `/test-models` & `/platform-catalog`.
+    pub models: OnceLock<Arc<vm2_catalog::PolicyStore>>,
+    /// Shared `runVmTestChat` / `count_tokens_loopback` runner bound once `monitors::build` finishes.
+    pub test_chat: OnceLock<crate::cp_wire::monitors::Shared>,
+    /// Shared `LateMonitors` fallback for `MonitorRuntime` methods if invoked via `SlotOpsRuntime`.
+    pub monitors: OnceLock<Arc<crate::cp_wire::monitors::LateMonitors>>,
+}
+
+/// Inputs of [`P6Runtime::new`].
+pub struct P6Inputs {
+    pub slots: Arc<SlotPlane>,
+    pub host: Arc<HostPlane>,
+    pub engine: Arc<SchedulerEngine>,
+    pub on_resync: ResyncCallback,
+    pub store: vm2_store::Store,
+    pub quota: Arc<AccountQuotaBook>,
+    pub quota_flusher: QuotaFlusher,
+    pub credentials: Arc<HostCredentialsService>,
+    pub codex_cred: Arc<GatewaySlotCredRuntime>,
+    pub gpt_policy: Arc<GptPolicyCache>,
+    pub crs_mock: bool,
+}
+
+impl P6Runtime {
+    pub fn new(i: P6Inputs) -> Arc<Self> {
+        let host = i.host.clone();
+        let p6 = host.p6();
+        let afo = host.afo.clone();
+        let package_exit = vm2_hostports::package_exit::ControllerPackageExit::new(
+            i.slots.proxies.clone(),
+            Arc::new(move || afo.get_config()["allow_platform_proxy_fallback"] == json!(true)),
+        );
+        let rest = Arc::new(PackageRest {
+            project_root: host.project_root.clone(),
+            env: host.env.clone(),
+            store: i.store.clone(),
+            tracker: i.slots.tracker.clone(),
+        });
+        let package_identity = vm2_slot::identity::source::IdentityPackage {
+            identity: i.slots.identity.clone(),
+            rest,
+        };
+        let store_e = i.store.clone();
+        let proxies_c = i.slots.proxies.clone();
+        let create_host = Arc::new(vm2_hostports::create_env::HostCreateEnv {
+            kvm: host.kvm_probe.clone(),
+            routing: host.routing.clone(),
+            crag_supported: crate::cp_wire::host::crag_supported(&host.package),
+            wrap: host.wrap.clone(),
+            package: host.package.clone(),
+            ensure_slot: Arc::new(move |id: &str, display: Option<&str>, created: &str| {
+                ensure_slot_code(&store_e, id, None, display, Some(created))
+                    .map(|r| (r.slot_code, r.slot_seq as f64))
+            }),
+            proxy_row: Arc::new(move |proxy_id: &str| {
+                PoolProxies(proxies_c.clone())
+                    .row(proxy_id)
+                    .map(|r| val(&r))
+            }),
+            random: Arc::new(vm2_slot::machine_spec::SystemRandom),
+        });
+        let create_env = Arc::new(vm2_slot::identity::source::IdentityCreateEnv {
+            identity: i.slots.identity.clone(),
+            host: create_host,
+        });
+        let accounts = Accounts {
+            quota: i.quota,
+            flusher: i.quota_flusher,
+            store: i.store.clone(),
+            routing: host.routing.clone(),
+        };
+        let package_credentials = vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials(
+            i.slots.refresh.clone(),
+        );
+        Arc::new(Self {
+            proxies_view: PoolProxies(i.slots.proxies.clone()),
+            package_credentials,
+            slots: i.slots,
+            host,
+            engine: i.engine,
+            on_resync: i.on_resync,
+            store: i.store,
+            accounts,
+            credentials: i.credentials,
+            codex_cred: i.codex_cred,
+            gpt_policy: i.gpt_policy,
+            p6,
+            package_exit,
+            package_identity,
+            create_env,
+            gemini_host: OnceLock::new(),
+            crs_mock: i.crs_mock,
+            usage: OnceLock::new(),
+            models: OnceLock::new(),
+            test_chat: OnceLock::new(),
+            monitors: OnceLock::new(),
+        })
+    }
+
+    pub fn crs_mock_flag(&self) -> bool {
+        self.crs_mock
+    }
+
+    /// OAUTH2: the usage plane (built on first use over this runtime).
+    pub fn usage_plane(self: &Arc<Self>) -> Arc<crate::cp_wire::usage::Usage> {
+        self.usage
+            .get_or_init(|| crate::cp_wire::usage::Usage::new(self.clone()))
+            .clone()
+    }
+
+    /// Attach H-20 Official CC execution hooks (`RefreshCoordinator` OAuth ops + `on_stats`
+    /// persistence into `AccountQuotaBook` / `vm.json`) onto `HostPlane::exec_deps`.
+    pub fn attach_official_cc_hooks(self: &Arc<Self>) {
+        let project_root = self.host.project_root.clone();
+        let refresh_oauth = self.slots.refresh.clone();
+        let refresh_force = self.slots.refresh.clone();
+        let project_root_force = project_root.clone();
+        let rt_stats = Arc::clone(self);
+        let _ = self.host.exec_deps.official_cc_hooks.set(
+            vm2_hostports::official_cc::OfficialCcHooks {
+                oauth_op: Some(Arc::new(
+                    move |vm: Value, op: vm2_oauth::worker::WorkerOp, timeout_ms: u64| {
+                        let root = project_root.clone();
+                        let coord = refresh_oauth.clone();
+                        Box::pin(async move {
+                            let Some(slot) =
+                                crate::cp_wire::refresh_record::oauth_slot_ref(&root, &vm)
+                            else {
+                                return vm2_oauth::worker::failure(
+                                    "proxy_required",
+                                    Some("slot has no exit"),
+                                );
+                            };
+                            coord
+                                .run_oauth_op(
+                                    &slot,
+                                    op,
+                                    &vm2_oauth::worker::WorkerCall {
+                                        timeout_ms: Some(timeout_ms),
+                                        ..Default::default()
+                                    },
+                                    true,
+                                )
+                                .await
+                        })
+                    },
+                )),
+                force_refresh: Some(Arc::new(move |vm: Value, timeout_ms: u64| {
+                    let root = project_root_force.clone();
+                    let coord = refresh_force.clone();
+                    Box::pin(async move {
+                        let Some(slot) = crate::cp_wire::refresh_record::oauth_slot_ref(&root, &vm)
+                        else {
+                            return Err("proxy_required: slot has no exit".to_owned());
+                        };
+                        let outcome = coord
+                            .ensure(
+                                &slot,
+                                &vm2_oauth::refresh::EnsureOptions {
+                                    force: true,
+                                    timeout_ms: Some(timeout_ms),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                        if outcome.ok()
+                            || outcome.mapped.get("status").and_then(Value::as_u64) == Some(200)
+                        {
+                            Ok(())
+                        } else {
+                            let status = outcome
+                                .mapped
+                                .get("status")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0);
+                            let msg = outcome
+                                .mapped
+                                .pointer("/error/message")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    format!("worker credential refresh failed ({status})")
+                                });
+                            Err(msg)
+                        }
+                    })
+                })),
+                on_stats: Some(Arc::new(move |vm_id: String, stats: Value| {
+                    let rt = Arc::clone(&rt_stats);
+                    Box::pin(async move {
+                        rt.handle_official_cc_stats(&vm_id, &stats).await;
+                    })
+                })),
+            },
+        );
+    }
+
+    /// `officialCcStatsHandler(vmId, accountUuid)` (`import-commit.mjs:163-254`).
+    async fn handle_official_cc_stats(self: &Arc<Self>, vm_id: &str, stats: &Value) {
+        use vm2_oauth::probe_one::ProbeHost as _;
+        let usage = self.usage_plane();
+        let probe_host = usage.host.as_ref();
+        let started_at = now_ms();
+        let vm_before = self.record(vm_id);
+        let initial_uuid = vm_before
+            .as_ref()
+            .and_then(|v| v.pointer("/claude/account_uuid"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let initial_account_id = initial_uuid.clone().unwrap_or_else(|| vm_id.to_owned());
+        let reset_generations = self.accounts.quota.reset_generations(&initial_account_id);
+
+        let sub_profile = stats.get("subscription_profile").filter(|v| v.is_object());
+        let saved_subscription = match sub_profile {
+            Some(p) => probe_host.persist_subscription_profile(vm_id, p).await,
+            None => None,
+        };
+
+        let has_identity = ["subscription_type", "email", "account_uuid", "org_uuid"]
+            .iter()
+            .any(|k| vm2_oauth::js::truthy(stats.get(*k)));
+        if has_identity {
+            let updated_vm = probe_host
+                .persist_subscription(vm_id, stats, initial_uuid.as_deref(), None)
+                .await;
+            if saved_subscription.is_none() {
+                let has_both = updated_vm.as_ref().is_some_and(|u| {
+                    vm2_oauth::js::truthy(u.pointer("/claude/account_uuid"))
+                        && vm2_oauth::js::truthy(u.pointer("/claude/org_uuid"))
+                });
+                if has_both {
+                    if let Some(p) = sub_profile {
+                        let _ = probe_host.persist_subscription_profile(vm_id, p).await;
+                    }
+                }
+            }
+            let discovered_email = updated_vm
+                .as_ref()
+                .and_then(|u| u.pointer("/claude/email"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    stats
+                        .get("email")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                })
+                .map(str::to_owned);
+            if let Some(email) = discovered_email {
+                let target_acc_id = updated_vm
+                    .as_ref()
+                    .and_then(|u| u.pointer("/claude/account_uuid"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| initial_uuid.clone())
+                    .or_else(|| {
+                        stats
+                            .get("account_uuid")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                if let Some(ref acc_id) = target_acc_id {
+                    probe_host.rebind_to_vm(acc_id, vm_id, Some(&email));
+                }
+                probe_host.sync_slot_metadata(vm_id, &email);
+                if let Some(active) = probe_host.lifecycle_summary(vm_id) {
+                    let prev_email = active.get("email").and_then(Value::as_str).unwrap_or("");
+                    if prev_email != email {
+                        probe_host.lifecycle_loaded(
+                            vm_id,
+                            active.get("credential_key").unwrap_or(&Value::Null),
+                            active.get("auth_method").unwrap_or(&Value::Null),
+                            target_acc_id.as_deref(),
+                            &email,
+                        );
+                    }
+                }
+            }
+        }
+
+        let latest_vm = self.record(vm_id);
+        let account_id = initial_uuid
+            .or_else(|| {
+                latest_vm
+                    .as_ref()
+                    .and_then(|v| v.pointer("/claude/account_uuid"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| vm_id.to_owned());
+
+        let has_windows = ["five_hour", "seven_day", "seven_day_oi", "extra_usage"]
+            .iter()
+            .any(|k| vm2_oauth::js::truthy(stats.get(*k)));
+        if has_windows {
+            let mut ingest_doc = stats.as_object().cloned().unwrap_or_default();
+            ingest_doc.insert("usage_status".into(), json!(200));
+            ingest_doc.insert("ok".into(), Value::Bool(true));
+            if self.accounts.quota.account(&account_id).is_none() {
+                let email = latest_vm
+                    .as_ref()
+                    .and_then(|v| v.pointer("/claude/email"))
+                    .and_then(Value::as_str);
+                let row = self.accounts.ensure(&account_id, Some(vm_id), email);
+                self.accounts.quota.load(row);
+            }
+            let opts = OauthIngestOpts {
+                started_at: Some(json!(started_at)),
+                reset_generations: (account_id == initial_account_id).then_some(reset_generations),
+                ..Default::default()
+            };
+            let _ = self.accounts.quota.ingest_oauth_usage(
+                &account_id,
+                &Value::Object(ingest_doc),
+                &opts,
+                now_ms() as f64,
+            );
+        }
+
+        let tier = stats
+            .get("account_tier")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let limits_present = stats.get("limits_present") == Some(&Value::Bool(true));
+        let tier_src = stats
+            .get("account_tier_source")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(tier, "pro" | "max") && (limits_present || tier_src == "profile") {
+            let source = if tier_src == "profile" {
+                "profile"
+            } else {
+                "usage"
+            };
+            if self.accounts.quota.account(&account_id).is_none() {
+                let email = latest_vm
+                    .as_ref()
+                    .and_then(|v| v.pointer("/claude/email"))
+                    .and_then(Value::as_str);
+                let row = self.accounts.ensure(&account_id, Some(vm_id), email);
+                self.accounts.quota.load(row);
+            }
+            probe_host.set_account_tier(&account_id, tier, source);
+            probe_host.persist_account_tier(vm_id, tier, source).await;
+            if let Some(vm_now) = self.record(vm_id) {
+                let _ = probe_host.sync_tier_concurrency(&vm_now, vm_id, tier);
+            }
+        } else {
+            let confirmed = self.record(vm_id).is_some_and(|v| {
+                let t = v
+                    .pointer("/claude/account_tier")
+                    .or_else(|| v.get("account_tier"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                matches!(t, "pro" | "max")
+            });
+            if !confirmed {
+                usage.probe_now(vm_id, "official_cc_tier_unconfirmed");
+            }
+        }
+        (self.on_resync)("official_cc_stats");
+    }
+
+    /// Codex-aware scheduler node key (`codex_vm:<id>` for Codex slots, `claude_vm:<id>` otherwise).
+    pub fn node_key(&self, vm_id: &str) -> String {
+        let is_codex = self
+            .slots
+            .vm_store
+            .read(vm_id)
+            .ok()
+            .flatten()
+            .is_some_and(|vm| vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)));
+        if is_codex {
+            format!("codex_vm:{vm_id}")
+        } else {
+            format!("claude_vm:{vm_id}")
+        }
+    }
+
+    pub async fn apply_tier_limits(&self, vm_id: &str, conc: Option<f64>, rpm: Option<f64>) {
+        let lc = self.slots.lifecycle.clone();
+        let id = vm_id.to_owned();
+        let _ = lc
+            .exec
+            .run(vm_id, {
+                let lc = lc.clone();
+                move || async move {
+                    let _ = lc.deps.store.patch(&id, |r| {
+                        let mut pol = r
+                            .get("policy")
+                            .and_then(JsValue::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(n) = conc {
+                            pol.set("maxConcurrency", n);
+                            pol.set("concurrencyOverride", false);
+                        }
+                        if let Some(n) = rpm {
+                            pol.set("maxRpm", n);
+                            pol.set("rpmOverride", false);
+                        }
+                        r.set("policy", JsValue::Object(pol));
+                        vm2_slot::vm_file::Patch::Mutated
+                    });
+                }
+            })
+            .await;
+        if let Some(vm) = self.record(vm_id) {
+            let account = vm
+                .get("claude")
+                .and_then(|c| c.get("account_uuid"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| vm_id.to_owned());
+            if let Some(n) = conc {
+                self.accounts.set_max_concurrency(&account, n, false);
+            }
+            if let Some(n) = rpm {
+                self.accounts.set_max_rpm(&account, n, false);
+            }
+        }
+        (self.on_resync)("tier_limits");
+    }
+
+    /// `usageProbeActive(vm, account)`: served within 5 h, or still holding a sticky.
+    pub fn usage_active(&self, vm_id: &str, account_id: &str) -> bool {
+        const ACTIVE_WINDOW_MS: f64 = 5.0 * 3_600_000.0;
+        let now = now_ms() as f64;
+        let recent = self
+            .accounts
+            .quota
+            .last_used_ms(account_id)
+            .is_some_and(|l| l > 0.0 && now - l < ACTIVE_WINDOW_MS);
+        if recent {
+            return true;
+        }
+        match serde_json::from_value::<scheduler_proto::StickyQuery>(
+            json!({ "node_key": self.node_key(vm_id), "limit": 1 }),
+        ) {
+            Ok(q) => self.engine.query_sticky(&q).total > 0,
+            Err(_) => false,
+        }
+    }
+
+    /// Attach the five runtimes onto `SlotsService`.
+    pub fn attach(self: &Arc<Self>, svc: &mut vm2_panel::handlers::slots::SlotsService) {
+        svc.sched_runtime = Some(self.clone());
+        svc.fleet_runtime = Some(self.clone());
+        svc.ops_runtime = Some(self.clone());
+        svc.create_runtime = Some(self.clone());
+        svc.cred_runtime = Some(self.clone());
+        svc.oauth = Some(self.slots.refresh.clone());
+    }
+
+    async fn client_sync(&self, vm: &Value) -> Value {
+        crate::cp_wire::console::reconcile_slot_client_credentials(
+            &self.host,
+            self.slots.refresh.clone(),
+            Some(&self.slots.runtime),
+            vm,
+            false,
+        )
+        .await
+    }
+
+    fn routing_now(&self) -> Value {
+        (self.host.routing)()
+    }
+
+    fn project_root(&self) -> &std::path::Path {
+        &self.host.project_root
+    }
+
+    fn record(&self, id: &str) -> Option<Value> {
+        self.slots.vm_store.read(id).ok().flatten().map(|o| val(&o))
+    }
+
+    fn engine_unrest_with(&self, vm_id: &str, clear_ban: bool) -> usize {
+        let key = self.node_key(vm_id);
+        self.engine
+            .unrest(UnrestRequest {
+                node_key: NodeKey::from(key.as_str()),
+                model_scope: None,
+                permanent_only: false,
+                clear_ban,
+                credential_replaced: false,
+            })
+            .cleared_cooldowns
+    }
+
+    fn engine_unrest(&self, vm_id: &str) -> usize {
+        self.engine_unrest_with(vm_id, false)
+    }
+
+    fn engine_delete_sticky(&self, vm_id: &str) {
+        if let Ok(q) = serde_json::from_value::<scheduler_proto::StickyQuery>(
+            json!({ "node_key": self.node_key(vm_id) }),
+        ) {
+            let _ = self.engine.delete_sticky(&q);
+        }
+    }
+
+    fn users_pool(&self) -> crate::cp_wire::panel::ShopPgUsers {
+        crate::cp_wire::panel::ShopPgUsers(
+            self.store
+                .db()
+                .pool(vm2_store::pool::PoolRole::Write)
+                .clone(),
+        )
+    }
+
+    fn vm_create_quota(&self, id: &str) -> Option<f64> {
+        let st = self.store.clone();
+        let id = id.to_owned();
+        block(async move { st.users().get_by_id(&id).await })
+            .and_then(Result::ok)
+            .flatten()
+            .map(|u| u.vm_create_quota as f64)
+    }
+
+    fn is_custom_kvm(&self, vm: &Value) -> bool {
+        let js = from_serde(vm);
+        vm2_hostports::host::node_id(vm).is_none()
+            && vm2_slot::kind::is_kvm_runtime(&js)
+            && vm2_slot::kind::is_custom_kvm_mode(
+                &js,
+                &vm2_slot::kind::ModeOpts::default(),
+                &self.host.env,
+            )
+    }
+
+    fn slot_dir(&self, id: &str) -> PathBuf {
+        self.project_root().join("vms").join(id)
+    }
+
+    fn ensure_slot_value(
+        &self,
+        vm_id: &str,
+        email: Option<&str>,
+        display: Option<&str>,
+    ) -> Option<Value> {
+        ensure_slot_code(&self.store, vm_id, email, display, None).map(|r| {
+            json!({
+                "slot_id": r.slot_id, "raw_id": r.raw_id, "provider": r.provider,
+                "slot_seq": r.slot_seq, "slot_code": r.slot_code, "email": r.email,
+                "display_name": r.display_name, "active": r.active,
+                "created_at": r.created_at, "updated_at": r.updated_at,
+            })
+        })
+    }
+
+    fn official_cc(&self, vm_id: &str, manual: bool, incoming: JsObject) -> Value {
+        let (exec, config) = self.host.installer.official_cc();
+        let req = vm2_slot::official_cc::BootstrapReq {
+            vm_id: vm_id.to_owned(),
+            force: true,
+            manual,
+            config: vm2_slot::official_cc::normalize_config(Some(&from_serde(&config))),
+            incoming,
+        };
+        match self.slots.lifecycle.schedule_official_cc(
+            &req,
+            exec.as_ref(),
+            &self.host.official_cc_jobs,
+        ) {
+            vm2_slot::official_cc::Scheduled::Yes => {
+                let lc = self.slots.lifecycle.clone();
+                let jobs = self.host.official_cc_jobs.clone();
+                tokio::spawn(async move {
+                    lc.run_official_cc_bootstrap(&req, exec.as_ref(), &jobs)
+                        .await;
+                });
+                json!({ "scheduled": true, "vmId": vm_id })
+            }
+            vm2_slot::official_cc::Scheduled::No { reason, error } => {
+                let mut o = json!({ "scheduled": false, "reason": reason });
+                if let Some(e) = error {
+                    o["error"] = Value::String(e);
+                }
+                o
+            }
+        }
+    }
+
+    fn resolve_import_proxy(
+        &self,
+        vm: &Value,
+        override_url: Option<&str>,
+    ) -> Result<String, String> {
+        let px = vm.get("proxy").filter(|p| p.is_object());
+        let id = px
+            .and_then(|p| p.get("id"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                vm.get("proxy_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+            });
+        let vm_id = s(vm, "id");
+        let hit = id.and_then(|i| self.proxies_view.row(i)).or_else(|| {
+            (!vm_id.is_empty())
+                .then(|| self.proxies_view.row_for_vm(&vm_id))
+                .flatten()
+        });
+        let ipv6 = self.proxies_view.ipv6_enabled();
+        let probe_src = match override_url {
+            Some(u) => from_serde(&json!({ "url": u })),
+            None => hit
+                .as_ref()
+                .map(|h| JsValue::Object(h.clone()))
+                .or_else(|| px.map(from_serde))
+                .unwrap_or(JsValue::Null),
+        };
+        if let Some(r) = vm2_slot::socks::proxy_blocked_reason(Some(&probe_src), ipv6) {
+            return Err(r.to_owned());
+        }
+        if let Some(h) = &hit {
+            let hv = JsValue::Object(h.clone());
+            let unavailable = if vm2_slot::naming::is_local_egress_proxy(Some(&hv)) {
+                h.get("enabled") == Some(&JsValue::Bool(false))
+            } else {
+                !h.get("enabled").is_some_and(JsValue::truthy)
+                    || matches!(
+                        h.get("status").map(JsValue::to_js_string).as_deref(),
+                        Some("dead" | "fail")
+                    )
+            };
+            if unavailable {
+                return Err("proxy_unavailable".into());
+            }
+        }
+        if let Some(u) = override_url {
+            return vm2_slot::socks::bound_proxy_url(Some(&from_serde(&json!({ "url": u }))), ipv6)
+                .map_err(|_| "proxy_unavailable".to_owned());
+        }
+        let allocated = (!vm_id.is_empty())
+            .then(|| self.proxies_view.row_for_vm(&vm_id))
+            .flatten();
+        let local = |v: Option<&JsValue>| vm2_slot::naming::is_local_egress_proxy(v);
+        if local(hit.as_ref().map(|h| JsValue::Object(h.clone())).as_ref())
+            || local(
+                allocated
+                    .as_ref()
+                    .map(|h| JsValue::Object(h.clone()))
+                    .as_ref(),
+            )
+            || local(px.map(from_serde).as_ref())
+        {
+            if vm2_hostports::host::node_id(vm).is_some() {
+                return Err("proxy_unavailable".into());
+            }
+            return Ok(String::new());
+        }
+        if let Some(a) = &allocated {
+            let url = vm2_slot::exit_control::with_auth(a)
+                .get("url")
+                .map(JsValue::to_js_string)
+                .unwrap_or_default();
+            if !url.is_empty() {
+                let lower = url.to_ascii_lowercase();
+                return Ok(if lower.starts_with("socks5://") {
+                    format!("socks5h://{}", &url["socks5://".len()..])
+                } else {
+                    url
+                });
+            }
+        }
+        if let Some(p) = px {
+            if let Ok(u) = vm2_slot::socks::bound_proxy_url(Some(&from_serde(p)), ipv6) {
+                if !u.is_empty() {
+                    return Ok(u);
+                }
+            }
+        }
+        Err("proxy_required".into())
+    }
+}
+
+// ----------------------------------------------------------------------------- sched
+
+#[async_trait]
+impl SlotSchedRuntime for P6Runtime {
+    async fn unrest_node(&self, vm_id: &str) {
+        self.engine_unrest(vm_id);
+        (self.on_resync)("slot_unrest");
+    }
+
+    async fn unrest_node_with_options(&self, vm_id: &str, clear_ban: bool) {
+        self.engine_unrest_with(vm_id, clear_ban);
+        (self.on_resync)("slot_unrest");
+    }
+
+    fn notify_capacity(&self, _key: &str) {
+        (self.on_resync)("notify_capacity");
+    }
+
+    async fn wait_drained(&self, ids: &[String]) -> (bool, f64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+        loop {
+            let inflight: u32 = ids
+                .iter()
+                .map(|id| self.engine.node_inflight(&self.node_key(id)))
+                .sum();
+            if inflight == 0 {
+                return (true, 0.0);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return (false, f64::from(inflight));
+            }
+            tokio::time::sleep(Duration::from_millis(DRAIN_POLL_MS)).await;
+        }
+    }
+
+    async fn clear_account_cooldowns(&self, vm: &Value, keys: &[String]) -> (u32, u32, u32) {
+        let vm_id = s(vm, "id");
+        let (mut rc, mut uf, mut hr) = (0u32, 0u32, 0u32);
+        for key in keys {
+            let cleared = self
+                .store
+                .account_runtime()
+                .clear_account_cooldown(key, Some(&vm_id))
+                .await;
+            if let Ok(c) = cleared {
+                if *c.value() {
+                    rc += 1;
+                }
+                c.publish(self.store.cache().as_ref());
+            }
+            if let Some(mut acc) = self.accounts.get(key) {
+                if let Some((flag, headers)) = acct::clear_usage_flags(&mut acc) {
+                    uf += u32::from(flag);
+                    hr += u32::from(headers);
+                    if flag || headers {
+                        self.accounts.save(acc);
+                    }
+                }
+            }
+        }
+        self.engine_delete_sticky(&vm_id);
+        self.engine_unrest(&vm_id);
+        (rc, uf, hr)
+    }
+
+    fn user_exists(&self, id: &str) -> bool {
+        self.users_pool().exists_by_id(id)
+    }
+
+    fn allow_external_owner_ids(&self) -> bool {
+        self.p6.allow_external_owner_ids()
+    }
+
+    fn supplier_tag(&self, vm_id: &str) -> Option<Value> {
+        self.p6.supplier_tag(vm_id)
+    }
+
+    fn active_changed(&self, vm_id: Option<&str>) {
+        if let Some(id) = vm_id {
+            if let Some(vm) = self.record(id) {
+                let acc = vm
+                    .get("claude")
+                    .and_then(|c| c.get("account_uuid"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| id.to_owned());
+                let email = vm
+                    .get("claude")
+                    .and_then(|c| c.get("email"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                self.accounts.ensure(&acc, Some(id), email.as_deref());
+            }
+        }
+        (self.on_resync)("active_vm");
+    }
+
+    fn lifecycle_event(&self, kind: &str, event: Value) {
+        let sink = crate::cp_wire::slots::TrackerSink(self.slots.tracker.clone());
+        let o = obj(&event);
+        match kind {
+            "credential_state_change" => {
+                vm2_slot::lifecycle::LifecycleSink::credential_state_change(&sink, o)
+            }
+            "credential_ended" => vm2_slot::lifecycle::LifecycleSink::credential_ended(&sink, o),
+            _ => vm2_slot::lifecycle::LifecycleSink::record_event(&sink, o),
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------- fleet
+
+#[async_trait]
+impl SlotFleetRuntime for P6Runtime {
+    fn proxies(&self) -> &dyn vm2_slot::package::PackageProxies {
+        &self.proxies_view
+    }
+    fn package_exit(&self) -> &dyn vm2_slot::package_import::PackageExit {
+        &self.package_exit
+    }
+    fn package_identity(&self) -> &dyn vm2_slot::package_import::PackageIdentity {
+        &self.package_identity
+    }
+    fn package_credentials(&self) -> &dyn vm2_slot::package_import::PackageCredentials {
+        &self.package_credentials
+    }
+    fn fleet_ops(&self) -> &dyn vm2_slot::fleet::FleetOps {
+        self.host.exec.fleet.as_ref()
+    }
+    fn routing(&self) -> Value {
+        self.routing_now()
+    }
+    fn user_vm_create_quota(&self, id: &str) -> Option<f64> {
+        self.vm_create_quota(id)
+    }
+    fn afo_config(&self) -> Value {
+        self.p6.afo_config()
+    }
+    fn occupied_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .accounts
+            .list()
+            .iter()
+            .filter_map(|a| {
+                a.get("account_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        out.extend(vm2_slot::lifecycle::VmPgMirror::pending_deletes(
+            self.slots.mirror.as_ref(),
+        ));
+        out.sort();
+        out.dedup();
+        out
+    }
+    fn telemetry_default_enabled(&self) -> bool {
+        self.routing_now()
+            .get("telemetry")
+            .and_then(|t| t.get("default_enabled"))
+            == Some(&Value::Bool(true))
+    }
+    fn check_supplier(
+        &self,
+        options: &Value,
+        owner: Option<&str>,
+    ) -> Result<bool, (u16, String, String)> {
+        self.p6.check_supplier(options, owner)
+    }
+    fn apply_supplier(&self, vm_id: &str, options: &Value, owner: Option<&str>) {
+        let _ = self.p6.apply_supplier(vm_id, options, owner);
+    }
+    async fn fill_timezone(&self, vm_id: &str) {
+        vm2_slot::lifecycle::SlotRuntime::fill_timezone(self.slots.runtime.as_ref(), vm_id).await;
+    }
+    async fn reload(&self, vm: &Value) -> (bool, Option<String>) {
+        let r =
+            vm2_slot::lifecycle::SlotRuntime::reload(self.slots.runtime.as_ref(), &obj(vm)).await;
+        (r.ok, r.error.or(r.code))
+    }
+    async fn bring_up(&self, vm_id: &str, bind_subscription: bool) -> Value {
+        let Some(vm) = self.record(vm_id) else {
+            return json!({ "start_error": "vm not found", "official_cc_bootstrap": null, "probe": null });
+        };
+        let mut start_error: Option<String> = None;
+        let bound = vm.get("proxy").is_some_and(|p| {
+            p.get("id").is_some_and(|i| !i.is_null())
+                || p.get("url")
+                    .is_some_and(|u| u.as_str().is_some_and(|s| !s.is_empty()))
+        });
+        if !bound {
+            start_error = Some("no_exit".into());
+        } else {
+            let boot = vm2_slot::lifecycle::SlotRuntime::start_ready(
+                self.slots.runtime.as_ref(),
+                &obj(&vm),
+                vm2_slot::lifecycle::StartOpts {
+                    recreate: false,
+                    bind_subscription,
+                    by: "import",
+                    pinned_image_id: None,
+                    allow_missing_credential: false,
+                    use_installed_crag: false,
+                },
+            )
+            .await;
+            let lc = &self.slots.lifecycle;
+            if !boot.ok {
+                let err = boot
+                    .error
+                    .clone()
+                    .or(boot.code.clone())
+                    .unwrap_or_else(|| "runtime start failed".into());
+                let code = boot.code.clone().unwrap_or_default();
+                let crag = vm2_slot::engine::resolve_kernel_dataplane(
+                    &from_serde(&vm),
+                    &from_serde(&self.routing_now()),
+                ) == Some("crag");
+                let deferred = crag
+                    && (code.starts_with("license_")
+                        || matches!(
+                            code.as_str(),
+                            "slot_limit_reached"
+                                | "crag_subscription_unavailable"
+                                | "crag_subscription_authority_unavailable"
+                        ));
+                let id = vm_id.to_owned();
+                let msg: String = err.chars().take(240).collect();
+                let _ = lc
+                    .exec
+                    .run(vm_id, {
+                        let lc = lc.clone();
+                        move || async move {
+                            let _ = lc.deps.store.patch(&id, |r| {
+                                r.set("status", if deferred { "stopped" } else { "error" });
+                                if !deferred {
+                                    let mut d = JsObject::new();
+                                    d.set("message", msg.as_str());
+                                    let _ = vm2_slot::schedule_state::apply_unschedulable(
+                                        r,
+                                        "runtime_start_failed",
+                                        Some(JsValue::Object(d)),
+                                        now_ms(),
+                                    );
+                                }
+                                vm2_slot::vm_file::Patch::Mutated
+                            });
+                        }
+                    })
+                    .await;
+                start_error = Some(err);
+            } else {
+                let id = vm_id.to_owned();
+                let _ = lc
+                    .exec
+                    .run(vm_id, {
+                        let lc = lc.clone();
+                        move || async move {
+                            let _ = lc.deps.store.patch(&id, |r| {
+                                r.set("status", "running");
+                                vm2_slot::vm_file::Patch::Mutated
+                            });
+                        }
+                    })
+                    .await;
+            }
+        }
+        let vm = self.record(vm_id).unwrap_or(vm);
+        let js = obj(&vm);
+        let has_cred = vm.get("claude").is_some_and(|c| {
+            c.get("access_token")
+                .is_some_and(|t| t.as_str().is_some_and(|s| !s.is_empty()))
+                || c.get("has_access") == Some(&Value::Bool(true))
+        }) || vm2_slot::lifecycle::CredentialPort::has_schedulable_credential(
+            &crate::cp_wire::slots::FileCredentials {
+                project_root: self.project_root().to_path_buf(),
+            },
+            &js,
+        );
+        let bootstrap = if let Some(e) = &start_error {
+            json!({ "scheduled": false, "reason": if e == "no_exit" { "no_exit" } else { "start_failed" } })
+        } else if vm2_slot::kind::is_codex_vm(&JsValue::Object(js.clone())) {
+            json!({ "scheduled": false, "reason": "gpt_slot" })
+        } else if !has_cred {
+            json!({ "scheduled": false, "reason": "no_credential" })
+        } else if !vm2_slot::official_cc::can_official_cc(&js) {
+            json!({ "scheduled": false, "reason": "credential_mode_unsupported" })
+        } else {
+            self.official_cc(vm_id, true, JsObject::new())
+        };
+        json!({
+            "start_error": start_error,
+            "official_cc_bootstrap": bootstrap,
+            "probe": match self.usage.get() {
+                Some(u) => vm2_oauth::probe_one::bring_up_probe_field(&u.probe_one(vm_id, true, false).await),
+                None => json!({ "ok": false, "error": "usage_probe_unwired" }),
+            },
+        })
+    }
+    async fn reconcile_fingerprint(&self, vm_id: &str) -> Value {
+        reconcile_fingerprint_value(self, vm_id).await
+    }
+}
+
+async fn reconcile_fingerprint_value(rt: &P6Runtime, vm_id: &str) -> Value {
+    let home = rt.slot_dir(vm_id).join("cli-home");
+    let official = vm2_slot::official_cc::read_official_identity(&home);
+    let has_identity = ["machine_id", "user_id", "account_uuid"]
+        .iter()
+        .any(|k| official.get(k).is_some_and(JsValue::truthy));
+    if !has_identity {
+        return json!({ "wrote": false, "reason": "no_official_identity" });
+    }
+    let lc = rt.slots.lifecycle.clone();
+    let id = vm_id.to_owned();
+    let out = lc
+        .exec
+        .run(vm_id, {
+            let lc = lc.clone();
+            move || async move {
+                let mut wrote = false;
+                let _ = lc.deps.store.patch(&id, |r| {
+                    let prev = r
+                        .get("fingerprint")
+                        .and_then(JsValue::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mp = r
+                        .get("machine_profile")
+                        .and_then(JsValue::as_object)
+                        .cloned();
+                    let next = vm2_slot::official_cc::reconcile_fingerprint(
+                        &prev,
+                        &official,
+                        mp.as_ref(),
+                        &vm2_jscompat::time::now_iso(),
+                    );
+                    r.set("fingerprint", next);
+                    wrote = true;
+                    vm2_slot::vm_file::Patch::Mutated
+                });
+                wrote
+            }
+        })
+        .await
+        .unwrap_or(false);
+    json!({ "wrote": out })
+}
+
+// ----------------------------------------------------------------------------- create
+
+#[async_trait]
+impl SlotCreateRuntime for P6Runtime {
+    async fn factory(
+        &self,
+        body: &JsObject,
+        caller: vm2_slot::lifecycle::create::Caller,
+    ) -> Box<dyn vm2_slot::lifecycle::create::RecordFactory + '_> {
+        let afo = self.p6.afo_config();
+        let pick = |k: &str| {
+            afo.get(k)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned)
+        };
+        Box::new(vm2_slot::lifecycle::create::BodyFactory {
+            body: body.clone(),
+            routing: from_serde(&self.routing_now()),
+            caller,
+            env: self.create_env.as_ref(),
+            now_ms: now_ms(),
+            defaults: vm2_slot::lifecycle::create::CreateDefaults {
+                runtime: pick("default_runtime_type"),
+                kernel: pick("default_kernel"),
+            },
+        })
+    }
+    fn historic_ids(&self) -> Vec<String> {
+        self.accounts
+            .list()
+            .iter()
+            .filter_map(|a| {
+                a.get("account_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect()
+    }
+    fn user_vm_create_quota(&self, id: &str) -> Option<f64> {
+        self.vm_create_quota(id)
+    }
+    fn afo_enabled(&self) -> bool {
+        self.p6.afo_enabled()
+    }
+    fn check_supplier(
+        &self,
+        body: &Value,
+        owner: Option<&str>,
+    ) -> Result<(), (u16, String, String)> {
+        self.p6.check_supplier(body, owner).map(|_| ())
+    }
+    fn apply_supplier(&self, vm_id: &str, body: &Value, owner: Option<&str>) -> Option<Value> {
+        self.p6.apply_supplier(vm_id, body, owner)
+    }
+    fn exit_row(&self, _vm_id: &str, proxy_id: &str) -> Option<Value> {
+        self.proxies_view.row(proxy_id).map(|r| val(&r))
+    }
+}
+
+// ----------------------------------------------------------------------------- ops
+
+fn claude_reset_answer(vm_id: &str, r: Value, source: &str) -> Answer {
+    if r.get("ok") != Some(&Value::Bool(true)) {
+        let status = r.get("status").and_then(Value::as_u64).unwrap_or(400) as u16;
+        let ty = if status == 404 {
+            "not_found_error"
+        } else if status >= 500 {
+            "upstream_error"
+        } else if status == 409 {
+            "api_error"
+        } else {
+            "invalid_request_error"
+        };
+        let code = r
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("claude_reset_failed");
+        let message = r
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Claude 限额重置失败");
+        return Answer {
+            status,
+            body: json!({ "ok": false, "error": { "type": ty, "code": code, "message": message } }),
+        };
+    }
+    let mut data = Map::new();
+    data.insert("vm_id".into(), json!(vm_id));
+    data.insert("source".into(), json!(source));
+    if let Value::Object(m) = r {
+        for (k, v) in m {
+            data.insert(k, v);
+        }
+    }
+    Answer::ok(json!({ "ok": true, "data": Value::Object(data) }))
+}
+
+fn monitors_not_ready() -> OpsError {
+    OpsError {
+        status: 503,
+        code: "monitors_unavailable".into(),
+        message: "background monitors are not assembled yet".into(),
+    }
+}
+
+#[async_trait]
+impl SlotOpsRuntime for P6Runtime {
+    fn routing(&self) -> Value {
+        self.routing_now()
+    }
+    fn afo_view(&self) -> Value {
+        self.p6.afo_view()
+    }
+    fn afo_config(&self) -> Value {
+        self.p6.afo_config()
+    }
+    fn afo_update(&self, body: &Value) -> Result<Value, OpsError> {
+        let out = self.p6.afo_update(body)?;
+        (self.on_resync)("afo_mode_updated");
+        Ok(out)
+    }
+    fn supplier_tags(&self, kind: &str) -> Vec<(String, Value)> {
+        self.p6.supplier_tags(kind)
+    }
+    async fn gemini_envs(&self) -> Vec<Value> {
+        let Some(h) = self.gemini_host.get() else {
+            return Vec::new();
+        };
+        match h.call("list", json!({})).await {
+            Ok(out) => out
+                .get("environments")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        }
+    }
+    fn supplier_apply(
+        &self,
+        vm_id: &str,
+        body: &Value,
+        fallback_owner: Option<&str>,
+        default_source: &str,
+    ) -> Result<Option<Value>, OpsError> {
+        self.p6
+            .supplier_apply(vm_id, body, fallback_owner, default_source)
+    }
+    fn supplier_tag(&self, vm_id: &str) -> Option<Value> {
+        self.p6.supplier_tag(vm_id)
+    }
+    fn user_exists(&self, id: &str) -> bool {
+        self.users_pool().exists_by_id(id)
+    }
+    fn success_count_since(&self, vm_id: &str, since: Option<&str>) -> f64 {
+        let Some(raw) = since.map(str::trim).filter(|s| !s.is_empty()) else {
+            return 0.0;
+        };
+        let cutoff = vm2_panel::handlers::slots::js::date_parse(raw)
+            .and_then(vm2_jscompat::time::iso_millis)
+            .unwrap_or_else(|| raw.to_owned());
+        let st = self.store.clone();
+        let id = vm_id.to_owned();
+        let sql = format!(
+            "SELECT count(*) AS c FROM usage_logs WHERE vm_id = $1 AND created_at >= $2 AND {}",
+            vm2_panel::handlers::usage_logs::success_pred()
+        );
+        block(async move {
+            let c = st.db().heavy().await.ok()?;
+            let row = c.query_one(&sql, &[&id, &cutoff]).await.ok()?;
+            row.try_get::<_, i64>(0).ok()
+        })
+        .flatten()
+        .map_or(0.0, |n| n as f64)
+    }
+    fn set_max_rpm_for_vm(&self, vm_id: &str, rpm: f64) {
+        self.accounts.set_max_rpm_for_vm(vm_id, rpm, true);
+        (self.on_resync)("account_limits");
+    }
+    fn scheduler_config_changed(&self, reason: &str) {
+        (self.on_resync)(reason);
+    }
+    fn account_limits(&self, vm: &Value, concurrency: bool, rpm: bool) {
+        let id = vm
+            .get("claude")
+            .and_then(|c| c.get("account_uuid"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| s(vm, "id"));
+        if id.is_empty() {
+            return;
+        }
+        let p = vm.get("policy").cloned().unwrap_or(Value::Null);
+        let truthy = |v: Option<&Value>| {
+            matches!(v, Some(Value::Bool(true)))
+                || v.and_then(Value::as_f64).is_some_and(|n| n != 0.0)
+        };
+        if concurrency {
+            self.accounts.set_max_concurrency(
+                &id,
+                num(p.get("maxConcurrency")),
+                truthy(p.get("concurrencyOverride")),
+            );
+        }
+        if rpm {
+            self.accounts
+                .set_max_rpm(&id, num(p.get("maxRpm")), truthy(p.get("rpmOverride")));
+        }
+        (self.on_resync)("account_limits");
+    }
+    fn test_schedule_get(&self, vm_id: &str) -> Value {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .map_or(Value::Null, |m| m.test_schedule_get(vm_id))
+    }
+    fn test_schedule_save(&self, vm_id: &str, body: &Value) -> Result<Value, OpsError> {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .ok_or_else(monitors_not_ready)?
+            .test_schedule_save(vm_id, body)
+    }
+    fn test_schedule_remove(&self, vm_id: &str) {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        if let Some(m) = self.monitors.get() {
+            m.test_schedule_remove(vm_id);
+        }
+    }
+    fn test_schedule_default(&self) -> Value {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .map_or(Value::Null, |m| m.test_schedule_default())
+    }
+    fn test_schedule_save_default(&self, schedule: &Value) -> Result<Value, OpsError> {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .ok_or_else(monitors_not_ready)?
+            .test_schedule_save_default(schedule)
+    }
+    fn test_schedule_clear_default(&self) {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        if let Some(m) = self.monitors.get() {
+            m.test_schedule_clear_default();
+        }
+    }
+    fn test_schedule_sync(&self, body: &Value) -> Result<Value, OpsError> {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .ok_or_else(monitors_not_ready)?
+            .test_schedule_sync(body)
+    }
+    async fn lifecycles(&self, filters: &Value, with_summary: bool) -> Option<Value> {
+        let f = crate::cp_wire::panelwb::with_name_search(&self.store, filters).await;
+        let repo = self.store.credential_lifecycles();
+        let (items, total) = repo.list(&f).await.ok()?;
+        let mut rows: Vec<Value> = items
+            .iter()
+            .filter_map(|l| serde_json::to_value(l).ok())
+            .collect();
+        vm2_panel::handlers::slots::lifecycle_view::sort_lifecycle_rows(
+            &mut rows,
+            f.get("sort").and_then(Value::as_str),
+        );
+        let items = crate::cp_wire::panelwb::lifecycle_rows(&self.store, rows, true).await;
+        let mut out = json!({ "items": items, "total": total });
+        if with_summary {
+            if let Ok(sum) = repo.summarize(&f).await {
+                out["summary"] = sum;
+            }
+        }
+        Some(out)
+    }
+    fn usage_history(&self) -> Option<Value> {
+        let st = self.store.clone();
+        block(async move { crate::cp_wire::panelwb::usage_history(&st).await }).flatten()
+    }
+    async fn lifecycle_events(&self, filters: &Value) -> Option<Value> {
+        let f = crate::cp_wire::panelwb::with_name_search(&self.store, filters).await;
+        let (items, total, by_type) = self
+            .store
+            .credential_lifecycles()
+            .query_events(&f)
+            .await
+            .ok()?;
+        let rows: Vec<Value> = items
+            .iter()
+            .filter_map(|e| serde_json::to_value(e).ok())
+            .collect();
+        let items = crate::cp_wire::panelwb::lifecycle_rows(&self.store, rows, false).await;
+        Some(json!({ "items": items, "total": total, "by_event_type": by_type }))
+    }
+    fn health(
+        &self,
+        vm_id: &str,
+        now: i64,
+        slots: u32,
+        slot_min: u32,
+        since: &str,
+    ) -> Option<(Value, Value)> {
+        let reader = vm2_store::usage_health::UsageHealth::new(self.store.clone());
+        let id = vm_id.to_owned();
+        let since = since.to_owned();
+        block(async move {
+            let buckets = reader
+                .health_buckets(now, Some(&id), slots, slot_min)
+                .await
+                .ok()?;
+            let top = reader.top_errors(&id, &since, 5.0).await.ok()?;
+            let mine = buckets
+                .iter()
+                .find(|(k, _)| *k == id)
+                .map_or(Value::Null, |(_, b)| {
+                    vm2_store::usage_health::buckets_json(b)
+                });
+            Some((mine, top))
+        })
+        .flatten()
+    }
+    async fn diagnose(&self, vm: &Value, internal: bool) -> Value {
+        crate::cp_wire::diagnose::diagnose_slot(&self.slots, &self.host, vm, internal).await
+    }
+    async fn exit_probe(&self, vm: &Value) -> Value {
+        let px = vm.get("proxy");
+        let Some(pid) = px
+            .and_then(|p| p.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return json!({ "ok": false, "code": "proxy_required", "error": "槽位未绑定出口" });
+        };
+        if let Some(probe) = self.slots.probe.get() {
+            let v = probe.probe_by_id(pid).await;
+            if v.get("ok") == Some(&Value::Bool(true)) || v.get("geo").is_some() {
+                return json!({ "ok": true, "proxy_id": pid, "probe": v });
+            }
+        }
+        json!({ "ok": false, "code": "geo_lookup_failed", "error": "exit geo probe unavailable" })
+    }
+    async fn credentials_sync(&self, vm: &Value) -> Result<(), Answer> {
+        let id = s(vm, "id");
+        let r = self.client_sync(vm).await;
+        if r.get("ok") != Some(&Value::Bool(true)) {
+            let status = r.get("status").and_then(Value::as_u64).unwrap_or(502) as u16;
+            return Err(Answer { status, body: r });
+        }
+        if !id.is_empty() && (vm2_hostports::host::node_id(vm).is_some() || self.is_custom_kvm(vm))
+        {
+            let slot_dir = self.slot_dir(&id);
+            if let Err(e) = self.credentials.sync_slot_credentials(&id, &slot_dir).await {
+                return Err(Answer {
+                    status: 502,
+                    body: json!({
+                        "ok": false,
+                        "error": { "code": "credentials_sync_failed", "message": e }
+                    }),
+                });
+            }
+        }
+        Ok(())
+    }
+    async fn collect_identity(&self, vm: &Value) -> Value {
+        self.host.exec_deps.collect_identity(vm).await
+    }
+    async fn usage_query(&self, vm: Option<&Value>, force_reconcile: bool) -> Answer {
+        let Some(u) = self.usage.get().cloned() else {
+            return Answer {
+                status: 503,
+                body: json!({ "ok": false, "error": { "code": "usage_probe_unwired", "message": "usage plane not attached" } }),
+            };
+        };
+        let r = u.active_query(vm, force_reconcile).await;
+        Answer {
+            status: r["status"].as_u64().unwrap_or(502) as u16,
+            body: r["body"].clone(),
+        }
+    }
+    async fn probe_one(&self, vm_id: &str) -> Answer {
+        let Some(u) = self.usage.get().cloned() else {
+            return Answer {
+                status: 503,
+                body: json!({ "ok": false, "error": { "code": "usage_probe_unwired", "message": "usage plane not attached" } }),
+            };
+        };
+        let r = u.probe_one(vm_id, true, true).await;
+        match r.get("status").and_then(Value::as_u64) {
+            Some(st) => Answer {
+                status: st as u16,
+                body: r["body"].clone(),
+            },
+            None => Answer::ok(r),
+        }
+    }
+    async fn probe_all(&self, hop: &Value, force: &Value) -> Value {
+        let Some(u) = self.usage.get().cloned() else {
+            return json!({ "ok": false, "error": "usage_probe_unwired", "items": [] });
+        };
+        u.probe_all(
+            vm2_oauth::js::truthy(Some(hop)),
+            vm2_oauth::js::truthy(Some(force)),
+        )
+        .await
+    }
+    async fn claude_reset_query(&self, vm_id: &str) -> Answer {
+        let Some(u) = self.usage.get().cloned() else {
+            return claude_reset_answer(
+                vm_id,
+                json!({ "ok": false, "error": "claude_reset_unwired", "message": "usage plane not attached", "status": 503 }),
+                "claude-reset-credits",
+            );
+        };
+        let ports = crate::cp_wire::usage::ResetPorts {
+            rt: u.host.rt.clone(),
+        };
+        let r = vm2_oauth::reset_redeem::query_reset_credits(&ports, &ports, vm_id).await;
+        claude_reset_answer(vm_id, r, "claude-reset-credits")
+    }
+    async fn claude_reset_redeem(&self, vm_id: &str, key: Option<&str>, card: &Value) -> Answer {
+        let Some(usage) = self.usage.get().cloned() else {
+            return claude_reset_answer(
+                vm_id,
+                json!({ "ok": false, "error": "claude_reset_unwired", "message": "usage plane not attached", "status": 503 }),
+                "claude-reset-redeem",
+            );
+        };
+        let me = usage.host.rt.clone();
+        let ports = crate::cp_wire::usage::ResetPorts { rt: me.clone() };
+        let quota = self.accounts.quota.clone();
+        let accounts_rows = me.clone();
+        let on = move |c: vm2_oauth::reset_redeem::ResetConfirmed| {
+            if c.account_id.is_empty()
+                || c.receipt_account_id.as_deref() != Some(c.account_id.as_str())
+            {
+                return;
+            }
+            if quota.account(&c.account_id).is_none() {
+                let row = accounts_rows.accounts.ensure(&c.account_id, None, None);
+                quota.load(row);
+            }
+            let applied = quota
+                .record_quota_reset(
+                    &c.account_id,
+                    &c.cleared,
+                    c.at.as_ref().map(|a| json!(a)).as_ref(),
+                    Some(&c.operation_id),
+                    now_ms() as f64,
+                    c.replayed,
+                )
+                .is_some_and(|(applied, _, _)| applied);
+            if applied {
+                usage.cache.clear(Some(&c.account_id));
+            }
+        };
+        let r = vm2_oauth::reset_redeem::redeem_reset_credit(&ports, &ports, vm_id, key, card, &on)
+            .await;
+        claude_reset_answer(vm_id, r, "claude-reset-redeem")
+    }
+    async fn test_models(&self, vm_id: &str, platform: &str, _refresh: bool) -> Value {
+        let slot_kind = if !vm_id.is_empty() {
+            self.slots.vm_store.read(vm_id).ok().flatten().map(|vm| {
+                if vm2_slot::kind::is_codex_vm(&JsValue::Object(vm)) {
+                    "openai"
+                } else {
+                    "anthropic"
+                }
+            })
+        } else {
+            None
+        };
+        let kind = slot_kind.unwrap_or(platform);
+        match kind {
+            "openai" | "codex" | "gpt" => json!({
+                "platform": "openai",
+                "models": self.gpt_policy.models(),
+            }),
+            "google" | "gemini" => match self.models.get() {
+                Some(m) => json!({ "platform": "google", "models": m.gemini_models() }),
+                None => json!({ "platform": "google", "models": [] }),
+            },
+            _ => match self.models.get() {
+                Some(m) => vm2_panel::handlers::slots::lifecycle_view::test_models_view(
+                    kind,
+                    &m.official_models(),
+                    &m.claude_models(),
+                ),
+                None => vm2_panel::handlers::slots::lifecycle_view::test_models_view(
+                    kind,
+                    &json!([]),
+                    &json!([]),
+                ),
+            },
+        }
+    }
+    fn health_monitor_config(&self) -> Option<Value> {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors.get().and_then(|m| m.health_monitor_config())
+    }
+    fn health_monitor_snapshot(&self) -> Option<Value> {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .and_then(|m| m.health_monitor_snapshot())
+    }
+    fn health_monitor_snapshots(&self) -> Option<Value> {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        self.monitors
+            .get()
+            .and_then(|m| m.health_monitor_snapshots())
+    }
+    async fn health_monitor_run(&self, platform: &str, model: Option<&str>) -> Value {
+        use vm2_panel::handlers::slots::ops::MonitorRuntime as _;
+        match self.monitors.get() {
+            Some(m) => m.health_monitor_run(platform, model).await,
+            None => Value::Null,
+        }
+    }
+    async fn platform_catalog(&self) -> Value {
+        let (anthropic, google) = match self.models.get() {
+            Some(m) => (m.claude_catalog_ids(), m.gemini_catalog_ids()),
+            None => (Vec::new(), Vec::new()),
+        };
+        json!({
+            "anthropic": anthropic,
+            "openai": self.gpt_policy.catalog_ids(),
+            "google": google,
+        })
+    }
+    fn usage_monitor_config(&self) -> Option<Value> {
+        self.usage.get().map(|u| u.monitor().config().to_value())
+    }
+    fn usage_monitor_snapshot(&self) -> Option<Value> {
+        self.usage.get().and_then(|u| u.monitor().snapshot())
+    }
+    async fn usage_monitor_run(&self) -> Value {
+        match self.usage.get() {
+            Some(u) => u.monitor().run_once().await,
+            None => json!({ "ok": false, "error": "usage_probe_unwired" }),
+        }
+    }
+    fn inventory(&self) -> (Option<Value>, bool, Value) {
+        (None, false, Value::Null)
+    }
+    fn inventory_start(&self) {}
+    async fn reconcile_fingerprint(&self, vm_id: &str) -> Value {
+        reconcile_fingerprint_value(self, vm_id).await
+    }
+    async fn create_options(&self) -> Value {
+        self.p6.create_options().await
+    }
+    async fn test_chat(&self, vm_id: &str, args: &Value) -> Value {
+        match self.test_chat.get() {
+            Some(s) => s.panel_test_chat(vm_id, args).await,
+            None => json!({
+                "ok": false,
+                "vm_id": vm_id,
+                "error": { "code": "monitors_unavailable", "message": "slot test chat is not wired yet" },
+                "log": [],
+                "duration_ms": 0,
+            }),
+        }
+    }
+    async fn count_tokens(&self, vm_id: &str, body: &Value, timeout_ms: f64) -> Value {
+        match self.test_chat.get() {
+            Some(s) => s.count_tokens_loopback(vm_id, body, timeout_ms).await,
+            None => json!({
+                "ok": false,
+                "status": 503,
+                "body": { "error": { "code": "missing_api_key", "message": "gateway loopback unavailable" } },
+                "via": "v1-loopback",
+            }),
+        }
+    }
+    async fn desktop_status(&self, vm: &Value) -> Result<Value, String> {
+        self.p6.desktop_status(vm).await
+    }
+    async fn desktop_set(&self, vm_id: &str, enabled: bool) -> Value {
+        self.p6.desktop_set(vm_id, enabled).await
+    }
+}
+
+// ----------------------------------------------------------------------------- cred (P6b)
+
+static AUTH_SESSIONS: std::sync::LazyLock<vm2_oauth::auth_url::AuthUrlSessions> =
+    std::sync::LazyLock::new(vm2_oauth::auth_url::AuthUrlSessions::new);
+
+fn stop_setup_token_session_files(project_root: &std::path::Path, vm_id: &str) {
+    if !vm2_slot::vm_file::is_valid_vm_id(vm_id) {
+        return;
+    }
+    let dir = vm2_oauth::setup_token::setup_token_session_dir(project_root, vm_id);
+    for name in [
+        "code.inbox",
+        "token",
+        "pty.pid",
+        "child.pid",
+        "pty.out",
+        "status.json",
+    ] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
+fn unwired_helper(what: &str) -> HelperError {
+    HelperError::new(
+        "oauth_exchange_unwired",
+        &format!("{what} is not wired yet (vm2-oauth in-slot exchange)"),
+    )
+}
+
+#[async_trait]
+impl SlotCredRuntime for P6Runtime {
+    fn routing(&self) -> Value {
+        self.routing_now()
+    }
+
+    fn require_slot_proxy(&self, vm: &Value, body: &Value) -> Result<String, ProxyRefusal> {
+        let over = body
+            .get("proxy_url")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        match self.resolve_import_proxy(vm, over) {
+            Ok(u) => Ok(u),
+            Err(_) if self.crs_mock && body.get("require_proxy") == Some(&Value::Bool(false)) => {
+                Ok(String::new())
+            }
+            Err(reason) => Err(ProxyRefusal {
+                status: 400,
+                message: match reason.as_str() {
+                    "ipv6_disabled" => "IPv6 已关闭，请在设置 → SOCKS5 开启 IPv6 代理出口",
+                    "proxy_unavailable" => "虚拟机 SOCKS5 不可用，请先更换或探测代理再转换凭证",
+                    _ => "虚拟机未绑定 SOCKS5，请先分配代理再转换凭证",
+                }
+                .into(),
+                reason: Some(reason),
+            }),
+        }
+    }
+
+    fn proxy_label(&self, proxy_id: Option<&str>) -> Option<String> {
+        proxy_id.and_then(|id| vm2_slot::package::PackageProxies::label_of(&self.proxies_view, id))
+    }
+
+    fn supplier_tag(&self, vm_id: &str) -> Option<Value> {
+        self.p6.supplier_tag(vm_id)
+    }
+
+    fn egress_view(&self, vm: &Value) -> vm2_oauth::worker::EgressView {
+        use vm2_oauth::worker::EgressView;
+        let px = vm.get("proxy");
+        let ipv6 = self.proxies_view.ipv6_enabled();
+        let pj = px.map(from_serde);
+        if let Some(r) = vm2_slot::socks::proxy_blocked_reason(pj.as_ref(), ipv6) {
+            return EgressView::Blocked(r.to_owned());
+        }
+        if vm2_slot::naming::is_local_egress_proxy(pj.as_ref()) {
+            return EgressView::Local(if vm2_hostports::host::node_id(vm).is_some() {
+                Err("node exit forwarder is not wired".into())
+            } else {
+                Ok(String::new())
+            });
+        }
+        match vm2_slot::socks::bound_proxy_url(pj.as_ref(), ipv6) {
+            Ok(u) if !u.is_empty() => EgressView::Bound(u),
+            _ => EgressView::Unbound,
+        }
+    }
+
+    fn invalidate_live_credentials(&self) {
+        crate::cp_wire::live_cred_cache::global().invalidate_all();
+    }
+
+    async fn generate_auth_url(
+        &self,
+        vm_id: &str,
+        proxy_url: &str,
+        flavor: &Value,
+    ) -> Result<Value, HelperError> {
+        let f = flavor.as_str().filter(|s| !s.is_empty());
+        match AUTH_SESSIONS.generate(vm_id, Some(proxy_url), f, now_ms()) {
+            Ok(l) => Ok(json!({
+                "auth_url": l.auth_url,
+                "session_id": l.session_id,
+                "expires_at": l.expires_at,
+                "vm_id": l.vm_id,
+                "flavor": l.flavor,
+            })),
+            Err(e) => Err(HelperError::new(&e.code, &e.message)),
+        }
+    }
+
+    async fn exchange_auth_code(
+        &self,
+        vm: &Value,
+        session_id: &str,
+        code: &str,
+    ) -> Result<Grant, HelperError> {
+        let vm_id = s(vm, "id");
+        let he = |e: vm2_oauth::mode::CodedError| HelperError::new(&e.code, &e.message);
+        let (session, input) = AUTH_SESSIONS
+            .begin_exchange(session_id, code, Some(&vm_id), Some(&vm_id), now_ms())
+            .map_err(he)?;
+        let proxy = self
+            .resolve_import_proxy(vm, None)
+            .map_err(|r| HelperError::new("proxy_required", &r))?;
+        let payload = vm2_oauth::oauth_auth::exchange_code_payload(
+            &input.code,
+            &input.code_verifier,
+            &input.state,
+            Some(&input.redirect_uri),
+            input.runtime_mode,
+            vm2_oauth::contract::OAUTH_REQUEST_TIMEOUT_MS,
+        );
+        let runner = vm2_oauth::oauth_auth::OauthAuthRunner {
+            controller_bin: vm2_oauth::oauth_auth::resolve_oauth_auth_bin(self.project_root()),
+            guest: None,
+            telemetry: Arc::new(vm2_oauth::worker::NoTelemetry),
+        };
+        let ctx = vm2_oauth::oauth_auth::AuthContext::Controller { proxy_url: proxy };
+        let (token, _) = runner.run(&ctx, &payload).await.map_err(he)?;
+        AUTH_SESSIONS.finish(session_id);
+        let oauth = vm2_oauth::auth_url::link_credential_from_token(
+            &token,
+            session.flavor,
+            &session.scope,
+            now_ms(),
+        );
+        Ok(Grant {
+            oauth,
+            on_controller: true,
+            attempt: None,
+        })
+    }
+
+    async fn complete_setup_token(
+        &self,
+        vm_id: &str,
+        _session_id: &str,
+        code: &str,
+    ) -> Result<Grant, HelperError> {
+        let raw = code.trim();
+        if raw.is_empty() {
+            return Err(HelperError::new(
+                "code_required",
+                "请粘贴授权码，或直接粘贴一年期 sk-ant-oat01-…",
+            ));
+        }
+        if !vm2_oauth::setup_token::looks_like_official_setup_token(raw) {
+            return Err(unwired_helper("setup-token session completion"));
+        }
+        stop_setup_token_session_files(self.project_root(), vm_id);
+        let oauth = vm2_oauth::setup_token::official_setup_token_to_oauth(raw, None, now_ms())
+            .map_err(|e| HelperError::new(&e.code, &e.message))?;
+        Ok(Grant {
+            oauth,
+            on_controller: true,
+            attempt: None,
+        })
+    }
+
+    async fn session_key_to_oauth(
+        &self,
+        vm: &Value,
+        session_key: &str,
+        inference: bool,
+    ) -> Result<Grant, HelperError> {
+        let he = |e: vm2_oauth::mode::CodedError| HelperError::new(&e.code, &e.message);
+        let routing = self.routing_now();
+        let captcha = routing
+            .get("oauth")
+            .and_then(|o| o.get("captcha_solver"))
+            .filter(|c| c.is_object())
+            .map(|c| {
+                use vm2_panel::handlers::slots::js::trimmed;
+                (trimmed(c.get("base_url")), trimmed(c.get("client_key")))
+            });
+        let payload = vm2_oauth::oauth_auth::session_key_payload(
+            session_key,
+            inference,
+            captcha.as_ref().map(|(b, k)| (b.as_str(), k.as_str())),
+            vm2_oauth::contract::OAUTH_REQUEST_TIMEOUT_MS,
+        )
+        .map_err(he)?;
+        let classified =
+            |e: vm2_oauth::mode::CodedError| he(vm2_oauth::oauth_auth::session_key_error(&e));
+        let proxy = self
+            .resolve_import_proxy(vm, None)
+            .map_err(|r| classified(vm2_oauth::mode::CodedError::new("proxy_required", &r)))?;
+        let runner = vm2_oauth::oauth_auth::OauthAuthRunner {
+            controller_bin: vm2_oauth::oauth_auth::resolve_oauth_auth_bin(self.project_root()),
+            guest: None,
+            telemetry: Arc::new(vm2_oauth::worker::NoTelemetry),
+        };
+        let ctx = vm2_oauth::oauth_auth::AuthContext::Controller { proxy_url: proxy };
+        let (cred, _) = runner.run(&ctx, &payload).await.map_err(classified)?;
+        Ok(Grant {
+            oauth: vm2_oauth::oauth_auth::session_key_result(&cred, inference),
+            on_controller: true,
+            attempt: None,
+        })
+    }
+
+    async fn enrich_identity(&self, oauth: Value, _proxy_url: &str) -> Value {
+        oauth
+    }
+
+    async fn finish_oauth_import(&self, _attempt: &str, _ok: bool) -> Option<Value> {
+        None
+    }
+
+    fn ensure_machine_profile(
+        &self,
+        vm: &mut Value,
+        account_uuid: Option<&str>,
+        email: Option<&str>,
+        org_uuid: Option<&str>,
+        timezone_hint: Option<&str>,
+        force_reseed: bool,
+    ) -> ProfileEnsured {
+        let mut o = obj(vm);
+        let mut hints = JsObject::new();
+        hints.set(
+            "accountUuid",
+            account_uuid.map(JsValue::from).unwrap_or(JsValue::Null),
+        );
+        hints.set("email", email.map(JsValue::from).unwrap_or(JsValue::Null));
+        hints.set(
+            "orgUuid",
+            org_uuid.map(JsValue::from).unwrap_or(JsValue::Null),
+        );
+        if let Some(tz) = timezone_hint {
+            hints.set("timezoneHint", tz);
+        }
+        let mut opts = JsObject::new();
+        opts.set("forceReseed", force_reseed);
+        let e = self.slots.identity.ensure_profile(
+            &mut o,
+            &JsValue::Object(hints),
+            &JsValue::Object(opts),
+        );
+        *vm = val(&o);
+        ProfileEnsured {
+            profile: e.profile.map(|p| val(&p)),
+            account_changed: e.account_changed,
+        }
+    }
+
+    fn sync_claude_profile_json(&self, vm: &Value, wipe_account_state: bool) {
+        sync_claude_profile_json(
+            self.project_root(),
+            &from_serde(vm),
+            &self.host.env,
+            wipe_account_state,
+        );
+    }
+
+    fn kernel_supports_machine_profile(&self, vm: &Value, health: Option<&Value>) -> bool {
+        kernel_supports_profile(self.project_root(), &from_serde(vm), &self.host.env, health)
+    }
+
+    fn write_guest_machine_id(&self, vm_id: &str, machine_id: &str) {
+        let p =
+            vm2_slot::naming::guest_machine_id_path(&self.project_root().to_string_lossy(), vm_id);
+        if let Err(e) = vm2_slot::protocols::write_guest_machine_id(&p, machine_id) {
+            tracing::warn!(vm = %vm_id, error = %e, "[p6r] guest machine id write failed");
+        }
+    }
+
+    fn apply_official_fingerprint(&self, vm_id: &str) {
+        let home = self.slot_dir(vm_id).join("cli-home");
+        let official = vm2_slot::official_cc::read_official_identity(&home);
+        if !["machine_id", "user_id", "account_uuid"]
+            .iter()
+            .any(|k| official.get(k).is_some_and(JsValue::truthy))
+        {
+            return;
+        }
+        let _ = self.slots.vm_store.patch(vm_id, |r| {
+            let prev = r
+                .get("fingerprint")
+                .and_then(JsValue::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mp = r
+                .get("machine_profile")
+                .and_then(JsValue::as_object)
+                .cloned();
+            let next = vm2_slot::official_cc::reconcile_fingerprint(
+                &prev,
+                &official,
+                mp.as_ref(),
+                &vm2_jscompat::time::now_iso(),
+            );
+            r.set("fingerprint", next);
+            vm2_slot::vm_file::Patch::Mutated
+        });
+    }
+
+    async fn sync_identity_timezone(&self, vm: &Value, telemetry: Option<bool>) {
+        let id = s(vm, "id");
+        if id.is_empty() {
+            return;
+        }
+        let root_str = self.host.project_root.to_string_lossy().to_string();
+        let fp_dir = vm2_slot::identity::computer::fingerprint_dir(&root_str, &id);
+        let js = from_serde(vm);
+        let preset = if std::path::Path::new(&fp_dir).exists() {
+            Some(
+                vm2_slot::identity::projection::sync_slot_identity_timezone_and_preset(
+                    &root_str,
+                    &js,
+                    &vm2_slot::identity::projection::PresetOpts {
+                        telemetry_enabled: telemetry,
+                        ..Default::default()
+                    },
+                ),
+            )
+        } else {
+            None
+        };
+        let r = vm2_slot::slot_agent::push_live_slot_timezone_sync_with(
+            &self.host.project_root,
+            &js,
+            preset.as_ref(),
+            &self.host.env,
+            &Default::default(),
+            false,
+            None,
+            None,
+        )
+        .await;
+        tracing::debug!(
+            result = %vm2_slot::jscompat_local::json::stringify(&r),
+            "[p6r] live timezone push"
+        );
+    }
+
+    fn host_native(&self, vm: &Value) -> bool {
+        vm2_hostports::host::node_id(vm).is_some_and(|nid| {
+            self.slots
+                .cluster
+                .node_host_facts(&nid)
+                .is_some_and(|f| f.platform == "darwin")
+        })
+    }
+
+    fn host_supports_official_cc(&self, vm: &Value) -> bool {
+        self.host.installer.official_cc().0.supported(&obj(vm))
+    }
+
+    /// Real local + remote cluster-node + custom-KVM credential wipe via `HostCredentialsService`.
+    async fn host_wipe_credentials(&self, vm: &Value) {
+        if let Err(e) = self.credentials.wipe_credentials(vm).await {
+            tracing::warn!(
+                vm = %s(vm, "id"),
+                error = %e,
+                "[p6r] HostCredentialsService::wipe_credentials failed; falling back to local wipe"
+            );
+            let dir = self.slot_dir(&s(vm, "id"));
+            for rel in [
+                ["cli-home", ".claude", "credentials.json"].as_slice(),
+                &["cli-home", ".claude", ".credentials.json"],
+                &["cli-home", ".claude", ".claude.json"],
+                &["cli-home", ".claude.json"],
+            ] {
+                let p = rel.iter().fold(dir.clone(), |p, seg| p.join(seg));
+                if let Ok(m) = std::fs::symlink_metadata(&p) {
+                    let _ = if m.is_dir() {
+                        std::fs::remove_dir_all(&p)
+                    } else {
+                        std::fs::remove_file(&p)
+                    };
+                }
+            }
+            vm2_oauth::credfile::wipe_slot_session_and_telemetry_state(&dir);
+        }
+    }
+
+    /// Real local custom-KVM + cluster-node RFPUB credential projection via `HostCredentialsService`.
+    async fn host_sync_credentials(&self, vm: &Value) -> Result<(), String> {
+        let id = s(vm, "id");
+        if id.is_empty() {
+            return Err("invalid vm id".into());
+        }
+        let slot_dir = self.slot_dir(&id);
+        self.credentials.sync_slot_credentials(&id, &slot_dir).await
+    }
+
+    async fn host_sync_claude_profile(&self, _vm: &Value) {}
+
+    fn custom_kvm_slot(&self, vm: &Value) -> bool {
+        self.is_custom_kvm(vm)
+    }
+
+    async fn sync_custom_kvm(&self, vm: &Value, _targets: &[&str]) {
+        let id = s(vm, "id");
+        if id.is_empty() {
+            return;
+        }
+        let slot_dir = self.slot_dir(&id);
+        if let Err(e) = self.credentials.sync_slot_credentials(&id, &slot_dir).await {
+            tracing::warn!(vm = %id, error = %e, "[p6r] custom KVM file sync failed");
+        }
+    }
+
+    fn exit_binding_conflict(&self, vm: &Value) -> bool {
+        self.proxy_desynced(vm)
+    }
+
+    fn proxy_desynced(&self, vm: &Value) -> bool {
+        !foreign_rows(vm, &self.proxies_view.rows_for_vm(&s(vm, "id"))).is_empty()
+    }
+
+    fn adopt_pool_proxy(&self, vm_id: &str, existing: &mut Value) {
+        let others = adopt_own_row(existing, &self.proxies_view.rows_for_vm(vm_id));
+        if !others.is_empty() {
+            tracing::warn!(
+                vm = %vm_id,
+                record_proxy = %record_proxy_id(existing),
+                pool_rows = ?others,
+                "[p6r] credential import: the pool lists this slot under another exit; record left as is (exit_change_forbidden)"
+            );
+        }
+    }
+
+    async fn kernel_health(&self, vm: &Value, timeout_ms: Option<u64>) -> Option<Value> {
+        let h = self
+            .host
+            .supervisor
+            .health(vm, timeout_ms.unwrap_or(3000))
+            .await;
+        (!h.is_null()).then_some(h)
+    }
+
+    fn kernel_reachable(&self, health: Option<&Value>) -> bool {
+        health.is_some_and(vm2_kernelops::health::reachable)
+    }
+
+    fn kernel_busy(&self, health: Option<&Value>) -> bool {
+        let Some(h) = health else { return false };
+        if !vm2_kernelops::health::process_up(h) {
+            return false;
+        }
+        if h.get("healthy") == Some(&Value::Bool(false))
+            || h.get("license_valid") == Some(&Value::Bool(false))
+        {
+            return false;
+        }
+        if h.get("recovering") == Some(&Value::Bool(true)) {
+            return true;
+        }
+        if vm2_kernelops::health::cli_ready(h) {
+            return false;
+        }
+        let variant = h
+            .get("runtime_variant")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if variant == "crag-v2" {
+            let pos = |k: &str| num(h.get(k)) > 0.0;
+            return pos("active")
+                || pos("waiting")
+                || pos("queued")
+                || h.get("pids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+        }
+        let pid = num(h.get("cli_pid"));
+        pid.is_finite() && pid > 0.0
+    }
+
+    async fn prepare_slot(&self, vm: &Value, reload: bool) -> Result<Value, String> {
+        let id = s(vm, "id");
+        let owner = vm
+            .get("owner_user_id")
+            .filter(|v| vm2_oauth::js::truthy(Some(v)))
+            .map(|v| match v {
+                Value::String(x) => x.clone(),
+                other => other.to_string(),
+            });
+        let exit = self.slots.lifecycle.deps.exit.clone();
+        if let Err(e) = exit.boot(
+            &id,
+            vm2_slot::exit_control::BootKind::Start,
+            owner.as_deref(),
+        ) {
+            let step = vm2_slot::lifecycle::power::exit_error(e);
+            return Err(format!("{}: {}", step.code, step.message));
+        }
+        let o = obj(vm);
+        let rt = self.slots.runtime.as_ref();
+        if reload {
+            let r = vm2_slot::lifecycle::SlotRuntime::reload(rt, &o).await;
+            if r.ok {
+                Ok(r.runtime.map(|x| val(&x)).unwrap_or(Value::Null))
+            } else {
+                Err(r.error.or(r.code).unwrap_or_else(|| "reload failed".into()))
+            }
+        } else {
+            // On its own task: a client that goes away mid-import does not cancel the boot
+            // halfway (Node never aborts a request's work on disconnect; the kernel install
+            // routes run detached the same way).
+            let rt = self.slots.runtime.clone();
+            let b = run_detached(async move {
+                vm2_slot::lifecycle::SlotRuntime::start_ready(rt.as_ref(), &o, import_start_opts())
+                    .await
+            })
+            .await
+            .ok_or_else(|| "runtime start failed (task aborted)".to_owned())?;
+            if b.ok {
+                Ok(b.runtime.map(|x| val(&x)).unwrap_or(Value::Null))
+            } else {
+                Err(b
+                    .error
+                    .or(b.code)
+                    .unwrap_or_else(|| "runtime start failed".into()))
+            }
+        }
+    }
+
+    fn write_kernel_config(&self, vm: &Value, _publish: bool, _capabilities: Option<&Value>) {
+        let ops = vm2_hostports::execution::HostInstallOps {
+            deps: self.host.exec_deps.clone(),
+            bind: false,
+        };
+        if let Err(e) = vm2_kernelops::install::InstallOps::write_kernel_config(&ops, vm) {
+            tracing::warn!(vm = %s(vm, "id"), error = %e, "[p6r] kernel.json projection failed");
+        }
+    }
+
+    async fn kernel_slot_reset(&self, _vm: &Value, _health: Option<&Value>) {}
+    fn trigger_kernel_slot_reset(&self, _vm: &Value) {}
+
+    async fn restart_kernel(&self, vm: &Value) -> Value {
+        self.host.supervisor.restart(vm, 15_000, false).await
+    }
+
+    fn wrap_hop_inflight(&self, vm: &Value) -> f64 {
+        f64::from(self.engine.node_inflight(&self.node_key(&s(vm, "id"))))
+    }
+
+    fn reload_kernel_when_idle(&self, vm: &Value) {
+        let sup = self.host.supervisor.clone();
+        let vm_owned = vm.clone();
+        tokio::spawn(async move {
+            let _ = sup.restart(&vm_owned, 15_000, false).await;
+        });
+    }
+
+    async fn client_credentials_sync(&self, vm: &Value) -> Value {
+        self.client_sync(vm).await
+    }
+
+    /// `writeSlotSeedFiles(project, vm, null, { routing, existingSettings?, replaceEnv? })`
+    /// (vm2-hostports `seed`, golden-checked against Node): see [`write_slot_seed`].
+    fn write_seed_files(
+        &self,
+        vm: &Value,
+        existing: Option<&Value>,
+        replace_env: Option<bool>,
+    ) -> Value {
+        let d = &self.host.exec_deps;
+        write_slot_seed(
+            &d.project_root,
+            &d.env,
+            (d.now_ms)(),
+            &(d.routing)(),
+            vm,
+            existing,
+            replace_env,
+        )
+    }
+
+    fn host_kind(&self, vm: &Value) -> String {
+        if vm2_hostports::host::node_id(vm).is_some() {
+            "node"
+        } else {
+            "local"
+        }
+        .into()
+    }
+
+    async fn host_seed_files(&self, vm: &Value) -> Result<Value, String> {
+        let id = s(vm, "id");
+        let slot_dir = self.slot_dir(&id).to_string_lossy().to_string();
+        let vm_obj = obj(vm);
+        let host = self
+            .host
+            .exec_deps
+            .seed_hosts
+            .host_for(&vm_obj)
+            .map_err(|e| e.message)?;
+        host.seed_files(&vm_obj, &slot_dir)
+            .await
+            .map(|o| val(&o))
+            .map_err(|e| e.message)
+    }
+
+    async fn host_sync_seed(&self, vm: &Value) -> Result<Value, String> {
+        let id = s(vm, "id");
+        let slot_dir = self.slot_dir(&id).to_string_lossy().to_string();
+        let vm_obj = obj(vm);
+        let host = self
+            .host
+            .exec_deps
+            .seed_hosts
+            .host_for(&vm_obj)
+            .map_err(|e| e.message)?;
+        host.sync_seed(&vm_obj, &slot_dir)
+            .await
+            .map(|o| val(&o))
+            .map_err(|e| e.message)
+    }
+
+    async fn telemetry_runtime(&self, vm: &Value) -> Option<Value> {
+        let routing = self.routing_now();
+        let native = self.host_native(vm);
+        vm2_hostports::telemetry::read_crag_telemetry_runtime(
+            vm,
+            &routing,
+            &self.host.supervisor,
+            native,
+        )
+        .await
+    }
+
+    async fn telemetry_log(&self, vm: &Value) -> Result<Value, String> {
+        let routing = self.routing_now();
+        let native = self.host_native(vm);
+        vm2_hostports::telemetry::read_telemetry_upload_log_with_status(
+            self.project_root(),
+            vm,
+            &routing,
+            &self.host.supervisor,
+            &self.host.exec_deps.seed_hosts,
+            native,
+        )
+        .await
+    }
+
+    async fn timezone_from_proxy(&self, vm_id: &str) -> Value {
+        let id = vm_id.trim();
+        if id.is_empty() {
+            return json!({
+                "ok": false,
+                "applied": false,
+                "timezone": null,
+                "reason": "proxy_geo_unavailable",
+            });
+        }
+        let Some(vm) = self.record(id) else {
+            return json!({
+                "ok": false,
+                "applied": false,
+                "timezone": null,
+                "reason": "vm_not_found",
+            });
+        };
+        let Some(geo) = lookup_recorded_proxy_geo(&self.proxies_view.0, &self.store, &vm).await
+        else {
+            return json!({
+                "ok": false,
+                "applied": false,
+                "timezone": null,
+                "reason": "proxy_geo_unavailable",
+            });
+        };
+        if vm2_oauth::js::truthy(geo.get("error")) {
+            return json!({
+                "ok": false,
+                "applied": false,
+                "timezone": null,
+                "reason": "proxy_geo_unavailable",
+            });
+        }
+        let tz_raw = geo.get("timezone").and_then(Value::as_str).unwrap_or("");
+        let timezone = vm2_core::routing::tz::valid_timezone_str(tz_raw);
+        if timezone.is_empty() {
+            return json!({
+                "ok": false,
+                "applied": false,
+                "timezone": null,
+                "reason": "proxy_geo_unavailable",
+            });
+        }
+        let egress = match vm2_hostports::telemetry::write_vm_proxy_telemetry_egress(
+            self.project_root(),
+            &self.host.env,
+            &vm,
+            Some(&geo),
+            now_ms(),
+        ) {
+            Ok(r) => json!({
+                "wrote": r.wrote,
+                "overwritten": r.overwritten,
+                "reason": r.reason,
+            }),
+            Err(e) => {
+                tracing::warn!(vm = %id, error = %e, "[p6r] writeVmProxyTelemetryEgress failed");
+                json!({ "wrote": false, "overwritten": false, "reason": "telemetry_egress_write_failed" })
+            }
+        };
+        let current_tz = vm.get("timezone").and_then(Value::as_str).unwrap_or("");
+        let already = current_tz == timezone;
+        json!({
+            "ok": true,
+            "applied": !already,
+            "timezone": timezone,
+            "reason": if already { json!("already_current") } else { Value::Null },
+            "egress": egress,
+        })
+    }
+
+    async fn apply_native_telemetry(&self, vm: &Value, replace_env: bool) -> ServiceOutcome {
+        let routing = self.routing_now();
+        vm2_hostports::telemetry::apply_native_telemetry(
+            &self.host.exec_deps,
+            vm,
+            &routing,
+            replace_env,
+            6000,
+            true,
+        )
+        .await
+    }
+
+    fn clear_auth_cooldowns(&self, vm_id: &str, account_id: &str) {
+        let st = self.store.clone();
+        let (id, vm) = (account_id.to_owned(), vm_id.to_owned());
+        let _ = block(async move {
+            for c in [
+                st.account_runtime()
+                    .clear_auth_cooldown(&id, Some(&vm))
+                    .await,
+                st.account_runtime()
+                    .clear_grant_revoke_cooldown(&id, Some(&vm))
+                    .await,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                c.publish(st.cache().as_ref());
+            }
+        });
+        if let Some(mut acc) = self.accounts.get(account_id) {
+            if acct::clear_grant_revoke_leftover(&mut acc, &vm2_jscompat::time::now_iso()) {
+                self.accounts.save(acc);
+            }
+        }
+        self.engine_unrest(vm_id);
+    }
+
+    fn rebind_account(&self, account_uuid: &str, vm_id: &str, email: Option<&str>) {
+        acct::rebind_to_vm(&self.accounts, account_uuid, vm_id, email);
+    }
+
+    fn set_max_rpm(&self, account_uuid: &str, rpm: f64) {
+        self.accounts.set_max_rpm(account_uuid, rpm, true);
+    }
+
+    fn ensure_slot(
+        &self,
+        vm_id: &str,
+        email: Option<&str>,
+        display_name: Option<&str>,
+    ) -> Option<Value> {
+        self.ensure_slot_value(vm_id, email, display_name)
+    }
+
+    fn sync_slot_metadata(&self, vm_id: &str, email: Option<&str>, clear_email: bool) {
+        let st = self.store.clone();
+        let slot_id = vm2_slot::slot_code::canonical_slot_id(vm_id, "anthropic");
+        let mut patch = Map::new();
+        if clear_email {
+            patch.insert("email".into(), Value::Null);
+        } else if let Some(e) = email {
+            patch.insert("email".into(), json!(e));
+        } else {
+            return;
+        }
+        let _ = block(async move {
+            if let Ok(c) = st.slot_identities().update_metadata(&slot_id, &patch).await {
+                c.publish(st.cache().as_ref());
+            }
+        });
+    }
+
+    fn lifecycle(&self, call: TrackerCall) {
+        self.slots.tracker.call(call);
+    }
+
+    async fn delete_sticky(&self, vm_id: &str) {
+        self.engine_delete_sticky(vm_id);
+    }
+
+    fn reset_session_state(&self, _vm_id: &str, _account_id: Option<&str>, _epoch: f64) {}
+
+    async fn sync_config_now(&self, reason: &str) {
+        (self.on_resync)(reason);
+    }
+
+    async fn unrest_node(&self, vm_id: &str) {
+        self.engine_unrest(vm_id);
+    }
+
+    fn account_repo_clear_email(&self, vm_id: &str) {
+        if let Some(mut acc) = self.accounts.get(vm_id) {
+            acct::clear_email(&mut acc, vm_id);
+            self.accounts.save(acc);
+        }
+    }
+
+    fn schedule_official_cc(
+        &self,
+        vm_id: &str,
+        _mode: &str,
+        account_uuid: Option<&str>,
+        email: Option<&str>,
+    ) -> Value {
+        let mut incoming = JsObject::new();
+        if let Some(a) = account_uuid {
+            incoming.set("account_uuid", a);
+        }
+        if let Some(e) = email {
+            incoming.set("email", e);
+        }
+        self.official_cc(vm_id, false, incoming)
+    }
+
+    fn probe_usage(&self, vm_id: &str) {
+        if let Some(u) = self.usage.get() {
+            u.probe_now(vm_id, "post_import");
+        }
+    }
+
+    // ------------------------------------------------------------------ PR #4294 Codex OAuth flows
+
+    async fn codex_generate_auth_url(
+        &self,
+        vm_id: &str,
+        proxy_url: &str,
+        body: &Value,
+    ) -> Result<Value, CodexCredError> {
+        self.codex_cred
+            .codex_generate_auth_url(vm_id, proxy_url, body)
+            .await
+    }
+
+    async fn codex_exchange_auth_code(
+        &self,
+        vm: &Value,
+        session_id: &str,
+        code: &str,
+        proxy_url: &str,
+        body: &Value,
+        actor: &str,
+    ) -> Result<Value, CodexCredError> {
+        self.codex_cred
+            .codex_exchange_auth_code(vm, session_id, code, proxy_url, body, actor)
+            .await
+    }
+
+    async fn codex_import_credential(
+        &self,
+        vm: &Value,
+        body: &Value,
+        proxy_url: &str,
+        actor: &str,
+    ) -> Result<Value, CodexCredError> {
+        self.codex_cred
+            .codex_import_credential(vm, body, proxy_url, actor)
+            .await
+    }
+
+    async fn codex_edit_credential(
+        &self,
+        vm: &Value,
+        body: &Value,
+        actor: &str,
+    ) -> Result<Value, CodexCredError> {
+        self.codex_cred.codex_edit_credential(vm, body, actor).await
+    }
+
+    async fn codex_refresh_credential(&self, vm: &Value) -> Result<Value, CodexCredError> {
+        self.codex_cred.codex_refresh_credential(vm).await
+    }
+}
+
+/// `writeSlotSeedFiles(projectRoot, vm, null, { routing, existingSettings?, replaceEnv? })`
+/// (slot-seed.mjs:137): the controller-side `vms/<id>/cli-home/.claude/{settings.json,
+/// claude.setting, kin-seed.json}` (a KVM guest's `/home/kincli` is that directory over 9p, a
+/// Docker slot bind-mounts it) and, for a slot with a device id, `.claude.json`'s profile. The
+/// credential import calls it with the routing only (import-commit.mjs:550: no VM-native telemetry
+/// flag, settings merged from the local file) right after the identity / timezone sync, so the
+/// seed follows the committed record (`TZ` / `LANG` / `LC_ALL`, kin-seed `timezone` / `locale` /
+/// machine-profile fields, `seeded_at`); the create's seed (`seedFreshCliHome`) was written from
+/// the record before the import. A failure is a warning: Node's import ignores it, and the
+/// panel's seed route reads `wrote` (H11CREATE).
+fn write_slot_seed(
+    project_root: &std::path::Path,
+    env: &vm2_slot::env::SlotEnv,
+    now_ms: i64,
+    routing: &Value,
+    vm: &Value,
+    existing: Option<&Value>,
+    replace_env: Option<bool>,
+) -> Value {
+    let root = project_root.to_string_lossy().to_string();
+    let clock = vm2_slot::util::FixedClock(now_ms);
+    let cx = vm2_hostports::seed::SeedCtx {
+        project_root: &root,
+        env,
+        clock: &clock,
+    };
+    let vm_obj = match from_serde(vm) {
+        JsValue::Object(o) => o,
+        _ => JsObject::new(),
+    };
+    let opts = vm2_hostports::seed::WriteOpts {
+        existing_settings: existing.map(from_serde),
+        replace_env: replace_env.unwrap_or(false),
+        crag_native_telemetry: false,
+        routing: Some(from_serde(routing)),
+        disable_nonessential_traffic: None,
+    };
+    match vm2_hostports::seed::write_slot_seed_files(&cx, &vm_obj, None, &opts) {
+        Ok(o) => to_serde(&JsValue::Object(o)),
+        Err(e) => {
+            let code = e.code_or("seed_write_failed");
+            tracing::warn!(vm = %s(vm, "id"), code = %code, "[p6r] writeSlotSeedFiles failed: {e}");
+            json!({ "wrote": false, "error": code })
+        }
+    }
+}
+
+/// Run `fut` on its own task and wait for its result. Dropping the caller (an HTTP request whose
+/// client disconnected) leaves the task running to the end instead of cancelling it at an
+/// arbitrary await. `None` = the task panicked or was aborted.
+async fn run_detached<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    tokio::spawn(fut).await.ok()
+}
+
+/// `startSlotReady(existing, project, { routing, allowMissingCredential: true })` of the credential
+/// import (import-commit.mjs:343-347): the kernel of a slot that has no credential yet (every
+/// new slot: create skips it as `no_credential`) is started and judged ready without one, then
+/// the import hands it the credential.
+fn import_start_opts() -> vm2_slot::lifecycle::StartOpts {
+    vm2_slot::lifecycle::StartOpts {
+        recreate: false,
+        bind_subscription: false,
+        by: "credential",
+        pinned_image_id: None,
+        allow_missing_credential: true,
+        use_installed_crag: false,
+    }
+}

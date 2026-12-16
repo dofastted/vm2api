@@ -7,6 +7,7 @@ import {
   Fingerprint,
   Gauge,
   Layers,
+  Radio,
   RefreshCw,
   RotateCcw,
   ShieldAlert,
@@ -27,6 +28,7 @@ import { Switch } from '@/components/ui/switch'
 import { SettingRow } from '@/components/setting-row'
 import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import { GoogleAiPlanConfigSection } from './google-ai-plan-section'
 import {
   GEMINI_CONFIG_KEY,
   geminiConfigQueryOptions,
@@ -146,18 +148,19 @@ export function toggleUsageProbeAccountId(
 }
 
 export const GEMINI_DEFAULTS = {
+  attach_native_side_requests: true,
   pool: {
     strategy: 'balanced' as Strategy,
     accounts_per_daemon: 50,
     daemon_fault_isolation: true,
-    max_concurrency_per_account: 20,
-    max_sessions_per_account: 20,
+    max_concurrency_per_account: 10,
+    max_sessions_per_account: 10,
     min_warm_slots: 1,
     session_idle_ttl_secs: 1800,
     max_queue: 32,
-    queue_timeout_ms: 10_000,
+    queue_timeout_ms: 20_000,
     timeout_ms: 300_000,
-    first_byte_timeout_ms: 90_000,
+    first_byte_timeout_ms: 180_000,
     idle_timeout_ms: 180_000,
     circuit_failure_threshold: 0,
     circuit_open_ms: 30_000,
@@ -529,6 +532,7 @@ export function GeminiConfigPane({
 
   const root = asBlock(value)
   const routeOn = root.enabled !== false
+  const attachNativeSideRequests = root.attach_native_side_requests !== false
   const protocols = asBlock(root.protocols)
   const pool = asBlock(root.pool)
   const sticky = asBlock(root.sticky)
@@ -694,6 +698,8 @@ export function GeminiConfigPane({
         actionPending={daemonAction.isPending}
       />
 
+      <GoogleAiPlanConfigSection />
+
       <PaneSection
         icon={Fingerprint}
         title='身份指纹与 Clearcut 遥测'
@@ -808,6 +814,44 @@ export function GeminiConfigPane({
               aria-label='官方 Gemini 请求体透传'
             />
           </SettingRow>
+        </div>
+      </PaneSection>
+
+      <PaneSection
+        icon={Radio}
+        title='原生旁路请求'
+        desc='控制会话建立时的 Google / Antigravity 原生激活请求与云端工具权限；保存后热更新至支持相应功能的在线分片。'
+        aside={
+          <Badge variant={attachNativeSideRequests ? 'default' : 'secondary'}>
+            {attachNativeSideRequests ? '已开启' : '已关闭'}
+          </Badge>
+        }
+      >
+        <div className='space-y-2'>
+          <SettingRow
+            label='附加完整原生旁路请求'
+            desc='默认开启。执行完整的 Google / Antigravity 会话激活流程，启用云端工具 search_web、generate_image、原生标题和 Clearcut 遥测；宿主本地工具仍禁用。关闭后重新抑制原生标题和遥测，仅按请求权限开放工具。'
+          >
+            <Switch
+              data-testid='gemini-attach-native-side-requests-switch'
+              checked={attachNativeSideRequests}
+              disabled={saving}
+              onCheckedChange={(attach_native_side_requests) =>
+                update({ attach_native_side_requests })
+              }
+              aria-label='附加完整原生旁路请求'
+            />
+          </SettingRow>
+          <details className='text-xs leading-5 text-muted-foreground'>
+            <summary className='cursor-pointer select-none'>
+              查看原生会话激活顺序（9 步）
+            </summary>
+            <p className='mt-1.5 rounded-md border bg-muted/40 px-2.5 py-2 font-mono text-[11px] leading-5 wrap-anywhere text-foreground/85'>
+              userinfo → avatar（头像） → loadCodeAssist → fetchAdminControls →
+              fetchUserInfo → fetchAvailableModels → retrieveUserQuotaSummary →
+              listExperiments → fetchConfig
+            </p>
+          </details>
         </div>
       </PaneSection>
 
@@ -944,8 +988,8 @@ export function GeminiConfigPane({
           <div className='grid gap-4 border-t pt-4 sm:grid-cols-3'>
             <StepperSetting
               id='gemini-max-concurrency'
-              label='单账号默认并发槽位'
-              desc='单个 Google 账号可同时处理的最大并发请求槽位数（默认 20）。'
+              label='API Key 默认并发槽位'
+              desc='单个 Google API Key 模式可同时处理的最大并发请求槽位数（默认 20）；OAuth / Antigravity 由调度器固定为单账号 1 在途隔离。'
               value={maxConc}
               min={1}
               max={64}
@@ -1031,14 +1075,14 @@ export function GeminiConfigPane({
             <SliderSetting
               id='gemini-first-byte-timeout'
               label='首字节超时'
-              desc='等待上游返回首个响应字节的最大容忍时间（含深度思考与 Prefill 阶段）。'
+              desc='等待上游返回首个响应字节的最大容忍时间（含深度思考与 Prefill 阶段）。默认 180s，同时作为 Google AI Plan 首响应头超时的默认值；等待期间流式请求会收到协议保活帧，不会被 55s 代理超时截断。'
               value={firstByteTimeoutMs}
               min={5000}
               max={600000}
               step={5000}
               format={fmtDuration}
               fallback={GEMINI_DEFAULTS.pool.first_byte_timeout_ms}
-              presets={[30000, 60000, 90000, 180000, 300000]}
+              presets={[60000, 120000, 180000, 300000, 600000]}
               onChange={(first_byte_timeout_ms) =>
                 updatePool({ first_byte_timeout_ms })
               }

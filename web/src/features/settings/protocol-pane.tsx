@@ -27,8 +27,8 @@ import { OutboundReference } from './outbound-reference'
 import {
   cchEnabledFromCompat,
   ccEntrypointFromCompat,
-  cragDropForeignThinkingFromCompat,
-  cragDropForeignThinkingToCompat,
+  countTokensEnabledFromCompat,
+  countTokensModeFromCompat,
   preservePrunedToolResultsFromCompat,
   sessionIdleTtlFromInference,
   thinkingDisplayFromCompat,
@@ -88,7 +88,8 @@ export function ProtocolPane({
   const clearCaptchaSolver = captchaSolver.clear_client_key === true
   const captchaKeySet =
     captchaSolver.client_key_set === true && !clearCaptchaSolver
-  const countTokens = compat.count_tokens === true
+  const countTokens = countTokensEnabledFromCompat(compat)
+  const countTokensMode = countTokensModeFromCompat(compat)
   const relay = detectProxiedOfficialCcFromCompat(compat)
   const cch = cchEnabledFromCompat(compat)
   const preservePrunedTools = preservePrunedToolResultsFromCompat(compat)
@@ -195,7 +196,7 @@ export function ProtocolPane({
             label='开放 count_tokens 入口'
             desc={
               countTokens
-                ? '开：POST /v1/messages/count_tokens 与面板按实例的计数探测可用。只算 token，不绑定 sticky、不计费。'
+                ? '开（默认）：POST /v1/messages/count_tokens 与面板按实例的计数探测可用。只算 token，不绑定 sticky、不计费。'
                 : '已关：上述两个入口返回 404。实现一直在，这个开关只决定是否放行。'
             }
           >
@@ -205,6 +206,29 @@ export function ProtocolPane({
                 onCompatChange({ ...compat, count_tokens: on })
               }
               aria-label='开放 count_tokens 入口'
+            />
+          </SettingRow>
+          <SettingRow
+            label='count_tokens 校算模式'
+            desc={
+              countTokensMode === 'calibrated'
+                ? '算法校算（默认）：转发上游计数并自动扣减网关注入的系统提示词与工具改写开销，返回调用方真实可用值；无该端点的协议或上游不支持时自动回退本地估算。'
+                : countTokensMode === 'local'
+                  ? '纯本地估算：不发起上游请求，直接使用 CJK 感知与结构化开销算法在本地计算 input_tokens，零上游延迟与配额消耗。'
+                  : '上游原值透传：直接透传上游返回的原始 input_tokens（仅遵循预设遮罩配置），不支持时回退本地估算。'
+            }
+          >
+            <ChipGroup
+              label='count_tokens 校算模式'
+              value={countTokensMode}
+              options={[
+                ['calibrated', '算法校算（推荐）'],
+                ['local', '纯本地估算'],
+                ['passthrough', '上游原值透传'],
+              ]}
+              onChange={(count_tokens_mode) =>
+                onCompatChange({ ...compat, count_tokens_mode })
+              }
             />
           </SettingRow>
         </div>
@@ -354,34 +378,6 @@ export function ProtocolPane({
               })
             }
             aria-label='隐藏的 thinking 改为返回摘要'
-          />
-        </SettingRow>
-        <SettingRow
-          label='CRAG 丢弃外来 thinking'
-          desc={
-            cragDropForeignThinkingFromCompat(compat) === 'all'
-              ? '全部：不是本账号签发的块都丢（含签名无记录的）。签名记录不完整时（清库、记录开始前的老会话）会误丢本账号 thinking 并让提示缓存失效。'
-              : cragDropForeignThinkingFromCompat(compat) === 'foreign_only'
-                ? '仅他账号：只丢明确记在别账号名下的块；签名无记录的保留，切换实例后不必先撞一次签名 400。'
-                : '关：原样重放调用方历史，等上游回 thinking 签名 400 再修。'
-          }
-        >
-          <ChipGroup
-            label='CRAG 丢弃外来 thinking'
-            value={cragDropForeignThinkingFromCompat(compat)}
-            options={[
-              ['off', '关'],
-              ['foreign_only', '仅他账号'],
-              ['all', '全部'],
-            ]}
-            onChange={(mode) =>
-              onCompatChange({
-                ...compat,
-                crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
-                  mode as 'off' | 'foreign_only' | 'all'
-                ),
-              })
-            }
           />
         </SettingRow>
       </PaneSection>

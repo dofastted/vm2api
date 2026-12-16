@@ -1,0 +1,241 @@
+use crate::error::StoreError;
+use crate::models::{
+    ApiEndpointRecord, ApiKeyAuthRecord, BanRecord, BillingDelta, ConcurrencyPermit, DrainStats,
+    InflightMeta, KeyRecentCursor, KeyRecentRequestsPage, KeyUsagePeriodBucket, KeyUsagePeriodSpec,
+    RefusalPolicySnapshot, RequestAttemptRow, RequestDebugRow, RiskPrincipal, RoutingSnapshot,
+    RpmCheckResult, RpmReservation, ToolContinuationRecord, UsageLogRow, ViolationEvent,
+    VmRuntimeRecord,
+};
+use async_trait::async_trait;
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+#[async_trait]
+pub trait AuthStore: Send + Sync {
+    async fn authenticate_api_key(
+        &self,
+        raw_key: &str,
+    ) -> Result<Option<ApiKeyAuthRecord>, StoreError>;
+
+    async fn acquire_concurrency(
+        &self,
+        key_id: &str,
+        max: u32,
+    ) -> Result<ConcurrencyPermit, StoreError>;
+
+    async fn acquire_key_and_user_concurrency(
+        &self,
+        key_id: &str,
+        key_max: u32,
+        _user_id: Option<&str>,
+        _user_max: u32,
+    ) -> Result<ConcurrencyPermit, StoreError> {
+        self.acquire_concurrency(key_id, key_max).await
+    }
+
+    async fn check_and_incr_rpm(
+        &self,
+        _key_id: &str,
+        _limit: u32,
+        now_ms: u64,
+    ) -> Result<RpmCheckResult, StoreError> {
+        Ok(RpmCheckResult::allowed_unlimited(now_ms))
+    }
+
+    async fn peek_rpm_count(&self, _key_id: &str, _now_ms: u64) -> u32 {
+        0
+    }
+
+    async fn check_rpm_peek(
+        &self,
+        key_id: &str,
+        limit: u32,
+        now_ms: u64,
+    ) -> Result<RpmCheckResult, StoreError> {
+        if limit == 0 || key_id.is_empty() {
+            return Ok(RpmCheckResult::allowed_unlimited(now_ms));
+        }
+        const WIN_SEC: u64 = 60;
+        let now_sec = now_ms / 1_000;
+        let bucket = now_sec / WIN_SEC;
+        let reset_sec = (bucket + 1) * WIN_SEC;
+        let retry_after_sec = reset_sec.saturating_sub(now_sec).max(1);
+        let current = self.peek_rpm_count(key_id, now_ms).await;
+        if current >= limit {
+            return Ok(RpmCheckResult {
+                allowed: false,
+                current,
+                limit,
+                retry_after_sec,
+                reset_at_ms: reset_sec * 1_000,
+                reservation: None,
+            });
+        }
+        Ok(RpmCheckResult {
+            allowed: true,
+            current,
+            limit,
+            retry_after_sec: 0,
+            reset_at_ms: reset_sec * 1_000,
+            reservation: None,
+        })
+    }
+
+    async fn rollback_rpm(&self, _key_id: &str, _reset_at_ms: u64) {}
+
+    async fn rollback_rpm_reservation(&self, key_id: &str, reservation: RpmReservation) {
+        self.rollback_rpm(key_id, reservation.reset_at_ms).await;
+    }
+
+    async fn active_concurrency_counts(
+        &self,
+        _key_id: &str,
+        _user_id: Option<&str>,
+    ) -> (usize, usize) {
+        (0, 0)
+    }
+
+    async fn key_usage_periods(
+        &self,
+        _key_id: &str,
+        periods: &[KeyUsagePeriodSpec],
+    ) -> Result<BTreeMap<String, KeyUsagePeriodBucket>, StoreError> {
+        let mut out = BTreeMap::new();
+        for p in periods {
+            out.insert(
+                p.name.clone(),
+                KeyUsagePeriodBucket {
+                    since: p.since.clone(),
+                    ..Default::default()
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    async fn key_recent_requests(
+        &self,
+        _key_id: &str,
+        _limit: usize,
+        _before: Option<&KeyRecentCursor>,
+    ) -> Result<KeyRecentRequestsPage, StoreError> {
+        Ok(KeyRecentRequestsPage::default())
+    }
+
+    async fn read_setting_json(&self, _key: &str) -> Result<Option<serde_json::Value>, StoreError> {
+        Ok(None)
+    }
+
+    async fn load_account_extra_json(
+        &self,
+        _account_id: Option<&str>,
+        _vm_id: Option<&str>,
+    ) -> Result<Option<serde_json::Value>, StoreError> {
+        Ok(None)
+    }
+
+    /// Synchronously stage a completed request's billing delta into the local quota overlay
+    /// BEFORE releasing concurrency permits or returning the HTTP response, so subsequent
+    /// `authenticate_api_key` calls immediately observe cap/window consumption even while
+    /// async DB persistence is still in flight. Returns `true` when staged locally.
+    fn stage_billing_overlay(&self, _delta: &BillingDelta) -> bool {
+        false
+    }
+
+    async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError>;
+
+    /// Persist a billing delta whose local quota overlay may already have been staged
+    /// synchronously via [`Self::stage_billing_overlay`] (`already_staged == true`).
+    async fn record_billing_delta_with_stage(
+        &self,
+        delta: BillingDelta,
+        _already_staged: bool,
+    ) -> Result<(), StoreError> {
+        self.record_billing_delta(delta).await
+    }
+}
+
+pub trait FleetSnapshotStore: Send + Sync {
+    fn routing(&self) -> Arc<RoutingSnapshot>;
+    /// Authoritative path to the live `routing.json` watched by this store (SSOT).
+    fn routing_file_path(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    /// Immediate forced reload of `routing.json` after local control-plane writes.
+    fn reload_routing_now(&self) {}
+    fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>>;
+    fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>>;
+    fn list_gemini_envs(&self) -> Vec<Arc<VmRuntimeRecord>> {
+        self.list_vms()
+            .into_iter()
+            .filter(|vm| vm.node_key.starts_with("gemini_env:"))
+            .collect()
+    }
+    fn get_api_endpoint(&self, id: &str) -> Option<Arc<ApiEndpointRecord>>;
+    fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+        Vec::new()
+    }
+    fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError>;
+}
+
+#[async_trait]
+pub trait LogSink: Send + Sync {
+    fn enqueue_usage(&self, row: UsageLogRow);
+    /// Bridge a completed request summary directly into Redis `live:recent` without
+    /// enqueueing a DB `usage_logs` row (for non-persisted terminal error paths).
+    fn record_live_recent(&self, _row: &UsageLogRow, _completed_at_ms: u64) {}
+    fn enqueue_attempt(&self, row: RequestAttemptRow);
+    fn enqueue_debug(&self, row: RequestDebugRow);
+    /// Fold a zero-token Gemini local tool-continuation drain turn into its parent
+    /// token-bearing request (`usage_logs.duration_ms += duration_ms` and append to
+    /// `request_log_debug.hop_meta.tool_continuations`).
+    fn merge_tool_continuation(
+        &self,
+        _parent_request_id: &str,
+        _duration_ms: i64,
+        _continuation: ToolContinuationRecord,
+    ) {
+    }
+    fn mark_inflight(&self, req_id: &str, meta: &InflightMeta);
+    fn clear_inflight(&self, req_id: &str);
+    async fn drain(&self, timeout: Duration) -> Result<DrainStats, StoreError>;
+    /// Flush everything queued so far but keep accepting rows. Blue/green handover (`SIGUSR1`)
+    /// uses this: the draining instance still finishes in-flight streams and must log them;
+    /// only the final `SIGTERM` path closes the sink with [`LogSink::drain`].
+    async fn flush_pending(&self, _timeout: Duration) -> Result<DrainStats, StoreError> {
+        Ok(DrainStats::default())
+    }
+}
+
+#[async_trait]
+pub trait RiskDataStore: Send + Sync {
+    fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot>;
+
+    async fn find_device_or_session_ban(
+        &self,
+        principal: &RiskPrincipal,
+    ) -> Result<Option<BanRecord>, StoreError>;
+
+    async fn record_violation(
+        &self,
+        event: ViolationEvent,
+    ) -> Result<Option<BanRecord>, StoreError>;
+
+    async fn record_session_ban(
+        &self,
+        _principal: &RiskPrincipal,
+        _session_id: &str,
+        _request_id: &str,
+        _reason: &str,
+        _ttl_ms: u64,
+        _now_ms: u64,
+    ) -> Result<Option<BanRecord>, StoreError> {
+        Ok(None)
+    }
+}
+
+pub trait CacheInvalidator: Send + Sync + 'static {
+    fn invalidate_prefixes(&self, prefixes: &[String], reason: Option<&str>) -> usize;
+}

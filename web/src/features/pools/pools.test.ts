@@ -11,8 +11,10 @@ import { StickyPane } from '@/features/settings/sticky-pane'
 import {
   analyzeMemberConflicts,
   buildPoolPayload,
+  classifyAnthropicModelTier,
   createDefaultPoolDraft,
   defaultSystemPromptModeForProvider,
+  detectPoolModelPreset,
   formatExcludedReason,
   formatExplainSummary,
   formatTtlLabel,
@@ -20,6 +22,10 @@ import {
   normalizePoolPromptPreset,
   normalizeProviderScope,
   POOL_LOCKED_DEFAULTS,
+  POOL_MODEL_TOKEN_ANTHROPIC_LEGACY,
+  POOL_MODEL_TOKEN_ANTHROPIC_NEW,
+  poolAllowsModel,
+  poolModelsSummaryLabel,
   poolToDraft,
   resolveGlobalStickyPoolDefaults,
   secondsToTtlParts,
@@ -623,5 +629,156 @@ describe('related page regressions (/system, /keys, /settings)', () => {
     expect(html).toContain('7 天')
     expect(html).toContain('默认会话粘性 TTL')
     expect(html).toContain('24 小时')
+  })
+
+  it('matches shared golden model allowlist fixture and presets', () => {
+    const golden = JSON.parse(
+      readFileSync(
+        new URL(
+          '../../../../test/fixtures/pool-model-allowlist-golden.json',
+          import.meta.url
+        ),
+        'utf8'
+      )
+    )
+    for (const tc of golden.tier_cases as Array<{
+      model: string
+      tier: 'new' | 'legacy' | null
+    }>) {
+      expect(classifyAnthropicModelTier(tc.model)).toBe(tc.tier)
+    }
+    for (const mc of golden.match_cases as Array<{
+      allowlist: string[]
+      model: string
+      allowed: boolean
+    }>) {
+      expect(poolAllowsModel(mc.allowlist, mc.model)).toBe(mc.allowed)
+    }
+
+    expect(detectPoolModelPreset([])).toBe('all')
+    expect(detectPoolModelPreset([POOL_MODEL_TOKEN_ANTHROPIC_NEW])).toBe(
+      'anthropic_new'
+    )
+    expect(detectPoolModelPreset([POOL_MODEL_TOKEN_ANTHROPIC_LEGACY])).toBe(
+      'anthropic_legacy'
+    )
+    expect(detectPoolModelPreset(['claude-sonnet-4-6'])).toBe('custom')
+    expect(
+      poolModelsSummaryLabel([POOL_MODEL_TOKEN_ANTHROPIC_LEGACY])
+    ).toContain('旧模型')
+
+    const draft = createDefaultPoolDraft({
+      name: 'Zero Legacy',
+      allowed_models: [POOL_MODEL_TOKEN_ANTHROPIC_LEGACY],
+    })
+    const payload = buildPoolPayload(draft)
+    expect(payload.allowed_models).toEqual([POOL_MODEL_TOKEN_ANTHROPIC_LEGACY])
+
+    // PoolPromptTab shows one-click tier presets without expanding full catalog by default
+    const qc = new QueryClient()
+    const html = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(PoolPromptTab, {
+          pool: makePool({
+            provider_scope: 'anthropic',
+            system_prompt_mode: 'zero_inject',
+            allowed_models: [POOL_MODEL_TOKEN_ANTHROPIC_LEGACY],
+          }),
+        })
+      )
+    )
+    expect(html).toContain('Anthropic 新模型 (5-5 及以上)')
+    expect(html).toContain('Anthropic 旧模型 (5-5 以前)')
+    expect(html).not.toContain('筛选目录模型')
+  })
+})
+
+describe('pool prompt_mask_mode & member prompt_mask_override', () => {
+  it('normalizes mask modes and enforces off lock for openai/google pools', async () => {
+    const {
+      PROMPT_MASK_MODE_LABELS,
+      normalizePromptMaskMode,
+      normalizePromptMaskOverride,
+      createDefaultPoolDraft,
+      poolToDraft,
+      buildPoolPayload,
+    } = await import('./pool-rules')
+
+    expect(Object.keys(PROMPT_MASK_MODE_LABELS)).toEqual([
+      'inherit',
+      'on',
+      'off',
+    ])
+    expect(normalizePromptMaskMode('on')).toBe('on')
+    expect(normalizePromptMaskMode('OFF')).toBe('off')
+    expect(normalizePromptMaskMode('invalid')).toBe('inherit')
+    expect(normalizePromptMaskOverride(null)).toBeNull()
+    expect(normalizePromptMaskOverride('')).toBeNull()
+    expect(normalizePromptMaskOverride('inherit')).toBe('inherit')
+    expect(normalizePromptMaskOverride('on')).toBe('on')
+    expect(normalizePromptMaskOverride('bad')).toBeNull()
+
+    const anthDraft = createDefaultPoolDraft({
+      provider_scope: 'anthropic',
+      prompt_mask_mode: 'on',
+    })
+    expect(anthDraft.prompt_mask_mode).toBe('on')
+    const anthPayload = buildPoolPayload({ ...anthDraft, name: 'anth-pool' })
+    expect(anthPayload.prompt_mask_mode).toBe('on')
+
+    const openaiDraft = createDefaultPoolDraft({
+      provider_scope: 'openai',
+      prompt_mask_mode: 'on',
+    })
+    expect(openaiDraft.prompt_mask_mode).toBe('off')
+    expect(
+      buildPoolPayload({ ...openaiDraft, name: 'openai-pool' }).prompt_mask_mode
+    ).toBe('off')
+
+    const googleFromPool = poolToDraft(
+      makePool({
+        id: 'p-g',
+        slug: 'p-g',
+        name: 'Google',
+        provider_scope: 'google',
+        system_prompt_mode: 'passthrough',
+        prompt_mask_mode: 'on',
+      })
+    )
+    expect(googleFromPool.prompt_mask_mode).toBe('off')
+    expect(buildPoolPayload(googleFromPool).prompt_mask_mode).toBe('off')
+  })
+
+  it('renders PoolPromptTab prompt_mask_mode selector for Anthropic pool', async () => {
+    const React = await import('react')
+    const { QueryClient, QueryClientProvider } =
+      await import('@tanstack/react-query')
+    const { renderToStaticMarkup } = await import('react-dom/server')
+    const { PoolPromptTab } = await import('./prompt-tab')
+
+    const qc = new QueryClient()
+    const html = renderToStaticMarkup(
+      React.createElement(
+        QueryClientProvider,
+        { client: qc },
+        React.createElement(PoolPromptTab, {
+          pool: makePool({
+            id: 'preset_anthropic_official_minimal',
+            slug: 'anthropic-official-minimal',
+            name: '官方最简提示词池',
+            provider_scope: 'anthropic',
+            system_prompt_mode: 'official',
+            system_prompt_preset: 'official',
+            prompt_mask_mode: 'on',
+          }),
+        })
+      )
+    )
+
+    expect(html).toContain(
+      '回包提示词遮蔽与注入 Token 扣除（prompt_mask_mode）'
+    )
   })
 })

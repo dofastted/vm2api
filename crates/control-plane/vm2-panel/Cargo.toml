@@ -1,0 +1,75 @@
+[package]
+name = "vm2-panel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "vm2 panel API HTTP foundation (axum): routing, auth/sessions, RBAC, CSRF/CORS, SSE/WS plumbing"
+
+[dependencies]
+aes-gcm.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+brotli.workspace = true
+bytes.workspace = true
+deadpool-postgres.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hex.workspace = true
+hmac.workspace = true
+# Ordered maps for the in-process live-log cache (insertion order = Node Map order); same 2.x
+# already in Cargo.lock through serde_json's preserve_order, so no new crate.
+indexmap = "2"
+http.workspace = true
+http-body-util.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+regex.workspace = true
+scrypt.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tower.workspace = true
+tracing.workspace = true
+url.workspace = true
+# P4: usage_logs / statistics / billing reads and the dashboard aggregator job.
+vm2-core.workspace = true
+vm2-jobs.workspace = true
+# P3+: business handlers read/write through the shared store (Node-identical SQL).
+vm2-store.workspace = true
+# P8: CRAG shop / host subscription / slot licenses (vm2-crag) and the kernel install / switch /
+# official-CC service layer (vm2-slot); both already in the workspace.
+vm2-crag.workspace = true
+vm2-slot.workspace = true
+# P5: risk audit routes (RiskWriter, refusal policy) and the JEV config / health.
+vm2-jscompat.workspace = true
+vm2-review.workspace = true
+vm2-risk.workspace = true
+# P7: proxy / pool / cluster routes (store repos, vm2-slot exit controller, vm2-cluster manager).
+# P7: the proxy pool model and the exit controller (`exit_control`): the proxy routes never write
+# `vm.proxy` themselves.
+# P7: `validTimezone` (vm2-core routing::tz, ICU-resolved table) for the proxy timezone answers.
+# P7: cluster routes over `ClusterManager` (handlers/cluster_manager.rs).
+vm2-cluster.workspace = true
+# P10: the brand-sanitizer preview runs the data plane's sanitiser (workspace crate, no new
+# external dependency).
+gateway-ir.workspace = true
+gateway-sanitize.workspace = true
+vm2-sched-helpers.workspace = true
+# P10: `hasCredentialPresence` for the /usage credential mode (workspace crate).
+vm2-oauth.workspace = true
+# P6: the slot views reuse vm2-slot's record helpers (machine profile, capacity, engine resolvers);
+# vm2-core: `validTimezone` table.
+# vm2-oauth: credential file reader and setup-token session paths of the slot credential reads.
+# libc: `kill(pid, 0)` liveness of the setup-token login PTY (Node `process.kill(pid, 0)`).
+libc.workspace = true
+
+[lints]
+workspace = true

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Generate, sync, and verify the Claude Code protocol SSOT spec (`src/config/claude-code-spec.json`)
+ * Generate, sync, and verify the Claude Code protocol SSOT spec (`config/claude-code-spec.json`)
  * directly from unpacked reverse-engineering & live outbound capture artifacts
  * (e.g. `D:\cc-artifacts-reverse\products\2.1.321`).
  *
@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 const REPO_ROOT = path.resolve(__dirname, '..')
-const DEFAULT_OUT_PATH = path.join(REPO_ROOT, 'src', 'config', 'claude-code-spec.json')
+const DEFAULT_OUT_PATH = path.join(REPO_ROOT, 'config', 'claude-code-spec.json')
 
 const SCHEMA_VERSION = 1
 

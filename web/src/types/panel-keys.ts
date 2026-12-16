@@ -20,6 +20,11 @@ export type ApiKeyItem = {
   owner_id?: string | null
   allowed_endpoints?: string[]
   allowed_gemini_envs?: string[]
+  /**
+   * 入站 device_id 是否可信（默认 trusted）。untrusted = 中转 Key：多个终端用户共用中转的
+   * device_id，风控不按它写/查设备封禁，会话封禁、拒答指纹、相似拦截照常。仅管理员可改。
+   */
+  device_id_trust?: 'trusted' | 'untrusted'
   max_concurrency?: number
   quota_requests?: number
   quota_used?: number

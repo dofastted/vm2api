@@ -26,6 +26,19 @@ func main() {
 	if err != nil {
 		log.Fatalf("%v", err)
 	}
+	logFile := strings.TrimSpace(cfg.LogFile)
+	if logFile == "" {
+		logFile = strings.TrimSpace(os.Getenv("KIN_EGRESS_LOG_FILE"))
+	}
+	if logFile != "" {
+		logWriter, logErr := egress.NewRotatingLogWriter(logFile, cfg.LogMaxBytes, cfg.LogMaxBackups)
+		if logErr != nil {
+			log.Printf("kin-egress warning: open log_file %q failed (%v); keeping stderr", logFile, logErr)
+		} else {
+			defer logWriter.Close()
+			log.SetOutput(logWriter)
+		}
+	}
 	srv, err := egress.New(cfg)
 	if err != nil {
 		log.Fatalf("kin-egress: %v", err)
@@ -37,7 +50,11 @@ func main() {
 	stopHup := installSighupReload(ctx, *configPath, *proxyURL, *listenTCP, *listenDNS, *proxyID, srv.Reload)
 	defer stopHup()
 	if err = srv.Serve(ctx); err != nil {
-		fmt.Fprintf(os.Stderr, "kin-egress serve: %v\n", err)
+		if logFile != "" {
+			log.Printf("kin-egress serve: %v", err)
+		} else {
+			fmt.Fprintf(os.Stderr, "kin-egress serve: %v\n", err)
+		}
 		os.Exit(1)
 	}
 }

@@ -1,0 +1,25 @@
+[package]
+name = "vm2-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "vm2d core: AppState, config snapshots, env table, routing.json, error bodies, enc:v1, client IP, role cell."
+
+[dependencies]
+aes-gcm.workspace = true
+arc-swap.workspace = true
+base64.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+regress.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing.workspace = true
+url.workspace = true
+
+[lints]
+workspace = true

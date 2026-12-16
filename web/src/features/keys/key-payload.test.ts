@@ -125,6 +125,27 @@ describe('API key limit payload', () => {
     expect(nonAdmin).not.toHaveProperty('allowed_gemini_envs')
   })
 
+  it('sends device_id_trust (relay key) only for admins', () => {
+    expect(
+      keyLimitsPayload({ ...draft, device_id_trust: 'untrusted' }, 'edit', {
+        isAdmin: true,
+      })
+    ).toMatchObject({ device_id_trust: 'untrusted' })
+    expect(
+      keyLimitsPayload({ ...draft, device_id_trust: 'trusted' }, 'create', {
+        isAdmin: true,
+      })
+    ).toMatchObject({ device_id_trust: 'trusted' })
+    expect(
+      keyLimitsPayload(draft, 'edit', { isAdmin: true })
+    ).not.toHaveProperty('device_id_trust')
+    expect(
+      keyLimitsPayload({ ...draft, device_id_trust: 'untrusted' }, 'edit', {
+        isAdmin: false,
+      })
+    ).not.toHaveProperty('device_id_trust')
+  })
+
   it('omits create-only fields from edits and rejects invalid quotas', () => {
     expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty('name')
     expect(keyLimitsPayload(draft, 'edit')).not.toHaveProperty(
@@ -262,5 +283,26 @@ describe('API key limit payload', () => {
       expect(tenant).not.toHaveProperty('vm_pool_id')
       expect(tenant.group_type).toBe('all')
     }
+
+    // Legacy scope combined with an explicitly selected pool must not fail VM guard
+    const legacyWithPool = keyLimitsPayload(
+      {
+        ...draft,
+        category: 'oauth',
+        group_type: 'anthropic',
+        allowed_vms: [],
+        pool_binding_mode: 'legacy_scope',
+        default_pool_id: 'my-custom-pool',
+        allowed_pool_ids: ['my-custom-pool'],
+      },
+      'create',
+      { isAdmin: true }
+    )
+    expect(legacyWithPool).toMatchObject({
+      pool_binding_mode: 'legacy_scope',
+      default_pool_id: 'my-custom-pool',
+      allowed_pool_ids: ['my-custom-pool'],
+      group_type: 'anthropic',
+    })
   })
 })

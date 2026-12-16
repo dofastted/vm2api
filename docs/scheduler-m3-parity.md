@@ -85,7 +85,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 |---|---|---|---|---|
 | 续会话回原号 | PS238 reconcileSticky 1871 | ENG L1 SessionHit | 已迁移 | — |
 | 原号忙先等 sticky_wait 45s | PS238 stickyShouldWait 569 | 虚拟池立即溢出 | 有意删除（`Locked D2 default`：types.rs:113、config.rs:188-191、ENG:729、SR:1366） | 仅负载均衡 |
-| 溢出时 pin 是否跟着走（session_affinity_first） | FR238:1065、1106-1116 | 原 commit 总是改 pin | **已补齐**（B3）：`AcquireRequest.session_affinity_first` + SR `#buildAcquireRequest`（缺省 `true`，置 `false` 时 `stood_in` 不搬移 pin） | 开关双态与 238 一致 |
+| 溢出时 pin 是否跟着走（session_affinity_first） | FR238:1065、1106-1116 | 原 commit 总是改 pin | `AcquireRequest.session_affinity_first` + SR `#buildAcquireRequest`（缺省 `true`）；瞬时繁忙借用原 pin 时始终作为临时 stand-in；未借用原 pin 的其他 `stood_in` 溢出才由该开关决定是否迁移 | 瞬时繁忙 stand-in 不搬移 pin；其他 `stood_in` 溢出按开关处理 |
 | keep_pin_on_model_gate | PS238:1881 | — | **已补齐** 822b4a99 | — |
 | keep_session_home | FR238:1181 | — | **已补齐** e8e47d2c | — |
 | 同会话串行 | FR238 sessionTails 969 | Rust SessionGate（超时取池列，默认 60s） | 已迁移 | — |
@@ -177,7 +177,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 | pool.circuit_failure_threshold / circuit_open_ms（Claude 面板可编辑） | UnitCircuit admit | Claude 面板保留兼容；Gemini 控制面已取消 `unitCircuit` 读取与配置，默认阈值改为 `0`，由 Rust 冷却阶梯接管 | 有意替代：Rust 冷却阶梯 |
 | pool.kernel_lease_queue_grace_ms、heartbeat_stale_ms | kernel lease 宽限、默认值 | 删除 | 没有读取方；kernel_lease 本身只剩面板展示 |
 | failover.session_queue_timeout_ms | 同会话排队 900s | 删除，改用池列 session_queue_timeout_ms | Rust SessionGate 取池列 |
-| pool.session_affinity_first | spill 时 pin 是否跟随 | **已补齐**（B3）：Rust `AcquireRequest.session_affinity_first` + SR 透传（缺省 `true`，置 `false` 时 `stood_in` 借用不改 pin） | — |
+| pool.session_affinity_first | spill 时 pin 是否跟随 | Rust `AcquireRequest.session_affinity_first` + SR 透传（缺省 `true`）；瞬时繁忙借 pin 一律保留原 pin，未借用原 pin 的其他 `stood_in` 溢出由开关控制 | — |
 | pool.family_affinity_first | 家族 home 顺序 | **有意收敛**：仅保留 Rust `parent_session_id` L2 优先跟随；不再恢复 `callerSession` 推导家族 | 避免多重软亲和规则与 Rust `SessionGate` 冲突 |
 | pool.fresh_account_isolation_ms | 新号隔离 | **有意不实施**：配置键保留兼容（默认 `0`），Rust 调度引擎不据此拦截新号 | 线上为 0；详见 `docs/API.md` |
 | concurrency.fable_max_per_account | Fable 每号并发 | **有意不实施**：统一由节点 `max_concurrency` 控制，不再单设 Fable 并发计数 | 线上值为 256（等效不限） |
@@ -248,6 +248,23 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 | **P7** | 原子级延时与零泄漏：12k 粘性下 O(1) 热路径、release P99 达标、0 ghost leases / 0 leaked gates | S2 / Replay | 恢复粘性全表扫描或注入热路径阻塞 → Release bench 与 Replay S3.1 FAIL |
 | **P8** | 既有 M3 安全/兼容不变量不回归（Fable 429、`keep_pin_on_model_gate`、`keep_session_home`、租户/prompt 隔离、Gemini 3P 豁免） | S1 / S3 / Replay | 单独移除任一门禁 → 对应 `scheduler-m3-parity-*` / Replay S1.3–S1.4 独立 FAIL |
 | **P9** | 零生产触碰守卫：回放仅限临时目录与本地 loopback/UDS，拒绝 live `vms/`、`data/`、系统目录、凭据目录与非 loopback 主机 | Stage 0 | 逐条移除路径/主机白名单规则 → `replay-scheduler.mjs --check-guard` 立即 FAIL |
+
+#### 调度器重设计追加的不变量（P10–P17，2026-12-12）
+
+覆盖层都是 Rust 单测（`scheduler/crates/scheduler-core/tests/`、`scheduler-proto/tests/proto_contract.rs`）。“手破”指删掉该检查后，所列用例必须变红。
+
+| 编号 | 生产不变量 | 用例 | 单因手破验证标准 |
+|---|---|---|---|
+| **P10** | 升到节点级的首包超时、以及 5xx（含 `Retry-After: 0`）直接 ban 节点 30 秒，ban 期间不参与选号；Transport 仍只沉底；模型级超时（连续不足 3 次，或节点有已提交的健康在飞流）只冷却该模型 10 秒，不 ban 节点 | `timeout_bans_node_30s_then_unbans_only_when_recovery_clear`、`server5xx_ban_expiry_keeps_unavailable_while_cooldown_or_probe_pending` | 5xx 不 ban（改回沉底）→ ban 用例 FAIL |
+| **P11** | ban 到期不自动恢复：enforce 池读 credential-health 账号级 `Recovery`：无未恢复问题才解除；`Auto` 等到期；`Probe` 进入半开，只放 1 条真实请求探测（同节点间隔 ≥1s，同时最多 1 条），成功解除、失败再 ban 30 秒；`UserAction`/`Manual`/封禁不解除。off/shadow 池只做最简兜底（账号无效或永久 → 不解除；节点冷却/额度停车未到期 → 等到期） | `ban_expiry_with_user_action_recovery_stays_banned` 及 `tier_rank_health_tests` 的 ban/半开用例 | 忽略 `Probe` 结论 → 到期即放开，ban 用例 FAIL |
+| **P12** | 粘性按原因拆分：切槽、ban、临时不可调度、逃离只清 L1 会话粘性；L2 设备粘性只在节点移除或账号无效（删除、`auth_dead`、永久封禁、人工停用）时清，其余等自然过期 | `slot_switch_releases_l1_keeps_l2_until_expiry`、`account_invalid_clears_l2`、`transient_ban_releases_l1_session_pins_but_keeps_l2_device_binding` | `SessionOnly` 也清 L2 → `scheduler-core` 全量下 L2 用例 FAIL |
+| **P13** | 所有切槽（ban、跨号 429、其它故障、SessionGate 溢出、粘性逃离）先等 `slot_switch_enqueue_buffer_ms`（池级，默认 1ms，配 0 按 1ms），缓冲期间不在任何队列里；缓冲结束仍无空位时先进切槽子队列（上限 `sticky_max_waiting`），子队列满改排普通队列，不比改前更早拒绝；切槽票在两条队列里的等待时长都与普通排队相同（`queue_wait_ms` 或恢复窗口），不用 `sticky_wait_timeout_ms`；网关在向新槽派发前跑完整清洗 | `switch_enqueue_waits_buffer_before_dispatchable`（四种入口）、`switch_queue_dispatch_only_after_full_sanitize`、`switch_lane_wait_never_exceeds_regular_queue_wait` | 去掉缓冲 → 缓冲用例 FAIL；切槽子队列改等 `sticky_wait_timeout_ms` → 等待时长用例 FAIL |
+| **P14** | 新会话（无 L1 命中且非续轮）在同档、同 band 内优先 `quota_headroom_bps` 更高的槽；headroom 不跨 `weight_tier`、不跨 `restricted_band`（P4 的延伸） | `new_session_prefers_higher_quota_headroom_within_tier_and_band`、`headroom_never_crosses_weight_tier` | 关掉 headroom 排序 → 新会话用例 FAIL；合并档位 → 不跨档用例 FAIL |
+| **P15** | 质量逃离：节点 TTFT EWMA > `sticky_escape_ttft_ms`（15000）或错误率 EWMA > `sticky_escape_error_rate`（0.5）时，本会话的 L1 命中改走切槽，只释放 L1，不降档；EWMA 只在内存、只由 Leader 维护。并发满不是逃离条件：保持借座（默认立即借替补、保留 L1/L2、空闲回原号、不走切槽缓冲，explain 记 `session_spill_busy`） | `sticky_escape_on_ttft_ewma`、`sticky_escape_on_error_rate`、`sticky_escape_concurrency_full` | TTFT 永不触发 → TTFT 用例 FAIL；并发满按逃离处理 → 借座用例 FAIL |
+| **P16** | 一次调度决定最多探测 64 个不同节点，超出的候选本轮视为无候选，走排队或耗尽 | `selection_probe_budget_caps_at_64` | 上限放大到 4096 → 用例 FAIL |
+| **P17** | `DecisionExplain` 新字段（排除项的 `transient_ban`、`sticky_escape`、`quality`、`queue_kind`、`probe_budget_used`、`slot_switch`）全部可选，未设置时不序列化；旧载荷可解析；对外仍只暴露二态。RecoveryWait 票由冷却到期堆单独唤醒（不依赖释放、遥测或 unrest） | `decision_explain_r9_fields_are_optional_and_old_payloads_parse`、`recovery_wait_wakes_on_cooldown_expiry` 及各 `explain_*` 用例 | 未设置时仍序列化 → 协议用例 FAIL；到期不交接 → RecoveryWait 用例 FAIL |
+
+`scripts/replay-scheduler.mjs` 已在 #3124 从 dev 删除。本轮用删除前的最后版本单独核对：`--check-guard` 通过（P9）；合并档位的手破二进制在 Stage 2 仍报“balanced serial must never invert to Tier 7”（P4 仍能拦下）；Stage 1–3 的其余失败在 origin/dev 二进制上完全相同，是该脚本退役前的既有失败，不是本轮引入。
 
 ### 6.6 本地离线回放与全套验证命令
 

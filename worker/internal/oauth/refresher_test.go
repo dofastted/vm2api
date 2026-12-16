@@ -159,7 +159,9 @@ func TestEnsureDoesNotPersistAfterCancellation(t *testing.T) {
 }
 
 func TestEnsureStripsLegacyEmailOnRefresh(t *testing.T) {
+	var gotUA string
 	upstream := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		gotUA = request.Header.Get("User-Agent")
 		writer.Header().Set("Content-Type", "application/json")
 		_, _ = writer.Write([]byte(`{"access_token":"access-new","refresh_token":"refresh-new","expires_in":28800}`))
 	}))
@@ -174,6 +176,9 @@ func TestEnsureStripsLegacyEmailOnRefresh(t *testing.T) {
 	result, err := refresher.Ensure(context.Background(), true)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if gotUA != "axios/1.15.2" {
+		t.Fatalf("User-Agent = %q, want axios/1.15.2", gotUA)
 	}
 	if !result.Refreshed || result.Credential.AccessToken != "access-new" || result.Credential.Email != "" {
 		t.Fatalf("unexpected refresh result: %#v", result)

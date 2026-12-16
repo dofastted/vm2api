@@ -236,8 +236,14 @@ async function resetAndMigratePg({ pgUrl, sutDir, resetDb, allowPort5432 }) {
       await pool.query('DROP SCHEMA IF EXISTS public CASCADE')
       await pool.query('CREATE SCHEMA public')
     }
-    const runnerPath = path.join(sutDir, 'src', 'lib', 'db', 'pg', 'migrations-runner.mjs')
-    const migrationsDir = path.join(sutDir, 'src', 'lib', 'db', 'pg', 'pg-migrations')
+    const primaryRunnerPath = path.join(sutDir, 'legacy', 'node', 'src', 'lib', 'db', 'pg', 'migrations-runner.mjs')
+    const runnerPath = fs.existsSync(primaryRunnerPath)
+      ? primaryRunnerPath
+      : path.join(sutDir, 'src', 'lib', 'db', 'pg', 'migrations-runner.mjs')
+    const rootMigrationsDir = path.join(sutDir, 'migrations')
+    const migrationsDir = fs.existsSync(rootMigrationsDir)
+      ? rootMigrationsDir
+      : path.join(sutDir, 'src', 'lib', 'db', 'pg', 'pg-migrations')
     const { applyPgMigrations } = await import(pathToFileURL(runnerPath).href)
     const applied = await applyPgMigrations(pool, { migrationsDir })
     return { applied }
@@ -518,7 +524,8 @@ function materializeMockVms({ vmsDir, vmIds, plan, socketPaths }) {
 
 /** Create tuned bench routing.json (disables background Docker watchdogs/probes, keeps real request pipeline). */
 function buildBenchRoutingConfig(sutDir) {
-  const basePath = path.join(sutDir, 'src', 'config', 'routing.json')
+  const primaryBase = path.join(sutDir, 'config', 'routing.json')
+  const basePath = fs.existsSync(primaryBase) ? primaryBase : path.join(sutDir, 'src', 'config', 'routing.json')
   const base = JSON.parse(fs.readFileSync(basePath, 'utf8'))
   return {
     ...base,
@@ -707,12 +714,15 @@ async function spawnSutInstance({
 }) {
   const dataDir = path.join(instDir, 'data')
   const capturesDir = path.join(instDir, 'captures')
-  const srcConfigDir = path.join(instDir, 'src', 'config')
+  const configDir = path.join(instDir, 'config')
   fs.mkdirSync(dataDir, { recursive: true })
   fs.mkdirSync(capturesDir, { recursive: true })
-  fs.mkdirSync(path.join(instDir, 'config'), { recursive: true })
-  fs.cpSync(path.join(sutDir, 'src', 'config'), srcConfigDir, { recursive: true })
-  const routingFile = path.join(srcConfigDir, 'routing.json')
+  fs.mkdirSync(configDir, { recursive: true })
+  const sutConfigDir = fs.existsSync(path.join(sutDir, 'config'))
+    ? path.join(sutDir, 'config')
+    : path.join(sutDir, 'src', 'config')
+  fs.cpSync(sutConfigDir, configDir, { recursive: true })
+  const routingFile = path.join(configDir, 'routing.json')
   fs.writeFileSync(routingFile, `${JSON.stringify(routingConfig, null, 2)}\n`)
 
   // Mount shared vms directory into instance project root
@@ -759,7 +769,11 @@ async function spawnSutInstance({
   }
 
   const logs = []
-  const child = spawn(process.execPath, [path.join(sutDir, 'src', 'server.mjs')], {
+  const primaryServerEntry = path.join(sutDir, 'legacy', 'node', 'src', 'server.mjs')
+  const serverEntryPath = fs.existsSync(primaryServerEntry)
+    ? primaryServerEntry
+    : path.join(sutDir, 'src', 'server.mjs')
+  const child = spawn(process.execPath, [serverEntryPath], {
     cwd: sutDir,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -892,9 +906,12 @@ export async function startBenchEnv(rawOpts = {}) {
     allowPort5432: rawOpts.allowPort5432 === true,
   }
 
-  const serverEntry = path.join(opts.sutDir, 'src', 'server.mjs')
+  const primaryServerEntry = path.join(opts.sutDir, 'legacy', 'node', 'src', 'server.mjs')
+  const serverEntry = fs.existsSync(primaryServerEntry)
+    ? primaryServerEntry
+    : path.join(opts.sutDir, 'src', 'server.mjs')
   if (!fs.existsSync(serverEntry)) {
-    throw new Error(`Invalid --sut-dir (${opts.sutDir}): missing src/server.mjs`)
+    throw new Error(`Invalid --sut-dir (${opts.sutDir}): missing legacy/node/src/server.mjs (or src/server.mjs)`)
   }
   const pgDepPath = path.join(opts.sutDir, 'node_modules', 'pg', 'package.json')
   if (!fs.existsSync(pgDepPath)) {

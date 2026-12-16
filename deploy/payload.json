@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
-  "release": "payload-2026.12.09-worker-hardening",
-  "crag_release": "payload-2026.12.08-crag-6.0.7",
+  "release": "payload-2026.12.12-codex-kernel-0.5.9",
+  "crag_release": "payload-2026.12.16-crag-6.0.26",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -59,14 +59,14 @@
     {
       "path": "bin/kin-codex-kernel",
       "asset": "kin-codex-kernel",
-      "size": 16393488,
-      "sha256": "871b6d61b9b26950d08e8ba16a096e72accf9c72ef31b4dc45940571d7dfd26c"
+      "size": 16393728,
+      "sha256": "b44a46c27c42286e409ff3598da724ce14658ffcc303073c840048099e7e3537"
     },
     {
       "path": "bin/kin-oauth-auth",
       "asset": "kin-oauth-auth",
-      "size": 11591864,
-      "sha256": "83d300d0f8d8b2406287802a7e5fe48bb11e8320c6f8d4001c47e3462b4b4129"
+      "size": 11923618,
+      "sha256": "e6a8ecb3d4e60d6854cb87e12a531bc16de203bf6451730ab6a56a5717902acd"
     },
     {
       "path": "bin/kin-computer",
@@ -77,26 +77,26 @@
     {
       "path": "bin/kin-worker",
       "asset": "kin-worker",
-      "size": 16341359,
-      "sha256": "68eb5e05af3c80b13c64c156793380b785c9c386a31de6e10f32e4790d7ed0db"
+      "size": 16850365,
+      "sha256": "d111d1342cf05af6182ccd0519b74aa7d71a97f63c2d3e3d58aa50c9bb624393"
     },
     {
       "path": "bin/kin-egress",
       "asset": "kin-egress",
-      "size": 6262968,
-      "sha256": "622394564d7518e78fe87f23935648477ede4335c699166d0e96fd713a86db66"
+      "size": 9542001,
+      "sha256": "f520e4c007c372febd6506ff0d0687f03bbc0be423da2df498fae667c8f49182"
     },
     {
       "path": "bin/kin-slot-gate",
       "asset": "kin-slot-gate",
-      "size": 5599416,
-      "sha256": "c1da073d67ba3611a58a46fcc4f9c14dca5fb3c637050fa8c35a35d27df33852"
+      "size": 8498145,
+      "sha256": "855dba38128b2cde23724e949ead13a19e146d49fce5cb6cf2db22624e71943d"
     },
     {
       "path": "share/wrap-cli/cli-node",
       "asset": "cli-node",
-      "size": 27951936,
-      "sha256": "33ce145af30eeb17c274aecd768306f76d6e94e55f3f3603696a83cb77b404d6"
+      "size": 28086408,
+      "sha256": "984e8b099c646660986dd7ffdc29bfacfd7eacb1b40a54b7d5dfce6c6145215f"
     },
     {
       "path": "share/wrap-cli/kin-kernel.bin",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.7-crag-v2",
-      "size": 818376,
-      "sha256": "90fb3f43c37ffa066ce0d8074050e8467470e021846c0153eebdb9ccd985d434"
+      "asset": "crag-v2-amd64-v6.0.26-crag-v2",
+      "size": 824512,
+      "sha256": "fa2c7101dbe91955eb2e93527703633499052e628bdadc1e1ec3d5f1cad7b3b9"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.7-crag-v2.payload.enc",
-      "size": 9006900,
-      "sha256": "ef23b1625220d1ad9bbbfd6840ad7e2a921e9395b60f4ae556763b789d3aa8a6"
+      "asset": "crag-v2-amd64-v6.0.26-crag-v2.payload.enc",
+      "size": 9658460,
+      "sha256": "7426389e93aabd3b3acc0a9335e958c521f20339d5f9a4d2d3f8d18919b98637"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,21 +178,21 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.7-manifest.json",
-      "size": 3310,
-      "sha256": "5f26e23d000c60325020b11f464f29a8ad1417f7de909909a91973263b48ad9f"
+      "asset": "crag-v2-amd64-v6.0.26-manifest.json",
+      "size": 3311,
+      "sha256": "dbb70a2ea576db44ba8c9bde233ed8e69a112966c1af0b8ab377fa1fcc1b953a"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
       "asset": "crag-v2-amd64-unpack-note.md",
-      "size": 79,
-      "sha256": "8c2480fe5c7f543ec14e4fc4fe666303c3830db9665e33a327e10f9a5313d264"
+      "size": 78,
+      "sha256": "a1abd6a9affcecf3e53b0a1d5678bfc5f26f8e4d1e89afb9f47c5f80de86805b"
     },
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 203419742,
-      "sha256": "f305926b177d2bcbf9126c64a29077caf0a60a3757faa1a7408315933b40ea64"
+      "size": 204072927,
+      "sha256": "79a159017b4879c33947fb18c17b515947836b290ba12a01b5e054b9d2fff850"
     }
   ]
 }

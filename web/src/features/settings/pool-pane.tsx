@@ -362,7 +362,7 @@ export function PoolPane({
 
   const begin = (kind: PoolDialog) => {
     const accountCap = Math.min(
-      3,
+      16,
       Math.max(
         1,
         numOf(
@@ -449,7 +449,6 @@ export function PoolPane({
         oauth_401_cooldown_ms: failoverDraft.oauth_401_cooldown_ms,
         same_account_retry_max_hop_ms:
           failoverDraft.same_account_retry_max_hop_ms,
-        signature_repair: failoverDraft.signature_repair,
         delivery_mode: failoverDraft.delivery_mode,
         stream_idle_timeout_ms: failoverDraft.stream_idle_timeout_ms,
         eager_tool_streaming: failoverDraft.eager_tool_streaming !== false,
@@ -462,7 +461,7 @@ export function PoolPane({
   const failoverDraft = drafts.failover
   const inferenceDraft = drafts.inference
   const draftAccountCap = Math.min(
-    3,
+    16,
     Math.max(
       1,
       numOf(
@@ -477,7 +476,7 @@ export function PoolPane({
     open === 'strategy'
       ? '分配策略'
       : open === 'seats'
-        ? '并发位容量'
+        ? '会话占位容量'
         : open === 'queue'
           ? '排队等待'
           : '重试与切号'
@@ -508,7 +507,7 @@ export function PoolPane({
         />
         <SummaryButton
           icon={Armchair}
-          title='并发位容量'
+          title='会话占位容量'
           value={`${seatCap} 个 / 实例`}
           desc='按活跃会话占用，请求结束后即释放'
           pending={pendingCards ? !!pendingCards.seats : pending}
@@ -645,9 +644,9 @@ export function PoolPane({
             {open === 'seats' ? (
               <>
                 <div className='space-y-2'>
-                  <Label>每台实例并发位上限</Label>
+                  <Label>每台实例会话占位上限</Label>
                   <ChipGroup
-                    label='每台实例并发位上限'
+                    label='每台实例会话占位上限'
                     value={Math.min(
                       SEAT_CAP_MAX,
                       Math.max(
@@ -682,7 +681,7 @@ export function PoolPane({
                   <FamilyLimitSelect
                     label='主会话上限'
                     min={1}
-                    emptyText='跟随实例物理并发位上限'
+                    emptyText='跟随实例物理会话占位上限'
                     value={
                       typeof poolDraft.max_primary_sessions === 'number'
                         ? poolDraft.max_primary_sessions
@@ -698,7 +697,7 @@ export function PoolPane({
                   <FamilyLimitSelect
                     label='每会话子代理上限'
                     min={0}
-                    emptyText='不限（每个子代理单独占用 1 个并发位）'
+                    emptyText='不限（每个子代理单独占用 1 个会话占位）'
                     value={
                       typeof poolDraft.max_subagents_per_session === 'number'
                         ? poolDraft.max_subagents_per_session
@@ -800,7 +799,7 @@ export function PoolPane({
                 <SliderSetting
                   id='pool-fallback-wait'
                   label='全局等待'
-                  desc='所有兼容账号均无空闲并发位时，新请求在全局队列中的最长等待时长；超时返回 529 并附带 Retry-After。'
+                  desc='所有兼容账号均无空闲会话占位时，新请求在全局队列中的最长等待时长；超时返回 529 并附带 Retry-After。'
                   value={numOf(
                     poolDraft,
                     'fallback_wait_timeout_ms',
@@ -976,14 +975,14 @@ export function PoolPane({
                 <StepperSetting
                   id='failover-accounts'
                   label='单请求账号总数'
-                  desc='包含首号，最多 3 个（Web 权威总上限，统一约束 Claude VM / API / Codex / Gemini 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
+                  desc='包含首号，最多 16 个（Web 权威总上限，统一约束 Claude VM / API / Codex / Gemini 池）；达到上限直接返回最后一次错误，不再尝试新账号。'
                   value={draftAccountCap}
                   min={1}
-                  max={3}
+                  max={16}
                   unit='个'
                   fallback={FAILOVER_DEFAULTS.max_accounts_per_request}
                   onChange={(value) => {
-                    const nextCap = Math.min(3, Math.max(1, value))
+                    const nextCap = Math.min(16, Math.max(1, value))
                     const nextSwitchCap = Math.max(0, nextCap - 1)
                     const currentSwitches = Math.max(
                       0,
@@ -1068,24 +1067,6 @@ export function PoolPane({
                     updateDraft('failover', { delivery_mode: value })
                   }
                 />
-                <div className='flex items-center justify-between gap-4 rounded-md border px-3 py-2.5'>
-                  <div>
-                    <Label htmlFor='failover-signature-repair'>
-                      思考签名自动修复
-                    </Label>
-                    <p className='text-xs leading-5 text-muted-foreground'>
-                      当历史消息中的 thinking
-                      签名损坏或跨账号不兼容且可修复时，自动清理异常块并重试一次。
-                    </p>
-                  </div>
-                  <Switch
-                    id='failover-signature-repair'
-                    checked={failoverDraft.signature_repair === true}
-                    onCheckedChange={(value) =>
-                      updateDraft('failover', { signature_repair: value })
-                    }
-                  />
-                </div>
               </>
             ) : null}
           </fieldset>

@@ -1,0 +1,29 @@
+[package]
+name = "vm2-sched-helpers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure (0 DB) slot, quota, schedule-level, time-zone, kernel-health and persona-preview helpers plus the kernel UDS client, shared by vm2-schedcfg / vm2-panel / gateway-bin, lifted out of vm2-panel / vm2-slot / vm2-slotjobs / vm2-oauth / vm2-dataplane / vm2-gemini."
+
+[dependencies]
+bytes.workspace = true
+dashmap.workspace = true
+flate2.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+parking_lot.workspace = true
+scheduler-proto.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+vm2-core.workspace = true
+vm2-jscompat.workspace = true
+
+[lints]
+workspace = true

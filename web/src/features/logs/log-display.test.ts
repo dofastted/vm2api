@@ -29,6 +29,7 @@ import {
   providerDotClass,
   resolveLiveMeta,
   resolveModelAuditDisplay,
+  resolveThinkingEffortDisplay,
   segmentWidth,
   selectionReasonLabel,
   slotCodeFromLog,
@@ -353,6 +354,148 @@ describe('display helpers', () => {
     expect(
       isGeminiTierEquivalentModel('gemini-3.1-pro-preview', 'gemini-3.1-pro')
     ).toBe(false)
+
+    // ultra tier alias matches xhigh and bare modelVersion, but flags explicit lower tier downgrade.
+    expect(
+      isGeminiTierEquivalentModel('gemini-4-neon-ultra', 'gemini-4-neon-xhigh')
+    ).toBe(true)
+    expect(
+      isGeminiTierEquivalentModel('gemini-4-neon(ultra)', 'gemini-4-neon')
+    ).toBe(true)
+    expect(
+      isGeminiTierEquivalentModel('gemini-4-neon(ultra)', 'gemini-4-neon-xhigh')
+    ).toBe(true)
+    expect(
+      isGeminiTierEquivalentModel('gemini-4-neon-ultra', 'gemini-4-neon-high')
+    ).toBe(false)
+  })
+
+  it('resolves requested/actual thinking effort mapping, legacy fallback, and badge styling', () => {
+    // Explicit backend actualReasoningEffort: ultra -> xhigh and clamped ultra -> high.
+    expect(
+      resolveThinkingEffortDisplay({
+        reasoningEffort: 'ultra',
+        actualReasoningEffort: 'xhigh',
+        actualResponseModel: 'gemini-4-hydrogen',
+      })
+    ).toEqual({
+      requested: 'ultra',
+      actual: 'xhigh',
+      label: 'ultra/xhigh',
+      badgeEffort: 'xhigh',
+      isMapped: true,
+    })
+
+    expect(
+      resolveThinkingEffortDisplay({
+        reasoningEffort: 'ultra',
+        actualReasoningEffort: 'high',
+        actualResponseModel: 'gemini-4-carbon',
+      })
+    ).toEqual({
+      requested: 'ultra',
+      actual: 'high',
+      label: 'ultra/high',
+      badgeEffort: 'high',
+      isMapped: true,
+    })
+
+    expect(
+      resolveThinkingEffortDisplay({
+        reasoningEffort: 'max',
+        actualReasoningEffort: 'xhigh',
+        actualResponseModel: 'gemini-4-neon',
+      })
+    ).toEqual({
+      requested: 'max',
+      actual: 'xhigh',
+      label: 'max/xhigh',
+      badgeEffort: 'xhigh',
+      isMapped: true,
+    })
+
+    // Legacy rows (actualReasoningEffort=null) recover actual tier from suffixed Gemini upstream_model.
+    expect(
+      resolveThinkingEffortDisplay({
+        reasoningEffort: 'ultra',
+        actualReasoningEffort: null,
+        actualResponseModel: 'gemini-4-hydrogen-xhigh',
+      })
+    ).toEqual({
+      requested: 'ultra',
+      actual: 'xhigh',
+      label: 'ultra/xhigh',
+      badgeEffort: 'xhigh',
+      isMapped: true,
+    })
+
+    expect(
+      resolveThinkingEffortDisplay({
+        reasoningEffort: 'ultra',
+        actualReasoningEffort: null,
+        actualResponseModel: 'gemini-4-carbon-high',
+      })
+    ).toEqual({
+      requested: 'ultra',
+      actual: 'high',
+      label: 'ultra/high',
+      badgeEffort: 'high',
+      isMapped: true,
+    })
+
+    // Disabled thinking on legacy tiered Gemini slug must stay single 'none', not 'none/low'.
+    expect(
+      resolveThinkingEffortDisplay({
+        reasoningEffort: 'none',
+        actualReasoningEffort: null,
+        actualResponseModel: 'gemini-4-carbon-low',
+      })
+    ).toEqual({
+      requested: 'none',
+      actual: 'none',
+      label: 'none',
+      badgeEffort: 'none',
+      isMapped: false,
+    })
+
+    // Equal requested & actual (and native Codex ultra) show single label with proper non-gray styling.
+    expect(
+      resolveThinkingEffortDisplay({
+        reasoningEffort: 'ultra',
+        actualReasoningEffort: 'ultra',
+        actualResponseModel: 'gpt-6.2-sol',
+      })
+    ).toEqual({
+      requested: 'ultra',
+      actual: 'ultra',
+      label: 'ultra',
+      badgeEffort: 'ultra',
+      isMapped: false,
+    })
+
+    expect(
+      resolveThinkingEffortDisplay({
+        reasoningEffort: 'high',
+        actualReasoningEffort: 'high',
+        actualResponseModel: 'gemini-4-carbon-high',
+      })
+    ).toEqual({
+      requested: 'high',
+      actual: 'high',
+      label: 'high',
+      badgeEffort: 'high',
+      isMapped: false,
+    })
+
+    expect(
+      resolveThinkingEffortDisplay({
+        reasoningEffort: null,
+        actualReasoningEffort: null,
+      })
+    ).toBeNull()
+
+    expect(thinkingEffortBadgeClass('ultra')).toContain('text-purple-800')
+    expect(thinkingEffortBadgeClass('xhigh')).toContain('text-red-700')
   })
 })
 

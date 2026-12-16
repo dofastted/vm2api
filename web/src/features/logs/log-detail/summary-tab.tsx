@@ -30,10 +30,10 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import {
-  UPSTREAM_400_ACTION_LABELS,
+  formatUpstream400ActionLabel,
   upstream400CategoryLabel,
 } from '@/features/risk/upstream-400'
-import { ThinkingEffortBadge } from '../log-cells'
+import { ThinkingEffortDisplay } from '../log-cells'
 import {
   actualCacheRate,
   cacheCostSplit,
@@ -265,7 +265,7 @@ function RiskAuditCard({ row }: { row: UsageLogRow }) {
                   : 'bg-[var(--status-none-bg)] text-[var(--status-none)]'
               )}
             >
-              {UPSTREAM_400_ACTION_LABELS[u400Action] || u400Action}
+              {formatUpstream400ActionLabel(u400Action, details)}
             </span>
           ) : null}
         </div>
@@ -621,6 +621,7 @@ export function SummaryTab({
       clientSession ||
       row.inboundDeviceId ||
       row.reasoningEffort ||
+      row.actualReasoningEffort ||
       row.requestId ? (
         <div className='space-y-2'>
           <h4 className='text-sm font-semibold'>会话信息</h4>
@@ -682,12 +683,16 @@ export function SummaryTab({
                 </span>
               </div>
             ) : null}
-            {row.reasoningEffort ? (
+            {row.reasoningEffort || row.actualReasoningEffort ? (
               <div className='flex items-center gap-2 p-3 sm:p-4'>
                 <span className='shrink-0 text-xs text-muted-foreground'>
                   思考强度
                 </span>
-                <ThinkingEffortBadge effort={row.reasoningEffort} />
+                <ThinkingEffortDisplay
+                  effort={row.reasoningEffort}
+                  actualEffort={row.actualReasoningEffort}
+                  actualResponseModel={row.actualResponseModel}
+                />
               </div>
             ) : null}
           </div>

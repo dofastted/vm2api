@@ -58,6 +58,8 @@ export function parseVmNum(s: string | null | undefined): number | null {
 /**
  * 由名称派生槽位 id：纯数字名或旧 `vm-NN` 走 `vm-NN`，
  * 规范编号 `vm-a-NN` / `vm-c-NN` / `g-NN` 保持原样，其余清洗掉非法字符。
+ * 清洗后开头的 `-`/`_` 去掉（`张三-1` 以前会变成 `-1`，这种 id 的 CRAG 槽删不掉）；
+ * 只剩数字或什么都不剩时返回空串，交给后端自动编号。
  */
 export function vmIdOf(name: string): string {
   const x = String(name || '').trim()
@@ -66,5 +68,6 @@ export function vmIdOf(name: string): string {
     const n = Number(legacy[1])
     if (n > 0) return `vm-${pad2(n)}`
   }
-  return x.replace(/[^a-zA-Z0-9_-]/g, '')
+  const id = x.replace(/[^a-zA-Z0-9_-]/g, '').replace(/^[^a-zA-Z0-9]+/, '')
+  return /^\d*$/.test(id) ? '' : id
 }

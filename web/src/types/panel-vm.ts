@@ -8,6 +8,105 @@ import type {
 } from './panel-pools'
 import type { WindowEstimate } from './panel-pricing'
 
+export type CredentialHealthMode = 'off' | 'shadow' | 'enforce'
+
+export type HealthScope =
+  | { kind: 'account' }
+  | { kind: 'model'; id: string }
+  | { kind: 'quota_group'; id: string }
+
+export type HealthStrikeProgress = {
+  count: number
+  threshold: number
+  window_ms: number
+}
+
+export type HealthEvidenceItem = {
+  source: string
+  code: string
+  observed_at_ms: number
+}
+
+export type HealthRecovery =
+  | 'manual'
+  | {
+      kind: 'auto' | 'probe' | 'user_action' | 'manual' | (string & {})
+      until_ms?: number | null
+      next_probe_at?: number | null
+      at_ms?: number | null
+      action?: string | null
+    }
+
+export type HealthFinding = {
+  axis: 'credential' | 'capacity' | 'path' | 'operator'
+  code: string
+  severity: 'temporary' | 'action_required' | 'terminal'
+  scope: HealthScope
+  since: number
+  recovery?: HealthRecovery | null
+  evidence?: HealthEvidenceItem[]
+  http_status?: number
+  message?: string
+  action_url?: string
+  strikes?: HealthStrikeProgress
+}
+
+export type HealthUserActionKind =
+  | 'reauth'
+  | 'verify_account'
+  | 'change_location'
+  | 'change_client'
+  | 'check_eligibility'
+  | 'new_credential'
+
+export type HealthCredentialAxis =
+  | { kind: 'unknown' | 'valid' | 'revoked' | 'banned' }
+  | { kind: 'suspected_ban'; until_ms: number; confirm_deadline_ms: number }
+  | { kind: 'needs_user_action'; action: HealthUserActionKind | (string & {}) }
+
+export type HealthCapacityEntry =
+  | { kind: 'ok'; scope?: HealthScope; until_ms?: number }
+  | {
+      kind: 'rate_limited' | 'quota_exhausted'
+      scope: HealthScope
+      until_ms: number
+    }
+  | { kind: 'overloaded'; scope?: HealthScope; until_ms: number }
+
+export type HealthPathAxis =
+  | { kind: 'ok' }
+  | {
+      kind: 'fault'
+      fault:
+        | 'kernel_busy'
+        | 'host_admission'
+        | 'proxy_egress'
+        | 'timeout'
+        | 'transport'
+        | 'breaker_open'
+        | (string & {})
+    }
+
+export type HealthVerdict = {
+  credential: HealthCredentialAxis
+  quarantined?: boolean
+  capacity: HealthCapacityEntry[]
+  path: HealthPathAxis
+  operator_pause?: { since: number; until_ms: number } | null
+  schedulability:
+    | { kind: 'eligible' }
+    | { kind: 'blocked' }
+    | { kind: 'restricted'; scopes: HealthScope[] }
+  findings: HealthFinding[]
+}
+
+export type LiveModelCooldown = {
+  model_scope: string
+  reason: string
+  cooldown_until_ms: number
+  cooldown_left_ms: number
+}
+
 /**
  * 出站认证头方案。gateway 规范化后只有这两个值。
  *
@@ -496,6 +595,12 @@ export type CredentialLifecycleSummary = {
   owner_user_id?: string | null
   load_source?: string | null
   status: string
+  last_state?: string | null
+  last_reason?: string | null
+  last_detail?: string | null
+  current_health_reason?: string | null
+  current_health_detail?: string | null
+  current_availability?: string | null
   loaded_at: string | null
   first_used_at?: string | null
   last_used_at?: string | null
@@ -635,7 +740,7 @@ export type Vm = {
   /** 受限原因文案（后端归因表）。 */
   restriction_text?: string | null
   restriction_until?: number | null
-  /** `new_session`：只拦新会话，已入座会话照常（席位满、临近闸线）。 */
+  /** `new_session`：只拦新会话，已入座会话照常（会话占位已满、临近闸线）。 */
   restriction_scope?: 'slot' | 'new_session' | null
   /** 软受限：全池没有「开」的槽时新会话仍可落上来。 */
   restriction_soft?: boolean
@@ -757,6 +862,7 @@ export type Vm = {
   resolved_inference_engine?: 'go' | 'rust' | null
   persona_preset?: string | null
   resolved_persona_preset?: string | null
+  prompt_mask_override?: 'inherit' | 'on' | 'off' | string | null
   dataplane?: 'wrap' | 'cc' | 'crag' | null
   resolved_dataplane?: 'wrap' | 'cc' | 'crag' | null
   crag_kernel_version?: 'legacy' | 'v2' | null
@@ -787,7 +893,7 @@ export type Vm = {
   /** true = 本槽钉住 RPM；false = 跟随本平台全局默认。 */
   rpm_override?: boolean
   max_sessions_override?: boolean
-  /** Claude CLI native 执行位热准入上限，也是预调度的席位上限；内核固定预开 20。 */
+  /** Claude CLI native 会话占位热准入上限，也是预调度的会话占位上限；内核固定预开 20。 */
   session_slots?: number | null
   session_slots_override?: boolean
   /** Claude family mode root-session cap. */
@@ -804,6 +910,7 @@ export type Vm = {
   quota_policy?: VmQuotaView | null
   /** 不含覆盖、按全局分档算出的配额，供「跟随全局」展示。 */
   quota_inherited?: VmQuotaView | null
+  openai_quota_inherited?: Pick<VmQuotaView, 'limit_5h' | 'limit_7d'>
   /** 单账号每日新建主会话闸门实时状态（仅 Claude 槽；Codex 为 null）。 */
   daily_sessions?: VmDailySessionsView | null
   /** OpenAI 的生效额度与限制原因；不包含 Claude 分档/weekly split。 */
@@ -824,8 +931,14 @@ export type Vm = {
   restricted?: boolean
   /** 受限原因列表（seats_full / rate_limited_429 / quota_gate_reached / new_sessions_blocked / active_hours_rest）。 */
   restrict_reasons?: string[]
-  /** 不可用原因列表（disabled / permanent_ban / auth_dead / offline / proxy_not_ready / license_invalid / hard_fault_cooldown）。 */
+  /** 不可用原因列表（disabled / permanent_ban / ban_suspected / auth_dead / offline / proxy_not_ready / license_invalid / hard_fault_cooldown）。 */
   unavailable_reasons?: string[]
+  /** Rust credential-health 状态机模式（off / shadow / enforce）。 */
+  health_mode?: CredentialHealthMode | null
+  /** Enforce/Shadow 下的统一三轴裁决投影（off 模式通常为 null）。 */
+  health_verdict?: HealthVerdict | null
+  /** 模型 / 配额组粒度的活动冷却列表（例如 group:fable、model:xxx）。 */
+  model_cooldowns?: LiveModelCooldown[]
   /** 当前有效调度等级；自动模式范围 1～7，手动模式范围 1～10。 */
   schedule_level?: number
   /** 调度等级来源；缺失时按自动模式展示。 */
@@ -906,7 +1019,7 @@ export type Vm = {
   official_cc?: OfficialCcStatus
   /**
    * Codex 会话上限快照；`session_active`/`session_max` 是它的扁平化镜像。
-   * Claude 行不带这三项，席位看 `seats_*`。
+   * Claude 行不带这三项，会话占位看 `seats_*`。
    */
   sessions?: { active?: number; max?: number }
   session_active?: number
@@ -919,13 +1032,13 @@ export type Vm = {
     target_rpm: number
     last_fatal_at: string | null
   } | null
-  /** 预调度席位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
+  /** 预调度会话占位簿：正在占用槽位的 client session 数。对话结束即释放，粘性 TTL 不占槽（Codex 为 null）。 */
   seats_used?: number | null
-  /** 席位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
+  /** 会话占位上限（VM 覆盖 → 全局 `inference.session_slots`）。 */
   seats_max?: number | null
   /** 这台 VM 上实际占着槽位的 session。缺省表示旧快照没有逐席明细。 */
   seat_sessions?: SeatOccupant[] | null
-  /** 在该 VM 上排队的请求数（等席位、并发、冷却 / RPM）。 */
+  /** 在该 VM 上排队的请求数（等会话占位、并发、冷却 / RPM）。 */
   queue_depth?: number | null
   /** Rust 调度器给出的实时候选排序名次（1 为下一席，null 表示未入池 / 不可用）。 */
   schedule_rank?: number | null
@@ -966,7 +1079,7 @@ export type VmsListResponse = {
   main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
 }
 
-/** 单台 VM 的实时席位；缺席的 VM 表示空闲（全 0）。 */
+/** 单台 VM 的实时会话占位；缺席的 VM 表示空闲（全 0）。 */
 export type PoolSeatLive = {
   seats_used: number
   seats_max: number
@@ -977,7 +1090,7 @@ export type PoolSeatLive = {
   restricted?: boolean
   restrict_reasons?: string[]
   unavailable_reasons?: string[]
-  /** 正在这台 VM 上执行的请求数（含无席位探测与 pin）。 */
+  /** 正在这台 VM 上执行的请求数（含无会话占位探测与 pin）。 */
   inflight?: number
   /** 占着槽位的 session；旧帧可能没有。 */
   sessions?: SeatOccupant[]
@@ -986,6 +1099,8 @@ export type PoolSeatLive = {
 /** `GET /api/panel/pool/stream` 的 `event: seats` 负载。 */
 export type PoolSeatSnapshot = PoolQueueSummary & {
   seats: Record<string, PoolSeatLive>
+  codex_seats?: Record<string, PoolSeatLive>
+  gemini_seats?: Record<string, PoolSeatLive>
   main_pools?: Partial<Record<MainPoolKind, MainPoolLiveSummary>>
   ts: number
 }
@@ -1084,6 +1199,7 @@ export type VmWindowProjection = {
 }
 
 export type VmDetailPayload = {
+  desktop_supported?: boolean
   vm?: Vm
   kernel?: VmKernelSnapshot | null
   proxy?: VmProxySnap | null
@@ -1258,7 +1374,7 @@ export type VmActiveHours = {
   days?: number[]
 }
 
-/** VM 并发 / RPM / 席位上限跟随时的取值：并发与 RPM 来自分档，席位来自 `inference.session_slots`。 */
+/** VM 并发 / RPM / 会话占位上限跟随时的取值：并发与 RPM 来自分档，会话占位来自 `inference.session_slots`。 */
 export type VmSchedulingInherited = {
   max_concurrency: number
   max_rpm: number
@@ -1271,6 +1387,8 @@ export type VmSchedulingInherited = {
 }
 
 export type OpenAIQuotaPolicy = {
+  new_session_ratio?: number
+  daily_session_limit?: number
   limit_5h: number
   limit_7d: number
   max_concurrency: number

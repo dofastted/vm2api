@@ -1,0 +1,573 @@
+use super::*;
+use scheduler_proto::SystemPromptMode;
+
+const MESSAGE_START: &[u8] = b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_raw\",\"model\":\"claude-sonnet-4-6\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":100,\"output_tokens\":0}},\"raw_marker\":\"raw-sse-regression\"}\n\n";
+const MESSAGE_END: &[u8] = b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+fn raw_sse_runner(
+    url: String,
+    delivery_mode: SseMode,
+    native_handoff: bool,
+) -> (
+    FailoverRunner,
+    Arc<SchedulerEngine>,
+    Arc<MockAuthStore>,
+    Arc<MockLogSink>,
+) {
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm, NodeType::ApiEndpoint]);
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("api_endpoint:ep1"),
+                node_type: NodeType::ApiEndpoint,
+                node_id: CompactString::const_new("ep1"),
+                provider: Provider::Anthropic,
+                protocol: Some(CompactString::const_new("anthropic")),
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 1,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                system_prompt_mode: SystemPromptMode::Passthrough,
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("api_endpoint:ep1"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ep1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        ..Default::default()
+    });
+
+    let mut fleet = MockFleetStore {
+        routing_raw: serde_json::json!({
+            "compatibility": {"claude_code_only": false},
+            "failover": {"stream_keepalive_ms": 120}
+        }),
+        ..Default::default()
+    };
+    fleet.endpoints.insert(
+        "ep1".to_owned(),
+        Arc::new(ApiEndpointRecord {
+            id: CompactString::const_new("ep1"),
+            node_key: CompactString::const_new("api_endpoint:ep1"),
+            base_url: url,
+            api_key: "sk-test".to_owned(),
+            protocol: CompactString::const_new("anthropic"),
+            enabled: true,
+            ..Default::default()
+        }),
+    );
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+    let auth = Arc::new(MockAuthStore::default());
+    let logs = Arc::new(MockLogSink::default());
+    let runner = FailoverRunner::with_config(
+        Arc::clone(&engine),
+        auth.clone(),
+        Arc::clone(&fleet),
+        logs.clone(),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet),
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+        FailoverConfig {
+            delivery_mode,
+            native_handoff_v1: native_handoff,
+            stream_channel_capacity: 8,
+            max_accounts_per_request: 1,
+            max_same_account_retries: 0,
+            ..Default::default()
+        },
+    );
+    (runner, engine, auth, logs)
+}
+
+async fn gated_endpoint(
+    first_chunk: Bytes,
+) -> (String, mpsc::Sender<Bytes>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = mpsc::channel::<Bytes>(2);
+    tx.send(first_chunk).await.unwrap();
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let service = service_fn(move |request: Request<Incoming>| {
+            let rx = rx.lock().unwrap().take().unwrap();
+            async move {
+                request.into_body().collect().await.unwrap();
+                let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                    rx.recv()
+                        .await
+                        .map(|chunk| (Ok::<_, Infallible>(Frame::data(chunk)), rx))
+                });
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(StreamBody::new(stream))
+                        .unwrap(),
+                )
+            }
+        });
+        let _ = hyper_http1::Builder::new()
+            .serve_connection(TokioIo::new(stream), service)
+            .await;
+    });
+    (format!("http://{addr}"), tx, server)
+}
+
+fn raw_request(request_id: &str) -> UnifiedRequestContext {
+    UnifiedRequestContext {
+            request_id: CompactString::from(request_id),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","stream":true,"max_tokens":128,"messages":[{"role":"user","content":"hello"}]}"#,
+            ),
+            api_key: sample_api_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+    }
+}
+
+async fn raw_response(runner: &FailoverRunner, request_id: &str) -> GatewayStreamResponse {
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        runner.execute_unified(raw_request(request_id)),
+    )
+    .await
+    .expect("unified response must return before its bounded body channel can be drained")
+    .unwrap();
+    match response {
+        UnifiedExecutionOutcome::Stream(response) => response,
+        other => panic!("expected a raw SSE response, got {other:?}"),
+    }
+}
+
+async fn assert_raw_first_frame(response: &mut GatewayStreamResponse) {
+    let first = tokio::time::timeout(Duration::from_secs(2), response.body_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first, MESSAGE_START, "the unknown raw marker must survive");
+}
+
+fn keepalive_request(convert: bool, stream: bool) -> UnifiedRequestContext {
+    let mut request = raw_request("keepalive-regression");
+    request
+        .headers
+        .insert("user-agent", HeaderValue::from_static("claude-cli/2.1.346"));
+    if convert {
+        request.endpoint_kind = InboundEndpointKind::OpenAiChatCompletions;
+        request.path = "/v1/chat/completions".to_owned();
+    }
+    let mut body: serde_json::Value = serde_json::from_slice(&request.raw_body).unwrap();
+    body["stream"] = stream.into();
+    request.raw_body = Bytes::from(body.to_string());
+    request
+}
+
+async fn check_stream_keepalive(convert: bool) {
+    let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+    let (runner, ..) = raw_sse_runner(url, SseMode::Realtime, false);
+    let response = tokio::time::timeout(
+        Duration::from_secs(1),
+        runner.execute_unified(keepalive_request(convert, true)),
+    )
+    .await
+    .expect("message_start must commit without waiting for content")
+    .unwrap();
+    let UnifiedExecutionOutcome::Stream(mut response) = response else {
+        panic!("expected SSE: {response:?}");
+    };
+    if !convert {
+        assert_raw_first_frame(&mut response).await;
+    }
+    let sender = chunks.clone();
+    let drip = tokio::spawn(async move {
+        while sender.send(Bytes::from_static(b"data: \n\n")).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    });
+    let expected = if convert {
+        Bytes::from_static(b": keep-alive\n\n")
+    } else {
+        gateway_proto::build_ping_keepalive()
+    };
+    tokio::time::timeout(Duration::from_millis(600), async {
+        for _ in 0..2 {
+            let mut frame = response.body_rx.recv().await.unwrap();
+            if convert && frame.starts_with(b"data: {") {
+                frame = response.body_rx.recv().await.unwrap();
+            }
+            assert_eq!(frame, expected);
+        }
+    })
+    .await
+    .expect("empty upstream events must not starve downstream heartbeats");
+    drip.abort();
+    tokio::time::sleep(Duration::from_millis(65)).await;
+    if convert {
+        chunks.send(Bytes::from_static(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"visible\"}}\n\n")).await.unwrap();
+        let visible = tokio::time::timeout(Duration::from_millis(200), response.body_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&visible).contains("visible"));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), response.body_rx.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(180), response.body_rx.recv())
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+    } else {
+        let start = Bytes::from_static(b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":3,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\n");
+        chunks.send(start.clone()).await.unwrap();
+        assert_eq!(response.body_rx.recv().await.unwrap(), start);
+        chunks
+            .send(Bytes::from_static(b"event: content_block_stop\n"))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), response.body_rx.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_millis(180), response.body_rx.recv())
+                .await
+                .unwrap(),
+            gateway_proto::build_claude_code_noop_delta_keepalive(3, "thinking_delta")
+        );
+        chunks
+            .send(Bytes::from_static(
+                b"data: {\"type\":\"content_block_stop\",\"index\":3}\n\n",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.body_rx.recv().await.unwrap(),
+            b"event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":3}\n\n"[..]
+        );
+    }
+    drop(chunks);
+    server.abort();
+}
+
+#[tokio::test]
+async fn raw_stream_keepalive_survives_empty_events() {
+    check_stream_keepalive(false).await;
+}
+
+#[tokio::test]
+async fn converted_stream_keepalive_survives_empty_events() {
+    check_stream_keepalive(true).await;
+}
+
+#[tokio::test]
+async fn non_stream_keepalive_collection_outlives_silent_cap() {
+    for convert in [false, true] {
+        let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+        let (runner, ..) = raw_sse_runner(url, SseMode::Realtime, false);
+        let request = keepalive_request(convert, false);
+        let started = std::time::Instant::now() - Duration::from_millis(54_700);
+        let result = runner.execute_unified_with_deadline(
+            request,
+            Some(started),
+            Some(started + Duration::from_secs(55)),
+            None,
+        );
+        let finish = async move {
+            tokio::time::sleep(Duration::from_millis(450)).await;
+            let _ = chunks.send(Bytes::from_static(MESSAGE_END)).await;
+        };
+        let (outcome, ()) = tokio::join!(result, finish);
+        let UnifiedExecutionOutcome::Immediate(response) = outcome.unwrap() else {
+            panic!("expected full response");
+        };
+        assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn raw_sse_malformed_first_frame_is_upstream_502() {
+    let (url, chunks, server) =
+        gated_endpoint(Bytes::from_static(b"event: message_start\ndata: {bad\n\n")).await;
+    drop(chunks);
+    let (runner, engine, auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        runner.execute_unified(raw_request("raw-malformed-first-frame")),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(error, GatewayError::Upstream(_)));
+    assert_eq!(error.http_status(), 502);
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(engine.node_health_snapshot("api_endpoint:ep1").3, 1);
+    assert!(logs.usage.lock().unwrap().is_empty());
+    assert!(auth.deltas.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn raw_sse_finish_disconnect_does_not_log_or_bill_success() {
+    let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+    let (runner, engine, auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
+    let mut response = raw_response(&runner, "raw-finish-disconnect").await;
+    assert_raw_first_frame(&mut response).await;
+    drop(response.body_rx);
+
+    // No blank delimiter: push_chunk buffers this valid frame; only finish tries to send it.
+    chunks
+        .send(Bytes::from_static(
+            b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}",
+        ))
+        .await
+        .unwrap();
+    drop(chunks);
+    wait_until_zero_leases(&engine, 2000).await;
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(engine.node_health_snapshot("api_endpoint:ep1").3, 0);
+    let usage = logs.usage.lock().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].status, Some(499));
+    assert_eq!(usage[0].final_state.as_deref(), Some("cancelled"));
+    assert_eq!(usage[0].error_code.as_deref(), Some("client_cancelled"));
+    let attempts = logs.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 1);
+    let attempt = &attempts[0];
+    assert_eq!(attempt.request_id, usage[0].request_id);
+    assert_eq!(attempt.attempt_no, 1);
+    assert_eq!(attempt.terminal_state.as_deref(), Some("cancelled"));
+    assert_eq!(attempt.error_code.as_deref(), Some("client_cancelled"));
+    assert_eq!(attempt.downstream_committed, Some(1));
+    assert_eq!(attempt.upstream_status, Some(200));
+    assert_eq!(attempt.ttft_ms, usage[0].first_byte_ms);
+    assert!(attempt.usage_json.is_none());
+    assert!(auth.deltas.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn raw_sse_finish_malformed_tail_penalizes_upstream_without_success() {
+    let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+    let (runner, engine, auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
+    let mut response = raw_response(&runner, "raw-finish-malformed").await;
+    assert_raw_first_frame(&mut response).await;
+    chunks
+        .send(Bytes::from_static(b"event: message_delta\ndata: {bad"))
+        .await
+        .unwrap();
+    drop(chunks);
+    tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+        .await
+        .unwrap();
+
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(engine.node_health_snapshot("api_endpoint:ep1").3, 1);
+    assert!(logs.usage.lock().unwrap().is_empty());
+    assert!(auth.deltas.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn raw_sse_verified_failed_completion_sends_error_without_success_or_billing() {
+    for (upstream_error, native_handoff) in [(false, false), (true, false), (true, true)] {
+        let mut first_chunk = MESSAGE_START.to_vec();
+        if upstream_error {
+            first_chunk.extend_from_slice(
+                b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"upstream failed\"}}\n\n",
+            );
+        }
+        if native_handoff {
+            // Validation can accept the terminal metadata even though a public error
+            // caused the Verified processor to discard all buffered output.
+            first_chunk.extend_from_slice(MESSAGE_END);
+            first_chunk.extend_from_slice(
+                b"event: kin_provider_result\ndata: {\"type\":\"kin_provider_result\",\"schema_version\":2,\"provider_complete\":true,\"usage_complete\":true,\"http_status\":200,\"message_id\":\"msg_raw\",\"model\":\"claude-sonnet-4-6\",\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":100,\"output_tokens\":2}}\n\n",
+            );
+        }
+        let (url, chunks, server) = gated_endpoint(Bytes::from(first_chunk)).await;
+        drop(chunks);
+        let (runner, engine, auth, logs) = raw_sse_runner(url, SseMode::Verified, native_handoff);
+        let response = raw_response(&runner, "raw-unverified-eof").await;
+        let body = tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+            .await
+            .unwrap();
+        let body = String::from_utf8(body).unwrap();
+        assert_eq!(body.matches("event: error\n").count(), 1);
+        assert!(
+            !body.contains("message_start"),
+            "unverified data must remain buffered"
+        );
+        assert!(
+            !body.contains("message_stop"),
+            "a failed stream must not claim completion"
+        );
+        assert!(!body.contains("kin_provider_result"));
+        let payload: serde_json::Value = serde_json::from_str(
+            body.lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload["type"], "error");
+        assert_eq!(payload["error"]["type"], "api_error");
+        assert!(
+            payload["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("verified")
+        );
+        assert_eq!(engine.health().active_leases, 0);
+        assert_eq!(engine.node_health_snapshot("api_endpoint:ep1").3, 1);
+        assert!(logs.usage.lock().unwrap().is_empty());
+        assert!(auth.deltas.lock().unwrap().is_empty());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn raw_sse_verified_missing_terminal_with_closed_receiver_is_aborted() {
+    let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
+    drop(chunks);
+    let (runner, engine, auth, logs) = raw_sse_runner(url, SseMode::Verified, false);
+    let response = raw_response(&runner, "raw-unverified-disconnect").await;
+    drop(response.body_rx);
+    wait_until_zero_leases(&engine, 2000).await;
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(engine.node_health_snapshot("api_endpoint:ep1").3, 0);
+    let usage = logs.usage.lock().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].status, Some(499));
+    assert_eq!(usage[0].final_state.as_deref(), Some("cancelled"));
+    assert_eq!(usage[0].error_code.as_deref(), Some("client_cancelled"));
+    let attempts = logs.attempts.lock().unwrap();
+    assert_eq!(attempts.len(), 1);
+    let attempt = &attempts[0];
+    assert_eq!(attempt.request_id, usage[0].request_id);
+    assert_eq!(attempt.attempt_no, 1);
+    assert_eq!(attempt.terminal_state.as_deref(), Some("cancelled"));
+    assert_eq!(attempt.error_code.as_deref(), Some("client_cancelled"));
+    assert_eq!(attempt.downstream_committed, Some(1));
+    assert_eq!(attempt.upstream_status, Some(200));
+    assert_eq!(attempt.ttft_ms, usage[0].first_byte_ms);
+    assert!(attempt.usage_json.is_none());
+    assert!(auth.deltas.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn raw_sse_first_chunk_larger_than_channel_returns_and_preserves_all_bytes() {
+    for mode in [SseMode::Realtime, SseMode::Verified] {
+        for crlf in [false, true] {
+            let mut first_chunk = MESSAGE_START.to_vec();
+            for _ in 0..32 {
+                first_chunk.extend_from_slice(b"event: ping\ndata: {\"type\":\"ping\"}\n\n");
+            }
+            first_chunk.extend_from_slice(MESSAGE_END);
+            if crlf {
+                first_chunk = String::from_utf8(first_chunk)
+                    .unwrap()
+                    .replace('\n', "\r\n")
+                    .into_bytes();
+            }
+            let expected = first_chunk.clone();
+            let (url, chunks, server) = gated_endpoint(Bytes::from(first_chunk)).await;
+            drop(chunks);
+            let (runner, engine, auth, logs) = raw_sse_runner(url, mode, false);
+            let response = raw_response(&runner, "raw-many-first-frames").await;
+            let body =
+                tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+                    .await
+                    .unwrap();
+            assert_eq!(body, expected, "mode {mode:?}, CRLF {crlf}");
+            assert_eq!(engine.health().active_leases, 0);
+            assert_eq!(engine.node_health_snapshot("api_endpoint:ep1").3, 0);
+            let usage = logs.usage.lock().unwrap();
+            assert_eq!(usage.len(), 1);
+            assert_eq!(usage[0].status, Some(200));
+            let deltas = auth.deltas.lock().unwrap();
+            assert_eq!(deltas.len(), 1);
+            assert_eq!((deltas[0].tokens_in, deltas[0].tokens_out), (100, 2));
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn raw_sse_many_non_ping_pre_commit_frames_no_channel_deadlock() {
+    let mut payload = Vec::new();
+    for idx in 0..16 {
+        payload.extend_from_slice(
+            format!("event: custom_init\ndata: {{\"type\":\"custom_init\",\"idx\":{idx}}}\n\n")
+                .as_bytes(),
+        );
+    }
+    payload.extend_from_slice(MESSAGE_START);
+    payload.extend_from_slice(MESSAGE_END);
+    let expected = payload.clone();
+
+    let (url, chunks, server) = gated_endpoint(Bytes::from(payload)).await;
+    drop(chunks);
+    let (runner, engine, _auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
+    let response = tokio::time::timeout(Duration::from_secs(2), async {
+        raw_response(&runner, "raw-many-custom-init").await
+    })
+    .await
+    .expect("16 non-ping pre-commit frames with channel_cap=8 must not deadlock");
+    let body = tokio::time::timeout(Duration::from_secs(2), collect_rx_bytes(response.body_rx))
+        .await
+        .unwrap();
+    assert_eq!(body, expected);
+    assert_eq!(engine.health().active_leases, 0);
+    assert_eq!(logs.usage.lock().unwrap().len(), 1);
+    server.abort();
+}

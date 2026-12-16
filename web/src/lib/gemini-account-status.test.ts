@@ -121,7 +121,7 @@ describe('Gemini account presentation', () => {
       })
     ).toMatchObject({
       group: 'unavailable',
-      blocker: '未绑定 CRAGGemini 订阅席位',
+      blocker: '未绑定 CRAGGemini 订阅授权名额',
     })
     expect(
       geminiAccountStatus({
@@ -251,7 +251,7 @@ describe('Gemini account presentation', () => {
       'Google 账号不符合资格或可能已停用'
     )
     expect(geminiInferenceErrorLabel('license_required')).toBe(
-      '未绑定 CRAGGemini 订阅席位'
+      '未绑定 CRAGGemini 订阅授权名额'
     )
     expect(geminiInferenceErrorLabel('gemini_native_worker_unavailable')).toBe(
       'CRAGGemini 常驻内核未就绪'
@@ -515,7 +515,7 @@ describe('Gemini account presentation', () => {
     ).not.toBeNull()
   })
 
-  it('groups Antigravity models into Google Gemini vs ag- prefixed folded Anthropic and OpenAI', () => {
+  it('groups Antigravity models into Google Gemini vs anti- prefixed folded Anthropic and ag- prefixed OpenAI', () => {
     const groups = groupGeminiModels(
       [
         'claude-sonnet-4-6-high',
@@ -557,14 +557,14 @@ describe('Gemini account presentation', () => {
     expect(groups[1].models).toEqual([
       {
         rawId: 'claude-sonnet-4-6',
-        publicId: 'ag-claude-sonnet-4-6',
+        publicId: 'anti-claude-sonnet-4-6',
         provider: 'anthropic',
         quotaGroup: '3p',
         efforts: ['low', 'high'],
       },
       {
         rawId: 'claude-opus-4-6',
-        publicId: 'ag-claude-opus-4-6',
+        publicId: 'anti-claude-opus-4-6',
         provider: 'anthropic',
         quotaGroup: '3p',
         efforts: [],
@@ -594,7 +594,7 @@ describe('gemini_native_config_invalid status copy', () => {
     )
     expect(
       geminiInferenceErrorAction('license_payload_key_mismatch')
-    ).toContain('重新绑定 CRAG 席位')
+    ).toContain('重新绑定 CRAG 授权名额')
     expect(geminiInferenceErrorLabel('gemini_subscription_sync_pending')).toBe(
       'CRAGGemini 宿主订阅同步中'
     )
@@ -602,7 +602,7 @@ describe('gemini_native_config_invalid status copy', () => {
       geminiInferenceErrorAction('gemini_subscription_sync_pending')
     ).toContain('继续同步订阅')
     expect(geminiInferenceErrorAction('license_invalid')).toContain(
-      '重新绑定 CRAG 席位'
+      '重新绑定 CRAG 授权名额'
     )
     expect(geminiInferenceErrorAction('license_invalid')).not.toContain(
       '释放后重新绑定'
@@ -952,8 +952,8 @@ it('promotes authorized slot with fresh available/partial quota to available and
   expect(avail.models.map((m) => m.publicId)).toEqual([
     'gemini-4-neon',
     'gemini-3-flash',
-    'ag-claude-sonnet-4-6',
-    'ag-claude-opus-4-6',
+    'anti-claude-sonnet-4-6',
+    'anti-claude-opus-4-6',
   ])
   expect(avail.models[0]).toMatchObject({
     exhausted: true,

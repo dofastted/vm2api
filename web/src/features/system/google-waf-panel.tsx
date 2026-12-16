@@ -54,26 +54,25 @@ const WAF_BOOLEAN_SWITCHES: readonly {
 }[] = [
   {
     key: 'strip_billing_headers',
-    label: '剥离计费与遥测伪 Header',
+    label: '清理计费与客户端遥测头',
     description:
-      '移除计费归因行、客户端遥测首部及 SDK 自报家门介绍句，保护围栏代码块。',
+      '移除请求中多余的计费标记、版本统计行和客户端开场句，自动保护多行代码块。',
   },
   {
     key: 'rewrite_agent_guidelines',
-    label: '语义改写 Agent 特征指令',
+    label: '改写易拦截的工具指令',
     description:
-      '对常见工具指引、客户端上下文声明与浏览器特征短语执行语义等价改写。',
+      '将容易触发拦截的工具指引、客户端上下文声明与浏览器提示语改写为自然表达，不改变原意。',
   },
   {
     key: 'rewrite_codemode',
-    label: '改写 Codemode 特征词',
-    description: '在 20k 字符扫描预算内温和改写敏感模式词，避免触发上游限流。',
+    label: '改写高频敏感模式词',
+    description: '在单次请求前 2 万字范围内温和替换易触发限流的敏感模式词。',
   },
   {
     key: 'sanitize_tools_description',
-    label: '清洗工具声明描述',
-    description:
-      '仅清洗 tools[].functionDeclarations[].description，绝不改动工具名与参数 Schema。',
+    label: '清理工具说明文本',
+    description: '只清理工具的文字说明，绝不改动工具名称和参数结构。',
   },
 ]
 
@@ -85,22 +84,22 @@ const CTF_POLICY_OPTIONS: readonly {
   {
     value: 'auto',
     label: '自动',
-    hint: '账号通道按档位剥离 # Harness 或全段；API Key 直连已豁免 WAF',
+    hint: '按模式自动清理高风险安全测试声明段，同时保留正当安全边界',
   },
   {
     value: 'harness_only',
-    label: '仅 # Harness',
-    hint: '仅剥离 # Harness 安全测试段，保留其余安全策略',
+    label: '仅清理模板头',
+    hint: '只移除带测试框架标题的安全声明段，保留其余安全说明',
   },
   {
     value: 'all',
-    label: '全部剥离',
-    hint: '剥离所有命中安全测试 / CTF 策略块',
+    label: '全部清理',
+    hint: '移除所有命中安全测试与攻防演练的声明段',
   },
   {
     value: 'off',
     label: '关闭',
-    hint: '保留原始安全测试与 CTF 策略文本',
+    hint: '保留原始安全测试声明文本',
   },
 ]
 
@@ -111,20 +110,31 @@ const TEXT_DATA_URL_OPTIONS: readonly {
 }[] = [
   {
     value: 'attach',
-    label: '转附件',
-    hint: '超大内联文本 data URL 提取为附件，减轻提示词载荷',
+    label: '转为附件',
+    hint: '把超长内嵌编码文本提取为附件，减轻正文字数负担',
   },
   {
     value: 'omit',
-    label: '省略占位',
-    hint: '将超大内联文本 data URL 替换为安全占位说明',
+    label: '占位省略',
+    hint: '把超长内嵌编码文本替换为简洁占位说明',
   },
   {
     value: 'keep',
     label: '原样保留',
-    hint: '不做内联文本 data URL 剥离或转换',
+    hint: '不做提取或替换，保留原始文本',
   },
 ]
+
+function ctfPolicyDisplayLabel(policy: string): string {
+  const opt = CTF_POLICY_OPTIONS.find((item) => item.value === policy)
+  return opt ? opt.label : policy
+}
+
+function textDataUrlDisplayLabel(mode: string): string {
+  const normalized = mode.trim().toLowerCase()
+  const opt = TEXT_DATA_URL_OPTIONS.find((item) => item.value === normalized)
+  return opt ? opt.label : mode
+}
 
 const CUSTOM_RULE_SCOPE_OPTIONS: readonly {
   value: GeminiWafCustomRuleScope
@@ -169,15 +179,15 @@ const SAMPLE_PREVIEW_TOOL_DESC =
 function trackDisplayLabel(track: GeminiWafCatalogRuleGroup['track']): string {
   switch (track) {
     case 'header':
-      return 'Header'
+      return '全量文本'
     case 'system':
-      return 'System'
+      return '系统前缀'
     case 'anchored':
-      return 'Anchored'
+      return '标签区间'
     case 'payload':
-      return '载荷处理'
+      return '内容处理'
     case 'invariant':
-      return '安全不变量'
+      return '保护规则'
   }
 }
 
@@ -406,15 +416,18 @@ export function GoogleWafConfigControls({
           >
             <div className='flex items-center justify-between gap-2'>
               <span className='text-xs font-medium text-foreground'>
-                安全测试 / CTF 策略剥离
+                安全测试声明清理
               </span>
-              <span className='font-mono text-[11px] text-muted-foreground'>
-                {config.strip_ctf_policy}
+              <span
+                data-testid='google-waf-ctf-current-label'
+                className='rounded-md bg-muted/70 px-1.5 py-0.5 text-[11px] text-muted-foreground'
+              >
+                {ctfPolicyDisplayLabel(config.strip_ctf_policy)}
               </span>
             </div>
             <div
               role='radiogroup'
-              aria-label='安全测试 / CTF 策略剥离'
+              aria-label='安全测试声明清理'
               className='grid grid-cols-2 gap-1 rounded-lg border border-border/70 bg-muted/35 p-0.5 sm:grid-cols-4'
             >
               {CTF_POLICY_OPTIONS.map((option) => {
@@ -457,24 +470,27 @@ export function GoogleWafConfigControls({
           >
             <div className='flex flex-wrap items-center justify-between gap-2'>
               <span className='text-xs font-medium text-foreground'>
-                内联文本 Data URL 处理
+                超长内嵌编码文本处理
               </span>
               {envOverride ? (
                 <span
                   data-testid='google-waf-data-url-env-badge'
-                  className='inline-flex items-center rounded-md border border-caution-2/70 bg-caution-1 px-1.5 py-0.5 font-mono text-[10px] font-medium text-caution-5 dark:bg-caution-1/80'
+                  className='inline-flex items-center rounded-md border border-caution-2/70 bg-caution-1 px-1.5 py-0.5 text-[10px] font-medium text-caution-5 dark:bg-caution-1/80'
                 >
-                  环境变量覆盖：{envOverride}
+                  环境变量覆盖：{textDataUrlDisplayLabel(envOverride)}
                 </span>
               ) : (
-                <span className='font-mono text-[11px] text-muted-foreground'>
-                  {config.text_data_url_mode}
+                <span
+                  data-testid='google-waf-data-url-current-label'
+                  className='rounded-md bg-muted/70 px-1.5 py-0.5 text-[11px] text-muted-foreground'
+                >
+                  {textDataUrlDisplayLabel(config.text_data_url_mode)}
                 </span>
               )}
             </div>
             <div
               role='radiogroup'
-              aria-label='内联文本 Data URL 处理'
+              aria-label='超长内嵌编码文本处理'
               className='grid grid-cols-3 gap-1 rounded-lg border border-border/70 bg-muted/35 p-0.5'
             >
               {TEXT_DATA_URL_OPTIONS.map((option) => {
@@ -850,7 +866,7 @@ export function GoogleWafCatalogSection({
                           : '保护围栏代码块'}
                       </span>
                     </div>
-                    <p className='font-mono text-[11px] text-muted-foreground'>
+                    <p className='text-[11px] text-muted-foreground'>
                       {sanitizeGoogleUiText(track.scope)}
                     </p>
                     <p className='text-xs leading-5 text-foreground/85'>
@@ -1005,7 +1021,7 @@ export function GoogleWafCatalogSection({
                   {catalog.invariants.kv_cache_prefix_stable ? (
                     <span className='inline-flex items-center gap-1'>
                       <Check className='size-3.5' aria-hidden />
-                      KV 缓存前缀稳定
+                      首轮缓存前缀稳定
                     </span>
                   ) : null}
                   {catalog.invariants.fenced_code_protected ? (
@@ -1017,7 +1033,7 @@ export function GoogleWafCatalogSection({
                   {catalog.invariants.tool_name_and_schema_immutable ? (
                     <span className='inline-flex items-center gap-1'>
                       <Check className='size-3.5' aria-hidden />
-                      工具名与 Schema 不可变
+                      工具名与参数结构不可变
                     </span>
                   ) : null}
                 </div>
@@ -1097,7 +1113,7 @@ export function GoogleWafPreviewResultView({
         {result.invariants.tool_name_untouched &&
         result.invariants.tool_schema_untouched ? (
           <span className='text-[11px] text-muted-foreground'>
-            工具名与 Schema 保持原样
+            工具名与参数结构保持原样
           </span>
         ) : null}
       </div>
@@ -1322,9 +1338,7 @@ export function GoogleWafPreviewDrawer({
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div className='flex flex-wrap items-center gap-2'>
           <FlaskConical className='size-4 text-primary' aria-hidden />
-          <h4 className='text-sm font-medium text-foreground'>
-            在线预览 / 测试（Dry-Run）
-          </h4>
+          <h4 className='text-sm font-medium text-foreground'>在线模拟测试</h4>
           <Badge variant='secondary' className='font-normal'>
             仅模拟 · 不改动线上配置
           </Badge>
@@ -1449,7 +1463,7 @@ export function GoogleWafPreviewDrawer({
                 htmlFor='google-waf-preview-prompt'
                 className='text-xs text-muted-foreground'
               >
-                样板系统提示词（systemInstruction）
+                测试系统提示词
               </Label>
               <Textarea
                 id='google-waf-preview-prompt'
@@ -1466,13 +1480,13 @@ export function GoogleWafPreviewDrawer({
                 htmlFor='google-waf-preview-tool'
                 className='text-xs text-muted-foreground'
               >
-                样板工具描述（可选，tools[].functionDeclarations[].description）
+                测试工具说明（可选）
               </Label>
               <Textarea
                 id='google-waf-preview-tool'
                 rows={4}
                 value={sampleToolDesc}
-                placeholder='可选：粘贴工具描述文本，验证工具描述清洗与 tools 作用域规则…'
+                placeholder='可选：粘贴工具文字说明，验证工具说明清洗与自定义规则…'
                 onChange={(e) => setSampleToolDesc(e.target.value)}
                 className='font-mono text-xs leading-5'
               />
@@ -1507,7 +1521,7 @@ export function GoogleWafPreviewDrawer({
               onClick={() => void runPreview()}
             >
               <Play className='size-3.5' aria-hidden />
-              运行 Dry-Run 预览
+              运行模拟测试
             </Button>
 
             {result ? (
@@ -1555,13 +1569,15 @@ export function GoogleWafPreviewDrawer({
 }
 
 /**
- * 系统提示词 -> Google 标签页下的 WAF 429 前置净化与清洗总控区。
+ * 默认折叠的高级设置 / 规则详情区：收纳细分开关、自定义规则、内置规则目录与在线模拟测试，
+ * 避免日常使用时页面过长；若当前草稿存在校验错误则自动展开，防止保存被隐藏错误阻塞。
  */
-export function GoogleWafSanitizerPanel({
+export function GoogleWafAdvancedSection({
   config,
   catalog,
   onChange,
   onPreview,
+  defaultOpen = false,
   defaultCatalogOpen = false,
   defaultPreviewOpen = false,
 }: {
@@ -1571,12 +1587,106 @@ export function GoogleWafSanitizerPanel({
   onPreview?: (
     body: GeminiWafPreviewRequest
   ) => Promise<GeminiWafPreviewResponse>
+  defaultOpen?: boolean
+  defaultCatalogOpen?: boolean
+  defaultPreviewOpen?: boolean
+}) {
+  const [open, setOpen] = useState(
+    defaultOpen || defaultCatalogOpen || defaultPreviewOpen
+  )
+  const hasDraftProblem = Boolean(geminiWafConfigProblem(config, catalog))
+  const isOpen = open || hasDraftProblem
+
+  return (
+    <div className='border-t border-border/60'>
+      <div className='flex flex-wrap items-center justify-between gap-2 bg-muted/20 px-5 py-3'>
+        <div className='space-y-0.5'>
+          <span className='text-xs font-medium text-foreground'>
+            高级设置 / 规则详情
+          </span>
+          <p className='text-[11px] text-muted-foreground'>
+            细分净化开关、自定义替换规则、内置规则目录与在线模拟测试
+          </p>
+        </div>
+        <Button
+          type='button'
+          size='sm'
+          variant={isOpen ? 'secondary' : 'outline'}
+          data-testid='google-waf-advanced-toggle'
+          aria-expanded={isOpen}
+          className='h-7 gap-1 px-2.5 text-xs'
+          onClick={() => setOpen((prev) => !prev)}
+        >
+          {isOpen ? (
+            <>
+              <ChevronUp className='size-3.5' aria-hidden />
+              收起高级设置
+            </>
+          ) : (
+            <>
+              <ChevronDown className='size-3.5' aria-hidden />
+              展开高级设置
+            </>
+          )}
+        </Button>
+      </div>
+
+      {isOpen ? (
+        <div
+          data-testid='google-waf-advanced-panel'
+          className='animate-prompt-pane-in space-y-5 border-t border-border/60 px-5 py-4'
+        >
+          <GoogleWafConfigControls
+            config={config}
+            catalog={catalog}
+            onChange={onChange}
+          />
+
+          <GoogleWafCatalogSection
+            catalog={catalog}
+            config={config}
+            defaultOpen={defaultCatalogOpen}
+          />
+
+          <GoogleWafPreviewDrawer
+            config={config}
+            catalog={catalog}
+            onPreview={onPreview}
+            defaultOpen={defaultPreviewOpen}
+          />
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+/**
+ * 系统提示词 -> Google 标签页下的 WAF 429 前置净化与清洗总控区。
+ * 默认只展示简洁总开关与核心状态；规则细节、目录与测试区收进默认折叠的「高级设置 / 规则详情」。
+ */
+export function GoogleWafSanitizerPanel({
+  config,
+  catalog,
+  onChange,
+  onPreview,
+  defaultAdvancedOpen = false,
+  defaultCatalogOpen = false,
+  defaultPreviewOpen = false,
+}: {
+  config: GeminiWafSanitizerConfig
+  catalog?: GeminiWafCatalog | null
+  onChange: (next: GeminiWafSanitizerConfig) => void
+  onPreview?: (
+    body: GeminiWafPreviewRequest
+  ) => Promise<GeminiWafPreviewResponse>
+  defaultAdvancedOpen?: boolean
   defaultCatalogOpen?: boolean
   defaultPreviewOpen?: boolean
 }) {
   const enabledCustomCount = config.custom_rules.filter(
     (rule) => rule.enabled
   ).length
+  const envOverride = catalog?.env_precedence?.text_data_url_env_active ?? null
   const directExempt =
     catalog?.invariants.google_direct_exempt ??
     catalog?.invariants.google_direct_zero_antigravity_identity ??
@@ -1588,12 +1698,12 @@ export function GoogleWafSanitizerPanel({
       data-testid='google-waf-sanitizer-section'
       className='overflow-hidden rounded-2xl border border-border/75 bg-card'
     >
-      <div className='space-y-3 border-b border-border/60 px-5 py-4'>
+      <div className='space-y-3 px-5 py-4'>
         <div className='flex flex-wrap items-center justify-between gap-3'>
           <div className='flex flex-wrap items-center gap-2'>
             <ShieldCheck className='size-4 shrink-0 text-primary' aria-hidden />
             <h3 className='text-base font-semibold tracking-tight'>
-              WAF 429 前置净化与清洗
+              WAF 429 前置净化
             </h3>
             <span
               className={cn(
@@ -1605,8 +1715,8 @@ export function GoogleWafSanitizerPanel({
             >
               {config.enabled ? '已启用' : '已停用'}
             </span>
-            <span className='rounded-md bg-muted/70 px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums'>
-              自定义 {enabledCustomCount} / {config.custom_rules.length}
+            <span className='rounded-md bg-muted/70 px-2 py-0.5 text-[11px] text-muted-foreground tabular-nums'>
+              自定义规则 {enabledCustomCount} / {config.custom_rules.length}
             </span>
           </div>
 
@@ -1623,43 +1733,63 @@ export function GoogleWafSanitizerPanel({
           </label>
         </div>
 
-        <div className='flex flex-wrap items-center gap-2'>
+        <p className='text-xs leading-5 text-muted-foreground'>
+          自动清理 Google 账号通道中易触发 429
+          限流的客户端特征，降低请求被拦截概率；Google API Key
+          直连通道默认跳过，所有内容原样透传。
+        </p>
+
+        <div className='flex flex-wrap items-center gap-2 text-[11px]'>
           {directExempt ? (
             <div
               data-testid='google-waf-direct-badge'
-              className='inline-flex items-center gap-1.5 rounded-lg border border-ok-2/70 bg-ok-1/45 px-2.5 py-1 text-[11px] font-medium text-ok-5 dark:bg-ok-1/30'
+              className='inline-flex items-center gap-1.5 rounded-lg border border-ok-2/70 bg-ok-1/45 px-2.5 py-1 font-medium text-ok-5 dark:bg-ok-1/30'
             >
               <ShieldCheck className='size-3.5 shrink-0' aria-hidden />
               <span>Google API Key 直连已豁免 WAF（原样透传）</span>
             </div>
           ) : null}
-          <span className='text-xs text-muted-foreground'>
-            仅作用于 Google 账号通道出站前的高风险 429
-            特征清洗，支持自定义行内通配替换规则并在线模拟验证。
+          <span
+            data-testid='google-waf-summary-ctf'
+            className='rounded-lg border border-border/70 bg-muted/35 px-2.5 py-1 text-muted-foreground'
+          >
+            安全测试声明：{ctfPolicyDisplayLabel(config.strip_ctf_policy)}
+          </span>
+          <span
+            data-testid='google-waf-summary-data-url'
+            className={cn(
+              'rounded-lg border px-2.5 py-1',
+              envOverride
+                ? 'border-caution-2/70 bg-caution-1/60 text-caution-5 dark:bg-caution-1/30'
+                : 'border-border/70 bg-muted/35 text-muted-foreground'
+            )}
+          >
+            {envOverride
+              ? `超长编码文本（环境变量覆盖）：${textDataUrlDisplayLabel(envOverride)}`
+              : `超长编码文本：${textDataUrlDisplayLabel(config.text_data_url_mode)}`}
           </span>
         </div>
+
+        {!config.enabled ? (
+          <div
+            data-testid='google-waf-summary-disabled-notice'
+            className='flex items-start gap-2 rounded-xl border border-caution-2/70 bg-caution-1/45 px-3 py-2 text-xs text-caution-5 dark:bg-caution-1/30'
+          >
+            <CircleAlert className='mt-0.5 size-3.5 shrink-0' aria-hidden />
+            <span>前置净化总开关已关闭，所有清洗规则暂不生效。</span>
+          </div>
+        ) : null}
       </div>
 
-      <div className='space-y-5 px-5 py-4'>
-        <GoogleWafConfigControls
-          config={config}
-          catalog={catalog}
-          onChange={onChange}
-        />
-
-        <GoogleWafCatalogSection
-          catalog={catalog}
-          config={config}
-          defaultOpen={defaultCatalogOpen}
-        />
-
-        <GoogleWafPreviewDrawer
-          config={config}
-          catalog={catalog}
-          onPreview={onPreview}
-          defaultOpen={defaultPreviewOpen}
-        />
-      </div>
+      <GoogleWafAdvancedSection
+        config={config}
+        catalog={catalog}
+        onChange={onChange}
+        onPreview={onPreview}
+        defaultOpen={defaultAdvancedOpen}
+        defaultCatalogOpen={defaultCatalogOpen}
+        defaultPreviewOpen={defaultPreviewOpen}
+      />
     </section>
   )
 }

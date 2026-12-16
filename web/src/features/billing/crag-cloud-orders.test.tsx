@@ -157,7 +157,7 @@ describe('CragCloudOrdersPanel', () => {
     )
 
     expect(html).toContain('CRAGGemini 原子订单与宿主机身份')
-    expect(html).toContain('10 席位')
+    expect(html).toContain('10 授权名额')
     expect(html).toContain('ord-gem-001')
     expect(html).toContain('一键原价续费 (¥99)')
   })

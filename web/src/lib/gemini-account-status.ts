@@ -286,7 +286,7 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   gemini_sandbox_apparmor_restricted: '宿主 AppArmor 限制了 Gemini 沙箱',
   gemini_sandbox_unavailable: '宿主非特权沙箱不可用',
   gemini_host_resource_exhausted: '宿主机文件描述符耗尽（EMFILE/ENFILE）',
-  license_required: '未绑定 CRAGGemini 订阅席位',
+  license_required: '未绑定 CRAGGemini 订阅授权名额',
   license_expired: 'CRAGGemini 订阅许可已过期',
   license_not_yet_valid: 'CRAGGemini 许可尚未生效',
   license_invalid: 'CRAGGemini 许可无效',
@@ -298,6 +298,7 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
 
 export const DEFAULT_GEMINI_TEST_PROMPT = 'hello'
 export const ANTIGRAVITY_MODEL_PREFIX = 'ag-'
+export const ANTIGRAVITY_CLAUDE_PREFIX = 'anti-'
 export const GEMINI_EFFORT_ORDER = [
   'minimal',
   'low',
@@ -310,7 +311,7 @@ const GEMINI_EFFORT_RANK = new Map<string, number>(
   GEMINI_EFFORT_ORDER.map((tier, idx) => [tier, idx])
 )
 const GOOGLE_GEMINI_BASE_RE = /^gemini-[a-z0-9]/i
-const ANTIGRAVITY_CLAUDE_BASE_RE = /^(?:ag-)?claude-[a-z0-9]/i
+const ANTIGRAVITY_CLAUDE_BASE_RE = /^(?:anti-|ag-)?claude-[a-z0-9]/i
 const ANTIGRAVITY_CLAUDE_DOTTED_RE =
   /^(claude-(?:opus|sonnet|haiku)-)(\d+)\.(\d+)(?=$|[-()])/i
 const GOOGLE_GEMINI_PAREN_TIER_RE =
@@ -353,6 +354,19 @@ export function isAntigravityClaudeBase(modelId: string): boolean {
   return ANTIGRAVITY_CLAUDE_BASE_RE.test(stripped)
 }
 
+function stripAntigravityDisplayPrefix(rawId: string): string {
+  const trimmed = String(rawId || '').trim()
+  const lower = trimmed.toLowerCase()
+  if (lower.startsWith(ANTIGRAVITY_CLAUDE_PREFIX)) {
+    const rest = trimmed.slice(ANTIGRAVITY_CLAUDE_PREFIX.length)
+    return /^claude-/i.test(rest) ? rest : trimmed
+  }
+  if (lower.startsWith(ANTIGRAVITY_MODEL_PREFIX)) {
+    return trimmed.slice(ANTIGRAVITY_MODEL_PREFIX.length)
+  }
+  return trimmed
+}
+
 export function abstractAntigravityClaudeId(rawId: string): {
   baseId: string
   publicId: string
@@ -362,9 +376,7 @@ export function abstractAntigravityClaudeId(rawId: string): {
   const stripped = String(rawId || '')
     .trim()
     .replace(/^models\//i, '')
-  const unprefixed = stripped.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
-    ? stripped.slice(ANTIGRAVITY_MODEL_PREFIX.length)
-    : stripped
+  const unprefixed = stripAntigravityDisplayPrefix(stripped)
   let work = unprefixed.replace(ANTIGRAVITY_CLAUDE_DOTTED_RE, '$1$2-$3')
   let effort: string | null = null
   let isTiered = false
@@ -407,7 +419,7 @@ export function abstractAntigravityClaudeId(rawId: string): {
 
   return {
     baseId: work,
-    publicId: `${ANTIGRAVITY_MODEL_PREFIX}${work}`,
+    publicId: `${ANTIGRAVITY_CLAUDE_PREFIX}${work}`,
     effort,
     isTiered,
   }
@@ -473,15 +485,12 @@ export type GeminiModelGroup = {
 
 const MODEL_GROUP_LABELS: Readonly<Record<GeminiModelProvider, string>> = {
   google: 'Google Gemini',
-  anthropic: 'Anthropic（API 前缀 ag-）',
+  anthropic: 'Anthropic（API 前缀 anti-）',
   openai: 'OpenAI / 第三方（API 前缀 ag-）',
 }
 
 function inferModelProvider(rawId: string): GeminiModelProvider {
-  const lower = rawId.trim().toLowerCase()
-  const base = lower.startsWith(ANTIGRAVITY_MODEL_PREFIX)
-    ? lower.slice(ANTIGRAVITY_MODEL_PREFIX.length)
-    : lower
+  const base = stripAntigravityDisplayPrefix(rawId).toLowerCase()
   if (base.startsWith('claude-')) return 'anthropic'
   if (/^(gpt-|o[1-9]|chatgpt|codex-)/.test(base)) return 'openai'
   return 'google'
@@ -577,9 +586,13 @@ export function groupGeminiModels(
     const publicId =
       provider === 'google'
         ? rawId
-        : rawId.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
-          ? rawId
-          : `${ANTIGRAVITY_MODEL_PREFIX}${rawId}`
+        : provider === 'anthropic'
+          ? rawId.toLowerCase().startsWith(ANTIGRAVITY_CLAUDE_PREFIX)
+            ? rawId
+            : `${ANTIGRAVITY_CLAUDE_PREFIX}${rawId.replace(/^ag-/i, '')}`
+          : rawId.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
+            ? rawId
+            : `${ANTIGRAVITY_MODEL_PREFIX}${rawId}`
     const quotaGroup =
       rawMeta?.quota_group ||
       (provider !== 'google'
@@ -646,9 +659,7 @@ function canonicalModelMatchKey(rawId: string): string {
     .trim()
     .replace(/^models\//i, '')
   if (!trimmed) return ''
-  const unprefixed = trimmed.toLowerCase().startsWith(ANTIGRAVITY_MODEL_PREFIX)
-    ? trimmed.slice(ANTIGRAVITY_MODEL_PREFIX.length)
-    : trimmed
+  const unprefixed = stripAntigravityDisplayPrefix(trimmed)
   if (
     inferModelProvider(unprefixed) === 'google' &&
     isGoogleGeminiBase(unprefixed)
@@ -912,17 +923,17 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_host_resource_exhausted:
     '处理方式：宿主机文件描述符耗尽（EMFILE/ENFILE），请重启 vm2api-gemini 服务并检查 Unix 控制连接池是否泄漏。',
   license_required:
-    '处理方式：请在「账号」页为当前环境绑定可用的 CRAGGemini 订阅席位。',
+    '处理方式：请在「账号」页为当前环境绑定可用的 CRAGGemini 订阅授权名额。',
   license_expired:
     '处理方式：CRAGGemini 订阅已过期，请前往订阅页续费或兑换新码后再试。',
   license_not_yet_valid:
     '处理方式：请核对宿主机系统时间与 CRAGGemini 许可生效时间。',
   license_invalid:
-    '处理方式：请确认 CRAGGemini 宿主订阅已激活且未处于同步中，然后在「账号」页点击「重新绑定 CRAG 席位」，或前往「设置 → Gemini 维护」检查载荷与宿主订阅目录。',
+    '处理方式：请确认 CRAGGemini 宿主订阅已激活且未处于同步中，然后在「账号」页点击「重新绑定 CRAG 授权名额」，或前往「设置 → Gemini 维护」检查载荷与宿主订阅目录。',
   license_binding_mismatch:
-    '处理方式：许可与当前环境设备或宿主机名单不一致，请在「账号」页点击「重新绑定 CRAG 席位」。',
+    '处理方式：许可与当前环境设备或宿主机名单不一致，请在「账号」页点击「重新绑定 CRAG 授权名额」。',
   license_payload_key_mismatch:
-    '处理方式：CRAGGemini 载荷密钥已更新，请在「账号」页点击「重新绑定 CRAG 席位」以换签当前版本许可。',
+    '处理方式：CRAGGemini 载荷密钥已更新，请在「账号」页点击「重新绑定 CRAG 授权名额」以换签当前版本许可。',
   license_unconfigured:
     '处理方式：请先在「订阅 CRAG」或「导入 → Gemini」完成 CRAGGemini 兑换与激活。',
   gemini_subscription_sync_pending:
@@ -1370,7 +1381,7 @@ function candidateBlocker(
     return code &&
       Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, code)
       ? INFERENCE_ERROR_LABELS[code]
-      : '未绑定 CRAGGemini 订阅席位'
+      : '未绑定 CRAGGemini 订阅授权名额'
   }
   if (environment.models_discovered !== true) return '尚未拉取模型，不能调度'
   if (!environment.models.length) return '未发现可调用模型'
@@ -1529,9 +1540,11 @@ export function geminiAccountStatus(
           ? '额度触线'
           : environment.restrict_reasons?.includes('rate_limited_429')
             ? '429 限流'
-            : environment.restrict_reasons?.includes('seats_full')
-              ? '席位已满'
-              : '受限')
+            : environment.restrict_reasons?.includes('concurrency_full')
+              ? '同时请求数已满'
+              : environment.restrict_reasons?.includes('seats_full')
+                ? '环境名额已满'
+                : '受限')
     }
     if (tone.cls === 'ok' || tone.cls === 'none') {
       tone = { key: 'cool', cls: 'caution', text: restrictReason }

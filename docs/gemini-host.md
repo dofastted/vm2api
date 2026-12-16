@@ -4,7 +4,7 @@ Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准
 
 ## 本地载荷安装与激活
 
-1. 在有 `systemd` 的 Linux amd64 宿主使用 `deploy/install.sh prepare-gemini --gemini-payload-source DIR` 指定自行保管的本地签名载荷，配套 `agy` 固定为 `1.5.20`。安装器验签后原子安装到 `share/gemini/current`。未提供本地来源时，安装或升级会提示使用该参数，不再从公开 Release 下载 Gemini 载荷。
+1. 在有 `systemd` 的 Linux amd64 宿主使用 `deploy/install.sh prepare-gemini --gemini-payload-source DIR` 指定自行保管的本地签名载荷，CRAGGemini 双 Profile 兼容 Antigravity CLI `1.5.20` 与 `1.5.27`（`calibrated_agy_version: 1.5.27`，`min_agy_version: 1.5.20` 支撑滚动零停机升级）。安装器验签后原子安装到 `share/gemini/current`。未提供本地来源时，安装或升级会提示使用该参数，不再从公开 Release 下载 Gemini 载荷。
 2. 面板显示「已安装，等待兑换」或进入订阅模式后，可在「订阅 CRAG」或「导入 → Gemini」兑换宿主级叠加凭证 `CRAGR1.…`（兑换后在环境「账号」页绑定/释放 CRAGGemini 席位），或兼容旧版清单兑换码 `CGG1-…`。激活绑定到宿主安装或宿主标识；错误码不会解锁，服务重启保留激活。明文码不入库、不持久化。激活不代替 Google 授权，也不会自动把账号加入调度。
 3. Google OAuth、常驻推理和交互终端还需要 `ip`、`nft`、`setpriv`、支持非特权用户命名空间的 `bwrap`、vm2api 自带的 `kin-egress`、IPv4 转发和绑定的 SOCKS5 代理；交互终端（及回退 TUI 启动路径）还需 `openvt`（kbd）和可分配的 Linux 虚拟控制台。常驻 OAuth 推理采用 CRAGGemini 进程池模式（按环境 `max_concurrency` 分配独立 PTY 槽位并共享同一隔离网络命名空间租约），不再每回合抢占宿主虚拟控制台；预留服务配置中的 UID/GID 区间与 `198.18.252.0/27`，不要为此开放直连或调整全局转发策略。
 4. 安装器不覆盖已有载荷（包括旧 `rc.1`），也不覆盖 `/etc/vm2api` 的手工信任设置。本地载荷使用 `prepare-gemini --gemini-payload-source DIR`，并在 `/etc/vm2api/gemini-ed25519.pub` 配置该载荷的受信公钥；已有手工兑换校验配置仍适用。载荷源目录及其父路径须由 root 所有且不可由非 root 写入，不可放在 `/tmp`。
@@ -49,7 +49,7 @@ Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准
 
 对于 Anthropic Messages、OpenAI Chat Completions 和 OpenAI Responses，省略 `stream` 或显式传入 `stream: false` 都返回完整 JSON；内部 SSE 不改变公开响应的格式。只有显式的 `false` 会被改写为 `true` 送入内核，其他非布尔值（如 `null`）原样交给内核拒绝。
 
-OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进入复用的 `PoolScheduler` 账号平衡、in-flight 并发预留和 unit-circuit 状态。每个环境支持配置 `max_concurrency`（`1–64`，默认跟随 `routing.gemini.pool.max_concurrency_per_account`，缺省为 `20`），默认单回合超时 `timeout_ms=300000`、流式空闲超时 `idle_timeout_ms=180000`；另支持可热重载的 `agy -p /usage --output-format json` 定期额度探测（`routing.gemini.pool.usage_probe_interval_secs` 默认 `60`，`0` 为关闭、非 0 范围 `15–3600` 秒；`usage_probe_concurrency` 默认 `2`，`1–8`；`usage_probe_timeout_ms` 默认 `20000`，`5000–60000`；`usage_probe_account_ids` 默认 `[]` 自动轮询全部已授权 OAuth 环境，非空则仅轮询指定账号）。达到本环境并发上限时在其他符合模型和代理条件的环境中选择。尚未向客户端产出输出前遇到配额限流、空/异常终态输出或上游 `502`/`503`/`504` 等可重试故障时，调度器按 `max_account_switches`（默认 `3` 次）自动切换其他可用环境；遇到 `409` 会话冲突时按规则派生恢复会话并附带 `X-Craggemini-Session-Reset: 1` 重试（并发派生的无头会话隔离到独立随机会话，避免误取消兄弟请求）；一旦回合已产出输出，后续中断或失败不再自动重放到另一账号，客户端应按错误码决定是否重试。每个环境使用自身已绑定 SOCKS5 与独立网络命名空间；模型白名单及 Gemini API key 限额照常执行。
+OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进入复用的 `PoolScheduler` 账号平衡、in-flight 并发预留和 unit-circuit 状态。每个环境支持配置 `max_concurrency`（`1–64`，默认跟随 `routing.gemini.pool.max_concurrency_per_account`，缺省为 `10`），默认单回合超时 `timeout_ms=300000`、流式空闲超时 `idle_timeout_ms=180000`；另支持可热重载的 `agy -p /usage --output-format json` 定期额度探测（`routing.gemini.pool.usage_probe_interval_secs` 默认 `60`，`0` 为关闭、非 0 范围 `15–3600` 秒；`usage_probe_concurrency` 默认 `2`，`1–8`；`usage_probe_timeout_ms` 默认 `20000`，`5000–60000`；`usage_probe_account_ids` 默认 `[]` 自动轮询全部已授权 OAuth 环境，非空则仅轮询指定账号）。达到本环境并发上限时在其他符合模型和代理条件的环境中选择。尚未向客户端产出输出前遇到配额限流、空/异常终态输出或上游 `502`/`503`/`504` 等可重试故障时，调度器按 `max_account_switches`（默认 `3` 次）自动切换其他可用环境；遇到 `409` 会话冲突时按规则派生恢复会话并附带 `X-Craggemini-Session-Reset: 1` 重试（并发派生的无头会话隔离到独立随机会话，避免误取消兄弟请求）；一旦回合已产出输出，后续中断或失败不再自动重放到另一账号，客户端应按错误码决定是否重试。每个环境使用自身已绑定 SOCKS5 与独立网络命名空间；模型白名单及 Gemini API key 限额照常执行。
 
 ### 管理员诊断接口
 
@@ -85,6 +85,8 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 
 ## 协议适配与原生边界
 
+Antigravity 每个环境同一时间只允许一个活跃回合。使用共享 Redis 的网关还会协调共用资源的回合；已配置的 Redis 不可用时不会回退到进程内互斥。客户端断开后，只有确认取消成功才立即释放资源，未确认时等待租约过期。Google Direct API Key 仍使用配置的并发上限。
+
 | 设计项     | vm2api 行为                                                                                                          |
 | ---------- | -------------------------------------------------------------------------------------------------------------------- |
 | 入口与额度 | Gemini 会话使用独立入口，不与 Claude、Codex 或 API 直连混合调度。额度按共享组展示 5 小时和每周窗口，逐模型读数单列。 |
@@ -98,7 +100,15 @@ OAuth 环境仍由 Gemini host 管理 token、HOME 和代理绑定；请求进�
 
 缺少子进程退出记录时，日志会退回输出 `wrapper=openvt` 在清理前观测到的退出码或信号；如果当时仍在运行则明确标记 `running_before_cleanup`，不把清理发送的 SIGKILL 当成原故障。
 
-历史 `0.3.0-rc.*` 说明：`0.3.0-rc.3` 为早期引入 Code Assist CCPA 响应捕获修复（`369c209`）时的历史候选基线（当时配套 `agy 1.5.9` 摘要），当前仅使用运营者自行保管的本地签名载荷，配套 `agy` 固定为 `1.5.20`。既有签名清单的验签兼容仍保留；不同签名清单仍需匹配的兑换校验文件，使用同一发行公钥并不代表可继承旧清单的激活。
+历史 `0.3.0-rc.*` 说明：`0.3.0-rc.3` 为早期引入 Code Assist CCPA 响应捕获修复（`369c209`）时的历史候选基线（当时配套 `agy 1.5.9` 摘要），当前仅使用运营者自行保管的本地签名载荷，支持 `agy 1.5.20` + `1.5.27` 双 Profile 并存（`src/config/agy-acp-spec.json` 标定 `1.5.27`）。既有签名清单的验签兼容仍保留；不同签名清单仍需匹配的兑换校验文件，使用同一发行公钥并不代表可继承旧清单的激活。
+
+后续 `agy` 版本升级工作流（可重复离线标定）：
+1. 在内核仓库（`antigravity-cli-proxy`）运行 `python3 scripts/calibrate-agy.py --fetch-latest --patch-script /path/to/vm2api/scripts/gemini_agy_patch.py --emit-rust`（或 `--agy-bin <path>`），自动校验官方清单 SHA-512、解析 `.gopclntab` 与 Go `abi.Type` 偏移、验证 4 字节资格补丁唯一命中并生成新版本 `AgyHooksProfile`。
+2. 保留旧 Profile（严格按 SHA-256 fail-closed 匹配）并更新内核 `src/acp_spec.json`，在 `vm2api` 侧执行 `node scripts/sync-agy-acp-spec.mjs --from-kernel <kernel>/src/acp_spec.json` 保持逐字节一致。
+3. 使用 `cli-replay` 双版本 MITM 黄金基线（`--agy-version <old>` 与 `--agy-version <new>`）验收文本、工具、MCP 与生图（`/v1/images/{generations,edits}` 及 Gemini `responseModalities: ["IMAGE"]`）零回归后，再续签发布载荷。
+4. 把新版本加入 `scripts/gemini_agy_patch.py` 的 `AGY_SUPPORTED`：官方下载地址、归档大小与 SHA-512、二进制大小、补丁前后 SHA-256。SHA-256 一律以内核登记值为准，并用仓库补丁工具对官方归档实际打一次补丁复算，不一致就停下，不要凭记忆填值；是否改 `AGY_DEFAULT_VERSION` 另行决定。维护诊断、安装与修复都从这张表取值；`fetch-default-gemini.py` 只接受表内版本，不会拉取官方最新版。仅有补丁特征（`GATES`）而内核未登记摘要的版本，宿主只会提醒、推理时被内核拒绝，不算受支持。
+
+宿主缺少 `agy` 文件时返回 `gemini_agy_missing`（硬停，面板指向「修复安装」）；`agy` 存在但摘要不在受支持表内时只在宿主日志里提醒，不拦截创建环境。
 
 可选 PostgreSQL 18 热态存储加速：当宿主机已部署 PostgreSQL 18（`server_version_num >= 180000`）时，可在 root 所有、`0600` 权限的 `/etc/vm2api/gemini-postgres.env`（或 `vm2api-gemini.service` 服务环境变量）中配置 `CRAGGEMINI_PG_URL="postgresql://..."`（兼容别名 `VM2API_GEMINI_PG_URL`）及可选 `CRAGGEMINI_PG_NAMESPACE`。宿主服务在宿主网络命名空间启动受 `SO_PEERCRED` UID 校验保护的只读挂载 Unix socket 桥（`/run/kin/crag-pg/.s.PGSQL.5432`），使运行于隔离 `vm2agy<slot>` 命名空间的 `craggemini` 安全访问 PostgreSQL 18（利用 `UNLOGGED` 热表、原生 `uuidv7()`、`RETURNING OLD.*, NEW.*` 与异步微批回写加速会话粘性、思考签名缓存、冷却状态与回合回执，且不经过外部 SOCKS5 代理）；一次性启动凭据在拉起前即刻解绑销毁，不对 `bwrap` 命令行、`agy` 子进程、错误响应或日志暴露数据库凭据。未配置或目标库暂不可达时，内核无缝回退本地状态存储，不阻断服务启动。
 

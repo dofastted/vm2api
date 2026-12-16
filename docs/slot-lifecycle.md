@@ -49,7 +49,7 @@ active ──retire──▶ retiring ──all steps done──▶ archived (sl
 done, attempts, last error code, archive gaps) so integrations that already poll the list can see a
 slot being retired.
 
-## 3. Retire pipeline (`src/lib/vm/slot-retire.mjs`)
+## 3. Retire pipeline (`legacy/node/src/lib/vm/slot-retire.mjs`)
 
 Entry points: `DELETE /api/panel/vms/:id` (unchanged URL, now runs the pipeline) and
 `POST /api/panel/vms/:id/retire`. Both accept `force=1` (node unreachable) and `skip_drain=1`.
@@ -73,7 +73,7 @@ the archive. Files go before the row because every write to `vms/<id>.json` is m
 `vms` row: with the file gone nothing can write the row back, and if the process dies in between,
 startup rebuilds the file from the row and the run finishes.
 
-The row delete lives in `removeVmFromDb` (`src/lib/vm/vm-db-sync.mjs`), so every slot removal, not
+The row delete lives in `removeVmFromDb` (`legacy/node/src/lib/vm/vm-db-sync.mjs`), so every slot removal, not
 only this pipeline, takes `vm_pool_members`, `account_runtime`, `sticky_sessions`,
 `scheduler_node_penalties`, `scheduler_sticky_bindings` and `scheduler_pool_members` with it (pool
 `config_version` bumped when membership changed). `accounts` (usage history) stays.
@@ -121,7 +121,7 @@ archive is written and a run holds the lease (it may be destroying right now).
 
 ## 4. Retired exits (`proxies.retired_for`)
 
-`proxies.retired_for` (TEXT, JSON; migration `031_proxies_retired_for.sql`, add-only) lists the
+`proxies.retired_for` (TEXT, JSON; migration `039_proxies_retired_for.sql`, add-only) lists the
 accounts whose slots were retired on this exit, one entry per account:
 `[{provider, email, account_uuid?, slot_id, at}]`.
 
@@ -132,7 +132,7 @@ accounts whose slots were retired on this exit, one entry per account:
 - an explicit bind (a caller choosing the proxy id) still works, e.g. to put the same account back;
   the bind restarts the exit's egress like any bind.
 
-## 5. Archive (`src/lib/vm/slot-archive.mjs`)
+## 5. Archive (`legacy/node/src/lib/vm/slot-archive.mjs`)
 
 Location: `<data>/archive/slots/<YYYYMMDD>/<id>-<retired_ms>/`, directory `0700`, files `0600`.
 Blue and green share the data directory.

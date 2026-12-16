@@ -57,7 +57,11 @@ import { VmActionMenu } from '@/features/vm/vm-action-menu'
 import { useVmActions } from '@/features/vm/vm-actions-context'
 import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import { useVmPerms } from '@/features/vm/vm-perms'
-import { bladeState, type BladeState } from '@/features/vm/vm-rack-model'
+import {
+  bladeState,
+  rackCapacity,
+  type BladeState,
+} from '@/features/vm/vm-rack-model'
 
 export type RackSize = 's' | 'm' | 'l'
 
@@ -263,11 +267,7 @@ export function GeminiSlotStatus({
   )
 }
 
-/**
- * 执行位容量：一条按「已用 / 设置上限」缩放的定宽条。
- * 已用只含正在跑的请求，以及已排在这台 VM 上的后续请求。对话结束即释放。
- * 悬浮列出实际占着槽的 session。上限可设到 20，容量条宽度与上限无关。
- */
+/** Claude 展示会话占位，GPT 和 Gemini 展示在途请求与并发上限。 */
 export function VmSeats({
   vm,
   compact = false,
@@ -275,20 +275,25 @@ export function VmSeats({
   vm: Vm
   compact?: boolean
 }) {
-  if (vm.seats_max == null) return null
-  if (vm.gemini && vm.seats_used == null)
-    return <span title='控制面在途请求数未知'>在途 —/{vm.seats_max}</span>
-  const used = Number(vm.seats_used) || 0
-  const max = Number(vm.seats_max) || 0
-  const queued = Number(vm.queue_depth) || 0
+  const capacity = rackCapacity(vm)
+  if (!capacity) return null
+  const { kind, used, max } = capacity
+  if (used == null)
+    return <span title='控制面在途请求数未知'>在途 —/{max}</span>
+  // Codex 的 queue_depth 是池级排队数，不重复计入每张卡片。
+  const queued = kind === 'codex' ? 0 : Number(vm.queue_depth) || 0
   const share = (n: number) => (max > 0 ? Math.min(100, (n / max) * 100) : 0)
   const active = share(used)
   return (
     <span
       className='inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap'
-      title={seatTitle(vm)}
+      title={
+        kind === 'codex'
+          ? `GPT 在途请求 ${used}/${max}（并发上限）`
+          : seatTitle(vm)
+      }
     >
-      {compact ? null : <span>{vm.gemini ? '在途' : '执行位'}</span>}
+      {compact ? null : <span>{kind === 'claude' ? '会话占位' : '在途'}</span>}
       <span
         aria-hidden='true'
         className={cn(

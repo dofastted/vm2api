@@ -326,7 +326,7 @@ func (r *Refresher) request(ctx context.Context, current credential.Credential) 
 	}
 	request.Header.Set("Accept", "application/json, text/plain, */*")
 	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("User-Agent", "axios/1.13.6")
+	request.Header.Set("User-Agent", "axios/1.15.2")
 	// Once the request is written the token endpoint may have rotated the token, answer or not.
 	var wrote atomic.Bool
 	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{

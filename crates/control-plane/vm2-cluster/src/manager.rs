@@ -1,0 +1,2130 @@
+//! The cluster control plane (`cluster/cluster-manager.mjs`, `ClusterManager`): one supervised
+//! [`SshLink`] per stored node, a local Docker bridge socket per node, per-slot kernel/worker
+//! relays, the 30 s health check, direct-link (KSG1) state with 30 s backoff, node add / probe /
+//! remove / reconnect, Docker install, and the node-unreachable confirmation of a forced slot
+//! delete. macOS native nodes are not supported (user decision): a node whose host reports
+//! `Darwin` keeps its record, but Docker-only operations refuse it like Node's
+//! `assertLinuxNode`.
+
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+
+use crate::direct::{self, GateLink, GateStage};
+use crate::docker_ssh::node_engine;
+use crate::error::{ClusterError, ClusterResult};
+use crate::node_host::{NodeHost, node_platform_of, read_node_host};
+use crate::relay::{ConnSource, DialDirect, RemotePath, SocketRelay};
+use crate::repo::{NodeRecord, NodeRepo, NodeSpec};
+use crate::ssh::auth::Credentials;
+use crate::ssh::backoff::READY_TIMEOUT_MS;
+use crate::ssh::bridge::forward_out;
+use crate::ssh::client::{ConnectTarget, HostKey, connect_ssh};
+use crate::ssh::link::{Conn, ConnectFut, LinkClock, LinkState, SshLink, SystemLinkClock};
+use crate::ssh::session::{BoxIo, SshSession, exec_collect, shell_quote};
+
+pub const HEALTH_INTERVAL_MS: u64 = 30_000;
+pub const HEALTH_STALE_MS: i64 = 2 * HEALTH_INTERVAL_MS as i64;
+pub const HEALTH_DEADLINE_MS: u64 = 25_000;
+pub const NODE_GONE_CHECK_MS: u64 = READY_TIMEOUT_MS + 5_000;
+pub const DIRECT_LINK_BACKOFF_MS: i64 = 30_000;
+pub const DIRECT_PROBE_INTERVAL_MS: u64 = 5_000;
+pub const DIRECT_PROBE_FRESH_MS: i64 =
+    2 * DIRECT_PROBE_INTERVAL_MS as i64 + direct::GATE_DIAL_TIMEOUT_MS as i64;
+pub const INSTALL_LOG_MAX: usize = 64 * 1024;
+
+/// `INSTALL_SCRIPT` (Docker from get.docker.com when missing, then the SSH user joins `docker`).
+pub const INSTALL_SCRIPT: &str = "set -e\nif [ \"$(id -u)\" = 0 ]; then S=\"\"; else S=\"sudo -n\"; fi\nif ! command -v docker >/dev/null 2>&1; then curl -fsSL https://get.docker.com | $S sh; fi\n$S systemctl enable --now docker\nif [ \"$(id -u)\" != 0 ]; then $S usermod -aG docker \"$(id -un)\"; fi\ndocker --version || $S docker --version";
+
+/// `parseNodeInput(input, { requireHostKey })`.
+pub fn parse_node_input(input: &Value, require_host_key: bool) -> ClusterResult<NodeSpec> {
+    let s = |k: &str| -> String {
+        match input.get(k) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(v)) => v.clone(),
+            Some(Value::Bool(false)) => String::new(),
+            Some(v) => crate::manager::js_string(v),
+        }
+    };
+    let host = crate::ssh::text::js_trim(&s("host")).to_string();
+    if !(host.parse::<IpAddr>().is_ok() || is_hostname(&host)) {
+        return Err(ClusterError::new(400, "invalid_host", "主机地址不合法"));
+    }
+    let port = match input.get("port") {
+        None | Some(Value::Null) => 22.0,
+        Some(Value::String(p)) if p.is_empty() => 22.0,
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(f64::NAN),
+        Some(Value::String(p)) => js_number(p),
+        Some(Value::Bool(b)) => f64::from(u8::from(*b)),
+        Some(_) => f64::NAN,
+    };
+    if port.fract() != 0.0 || !(1.0..=65535.0).contains(&port) {
+        return Err(ClusterError::new(400, "invalid_port", "端口不合法"));
+    }
+    let username = crate::ssh::text::js_trim(&s("username")).to_string();
+    if !is_username(&username) {
+        return Err(ClusterError::new(400, "invalid_username", "用户名不合法"));
+    }
+    let label = {
+        let l = crate::ssh::text::js_trim(&s("label")).to_string();
+        if l.is_empty() { host.clone() } else { l }
+    };
+    if crate::ssh::text::js_len(&label) > 64 {
+        return Err(ClusterError::new(400, "invalid_label", "备注过长"));
+    }
+    let auth_type = if input.get("auth_type").and_then(Value::as_str) == Some("password") {
+        "password"
+    } else {
+        "key"
+    };
+    let password = (auth_type == "password").then(|| s("password"));
+    let private_key =
+        (auth_type == "key").then(|| crate::ssh::text::js_trim(&s("private_key")).to_string());
+    let passphrase =
+        (auth_type == "key" && truthy(input.get("passphrase"))).then(|| s("passphrase"));
+    if auth_type == "password" && password.as_deref().is_none_or(str::is_empty) {
+        return Err(ClusterError::new(400, "missing_password", "请填写密码"));
+    }
+    if auth_type == "key" {
+        let k = private_key.as_deref().unwrap_or("");
+        if k.is_empty() {
+            return Err(ClusterError::new(400, "missing_private_key", "请粘贴私钥"));
+        }
+        if crate::ssh::text::js_len(k) > 32 * 1024 {
+            return Err(ClusterError::new(400, "invalid_private_key", "私钥过大"));
+        }
+        if let Err(e) = russh::keys::decode_secret_key(k, passphrase.as_deref()) {
+            // ssh2's parser wording differs (DIFFERENCES.md S10-01); the code is the same.
+            return Err(ClusterError::new(
+                400,
+                "invalid_private_key",
+                format!("私钥无法解析：{e}"),
+            ));
+        }
+    }
+    let jump_node_id = truthy(input.get("jump_node_id")).then(|| s("jump_node_id"));
+    let host_key_sha256 = truthy(input.get("host_key_sha256")).then(|| s("host_key_sha256"));
+    if require_host_key && !is_pinned_digest(host_key_sha256.as_deref().unwrap_or("")) {
+        return Err(ClusterError::new(
+            400,
+            "missing_host_key",
+            "缺少已确认的主机指纹，请先探测",
+        ));
+    }
+    let host_key_alg =
+        truthy(input.get("host_key_alg")).then(|| s("host_key_alg").chars().take(64).collect());
+    Ok(NodeSpec {
+        id: String::new(),
+        label,
+        host,
+        port: port as u16,
+        username,
+        auth_type: auth_type.into(),
+        password,
+        private_key,
+        passphrase,
+        jump_node_id,
+        host_key_sha256,
+        host_key_alg,
+    })
+}
+
+fn truthy(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|x| x != 0.0 && !x.is_nan()),
+        Some(_) => true,
+    }
+}
+
+/// `String(v)` for JSON values.
+pub fn js_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n
+            .as_f64()
+            .map(|f| crate::node_host::num_json(f).to_string())
+            .unwrap_or_default(),
+        Value::Array(a) => a
+            .iter()
+            .map(|x| {
+                if x.is_null() {
+                    String::new()
+                } else {
+                    js_string(x)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".into(),
+    }
+}
+
+fn js_number(s: &str) -> f64 {
+    let t = crate::ssh::text::js_trim(s);
+    if t.is_empty() {
+        return 0.0;
+    }
+    t.parse::<f64>().unwrap_or(f64::NAN)
+}
+
+/// `/^SHA256:[A-Za-z0-9+/]{43}$/`.
+pub fn is_pinned_digest(s: &str) -> bool {
+    s.strip_prefix("SHA256:").is_some_and(|b| {
+        b.len() == 43
+            && b.bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
+    })
+}
+
+/// `HOSTNAME_RE`.
+pub fn is_hostname(h: &str) -> bool {
+    if h.is_empty() || h.len() > 253 {
+        return false;
+    }
+    h.split('.').all(|l| {
+        !l.is_empty()
+            && l.len() <= 63
+            && l.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            && !l.starts_with('-')
+            && !l.ends_with('-')
+    })
+}
+
+/// `USERNAME_RE` (`/^[a-z_][a-z0-9_.-]{0,63}$/i`).
+pub fn is_username(u: &str) -> bool {
+    let mut b = u.bytes();
+    match b.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == b'_' => {}
+        _ => return false,
+    }
+    u.len() <= 64 && b.all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
+}
+
+/// Node-level snapshot from the last health check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Health {
+    pub latency_ms: Option<i64>,
+    pub docker: Value,
+    pub containers: Value,
+    pub host: Option<Value>,
+    pub checked_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DirectState {
+    latency_ms: Option<i64>,
+    error: Option<String>,
+    gate_error: Option<String>,
+    checked_at_ms: Option<i64>,
+    down_until_ms: i64,
+}
+
+/// One slot's local relays.
+struct SlotRelays {
+    node_id: String,
+    kernel: Arc<SocketRelay>,
+    worker: Arc<SocketRelay>,
+}
+
+/// Docker install job (`startDockerInstall`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct InstallJob {
+    pub status: String,
+    pub log: String,
+    pub exit_code: Option<i64>,
+    pub started_at_ms: i64,
+    pub finished_at_ms: Option<i64>,
+}
+
+/// One prepared node edit (`_prepareEdit`).
+struct Edit {
+    id: String,
+    node: NodeRecord,
+    spec: NodeSpec,
+    connection: bool,
+    link: Option<Arc<SshLink>>,
+    generation: u64,
+    conn_id: Option<u64>,
+    version: String,
+    vms: Vec<Value>,
+}
+
+/// A verified candidate connection of a node edit.
+struct Candidate {
+    conn: Conn,
+    host_key: crate::ssh::client::HostKey,
+    docker: Value,
+    host: Option<NodeHost>,
+}
+
+/// Which way slot traffic flows now (`slotDataPath`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataPath {
+    Ssh,
+    Direct,
+    Offline,
+}
+
+/// Result of `confirmNodeUnreachable`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeGone {
+    pub state: String,
+    pub error: Option<String>,
+}
+
+pub struct ManagerConfig {
+    /// `VM2API_CLUSTER_SOCKET_DIR` or `<dataDir>/cluster`.
+    pub socket_dir: PathBuf,
+    /// The node's address for host-network containers.
+    pub public_ip: String,
+}
+
+/// Hooks into the rest of vm2d.
+pub trait ManagerHooks: Send + Sync {
+    /// `vmsOnNode(nodeId)` → slot ids placed there.
+    fn vms_on_node(&self, node_id: &str) -> Vec<String>;
+    /// `onNodesChanged()`.
+    fn nodes_changed(&self) {}
+    /// `onLinkState(id, state)`.
+    fn link_state(&self, node_id: &str, state: LinkState) {
+        let _ = (node_id, state);
+    }
+    /// `isLeader()`: only the elected Leader may bind local Docker / slot Unix relay sockets.
+    /// Standby instances keep SSH links warm (`prewarm_links`) without binding relay sockets.
+    fn is_leader(&self) -> bool {
+        true
+    }
+    /// `isOverlap()` (core/handover.mjs): a blue/green overlap is in progress.
+    fn handover_overlap(&self) -> bool {
+        false
+    }
+    /// The slot records placed on the node (`vmsOnNode(nodeId)` objects: `id`, `runtime`,
+    /// `runtime_type`, `fingerprint` — node edit verifies their containers).
+    fn vm_records_on_node(&self, node_id: &str) -> Vec<Value> {
+        self.vms_on_node(node_id)
+            .into_iter()
+            .map(|id| json!({ "id": id }))
+            .collect()
+    }
+    /// `assertNodeEditable(nodeId)` (server.mjs:1897): requests in flight, a slot lock held or
+    /// a node image build running → 409 `node_in_use`.
+    fn assert_node_editable(&self, node_id: &str) -> ClusterResult<()> {
+        let _ = node_id;
+        Ok(())
+    }
+}
+
+/// No-op hooks.
+pub struct NoHooks;
+impl ManagerHooks for NoHooks {
+    fn vms_on_node(&self, _: &str) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+pub struct ClusterManager {
+    pub repo: Arc<dyn NodeRepo>,
+    cfg: ManagerConfig,
+    hooks: Arc<dyn ManagerHooks>,
+    clock: Arc<dyn LinkClock>,
+    links: Mutex<BTreeMap<String, Arc<SshLink>>>,
+    bridges: Mutex<BTreeMap<String, Arc<SocketRelay>>>,
+    slot_relays: Mutex<BTreeMap<String, SlotRelays>>,
+    /// Host facts per connection (`hosts` WeakMap keyed by client) and per node (`hostFacts`).
+    hosts: Mutex<BTreeMap<u64, NodeHost>>,
+    host_facts: Mutex<BTreeMap<String, NodeHost>>,
+    health: Mutex<BTreeMap<String, Health>>,
+    direct: Mutex<BTreeMap<String, DirectState>>,
+    installs: Mutex<BTreeMap<String, InstallJob>>,
+    /// Blue/green standby: SSH links dialled before activation, adopted by `attach`.
+    prewarmed: Mutex<BTreeMap<String, Arc<SshLink>>>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    gate_bin: Mutex<Option<PathBuf>>,
+    deferred_gates: Mutex<std::collections::BTreeSet<String>>,
+    /// Explicit leadership gate (AND-ed with `hooks.is_leader()`): prevents non-Leader processes
+    /// from ever binding Docker or slot Unix relay sockets.
+    leader: AtomicBool,
+}
+
+impl ClusterManager {
+    pub fn new(
+        repo: Arc<dyn NodeRepo>,
+        cfg: ManagerConfig,
+        hooks: Arc<dyn ManagerHooks>,
+    ) -> Arc<Self> {
+        Self::with_clock(repo, cfg, hooks, Arc::new(SystemLinkClock))
+    }
+
+    pub fn with_clock(
+        repo: Arc<dyn NodeRepo>,
+        cfg: ManagerConfig,
+        hooks: Arc<dyn ManagerHooks>,
+        clock: Arc<dyn LinkClock>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            repo,
+            cfg,
+            hooks,
+            clock,
+            links: Mutex::new(BTreeMap::new()),
+            bridges: Mutex::new(BTreeMap::new()),
+            slot_relays: Mutex::new(BTreeMap::new()),
+            hosts: Mutex::new(BTreeMap::new()),
+            host_facts: Mutex::new(BTreeMap::new()),
+            health: Mutex::new(BTreeMap::new()),
+            direct: Mutex::new(BTreeMap::new()),
+            installs: Mutex::new(BTreeMap::new()),
+            prewarmed: Mutex::new(BTreeMap::new()),
+            tasks: Mutex::new(Vec::new()),
+            gate_bin: Mutex::new(None),
+            deferred_gates: Mutex::new(Default::default()),
+            leader: AtomicBool::new(true),
+        })
+    }
+
+    /// True iff this manager holds leadership (both local flag and `ManagerHooks::is_leader`).
+    pub fn is_leader(&self) -> bool {
+        self.leader.load(Ordering::Acquire) && self.hooks.is_leader()
+    }
+
+    /// Update the local leadership flag (set `false` on standby boot or demotion before calling
+    /// [`Self::demote_relays`]; set `true` or call [`Self::promote_to_leader`] on promotion).
+    pub fn set_leader(&self, is_leader: bool) {
+        self.leader.store(is_leader, Ordering::Release);
+    }
+
+    fn require_leader(&self, what: &str) -> ClusterResult<()> {
+        if self.is_leader() {
+            Ok(())
+        } else {
+            Err(ClusterError::new(
+                409,
+                "not_leader",
+                format!("仅 Leader 节点可执行{what}"),
+            ))
+        }
+    }
+
+    fn start_bridge_relay(&self, id: &str, link: &Arc<SshLink>) {
+        if !self.is_leader() {
+            return;
+        }
+        if self.bridges.lock().contains_key(id) {
+            return;
+        }
+        let l2 = link.clone();
+        let conn: ConnSource = Arc::new(move || l2.conn());
+        let bridge = SocketRelay::new(
+            self.bridge_socket_path(id),
+            SocketRelay::fixed_remote(vm2_slot::docker_engine::DOCKER_SOCKET_PATH),
+            conn,
+            true,
+            None,
+        );
+        if let Err(e) = bridge.start() {
+            tracing::warn!(node = %id, "[cluster] bridge failed: {}", e.message);
+        }
+        self.bridges.lock().insert(id.to_string(), bridge);
+    }
+
+    /// Promote this manager to Leader: enable relay binding, start Docker bridge relays for all
+    /// attached nodes, and restore slot kernel/worker relays.
+    pub async fn promote_to_leader(self: &Arc<Self>) -> ClusterResult<()> {
+        self.set_leader(true);
+        self.require_leader("Leader 提升与中继绑定")?;
+        let attached: Vec<(String, Arc<SshLink>)> = self
+            .links
+            .lock()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (id, link) in attached {
+            self.start_bridge_relay(&id, &link);
+        }
+        self.restore_slot_relays().await;
+        Ok(())
+    }
+
+    /// Demote from Leader (e.g. `SIGUSR1` standby handover): stop and drop all local Docker and
+    /// slot relay listeners while keeping SSH links alive.
+    pub fn demote_relays(&self, unlink: bool) {
+        self.set_leader(false);
+        for b in std::mem::take(&mut *self.bridges.lock()).into_values() {
+            b.stop(unlink);
+        }
+        for r in std::mem::take(&mut *self.slot_relays.lock()).into_values() {
+            r.kernel.stop(unlink);
+            r.worker.stop(unlink);
+        }
+    }
+
+    fn now(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
+    /// `start()`: attach every stored node. The periodic health / direct-probe loops are
+    /// registered on vm2-jobs by the caller ([`Self::health_tick`], [`Self::direct_tick`]).
+    pub async fn start(self: &Arc<Self>) -> ClusterResult<()> {
+        for node in self.repo.list().await? {
+            self.attach(&node);
+        }
+        Ok(())
+    }
+
+    pub async fn stop(&self, unlink: bool) {
+        for t in self.tasks.lock().drain(..) {
+            t.abort();
+        }
+        for l in self.links.lock().values() {
+            l.stop();
+        }
+        for l in std::mem::take(&mut *self.prewarmed.lock()).into_values() {
+            l.stop();
+        }
+        for b in self.bridges.lock().values() {
+            b.stop(unlink);
+        }
+        for r in self.slot_relays.lock().values() {
+            r.kernel.stop(unlink);
+            r.worker.stop(unlink);
+        }
+        self.links.lock().clear();
+        self.bridges.lock().clear();
+        self.slot_relays.lock().clear();
+        self.direct.lock().clear();
+    }
+
+    pub fn bridge_socket_path(&self, id: &str) -> PathBuf {
+        self.cfg.socket_dir.join(id).join("docker.sock")
+    }
+
+    pub fn slot_relay_paths(&self, node_id: &str, vm_id: &str) -> (PathBuf, PathBuf) {
+        let d = self.cfg.socket_dir.join(node_id).join("slots").join(vm_id);
+        (d.join("kernel.sock"), d.join("worker.sock"))
+    }
+
+    fn connector(self: &Arc<Self>, id: &str) -> crate::ssh::link::Connector {
+        let me = Arc::downgrade(self);
+        let id = id.to_string();
+        Arc::new(move || -> ConnectFut {
+            let me = me.clone();
+            let id = id.clone();
+            Box::pin(async move {
+                let Some(m) = me.upgrade() else {
+                    return Err(ClusterError::new(
+                        503,
+                        "cluster_unavailable",
+                        "集群未初始化",
+                    ));
+                };
+                let target = m.target_for(&id).await?;
+                let (s, hk) = connect_ssh(target).await?;
+                Ok(Conn::new(s, hk))
+            })
+        })
+    }
+
+    fn attach(self: &Arc<Self>, node: &NodeRecord) {
+        let id = node.id();
+        let warm = self.prewarmed.lock().remove(&id);
+        let was_warm = warm.is_some();
+        let link =
+            warm.unwrap_or_else(|| SshLink::new(&id, self.connector(&id), self.clock.clone()));
+        self.links.lock().insert(id.clone(), link.clone());
+        // Strict Leader-only relay binding: standby instances never bind local relay sockets.
+        if self.is_leader() {
+            self.start_bridge_relay(&id, &link);
+        }
+        // State hook: health + gate on ready, clear health otherwise (`onState`).
+        let me = Arc::downgrade(self);
+        let mut rx = link.subscribe();
+        let nid = id.clone();
+        let t = tokio::spawn(async move {
+            let mut ssh_was_ready = false;
+            while rx.changed().await.is_ok() {
+                let st = *rx.borrow_and_update();
+                let Some(m) = me.upgrade() else { return };
+                tracing::info!(target: "cluster", "{}", json!({"event": "cluster-link", "node": nid, "state": st.as_str()}));
+                if st == LinkState::Ready {
+                    let _ = m.remote_host(&nid).await;
+                    m.check_health(&nid).await;
+                    // A reconnect keeps a healthy direct link's gate as it is (`onState`).
+                    if !ssh_was_ready || !m.direct_healthy(&nid) {
+                        let _ = m.ensure_gate(&nid, false).await;
+                    }
+                    ssh_was_ready = true;
+                } else {
+                    m.health.lock().remove(&nid);
+                }
+                m.hooks.link_state(&nid, st);
+            }
+        });
+        self.tasks.lock().push(t);
+        if !was_warm {
+            link.start();
+        } else if link.state() != LinkState::Idle {
+            // A pre-dialled link may already be up: replay its state so health, gate and the
+            // link-state hook run now (`_attach` → `onState(link.state)`).
+            let me = Arc::downgrade(self);
+            let nid = id.clone();
+            let st = link.state();
+            let t = tokio::spawn(async move {
+                let Some(m) = me.upgrade() else { return };
+                if st == LinkState::Ready {
+                    let _ = m.remote_host(&nid).await;
+                    m.check_health(&nid).await;
+                    let _ = m.ensure_gate(&nid, false).await;
+                }
+                m.hooks.link_state(&nid, st);
+            });
+            self.tasks.lock().push(t);
+        }
+    }
+
+    /// `prewarmLinks()` (blue/green standby): dial every node's SSH link ahead of activation.
+    /// Only the links — no relays, gates, health checks, timers or state writes; `start()`
+    /// adopts them. Without this every node slot reads "node not connected" for the ~10 s the
+    /// links take after activation.
+    pub async fn prewarm_links(self: &Arc<Self>) -> ClusterResult<()> {
+        for node in self.repo.list().await? {
+            let id = node.id();
+            if self.links.lock().contains_key(&id) || self.prewarmed.lock().contains_key(&id) {
+                continue;
+            }
+            let link = SshLink::new(&id, self.connector(&id), self.clock.clone());
+            self.prewarmed.lock().insert(id, link.clone());
+            link.start();
+        }
+        Ok(())
+    }
+
+    /// `prewarmReady({ timeoutMs, pollMs })` → `(ready, total)` once every pre-dialled link is
+    /// ready or at the timeout.
+    pub async fn prewarm_ready(&self, timeout: Duration, poll: Duration) -> (usize, usize) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let links: Vec<Arc<SshLink>> = self
+                .prewarmed
+                .lock()
+                .values()
+                .chain(self.links.lock().values())
+                .cloned()
+                .collect();
+            let ready = links
+                .iter()
+                .filter(|l| l.state() == LinkState::Ready)
+                .count();
+            if ready == links.len() || tokio::time::Instant::now() >= deadline {
+                return (ready, links.len());
+            }
+            tokio::time::sleep(poll).await;
+        }
+    }
+
+    async fn jump_sock(
+        &self,
+        jump: Option<&str>,
+        host: &str,
+        port: u16,
+    ) -> ClusterResult<Option<BoxIo>> {
+        let Some(j) = jump else { return Ok(None) };
+        let link = self
+            .links
+            .lock()
+            .get(j)
+            .cloned()
+            .ok_or_else(|| ClusterError::new(400, "invalid_jump", "跳板节点不存在"))?;
+        let conn = link
+            .conn()
+            .ok_or_else(|| ClusterError::new(503, "jump_not_ready", "跳板节点未连接"))?;
+        Ok(Some(forward_out(&*conn.session, host, port).await?))
+    }
+
+    async fn target_for(&self, id: &str) -> ClusterResult<ConnectTarget> {
+        let node = self.repo.get(id).await?;
+        let secrets = self.repo.secrets(id).await?;
+        let (Some(node), Some(secrets)) = (node, secrets) else {
+            return Err(ClusterError::new(404, "node_not_found", "节点不存在"));
+        };
+        let creds = Credentials {
+            username: node.username(),
+            auth_type: node.auth_type(),
+            password: secrets.password,
+            private_key: secrets.private_key,
+            passphrase: secrets.passphrase,
+        };
+        let mut t = ConnectTarget::new(&node.host(), node.port(), creds, node.host_key_sha256());
+        t.sock = self
+            .jump_sock(node.jump_node_id().as_deref(), &node.host(), node.port())
+            .await?;
+        Ok(t)
+    }
+
+    pub fn link(&self, id: &str) -> Option<Arc<SshLink>> {
+        self.links.lock().get(id).cloned()
+    }
+
+    /// `client(id)`: the ready connection or 409 `node_not_ready`.
+    pub fn conn(&self, id: &str) -> ClusterResult<Conn> {
+        let link = self
+            .link(id)
+            .ok_or_else(|| ClusterError::new(404, "node_not_found", "节点不存在"))?;
+        link.conn().ok_or_else(|| {
+            ClusterError::new(
+                409,
+                "node_not_ready",
+                format!("节点未连接（{}）", link.state().as_str()),
+            )
+        })
+    }
+
+    /// `nodePlatform(id)` from the last known host facts, without a repo round trip
+    /// (`linux` when unknown, like Node).
+    pub fn cached_platform(&self, id: &str) -> String {
+        match self.host_facts.lock().get(id) {
+            Some(h) if h.platform == "darwin" => "darwin".into(),
+            _ => "linux".into(),
+        }
+    }
+
+    pub fn link_ready(&self, id: &str) -> bool {
+        self.link(id).is_some_and(|l| l.state() == LinkState::Ready)
+    }
+
+    /// `remoteHost(id)`: SSH user facts, cached per live connection.
+    pub async fn remote_host(&self, id: &str) -> ClusterResult<NodeHost> {
+        let conn = self.conn(id)?;
+        let key = conn.session.conn_id();
+        if let Some(h) = self.hosts.lock().get(&key).cloned() {
+            return Ok(h);
+        }
+        let h = read_node_host(&*conn.session).await?;
+        self.hosts.lock().insert(key, h.clone());
+        self.learn_host(id, &h).await;
+        Ok(h)
+    }
+
+    async fn learn_host(&self, id: &str, h: &NodeHost) {
+        if self.repo.get(id).await.ok().flatten().is_none() {
+            return;
+        }
+        self.host_facts.lock().insert(id.to_string(), h.clone());
+        if self.node_platform(id).await != h.platform {
+            let _ = self.repo.set_platform(id, &h.platform).await;
+        }
+    }
+
+    /// `nodePlatform(id)`: `linux` unless the stored platform is `darwin`.
+    pub async fn node_platform(&self, id: &str) -> String {
+        match self.repo.platform(id).await {
+            Ok(Some(p)) if p == "darwin" => "darwin".into(),
+            _ => "linux".into(),
+        }
+    }
+
+    /// `assertLinuxNode(id, what)`.
+    pub async fn assert_linux_node(&self, id: &str, what: &str) -> ClusterResult<()> {
+        if self.node_platform(id).await == "darwin" {
+            return Err(ClusterError::new(
+                409,
+                "native_node_unsupported",
+                format!("macOS 原生节点不支持{what}"),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn node_host_facts(&self, id: &str) -> Option<NodeHost> {
+        self.host_facts.lock().get(id).cloned()
+    }
+
+    /// `docker(id)`: the node's Engine client.
+    pub async fn docker(
+        &self,
+        id: &str,
+    ) -> ClusterResult<vm2_slot::docker_engine::Engine<crate::docker_ssh::SshDockerConnector>> {
+        self.assert_linux_node(id, "Docker 操作").await?;
+        let conn = self.conn(id)?;
+        Ok(node_engine(&conn, &self.public_ip_of(id).await))
+    }
+
+    async fn public_ip_of(&self, id: &str) -> String {
+        self.repo
+            .get(id)
+            .await
+            .ok()
+            .flatten()
+            .map(|n| n.host())
+            .unwrap_or_default()
+    }
+
+    /// `nodeHostMemory(id)`: `{ total, available, at }` bytes from the last health probe.
+    pub fn node_host_memory(&self, id: &str) -> Option<(f64, f64, i64)> {
+        let h = self.health.lock().get(id).cloned()?;
+        let host = h.host?;
+        let total = host.get("mem_total")?.as_f64()?;
+        let used = host.get("mem_used")?.as_f64()?;
+        (total > 0.0).then_some((total, (total - used).max(0.0), h.checked_at_ms))
+    }
+
+    pub fn health_of(&self, id: &str) -> Option<Health> {
+        self.health.lock().get(id).cloned()
+    }
+
+    /// `_healthView(id)`: an old success no longer vouches for the node.
+    pub fn health_view(&self, id: &str) -> Option<Value> {
+        let h = self.health.lock().get(id).cloned()?;
+        let mut v = json!({
+            "latency_ms": h.latency_ms,
+            "docker": h.docker,
+            "containers": h.containers,
+            "host": h.host,
+            "checked_at": vm2_slot::util::iso_from_ms(h.checked_at_ms),
+        });
+        let ok = h.docker.get("ok").and_then(Value::as_bool) == Some(true);
+        if self.now() - h.checked_at_ms > HEALTH_STALE_MS && ok {
+            v["stale"] = json!(true);
+            let mut d = h.docker.clone();
+            d["ok"] = json!(false);
+            d["error"] = json!(format!(
+                "健康检查已过期（上次成功 {}）",
+                hhmmss_local(h.checked_at_ms)
+            ));
+            d["stale"] = json!(true);
+            v["docker"] = d;
+        }
+        Some(v)
+    }
+
+    /// `_checkHealth(id)` (one run per node at a time is the caller's job-runner single-flight).
+    pub async fn check_health(&self, id: &str) {
+        let Some(link) = self.link(id) else { return };
+        let Some(conn) = link.conn() else { return };
+        let _ = tokio::time::timeout(
+            Duration::from_millis(HEALTH_DEADLINE_MS),
+            self.collect_health(id, &link, conn),
+        )
+        .await;
+    }
+
+    async fn collect_health(&self, id: &str, link: &Arc<SshLink>, conn: Conn) {
+        let t0 = std::time::Instant::now();
+        let mut latency = None;
+        match crate::ssh::bridge::connect_unix_socket(
+            &*conn.session,
+            &conn.bridges,
+            vm2_slot::docker_engine::DOCKER_SOCKET_PATH,
+            crate::ssh::bridge::UnixOpts {
+                docker: true,
+                ..Default::default()
+            },
+        )
+        .await
+        {
+            Ok(s) => {
+                latency = Some(t0.elapsed());
+                drop(s);
+            }
+            Err(e) if e.code == "streamlocal_failed" => latency = Some(t0.elapsed()),
+            Err(_) => {}
+        }
+        let host_cmd = crate::node_host::node_host_command();
+        let host_read = exec_collect(
+            &*conn.session,
+            &host_cmd,
+            Duration::from_millis(crate::node_host::NODE_HOST_TIMEOUT_MS),
+            1 << 20,
+        );
+        let docker_fut = self.docker_health(id, &conn);
+        let (host_out, (docker, containers)) = tokio::join!(host_read, docker_fut);
+        let host = host_out
+            .ok()
+            .filter(|r| r.code == Some(0))
+            .and_then(|r| crate::node_host::parse_node_stats(&r.stdout));
+        // A result from a connection that has since been replaced must not overwrite the new one.
+        if link.conn().map(|c| c.session.conn_id()) != Some(conn.session.conn_id()) {
+            return;
+        }
+        self.health.lock().insert(
+            id.to_string(),
+            Health {
+                latency_ms: latency
+                    .map(|d| crate::ssh::backoff::js_round(d.as_secs_f64() * 1000.0) as i64),
+                docker,
+                containers,
+                host,
+                checked_at_ms: self.now(),
+            },
+        );
+    }
+
+    /// `_dockerHealth`: both the management API and the local relay socket must answer.
+    async fn docker_health(&self, id: &str, conn: &Conn) -> (Value, Value) {
+        let engine = node_engine(conn, "");
+        let info = match engine
+            .request("GET", "/info", None, Duration::from_secs(15))
+            .await
+        {
+            Ok(r) if r.status == 200 => r,
+            Ok(r) => {
+                let msg = vm2_slot::docker_engine::docker_message(&r);
+                return (
+                    json!({"ok": false, "error": msg, "stage": "api", "code": "docker_api_error"}),
+                    Value::Null,
+                );
+            }
+            Err(e) => {
+                return (
+                    json!({"ok": false, "error": e.message, "stage": "api", "code": e.code}),
+                    Value::Null,
+                );
+            }
+        };
+        let doc: Value = serde_json::from_slice(&info.body).unwrap_or(Value::Null);
+        let containers =
+            json!({"total": doc.get("Containers"), "running": doc.get("ContainersRunning")});
+        let bridge = self.bridges.lock().get(id).cloned();
+        if let Some(b) = bridge {
+            let err = if !b.alive() {
+                Some((
+                    "relay_not_listening",
+                    b.snapshot()
+                        .error
+                        .unwrap_or_else(|| "本地 Docker 中继未监听".into()),
+                ))
+            } else {
+                let local = vm2_slot::docker_engine::Engine::unix(&self.bridge_socket_path(id), "");
+                match local.ping().await {
+                    Ok(()) => None,
+                    Err(e) => Some((e.code, e.message)),
+                }
+            };
+            if let Some((code, msg)) = err {
+                return (
+                    json!({"ok": false, "error": format!("Docker CLI 中继不可用：{msg}"), "stage": "relay", "code": code, "containers": containers}),
+                    containers,
+                );
+            }
+        }
+        let transport = conn
+            .bridges
+            .transport_of(vm2_slot::docker_engine::DOCKER_SOCKET_PATH, true)
+            .map(|t| t.name());
+        (
+            json!({"ok": true, "error": null, "transport": transport}),
+            containers,
+        )
+    }
+
+    /// Periodic health over every link (job `cluster-health`, 30 s).
+    pub async fn health_tick(self: &Arc<Self>) {
+        let ids: Vec<String> = self.links.lock().keys().cloned().collect();
+        for id in ids {
+            self.check_health(&id).await;
+        }
+    }
+
+    // -- direct links -------------------------------------------------------
+
+    fn direct_patch(&self, id: &str, f: impl FnOnce(&mut DirectState)) {
+        f(self.direct.lock().entry(id.to_string()).or_default());
+    }
+
+    pub fn direct_healthy(&self, id: &str) -> bool {
+        let g = self.direct.lock();
+        g.get(id).is_some_and(|s| {
+            s.error.is_none()
+                && s.checked_at_ms
+                    .is_some_and(|c| self.now() - c < DIRECT_PROBE_FRESH_MS)
+        })
+    }
+
+    /// `_probeDirect(id)`: a good answer lifts the SSH fallback early, a bad one starts it.
+    pub async fn probe_direct(&self, id: &str) {
+        let Ok(Some(cfg)) = self.repo.direct_link(id).await else {
+            return;
+        };
+        if cfg.cert_sha256.is_none() {
+            return;
+        }
+        let r = direct::ping_gate(&cfg, Duration::from_millis(direct::GATE_DIAL_TIMEOUT_MS)).await;
+        if self.repo.direct_link(id).await.ok().flatten().as_ref() != Some(&cfg) {
+            return;
+        }
+        let now = self.now();
+        self.direct_patch(id, |s| {
+            match r {
+                Ok(ms) => {
+                    s.latency_ms = Some(crate::ssh::backoff::js_round(ms) as i64);
+                    s.error = None;
+                    s.down_until_ms = 0;
+                }
+                Err(e) => {
+                    s.latency_ms = None;
+                    s.error = Some(e.code);
+                    s.down_until_ms = now + DIRECT_LINK_BACKOFF_MS;
+                }
+            }
+            s.checked_at_ms = Some(now);
+        });
+    }
+
+    /// Job `cluster-direct-probe` (5 s).
+    pub async fn direct_tick(self: &Arc<Self>) {
+        let ids: Vec<String> = self.links.lock().keys().cloned().collect();
+        for id in ids {
+            self.probe_direct(&id).await;
+        }
+    }
+
+    /// `_dialDirect(nodeId, vmId, kind)`: a ready gate stream, or `None` for the SSH path.
+    pub async fn dial_direct(&self, node_id: &str, vm_id: &str, kind: &str) -> Option<BoxIo> {
+        let link = self.link(node_id)?;
+        if link.state() == LinkState::Error {
+            return None;
+        }
+        let cfg = self.repo.direct_link(node_id).await.ok().flatten()?;
+        cfg.cert_sha256.as_ref()?;
+        if self
+            .direct
+            .lock()
+            .get(node_id)
+            .is_some_and(|s| s.down_until_ms > self.now())
+        {
+            return None;
+        }
+        match direct::dial_gate(
+            &cfg,
+            vm_id,
+            kind,
+            Duration::from_millis(direct::GATE_DIAL_TIMEOUT_MS),
+        )
+        .await
+        {
+            Ok(s) => {
+                let same_link = self.link(node_id).is_some_and(|l| Arc::ptr_eq(&l, &link));
+                let st = link.state();
+                if !same_link || st == LinkState::Idle || st == LinkState::Error {
+                    return None;
+                }
+                Some(Box::new(s))
+            }
+            Err((stage, e)) => {
+                // A missing slot socket is not a link fault; bad requests are per call.
+                if e.code != "gate_no_socket" && e.code != "gate_bad_request" {
+                    let now = self.now();
+                    self.direct_patch(node_id, |s| {
+                        s.error = Some(e.code.clone());
+                        s.down_until_ms = now + DIRECT_LINK_BACKOFF_MS;
+                    });
+                    tracing::warn!(
+                        "[cluster] direct link {node_id} unavailable ({}), using ssh",
+                        e.code
+                    );
+                }
+                let _ = stage == GateStage::AfterPreface;
+                None
+            }
+        }
+    }
+
+    /// `gateBin`: `KIN_CLUSTER_GATE_BIN` or `<cwd>/bin/kin-slot-gate` (Node's constructor
+    /// default); [`Self::set_gate_bin`] overrides it.
+    pub fn gate_bin(&self) -> PathBuf {
+        if let Some(p) = self.gate_bin.lock().clone() {
+            return p;
+        }
+        match std::env::var("KIN_CLUSTER_GATE_BIN") {
+            Ok(v) if !v.is_empty() => PathBuf::from(v),
+            _ => std::env::current_dir()
+                .unwrap_or_default()
+                .join("bin")
+                .join("kin-slot-gate"),
+        }
+    }
+
+    pub fn set_gate_bin(&self, path: PathBuf) {
+        *self.gate_bin.lock() = Some(path);
+    }
+
+    /// `_directConfigMatches(id, config)`.
+    async fn direct_config_matches(&self, id: &str, cfg: &direct::GateLink) -> bool {
+        matches!(self.repo.direct_link(id).await, Ok(Some(cur)) if cur == *cfg)
+    }
+
+    /// `_ensureGate(id, { strict })`: (re)create the node's kin-slot-gate when a direct link is
+    /// configured and the link is up, then pin the certificate it serves
+    /// ([`crate::gate::ensure_node_gate`]). During a blue/green overlap a changed gate is not
+    /// recreated: the node is remembered and [`Self::run_deferred_gates`] retries it.
+    pub async fn ensure_gate(&self, id: &str, strict: bool) -> ClusterResult<()> {
+        if self.node_platform(id).await == "darwin" {
+            return Ok(());
+        }
+        let Ok(Some(cfg)) = self.repo.direct_link(id).await else {
+            return Ok(());
+        };
+        let Some(conn) = self.link(id).and_then(|l| l.conn()) else {
+            return Ok(());
+        };
+        let run = async {
+            let host = self.remote_host(id).await?;
+            let docker = crate::docker_ssh::node_engine(&conn, &self.cfg.public_ip);
+            let bin_path = self.gate_bin();
+            let binary = std::fs::read(&bin_path).ok();
+            let gate_bin = bin_path.to_string_lossy().to_string();
+            let env = crate::gate::GateEnv {
+                binary: binary.as_deref(),
+                gate_bin: &gate_bin,
+                overlap: self.hooks.handover_overlap(),
+                rng: &crate::remote_fs::OsRng,
+                cert_wait: Duration::from_millis(crate::gate::CERT_WAIT_MS),
+            };
+            crate::gate::ensure_node_gate(&*conn.session, &host, &docker, &cfg, &env).await
+        };
+        match run.await {
+            Ok(result) => {
+                let same_conn = self
+                    .link(id)
+                    .and_then(|l| l.conn())
+                    .is_some_and(|c| c.session.conn_id() == conn.session.conn_id());
+                if !same_conn || !self.direct_config_matches(id, &cfg).await {
+                    return Ok(());
+                }
+                if result.deferred {
+                    self.deferred_gates.lock().insert(id.to_string());
+                }
+                if cfg.cert_sha256.as_deref() != Some(result.cert_sha256.as_str()) {
+                    self.repo
+                        .set_direct_link_cert(id, Some(&result.cert_sha256))
+                        .await?;
+                    self.direct.lock().remove(id);
+                    tracing::info!(target: "cluster", "[cluster] slot gate on {id}: pinned certificate {}…", &result.cert_sha256[..16]);
+                }
+                self.direct_patch(id, |st| st.gate_error = None);
+                if result.changed {
+                    tracing::info!(target: "cluster", "[cluster] slot gate on {id} (re)created from {}", result.image);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                self.direct_patch(id, |st| st.gate_error = Some(e.message.clone()));
+                tracing::warn!(target: "cluster", "[cluster] slot gate on {id}: {}", e.message);
+                if strict { Err(e) } else { Ok(()) }
+            }
+        }
+    }
+
+    /// `refreshGates({ skip })`: re-check every connected node's gate (after a deploy
+    /// refreshed `bin/kin-slot-gate`).
+    pub async fn refresh_gates(&self, skip: &[String]) {
+        let ids: Vec<String> = self.links.lock().keys().cloned().collect();
+        for id in ids.iter().filter(|i| !skip.contains(i)) {
+            let _ = self.ensure_gate(id, false).await;
+        }
+    }
+
+    /// `deferUntilExclusive('gate:<id>', …)` → call this from vm2d's `markExclusive` (the
+    /// blue/green peer has exited): every gate deferred during the overlap is retried once.
+    pub async fn run_deferred_gates(&self) {
+        let ids: Vec<String> = std::mem::take(&mut *self.deferred_gates.lock())
+            .into_iter()
+            .collect();
+        for id in ids {
+            let _ = self.ensure_gate(&id, false).await;
+        }
+    }
+
+    /// Node ids whose gate update waits for the overlap to end (`deferredKeys()` `gate:*`).
+    pub fn deferred_gate_ids(&self) -> Vec<String> {
+        self.deferred_gates.lock().iter().cloned().collect()
+    }
+
+    /// `setDirectLink(id, body)`.
+    pub async fn set_direct_link(&self, id: &str, body: &Value) -> ClusterResult<()> {
+        if self.repo.get(id).await?.is_none() {
+            return Err(ClusterError::new(404, "node_not_found", "节点不存在"));
+        }
+        self.assert_linux_node(id, "直连通道").await?;
+        let address = body.get("address").map(js_string).unwrap_or_default();
+        let (address, port) = direct::parse_direct_link_input(&address, body.get("port"))?;
+        let token = match self.repo.direct_link(id).await? {
+            Some(l) => l.token,
+            None => direct::new_gate_token(),
+        };
+        self.repo
+            .set_direct_link(id, &address, port, &token)
+            .await?;
+        self.direct.lock().remove(id);
+        self.ensure_gate(id, false).await.ok();
+        for _ in 0..5 {
+            self.probe_direct(id).await;
+            if self.direct.lock().get(id).is_none_or(|s| s.error.is_none()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        Ok(())
+    }
+
+    pub async fn clear_direct_link(&self, id: &str) -> ClusterResult<()> {
+        if self.repo.get(id).await?.is_none() {
+            return Err(ClusterError::new(404, "node_not_found", "节点不存在"));
+        }
+        self.repo.clear_direct_link(id).await?;
+        self.direct.lock().remove(id);
+        if let Some(conn) = self.link(id).and_then(|l| l.conn()) {
+            let r = async {
+                let host = self.remote_host(id).await?;
+                let docker = crate::docker_ssh::node_engine(&conn, &self.cfg.public_ip);
+                crate::gate::remove_node_gate(&*conn.session, &host, &docker).await
+            };
+            if let Err(e) = r.await {
+                tracing::warn!(target: "cluster", "[cluster] remove slot gate on {id}: {}", e.message);
+            }
+        }
+        Ok(())
+    }
+
+    /// `_directView(id, cfg)`.
+    pub fn direct_view(&self, id: &str, cfg: Option<&GateLink>) -> Value {
+        let Some(cfg) = cfg else { return Value::Null };
+        let st = self.direct.lock().get(id).cloned().unwrap_or_default();
+        let state = if st.error.is_some() {
+            "down"
+        } else if self.direct_healthy(id) {
+            "ok"
+        } else {
+            "pending"
+        };
+        json!({
+            "address": cfg.address, "port": cfg.port, "state": state,
+            "latency_ms": st.latency_ms, "error": st.error, "gate_error": st.gate_error,
+            "checked_at": st.checked_at_ms.map(vm2_slot::util::iso_from_ms),
+        })
+    }
+
+    /// `slotDataPath(nodeId, vmId)`.
+    pub fn slot_data_path(&self, node_id: &str, vm_id: &str) -> DataPath {
+        let state = self.link(node_id).map(|l| l.state());
+        if state == Some(LinkState::Ready) {
+            return DataPath::Ssh;
+        }
+        let relays_alive = self
+            .slot_relays
+            .lock()
+            .get(vm_id)
+            .is_some_and(|r| r.node_id == node_id && r.kernel.alive());
+        if matches!(state, Some(LinkState::Backoff | LinkState::Connecting))
+            && relays_alive
+            && self.direct_healthy(node_id)
+        {
+            return DataPath::Direct;
+        }
+        DataPath::Offline
+    }
+
+    // -- relays --------------------------------------------------------------
+
+    /// `ensureSlotRelays(nodeId, vmId)` → local (kernel, worker) socket paths.
+    /// Strict Leader-only: refuses with 409 `not_leader` on non-Leader instances.
+    pub async fn ensure_slot_relays(
+        self: &Arc<Self>,
+        node_id: &str,
+        vm_id: &str,
+    ) -> ClusterResult<(PathBuf, PathBuf)> {
+        self.require_leader("槽位中继绑定")?;
+        {
+            let g = self.slot_relays.lock();
+            if let Some(r) = g.get(vm_id).filter(|r| r.node_id == node_id) {
+                return Ok((r.kernel.socket_path.clone(), r.worker.socket_path.clone()));
+            }
+        }
+        self.drop_slot_relays(vm_id);
+        let link = self
+            .link(node_id)
+            .ok_or_else(|| ClusterError::new(404, "node_not_found", "节点不存在"))?;
+        let (kp, wp) = self.slot_relay_paths(node_id, vm_id);
+        let mk = |name: &'static str, path: PathBuf| {
+            let l = link.clone();
+            let conn: ConnSource = Arc::new(move || l.conn());
+            let me = Arc::downgrade(self);
+            let nid = node_id.to_string();
+            let vid = vm_id.to_string();
+            let remote: RemotePath = Arc::new(move || {
+                let me = me.clone();
+                let nid = nid.clone();
+                let vid = vid.clone();
+                Box::pin(async move {
+                    let m = me.upgrade().ok_or_else(|| {
+                        ClusterError::new(503, "cluster_unavailable", "集群未初始化")
+                    })?;
+                    Ok(format!(
+                        "{}/vms/{vid}/run/{name}",
+                        m.remote_host(&nid).await?.root
+                    ))
+                })
+            });
+            let me = Arc::downgrade(self);
+            let nid = node_id.to_string();
+            let vid = vm_id.to_string();
+            let kind = name.trim_end_matches(".sock");
+            let dial: DialDirect = Arc::new(move || {
+                let me = me.clone();
+                let nid = nid.clone();
+                let vid = vid.clone();
+                Box::pin(async move {
+                    match me.upgrade() {
+                        Some(m) => m.dial_direct(&nid, &vid, kind).await,
+                        None => None,
+                    }
+                })
+            });
+            SocketRelay::new(path, remote, conn, false, Some(dial))
+        };
+        let kernel = mk("kernel.sock", kp.clone());
+        let worker = mk("worker.sock", wp.clone());
+        let started = kernel.start().and_then(|()| worker.start());
+        if let Err(e) = started {
+            kernel.stop(true);
+            worker.stop(true);
+            return Err(e);
+        }
+        self.slot_relays.lock().insert(
+            vm_id.to_string(),
+            SlotRelays {
+                node_id: node_id.to_string(),
+                kernel,
+                worker,
+            },
+        );
+        Ok((kp, wp))
+    }
+
+    /// `dropSlotRelays(vmId)`.
+    pub fn drop_slot_relays(&self, vm_id: &str) {
+        let Some(r) = self.slot_relays.lock().remove(vm_id) else {
+            return;
+        };
+        r.kernel.stop(true);
+        r.worker.stop(true);
+        if let Some(dir) = r.kernel.socket_path.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    pub fn has_slot_relays(&self, vm_id: &str) -> bool {
+        self.slot_relays.lock().contains_key(vm_id)
+    }
+
+    /// `slotBridgeStatus(nodeId, vmId)` as the bridge healer reads it (slot-recovery.mjs:805-807):
+    /// `(link.state === 'ready', bridge.alive && relays.kernel.alive && relays.worker.alive)`;
+    /// relays registered for another node do not count.
+    pub fn slot_bridge_alive(&self, node_id: &str, vm_id: &str) -> (bool, bool) {
+        let ready = self.link_ready(node_id);
+        let bridge = self.bridges.lock().get(node_id).is_some_and(|b| b.alive());
+        let relays = self
+            .slot_relays
+            .lock()
+            .get(vm_id)
+            .is_some_and(|r| r.node_id == node_id && r.kernel.alive() && r.worker.alive());
+        (ready, bridge && relays)
+    }
+
+    /// Ids of the nodes this manager holds a link for (`clusterManager.list().map((n) => n.id)`
+    /// once started: every node record gets a link).
+    pub fn node_ids(&self) -> Vec<String> {
+        self.links.lock().keys().cloned().collect()
+    }
+
+    /// `healSlotBridges(nodeId, vmId, { force })` → what was rebuilt (`bridge`, `relay`).
+    /// Strict Leader-only: refuses with 409 `not_leader` on non-Leader instances.
+    pub async fn heal_slot_bridges(
+        self: &Arc<Self>,
+        node_id: &str,
+        vm_id: &str,
+        force: bool,
+    ) -> ClusterResult<Vec<&'static str>> {
+        self.require_leader("槽位中继修复")?;
+        let mut healed = Vec::new();
+        let bridge = self.bridges.lock().get(node_id).cloned();
+        if let Some(b) = bridge.filter(|b| !b.alive()) {
+            b.restart().await?;
+            healed.push("bridge");
+        } else if self.bridges.lock().get(node_id).is_none()
+            && let Some(link) = self.link(node_id)
+        {
+            self.start_bridge_relay(node_id, &link);
+            healed.push("bridge");
+        }
+        let alive = self
+            .slot_relays
+            .lock()
+            .get(vm_id)
+            .is_some_and(|r| r.node_id == node_id && r.kernel.alive() && r.worker.alive());
+        if force || !alive {
+            self.drop_slot_relays(vm_id);
+            self.ensure_slot_relays(node_id, vm_id).await?;
+            healed.push("relay");
+        }
+        Ok(healed)
+    }
+
+    /// `restoreSlotRelays()` at boot: relays exist before any link is ready (Leader-only).
+    pub async fn restore_slot_relays(self: &Arc<Self>) {
+        if !self.is_leader() {
+            return;
+        }
+        let Ok(nodes) = self.repo.list().await else {
+            return;
+        };
+        for n in nodes {
+            for vm in self.hooks.vms_on_node(&n.id()) {
+                if let Err(e) = self.ensure_slot_relays(&n.id(), &vm).await {
+                    tracing::warn!("[cluster] slot relay {vm} on {}: {}", n.id(), e.message);
+                }
+            }
+        }
+    }
+
+    // -- remote custom-erofs KVM slot agent (SSH direct-streamlocal) ---------
+
+    /// Open a stream to a remote node's custom-erofs KVM `kin-slot-agent` Unix socket
+    /// (`<host.root>/vms/<vm_id>/kvm/agent.sock`) via SSH `direct-streamlocal` (with automatic
+    /// exec-bridge fallback on sshd builds that disable streamlocal).
+    pub async fn connect_slot_agent_socket(
+        &self,
+        node_id: &str,
+        vm_id: &str,
+        wait: Duration,
+    ) -> ClusterResult<BoxIo> {
+        self.assert_linux_node(node_id, "KVM Slot Agent 连接")
+            .await?;
+        let conn = self.conn(node_id)?;
+        let host = self.remote_host(node_id).await?;
+        let sock = format!("{}/vms/{vm_id}/kvm/agent.sock", host.root);
+        crate::ssh::bridge::connect_unix_socket(
+            &*conn.session,
+            &conn.bridges,
+            &sock,
+            crate::ssh::bridge::UnixOpts {
+                docker: false,
+                long: false,
+                wait,
+            },
+        )
+        .await
+    }
+
+    /// Read and validate the 64-hex `<host.root>/vms/<vm_id>/kvm/.agent-token` on a remote node
+    /// without following symlinks.
+    pub async fn read_slot_agent_token(&self, node_id: &str, vm_id: &str) -> ClusterResult<String> {
+        self.assert_linux_node(node_id, "KVM Slot Agent 令牌读取")
+            .await?;
+        let conn = self.conn(node_id)?;
+        let host = self.remote_host(node_id).await?;
+        let path = format!("{}/vms/{vm_id}/kvm/.agent-token", host.root);
+        let raw = crate::remote_fs::read_remote_file_no_follow(&*conn.session, &path, None).await?;
+        let Some(bytes) = raw else {
+            return Err(ClusterError::new(
+                502,
+                "agent_token_missing",
+                format!("远端节点 {node_id} 槽位 {vm_id} 缺少 .agent-token"),
+            ));
+        };
+        let token = crate::ssh::text::js_trim(&String::from_utf8_lossy(&bytes)).to_lowercase();
+        if token.len() != 64
+            || !token
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(ClusterError::new(
+                502,
+                "invalid_token",
+                format!("远端节点 {node_id} 槽位 {vm_id} 的 .agent-token 格式非法"),
+            ));
+        }
+        Ok(token)
+    }
+
+    // -- link control -----------------------------------------------------------
+
+    /// `ensureLinkReady(nodeId, timeoutMs)`.
+    pub async fn ensure_link_ready(&self, node_id: &str, timeout: Duration) -> ClusterResult<()> {
+        let link = self
+            .link(node_id)
+            .ok_or_else(|| ClusterError::new(404, "node_not_found", "节点不存在"))?;
+        if link.conn().is_some() {
+            return Ok(());
+        }
+        if link.state() != LinkState::Connecting {
+            link.reconnect();
+        }
+        link.wait_for(timeout, |s| {
+            matches!(s, LinkState::Ready | LinkState::Error | LinkState::Backoff)
+        })
+        .await;
+        if link.conn().is_none() {
+            let detail = link
+                .error()
+                .map(|e| format!("：{}", e.message))
+                .unwrap_or_default();
+            return Err(ClusterError::new(
+                409,
+                "node_not_ready",
+                format!("节点未连接（{}）{detail}", link.state().as_str()),
+            ));
+        }
+        Ok(())
+    }
+
+    /// `confirmNodeUnreachable(id)`: the gate of a forced slot delete.
+    pub async fn confirm_node_unreachable(
+        &self,
+        id: &str,
+        timeout: Duration,
+    ) -> ClusterResult<NodeGone> {
+        let link = self.link(id);
+        let Some(link) = link.filter(|_| true) else {
+            return Ok(NodeGone {
+                state: "missing".into(),
+                error: None,
+            });
+        };
+        if self.repo.get(id).await?.is_none() {
+            return Ok(NodeGone {
+                state: "missing".into(),
+                error: None,
+            });
+        }
+        if !self.direct_healthy(id) {
+            if let Err(e) = self.ensure_link_ready(id, timeout).await {
+                if e.code != "node_not_ready" {
+                    return Err(e);
+                }
+            }
+            let st = link.state();
+            if matches!(st, LinkState::Backoff | LinkState::Error) {
+                return Ok(NodeGone {
+                    state: st.as_str().into(),
+                    error: link.error().map(|e| e.code),
+                });
+            }
+        }
+        let msg = if link.state() == LinkState::Connecting {
+            "节点仍在连接中，稍后再试"
+        } else {
+            "节点仍可连接，请用普通删除清理节点上的容器"
+        };
+        Err(ClusterError::new(409, "node_reachable", msg))
+    }
+
+    pub fn reconnect(&self, id: &str) -> ClusterResult<()> {
+        let link = self
+            .link(id)
+            .ok_or_else(|| ClusterError::new(404, "node_not_found", "节点不存在"))?;
+        link.reconnect();
+        Ok(())
+    }
+
+    // -- node CRUD ---------------------------------------------------------------
+
+    /// `probe(input)`: connect once with the form's credentials, report key + Docker + uname.
+    pub async fn probe(&self, input: &Value) -> ClusterResult<Value> {
+        let spec = parse_node_input(input, false)?;
+        let sock = self
+            .jump_sock(spec.jump_node_id.as_deref(), &spec.host, spec.port)
+            .await?;
+        let mut target = ConnectTarget::new(&spec.host, spec.port, creds_of(&spec), None);
+        target.sock = sock;
+        let (session, hk) = connect_ssh(target).await?;
+        let conn = Conn::new(session.clone(), hk.clone());
+        let docker = match node_engine(&conn, "").ping().await {
+            Ok(()) => json!({"ok": true, "error": null}),
+            Err(e) => json!({"ok": false, "error": e.message}),
+        };
+        let uname = exec_collect(&*session, "uname -srm", Duration::from_secs(10), 1 << 20)
+            .await
+            .ok()
+            .filter(|r| r.code == Some(0))
+            .map(|r| crate::ssh::text::js_trim(&r.stdout).to_string());
+        let platform = node_platform_of(
+            uname
+                .as_deref()
+                .and_then(|u| u.split_whitespace().next())
+                .unwrap_or(""),
+        );
+        let existing = self
+            .repo
+            .find_by_endpoint(&spec.host, spec.port, &spec.username)
+            .await?;
+        conn.bridges.close();
+        session.close();
+        Ok(json!({
+            "host_key": {"alg": hk.alg, "sha256": hk.sha256},
+            "docker": docker, "uname": uname, "platform": platform, "existing_id": existing,
+        }))
+    }
+
+    /// `add(input, createdBy)`: needs the probed host key pinned.
+    pub async fn add(self: &Arc<Self>, input: &Value) -> ClusterResult<NodeRecord> {
+        let mut spec = parse_node_input(input, true)?;
+        if let Some(j) = &spec.jump_node_id {
+            if self.repo.get(j).await?.is_none() {
+                return Err(ClusterError::new(400, "invalid_jump", "跳板节点不存在"));
+            }
+        }
+        if self
+            .repo
+            .find_by_endpoint(&spec.host, spec.port, &spec.username)
+            .await?
+            .is_some()
+        {
+            return Err(ClusterError::new(409, "node_exists", "该主机与用户已接入"));
+        }
+        spec.id = format!("node-{}", vm2_slot::util::random_hex(4).unwrap_or_default());
+        if spec.host_key_alg.is_none() {
+            spec.host_key_alg = Some("unknown".into());
+        }
+        let node = self.repo.insert(&spec).await?;
+        self.attach(&node);
+        self.hooks.nodes_changed();
+        Ok(node)
+    }
+
+    // -- node edit ----------------------------------------------------------
+
+    async fn prepare_edit(&self, id: &str, input: &Value) -> ClusterResult<Edit> {
+        let node = self
+            .repo
+            .get(id)
+            .await?
+            .ok_or_else(|| ClusterError::new(404, "node_not_found", "节点不存在"))?;
+        let node_v = Value::Object(node.0.clone());
+        crate::node_edit::validate_node_edit_patch(&node_v, input)?;
+        let vms = self.hooks.vm_records_on_node(id);
+        if crate::node_edit::is_label_only(input) {
+            let label = crate::node_edit::edit_label(&node, input)?;
+            let mut spec = NodeSpec {
+                label,
+                ..NodeSpec::default()
+            };
+            spec.id = id.to_string();
+            return Ok(Edit {
+                id: id.into(),
+                node,
+                spec,
+                connection: false,
+                link: None,
+                generation: 0,
+                conn_id: None,
+                version: String::new(),
+                vms,
+            });
+        }
+        let secrets = self.repo.secrets(id).await?.unwrap_or_default();
+        let merged = crate::node_edit::merge_node_edit(&node_v, &secrets, input)?;
+        let mut spec = parse_node_input(&merged, true)?;
+        spec.id = id.to_string();
+        let link = self.link(id);
+        let edit = Edit {
+            id: id.into(),
+            generation: link.as_ref().map(|l| l.generation()).unwrap_or(0),
+            conn_id: link
+                .as_ref()
+                .and_then(|l| l.conn())
+                .map(|c| c.session.conn_id()),
+            link,
+            version: crate::node_edit::node_placement_version(&vms),
+            node,
+            spec,
+            connection: true,
+            vms,
+        };
+        self.assert_edit_current(&edit).await?;
+        Ok(edit)
+    }
+
+    /// `_assertEditCurrent(edit)`.
+    async fn assert_edit_current(&self, edit: &Edit) -> ClusterResult<()> {
+        let current = self
+            .repo
+            .get(&edit.id)
+            .await?
+            .ok_or_else(|| ClusterError::new(404, "node_not_found", "节点不存在"))?;
+        if current.updated_at() != edit.node.updated_at() {
+            return Err(crate::node_edit::node_edit_conflict());
+        }
+        if !edit.connection {
+            return Ok(());
+        }
+        let same_link = match (&edit.link, self.link(&edit.id)) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, &b),
+            _ => false,
+        };
+        let link = edit.link.as_ref();
+        if !same_link
+            || link.map(|l| l.generation()) != Some(edit.generation)
+            || link.and_then(|l| l.conn()).map(|c| c.session.conn_id()) != edit.conn_id
+        {
+            return Err(crate::node_edit::node_edit_conflict());
+        }
+        if crate::node_edit::node_placement_version(&self.hooks.vm_records_on_node(&edit.id))
+            != edit.version
+        {
+            return Err(crate::node_edit::node_edit_conflict());
+        }
+        if !edit.vms.is_empty() && edit.spec.username != edit.node.username() {
+            return Err(ClusterError::new(
+                409,
+                "node_username_in_use",
+                "节点上仍有虚拟机，不能更换 SSH 用户；请先迁移或删除虚拟机",
+            ));
+        }
+        if !self.repo.dependents_of(&edit.id).await?.is_empty() {
+            return Err(ClusterError::new(
+                409,
+                "node_in_use",
+                "仍有节点经由它跳转，暂不支持修改该节点的连接配置",
+            ));
+        }
+        if let Some(dup) = self
+            .repo
+            .find_by_endpoint(&edit.spec.host, edit.spec.port, &edit.spec.username)
+            .await?
+        {
+            if dup != edit.id {
+                return Err(ClusterError::new(409, "node_exists", "该主机与用户已接入"));
+            }
+        }
+        if self
+            .installs
+            .lock()
+            .get(&edit.id)
+            .is_some_and(|j| j.status == "running")
+        {
+            return Err(ClusterError::new(
+                409,
+                "node_busy",
+                "节点正在安装 Docker，请稍后重试",
+            ));
+        }
+        self.hooks.assert_node_editable(&edit.id)
+    }
+
+    /// `_probeEdit(edit)`: authenticate a candidate connection with the merged settings (same
+    /// pinned host key) and verify the node's existing slot runtimes through it.
+    async fn probe_edit(&self, edit: &Edit) -> ClusterResult<Candidate> {
+        let mut previous = None;
+        if !edit.vms.is_empty()
+            && edit.conn_id.is_some()
+            && edit
+                .link
+                .as_ref()
+                .is_some_and(|l| l.state() == LinkState::Ready)
+        {
+            previous = Some(self.remote_host(&edit.id).await?);
+        }
+        self.assert_edit_current(edit).await?;
+        let sock = self
+            .jump_sock(
+                edit.spec.jump_node_id.as_deref(),
+                &edit.spec.host,
+                edit.spec.port,
+            )
+            .await?;
+        let mut target = ConnectTarget::new(
+            &edit.spec.host,
+            edit.spec.port,
+            creds_of(&edit.spec),
+            edit.node.host_key_sha256(),
+        );
+        target.sock = sock;
+        let (session, hk) = connect_ssh(target).await?;
+        let conn = Conn::new(session.clone(), hk.clone());
+        let checked = async {
+            let docker = match node_engine(&conn, "").ping().await {
+                Ok(()) => json!({"ok": true, "error": null}),
+                Err(_) => json!({"ok": false, "error": "Docker socket 不可用，请检查 SSH 用户权限与 Docker 服务"}),
+            };
+            let host = if !edit.vms.is_empty() {
+                let h = read_node_host(&*session).await?;
+                if docker["ok"] != json!(true) && h.platform != "darwin" {
+                    return Err(ClusterError::new(409, "node_runtime_mismatch", "新连接无法访问 Docker，不能确认现有虚拟机"));
+                }
+                let engine = node_engine(&conn, "");
+                let env = vm2_slot::env::SlotEnv::from_process();
+                crate::node_edit::verify_node_runtimes(
+                    &*session,
+                    &h,
+                    &edit.vms,
+                    previous.as_ref(),
+                    |vm| vm2_slot::kind::slot_home(&crate::js::to_js(vm), &vm2_slot::kind::ModeOpts::default(), &env),
+                    |c| {
+                        let e = &engine;
+                        async move {
+                            e.inspect_container(&c)
+                                .await
+                                .map(|d| d.map(|v| crate::js::to_serde(&v)))
+                                .map_err(|e| ClusterError::new(e.status, e.code, e.message))
+                        }
+                    },
+                )
+                .await?;
+                Some(h)
+            } else {
+                read_node_host(&*session).await.ok()
+            };
+            self.assert_edit_current(edit).await?;
+            if session.is_closed() {
+                return Err(crate::node_edit::node_edit_conflict());
+            }
+            Ok((docker, host))
+        }
+        .await;
+        match checked {
+            Ok((docker, host)) => Ok(Candidate {
+                conn,
+                host_key: hk,
+                docker,
+                host,
+            }),
+            Err(e) => {
+                conn.bridges.close();
+                session.close();
+                Err(e)
+            }
+        }
+    }
+
+    /// `probeUpdate(id, input)`: what the edit would connect to, without saving.
+    pub async fn probe_update(&self, id: &str, input: &Value) -> ClusterResult<Value> {
+        let edit = self.prepare_edit(id, input).await?;
+        if !edit.connection {
+            return Ok(json!({
+                "host_key": {"alg": edit.node.0.get("host_key_alg"), "sha256": edit.node.0.get("host_key_sha256")},
+                "docker": self.health.lock().get(id).map(|h| h.docker.clone()).unwrap_or(json!({"ok": false, "error": "未探测"})),
+                "platform": self.node_platform(id).await,
+                "vm_count": edit.vms.len(),
+                "dependent_count": self.repo.dependents_of(id).await?.len(),
+            }));
+        }
+        let c = self.probe_edit(&edit).await?;
+        let platform = match &c.host {
+            Some(h) => h.platform.clone(),
+            None => self.node_platform(id).await,
+        };
+        c.conn.bridges.close();
+        c.conn.session.close();
+        Ok(json!({
+            "host_key": {"alg": c.host_key.alg, "sha256": c.host_key.sha256},
+            "docker": c.docker, "platform": platform, "vm_count": edit.vms.len(), "dependent_count": 0,
+        }))
+    }
+
+    /// `update(id, input)`: optimistic save, then the verified candidate connection replaces
+    /// the link's connection in place (relay closures keep the same link object).
+    pub async fn update(&self, id: &str, input: &Value) -> ClusterResult<NodeRecord> {
+        let edit = self.prepare_edit(id, input).await?;
+        let candidate = if edit.connection {
+            Some(self.probe_edit(&edit).await?)
+        } else {
+            None
+        };
+        let close = |c: &Candidate| {
+            c.conn.bridges.close();
+            c.conn.session.close();
+        };
+        let saved = async {
+            self.assert_edit_current(&edit).await?;
+            if candidate
+                .as_ref()
+                .is_some_and(|c| c.conn.session.is_closed())
+            {
+                return Err(crate::node_edit::node_edit_conflict());
+            }
+            let saved = if edit.connection {
+                self.repo
+                    .update(id, &edit.spec, &edit.node.updated_at())
+                    .await?
+            } else {
+                self.repo
+                    .update_label(id, &edit.spec.label, &edit.node.updated_at())
+                    .await?
+            };
+            saved.ok_or_else(crate::node_edit::node_edit_conflict)
+        }
+        .await;
+        match (saved, candidate) {
+            (Ok(rec), Some(c)) => {
+                let link = edit.link.clone().expect("connection edit has a link");
+                let host = c.host.clone();
+                let key = c.conn.session.conn_id();
+                if !link.adopt(c.conn, edit.generation) {
+                    return Err(crate::node_edit::node_edit_conflict());
+                }
+                if let Some(h) = host {
+                    self.hosts.lock().insert(key, h.clone());
+                    self.learn_host(id, &h).await;
+                }
+                Ok(rec)
+            }
+            (Ok(rec), None) => Ok(rec),
+            (Err(e), c) => {
+                if let Some(c) = &c {
+                    close(c);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// `remove(id)`: refuses while slots or jump dependents remain.
+    pub async fn remove(&self, id: &str) -> ClusterResult<()> {
+        if self.repo.get(id).await?.is_none() {
+            return Err(ClusterError::new(404, "node_not_found", "节点不存在"));
+        }
+        let deps = self.repo.dependents_of(id).await?;
+        if !deps.is_empty() {
+            return Err(ClusterError::new(
+                409,
+                "node_in_use",
+                format!("仍有节点经由它跳转：{}", deps.join(", ")),
+            ));
+        }
+        let placed = self.hooks.vms_on_node(id);
+        if !placed.is_empty() {
+            return Err(ClusterError::new(
+                409,
+                "node_has_vms",
+                format!("节点上仍有虚拟机：{}，先删除它们", placed.join(", ")),
+            ));
+        }
+        if let Some(l) = self.links.lock().remove(id) {
+            l.stop();
+        }
+        if let Some(l) = self.prewarmed.lock().remove(id) {
+            l.stop();
+        }
+        if let Some(b) = self.bridges.lock().remove(id) {
+            b.stop(true);
+        }
+        let _ = std::fs::remove_dir_all(self.cfg.socket_dir.join(id));
+        self.health.lock().remove(id);
+        self.installs.lock().remove(id);
+        self.direct.lock().remove(id);
+        self.host_facts.lock().remove(id);
+        self.repo.remove(id).await?;
+        self.hooks.nodes_changed();
+        Ok(())
+    }
+
+    /// `_view(node)` minus the panel-only fields (P7 adds `memory_pressure`, `created_by`).
+    pub async fn view(&self, node: &NodeRecord) -> Value {
+        let id = node.id();
+        let mut v = Value::Object(node.0.clone());
+        let link = self.link(&id);
+        v["platform"] = json!(self.node_platform(&id).await);
+        v["link"] = match link {
+            Some(l) => {
+                let s = l.snapshot();
+                json!({
+                    "state": s.state.as_str(),
+                    "error": s.error.map(|e| json!({"code": e.code, "message": e.message})),
+                    "attempt": s.attempt,
+                    "connected_at": s.connected_at.map(vm2_slot::util::iso_from_ms),
+                    "next_retry_at": s.next_retry_at.map(vm2_slot::util::iso_from_ms),
+                    "host_key": l.host_key().map(|h: HostKey| json!({"alg": h.alg, "sha256": h.sha256})),
+                })
+            }
+            None => json!({"state": "idle"}),
+        };
+        v["health"] = self.health_view(&id).unwrap_or(Value::Null);
+        v["bridge"] = self.bridges.lock().get(&id).map_or(Value::Null, |b| {
+            let s = b.snapshot();
+            json!({"socket_path": s.socket_path, "listening": s.listening, "alive": s.alive, "error": s.error, "active": s.active})
+        });
+        v["install"] = self.installs.lock().get(&id).map_or(Value::Null, |j| {
+            json!({"status": j.status, "log": j.log, "exit_code": j.exit_code,
+                "started_at": vm2_slot::util::iso_from_ms(j.started_at_ms),
+                "finished_at": j.finished_at_ms.map(vm2_slot::util::iso_from_ms)})
+        });
+        let cfg = self.repo.direct_link(&id).await.ok().flatten();
+        v["direct_link"] = self.direct_view(&id, cfg.as_ref());
+        v
+    }
+
+    /// The node's Docker install job (`installs.get(id)`).
+    pub fn install_job(&self, id: &str) -> Option<InstallJob> {
+        self.installs.lock().get(id).cloned()
+    }
+
+    /// Test seam: attach a ready link over an existing session; `reconnects` counts
+    /// `link.reconnect()` calls instead of dialing.
+    #[doc(hidden)]
+    pub fn install_test_link(
+        &self,
+        id: &str,
+        session: Arc<dyn SshSession>,
+        reconnects: Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let link = SshLink::new(
+            id,
+            Arc::new(move || -> ConnectFut {
+                reconnects.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Err(ClusterError::new(503, "test_link", "test link")) })
+            }),
+            self.clock.clone(),
+        );
+        let hk = HostKey {
+            alg: "ssh-ed25519".into(),
+            sha256: String::new(),
+        };
+        link.adopt(Conn::new(session, hk), link.generation());
+        self.links.lock().insert(id.to_string(), link);
+    }
+
+    /// `startDockerInstall(id)`: runs [`INSTALL_SCRIPT`] once; a success reconnects the link
+    /// (new `docker` group membership applies to a fresh login only).
+    pub async fn start_docker_install(self: &Arc<Self>, id: &str) -> ClusterResult<InstallJob> {
+        self.assert_linux_node(id, "安装 Docker").await?;
+        let conn = self.conn(id)?;
+        if let Some(j) = self
+            .installs
+            .lock()
+            .get(id)
+            .filter(|j| j.status == "running")
+        {
+            return Ok(j.clone());
+        }
+        let job = InstallJob {
+            status: "running".into(),
+            log: String::new(),
+            exit_code: None,
+            started_at_ms: self.now(),
+            finished_at_ms: None,
+        };
+        self.installs.lock().insert(id.to_string(), job.clone());
+        let me = self.clone();
+        let nid = id.to_string();
+        tokio::spawn(async move {
+            let cmd = format!("sh -c {}", shell_quote(INSTALL_SCRIPT));
+            let finish = |status: &str, code: Option<i64>, extra: Option<String>, log: String| {
+                let mut g = me.installs.lock();
+                if let Some(j) = g.get_mut(&nid) {
+                    let mut l = log;
+                    if let Some(x) = extra {
+                        l.push_str(&format!("\n{x}\n"));
+                    }
+                    j.log = tail_chars(&l, INSTALL_LOG_MAX);
+                    j.status = status.into();
+                    j.exit_code = code;
+                    j.finished_at_ms = Some(me.now());
+                }
+            };
+            match conn.session.exec(&cmd).await {
+                Err(e) => finish(
+                    "failed",
+                    None,
+                    Some(format!("exec 失败：{}", e.message)),
+                    String::new(),
+                ),
+                Ok(ch) => {
+                    let out = collect_merged(ch).await;
+                    let status = if out.1 == Some(0) { "done" } else { "failed" };
+                    finish(status, out.1, None, out.0);
+                    if status == "done" {
+                        if let Some(l) = me.link(&nid) {
+                            l.reconnect();
+                        }
+                    }
+                }
+            }
+        });
+        Ok(job)
+    }
+}
+
+fn creds_of(spec: &NodeSpec) -> Credentials {
+    Credentials {
+        username: spec.username.clone(),
+        auth_type: spec.auth_type.clone(),
+        password: spec.password.clone(),
+        private_key: spec.private_key.clone(),
+        passphrase: spec.passphrase.clone(),
+    }
+}
+
+/// stdout + stderr interleaved as they arrive (the install log; Node appends both `data`
+/// events to one string). When both have bytes ready, stdout goes first.
+async fn collect_merged(ch: crate::ssh::session::ExecChannel) -> (String, Option<i64>) {
+    use tokio::io::AsyncReadExt;
+    let crate::ssh::session::ExecChannel {
+        mut io,
+        mut stderr,
+        exit,
+    } = ch;
+    let mut log = Vec::<u8>::new();
+    let (mut out_done, mut err_done) = (false, false);
+    let mut b1 = vec![0u8; 8192];
+    let mut b2 = vec![0u8; 8192];
+    while !(out_done && err_done) {
+        tokio::select! {
+            biased;
+            r = io.read(&mut b1), if !out_done => match r {
+                Ok(0) | Err(_) => out_done = true,
+                Ok(n) => log.extend_from_slice(&b1[..n]),
+            },
+            r = stderr.read(&mut b2), if !err_done => match r {
+                Ok(0) | Err(_) => err_done = true,
+                Ok(n) => log.extend_from_slice(&b2[..n]),
+            },
+        }
+    }
+    let code = exit.await.ok().flatten();
+    (String::from_utf8_lossy(&log).into_owned(), code)
+}
+
+fn tail_chars(s: &str, max: usize) -> String {
+    crate::ssh::text::js_slice_tail(s, max)
+}
+
+/// `toLocaleTimeString('zh-CN', { hour12: false })` in the host time zone (UTC on servers).
+fn hhmmss_local(ms: i64) -> String {
+    let secs = ms.div_euclid(1000).rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+/// Remote slot directory (`remoteSlotDir(host, vmId)`).
+pub fn remote_slot_dir(host: &NodeHost, vm_id: &str) -> String {
+    format!("{}/vms/{vm_id}", host.root)
+}
+
+/// `remoteSlotOwner(host, vm)`: a non-root SSH user runs the slot as itself; root keeps 10000+n.
+pub fn remote_slot_owner(host: &NodeHost, slot_owner: (u32, u32)) -> (u32, u32) {
+    if host.uid == 0 {
+        slot_owner
+    } else {
+        (host.uid, host.gid)
+    }
+}
+
+/// `path.dirname` of a local relay path (for tests).
+pub fn parent(p: &Path) -> PathBuf {
+    p.parent().map(Path::to_path_buf).unwrap_or_default()
+}

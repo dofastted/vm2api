@@ -74,7 +74,15 @@ LOG=$BG_STATE_DIR/deploy.log
 
 log() { echo "[bg $(date -u +%FT%TZ)] $*" | tee -a "$LOG" >&2; }
 hap() { echo "$1" | socat - "UNIX-CONNECT:$BG_HAPROXY_SOCK"; }
-hap_set() { hap "set server $BG_HAPROXY_BACKEND/$1 state $2" >/dev/null; }
+hap_set() {
+  # socat can exit 0 even when HAProxy rejects the command. Success is silent.
+  local reply
+  reply=$(hap "set server $BG_HAPROXY_BACKEND/$1 state $2") || return 1
+  if [[ $reply =~ [^[:space:]] ]]; then
+    log "HAProxy rejected $BG_HAPROXY_BACKEND/$1 state $2: $reply"
+    return 1
+  fi
+}
 hap_has_colors() { # admin socket answers and the backend has servers blue and green
   local s
   s=$(hap "show servers state $BG_HAPROXY_BACKEND" 2>/dev/null) || return 1
@@ -82,16 +90,57 @@ hap_has_colors() { # admin socket answers and the backend has servers blue and g
 }
 hap_save() { hap "show servers state" >"$BG_HAPROXY_STATE"; }
 port() { if [[ $1 == blue ]]; then echo "$BG_BLUE_PORT"; else echo "$BG_GREEN_PORT"; fi; }
+# 为每个颜色计算安全的内嵌 Node 回环端口（<=65535，不与 BG_BLUE_PORT / BG_GREEN_PORT 或另一颜色冲突）。
+# 默认 8788/8789 仍映射为 18788/18789；5 位端口（如 18788/18789）映射到 28788/28789，避免 "1${BG_PORT}" u16 溢出。
+node_internal_port() {
+  local c=$1 p cand other_p blue_cand="" delta
+  p=$(port "$c")
+  other_p=$(port "$(other "$c")")
+  if [[ $c == green ]]; then
+    blue_cand=$(node_internal_port blue)
+  fi
+  for delta in 10000 -10000 20000 -20000; do
+    cand=$((p + delta))
+    if ((cand >= 1024 && cand <= 65535 && cand != p && cand != other_p)) && [[ -z $blue_cand || $cand != "$blue_cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  for ((cand = 18788; cand <= 18988; cand++)); do
+    if ((cand != p && cand != other_p)) && [[ -z $blue_cand || $cand != "$blue_cand" ]]; then
+      echo "$cand"
+      return 0
+    fi
+  done
+  echo "could not allocate valid BG_NODE_INTERNAL_PORT for $c (port=$p)" >&2
+  return 1
+}
 cname() { echo "$BG_NAME-$1"; }
 dc() { # dc <color> <compose args...>
-  local c=$1 f files=()
+  local c=$1 f files=() nip
   shift
   for f in $BG_COMPOSE_FILES; do files+=(-f "$f"); done
-  BG_COLOR=$c BG_PORT=$(port "$c") BG_DRAIN_MS=$BG_DRAIN_MS BG_NAME=$BG_NAME \
+  nip=$(node_internal_port "$c")
+  BG_COLOR=$c BG_PORT=$(port "$c") BG_NODE_INTERNAL_PORT=$nip BG_DRAIN_MS=$BG_DRAIN_MS BG_NAME=$BG_NAME \
     VM2API_CONTAINER_NAME=$(cname "$c") \
     docker compose -p "$(cname "$c")" "${files[@]}" "${compose_args[@]}" "$@"
 }
 healthz() { curl -fsS -m 3 "http://$BG_HOST:$(port "$1")/healthz" 2>/dev/null; }
+# 网关模式下 /healthz 与 /health 由 Rust 立即返回 200，但托管 Node 可能仍在迁移/初始化；
+# 额外探 /api/panel/version 非 502/503（即使无 key，Node 就绪后也会返回 401 而非 502），避免 HAProxy 切入半启动实例。
+ready_for_traffic() {
+  local c=$1 p health_body code
+  p=$(port "$c")
+  healthz "$c" >/dev/null || return 1
+  health_body=$(curl -fsS -m 3 "http://$BG_HOST:$p/health" 2>/dev/null || true)
+  case "$health_body" in
+    *'"dataplane_mode"'*)
+      code=$(curl -sS -m 3 -o /dev/null -w '%{http_code}' "http://$BG_HOST:$p/api/panel/version" 2>/dev/null || echo 000)
+      [[ $code != 000 && $code != 502 && $code != 503 ]] || return 1
+      ;;
+  esac
+  return 0
+}
 role() { { healthz "$1" || true; } | sed -n 's/.*"role":"\([a-z]*\)".*/\1/p'; }
 alive() { [[ $(docker inspect -f '{{.State.Running}}' "$(cname "$1")" 2>/dev/null) == true ]]; }
 log_has() { # log_has <container> <since> <regex>
@@ -175,8 +224,8 @@ case "$mode" in
   # The colour's stop_grace_period is sized for a background drain; here clients are waiting, so cap it.
   docker stop -t "$BG_RESTART_GRACE" "$(cname "$active")" >/dev/null 2>&1 || true
   dc "$active" up -d --no-deps --force-recreate "$BG_SERVICE"
-  for _ in $(seq 1 180); do healthz "$active" >/dev/null && break; sleep 1; done
-  healthz "$active" >/dev/null || { log "FAILED: $active did not come back; see docker logs $(cname "$active")"; exit 1; }
+  for _ in $(seq 1 180); do ready_for_traffic "$active" && break; sleep 1; done
+  ready_for_traffic "$active" || { log "FAILED: $active did not come back; see docker logs $(cname "$active")"; exit 1; }
   log "restart done: $active on :$(port "$active")"
   exit 0
   ;;
@@ -209,8 +258,8 @@ case "$mode" in
     docker rm -f "$BG_NAME" >/dev/null 2>&1 || true
   fi
   dc blue up -d --no-deps "$BG_SERVICE"
-  for _ in $(seq 1 180); do healthz blue >/dev/null && break; sleep 1; done
-  healthz blue >/dev/null || { log "FAILED: blue did not come up"; exit 1; }
+  for _ in $(seq 1 180); do ready_for_traffic blue && break; sleep 1; done
+  ready_for_traffic blue || { log "FAILED: blue did not come up"; exit 1; }
   echo blue >"$BG_STATE_DIR/active"
   if ! hap_has_colors; then
     log "starting haproxy with $BG_HAPROXY_CFG"
@@ -254,8 +303,8 @@ entry=$(awk '$1 == "source:" {src = $2} $1 == "target:" && $2 == "/usr/local/bin
 # 新表/小表建索引或 *_notx.sql CONCURRENTLY 索引，见 migration-guard.mjs）照常蓝绿；
 # 其余破坏性/阻塞性迁移或 BG_ADDITIVE_MIGRATIONS=0 时退回停机重启
 dc "$new" pull -q "$BG_SERVICE" || true
-mig_old=$(docker exec "$(cname "$old")" sh -c 'ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
-mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c 'ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
+mig_old=$(docker exec "$(cname "$old")" sh -c 'ls /opt/vm2api/migrations 2>/dev/null || ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
+mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c 'ls /opt/vm2api/migrations 2>/dev/null || ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
 added=$(comm -13 <(echo "$mig_old") <(echo "$mig_new"))
 if [[ -n $added ]]; then
   log "new image adds migrations: $(echo "$added" | tr '\n' ' ')"
@@ -265,10 +314,19 @@ if [[ -n $added ]]; then
   if [[ $BG_ADDITIVE_MIGRATIONS == 1 ]]; then
     mapfile -t added_args <<<"$added"
     guard_err_file=$(mktemp)
-    verdict=$(dc "$new" run --rm --no-deps -T -e BG_MIGRATION_GUARD_CLI=1 \
-      -e BG_MIGRATION_INDEX_MAX_ROWS="$BG_MIGRATION_INDEX_MAX_ROWS" \
-      --entrypoint node "$BG_SERVICE" --no-warnings --input-type=module - "${added_args[@]}" \
-      <"$KIT_DIR/migration-guard.mjs" 2>"$guard_err_file") || guard_rc=$?
+    if dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c \
+      'test -x /opt/vm2api/image-bin/kin-gateway && LC_ALL=C grep -qaF BG_MIGRATION_INDEX_MAX_ROWS /opt/vm2api/image-bin/kin-gateway' \
+      >/dev/null 2>&1; then
+      verdict=$(dc "$new" run --rm --no-deps -T \
+        -e BG_MIGRATION_INDEX_MAX_ROWS="$BG_MIGRATION_INDEX_MAX_ROWS" \
+        --entrypoint /opt/vm2api/image-bin/kin-gateway "$BG_SERVICE" migration-guard "${added_args[@]}" \
+        2>"$guard_err_file") || guard_rc=$?
+    else
+      verdict=$(dc "$new" run --rm --no-deps -T -e BG_MIGRATION_GUARD_CLI=1 \
+        -e BG_MIGRATION_INDEX_MAX_ROWS="$BG_MIGRATION_INDEX_MAX_ROWS" \
+        --entrypoint node "$BG_SERVICE" --no-warnings --input-type=module - "${added_args[@]}" \
+        <"$KIT_DIR/migration-guard.mjs" 2>"$guard_err_file") || guard_rc=$?
+    fi
     guard_err=$(cat "$guard_err_file" 2>/dev/null || true)
     rm -f "$guard_err_file"
   else

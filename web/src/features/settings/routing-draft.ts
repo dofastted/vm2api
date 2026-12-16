@@ -14,6 +14,8 @@ import { SEAT_CAP_MAX } from '@/components/scheduler-viz'
 import { SETTINGS_TAB_LABELS, type SettingsTabId } from './navigation'
 import {
   cchEnabledFromCompat,
+  countTokensEnabledFromCompat,
+  countTokensModeFromCompat,
   cragDropForeignThinkingFromCompat,
   cragDropForeignThinkingToCompat,
   preservePrunedToolResultsFromCompat,
@@ -41,7 +43,7 @@ export const READONLY_ROUTING_KEYS = new Set([
   'max_body_mib',
 ])
 
-/** 与后端 DEFAULT_POOL_ROUTING 及 src/config/routing.json 预置默认值一致。 */
+/** 与后端 DEFAULT_POOL_ROUTING 及 config/routing.json 预置默认值一致。 */
 export const POOL_DEFAULTS = {
   queue_max: 50,
   fallback_wait_timeout_ms: 30000,
@@ -57,7 +59,7 @@ export function normalizeIdleFirstWindowSeconds(value: unknown): number | null {
 }
 
 export const FAILOVER_DEFAULTS = {
-  max_accounts_per_request: 3,
+  max_accounts_per_request: 4,
   max_same_account_retries: 3,
   same_account_retry_delay_ms: 500,
   max_account_switches: 3,
@@ -71,7 +73,11 @@ export const FAILOVER_DEFAULTS = {
 }
 
 export const DEFAULT_CODEX_USER_AGENT = 'auto'
+export const BUILTIN_CODEX_CLIENT_VERSION = '0.180.0'
 const CODEX_CATALOG_VERSION_RE = /^v?\d+\.\d+\.\d+$/i
+const CODEX_PRODUCT_UA_VERSION_RE = /\bcodex[^\s/]*\/v?(\d+\.\d+\.\d+)\b/i
+const GENERIC_UA_SLASH_VERSION_RE = /\/v?(\d+\.\d+\.\d+)(?=$|[\s);,/+-])/i
+const BARE_SEMVER_RE = /(?:^|\s)v?(\d+\.\d+\.\d+)(?=$|[\s);,/+-])/i
 
 export {
   DEFAULT_MODE_B_BUILDER_PROFILE,
@@ -164,6 +170,56 @@ export function codexCatalogVersionError(value: unknown): string | null {
   if (!trimmed || trimmed.toLowerCase() === 'auto') return null
   if (CODEX_CATALOG_VERSION_RE.test(trimmed)) return null
   return 'Codex 目录客户端版本仅支持 auto 或语义版本号（例如 0.170.0 / v0.170.0）'
+}
+
+export type CodexUserAgentNotice =
+  | {
+      kind: 'auto'
+      raw: string
+      version: null
+    }
+  | {
+      kind: 'stale_override' | 'manual_override'
+      raw: string
+      version: string | null
+    }
+
+/** 从手填 codex.user_agent 中提取客户端语义版本号（如 codex_cli_rs/0.170.0 -> 0.170.0）。 */
+export function extractCodexUserAgentVersion(value: unknown): string | null {
+  const trimmed = String(value ?? '').trim()
+  if (!trimmed || trimmed.toLowerCase() === 'auto') return null
+  const match =
+    CODEX_PRODUCT_UA_VERSION_RE.exec(trimmed) ??
+    GENERIC_UA_SLASH_VERSION_RE.exec(trimmed) ??
+    BARE_SEMVER_RE.exec(trimmed)
+  return match ? match[1] : null
+}
+
+/** 比较两个三段式语义版本号（a < b 返回 -1，a === b 返回 0，a > b 返回 1）。 */
+export function compareSemver(a: string, b: string): number {
+  const pa = a.split('.').map(Number)
+  const pb = b.split('.').map(Number)
+  for (let i = 0; i < 3; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0)
+    if (diff !== 0) return diff > 0 ? 1 : -1
+  }
+  return 0
+}
+
+/** 判定手填 codex.user_agent 是否为持久化覆盖以及是否低于当前内置默认版本。 */
+export function inspectCodexUserAgent(
+  value: unknown,
+  builtinVersion: string = BUILTIN_CODEX_CLIENT_VERSION
+): CodexUserAgentNotice {
+  const trimmed = String(value ?? '').trim()
+  if (!trimmed || trimmed.toLowerCase() === 'auto') {
+    return { kind: 'auto', raw: 'auto', version: null }
+  }
+  const version = extractCodexUserAgentVersion(trimmed)
+  if (version && compareSemver(version, builtinVersion) < 0) {
+    return { kind: 'stale_override', raw: trimmed, version }
+  }
+  return { kind: 'manual_override', raw: trimmed, version }
 }
 
 function analyzeRedactionTextList(raw: unknown, label: string) {
@@ -366,6 +422,11 @@ export function changedRoutingSections(
   return changed
 }
 
+const SIGNATURE_KEYS = [
+  'preserve_thinking_signatures',
+  'craggemini_preserve_thought_signatures',
+] as const
+
 const SECTION_TAB_HINT: Record<string, SettingsTabId> = {
   sticky: 'sticky',
   pool: 'pool',
@@ -397,11 +458,17 @@ export function dirtySettingsTabLabels(
     if (section === 'failover') {
       const df = objOf(draft, 'failover')
       const sf = objOf(server, 'failover')
-      if (!sameJson(df.max_request_mib, sf.max_request_mib)) tabs.add('quota')
+      if (!sameJson(df.max_request_mib, sf.max_request_mib))
+        tabs.add('request-size')
+      if (!sameJson(df.signature_repair, sf.signature_repair)) {
+        tabs.add('thinking-signatures')
+      }
       const dfRest = { ...df }
       const sfRest = { ...sf }
       delete dfRest.max_request_mib
       delete sfRest.max_request_mib
+      delete dfRest.signature_repair
+      delete sfRest.signature_repair
       if (!sameJson(dfRest, sfRest)) tabs.add('pool')
       continue
     }
@@ -435,6 +502,18 @@ export function dirtySettingsTabLabels(
       const scRest = { ...sc }
       delete dcRest.min_max_tokens
       delete scRest.min_max_tokens
+      for (const key of SIGNATURE_KEYS) {
+        if (!sameJson(dc[key], sc[key])) tabs.add('thinking-signatures')
+        delete dcRest[key]
+        delete scRest[key]
+      }
+      if (
+        !sameJson(dc.crag_drop_foreign_thinking, sc.crag_drop_foreign_thinking)
+      ) {
+        tabs.add('thinking-signatures')
+      }
+      delete dcRest.crag_drop_foreign_thinking
+      delete scRest.crag_drop_foreign_thinking
       if (!sameJson(dcRest, scRest)) tabs.add('protocol')
       continue
     }
@@ -475,19 +554,74 @@ export function buildRoutingSavePayload(
 
   if (changedSections.has('compatibility')) {
     const compat = objOf(body, 'compatibility')
-    body.compatibility = {
-      ...compat,
-      cache_ttl: cacheTtlFromCompat(compat),
-      detect_proxied_official_cc: detectProxiedOfficialCcFromCompat(compat),
-      claude_code_only: compat.claude_code_only === true,
-      official_cc_passthrough: compat.official_cc_passthrough === true,
-      cch_enabled: cchEnabledFromCompat(compat),
-      thinking_display: thinkingDisplayFromCompat(compat),
-      crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
-        cragDropForeignThinkingFromCompat(compat)
-      ),
-      preserve_pruned_tool_results: preservePrunedToolResultsFromCompat(compat),
-      tool_result_prune_cache_mib: toolResultPruneCacheMibFromCompat(compat),
+    const previous = objOf(server, 'compatibility')
+    const signaturePatch: Obj = {}
+    const other = { ...compat }
+    const otherPrevious = { ...previous }
+    for (const key of SIGNATURE_KEYS) {
+      if (
+        Object.prototype.hasOwnProperty.call(compat, key) &&
+        !sameJson(compat[key], previous[key])
+      ) {
+        signaturePatch[key] = compat[key] === true
+      }
+      delete other[key]
+      delete otherPrevious[key]
+    }
+    if (
+      Object.prototype.hasOwnProperty.call(
+        compat,
+        'crag_drop_foreign_thinking'
+      ) &&
+      !sameJson(
+        compat.crag_drop_foreign_thinking,
+        previous.crag_drop_foreign_thinking
+      )
+    ) {
+      signaturePatch.crag_drop_foreign_thinking =
+        cragDropForeignThinkingToCompat(
+          cragDropForeignThinkingFromCompat(compat)
+        )
+    }
+    delete other.crag_drop_foreign_thinking
+    delete otherPrevious.crag_drop_foreign_thinking
+    body.compatibility = sameJson(other, otherPrevious)
+      ? signaturePatch
+      : {
+          ...other,
+          ...signaturePatch,
+          cache_ttl: cacheTtlFromCompat(compat),
+          count_tokens: countTokensEnabledFromCompat(compat),
+          count_tokens_mode: countTokensModeFromCompat(compat),
+          detect_proxied_official_cc: detectProxiedOfficialCcFromCompat(compat),
+          claude_code_only: compat.claude_code_only === true,
+          official_cc_passthrough: compat.official_cc_passthrough === true,
+          cch_enabled: cchEnabledFromCompat(compat),
+          thinking_display: thinkingDisplayFromCompat(compat),
+          crag_drop_foreign_thinking: cragDropForeignThinkingToCompat(
+            cragDropForeignThinkingFromCompat(compat)
+          ),
+          preserve_pruned_tool_results:
+            preservePrunedToolResultsFromCompat(compat),
+          tool_result_prune_cache_mib:
+            toolResultPruneCacheMibFromCompat(compat),
+        }
+  }
+  if (changedSections.has('failover') && server) {
+    const failover = objOf(body, 'failover')
+    const previous = objOf(server, 'failover')
+    const rest = { ...failover }
+    const restPrevious = { ...previous }
+    delete rest.signature_repair
+    delete restPrevious.signature_repair
+    if (
+      Object.prototype.hasOwnProperty.call(failover, 'signature_repair') &&
+      !sameJson(failover.signature_repair, previous.signature_repair) &&
+      sameJson(rest, restPrevious)
+    ) {
+      body.failover = {
+        signature_repair: failover.signature_repair === true,
+      }
     }
   }
   if (changedSections.has('inference')) {
@@ -962,7 +1096,11 @@ export function computePendingCards(
         ),
       gates:
         dqOpenai.limit_5h !== sqOpenai.limit_5h ||
-        dqOpenai.limit_7d !== sqOpenai.limit_7d,
+        dqOpenai.limit_7d !== sqOpenai.limit_7d ||
+        (dqOpenai.new_session_ratio ?? 0) !==
+          (sqOpenai.new_session_ratio ?? 0) ||
+        (dqOpenai.daily_session_limit ?? 0) !==
+          (sqOpenai.daily_session_limit ?? 0),
       concurrency: dqOpenai.max_concurrency !== sqOpenai.max_concurrency,
       rpm: dqOpenai.max_rpm !== sqOpenai.max_rpm,
       sessions: dqOpenai.max_sessions !== sqOpenai.max_sessions,

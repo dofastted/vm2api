@@ -12,6 +12,8 @@ export type KeyLimitsDraft = {
   owner_id?: string | null
   allowed_endpoints?: string[]
   allowed_gemini_envs?: string[]
+  /** 入站 device_id 信任边界：untrusted = 中转 Key，不参与设备封禁（仅管理员可配）。 */
+  device_id_trust?: 'trusted' | 'untrusted'
   pool_binding_mode?: PoolBindingMode
   default_pool_id?: string
   allowed_pool_ids?: string[]
@@ -108,6 +110,10 @@ export function keyLimitsPayload(
   if (isAdmin && draft.allowed_gemini_envs !== undefined) {
     body.allowed_gemini_envs = dedupeIds(draft.allowed_gemini_envs)
   }
+  if (isAdmin && draft.device_id_trust !== undefined) {
+    body.device_id_trust =
+      draft.device_id_trust === 'untrusted' ? 'untrusted' : 'trusted'
+  }
 
   if (
     isAdmin &&
@@ -143,10 +149,17 @@ export function keyLimitsPayload(
       group_type === 'all' || group_type === 'gemini'
         ? []
         : dedupeIds(draft.allowed_vms)
+    const rawDefault = hasPoolConfig
+      ? String(draft.default_pool_id ?? draft.vm_pool_id ?? '').trim()
+      : ''
+    const allowed = hasPoolConfig ? dedupeIds(draft.allowed_pool_ids) : []
+    if (rawDefault && !allowed.includes(rawDefault)) allowed.unshift(rawDefault)
+    const hasLegacyPoolBinding = Boolean(rawDefault || allowed.length > 0)
     if (
       !isApi &&
       draft.category !== 'all' &&
       !allowTenantEmptyVms &&
+      !hasLegacyPoolBinding &&
       group_type !== 'all' &&
       group_type !== 'gemini' &&
       allowed_vms.length === 0
@@ -156,12 +169,6 @@ export function keyLimitsPayload(
     body.group_type = group_type
     body.allowed_vms = allowed_vms
     if (hasPoolConfig) {
-      const rawDefault = String(
-        draft.default_pool_id ?? draft.vm_pool_id ?? ''
-      ).trim()
-      const allowed = dedupeIds(draft.allowed_pool_ids)
-      if (rawDefault && !allowed.includes(rawDefault))
-        allowed.unshift(rawDefault)
       body.pool_binding_mode = 'legacy_scope'
       body.default_pool_id = rawDefault || null
       body.allowed_pool_ids = allowed

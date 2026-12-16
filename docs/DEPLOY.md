@@ -72,6 +72,10 @@ node /opt/vm2api/scripts/update-crag.mjs /opt/vm2api --latest
 
 仅更新已选用 CRAG V2 的槽；已停止的槽只换包，不开机。非 CRAG 本地槽若留有 `crag-v2` 缓存，仅原子更新该目录，不碰 wrapper、配置和进程；非 CRAG 集群槽、无副本的槽和 Codex 槽标为 `skip`。macOS 原生节点不支持此安装方式。报告逐槽列出 `sync` / `cache` / `skip`。
 
+`KIN_KERNEL_INSTALL_CONCURRENCY` 控制每个控制面进程同时执行的内核安装数。未设置、留空或不是有限数值时默认为 16；数值取整后限制在 1–32。设为 `1` 可串行安装。面板单批最多同时提交 16 个目标，调高后端上限不会提高这个前端限制。取消批次会阻止尚未开始的目标，不会撤销已完成的安装。
+
+每个进程最多接收 256 个尚未完成的安装目标（含执行中、等待许可和等待虚拟机锁的目标），同步和后台请求共用额度。超过容量时整批返回 `kernel_install_queue_full`；同一虚拟机已有安装时整批返回 `kernel_install_busy`。排队从提交起最多 120 秒，超时返回 `kernel_install_queue_timeout`，不停止虚拟机。`waiting_permit` 和 `waiting_vm_lock` 阶段均可取消，取消后不再进入维护。该时限不截断已经开始的安装。
+
 下载或信任校验失败不覆盖旧包、不停槽。更新锁为 `share/crag/kernels/v2/.update-lock`；强杀后须先确认后台安装和更新进程均已结束，再清理锁。失败返回非零，批量安装可能已更新其中部分槽；结果不明时先核对槽位状态，不要重复提交。回滚须选择保留的前一完整签名包并重新安装；仅改下载指针不会回滚槽内运行版本。
 
 当前重装接口在同一槽生命周期锁内排空请求、停止服务、关闭 Docker 自动重启、替换文件并验证重启；成功报告 `restarted: true`、`stopped: false`、`status: running`，无需再发一次启动请求。失败可能保持 stopped，须按逐槽错误和实际运行状态处理，不能用 HTTP 200 判断成功。较旧控制面可能只安装并保持停止，按实际部署版本核对；详见[托管节点内核排障与验收](managed-kernel-troubleshooting.md)。安装不主动重置家目录、凭据、指纹或工作区；启动阶段若需更新容器布局可能保留持久目录重建，不能承诺容器 ID 恒定。
@@ -96,7 +100,7 @@ sudo bash /opt/vm2api/deploy/install.sh changelog
 
 保留 `.env` / `vms/` / `data/`。一键更新会把新版 `share/wrap-cli`（包括 `kin-kernel.bin`、`kin-kernel`、`cli-node`；`cc-node` 已退役）同步到本机槽并重启槽内 dataplane；集群槽使用同一份二进制及原生遥测策略重建槽位镜像并换容器，不改凭证和指纹。如需暂时跳过可加 `--no-sync-wrap`。管理台 **设置 → 关于** 可复制同一条命令、看 changelog。指定版本：`--version v1.5.006`。槽位重建可选「保留原数据」或「重建新特征」。
 
-Gemini 宿主仅支持本地签名载荷，通过 `--gemini-payload-source DIR` 提供，配套 Antigravity CLI 固定为 `1.5.20`，见 [Gemini 宿主机候选](gemini-host.md)。CRAGGemini 载荷不再公开分发；未提供本地来源时，一键安装和升级会提示该参数并跳过载荷准备。管理员在「导入 → Gemini」输入兑换码激活。`--no-start` 不准备或启动 Gemini。
+Gemini 宿主仅支持本地签名载荷，通过 `--gemini-payload-source DIR` 提供，CRAGGemini 双 Profile 兼容 Antigravity CLI `1.5.20` 与 `1.5.27`（最新标定 `1.5.27`，滚动升级窗口保留 `1.5.20`），见 [Gemini 宿主机候选](gemini-host.md)。CRAGGemini 载荷不再公开分发；未提供本地来源时，一键安装和升级会提示该参数并跳过载荷准备。管理员在「导入 → Gemini」输入兑换码激活。`--no-start` 不准备或启动 Gemini。
 
 首次登录后，在「用户」中找到当前管理员，点击「改密码」设置至少 8 位的新密码。默认密码管理员也会写入用户列表；修改后数据库密码优先，重启或更新不会被 `.env` 中的旧密码覆盖。
 

@@ -10,7 +10,38 @@ import type {
 } from '@/types/panel-vm'
 import { panelFetch } from '@/lib/api'
 import { hasSession } from '@/lib/session'
+import type {
+  GeminiEnvironment,
+  GeminiInventory,
+} from '@/features/import/gemini-environments'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+
+type QuotaDelta = Pick<
+  Vm,
+  'utilization_5h' | 'utilization_7d' | 'reset_5h' | 'reset_7d'
+> &
+  Partial<Pick<Vm, 'utilization_7d_oi' | 'reset_7d_oi'>> &
+  Pick<NonNullable<Vm['codex_usage']>, 'windows'>
+
+export function mergeQuotaVm(vm: Vm, changes: Record<string, QuotaDelta>): Vm {
+  if (!Object.prototype.hasOwnProperty.call(changes, vm.id)) return vm
+  const { windows, ...quota } = changes[vm.id]
+  if (!windows) return { ...vm, ...quota }
+  return {
+    ...vm,
+    ...quota,
+    codex_usage: {
+      ...vm.codex_usage,
+      windows,
+      quota: {
+        ...vm.codex_usage?.quota,
+        utilization_5h: quota.utilization_5h,
+        utilization_7d: quota.utilization_7d,
+      },
+    },
+  }
+}
 
 const RETRY_MS = 5000
 
@@ -68,7 +99,7 @@ function sameSessions(a: Vm['seat_sessions'], b: Vm['seat_sessions']) {
   })
 }
 
-/** 席位流会改写的查询。列表轮询和这些键共用缓存，旧响应不能盖掉更新的席位帧。 */
+/** 会话占位流会改写的查询。列表轮询和这些键共用缓存，旧响应不能盖掉更新的会话占位帧。 */
 export function isLiveSeatQueryKey(key: readonly unknown[]): boolean {
   if (key[0] !== 'panel') return false
   if (key[1] === 'vms' && key.length === 2) return true
@@ -83,7 +114,62 @@ function sameStringArray(a: string[] | undefined, b: string[] | undefined) {
   return a.every((item, i) => item === b[i])
 }
 
-/** 席位快照只覆盖 Claude 行（`seats_max` 非空）的实时字段；缺席即空闲。 */
+export function mergeGeminiEnvironmentSeat(
+  env: GeminiEnvironment,
+  snap: PoolSeatSnapshot
+): GeminiEnvironment {
+  const geminiSeats = snap.gemini_seats
+  if (!geminiSeats) return env
+  const live = geminiSeats[env.id]
+  if (!live) return env
+  const nextInflight = Number(live.inflight ?? live.seats_used) || 0
+  const nextEffectiveMax =
+    typeof live.seats_max === 'number' &&
+    Number.isFinite(live.seats_max) &&
+    live.seats_max > 0
+      ? live.seats_max
+      : env.effective_max_concurrency
+  const sameAvail =
+    live.availability_state === undefined ||
+    env.availability_state === live.availability_state
+  const sameRestr =
+    live.restricted === undefined || env.restricted === live.restricted
+  const sameRestrReasons =
+    live.restrict_reasons === undefined ||
+    sameStringArray(env.restrict_reasons, live.restrict_reasons)
+  const sameUnavailReasons =
+    live.unavailable_reasons === undefined ||
+    sameStringArray(env.unavailable_reasons, live.unavailable_reasons)
+  if (
+    env.inflight === nextInflight &&
+    env.effective_max_concurrency === nextEffectiveMax &&
+    sameAvail &&
+    sameRestr &&
+    sameRestrReasons &&
+    sameUnavailReasons
+  ) {
+    return env
+  }
+  return {
+    ...env,
+    inflight: nextInflight,
+    ...(nextEffectiveMax != null
+      ? { effective_max_concurrency: nextEffectiveMax }
+      : {}),
+    ...(live.availability_state !== undefined
+      ? { availability_state: live.availability_state }
+      : {}),
+    ...(live.restricted !== undefined ? { restricted: live.restricted } : {}),
+    ...(live.restrict_reasons !== undefined
+      ? { restrict_reasons: live.restrict_reasons }
+      : {}),
+    ...(live.unavailable_reasons !== undefined
+      ? { unavailable_reasons: live.unavailable_reasons }
+      : {}),
+  }
+}
+
+/** 会话占位快照只覆盖 Claude 行（`seats_max` 非空）的实时字段；缺席即空闲。 */
 export function mergeSeatVm(vm: Vm, snap: PoolSeatSnapshot): Vm {
   if (vm.gemini || vm.seats_max == null) return vm
   const live = snap.seats[vm.id]
@@ -174,7 +260,7 @@ type VmList = {
 type Dashboard = { vms?: Vm[] }
 
 /**
- * 订阅 `/api/panel/pool/stream`，把席位/在飞/排队与代理健康写进 VM 列表、
+ * 订阅 `/api/panel/pool/stream`，把会话占位/在飞/排队与代理健康写进 VM 列表、
  * 总览和详情缓存。EventSource 不能带 Bearer，所以用 fetch 读流；断线期间
  * 各页照常靠轮询刷新。
  */
@@ -185,6 +271,7 @@ export function usePoolSeatStream() {
     const ctrl = new AbortController()
     let retry: number | undefined
     let liveSnap: PoolSeatSnapshot | null = null
+    const pending = new Map<string, Record<string, QuotaDelta>>()
     let streamOpen = false
     let applying = false
 
@@ -229,6 +316,68 @@ export function usePoolSeatStream() {
           }
         }
       )
+      if (queue?.gemini_seats) {
+        qc.setQueryData<GeminiInventory>(GEMINI_INVENTORY_KEY, (prev) => {
+          if (!prev?.available || !Array.isArray(prev.environments)) return prev
+          let changed = false
+          const environments = prev.environments.map((env) => {
+            const next = mergeGeminiEnvironmentSeat(env, queue)
+            if (next !== env) changed = true
+            return next
+          })
+          return changed ? { ...prev, environments } : prev
+        })
+      }
+    }
+
+    // Save deltas for in-flight polls only. Later polls may have newer data.
+    const applyQuota = (
+      changes: Record<string, QuotaDelta>,
+      target?: string
+    ) => {
+      applying = true
+      try {
+        for (const query of qc.getQueryCache().getAll()) {
+          const key = query.queryKey
+          if (
+            !isLiveSeatQueryKey(key) ||
+            (target && query.queryHash !== target)
+          )
+            continue
+          if (!target && query.state.fetchStatus === 'fetching') {
+            pending.set(query.queryHash, {
+              ...pending.get(query.queryHash),
+              ...changes,
+            })
+          }
+          const merge = (vm: Vm) => mergeQuotaVm(vm, changes)
+          if (key[1] === 'vm') {
+            qc.setQueryData<VmDetailPayload>(key, (old) => {
+              if (!old?.vm) return old
+              const vm = merge(old.vm)
+              if (vm === old.vm) return old
+              const delta = changes[vm.id]
+              return {
+                ...old,
+                vm,
+                ...(old.account && !delta.windows
+                  ? { account: { ...old.account, ...delta } }
+                  : {}),
+              }
+            })
+          } else if (key[1] === 'dashboard') {
+            qc.setQueryData<Dashboard>(key, (old) =>
+              old?.vms ? { ...old, vms: old.vms.map(merge) } : old
+            )
+          } else {
+            qc.setQueryData<VmList>(key, (old) =>
+              old ? { ...old, items: old.items.map(merge) } : old
+            )
+          }
+        }
+      } finally {
+        applying = false
+      }
     }
 
     const applyLiveSnap = () => {
@@ -242,13 +391,25 @@ export function usePoolSeatStream() {
       }
     }
 
-    // 列表 / 总览 / 详情的 refetch 整份替换缓存。连接还在时，用最近一帧席位盖回去，
+    // 列表 / 总览 / 详情的 refetch 整份替换缓存。连接还在时，用最近一帧会话占位盖回去，
     // 否则请求进行中会被发出更早的轮询清成 0。setQueryData 自身的通知在 applying 里跳过。
     const unsubscribe = qc.getQueryCache().subscribe((event) => {
-      if (applying || !streamOpen || !liveSnap) return
-      if (event.type !== 'updated') return
-      if (event.action.type !== 'success') return
+      if (applying || !streamOpen) return
+      if (event.type !== 'updated' && event.type !== 'removed') return
       if (!isLiveSeatQueryKey(event.query.queryKey)) return
+      const key = event.query.queryHash
+      if (
+        event.type === 'removed' ||
+        event.action.type === 'error' ||
+        event.action.type === 'fetch'
+      ) {
+        pending.delete(key)
+        return
+      }
+      if (event.action.type !== 'success' || event.action.manual) return
+      const changes = pending.get(key)
+      pending.delete(key)
+      if (changes) applyQuota(changes, key)
       applyLiveSnap()
     })
 
@@ -277,6 +438,12 @@ export function usePoolSeatStream() {
                 const snap = JSON.parse(frame.data) as PoolSeatSnapshot
                 liveSnap = snap
                 applyLiveSnap()
+              } else if (frame.event === 'quota') {
+                const changes = JSON.parse(frame.data) as Record<
+                  string,
+                  QuotaDelta
+                >
+                applyQuota(changes)
               } else if (frame.event === 'proxy') {
                 const snap = JSON.parse(frame.data) as PoolProxySnapshot
                 patchVms((vm) => mergeProxyVm(vm, snap))
@@ -289,6 +456,7 @@ export function usePoolSeatStream() {
       } catch {
         // 网络中断或 abort：abort 由 finally 判定，不重连。
       } finally {
+        pending.clear()
         streamOpen = false
         if (!ctrl.signal.aborted && !fatal) {
           retry = window.setTimeout(() => void connect(), RETRY_MS)

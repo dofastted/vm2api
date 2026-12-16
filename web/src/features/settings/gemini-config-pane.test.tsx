@@ -5,6 +5,7 @@ import type {
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as switchModule from '@/components/ui/switch'
 import {
   GEMINI_DEFAULTS,
   GeminiConfigPane,
@@ -14,7 +15,16 @@ import {
   resolveGeminiProtocolPatch,
   toggleUsageProbeAccountId,
 } from './gemini-config-pane'
+import {
+  DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+  formatTransportLabel,
+  GoogleAiPlanAccountCard,
+  normalizeGoogleAiPlanStatus,
+  resolveOAuthPollOutcome,
+} from './google-ai-plan-section'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
+import { updatePanelRouting } from './queries'
+import { buildRoutingSavePayload } from './routing-draft'
 
 const slotFixture = vi.hoisted(() => ({
   unknown: false,
@@ -152,15 +162,35 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
 }))
 
 describe('settings Gemini entry & scheduling config pane', () => {
-  it('registers Gemini scheduling tab under 调度 while keeping Gemini 维护 under 运维', () => {
+  it('keeps every deep link in one scope and groups both Gemini pages under Google', () => {
     expect(settingsTabId('gemini-config')).toBe('gemini-config')
     expect(settingsTabId('gemini')).toBe('gemini')
-    const scheduling = SETTINGS_NAV_GROUPS.find((g) => g.label === '调度')
-    const ops = SETTINGS_NAV_GROUPS.find((g) => g.label === '运维')
-    expect(scheduling?.items.some((item) => item.id === 'gemini-config')).toBe(
-      true
+    expect(settingsTabId('unknown')).toBe('sticky')
+    const scopes = Object.fromEntries(
+      SETTINGS_NAV_GROUPS.map(({ label, items }) => [
+        label,
+        items.map(({ id }) => id),
+      ])
     )
-    expect(ops?.items.some((item) => item.id === 'gemini')).toBe(true)
+    expect(Object.keys(scopes)).toEqual([
+      '共享配置',
+      'Anthropic',
+      'Google',
+      'OpenAI',
+    ])
+    expect(scopes.Google).toEqual(
+      expect.arrayContaining(['gemini-config', 'gemini'])
+    )
+    expect(scopes.Anthropic).toEqual(
+      expect.arrayContaining(['protocol', 'quota', 'init'])
+    )
+    expect(scopes.OpenAI).toContain('openai')
+    expect(scopes.共享配置).toEqual(
+      expect.arrayContaining(['sticky', 'pool', 'request-size'])
+    )
+    expect(Object.values(scopes).flat().sort()).toEqual(
+      SETTINGS_TABS.map(([id]) => id).sort()
+    )
     expect(SETTINGS_TABS.find(([id]) => id === 'gemini-config')?.[1]).toBe(
       'Gemini'
     )
@@ -232,6 +262,14 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(idleSlice).toContain('>5 分钟</button>')
     expect(idleSlice).toContain('>10 分钟</button>')
     expect(idleSlice).not.toContain('>15 秒</button>')
+  })
+
+  it('defaults the Gemini first-byte timeout and the Google AI Plan header timeout to 180s', () => {
+    expect(GEMINI_DEFAULTS.pool.first_byte_timeout_ms).toBe(180_000)
+    expect(DEFAULT_GOOGLE_AI_PLAN_CONFIG.header_timeout_ms).toBe(180_000)
+    expect(
+      normalizeGoogleAiPlanStatus({ config: {} })?.config.header_timeout_ms
+    ).toBe(180_000)
   })
 
   it('aligns GEMINI_DEFAULTS, slider ceilings, protocol mode preservation, and custom shm state (#2906, #2913)', () => {
@@ -473,4 +511,161 @@ it('wires GEMINI_INVENTORY_KEY to GET /api/panel/gemini instead of 404 /api/pane
 
   await slotFixture.inventoryQueryFn!({ signal: new AbortController().signal })
   expect(requestedUrls).toEqual(['/api/panel/gemini'])
+})
+
+it('renders Rust Google AI Plan standalone section, endpoints, and per-account transport switcher', () => {
+  expect(normalizeGoogleAiPlanStatus(null)).toBeNull()
+  expect(normalizeGoogleAiPlanStatus({ available: true })).toBeNull()
+  const normalized = normalizeGoogleAiPlanStatus({
+    ok: true,
+    runtime: 'rust',
+    config: {
+      enabled: true,
+      default_transport: 'auto_fallback',
+      user_agent: 'custom-pi/1.0',
+      oauth_client_secret: '********',
+    },
+    ready_account_count: 2,
+    accounts: {
+      'gem-oauth-1': {
+        credential: {
+          bound: true,
+          ready: true,
+          email: 'ultra@example.com',
+          reauth_required: false,
+          has_dpop_key: true,
+        },
+        transport_mode: 'google_ai_plan',
+        effective_transport: 'google_ai_plan',
+        standalone: false,
+      },
+    },
+    standalone_environments: [],
+  })
+  expect(normalized?.runtime).toBe('rust')
+  expect(normalized?.config.user_agent).toBe('custom-pi/1.0')
+  expect(normalized?.endpoints.interactions).toBe(
+    '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota'
+  )
+  expect(normalized?.ready_account_count).toBe(2)
+  expect(formatTransportLabel('inherit')).toBe('继承全局默认')
+  expect(formatTransportLabel('google_ai_plan')).toBe('官方 Google AI Plan')
+  expect(formatTransportLabel('auto_fallback')).toContain('自动回退')
+
+  const paneHtml = renderToStaticMarkup(
+    <GeminiConfigPane value={{ enabled: true }} onChange={vi.fn()} />
+  )
+  expect(paneHtml).toContain('官方转发链路（Google AI Plan / pi 协议）')
+  expect(paneHtml).toContain('Rust Native')
+  expect(paneHtml).toContain(
+    '/v1/google-ai-plan/v1beta/interactions:createPerUserQuota'
+  )
+  expect(paneHtml).toContain('/v1/google-ai-plan/v1/messages')
+  expect(paneHtml).toContain('/v1/google-ai-plan/v1/chat/completions')
+  expect(paneHtml).toContain('新增独立账号')
+  expect(paneHtml).toContain('仅参与内置虚拟池调度')
+  expect(paneHtml).toContain('暂不支持加入自建分组池')
+  expect(paneHtml).toContain('strict_pool')
+  expect(paneHtml).toContain('legacy_scope')
+
+  const accountCardHtml = renderToStaticMarkup(
+    <GoogleAiPlanAccountCard envId='gem-oauth-1' />
+  )
+  expect(accountCardHtml).toContain('本账号请求链路')
+  expect(accountCardHtml).toContain('原生 CRAGGemini')
+  expect(accountCardHtml).toContain('官方 Google AI Plan')
+  expect(accountCardHtml).toContain('优先官方自动回退')
+  expect(accountCardHtml).toContain('开始 Google AI Plan 授权')
+
+  const standaloneCardHtml = renderToStaticMarkup(
+    <GoogleAiPlanAccountCard
+      envId='gap-standalone-1'
+      standalone
+      title='Ultra-01 (gap-standalone-1)'
+    />
+  )
+  expect(standaloneCardHtml).toContain('独立接入账号')
+  expect(standaloneCardHtml).not.toContain('本账号请求链路')
+
+  // OAuth polling transitions strictly follow session.state (never pre-existing credential.ready).
+  expect(resolveOAuthPollOutcome({ state: 'pending' })).toEqual({
+    kind: 'pending',
+  })
+  expect(resolveOAuthPollOutcome(null)).toEqual({ kind: 'pending' })
+  expect(resolveOAuthPollOutcome({ state: 'completed' })).toEqual({
+    kind: 'completed',
+  })
+  expect(
+    resolveOAuthPollOutcome({ state: 'failed', error: 'missing scope' })
+  ).toEqual({ kind: 'failed', message: 'missing scope' })
+  expect(resolveOAuthPollOutcome({ state: 'expired' })).toEqual({
+    kind: 'expired',
+    message: 'Google AI Plan 授权会话已超时，请重新发起',
+  })
+})
+
+describe('GeminiConfigPane native side-request controls', () => {
+  it('renders the simplified native side-request card without legacy interception controls and preserves backend fields on save', async () => {
+    expect(GEMINI_DEFAULTS.attach_native_side_requests).toBe(true)
+    const switches = vi.spyOn(switchModule, 'Switch')
+    const onChange = vi.fn()
+    const put = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () =>
+        Response.json({ gemini_sync: { ok: true } })
+      )
+    vi.stubGlobal('location', { hostname: 'localhost' })
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) =>
+        key.includes('token') ? 'test-panel-token' : null,
+    })
+    const legacyFields = {
+      intercept_side_requests: true,
+      side_request_block_list: ['/v1internal:customSide'],
+    }
+    let value: Record<string, unknown> = legacyFields
+
+    for (const checked of [true, false]) {
+      switches.mockClear()
+      const html = renderToStaticMarkup(
+        <GeminiConfigPane value={value} onChange={onChange} />
+      )
+      const card = html
+        .split('data-slot="card"')
+        .find((part) => part.includes('原生旁路请求'))
+      expect(card).toBeDefined()
+      expect(card).toContain('附加完整原生旁路请求')
+      expect(card).toContain(
+        'data-testid="gemini-attach-native-side-requests-switch"'
+      )
+      expect(card).toContain(checked ? '已开启' : '已关闭')
+      expect(card).toContain('查看原生会话激活顺序（9 步）')
+      expect(card).toContain('fetchConfig')
+      expect(html).not.toContain('旁路请求拦截')
+      expect(html).not.toContain('aria-label="拦截旁路请求"')
+      expect(html).not.toContain('拦截路径列表')
+      expect(html).not.toContain('添加路径')
+      const toggle = switches.mock.calls.find(
+        ([props]) => props['aria-label'] === '附加完整原生旁路请求'
+      )?.[0]
+      expect(toggle?.checked).toBe(checked)
+      toggle?.onCheckedChange?.(!checked)
+      const next = onChange.mock.lastCall?.[0]
+      const { body } = buildRoutingSavePayload(
+        { gemini: next },
+        { gemini: value }
+      )
+      await updatePanelRouting(body)
+      expect(put).toHaveBeenLastCalledWith(
+        '/api/panel/routing',
+        expect.objectContaining({
+          method: 'PUT',
+          body: JSON.stringify({
+            gemini: { ...legacyFields, attach_native_side_requests: !checked },
+          }),
+        })
+      )
+      value = next
+    }
+  })
 })

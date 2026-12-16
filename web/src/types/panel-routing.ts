@@ -42,6 +42,20 @@ export type ToolResultPruneCacheMib =
 export const TOOL_RESULT_PRUNE_CACHE_MIB_DEFAULT: ToolResultPruneCacheMib = 32
 
 /**
+ * `routing.compatibility.count_tokens_mode`。
+ * - `calibrated`（默认）：转发上游计数并自动校算扣减网关注入的 system / 工具改写开销；不支持时回退本地估算。
+ * - `local`：纯本地 CJK 感知与结构化估算，不发起上游请求。
+ * - `passthrough`：上游原值透传（遵循预设遮罩规则），不支持时回退本地估算。
+ */
+export const COUNT_TOKENS_MODES = [
+  'calibrated',
+  'local',
+  'passthrough',
+] as const
+export type CountTokensMode = (typeof COUNT_TOKENS_MODES)[number]
+export const DEFAULT_COUNT_TOKENS_MODE: CountTokensMode = 'calibrated'
+
+/**
  * persona / overlay 模板的一个 system 块。
  * `id` / `note` / `drop_if_empty` / `hide` 是 meta，渲染时被剥离；
  * 只有 `type` / `text` / `cache_control` 会到达 Anthropic。
@@ -151,6 +165,7 @@ export type SessionBlockCopyScenarioId =
   | 'third_party_client'
   | 'flagged_session'
   | 'api_error_refusal'
+  | 'reasoning_extraction'
   | 'unable_to_respond'
   | 'upstream_400'
   | 'gemini_upstream_unsupported'
@@ -173,6 +188,7 @@ export type SessionBlockCopyScenario = {
 
 export type RiskAuditPolicy = {
   ban_steps: number[]
+  session_block_minutes?: number
   blocked_tools: { name: string; message: string }[]
   block_system_prompt_rewrite: boolean
   upstream_policy_phrases: string[]
@@ -206,6 +222,8 @@ export type RefusalGuardConfig = {
   risk_audit: RiskAuditPolicy
   /** 独立于 enabled：上游拒答过的会话永久停止转发。 */
   session_block_enabled: boolean
+  /** Google/Gemini 上游 429 止损与临时会话封禁，默认 false（不拦截）。 */
+  gemini_429_block_enabled?: boolean
   session_block_copy_presets?: SessionBlockCopyPreset[]
   session_block_copy_scenarios?: SessionBlockCopyScenario[]
   count: number
@@ -290,11 +308,15 @@ export type JevInterceptConfig = {
   hard_regex_enabled: boolean
   /** GPT / Codex 请求是否过拦截关卡，默认 false。 */
   openai_platform_enabled: boolean
+  /** Google / Gemini 请求是否过拦截关卡，默认 false。 */
+  google_platform_enabled?: boolean
   /** 账号范围。空 = 所有账号都进关卡。平台+套餐与指定账号取并集。 */
   account_platform_plans: string[]
   account_types: string[]
   account_plan_types: string[]
   account_ids: string[]
+  /** Single server-authenticated API Key record exempt from hard regex, distill, and JEV. */
+  bypass_api_key_id?: string
   account_scope?: JevScopeInventory
   provider: 'jev' | 'laya' | 'modernbert'
   providers?: {
@@ -314,6 +336,7 @@ export type JevInterceptConfig = {
     expand_base64: boolean
     strip_reminders: boolean
     openai_platform_enabled: boolean
+    google_platform_enabled?: boolean
     timeout_ms: number
     prescreen?: {
       enabled: boolean
@@ -373,6 +396,7 @@ export type NotifyEvents = {
   jev_resumed: boolean
   jev_http_400_burst: boolean
   anthropic_400_burst?: boolean
+  account_upstream_error_burst?: boolean
   platform_error_spike?: boolean
   server_resource_high?: boolean
   subscription_expiring?: boolean
@@ -398,6 +422,8 @@ export type NotifyAntiNoiseConfig = {
 export type NotifyThresholdsConfig = {
   anthropic_400_window_min: number
   anthropic_400_threshold: number
+  account_error_window_min?: number
+  account_error_threshold?: number
   platform_error_rate_pct: number
   platform_error_min_req: number
   cpu_pct: number
@@ -818,6 +844,10 @@ export type RoutingFailoverConfig = {
 export type GeminiRoutingConfig = {
   enabled?: boolean
   official_passthrough?: boolean
+  default_google_search?: boolean
+  attach_native_side_requests: boolean
+  intercept_side_requests?: boolean
+  side_request_block_list?: string[]
   protocols?: Record<string, boolean>
   pool?: GeminiRoutingPoolConfig
   sticky?: {

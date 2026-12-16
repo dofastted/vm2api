@@ -4,6 +4,7 @@ import type { Vm } from '@/types/panel-vm'
 import { Plus, Server } from 'lucide-react'
 import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import { isCodexVm } from '@/lib/vm-kind'
 import type { FleetGroup } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
 import { StatusMark } from '@/components/status-mark'
@@ -85,7 +86,9 @@ function RackHeader({
         {t.seatsMax > 0 ? (
           <div className='grid min-w-16 gap-0.5'>
             <dt className='text-[11.5px] text-muted-foreground'>
-              {rack.vms.every((vm) => vm.gemini) ? '在途请求' : '执行位/在途'}
+              {rack.vms.every((vm) => vm.gemini || isCodexVm(vm))
+                ? '在途请求'
+                : '会话占位/在途'}
             </dt>
             <dd className='m-0 text-[15px] font-[620] tracking-[-0.015em] tabular-nums'>
               {t.seatsUnknown ? '—' : t.seatsUsed}/{t.seatsMax}
@@ -94,7 +97,9 @@ function RackHeader({
               <dd className='m-0 mt-0.5 h-1 overflow-hidden rounded-full bg-[color:var(--track)]'>
                 <i
                   className='block h-full rounded-full bg-[color:var(--status-ok-solid)]'
-                  style={{ width: `${(t.seatsUsed / t.seatsMax) * 100}%` }}
+                  style={{
+                    width: `${Math.min(100, (t.seatsUsed / t.seatsMax) * 100)}%`,
+                  }}
                 />
               </dd>
             )}

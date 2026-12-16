@@ -246,10 +246,10 @@ describe('slots', () => {
       id: 'seats',
       schedule_state: 'restricted',
       restriction_scope: 'new_session',
-      restriction_text: '席位满',
+      restriction_text: '会话占位已满',
     })
     expect(slotBucket(seats)).toBe('available')
-    expect(slotStatusTone(seats).text).toBe('可用 · 受限（席位满）')
+    expect(slotStatusTone(seats).text).toBe('可用 · 受限（会话占位已满）')
     expect(
       slotBucket(vm({ id: 'off', schedule_state: 'off', schedulable: false }))
     ).toBe('unavailable')

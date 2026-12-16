@@ -1,0 +1,1195 @@
+//! Delete and reset (the two operations that used to lose data).
+//!
+//! * delete — `DELETE /vms/:id[?force=1]` (panel-routes.mjs:7492): recycle-bin
+//!   entry prepared (same filesystem proven, nothing moved) → confirmed
+//!   teardown → **recycle bin** (record + whole `vms/<id>/`, all or nothing) →
+//!   exit unbind → events → active pointer → **PG row delete** (persistently
+//!   retried). Node removes the directory and the record outright
+//!   (DIFFERENCES.md D3) and unbinds the exit before it (panel-routes.mjs:7523);
+//!   here the exit is released only once the files are in the bin, so a
+//!   failed move leaves the slot whole: record, directory, exit binding and PG
+//!   row as they were (SLOTDEL, DIFFERENCES.md D3b).
+//! * reset — `POST /vms/:id/reset { mode }` (:7601) with `recreateVmFiles` /
+//!   `buildRecreatedVmRecord` / `wipeSlotHome` (vm/vm-recreate.mjs:44-377):
+//!   teardown → the old tree goes to the recycle bin → a fresh `vms/<id>/`
+//!   gets the KEEP_HOME files back (keep mode) → new record (same id, same
+//!   `vm.proxy`; keep mode also the same machine identity) → seed → boot
+//!   through the exit rule (never a new exit for a slot that has one).
+//!
+//! Codex records are refused (`CodexUnsupported`), Codex KEEP_HOME entries
+//! dropped (user decision 12-10).
+
+use std::fs;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::Path;
+
+use crate::exit_control::BootKind;
+use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
+use crate::jscompat_local::path as jspath;
+use crate::kind::{is_codex_vm, str_or_empty};
+use crate::lifecycle::Destroy;
+use crate::machine_profile::valid_timezone;
+use crate::naming::has_bound_exit;
+use crate::schedule_state::{apply_unschedulable, derive_schedule_fields, migrate_schedule_record};
+use crate::trash::{SLOT_SUBDIR, TrashError, TrashReason};
+use crate::util::iso_from_ms;
+use crate::vm_file::{Patch, is_valid_vm_id};
+
+use super::{
+    Done, SlotLifecycle, StartOpts, StepError, normalize_owner_id, pending_auto_stop, vm_email,
+};
+
+/// `KEEP_HOME` (vm-recreate.mjs:44) without the Codex entries.
+pub const KEEP_HOME: [&str; 12] = [
+    "cli-home/.claude.json",
+    "cli-home/.claude/.claude.json",
+    "cli-home/.claude/settings.json",
+    "cli-home/.claude/settings.local.json",
+    "cli-home/.claude/claude.setting",
+    "cli-home/.claude/kin-identity.json",
+    "cli-home/.claude/telemetry",
+    "cli-home/.claude/credentials.json",
+    "cli-home/.claude/credentials.json.lock",
+    "cli-home/.claude/.credentials.json",
+    "machine-id",
+    "kvm/fingerprint",
+];
+
+/// Identity generators of a traits reset (S2 identity package; random parts).
+pub trait IdentitySource: Send + Sync {
+    /// `assignComputerFingerprint(projectRoot, prev, { taken })` → the generated pack
+    /// (hostname, guest_machine_id, device_id, session_id, sku, linux_kernel,
+    /// timezone, locale, generated_at, reset_at, username?, guest_uid?, guest_gid?).
+    /// `Err` = kin-computer missing / failed / collision (Node throws; the reset stops).
+    fn computer_pack(&self, prev: &JsObject) -> Result<JsObject, StepError>;
+    /// `regenerateMachineIdentity(machine)`: new MAC / SMBIOS / disk serial, sizing kept.
+    fn regenerate_machine(&self, machine: Option<&JsObject>) -> JsObject;
+    /// `projectProfileToVmFingerprint(profile, fingerprint)`.
+    fn project_profile(&self, profile: &JsObject, fingerprint: &JsObject) -> JsObject;
+    /// `deriveSlotMachineProfile(...)` for the rotated 3-OS profile of a traits reset.
+    fn rotate_machine_profile(
+        &self,
+        prev: &JsObject,
+        reseed_nonce: &str,
+        timezone: &JsValue,
+        locale: Option<&JsValue>,
+    ) -> JsObject;
+    /// `crypto.randomBytes(8).toString('hex')`.
+    fn nonce_hex(&self) -> String;
+}
+
+/// `applyGeneratedFingerprint(prev, generated)` (identity/workstation-fingerprint.mjs:88).
+pub fn apply_generated_fingerprint(prev: &JsObject, generated: &JsObject) -> JsObject {
+    let mut next = prev.clone();
+    fn put(next: &mut JsObject, k: &str, v: Option<&JsValue>) {
+        match v {
+            Some(v) => next.set(k, v.clone()),
+            // `undefined`: dropped by JSON.stringify.
+            None => {
+                next.remove(k);
+            }
+        }
+    }
+    for k in [
+        "hostname",
+        "guest_machine_id",
+        "device_id",
+        "session_id",
+        "sku",
+        "linux_kernel",
+        "timezone",
+        "locale",
+    ] {
+        put(&mut next, k, generated.get(k));
+    }
+    next.set("source", "generated");
+    put(&mut next, "generated_at", generated.get("generated_at"));
+    let reset = generated
+        .get("reset_at")
+        .filter(|v| v.truthy())
+        .or_else(|| generated.get("generated_at"));
+    match reset {
+        Some(v) => next.set("reset_at", v.clone()),
+        None => {
+            next.remove("reset_at");
+        }
+    }
+    if let Some(u) = generated.get("username") {
+        if crate::kind::is_valid_slot_username(u) {
+            next.set("username", u.clone());
+        }
+    }
+    for k in ["guest_uid", "guest_gid"] {
+        if let Some(JsValue::Number(n)) = generated.get(k) {
+            if n.fract() == 0.0 && *n > 0.0 {
+                next.set(k, *n);
+            }
+        }
+    }
+    for k in ["official_machine_id", "official_user_id", "identity_source"] {
+        next.remove(k);
+    }
+    next
+}
+
+fn plain(v: Option<&JsValue>) -> Option<&JsObject> {
+    match v {
+        Some(JsValue::Object(o)) => Some(o),
+        _ => None,
+    }
+}
+
+fn num(v: Option<&JsValue>) -> f64 {
+    crate::engine::js_number(v)
+}
+
+fn is_int_value(v: Option<&JsValue>) -> Option<f64> {
+    let n = num(v);
+    (n.is_finite() && n.fract() == 0.0).then_some(n)
+}
+
+fn minutes_of(v: Option<&JsValue>) -> Option<u32> {
+    let s = js_trim(
+        &v.filter(|v| v.truthy())
+            .map(JsValue::to_js_string)
+            .unwrap_or_default(),
+    )
+    .to_string();
+    let b = s.as_bytes();
+    if b.len() != 5 || b[2] != b':' {
+        return None;
+    }
+    let h: u32 = s[0..2].parse().ok()?;
+    let m: u32 = s[3..5].parse().ok()?;
+    (s[0..2].bytes().all(|c| c.is_ascii_digit())
+        && s[3..5].bytes().all(|c| c.is_ascii_digit())
+        && h <= 23
+        && m <= 59)
+        .then_some(h * 60 + m)
+}
+
+/// `activeHoursOf({ policy })` (pool/active-hours.mjs:68).
+pub fn active_hours_of(policy: &JsObject) -> Option<JsObject> {
+    let raw = plain(policy.get("active_hours"))?;
+    let start = minutes_of(raw.get("start"))?;
+    let end = minutes_of(raw.get("end"))?;
+    if start == end {
+        return None;
+    }
+    let mut out = JsObject::new();
+    out.set("start", format!("{:02}:{:02}", start / 60, start % 60));
+    out.set("end", format!("{:02}:{:02}", end / 60, end % 60));
+    let zone = valid_timezone(
+        &raw.get("timezone")
+            .map(JsValue::to_js_string)
+            .unwrap_or_default(),
+    );
+    if !zone.is_empty() {
+        out.set("timezone", zone);
+    }
+    if let Some(JsValue::Array(days)) = raw.get("days") {
+        let mut seen: Vec<f64> = Vec::new();
+        for d in days {
+            let n = num(Some(d));
+            if n.fract() == 0.0 && (0.0..=6.0).contains(&n) && !seen.contains(&n) {
+                seen.push(n);
+            }
+        }
+        if !seen.is_empty() {
+            seen.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            out.set(
+                "days",
+                JsValue::Array(seen.into_iter().map(JsValue::from).collect()),
+            );
+        }
+    }
+    Some(out)
+}
+
+/// `manualScheduleLevelOf(vm)`.
+fn manual_level(policy: &JsObject) -> Option<f64> {
+    let v = policy.get("priority")?;
+    if v.is_null() {
+        return None;
+    }
+    let raw = js_trim(&v.to_js_string()).to_lowercase();
+    if raw.is_empty() || raw == "auto" {
+        return None;
+    }
+    let n = num(Some(v));
+    (n.fract() == 0.0 && (1.0..=10.0).contains(&n)).then_some(n)
+}
+
+/// `pickScheduleFields(prev)` (pool/schedule-state.mjs:309).
+fn pick_schedule_fields(prev: &JsObject) -> JsObject {
+    let mut copy = JsObject::new();
+    for k in [
+        "schedulable",
+        "schedule_manual",
+        "schedule_disabled_reason",
+        "schedule_disabled_detail",
+        "schedule_updated_at",
+    ] {
+        if let Some(v) = prev.get(k) {
+            copy.set(k, v.clone());
+        }
+    }
+    for k in [
+        "schedule_off",
+        "schedule_off_reason",
+        "unschedulable",
+        "schedule_hold",
+    ] {
+        if let Some(v) = prev.get(k).filter(|v| !v.is_null()) {
+            copy.set(k, v.clone());
+        }
+    }
+    migrate_schedule_record(&mut copy);
+    let mut out = JsObject::new();
+    for k in [
+        "schedule_off",
+        "schedule_off_reason",
+        "unschedulable",
+        "schedule_hold",
+    ] {
+        if let Some(v) = copy.get(k).filter(|v| !v.is_null()) {
+            out.set(k, v.clone());
+        }
+    }
+    out
+}
+
+fn kept_claude(prev: &JsObject) -> JsObject {
+    let mut c = plain(prev.get("claude")).cloned().unwrap_or_default();
+    for k in [
+        "access_token",
+        "refresh_token",
+        "accessToken",
+        "refreshToken",
+        "api_key",
+    ] {
+        c.remove(k);
+    }
+    c
+}
+
+fn recreated_machine(prev: &JsObject, keep: bool, ids: &dyn IdentitySource) -> Option<JsObject> {
+    let machine = plain(prev.get("machine"));
+    let kvm = prev
+        .get("runtime")
+        .and_then(|r| r.get("type"))
+        .and_then(JsValue::as_str)
+        == Some("kvm");
+    if keep {
+        if let Some(m) = machine {
+            if !kvm
+                || (m.get("mac").is_some_and(JsValue::truthy)
+                    && m.get("disk_serial").is_some_and(JsValue::truthy))
+            {
+                return Some(m.clone());
+            }
+        }
+    }
+    (machine.is_some() || kvm).then(|| ids.regenerate_machine(machine))
+}
+
+/// `buildRecreatedVmRecord(prev, generated, { mode })` for a Claude slot.
+/// `now_ms` = `Date.now()`; `pack` = `assignComputerFingerprint(...)` (traits only).
+pub fn build_recreated_vm_record(
+    prev: &JsObject,
+    keep: bool,
+    pack_in: Option<&JsObject>,
+    now_ms: i64,
+    ids: &dyn IdentitySource,
+) -> JsObject {
+    let empty = JsObject::new();
+    let policy = plain(prev.get("policy")).unwrap_or(&empty);
+    let prev_fp = plain(prev.get("fingerprint")).cloned().unwrap_or_default();
+    let truthy = |v: Option<&JsValue>| v.filter(|v| v.truthy()).cloned();
+    let pack: JsObject = if keep {
+        let mut p = prev_fp.clone();
+        let tz = valid_timezone(&str_or_empty(prev.get("timezone")));
+        p.set(
+            "timezone",
+            if tz.is_empty() {
+                truthy(prev_fp.get("timezone")).unwrap_or(JsValue::Null)
+            } else {
+                JsValue::from(tz)
+            },
+        );
+        match truthy(prev.get("locale")).or_else(|| prev_fp.get("locale").cloned()) {
+            Some(l) => p.set("locale", l),
+            None => {
+                p.remove("locale");
+            }
+        }
+        p
+    } else {
+        pack_in.cloned().unwrap_or_default()
+    };
+    let now_iso = iso_from_ms(now_ms);
+    let now = if keep {
+        now_iso.clone()
+    } else {
+        truthy(pack.get("reset_at"))
+            .map(|v| v.to_js_string())
+            .unwrap_or_else(|| now_iso.clone())
+    };
+    let max_conc = {
+        let n = num(policy.get("maxConcurrency"));
+        if n.is_finite() {
+            n.clamp(0.0, 128.0)
+        } else {
+            20.0
+        }
+    };
+    let max_rpm = {
+        let n = num(policy.get("maxRpm"));
+        if n.is_finite() {
+            n.clamp(0.0, 1e6)
+        } else {
+            0.0
+        }
+    };
+    let weight = match policy.get("weight") {
+        None | Some(JsValue::Null) => 10.0,
+        Some(JsValue::String(s)) if s.is_empty() => 10.0,
+        v => {
+            let n = num(v);
+            if n.is_finite() {
+                n.clamp(1.0, 100.0)
+            } else {
+                10.0
+            }
+        }
+    };
+    let allowed: Vec<String> = match policy.get("allowed_models") {
+        Some(JsValue::Array(a)) => {
+            let mut out: Vec<String> = Vec::new();
+            for v in a {
+                let s = js_trim(&if v.truthy() {
+                    v.to_js_string()
+                } else {
+                    String::new()
+                })
+                .to_string();
+                if !s.is_empty() && !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    };
+    let prev_tz = valid_timezone(&str_or_empty(prev.get("timezone")));
+    let pack_tz = valid_timezone(&str_or_empty(pack.get("timezone")));
+    let timezone = if !prev_tz.is_empty() {
+        JsValue::from(prev_tz)
+    } else if !pack_tz.is_empty() {
+        JsValue::from(pack_tz)
+    } else {
+        JsValue::Null
+    };
+    let locale: Option<JsValue> =
+        truthy(prev.get("locale")).or_else(|| pack.get("locale").cloned());
+    let prev_gen = is_int_value(prev.get("profile_generation"))
+        .map(|n| n.max(0.0))
+        .unwrap_or(0.0);
+    let next_gen = if keep { prev_gen } else { prev_gen + 1.0 };
+    let prev_epoch = is_int_value(prev.get("slot_epoch"))
+        .map(|n| n.max(0.0))
+        .unwrap_or(0.0);
+    let next_epoch = if keep { prev_epoch } else { prev_epoch + 1.0 };
+    let had_3os = plain(prev.get("machine_profile")).is_some()
+        || prev.get("machine_profile_opt_in") == Some(&JsValue::Bool(true))
+        || prev.get("machine_profile_mode").and_then(JsValue::as_str) == Some("3os");
+    let reseed: Option<String> = if keep {
+        prev.get("profile_reseed_nonce")
+            .and_then(JsValue::as_str)
+            .map(|s| js_trim(s).to_string())
+            .filter(|s| !s.is_empty())
+    } else if had_3os {
+        Some(format!("gen-{next_gen}-{}", ids.nonce_hex()))
+    } else {
+        None
+    };
+    let rotated = (!keep && had_3os).then(|| {
+        ids.rotate_machine_profile(
+            prev,
+            reseed.as_deref().unwrap_or(""),
+            &timezone,
+            locale.as_ref(),
+        )
+    });
+
+    let mut next = JsObject::new();
+    next.set("id", prev.get("id").cloned().unwrap_or(JsValue::Null));
+    if let Some(n) = prev.get("name") {
+        next.set("name", n.clone());
+    }
+    next.set("status", "stopped");
+    next.set(
+        "kernel",
+        truthy(prev.get("kernel")).unwrap_or_else(|| JsValue::from("ubuntu-24.04")),
+    );
+    next.set("timezone", timezone.clone());
+    next.set(
+        "timezone_source",
+        truthy(prev.get("timezone_source")).unwrap_or_else(|| JsValue::from("auto")),
+    );
+    if let Some(l) = &locale {
+        next.set("locale", l.clone());
+    }
+    next.set(
+        "region",
+        truthy(prev.get("region")).unwrap_or(JsValue::Null),
+    );
+    next.set("note", truthy(prev.get("note")).unwrap_or(JsValue::Null));
+    next.set("proxy", truthy(prev.get("proxy")).unwrap_or(JsValue::Null));
+    let mut pol = JsObject::new();
+    pol.set("maxConcurrency", max_conc);
+    pol.set("maxRpm", max_rpm);
+    if policy.get("rpmOverride") == Some(&JsValue::Bool(true)) {
+        pol.set("rpmOverride", true);
+    }
+    pol.set("weight", weight);
+    if policy.get("weightPinned") == Some(&JsValue::Bool(true)) {
+        pol.set("weightPinned", true);
+    }
+    if let Some(p) = manual_level(policy) {
+        pol.set("priority", p);
+    }
+    pol.set("inflight", 0.0);
+    if !allowed.is_empty() {
+        pol.set(
+            "allowed_models",
+            JsValue::Array(allowed.into_iter().map(JsValue::from).collect()),
+        );
+    }
+    if let Some(q @ (JsValue::Object(_) | JsValue::Array(_))) = policy.get("quota") {
+        pol.set("quota", q.clone());
+    }
+    if let Some(ah) = active_hours_of(policy) {
+        pol.set("active_hours", ah);
+    }
+    next.set("policy", pol);
+    next.set(
+        "claude",
+        if keep {
+            kept_claude(prev)
+        } else {
+            JsObject::new()
+        },
+    );
+    if had_3os {
+        next.set("machine_profile_opt_in", true);
+    }
+    if next_gen > 0.0 {
+        next.set("profile_generation", next_gen);
+    }
+    if let Some(r) = &reseed {
+        next.set("profile_reseed_nonce", r.clone());
+    }
+    if next_epoch > 0.0 {
+        next.set("slot_epoch", next_epoch);
+    }
+    if keep {
+        if let Some(mp) = plain(prev.get("machine_profile")) {
+            next.set("machine_profile", mp.clone());
+        }
+    } else if let Some(mp) = &rotated {
+        next.set("machine_profile", mp.clone());
+    }
+    let fingerprint = if !keep {
+        let mut g = pack.clone();
+        g.set("timezone", timezone.clone());
+        match &locale {
+            Some(l) => g.set("locale", l.clone()),
+            None => {
+                g.remove("locale");
+            }
+        }
+        g.set("reset_at", now.clone());
+        let fresh = apply_generated_fingerprint(&JsObject::new(), &g);
+        match &rotated {
+            Some(mp) => ids.project_profile(mp, &fresh),
+            None => fresh,
+        }
+    } else {
+        let mut base = pack.clone();
+        base.set("timezone", timezone.clone());
+        match &locale {
+            Some(l) => base.set("locale", l.clone()),
+            None => {
+                base.remove("locale");
+            }
+        }
+        let mut projected = match plain(prev.get("machine_profile")) {
+            Some(mp) => ids.project_profile(mp, &base),
+            None => base,
+        };
+        if let Some(g) = prev_fp.get("guest_machine_id").filter(|v| v.truthy()) {
+            projected.set("guest_machine_id", g.clone());
+        }
+        projected
+    };
+    next.set("fingerprint", fingerprint);
+    next.set(
+        "stats",
+        if keep {
+            plain(prev.get("stats")).cloned().unwrap_or_default()
+        } else {
+            JsObject::new()
+        },
+    );
+    next.set(
+        "created_at",
+        truthy(prev.get("created_at")).unwrap_or_else(|| JsValue::from(now.clone())),
+    );
+    next.set("updated_at", now.clone());
+    next.set("proxy_cli_enabled", has_bound_exit(prev.get("proxy")));
+    next.set(
+        "seed_policy",
+        default_seed_policy(plain(prev.get("seed_policy").filter(|v| v.truthy()))),
+    );
+    let mut rt = JsObject::new();
+    rt.set(
+        "type",
+        if prev
+            .get("runtime")
+            .and_then(|r| r.get("type"))
+            .and_then(JsValue::as_str)
+            == Some("kvm")
+        {
+            "kvm"
+        } else {
+            "docker"
+        },
+    );
+    if let Some(a) = prev
+        .get("runtime")
+        .and_then(|r| r.get("arch"))
+        .filter(|v| v.truthy())
+    {
+        rt.set("arch", a.clone());
+    }
+    next.set("runtime", rt);
+    if let Some(m) = recreated_machine(prev, keep, ids) {
+        next.set("machine", m);
+    }
+    if let Some(v) = prev.get("proxy_required") {
+        next.set("proxy_required", v.clone());
+    }
+    for k in [
+        "inference_engine",
+        "dataplane",
+        "crag_kernel_version",
+        "persona_preset",
+        "node_id",
+        "owner_user_id",
+        "origin",
+    ] {
+        if let Some(v) = prev.get(k).filter(|v| v.truthy()) {
+            next.set(k, v.clone());
+        }
+    }
+    if keep {
+        if let Some(v) = prev.get("subscription_expires_at").filter(|v| v.truthy()) {
+            next.set("subscription_expires_at", v.clone());
+            if let Some(a) = prev
+                .get("subscription_expires_account")
+                .filter(|v| v.truthy())
+            {
+                next.set("subscription_expires_account", a.clone());
+            }
+        }
+    }
+    let has_kept = prev
+        .get("claude")
+        .and_then(|c| c.get("has_access"))
+        .is_some_and(JsValue::truthy);
+    if keep && has_kept {
+        next.assign(&pick_schedule_fields(prev));
+    } else {
+        let _ = apply_unschedulable(&mut next, "no_credential", None, now_ms);
+    }
+    derive_schedule_fields(&mut next, true);
+    // stampVmKind(next, prev) for a Claude record.
+    next.set("platform", "anthropic");
+    next.set("family", "claude");
+    next.remove("codex");
+    next.remove("codex_kernel");
+    next
+}
+
+/// `defaultSeedPolicy(partial)` (protocol/seed-policy.mjs:153).
+pub fn default_seed_policy(partial: Option<&JsObject>) -> JsObject {
+    let empty = JsObject::new();
+    let p = partial.unwrap_or(&empty);
+    let disabled = p.get("telemetry_disabled") != Some(&JsValue::Bool(false));
+    let mut o = JsObject::new();
+    o.set("telemetry_disabled", disabled);
+    o.set("disable_nonessential_traffic", !disabled);
+    o.set("grove_enabled", false);
+    o.set("do_not_track", disabled);
+    o.set(
+        "reject_client_settings",
+        p.get("reject_client_settings") != Some(&JsValue::Bool(false)),
+    );
+    o.set(
+        "reject_client_metadata_identity",
+        p.get("reject_client_metadata_identity") != Some(&JsValue::Bool(false)),
+    );
+    o.set(
+        "theme",
+        p.get("theme")
+            .filter(|v| v.truthy())
+            .cloned()
+            .unwrap_or_else(|| JsValue::from("dark")),
+    );
+    o.set(
+        "extra_env",
+        match p.get("extra_env") {
+            Some(v @ (JsValue::Object(_) | JsValue::Array(_))) => v.clone(),
+            _ => JsValue::Object(JsObject::new()),
+        },
+    );
+    o.set(
+        "claude_setting",
+        match p.get("claude_setting") {
+            Some(JsValue::String(s)) => {
+                let t = s.replace("\r\n", "\n").replace('\r', "\n");
+                JsValue::from(t.trim_end_matches('\n').to_string())
+            }
+            _ => JsValue::from("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"),
+        },
+    );
+    o.set(
+        "settings_json_override",
+        match p.get("settings_json_override") {
+            Some(v @ (JsValue::Object(_) | JsValue::Array(_))) => v.clone(),
+            _ => JsValue::Null,
+        },
+    );
+    o
+}
+
+/// A recycle-bin failure as the route's error (`slot_trash_failed`, 500). The message says
+/// whether the slot is untouched.
+fn trash_failed(e: &TrashError) -> StepError {
+    StepError::new(500, "slot_trash_failed", &e.to_string())
+}
+
+/// Copy one kept entry, keeping modes and owners (`copyKept`).
+fn copy_kept(src: &Path, dest: &Path) -> std::io::Result<()> {
+    let st = fs::symlink_metadata(src)?;
+    if st.file_type().is_symlink() {
+        std::os::unix::fs::symlink(fs::read_link(src)?, dest)?;
+        let _ = std::os::unix::fs::lchown(dest, Some(st.uid()), Some(st.gid()));
+        return Ok(());
+    }
+    if st.is_dir() {
+        fs::create_dir_all(dest)?;
+        let mut names: Vec<_> = fs::read_dir(src)?
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name())
+            .collect();
+        names.sort();
+        for n in names {
+            copy_kept(&src.join(&n), &dest.join(&n))?;
+        }
+    } else {
+        fs::copy(src, dest)?;
+    }
+    fs::set_permissions(dest, fs::Permissions::from_mode(st.mode() & 0o777))?;
+    let _ = std::os::unix::fs::chown(dest, Some(st.uid()), Some(st.gid()));
+    Ok(())
+}
+
+impl SlotLifecycle {
+    /// `DELETE /vms/:id[?force=1]`.
+    pub(crate) async fn delete_route(
+        &self,
+        id: &str,
+        force: bool,
+        actor: &str,
+    ) -> Result<Done, StepError> {
+        if !is_valid_vm_id(id) {
+            return Err(StepError::new(400, "invalid_vm_id", "invalid vm id"));
+        }
+        let vm = self
+            .read(id)
+            .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
+        if is_codex_vm(&JsValue::Object(vm.clone())) {
+            return Err(StepError::new(
+                409,
+                "codex_unsupported",
+                "Codex/GPT slots are not supported",
+            ));
+        }
+        let active = self.active_vm_id();
+        if active.as_deref() == Some(id) && self.other_slot_exists(id) {
+            return Err(StepError::new(
+                409,
+                "active_vm",
+                "cannot delete active VM, switch active first",
+            ));
+        }
+        if force && vm.get("node_id").is_none_or(|v| !v.truthy()) {
+            return Err(StepError::new(
+                400,
+                "force_delete_local_slot",
+                "本机槽位不能强制删除",
+            ));
+        }
+        // SLOTDEL: the recycle-bin entry first. It proves the slot's files can be renamed into
+        // the bin (same filesystem) before anything irreversible happens; a refusal here leaves
+        // the container, the exit binding, the record and the PG row exactly as they were.
+        let prepared = self
+            .deps
+            .trash
+            .prepare(id, TrashReason::Delete, actor)
+            .map_err(|e| trash_failed(&e))?;
+        let (gone, node_state) = if force {
+            // `forgetNodeSlot`: the cluster manager must confirm the node is unreachable; then
+            // only local relays go, the node's container is never touched, and the slot is
+            // forgotten as if the node had confirmed the teardown (DIFFERENCES.md S6-10).
+            let Some(cluster) = &self.deps.cluster else {
+                self.deps.trash.abandon(prepared);
+                return Err(StepError::new(503, "cluster_unavailable", "集群未初始化"));
+            };
+            let node_id = vm
+                .get("node_id")
+                .map(JsValue::to_js_string)
+                .unwrap_or_default();
+            let state = match cluster.confirm_node_unreachable(&node_id).await {
+                Ok(s) => s,
+                Err(e) => {
+                    self.deps.trash.abandon(prepared);
+                    return Err(e);
+                }
+            };
+            cluster.drop_slot_relays(id);
+            (
+                Destroy {
+                    ok: true,
+                    action: "skipped".into(),
+                    ..Default::default()
+                },
+                Some(state),
+            )
+        } else {
+            let gone = self.deps.runtime.destroy(&vm, true).await;
+            if !gone.ok {
+                self.deps.trash.abandon(prepared);
+                return Err(StepError::new(
+                    gone.http_status.unwrap_or(409),
+                    gone.code.as_deref().unwrap_or("vm_destroy_failed"),
+                    gone.error.as_deref().unwrap_or("VM teardown failed"),
+                ));
+            }
+            (gone, None)
+        };
+        // Record + vms/<id>/ into the bin (24 h), all or nothing. A failure here (after a
+        // confirmed teardown) leaves the slot a stopped slot with its exit, record and PG row;
+        // deleting it again finishes the job.
+        let entry = self
+            .deps
+            .trash
+            .commit(prepared)
+            .map_err(|e| trash_failed(&e))?;
+        self.forget_after_trash(id, &vm, entry, gone, node_state)
+            .await
+    }
+
+    /// Everything after the slot's files are in the recycle bin: exit, trackers, active pointer,
+    /// PG row. `node_state` marks a forced delete of a node slot.
+    async fn forget_after_trash(
+        &self,
+        id: &str,
+        vm: &JsObject,
+        entry: crate::trash::TrashEntry,
+        gone: Destroy,
+        node_state: Option<String>,
+    ) -> Result<Done, StepError> {
+        let vm = vm.clone();
+        let actor = entry.actor.clone();
+        let actor = actor.as_str();
+        let active = self.active_vm_id();
+        // Only this slot leaves its exit row (`unbindVm(id)`); other slots on the same SOCKS5
+        // keep theirs. Done only now that the record is gone: no path re-binds a slot without
+        // a record, so this cannot be undone by a failure further down.
+        self.deps.exit.slot_deleted(id);
+        let provider = Self::provider_of(&vm);
+        if let Some(p) = pending_auto_stop(&vm) {
+            self.auto_close_cancelled(&vm, id, &p, "vm_deleted", actor);
+        }
+        let mut ev = JsObject::new();
+        ev.set("slotId", id);
+        ev.set("provider", provider);
+        ev.set("status", "deleted");
+        ev.set("reason", "vm_deleted");
+        ev.set("actor", actor);
+        self.deps.events.credential_ended(ev);
+        self.deps.scheduler.mark_slot_inactive(id, provider);
+        self.deps.panel.supplier_tag_remove(id);
+        self.deps.panel.test_schedule_remove(id);
+        if active.as_deref() == Some(id) {
+            let _ = fs::remove_file(jspath::join(&[
+                &self.deps.project_root,
+                "vms",
+                "active.json",
+            ]));
+            self.deps.panel.active_cleared();
+        }
+        // Second half of the double delete: the PG mirror row. A failure is
+        // queued by the mirror (persistent) and reported, never ignored.
+        let pg = self.deps.mirror.delete(id).await;
+        let chat = jspath::join(&[&self.deps.project_root, "vms", &format!("{id}-chat.json")]);
+        let _ = fs::remove_file(chat);
+        let mut extra = JsObject::new();
+        extra.set("deleted", id);
+        extra.set("trash_entry", entry.entry.clone());
+        extra.set("trash_expires_at_ms", entry.expires_at_ms as f64);
+        if gone.reclaim_pending {
+            extra.set("reclaim_pending", true);
+        }
+        if let Some(state) = node_state {
+            extra.set("remote_teardown", "skipped");
+            extra.set("node_state", state);
+        }
+        if let Err(e) = pg {
+            extra.set("pg_delete_pending", e);
+        }
+        Ok(Done {
+            vm: None,
+            extra,
+            status: 200,
+        })
+    }
+
+    fn active_vm_id(&self) -> Option<String> {
+        let p = jspath::join(&[&self.deps.project_root, "vms", "active.json"]);
+        let v = crate::jscompat_local::json::parse(&fs::read_to_string(p).ok()?).ok()?;
+        v.get("active_vm")
+            .filter(|v| !v.is_null())
+            .map(JsValue::to_js_string)
+    }
+
+    fn other_slot_exists(&self, id: &str) -> bool {
+        crate::vm_file::list_vm_record_files(&self.deps.store.vms_dir())
+            .iter()
+            .any(|f| f.trim_end_matches(".json") != id)
+    }
+
+    /// `recreateVmFiles(projectRoot, prev, { mode })` with the recycle bin. `prepared` is the
+    /// bin entry [`Self::reset_route`] made before the teardown (`None`: no `vms/<id>/`).
+    async fn recreate_files(
+        &self,
+        prev: &JsObject,
+        keep: bool,
+        prepared: Option<crate::trash::Prepared>,
+    ) -> Result<JsObject, StepError> {
+        let id = str_or_empty(prev.get("id"));
+        let slot_dir = Path::new(&self.deps.project_root).join("vms").join(&id);
+        let entry = match prepared {
+            Some(p) => Some(self.deps.trash.commit(p).map_err(|e| trash_failed(&e))?),
+            None => None,
+        };
+        if keep {
+            if let Some(e) = &entry {
+                let old = Path::new(&self.deps.trash.trash_dir())
+                    .join(&e.entry)
+                    .join(SLOT_SUBDIR);
+                for rel in KEEP_HOME {
+                    let src = old.join(rel);
+                    if fs::symlink_metadata(&src).is_err() {
+                        continue;
+                    }
+                    let dest = slot_dir.join(rel);
+                    if let Some(parent) = dest.parent() {
+                        fs::create_dir_all(parent).map_err(|e| {
+                            StepError::new(500, "reset_copy_failed", &e.to_string())
+                        })?;
+                    }
+                    copy_kept(&src, &dest)
+                        .map_err(|e| StepError::new(500, "reset_copy_failed", &e.to_string()))?;
+                }
+                strip_credential_email(&slot_dir.join("cli-home"));
+            }
+        }
+        let chat = jspath::join(&[&self.deps.project_root, "vms", &format!("{id}-chat.json")]);
+        let _ = fs::remove_file(chat);
+        let pack = if keep {
+            None
+        } else {
+            Some(self.deps.identity.computer_pack(prev)?)
+        };
+        let vm = build_recreated_vm_record(
+            prev,
+            keep,
+            pack.as_ref(),
+            self.now(),
+            self.deps.identity.as_ref(),
+        );
+        if !keep {
+            let account = prev
+                .get("claude")
+                .and_then(|c| c.get("account_uuid"))
+                .or_else(|| prev.get("account_uuid"))
+                .filter(|v| v.truthy())
+                .map(JsValue::to_js_string);
+            self.deps.scheduler.reset_session_state(
+                &id,
+                account.as_deref(),
+                vm.get("slot_epoch").and_then(JsValue::as_f64),
+            );
+        }
+        self.write(&id, &vm).await?;
+        let mid_path = slot_dir.join("machine-id");
+        let physical = if keep {
+            prev.get("fingerprint")
+                .and_then(|f| f.get("guest_machine_id"))
+                .filter(|v| v.truthy())
+                .or_else(|| {
+                    vm.get("fingerprint")
+                        .and_then(|f| f.get("guest_machine_id"))
+                })
+        } else {
+            vm.get("fingerprint")
+                .and_then(|f| f.get("guest_machine_id"))
+        }
+        .filter(|v| v.truthy())
+        .map(JsValue::to_js_string);
+        if let Some(mid) = physical {
+            if !keep || !mid_path.exists() {
+                crate::protocols::write_guest_machine_id(&mid_path.to_string_lossy(), &mid)
+                    .map_err(|e| StepError::new(500, "machine_id_write_failed", &e.to_string()))?;
+            }
+        }
+        self.deps.runtime.seed_fresh_home(&vm).await?;
+        Ok(vm)
+    }
+
+    /// `POST /vms/:id/reset { mode }` (exclusive job).
+    pub(crate) async fn reset_route(
+        &self,
+        id: &str,
+        mode: super::ResetMode,
+        actor: &str,
+    ) -> Result<Done, StepError> {
+        let prev = self
+            .read(id)
+            .ok_or_else(|| StepError::new(404, "vm_not_found", "vm not found"))?;
+        if is_codex_vm(&JsValue::Object(prev.clone())) {
+            return Err(StepError::new(
+                409,
+                "codex_unsupported",
+                "Codex/GPT slots are not supported",
+            ));
+        }
+        let keep = mode == super::ResetMode::Keep;
+        let prev_account = prev
+            .get("claude")
+            .and_then(|c| c.get("account_uuid"))
+            .or_else(|| prev.get("account_uuid"))
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string);
+        // SLOTDEL: the bin entry for the old tree before the teardown, so a bin that cannot take
+        // it (other filesystem) refuses the reset while the slot is still running.
+        let slot_dir = Path::new(&self.deps.project_root).join("vms").join(id);
+        let prepared = if slot_dir.exists() {
+            Some(
+                self.deps
+                    .trash
+                    .prepare(id, TrashReason::Reset, actor)
+                    .map_err(|e| trash_failed(&e))?,
+            )
+        } else {
+            None
+        };
+        let gone = self.deps.runtime.destroy(&prev, !keep).await;
+        if !gone.ok {
+            if let Some(p) = prepared {
+                self.deps.trash.abandon(p);
+            }
+            return Err(StepError::new(
+                500,
+                gone.code.as_deref().unwrap_or("vm_destroy_failed"),
+                gone.error.as_deref().unwrap_or("destroy failed"),
+            ));
+        }
+        let mut vm = self.recreate_files(&prev, keep, prepared).await?;
+        if !keep {
+            if let Some(p) = pending_auto_stop(&prev) {
+                self.auto_close_cancelled(&prev, id, &p, "vm_reset", actor);
+            }
+            let mut ev = JsObject::new();
+            ev.set("slotId", id);
+            ev.set("provider", Self::provider_of(&prev));
+            ev.set("status", "unloaded");
+            ev.set("reason", "vm_reset");
+            ev.set("actor", actor);
+            self.deps.events.credential_ended(ev);
+            self.deps.scheduler.delete_sticky("claude_vm", id);
+            self.deps.scheduler.reset_session_state(
+                id,
+                prev_account.as_deref(),
+                vm.get("slot_epoch").and_then(JsValue::as_f64),
+            );
+        }
+        self.deps.credentials.invalidate_live_cache();
+        let owner = vm
+            .get("owner_user_id")
+            .filter(|v| v.truthy())
+            .map(JsValue::to_js_string);
+        let mut extra = JsObject::new();
+        extra.set("destroyed", gone.action.clone());
+        extra.set("mode", if keep { "keep" } else { "traits" });
+        if let Err(e) = self
+            .deps
+            .exit
+            .boot(id, BootKind::ResetRebuild, owner.as_deref())
+        {
+            let mut err = super::power::exit_error(e);
+            if err.code == "proxy_required" {
+                // The reset route's own wording (panel-routes.mjs:7678), not powerOnSlot's.
+                err.message = "No healthy SOCKS5 is available for this VM".into();
+            }
+            self.note_reset_failure(id, &gone.action);
+            vm = self
+                .patch(id, |r| {
+                    r.set("status", "stopped");
+                    Patch::Mutated
+                })
+                .await
+                .unwrap_or(vm);
+            // The exit controller already marked `proxy_required` for an unusable bound exit.
+            if !vm
+                .get("unschedulable")
+                .is_some_and(|u| str_or_empty(u.get("reason")) == "proxy_required")
+            {
+                self.mark_unschedulable(id, "proxy_required", None).await;
+            }
+            let _ = vm;
+            return Err(err);
+        }
+        let vm = self.read(id).unwrap_or(vm);
+        let boot = self
+            .deps
+            .runtime
+            .start_ready(
+                &vm,
+                StartOpts {
+                    recreate: true,
+                    bind_subscription: false,
+                    by: "reset",
+                    pinned_image_id: None,
+                    allow_missing_credential: false,
+                    use_installed_crag: false,
+                },
+            )
+            .await;
+        if !boot.ok {
+            self.patch(id, |r| {
+                r.set("status", "stopped");
+                Patch::Mutated
+            })
+            .await;
+            let msg: String = boot
+                .error
+                .clone()
+                .unwrap_or_else(|| "runtime start failed".into())
+                .chars()
+                .take(240)
+                .collect();
+            let mut d = JsObject::new();
+            d.set("message", msg);
+            self.mark_unschedulable(id, "runtime_start_failed", Some(JsValue::Object(d)))
+                .await;
+            if gone.action != "absent" {
+                self.note_reset_failure(id, &gone.action);
+                return Err(StepError::new(
+                    500,
+                    boot.code.as_deref().unwrap_or("runtime_start_failed"),
+                    boot.error.as_deref().unwrap_or("runtime start failed"),
+                ));
+            }
+            extra.set("recreated", true);
+            return Ok(Done {
+                vm: self.read(id),
+                extra,
+                status: 200,
+            });
+        }
+        self.patch(id, |r| {
+            r.set("status", "running");
+            Patch::Mutated
+        })
+        .await;
+        if !keep {
+            self.mark_unschedulable(id, "no_credential", None).await;
+        }
+        extra.set("recreated", true);
+        Ok(Done {
+            vm: self.read(id),
+            extra,
+            status: 200,
+        })
+    }
+}
+
+/// `stripWorkerCredentialEmail(cli-home)` (oauth-credentials.mjs:464): drop
+/// email keys from a kept `credentials.json` (top level, `claudeAiOauth`,
+/// `anthropicApiKey`) without rewriting a clean file; the mode is restored.
+fn strip_credential_email(home: &Path) {
+    let file = home.join(".claude").join("credentials.json");
+    let Ok(st) = fs::symlink_metadata(&file) else {
+        return;
+    };
+    if !st.is_file() {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(&file) else {
+        return;
+    };
+    let Ok(JsValue::Object(mut doc)) = crate::jscompat_local::json::parse(&text) else {
+        return;
+    };
+    let strip = |o: &mut JsObject| -> bool {
+        let mut c = false;
+        for k in ["email", "emailAddress", "email_address"] {
+            c |= o.remove(k).is_some();
+        }
+        c
+    };
+    let mut changed = strip(&mut doc);
+    for nested in ["claudeAiOauth", "anthropicApiKey"] {
+        if let Some(JsValue::Object(o)) = doc.get(nested).cloned() {
+            let mut o = o;
+            if strip(&mut o) {
+                doc.set(nested, o);
+                changed = true;
+            }
+        }
+    }
+    if !changed {
+        return;
+    }
+    let prev_mode = st.mode() & 0o777;
+    let body = format!(
+        "{}\n",
+        crate::jscompat_local::json::stringify_pretty(&JsValue::Object(doc))
+    );
+    let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+    if crate::vm_file::write_atomic_text(&file.to_string_lossy(), &body, Some(0o600)).is_ok() {
+        let _ = std::os::unix::fs::chown(&file, Some(st.uid()), Some(st.gid()));
+        let mode = if prev_mode == 0 { 0o444 } else { prev_mode };
+        let _ = fs::set_permissions(&file, fs::Permissions::from_mode(mode));
+    }
+}
+
+/// Unused-key guard for `normalize_owner_id` / `vm_email` (re-exported for patch/create).
+pub fn owner_and_email(vm: &JsObject) -> (JsValue, JsValue) {
+    (normalize_owner_id(vm.get("owner_user_id")), vm_email(vm))
+}

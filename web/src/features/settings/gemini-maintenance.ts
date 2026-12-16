@@ -18,7 +18,7 @@ export const geminiCheckLabels: Record<string, string> = {
   host_bundle: '宿主维护组件版本',
   signed_payload: 'CRAGGemini 签名载荷',
   agy_patch: 'Antigravity CLI 资格补丁',
-  agy_version: 'Antigravity CLI 最低版本',
+  agy_version: 'Antigravity CLI 版本',
   pinned_egress: '固定出口代理（kin-egress）',
   runtime_tools: '运行工具依赖',
   ipv4_forwarding: 'IPv4 转发',
@@ -45,11 +45,14 @@ export const geminiPhaseLabels: Record<string, string> = {
   diagnosing: '诊断宿主',
   fetching: '下载签名载荷',
   preparing_runtime: '准备运行文件',
+  draining: '排空在途请求（宽限等待）',
+  interrupting: '超时强制中断在途任务',
   restoring: '恢复未完成的维护',
   downloading: '下载签名载荷',
   verifying: '验证载荷',
   applying: '应用变更',
   starting: '启动 Gemini 服务',
+  verifying_health: '验证宿主服务健康',
   installing: '安装运行环境',
   restarting: '重启 Gemini 服务',
   completed: '执行完成',
@@ -95,6 +98,11 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     'Gemini 运行服务（vm2api-gemini.service）当前未运行',
   gemini_maintenance_service_start_failed:
     'Gemini 服务启动失败，已自动恢复原版本',
+  gemini_maintenance_service_health_failed:
+    'Gemini 服务重启后健康探针未通过，已自动原子回滚到上一版本',
+  gemini_maintenance_rollback_failed:
+    'Gemini 服务启动失败且自动回滚未能恢复，请登录宿主机排查服务日志',
+  gemini_maintenance_draining: 'Gemini 宿主服务正在维护排空并重启，请稍后重试',
   gemini_maintenance_incomplete:
     '检测到上次未完成的维护事务，请执行「修复安装」或「恢复推理环境」',
   gemini_host_bundle_outdated:
@@ -109,6 +117,10 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
     '固定出口（kin-egress）文件缺失或校验不通过',
   gemini_maintenance_egress_pin_mismatch:
     '宿主 kin-egress 摘要与发行清单不一致，请先更新控制面与宿主维护服务',
+  gemini_maintenance_agy_missing:
+    '缺少 Antigravity CLI（agy）或不可执行，请执行「修复安装」',
+  gemini_maintenance_agy_unsupported:
+    '当前 Antigravity CLI（agy）不是已验证的版本，请在宿主机运行 prepare-gemini，将自动换为已验证版本',
   gemini_maintenance_agy_patch_missing:
     '检测到 Antigravity CLI（agy）尚未应用资格补丁，请执行「修复安装」或在宿主机运行 prepare-gemini 自动补丁',
   gemini_maintenance_agy_patch_unknown:
@@ -144,7 +156,7 @@ const MAINTENANCE_ERROR_LABELS: Record<string, string> = {
   gemini_maintenance_repair_release_unknown:
     '无法识别当前已安装载荷对应的发行版本',
   gemini_maintenance_fetch_failed:
-    '下载 CRAGGemini 签名载荷失败，请检查宿主机网络与 GitHub 连通性后重试',
+    '下载 CRAGGemini 签名载荷失败，请检查宿主机网络、分发服务连通性与维护组件完整性后重试',
   gemini_maintenance_payload_invalid:
     'CRAGGemini 签名载荷校验失败，原版本未改动',
   gemini_maintenance_payload_incomplete: 'CRAGGemini 签名载荷文件不完整',
@@ -245,7 +257,7 @@ export function classifyMaintenanceSubmitError(
       title: `任务未提交：${reason}`,
       detail:
         code === 'gemini_maintenance_busy'
-          ? '宿主当前有进行中的任务，请等待授权、终端、推理或维护任务结束后再重试。'
+          ? '宿主当前有进行中的任务，请等待授权、终端、推理或维护任务结束后重试；如需立即切换，可在确认框中开启「强制更新（5–10s 排空后中断在途请求并无损恢复）」。'
           : '服务端已明确拒绝本次维护请求，不会启动后台任务。',
       code,
     }
@@ -347,11 +359,21 @@ export const maintenanceActionLabels = {
 type MaintenanceAction = keyof typeof maintenanceActionLabels
 
 export type MaintenanceRequest =
-  | { action: 'update_cli' | 'update_native'; release_id: string }
-  | { action: 'install'; release_id?: string }
   | {
-      action: 'diagnose' | 'repair' | 'recover' | 'rollback'
+      action: 'update_cli' | 'update_native'
+      release_id: string
+      force?: boolean
+    }
+  | { action: 'install'; release_id?: string; force?: boolean }
+  | {
+      action: 'repair' | 'recover' | 'rollback'
       release_id?: never
+      force?: boolean
+    }
+  | {
+      action: 'diagnose'
+      release_id?: never
+      force?: never
     }
 
 export type MaintenanceRelease = {
@@ -453,10 +475,14 @@ export const maintenanceQueryOptions = queryOptions({
 export async function startMaintenance({
   action,
   release_id,
+  force,
 }: MaintenanceRequest) {
+  const payload: Record<string, unknown> = { action }
+  if (release_id) payload.release_id = release_id
+  if (force === true) payload.force = true
   const snapshot = await api<MaintenanceSnapshot>(`${ROOT}/jobs`, {
     method: 'POST',
-    body: JSON.stringify(release_id ? { action, release_id } : { action }),
+    body: JSON.stringify(payload),
   })
   if (
     snapshot?.available !== true ||

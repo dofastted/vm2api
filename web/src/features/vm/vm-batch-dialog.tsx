@@ -338,7 +338,7 @@ export function VmBatchDialog({
                 ) : (
                   <p className='text-destructive'>
                     删除槽位不可恢复：容器、家目录、凭证与代理绑定将一并清除；Gemini
-                    环境会释放已绑定的 CRAGGemini 席位。
+                    环境会释放已绑定的 CRAGGemini 授权名额。
                   </p>
                 )}
 

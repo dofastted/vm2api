@@ -1,9 +1,16 @@
 import type { Vm } from '@/types/panel-vm'
 import { describe, expect, it } from 'vitest'
+import {
+  isTrustedActionUrl,
+  verdictPrimaryView,
+  vmHasHealthEvidence,
+  vmScopePills,
+} from './health-verdict'
 import { tierVisual } from './tier-visual'
 import {
   accountStatus,
   accountUsable,
+  availabilityStateOf,
   claudeTier,
   openaiPlanLabel,
   credentialStatus,
@@ -16,6 +23,7 @@ import {
   poolStatus,
   proxyHostLabel,
   proxyNamedLabel,
+  restrictionBadgeText,
   restrictionCopy,
   scheduleStateLabel,
   vmRequestingCount,
@@ -645,7 +653,7 @@ describe('fleetGroup two-state model keeps 受限 inside 可用 and collapses �
     expect(restrictionCopy(anthropicRestricted)).toBe('429 限流')
     expect(fleetGroup(openaiSeatsFull)).toBe('available')
     expect(isRestrictedSchedule(openaiSeatsFull)).toBe(true)
-    expect(restrictionCopy(openaiSeatsFull)).toBe('席位已满')
+    expect(restrictionCopy(openaiSeatsFull)).toBe('窗口已满')
     expect(isRestrictedSchedule(recovered)).toBe(false)
     expect(fleetGroup(unavailable)).toBe('unavailable')
     expect(isRestrictedSchedule(unavailable)).toBe(false)
@@ -826,7 +834,10 @@ describe('near-gate and seats-full are not restrictions', () => {
       seats_used: 4,
       seats_max: 4,
     })
-    expect(poolStatus(full)).toMatchObject({ key: 'seats', text: '席位满' })
+    expect(poolStatus(full)).toMatchObject({
+      key: 'seats',
+      text: '会话占位已满',
+    })
     expect(fleetGroup(full)).toBe('available')
     expect(isRestrictedSchedule(full)).toBe(true)
     expect(poolStatus({ ...full, seats_used: 3 }).key).toBe('pool')
@@ -844,10 +855,13 @@ describe('near-gate and seats-full are not restrictions', () => {
 })
 
 describe('GPT plan label follows OpenAI plan_type', () => {
-  it('maps plan_type like codex-proxy-rs', () => {
+  it('distinguishes individual Pro tiers without relabeling business seats', () => {
     expect(openaiPlanLabel('team')).toBe('Business')
     expect(openaiPlanLabel('plus')).toBe('Plus')
-    expect(openaiPlanLabel('prolite')).toBe('Pro')
+    expect(openaiPlanLabel('prolite')).toBe('Pro 100')
+    expect(openaiPlanLabel(' Pro ')).toBe('Pro 200')
+    expect(openaiPlanLabel('promax')).toBe('Pro 500')
+    expect(openaiPlanLabel('self_serve_business_prolite')).toBe('Business')
     expect(openaiPlanLabel(null)).toBe('GPT')
     expect(openaiPlanLabel('future_plan')).toBe('future_plan')
   })
@@ -857,11 +871,12 @@ describe('GPT plan label follows OpenAI plan_type', () => {
         platform: 'openai',
         family: 'codex',
         codex_kernel: true,
-        plan_type: 'team',
+        plan_type: 'prolite',
+        chatgpt_plan_type: 'pro',
       })
     )
     expect(tone.key).toBe('codex')
-    expect(tone.label).toBe('Business')
+    expect(tone.label).toBe('Pro 100')
   })
 })
 
@@ -1018,14 +1033,14 @@ describe('two-state schedule projection (backend resolveSlotState)', () => {
     const vm = liveVm({
       schedule_state: 'restricted',
       restriction_reason: 'seats_full',
-      restriction_text: '席位满',
+      restriction_text: '会话占位已满',
       restriction_scope: 'new_session',
       seats_used: 4,
       seats_max: 4,
     })
     expect(poolStatus(vm)).toMatchObject({
       key: 'seats',
-      text: '席位满',
+      text: '会话占位已满',
       cls: 'caution',
     })
     expect(fleetGroup(vm)).toBe('available')
@@ -1184,5 +1199,200 @@ describe('vmRunning', () => {
     expect(vmRunning({ id: 'vm-active', active: true, has_token: false })).toBe(
       true
     )
+  })
+})
+
+describe('credential-health unified verdict projection', () => {
+  it('enforces Claude fable group exhaustion as available+restricted with scoped pill', () => {
+    const now = Date.now()
+    const until = now + 3_600_000
+    const vm = liveVm({
+      id: 'vm-claude-fable',
+      health_mode: 'enforce',
+      health_verdict: {
+        credential: { kind: 'valid' },
+        capacity: [
+          {
+            kind: 'quota_exhausted',
+            scope: { kind: 'quota_group', id: 'fable' },
+            until_ms: until,
+          },
+        ],
+        path: { kind: 'ok' },
+        schedulability: {
+          kind: 'restricted',
+          scopes: [{ kind: 'quota_group', id: 'fable' }],
+        },
+        findings: [
+          {
+            axis: 'capacity',
+            code: 'quota_exhausted',
+            severity: 'temporary',
+            scope: { kind: 'quota_group', id: 'fable' },
+            since: now - 1_000,
+            http_status: 429,
+            message: 'Fable weekly limit reached',
+          },
+        ],
+      },
+    })
+    expect(availabilityStateOf(vm)).toBe('available')
+    expect(scheduleStateLabel(vm)).toBe('可用')
+    expect(isRestrictedSchedule(vm)).toBe(true)
+    expect(restrictionBadgeText(vm)).toContain('Fable 额度耗尽')
+    expect(poolStatus(vm).cls).toBe('warn')
+    const pills = vmScopePills(vm, now)
+    expect(pills).toHaveLength(1)
+    expect(pills[0].label).toContain('Fable')
+    expect(vmHasHealthEvidence(vm, now)).toBe(true)
+  })
+
+  it('enforces Codex suspected_ban with 2/3 strikes as unavailable', () => {
+    const now = Date.now()
+    const vm = liveVm({
+      id: 'vm-codex-strike',
+      health_mode: 'enforce',
+      health_verdict: {
+        credential: {
+          kind: 'suspected_ban',
+          until_ms: now + 600_000,
+          confirm_deadline_ms: now + 10_800_000,
+        },
+        capacity: [],
+        path: { kind: 'ok' },
+        schedulability: { kind: 'blocked' },
+        findings: [
+          {
+            axis: 'credential',
+            code: 'ban_suspected',
+            severity: 'temporary',
+            scope: { kind: 'account' },
+            since: now - 5_000,
+            http_status: 403,
+            strikes: { count: 2, threshold: 3, window_ms: 10_800_000 },
+          },
+        ],
+      },
+    })
+    expect(availabilityStateOf(vm)).toBe('unavailable')
+    expect(isRestrictedSchedule(vm)).toBe(false)
+    expect(accountStatus(vm).text).toBe('疑似封禁 (2/3)')
+    expect(poolStatus(vm).cls).toBe('bad')
+  })
+
+  it('enforces Gemini verify_account over legacy geminiAccountStatus and validates action URLs', () => {
+    const now = Date.now()
+    const vm = liveVm({
+      id: 'gem-1',
+      health_mode: 'enforce',
+      gemini: {
+        id: 'gem-1',
+        proxy_id: 'p1',
+        name: 'Gemini 1',
+        status: 'ready',
+        auth_state: 'authorized',
+        auth_method: 'oauth',
+        kernel_version: null,
+        created_at: null,
+        updated_at: null,
+        models: [],
+        runtime_ready: true,
+        billing_ready: true,
+        account: {
+          state: 'ok',
+          checked_at: null,
+          email: 'g@example.com',
+          project_id: 'proj',
+          region: 'US',
+          plan: 'Pro',
+          expires_at: null,
+          quotas: [],
+          credits: [],
+        },
+      },
+      health_verdict: {
+        credential: { kind: 'needs_user_action', action: 'verify_account' },
+        capacity: [],
+        path: { kind: 'ok' },
+        schedulability: { kind: 'blocked' },
+        findings: [
+          {
+            axis: 'credential',
+            code: 'verify_account',
+            severity: 'action_required',
+            scope: { kind: 'account' },
+            since: now - 2_000,
+            http_status: 403,
+            action_url: 'https://accounts.google.com/signin/continue?sarp=1',
+          },
+        ],
+      },
+    })
+    expect(availabilityStateOf(vm)).toBe('unavailable')
+    expect(accountStatus(vm)).toMatchObject({
+      cls: 'bad',
+      text: '需验证账号',
+    })
+    expect(poolStatus(vm).text).toBe('需验证账号')
+    expect(
+      isTrustedActionUrl('https://accounts.google.com/signin/continue?sarp=1')
+    ).toBe(true)
+    expect(isTrustedActionUrl('https://evil.example.com/phish')).toBe(false)
+    expect(isTrustedActionUrl('javascript:alert(1)')).toBe(false)
+  })
+
+  it('preserves legacy projection when health_mode is shadow or off', () => {
+    const blockedVerdict = liveVm({
+      health_mode: 'shadow',
+      health_verdict: {
+        credential: { kind: 'banned' },
+        capacity: [],
+        path: { kind: 'ok' },
+        schedulability: { kind: 'blocked' },
+        findings: [
+          {
+            axis: 'credential',
+            code: 'account_banned',
+            severity: 'terminal',
+            scope: { kind: 'account' },
+            since: Date.now(),
+          },
+        ],
+      },
+    })
+    expect(availabilityStateOf(blockedVerdict)).toBe('available')
+    expect(poolStatus(blockedVerdict).key).toBe('pool')
+
+    const offVm = { ...blockedVerdict, health_mode: 'off' as const }
+    expect(availabilityStateOf(offVm)).toBe('available')
+    expect(
+      verdictPrimaryView(blockedVerdict.health_verdict!).availability
+    ).toBe('unavailable')
+  })
+
+  it('keeps manual off and tokenless slots unavailable even when enforced verdict is valid', () => {
+    const validVerdict = {
+      credential: { kind: 'valid' as const },
+      capacity: [],
+      path: { kind: 'ok' as const },
+      schedulability: { kind: 'eligible' as const },
+      findings: [],
+    }
+    const offVm = liveVm({
+      health_mode: 'enforce',
+      schedule_state: 'off',
+      schedulable: false,
+      health_verdict: validVerdict,
+    })
+    expect(availabilityStateOf(offVm)).toBe('unavailable')
+    expect(poolStatus(offVm).key).toBe('off')
+
+    const noTokenVm = liveVm({
+      health_mode: 'enforce',
+      has_token: false,
+      health_verdict: validVerdict,
+    })
+    expect(availabilityStateOf(noTokenVm)).toBe('unavailable')
+    expect(poolStatus(noTokenVm).key).toBe('none')
   })
 })

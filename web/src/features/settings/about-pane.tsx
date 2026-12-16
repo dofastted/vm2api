@@ -20,6 +20,9 @@ async function copyText(text: string) {
   await navigator.clipboard.writeText(text)
 }
 
+// How long a failing version poll still counts as "the control plane is restarting" during an in-panel upgrade.
+const UPGRADE_RESTART_GRACE_MS = 5 * 60 * 1000
+
 export function AboutPane() {
   const qc = useQueryClient()
   const [upgradeTarget, setUpgradeTarget] = useState<string | null>(null)
@@ -34,9 +37,18 @@ export function AboutPane() {
   const changelog = useQuery(changelogQueryOptions())
   const [confirmOpen, setConfirmOpen] = useState(false)
   const data = version.data
-  const checkFailed =
-    version.isError || !!data?.source_error || data?.check_status === 'failed'
   const updateRunning = !!upgradeTarget || data?.upgrade?.state === 'running'
+  // A 502 / dropped connection while the control plane restarts is expected, but only for a while: `upgradeTarget`
+  // is cleared only when the backend answers again, so a control plane that never comes back would otherwise be
+  // shown as "restarting" forever. `dataUpdatedAt` stays at the last successful poll for the whole error streak.
+  const restartingDuringUpgrade =
+    updateRunning &&
+    version.isError &&
+    Date.now() - version.dataUpdatedAt < UPGRADE_RESTART_GRACE_MS
+  const checkFailed =
+    (version.isError && !restartingDuringUpgrade) ||
+    !!data?.source_error ||
+    data?.check_status === 'failed'
 
   useEffect(() => {
     if (!upgradeTarget) return
@@ -140,7 +152,7 @@ export function AboutPane() {
           </Button>
         </CardHeader>
         <CardContent className='space-y-3'>
-          {version.isError ? (
+          {version.isError && !restartingDuringUpgrade ? (
             <Alert variant='destructive'>
               <AlertTitle>检查失败</AlertTitle>
               <AlertDescription>
@@ -179,12 +191,35 @@ export function AboutPane() {
               <AlertTitle>
                 正在更新到 {upgradeTarget || data?.upgrade?.target}
               </AlertTitle>
-              <AlertDescription>等待后端重启和版本验证。</AlertDescription>
+              <AlertDescription>
+                {restartingDuringUpgrade
+                  ? '控制面正在重启（期间出现 502 或连接中断属正常现象），正在自动重连并等待版本验证，请勿关闭页面。'
+                  : '等待后端重启和版本验证。重启期间面板短暂断开或出现 502 属正常现象，请勿关闭页面或重复发起。'}
+              </AlertDescription>
             </Alert>
           ) : data?.upgrade?.state === 'failed' ? (
             <Alert variant='destructive'>
-              <AlertTitle>更新失败</AlertTitle>
-              <AlertDescription>{data.upgrade.log_command}</AlertDescription>
+              <AlertTitle>
+                更新失败
+                {data.upgrade.target ? `（${data.upgrade.target}）` : ''}
+              </AlertTitle>
+              <AlertDescription className='space-y-1.5'>
+                <p>
+                  常见原因：新版本刚发布时 GHCR
+                  镜像尚在构建（请等待几分钟后重试），或该版本变更了{' '}
+                  <code className='font-mono text-xs'>docker-compose.yml</code>{' '}
+                  服务拓扑（镜像安装的面板升级不会更新 Compose
+                  文件，请改用下方宿主机一键命令）。
+                </p>
+                {data.upgrade.log_command ? (
+                  <p>
+                    排查日志：
+                    <code className='font-mono text-xs'>
+                      {data.upgrade.log_command}
+                    </code>
+                  </p>
+                ) : null}
+              </AlertDescription>
             </Alert>
           ) : null}
           {data?.pg_migration_required ? (
@@ -281,6 +316,12 @@ export function AboutPane() {
               从面板发起
             </Button>
           </div>
+          <p className='text-xs text-muted-foreground'>
+            提示：镜像安装下「从面板发起」仅替换控制面镜像，不更新{' '}
+            <code className='font-mono'>docker-compose.yml</code>
+            ，重启期间短暂 502
+            属正常现象。若刚发版镜像尚未就绪或跨版本新增了依赖服务，请在宿主机执行上方一键命令。
+          </p>
         </CardContent>
       </Card>
 
@@ -316,7 +357,7 @@ export function AboutPane() {
         open={confirmOpen}
         onOpenChange={setConfirmOpen}
         title={`升级到 ${data?.latest_tag || ''}？`}
-        desc='会更新并重启控制面，面板短暂不可用。完成后自动刷新。保留槽位、配置和数据。'
+        desc='会更新并重启控制面，期间面板会短暂断开或出现 502（属正常现象），完成后自动刷新。镜像安装仅替换控制面镜像、不更新 docker-compose.yml；保留槽位、配置和数据。'
         confirmText='开始升级'
         cancelBtnText='取消'
         destructive

@@ -44,6 +44,7 @@ const SORT_LABEL: Record<ProxySortKey, string> = {
   seats: '已绑数',
   geo: '出口地区',
   host: '地址',
+  label: '名称',
 }
 
 const SEAT_FILTERS: { key: ProxyFilter; label: string }[] = [
@@ -59,7 +60,7 @@ const COLUMNS: { label: string; sort?: ProxySortKey }[] = [
   { label: '状态', sort: 'status' },
   { label: '延迟', sort: 'latency' },
   { label: 'Anthropic' },
-  { label: '席位', sort: 'seats' },
+  { label: '槽位绑定', sort: 'seats' },
   { label: '已绑槽位' },
   { label: '操作' },
 ]
@@ -120,7 +121,7 @@ export function ProxyList({
   batchBar?: ReactNode
   selection?: ProxyBatchSelection
   /**
-   * Gemini 表：每条代理的 Gemini 席位与绑在上面的 Gemini 环境。不给就不显示
+   * Gemini 表：每条代理的 Gemini 环境名额与绑在上面的 Gemini 环境。不给就不显示
    * （非管理员、旧后端没有 `bind_limit_gemini`、或 Gemini 宿主不可用）。
    */
   gemini?: {
@@ -190,7 +191,7 @@ export function ProxyList({
 
         <div
           role='group'
-          aria-label='按席位筛选'
+          aria-label='按槽位绑定筛选'
           className='flex items-center gap-0.5 rounded-lg bg-muted/60 p-0.5'
         >
           {SEAT_FILTERS.map((f) => {
@@ -233,8 +234,8 @@ export function ProxyList({
 
         {toolbarAction}
 
-        {/* 宽屏用表头排序；表头隐藏时才需要这组下拉。 */}
-        <div className='ms-auto flex items-center gap-1 @3xl/plist:hidden'>
+        {/* 名称和地址共用节点列，宽屏也需要完整的排序菜单。 */}
+        <div className='ms-auto flex items-center gap-1'>
           <Select
             value={sortKey}
             onValueChange={(v) => onSortKey(v as ProxySortKey)}

@@ -19,6 +19,7 @@ import { GEMINI_MAINTENANCE_SECTION_ID } from '@/lib/gemini-recovery'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -26,6 +27,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Switch } from '@/components/ui/switch'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { geminiInventoryOptions } from '@/features/import/gemini-environments'
 import {
@@ -62,6 +64,8 @@ type ConfirmAction = {
   description: string
   confirmText: string
   targetLabel?: string
+  allowForce?: boolean
+  force?: boolean
 }
 
 export type CragGeminiKernelRowProps = {
@@ -131,7 +135,12 @@ export function CragGeminiKernelRow({
     },
     onError: (error: Error) => {
       const code = isApiError(error) ? error.code : undefined
-      toast.error(geminiMaintenanceErrorMessage(code || error.message))
+      const baseMsg = geminiMaintenanceErrorMessage(code || error.message)
+      toast.error(
+        code === 'gemini_maintenance_busy'
+          ? `${baseMsg} 如需立即切换，可在确认框开启「强制更新（5–10s 排空后中断在途请求并无损恢复）」。`
+          : baseMsg
+      )
       void qc.invalidateQueries?.({ queryKey: statusKey })
     },
   })
@@ -309,7 +318,7 @@ export function CragGeminiKernelRow({
       !downloadAllowed
     )
       return
-    setConfirm(action)
+    setConfirm({ ...action, force: false })
   }
 
   function requestInstall() {
@@ -365,7 +374,7 @@ export function CragGeminiKernelRow({
             ? `将 CRAGGemini 一键更新到最新版本 ${target.version} 并重启服务？`
             : `将 CRAGGemini 更新到 ${target.version} 并重启服务？`,
       description:
-        '宿主机将完整验签并原子切换 CRAGGemini 载荷，随后重启 vm2api-gemini.service，同时保留上一版以供回滚。不会重启控制面或影响 Claude / Codex 槽位；若宿主仍有进行中的授权、终端或推理任务会拒绝变更。',
+        '宿主机将完整验签并原子切换 CRAGGemini 载荷，随后重启 vm2api-gemini.service，同时保留上一版以供回滚。不会重启控制面或影响 Claude / Codex 槽位；默认在宿主仍有进行中的授权、终端或推理任务时拒绝变更。',
       confirmText:
         mode === 'pin'
           ? '升级并重启'
@@ -373,6 +382,7 @@ export function CragGeminiKernelRow({
             ? '更新到最新并重启'
             : '更新并重启',
       targetLabel: `CRAGGemini ${target.version}（${target.tag}）`,
+      allowForce: true,
     })
   }
 
@@ -383,15 +393,21 @@ export function CragGeminiKernelRow({
       request: { action: 'rollback' },
       title: `回滚 CRAGGemini 到上一版本${target ? ` ${target}` : ''}？`,
       description:
-        '将恢复上一版已验证的 CRAGGemini 载荷及激活配置并重启 vm2api-gemini.service。若宿主仍有进行中的授权、终端或推理任务会拒绝变更。',
+        '将恢复上一版已验证的 CRAGGemini 载荷及激活配置并重启 vm2api-gemini.service。默认在宿主仍有进行中的授权、终端或推理任务时拒绝变更。',
       confirmText: '确认回滚',
       targetLabel: target ? `CRAGGemini ${target}` : '上一已备份版本',
+      allowForce: true,
     })
   }
 
   function executeConfirm() {
     if (!confirm || !canEdit || busy) return
-    const req = confirm.request
+    const req: MaintenanceRequest =
+      confirm.allowForce &&
+      confirm.force === true &&
+      confirm.request.action !== 'diagnose'
+        ? { ...confirm.request, force: true }
+        : confirm.request
     setConfirm(null)
     submit.mutate(req)
   }
@@ -536,7 +552,7 @@ export function CragGeminiKernelRow({
               <span>
                 宿主订阅：
                 {sub.active
-                  ? `已绑 ${sub.used_slots ?? 0} / ${sub.slot_limit === 'unlimited' ? '不限' : sub.slot_limit} 席位`
+                  ? `已绑 ${sub.used_slots ?? 0} / ${sub.slot_limit === 'unlimited' ? '不限' : sub.slot_limit} 授权名额`
                   : '未激活'}
               </span>
             ) : null}
@@ -608,6 +624,7 @@ export function CragGeminiKernelRow({
                     description:
                       '宿主机维护服务将复制当前 agy、验证并应用 4 字节资格补丁、原子切换目录并重启 vm2api-gemini.service，同时保留上一版以供回滚。',
                     confirmText: '应用补丁并重启',
+                    allowForce: true,
                   })
                 }
               >
@@ -693,7 +710,9 @@ export function CragGeminiKernelRow({
                   ? `正在${maintenanceActionLabels[job.action]}：${geminiPhaseLabels[job.phase] ?? job.phase}`
                   : jobStatus === 'completed'
                     ? `${maintenanceActionLabels[job.action]}已完成`
-                    : geminiMaintenanceErrorMessage(job.error_code)}
+                    : job.error_code === 'gemini_maintenance_busy'
+                      ? `${geminiMaintenanceErrorMessage(job.error_code)} 若需立即切换，可重新点击更新/回滚并在确认框开启「强制更新（5–10s 排空后中断在途请求并无损恢复）」。`
+                      : geminiMaintenanceErrorMessage(job.error_code)}
               </span>
             </div>
             {!running ? (
@@ -888,6 +907,34 @@ export function CragGeminiKernelRow({
                 <p className='mt-2 font-medium wrap-anywhere'>
                   目标版本：{confirm.targetLabel}
                 </p>
+              ) : null}
+              {confirm.allowForce ? (
+                <div className='mt-3 rounded-lg border bg-muted/40 p-3'>
+                  <div className='flex items-start justify-between gap-3'>
+                    <div className='space-y-1'>
+                      <Label
+                        htmlFor='craggemini-force-update'
+                        className='text-sm font-medium text-foreground'
+                      >
+                        强制更新（5–10s 排空后中断在途请求并无损恢复）
+                      </Label>
+                      <p className='text-xs text-muted-foreground'>
+                        先在后台零中断完成下载、验签与暂存；切换前排空 5–10
+                        秒，超时强制中断剩余在途请求并重启服务。未输出首字节的请求将在维护窗内自动等待重试，重启探活失败将自动原子回滚。
+                      </p>
+                    </div>
+                    <Switch
+                      id='craggemini-force-update'
+                      checked={confirm.force === true}
+                      onCheckedChange={(checked) =>
+                        setConfirm((prev) =>
+                          prev ? { ...prev, force: checked } : prev
+                        )
+                      }
+                      aria-label='强制更新（5–10s 排空后中断在途请求并无损恢复）'
+                    />
+                  </div>
+                </div>
               ) : null}
             </>
           }

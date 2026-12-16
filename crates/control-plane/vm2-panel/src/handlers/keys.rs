@@ -1,0 +1,2180 @@
+//! 密钥: managed API keys (`/api/panel/api-keys*`).
+//!
+//! Ports `src/lib/admin/panel-routes.mjs:3639-4194` (list with SWR/ETag, stats, create, patch,
+//! reveal, rotate, reset-quota, delete), `src/lib/admin/api-keys.mjs` (`maskApiKey`, `plainApiKey`,
+//! `publicKeyView`, `_buildCreateRecord`, `createAsync`, `_applyUpdatePatch`, `revealAsync`,
+//! `rotateAsync`, `removeAsync`), `panel-tenant.mjs:70-99` (`panelOwnsKey`,
+//! `denyIfUserMissesKeyAsync`), `scheduler-pools-routes.mjs:1091` (`enrichApiKeyViewsWithPools`),
+//! `cache-client.mjs:44-64` (`stableStringify`, `computeEtag`).
+//!
+//! Supports `oauth`, `api`, and `all` key categories and `api_endpoint_id` bindings backed by
+//! `vm2_store.api_endpoints()` (aligned 1:1 with `src/lib/admin/panel-routes.mjs`). Hashing
+//! (HMAC-SHA256 with the Node secret chain) and masking equal Node's.
+
+use super::RequestMeta;
+use super::jsval::{is_nullish, js_len, search_param, to_number};
+use super::keyscope::{self as ks, KeyError, PoolBinding, Scope, get, has_own, normalize_owner_id};
+use crate::auth::AuthContext;
+use crate::body::read_json_body;
+use crate::jscompat_local::{js_string, js_trim, truthy};
+use crate::response::json;
+use crate::routes::spec::Method;
+use crate::services::{NoData, PanelData};
+use crate::state::PanelState;
+use axum::Extension;
+use axum::body::Body;
+use axum::extract::{Path, State};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{MethodRouter, delete, get as get_route, patch, post};
+use hmac::{Hmac, Mac};
+use http::{HeaderValue, StatusCode, header};
+use parking_lot::Mutex;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap};
+use vm2_store::repos::api_keys::ApiKeyRecord;
+
+pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
+    vec![
+        (Method::Get, "/api/panel/api-keys", get_route(list_keys)),
+        (Method::Post, "/api/panel/api-keys", post(create_key)),
+        (Method::Patch, "/api/panel/api-keys/:id", patch(update_key)),
+        (
+            Method::Delete,
+            "/api/panel/api-keys/:id",
+            delete(delete_key),
+        ),
+        (
+            Method::Get,
+            "/api/panel/api-keys/:id/stats",
+            get_route(key_stats),
+        ),
+        (
+            Method::Get,
+            "/api/panel/api-endpoints",
+            get_route(list_api_endpoints),
+        ),
+        (
+            Method::Post,
+            "/api/panel/api-keys/:id/reveal",
+            post(reveal_key),
+        ),
+        (
+            Method::Post,
+            "/api/panel/api-keys/:id/rotate",
+            post(rotate_key),
+        ),
+        (
+            Method::Post,
+            "/api/panel/api-keys/:id/reset-quota",
+            post(reset_quota),
+        ),
+    ]
+}
+
+const KEY_PREFIX: &str = "sk-vm-";
+const HASH_MARKER: &str = "hmac:";
+const API_KEY_BODY_MAX: usize = 32 * 1024;
+
+// ------------------------------------------------------------------------------- crypto
+
+/// `ApiKeyStore.hashSecret` (api-keys.mjs:224).
+pub fn hash_secret(env: &crate::config::Env) -> String {
+    for k in [
+        "VM2API_API_KEY_HASH_SECRET",
+        "KIN_API_KEY_HASH_SECRET",
+        "VM2API_DB_SECRET",
+        "KIN_DB_SECRET",
+        "VM2API_API_KEY",
+        "KIN_API_KEY",
+    ] {
+        if let Some(v) = env.get(k).filter(|v| !v.is_empty()) {
+            return v.to_owned();
+        }
+    }
+    "kin-development-api-key-hash-secret".to_owned()
+}
+
+/// `ApiKeyStore._hash(token)`.
+pub fn hash_key(secret: &str, token: &str) -> String {
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(secret.as_bytes())
+        .unwrap_or_else(|_| unreachable!("HMAC accepts keys of any length"));
+    mac.update(token.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// `generateApiKey()`.
+fn generate_api_key() -> String {
+    format!(
+        "{KEY_PREFIX}{}",
+        hex::encode(crate::jscompat_local::random_bytes::<32>())
+    )
+}
+
+/// JS `s.slice(0, n)` / `s.slice(-n)` on UTF-16 units.
+fn slice_start(s: &str, n: usize) -> String {
+    crate::jscompat_local::js_slice_utf16(s, n).to_owned()
+}
+fn slice_end(s: &str, n: usize) -> String {
+    let units: Vec<u16> = s.encode_utf16().collect();
+    let start = units.len().saturating_sub(n);
+    String::from_utf16_lossy(&units[start..])
+}
+
+/// `maskApiKey(key)`.
+pub fn mask_api_key(key: &str) -> String {
+    if js_len(key) <= 12 {
+        return format!("{}…", slice_start(key, 4));
+    }
+    format!("{}…{}", slice_start(key, 8), slice_end(key, 4))
+}
+
+// ------------------------------------------------------------------------------- records
+
+/// The row as a JS object (`{ ...row }`; the pool's type parser turns INT8 into numbers,
+/// pg-pool.mjs:22).
+fn rec_json(r: &ApiKeyRecord) -> Value {
+    serde_json::to_value(r).unwrap_or(Value::Null)
+}
+
+fn rec_from_json(v: &Value) -> Option<ApiKeyRecord> {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        for (k, val) in o.iter_mut() {
+            if let Value::String(s) = val {
+                if matches!(
+                    k.as_str(),
+                    "quota_requests"
+                        | "quota_requests_used"
+                        | "requests"
+                        | "tokens_in"
+                        | "tokens_out"
+                        | "cache_read_tokens"
+                        | "cache_creation_tokens"
+                        | "group_id"
+                ) {
+                    if let Ok(n) = s.parse::<i64>() {
+                        *val = json!(n);
+                    }
+                }
+            }
+        }
+        // Keep only the columns of the record type.
+        o.retain(|k, _| ApiKeyRecord::COLUMNS.contains(&k.as_str()));
+    }
+    serde_json::from_value(v).ok()
+}
+
+/// JS `x ?? fallback` on a record field.
+fn or_default(rec: &Value, k: &str, fallback: Value) -> Value {
+    match get(rec, k) {
+        None | Some(Value::Null) => fallback,
+        Some(v) => v.clone(),
+    }
+}
+
+/// JS `x || 0`.
+fn or_zero(rec: &Value, k: &str) -> Value {
+    let v = get(rec, k);
+    if truthy(v) {
+        v.cloned().unwrap_or(json!(0))
+    } else {
+        json!(0)
+    }
+}
+
+/// `plainApiKey(rec)`.
+fn plain_api_key(rec: &Value, data: &PanelData) -> Option<String> {
+    if let Some(p) = get(rec, "_plain_key").filter(|v| truthy(Some(v))) {
+        return Some(js_string(Some(p)));
+    }
+    let secret = get(rec, "key_secret");
+    if truthy(secret) {
+        return match data
+            .store
+            .secret()
+            .maybe_decrypt(secret.and_then(Value::as_str))
+        {
+            Ok(Some(p)) if !p.is_empty() => Some(p),
+            Ok(_) => key_column_plain(rec),
+            Err(_) => None,
+        };
+    }
+    key_column_plain(rec)
+}
+
+fn key_column_plain(rec: &Value) -> Option<String> {
+    let k = get(rec, "key");
+    if truthy(k) && !js_string(k).starts_with(HASH_MARKER) {
+        Some(js_string(k))
+    } else {
+        None
+    }
+}
+
+/// `publicKeyView(rec, { reveal })` (without `inflight`, which is `undefined` = absent).
+fn public_key_view(rec: &Value, reveal: bool, data: &PanelData) -> Map<String, Value> {
+    let key_col = get(rec, "key");
+    let has_inline_plain = truthy(get(rec, "_plain_key"))
+        || (truthy(key_col) && !js_string(key_col).starts_with(HASH_MARKER));
+    let prefix = get(rec, "key_prefix");
+    let suffix = get(rec, "key_suffix");
+    let mut plain: Option<String> = None;
+    let masked;
+    let revealable;
+    if reveal || has_inline_plain || !truthy(prefix) || !truthy(suffix) {
+        plain = plain_api_key(rec, data);
+        masked = match &plain {
+            Some(p) => mask_api_key(p),
+            None => format!(
+                "{}…{}",
+                if truthy(prefix) {
+                    js_string(prefix)
+                } else {
+                    KEY_PREFIX.to_owned()
+                },
+                if truthy(suffix) {
+                    js_string(suffix)
+                } else {
+                    "hidden".to_owned()
+                }
+            ),
+        };
+        revealable = plain.is_some();
+    } else {
+        revealable = truthy(get(rec, "key_secret"));
+        masked = if revealable {
+            format!(
+                "{}…{}",
+                slice_start(&js_string(prefix), 8),
+                js_string(suffix)
+            )
+        } else {
+            format!("{}…{}", js_string(prefix), js_string(suffix))
+        };
+    }
+    let category = match get(rec, "category").and_then(Value::as_str) {
+        Some("api") => "api",
+        Some("all") => "all",
+        _ => "oauth",
+    };
+    let policy = ks::key_tier_policy_from_record(Some(rec));
+    let mut o = Map::new();
+    o.insert("id".into(), or_default(rec, "id", Value::Null));
+    o.insert("name".into(), or_default(rec, "name", Value::Null));
+    o.insert(
+        "key".into(),
+        json!(match (&plain, reveal) {
+            (Some(p), true) => p.clone(),
+            _ => masked,
+        }),
+    );
+    o.insert("revealable".into(), json!(revealable));
+    o.insert(
+        "key_prefix".into(),
+        if truthy(prefix) {
+            prefix.cloned().unwrap_or(Value::Null)
+        } else {
+            json!(slice_start(plain.as_deref().unwrap_or(KEY_PREFIX), 10))
+        },
+    );
+    o.insert("status".into(), or_default(rec, "status", Value::Null));
+    o.insert("user_id".into(), or_default(rec, "user_id", Value::Null));
+    o.insert("group_id".into(), or_default(rec, "group_id", Value::Null));
+    o.insert(
+        "max_concurrency".into(),
+        or_default(rec, "max_concurrency", Value::Null),
+    );
+    o.insert(
+        "quota_requests".into(),
+        or_default(rec, "quota_requests", Value::Null),
+    );
+    o.insert(
+        "quota_used".into(),
+        or_default(rec, "quota_requests_used", json!(0)),
+    );
+    o.insert("quota_usd".into(), or_default(rec, "quota", json!(0)));
+    o.insert(
+        "quota_usd_used".into(),
+        or_default(rec, "quota_used", json!(0)),
+    );
+    for k in [
+        "rate_limit_5h",
+        "rate_limit_1d",
+        "rate_limit_7d",
+        "usage_5h",
+        "usage_1d",
+        "usage_7d",
+    ] {
+        o.insert(k.into(), or_default(rec, k, json!(0)));
+    }
+    o.insert("rpm".into(), or_default(rec, "rpm", Value::Null));
+    for k in ["expires_at", "created_at", "updated_at", "last_used_at"] {
+        o.insert(k.into(), or_default(rec, k, Value::Null));
+    }
+    for k in ["requests", "tokens_in", "tokens_out"] {
+        o.insert(k.into(), or_zero(rec, k));
+    }
+    o.insert("category".into(), json!(category));
+    o.insert(
+        "api_endpoint_id".into(),
+        if category == "api" || category == "all" {
+            or_default(rec, "api_endpoint_id", Value::Null)
+        } else {
+            Value::Null
+        },
+    );
+    o.insert("permission_tier".into(), json!(policy.permission_tier));
+    o.insert("owner_id".into(), json!(policy.owner_id));
+    o.insert("allowed_endpoints".into(), json!(policy.allowed_endpoints));
+    o.insert(
+        "allowed_gemini_envs".into(),
+        json!(policy.allowed_gemini_envs),
+    );
+    for (k, v) in ks::key_scope_from_record(Some(rec)) {
+        o.insert(k, v);
+    }
+    o.insert(
+        "allowed_models".into(),
+        json!(ks::parse_key_allowed_models(get(rec, "allowed_models"))),
+    );
+    o.insert(
+        "device_id_trust".into(),
+        json!(normalize_device_id_trust_view(get(rec, "device_id_trust"))),
+    );
+    o
+}
+
+fn normalize_device_id_trust_view(v: Option<&Value>) -> &'static str {
+    match v.and_then(Value::as_str).map(|s| s.trim()) {
+        Some(s) if s.eq_ignore_ascii_case("untrusted") => "untrusted",
+        _ => "trusted",
+    }
+}
+
+fn parse_device_id_trust_input(v: Option<&Value>) -> Result<&'static str, KeyError> {
+    match v {
+        None | Some(Value::Null) => Ok("trusted"),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("trusted") {
+                Ok("trusted")
+            } else if t.eq_ignore_ascii_case("untrusted") {
+                Ok("untrusted")
+            } else {
+                Err(KeyError::new(
+                    "invalid_device_id_trust",
+                    "device_id_trust 只能是 trusted 或 untrusted",
+                ))
+            }
+        }
+        Some(_) => Err(KeyError::new(
+            "invalid_device_id_trust",
+            "device_id_trust 只能是 trusted 或 untrusted",
+        )),
+    }
+}
+
+/// `enrichApiKeyViewsWithPools(db, keys, rawById)`.
+async fn enrich_with_pools(
+    data: &PanelData,
+    items: Vec<Map<String, Value>>,
+    raw_by_id: &HashMap<String, Value>,
+) -> Vec<Map<String, Value>> {
+    if items.is_empty() {
+        return items;
+    }
+    let repo = data.store.scheduler_pools();
+    let (Ok(pools), Ok(bindings)) = (repo.list().await, repo.list_all_bindings().await) else {
+        return items;
+    };
+    let pool_name: HashMap<String, String> = pools.into_iter().map(|p| (p.id, p.name)).collect();
+    items
+        .into_iter()
+        .map(|mut item| {
+            let id = js_string(item.get("id"));
+            let raw = raw_by_id.get(&id);
+            let mine: Vec<_> = bindings.iter().filter(|b| b.api_key_id == id).collect();
+            let mut allowed: Vec<String> = mine.iter().map(|b| b.pool_id.clone()).collect();
+            let from_binding = mine
+                .iter()
+                .find(|b| b.is_default)
+                .map(|b| b.pool_id.clone());
+            let raw_default = raw
+                .and_then(|r| get(r, "default_pool_id"))
+                .filter(|v| truthy(Some(v)))
+                .map(|v| js_string(Some(v)));
+            let item_pool = item
+                .get("vm_pool_id")
+                .filter(|v| truthy(Some(v)))
+                .map(|v| js_string(Some(v)));
+            let default_pool_id = raw_default
+                .or(from_binding)
+                .or(item_pool)
+                .or_else(|| allowed.first().cloned());
+            if let Some(d) = &default_pool_id {
+                if !allowed.contains(d) {
+                    allowed.insert(0, d.clone());
+                }
+            }
+            let strict = raw.and_then(|r| get(r, "pool_binding_mode"))
+                == Some(&json!("strict_pool"))
+                || item.get("pool_binding_mode") == Some(&json!("strict_pool"));
+            let item_pool_name = item.get("vm_pool_name").cloned().filter(|v| !v.is_null());
+            let default_pool_name = match &default_pool_id {
+                Some(d) => pool_name
+                    .get(d)
+                    .map(|n| json!(n))
+                    .or(item_pool_name.clone())
+                    .unwrap_or(Value::Null),
+                None => Value::Null,
+            };
+            item.insert(
+                "pool_binding_mode".into(),
+                json!(if strict {
+                    "strict_pool"
+                } else {
+                    "legacy_scope"
+                }),
+            );
+            item.insert("default_pool_id".into(), json!(default_pool_id));
+            item.insert("default_pool_name".into(), default_pool_name.clone());
+            item.insert("allowed_pool_ids".into(), json!(allowed));
+            let vm_pool = match item.get("vm_pool_id") {
+                None | Some(Value::Null) => json!(default_pool_id),
+                Some(v) => v.clone(),
+            };
+            item.insert("vm_pool_id".into(), vm_pool);
+            let vm_pool_name = match item_pool_name {
+                None => default_pool_name,
+                Some(v) => v,
+            };
+            item.insert("vm_pool_name".into(), vm_pool_name);
+            item
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------------------- helpers
+
+fn data_of(state: &PanelState) -> Result<&PanelData, NoData> {
+    state.data.as_ref().ok_or(NoData)
+}
+
+fn not_found() -> Response {
+    json(
+        StatusCode::NOT_FOUND,
+        &json!({ "ok": false, "error": { "message": "api key not found" } }),
+    )
+}
+
+/// `{ ok:false, error:{ code, message } }` with the code first (role gates).
+fn forbidden(code: &str, message: &str) -> Response {
+    json(
+        StatusCode::FORBIDDEN,
+        &json!({ "ok": false, "error": { "code": code, "message": message } }),
+    )
+}
+
+fn is_master_req(auth: &AuthContext) -> bool {
+    auth.is_master_kind()
+}
+
+fn is_delegated(auth: &AuthContext) -> bool {
+    matches!(auth.kind, crate::auth::AuthKind::Integration)
+}
+
+/// `panelOwnsKey(req, rec)`.
+fn panel_owns_key(auth: &AuthContext, rec: &Value) -> bool {
+    if is_delegated(auth) {
+        return true;
+    }
+    let owner = normalize_owner_id(get(rec, "user_id"));
+    if matches!(auth.kind, crate::auth::AuthKind::Master) {
+        return owner.is_none();
+    }
+    let user = auth
+        .user_id
+        .as_deref()
+        .map(js_trim)
+        .filter(|s| !s.is_empty());
+    user.is_some() && owner.as_deref() == user
+}
+
+async fn load(data: &PanelData, id: &str) -> Result<Option<Value>, Box<Response>> {
+    data.store
+        .api_keys()
+        .get_by_id(id)
+        .await
+        .map(|r| r.as_ref().map(rec_json))
+        .map_err(|_| Box::new(crate::response::internal_error()))
+}
+
+/// `denyIfUserMissesKeyAsync`: the owned record, or the 404 response.
+async fn owned(data: &PanelData, auth: &AuthContext, id: &str) -> Result<Value, Box<Response>> {
+    match load(data, id).await? {
+        Some(rec) if panel_owns_key(auth, &rec) => Ok(rec),
+        _ => Err(Box::new(not_found())),
+    }
+}
+
+/// `vmPoolHttpStatus(code)`.
+fn vm_pool_http_status(code: Option<&str>) -> StatusCode {
+    match code {
+        Some("vm_pool_not_found") => StatusCode::NOT_FOUND,
+        Some("gemini_inventory_unavailable") => StatusCode::SERVICE_UNAVAILABLE,
+        Some(
+            "vm_pool_in_use"
+            | "vm_in_other_pool"
+            | "vm_pool_name_taken"
+            | "scheduler_pool_name_taken"
+            | "scheduler_pool_slug_taken"
+            | "scheduler_pool_in_use"
+            | "key_exists",
+        ) => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_REQUEST,
+    }
+}
+
+fn key_failure(e: KeyError, default_code: Option<&str>) -> Response {
+    let status = match e.status {
+        Some(s) => StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_REQUEST),
+        None => vm_pool_http_status(e.code.as_deref()),
+    };
+    let mut err = Map::new();
+    err.insert("message".into(), json!(e.message));
+    match (e.code, default_code) {
+        (Some(c), _) => {
+            err.insert("code".into(), json!(c));
+        }
+        (None, Some(d)) => {
+            err.insert("code".into(), json!(d));
+        }
+        // `{ code: e.code }` with `undefined` is dropped by JSON.stringify.
+        (None, None) => {}
+    }
+    json(status, &json!({ "ok": false, "error": Value::Object(err) }))
+}
+
+fn store_err(e: vm2_store::StoreError) -> KeyError {
+    match e {
+        vm2_store::StoreError::Rejected { code, message } => KeyError::new(code, message),
+        other => {
+            let code = other.sqlstate().map(str::to_owned);
+            KeyError {
+                code,
+                message: other.to_string(),
+                status: None,
+            }
+        }
+    }
+}
+
+/// `isMixedOrApiCategory(value)` / `isApiCategory(value)`.
+fn category_text(v: Option<&Value>) -> String {
+    if truthy(v) {
+        js_trim(&js_string(v)).to_lowercase()
+    } else {
+        String::new()
+    }
+}
+
+/// `validateKeyEndpoint(value, allowsEndpoint, previous)` (panel-routes.mjs:1725-1738).
+async fn validate_key_endpoint(
+    data: &PanelData,
+    value: Option<&Value>,
+    allows_endpoint: bool,
+    previous: Option<&str>,
+) -> Result<Option<String>, KeyError> {
+    if is_nullish(value) {
+        return Ok(None);
+    }
+    let id = match value {
+        Some(Value::String(s)) => js_trim(s).to_owned(),
+        _ => String::new(),
+    };
+    if id.is_empty() || !allows_endpoint {
+        return Err(KeyError::new(
+            "invalid_api_endpoint_id",
+            "请选择有效的 API 渠道",
+        ));
+    }
+    if previous != Some(id.as_str()) {
+        let ep = data
+            .store
+            .api_endpoints()
+            .get_hydrated(&id)
+            .await
+            .map_err(store_err)?;
+        if ep.is_none_or(|e| e.disabled) {
+            return Err(KeyError::new(
+                "api_endpoint_unavailable",
+                "所选 API 渠道不存在或已停用",
+            ));
+        }
+    }
+    Ok(Some(id))
+}
+
+async fn api_endpoints_raw(data: &PanelData) -> Result<Vec<Value>, KeyError> {
+    let rows = data
+        .store
+        .api_endpoints()
+        .list_hydrated()
+        .await
+        .map_err(store_err)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|ep| serde_json::to_value(ep).ok())
+        .collect())
+}
+
+/// `clampInt(n, min, max, fallback)`.
+fn clamp_int(v: Option<&Value>, min: f64, max: f64, fallback: Value) -> Value {
+    let n = to_number(v);
+    if !n.is_finite() {
+        return fallback;
+    }
+    num(n.floor().clamp(min, max))
+}
+
+/// A JS number as JSON.
+fn num(n: f64) -> Value {
+    if n.fract() == 0.0 && n.abs() < 9.0e15 {
+        json!(n as i64)
+    } else {
+        json!(n)
+    }
+}
+
+/// `Math.max(0, Number(v) || 0)`.
+fn non_neg(v: Option<&Value>) -> Value {
+    let n = to_number(v);
+    let n = if n.is_nan() || n == 0.0 { 0.0 } else { n };
+    num(n.max(0.0))
+}
+
+/// `new Date(v).toISOString()` for a body value; `Err` = `RangeError: Invalid time value`.
+fn to_iso(v: &Value) -> Result<String, KeyError> {
+    let invalid = || KeyError::plain("Invalid time value");
+    let ms = match v {
+        Value::Number(n) => n
+            .as_f64()
+            .filter(|f| f.is_finite())
+            .map(|f| f.trunc() as i64),
+        Value::String(s) => vm2_store::jscompat_local::parse_date_ms(s.trim()),
+        Value::Bool(b) => Some(i64::from(*b)),
+        Value::Null => Some(0),
+        _ => None,
+    }
+    .ok_or_else(invalid)?;
+    vm2_store::jscompat_local::try_iso_from_ms(ms).ok_or_else(invalid)
+}
+
+fn json_text(v: &[String]) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "[]".into())
+}
+
+/// `normalizePanelApiKeyInput(body, req)`.
+fn normalize_panel_api_key_input(body: &Value, auth: &AuthContext, admin: bool) -> Value {
+    let mut n = body.as_object().cloned().unwrap_or_default();
+    let user_id = if is_master_req(auth) {
+        Value::Null
+    } else {
+        json!(normalize_owner_id(
+            auth.user_id.as_ref().map(|s| json!(s)).as_ref()
+        ))
+    };
+    n.insert("user_id".into(), user_id);
+    if !admin {
+        for k in [
+            "group_id",
+            "vm_pool_id",
+            "api_endpoint_id",
+            "permission_tier",
+            "owner_id",
+            "allowed_endpoints",
+            "allowed_gemini_envs",
+        ] {
+            n.remove(k);
+        }
+    }
+    let has_req = has_own(body, "quota_requests");
+    let has_legacy = has_own(body, "quota");
+    let has_usd = has_own(body, "quota_usd");
+    n.remove("quota");
+    n.remove("quota_usd");
+    if has_req || has_legacy {
+        let v = if has_req {
+            get(body, "quota_requests")
+        } else {
+            get(body, "quota")
+        };
+        n.insert("quota_requests".into(), v.cloned().unwrap_or(Value::Null));
+    }
+    if has_usd {
+        n.insert(
+            "quota".into(),
+            get(body, "quota_usd").cloned().unwrap_or(Value::Null),
+        );
+    }
+    Value::Object(n)
+}
+
+/// Slots a key may be scoped to (`keyScopeVms(req)` / `filterVmsForPanel`).
+fn key_scope_vms(vms: &[Value], role: &str, user_id: Option<&str>) -> Vec<Value> {
+    if role == "admin" || role == "super" {
+        return vms.to_vec();
+    }
+    let Some(owner) = user_id.map(js_trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+    vms.iter()
+        .filter(|vm| normalize_owner_id(get(vm, "owner_user_id")).as_deref() == Some(owner))
+        .cloned()
+        .collect()
+}
+
+async fn pool_exists_maps(data: &PanelData) -> Result<(Vec<String>, Vec<String>), KeyError> {
+    let sched: Vec<String> = data
+        .store
+        .scheduler_pools()
+        .list()
+        .await
+        .map_err(store_err)?
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    let legacy: Vec<String> = data
+        .store
+        .vm_pools()
+        .list()
+        .await
+        .map_err(store_err)?
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    Ok((sched, legacy))
+}
+
+// ------------------------------------------------------------------------------- ETag / SWR
+
+/// `stableStringify(value)` (cache-client.mjs:44).
+pub fn stable_stringify(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Array(items) => format!(
+            "[{}]",
+            items
+                .iter()
+                .map(stable_stringify)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+        Value::Object(o) => {
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort_by(|a, b| super::jsval::utf16_cmp(a, b));
+            let parts: Vec<String> = keys
+                .into_iter()
+                .map(|k| {
+                    format!(
+                        "{}:{}",
+                        vm2_store::jscompat_local::json_stringify(&json!(k)),
+                        stable_stringify(&o[k])
+                    )
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        }
+        other => vm2_store::jscompat_local::json_stringify(other),
+    }
+}
+
+/// `computeEtag(value)`.
+pub fn compute_etag(v: &Value) -> String {
+    let digest = Sha256::digest(stable_stringify(v).as_bytes());
+    format!("\"{}\"", &hex::encode(digest)[..32])
+}
+
+/// `matchesEtag(ifNoneMatch, etag)`.
+fn matches_etag(inm: &str, etag: &str) -> bool {
+    let raw = inm.trim();
+    if raw == "*" {
+        return true;
+    }
+    let norm = |s: &str| {
+        let t = s.trim();
+        t.strip_prefix("W/")
+            .or_else(|| t.strip_prefix("w/"))
+            .unwrap_or(t)
+            .to_owned()
+    };
+    let target = norm(etag);
+    raw.split(',').any(|c| norm(c) == target)
+}
+
+/// One SWR entry of the dashboard cache (`getOrSetSWRWithMeta('panel', params, ...)`).
+#[derive(Clone)]
+struct SwrEntry {
+    value: Value,
+    etag: String,
+    ts: i64,
+}
+
+/// Process-local `dash:panel:` SWR cache for the key list (fresh 5 s, hard 15 s), dropped on any
+/// successful panel write that invalidates the `panel` namespace (every key mutation does).
+#[derive(Default)]
+pub struct KeyListCache {
+    entries: Mutex<HashMap<String, SwrEntry>>,
+}
+
+impl KeyListCache {
+    pub fn clear(&self) {
+        self.entries.lock().clear();
+    }
+}
+
+fn send_cached(meta: &RequestMeta, value: &Value, etag: &str, status: &str) -> Response {
+    let inm = meta.headers.get("if-none-match").unwrap_or("");
+    let mut res = if !inm.is_empty() && matches_etag(inm, etag) {
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = StatusCode::NOT_MODIFIED;
+        r
+    } else {
+        json(StatusCode::OK, value)
+    };
+    let h = res.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(etag) {
+        h.insert(header::ETAG, v);
+    }
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-cache"),
+    );
+    if let Ok(v) = HeaderValue::from_str(status) {
+        h.insert("x-snapshot-cache", v);
+    }
+    res
+}
+
+// ------------------------------------------------------------------------------- handlers
+
+/// `GET /api/panel/api-endpoints` (panel-routes.mjs:4196) as Node answers it with no endpoint
+/// (FIX1, P9b-01): API direct is gone (plan §6.1), so the endpoint store is always empty, but the
+/// console's pool member tab, key page and Anthropic page read this list on load and a 404 popped
+/// a "panel route not found" toast. `presets` is Node's constant `API_ENDPOINT_PRESETS`
+/// (pool/api-presets.mjs:5); the `owner_user_id` filter of an empty list is empty. Every other
+/// `/api/panel/api-endpoints*` route stays unregistered (404).
+async fn list_api_endpoints() -> Response {
+    json(
+        StatusCode::OK,
+        &json!({
+            "ok": true,
+            "items": [],
+            "presets": [
+                { "kind": "claude", "label": "Claude 官方", "base_url": "https://api.anthropic.com", "protocol": "anthropic" },
+                { "kind": "openai", "label": "OpenAI 官方", "base_url": "https://api.openai.com", "protocol": "openai" },
+                { "kind": "gemini", "label": "Gemini 官方", "base_url": "https://generativelanguage.googleapis.com", "protocol": "gemini" },
+                { "kind": "custom", "label": "自定义", "base_url": "", "protocol": "anthropic" },
+            ],
+        }),
+    )
+}
+
+/// `GET /api/panel/api-keys`.
+async fn list_keys(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+    Extension(meta): Extension<RequestMeta>,
+) -> Response {
+    let data = match data_of(&state) {
+        Ok(d) => d,
+        Err(e) => return e.into_response(),
+    };
+    let ident = auth.identity();
+    let admin = ident.role.as_str() == "admin";
+    let filter_owner = if admin {
+        normalize_owner_id(
+            search_param(&meta.search, "owner_id")
+                .map(Value::String)
+                .as_ref(),
+        )
+    } else {
+        None
+    };
+    let bypass = search_param(&meta.search, "refresh").as_deref() == Some("1");
+    let cache_key = stable_stringify(&json!({
+        "delegated": is_delegated(&auth),
+        "apiKeyKind": if auth.has_api_key_kind() { json!("master") } else { Value::Null },
+        "role": ident.role.as_str(),
+        "panelUserId": normalize_owner_id(auth.user_id.as_ref().map(|s| json!(s)).as_ref()),
+        "filterOwner": filter_owner,
+    }));
+    let now = state.now();
+    if !bypass {
+        let hit = data.key_list_cache.entries.lock().get(&cache_key).cloned();
+        if let Some(e) = hit {
+            let age = (now - e.ts).max(0);
+            if age <= 5_000 {
+                return send_cached(&meta, &e.value, &e.etag, "hit");
+            }
+            if age <= 15_000 {
+                // Node refreshes in the background and serves the stale copy.
+                let fresh = build_key_list(data, &auth, filter_owner.as_deref()).await;
+                if let Ok(v) = &fresh {
+                    let etag = compute_etag(v);
+                    data.key_list_cache.entries.lock().insert(
+                        cache_key.clone(),
+                        SwrEntry {
+                            value: v.clone(),
+                            etag,
+                            ts: now,
+                        },
+                    );
+                }
+                return send_cached(&meta, &e.value, &e.etag, "stale");
+            }
+        }
+    }
+    let value = match build_key_list(data, &auth, filter_owner.as_deref()).await {
+        Ok(v) => v,
+        Err(r) => return r.into_response(),
+    };
+    let etag = compute_etag(&value);
+    data.key_list_cache.entries.lock().insert(
+        cache_key,
+        SwrEntry {
+            value: value.clone(),
+            etag: etag.clone(),
+            ts: now,
+        },
+    );
+    send_cached(&meta, &value, &etag, if bypass { "bypass" } else { "miss" })
+}
+
+async fn build_key_list(
+    data: &PanelData,
+    auth: &AuthContext,
+    filter_owner: Option<&str>,
+) -> Result<Value, NoData> {
+    // `liveInflightByKey` is collected before the key rows are read (panel-routes.mjs:3655).
+    let live_inflight = data.key_inflight.live_inflight_by_key();
+    let rows = data.store.api_keys().list().await.map_err(|_| NoData)?;
+    let mut legacy_names: Option<HashMap<String, String>> = None;
+    let mut raw_by_id = HashMap::new();
+    let mut mine = Vec::new();
+    for r in &rows {
+        let rec = rec_json(r);
+        if !panel_owns_key(auth, &rec) {
+            continue;
+        }
+        let mut view = public_key_view(&rec, false, data);
+        if let Some(f) = filter_owner {
+            if normalize_owner_id(view.get("owner_id")).as_deref() != Some(f) {
+                continue;
+            }
+        }
+        // `Math.max(apiKeyStore.inflight?.get?.(rec.id) || 0, liveInflightByKey.get(rec.id) || 0)`.
+        let inflight = data
+            .key_inflight
+            .process_inflight(&r.id)
+            .max(live_inflight.get(&r.id).copied().unwrap_or(0));
+        view.insert("inflight".into(), json!(inflight));
+        if let Some(pool) = view.get("vm_pool_id").filter(|v| truthy(Some(v))).cloned() {
+            if legacy_names.is_none() {
+                let mut m = HashMap::new();
+                if let Ok(pools) = data.store.vm_pools().list().await {
+                    for p in pools {
+                        m.insert(p.id, p.name);
+                    }
+                }
+                legacy_names = Some(m);
+            }
+            let name = legacy_names
+                .as_ref()
+                .and_then(|m| m.get(&js_string(Some(&pool))))
+                .map(|n| json!(n))
+                .unwrap_or(Value::Null);
+            view.insert("vm_pool_name".into(), name);
+        }
+        raw_by_id.insert(r.id.clone(), rec);
+        mine.push(view);
+    }
+    let keys = enrich_with_pools(data, mine, &raw_by_id).await;
+    let active = keys
+        .iter()
+        .filter(|k| k.get("status") == Some(&json!("active")))
+        .count();
+    Ok(json!({
+        "ok": true,
+        "total": keys.len(),
+        "active": active,
+        "keys": keys.into_iter().map(Value::Object).collect::<Vec<_>>(),
+    }))
+}
+
+/// `GET /api/panel/api-keys/:id/stats`.
+async fn key_stats(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    let data = match data_of(&state) {
+        Ok(d) => d,
+        Err(e) => return e.into_response(),
+    };
+    let rec = match owned(data, &auth, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    // `requestLog?.keyUsageStats?.({ apiKeyId: id, days: 30 }) || null` (panel-routes.mjs:3730);
+    // a throw leaves the route (500 `internal error`, server.mjs:3205).
+    let usage = match data.key_usage.key_usage_stats(&id, 30).await {
+        Ok(v) if truthy(Some(&v)) => v,
+        Ok(_) => Value::Null,
+        Err(e) => {
+            tracing::warn!(error = %e, key = %id, "[panel] keyUsageStats failed");
+            return crate::response::internal_error();
+        }
+    };
+    let view = public_key_view(&rec, false, data);
+    let raw = HashMap::from([(id.clone(), rec)]);
+    let item = enrich_with_pools(data, vec![view], &raw)
+        .await
+        .into_iter()
+        .next()
+        .map(Value::Object)
+        .unwrap_or(Value::Null);
+    json(
+        StatusCode::OK,
+        &json!({ "ok": true, "item": item, "usage_stats": usage }),
+    )
+}
+
+/// `POST /api/panel/api-keys/:id/reveal`.
+async fn reveal_key(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    let data = match data_of(&state) {
+        Ok(d) => d,
+        Err(e) => return e.into_response(),
+    };
+    let rec = match owned(data, &auth, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    match plain_api_key(&rec, data) {
+        None => json(
+            StatusCode::CONFLICT,
+            &json!({ "ok": false, "error": { "message": "该密钥只留了哈希，无法还原明文；请换新", "code": "key_not_recoverable" } }),
+        ),
+        Some(key) => json(
+            StatusCode::OK,
+            &json!({ "ok": true, "id": rec["id"], "name": rec["name"], "key": key }),
+        ),
+    }
+}
+
+/// `POST /api/panel/api-keys/:id/rotate`.
+async fn rotate_key(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    let data = match data_of(&state) {
+        Ok(d) => d,
+        Err(e) => return e.into_response(),
+    };
+    let rec = match owned(data, &auth, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let repo = data.store.api_keys();
+    let key = generate_api_key();
+    let key_hash = hash_key(&hash_secret(&state.config.env), &key);
+    let fail = |e: KeyError| key_failure(e, Some("rotate_failed"));
+    match repo.get_by_hash(&key_hash).await {
+        Ok(Some(_)) => return fail(KeyError::new("key_exists", "key already exists")),
+        Ok(None) => {}
+        Err(e) => return fail(store_err(e)),
+    }
+    let mut next = rec.clone();
+    let o = next.as_object_mut().expect("record object");
+    o.insert("key".into(), json!(format!("{HASH_MARKER}{key_hash}")));
+    o.insert("key_hash".into(), json!(key_hash));
+    o.insert("key_prefix".into(), json!(slice_start(&key, 10)));
+    o.insert("key_suffix".into(), json!(slice_end(&key, 4)));
+    o.insert(
+        "key_secret".into(),
+        json!(data.store.secret().maybe_encrypt(Some(&key))),
+    );
+    o.insert("updated_at".into(), json!(data.store.now_iso()));
+    let Some(rec_t) = rec_from_json(&next) else {
+        return crate::response::internal_error();
+    };
+    let stored = match repo.update(&rec_t).await {
+        Ok(Some(s)) => s,
+        Ok(None) => return not_found(),
+        Err(e) => return fail(store_err(e)),
+    };
+    let mut out = rec_json(&stored);
+    if let Some(o) = out.as_object_mut() {
+        o.insert("key".into(), json!(key));
+        o.insert("_plain_key".into(), json!(key));
+    }
+    json(
+        StatusCode::OK,
+        &json!({ "ok": true, "item": Value::Object(public_key_view(&out, true, data)) }),
+    )
+}
+
+/// `POST /api/panel/api-keys/:id/reset-quota`.
+async fn reset_quota(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    let data = match data_of(&state) {
+        Ok(d) => d,
+        Err(e) => return e.into_response(),
+    };
+    let rec = match owned(data, &auth, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    match apply_update(data, &rec, &json!({ "reset_quota": true })).await {
+        Ok(Some(updated)) => json(
+            StatusCode::OK,
+            &json!({ "ok": true, "item": Value::Object(public_key_view(&updated, false, data)) }),
+        ),
+        Ok(None) => not_found(),
+        Err(e) => key_failure(e, None),
+    }
+}
+
+/// `DELETE /api/panel/api-keys/:id`.
+async fn delete_key(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+) -> Response {
+    let data = match data_of(&state) {
+        Ok(d) => d,
+        Err(e) => return e.into_response(),
+    };
+    if let Err(r) = owned(data, &auth, &id).await {
+        return *r;
+    }
+    match data.store.api_keys().remove(&id).await {
+        Ok(true) => {}
+        Ok(false) => return not_found(),
+        Err(_) => return crate::response::internal_error(),
+    }
+    // `try { deleteBindingsForKey } catch {}`
+    if let Ok(c) = data
+        .store
+        .scheduler_pools()
+        .delete_bindings_for_key(&id)
+        .await
+    {
+        c.publish(data.store.cache().as_ref());
+    }
+    json(StatusCode::OK, &json!({ "ok": true, "deleted": id }))
+}
+
+// ------------------------------------------------------------------------------- create
+
+/// `ApiKeyStore._buildCreateRecord(input)` + `createAsync`.
+async fn create_record(
+    state: &PanelState,
+    data: &PanelData,
+    input: &Value,
+) -> Result<(ApiKeyRecord, String), KeyError> {
+    let name_in = get(input, "name");
+    let name_raw = if truthy(name_in) {
+        js_string(name_in)
+    } else {
+        "default".into()
+    };
+    let name = {
+        let t = slice_start(js_trim(&name_raw), 100);
+        if t.is_empty() {
+            "default".to_owned()
+        } else {
+            t
+        }
+    };
+    let key = match get(input, "key").filter(|v| truthy(Some(v))) {
+        Some(k) => js_trim(&js_string(Some(k))).to_owned(),
+        None => generate_api_key(),
+    };
+    if js_len(&key) < 16 {
+        return Err(KeyError::new("key_too_short", "key too short"));
+    }
+    if !key
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(KeyError::new("key_invalid", "key has invalid characters"));
+    }
+    let key_hash = hash_key(&hash_secret(&state.config.env), &key);
+    let tier = ks::normalize_multi_tier_key_config(input, false, None)?;
+    let category = tier.category.clone();
+    let mut scope_in = Map::new();
+    scope_in.insert(
+        "group_type".into(),
+        get(input, "group_type").cloned().unwrap_or(Value::Null),
+    );
+    if let Some(v) = get(input, "allowed_vms") {
+        scope_in.insert("allowed_vms".into(), v.clone());
+    }
+    scope_in.insert("category".into(), json!(category));
+    scope_in.insert("permission_tier".into(), json!(tier.permission_tier));
+    scope_in.insert("owner_id".into(), json!(tier.owner_id));
+    if has_own(input, "vm_pool_id") {
+        scope_in.insert(
+            "vm_pool_id".into(),
+            get(input, "vm_pool_id").cloned().unwrap_or(Value::Null),
+        );
+    }
+    let scope = ks::normalize_key_scope(&Value::Object(scope_in), false, None, category == "api")?
+        .unwrap_or(Scope {
+            group_type: "all".into(),
+            allowed_vms: Vec::new(),
+            vm_pool_id: None,
+        });
+    let allowed_models = ks::normalize_key_allowed_models(get(input, "allowed_models"))?;
+    let device_id_trust = parse_device_id_trust_input(get(input, "device_id_trust"))?;
+    let expires_at = match get(input, "expires_at").filter(|v| truthy(Some(v))) {
+        Some(v) => Some(to_iso(v)?),
+        None => None,
+    };
+    let now = data.store.now_iso();
+    let default_conc = get(input, "default_concurrency")
+        .cloned()
+        .unwrap_or(json!(20));
+    let rec = json!({
+        "id": format!("key_{}", hex::encode(crate::jscompat_local::random_bytes::<6>())),
+        "name": name,
+        "key": format!("{HASH_MARKER}{key_hash}"),
+        "key_hash": key_hash,
+        "key_prefix": slice_start(&key, 10),
+        "key_suffix": slice_end(&key, 4),
+        "key_secret": data.store.secret().maybe_encrypt(Some(&key)),
+        "status": "active",
+        "max_concurrency": clamp_int(get(input, "max_concurrency"), 0.0, 128.0, default_conc),
+        "quota_requests": clamp_int(get(input, "quota_requests"), 0.0, 1e9, json!(0)),
+        "quota_requests_used": 0,
+        "quota": non_neg(get(input, "quota")),
+        "quota_used": 0,
+        "rate_limit_5h": non_neg(get(input, "rate_limit_5h")),
+        "rate_limit_1d": non_neg(get(input, "rate_limit_1d")),
+        "rate_limit_7d": non_neg(get(input, "rate_limit_7d")),
+        "user_id": or_default(input, "user_id", Value::Null),
+        "group_id": or_default(input, "group_id", json!(1)),
+        "rpm": clamp_int(get(input, "rpm"), 0.0, 1e6, json!(0)),
+        "expires_at": expires_at,
+        "created_at": now,
+        "updated_at": now,
+        "last_used_at": null,
+        "requests": 0,
+        "tokens_in": 0,
+        "tokens_out": 0,
+        "category": category,
+        "permission_tier": tier.permission_tier,
+        "owner_id": tier.owner_id,
+        "allowed_endpoints": json_text(&tier.allowed_endpoints),
+        "allowed_gemini_envs": json_text(&tier.allowed_gemini_envs),
+        "group_type": scope.group_type,
+        "allowed_vms": json_text(&scope.allowed_vms),
+        "vm_pool_id": scope.vm_pool_id,
+        "api_endpoint_id": if category == "api" || category == "all" { or_default(input, "api_endpoint_id", Value::Null) } else { Value::Null },
+        "allowed_models": json_text(&allowed_models),
+        "device_id_trust": device_id_trust,
+        "pool_binding_mode": "legacy_scope",
+    });
+    let repo = data.store.api_keys();
+    let (by_hash, by_key) = tokio::join!(repo.get_by_hash(&key_hash), repo.get_by_key(&key));
+    if by_hash.map_err(store_err)?.is_some() || by_key.map_err(store_err)?.is_some() {
+        return Err(KeyError::new("key_exists", "key already exists"));
+    }
+    let rec_t = coerce_record(&rec)?;
+    let stored = repo
+        .insert(&rec_t)
+        .await
+        .map_err(store_err)?
+        .ok_or_else(|| KeyError::plain("insert returned no row"))?;
+    Ok((stored, key))
+}
+
+/// Build the typed row; values PostgreSQL would reject surface with node-pg's message.
+fn coerce_record(v: &Value) -> Result<ApiKeyRecord, KeyError> {
+    let int_text = |k: &str| -> Result<(), KeyError> {
+        match get(v, k) {
+            None | Some(Value::Null) | Some(Value::Number(_)) => Ok(()),
+            Some(other) => {
+                let s = js_string(Some(other));
+                if s.trim().parse::<i64>().is_ok() {
+                    Ok(())
+                } else {
+                    Err(KeyError {
+                        code: Some("22P02".into()),
+                        message: format!("invalid input syntax for type bigint: \"{s}\""),
+                        status: None,
+                    })
+                }
+            }
+        }
+    };
+    int_text("group_id")?;
+    let mut fixed = v.clone();
+    if let Some(o) = fixed.as_object_mut() {
+        if let Some(Value::String(s)) = o.get("group_id").cloned() {
+            if let Ok(n) = s.trim().parse::<i64>() {
+                o.insert("group_id".into(), json!(n));
+            }
+        }
+        for k in ["max_concurrency", "rpm"] {
+            if let Some(Value::Number(n)) = o.get(k).cloned() {
+                if let Some(f) = n.as_f64() {
+                    o.insert(k.into(), json!(f as i64));
+                }
+            }
+        }
+    }
+    rec_from_json(&fixed).ok_or_else(|| KeyError::plain("invalid api key record"))
+}
+
+/// `POST /api/panel/api-keys`.
+async fn create_key(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+    body: Body,
+) -> Response {
+    let data = match data_of(&state) {
+        Ok(d) => d,
+        Err(e) => return e.into_response(),
+    };
+    let body = read_json_body(body, API_KEY_BODY_MAX)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let ident = auth.identity();
+    let admin = ident.role.as_str() == "admin";
+    let gt = get(&body, "group_type");
+    if !admin && ks::normalize_group_type(gt, Some("all")).as_deref() == Some("gemini") {
+        return forbidden("gemini_key_forbidden", "只有管理员可以生成 Gemini 密钥");
+    }
+    let non_empty = |k: &str| {
+        let v = get(&body, k);
+        !is_nullish(v) && !js_trim(&js_string(v)).is_empty()
+    };
+    let has_admin_pool = non_empty("vm_pool_id")
+        || non_empty("default_pool_id")
+        || get(&body, "allowed_pool_ids")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        || get(&body, "pool_binding_mode") == Some(&json!("strict_pool"));
+    if !admin && has_admin_pool {
+        return forbidden("key_pool_forbidden", "只有管理员可以设置账号池");
+    }
+    let cat = category_text(get(&body, "category"));
+    if !admin && (cat == "api" || cat == "all") {
+        return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
+    }
+    if body.is_null() {
+        // `Object.hasOwn(null)` in Node -> TypeError -> server 500.
+        return crate::response::internal_error();
+    }
+    let input = normalize_panel_api_key_input(&body, &auth, admin);
+    if is_nullish(get(&input, "user_id")) && !is_master_req(&auth) {
+        return forbidden("key_owner_required", "API key owner is required");
+    }
+    match create_inner(&state, data, &auth, admin, &body, &input).await {
+        Ok(r) => r,
+        Err(e) => key_failure(e, Some("create_failed")),
+    }
+}
+
+async fn create_inner(
+    state: &PanelState,
+    data: &PanelData,
+    auth: &AuthContext,
+    admin: bool,
+    body: &Value,
+    input: &Value,
+) -> Result<Response, KeyError> {
+    let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
+    let sched_exists = |id: &str| sched_ids.iter().any(|p| p == id);
+    let has_unified = has_own(body, "pool_binding_mode")
+        || has_own(body, "default_pool_id")
+        || has_own(body, "allowed_pool_ids");
+    let binding: Option<PoolBinding> = if admin && has_unified {
+        ks::normalize_key_pool_binding_input(body, None, &[], false, &sched_exists)?
+    } else {
+        None
+    };
+    let user_id = get(input, "user_id").cloned().unwrap_or(Value::Null);
+    let tier = if admin {
+        let mut t_in = body.as_object().cloned().unwrap_or_default();
+        t_in.insert("user_id".into(), user_id.clone());
+        ks::normalize_multi_tier_key_config(&Value::Object(t_in), false, None)?
+    } else {
+        ks::TierConfig {
+            permission_tier: "platform".into(),
+            owner_id: None,
+            category: "oauth".into(),
+            allowed_endpoints: Vec::new(),
+            allowed_gemini_envs: Vec::new(),
+        }
+    };
+    let is_api = tier.category == "api";
+    let allows_endpoint = tier.category == "api" || tier.category == "all";
+    let req_gt = ks::normalize_group_type(get(body, "group_type"), Some("all"));
+    let strict = binding
+        .as_ref()
+        .is_some_and(|b| b.pool_binding_mode == "strict_pool");
+    let mut scope_in = Map::new();
+    scope_in.insert(
+        "group_type".into(),
+        if strict && req_gt.as_deref() != Some("gemini") {
+            json!("all")
+        } else {
+            get(body, "group_type").cloned().unwrap_or(Value::Null)
+        },
+    );
+    if strict {
+        scope_in.insert("allowed_vms".into(), json!([]));
+    } else if let Some(v) = get(body, "allowed_vms") {
+        scope_in.insert("allowed_vms".into(), v.clone());
+    }
+    scope_in.insert("category".into(), json!(tier.category));
+    scope_in.insert("permission_tier".into(), json!(tier.permission_tier));
+    scope_in.insert("owner_id".into(), json!(tier.owner_id));
+    if admin {
+        if let Some(b) = &binding {
+            let pool = b
+                .default_pool_id
+                .clone()
+                .filter(|d| req_gt.as_deref() != Some("gemini") && ks::is_pool_id(d));
+            scope_in.insert("vm_pool_id".into(), json!(pool));
+        } else if has_own(body, "vm_pool_id") {
+            scope_in.insert(
+                "vm_pool_id".into(),
+                get(body, "vm_pool_id").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    let scope =
+        ks::normalize_key_scope(&Value::Object(scope_in), false, None, is_api)?.unwrap_or(Scope {
+            group_type: "all".into(),
+            allowed_vms: Vec::new(),
+            vm_pool_id: None,
+        });
+    let valid_endpoint_id =
+        validate_key_endpoint(data, get(input, "api_endpoint_id"), allows_endpoint, None).await?;
+    let vms = data.slots.list_views().await;
+    if !is_api {
+        if let Some(p) = &scope.vm_pool_id {
+            if !sched_exists(p) && !legacy_ids.iter().any(|l| l == p) {
+                return Err(KeyError::new("vm_pool_unknown", "账号池不存在"));
+            }
+        } else if binding
+            .as_ref()
+            .and_then(|b| b.default_pool_id.as_ref())
+            .is_none()
+        {
+            let ident = auth.identity();
+            let visible = key_scope_vms(&vms, ident.role.as_str(), auth.user_id.as_deref());
+            ks::assert_vm_scope(&visible, &scope)?;
+        }
+    }
+    let enforce = is_delegated(auth)
+        || has_own(body, "permission_tier")
+        || has_own(body, "owner_id")
+        || !tier.allowed_endpoints.is_empty()
+        || !tier.allowed_gemini_envs.is_empty()
+        || valid_endpoint_id.is_some();
+    if admin && enforce {
+        let policy = ks::key_tier_policy_from_record(Some(&json!({
+            "permission_tier": tier.permission_tier,
+            "owner_id": tier.owner_id,
+            "category": tier.category,
+            "group_type": scope.group_type,
+            "allowed_vms": scope.allowed_vms,
+            "vm_pool_id": scope.vm_pool_id,
+            "api_endpoint_id": valid_endpoint_id,
+            "allowed_endpoints": tier.allowed_endpoints,
+            "allowed_gemini_envs": tier.allowed_gemini_envs,
+        })));
+        let owner_scope = ks::owner_scope_from_api_key(
+            policy.owner_id.as_deref(),
+            Some(&user_id),
+            &policy.permission_tier,
+            auth.identity().role.as_str(),
+        );
+        let (endpoints, owners) =
+            tokio::try_join!(api_endpoints_raw(data), gemini_owner_map(data))?;
+        ks::assert_key_resource_ownership(
+            &vms,
+            &endpoints,
+            &owners,
+            &policy,
+            binding.as_ref().and_then(|b| b.default_pool_id.as_deref()),
+            binding
+                .as_ref()
+                .map(|b| b.allowed_pool_ids.as_slice())
+                .unwrap_or(&[]),
+            &owner_scope,
+        )?;
+    }
+    let default_conc = data.default_key_concurrency;
+    let mut create_in = Map::new();
+    create_in.insert(
+        "name".into(),
+        get(body, "name").cloned().unwrap_or(Value::Null),
+    );
+    let custom = get(body, "key")
+        .filter(|v| truthy(Some(v)))
+        .or_else(|| get(body, "custom_key").filter(|v| truthy(Some(v))));
+    if let Some(k) = custom {
+        create_in.insert("key".into(), k.clone());
+    }
+    create_in.insert("category".into(), json!(tier.category));
+    create_in.insert("permission_tier".into(), json!(tier.permission_tier));
+    create_in.insert("owner_id".into(), json!(tier.owner_id));
+    create_in.insert("api_endpoint_id".into(), json!(valid_endpoint_id));
+    create_in.insert("allowed_endpoints".into(), json!(tier.allowed_endpoints));
+    create_in.insert(
+        "allowed_gemini_envs".into(),
+        json!(tier.allowed_gemini_envs),
+    );
+    create_in.insert("user_id".into(), user_id);
+    create_in.insert(
+        "group_id".into(),
+        get(input, "group_id").cloned().unwrap_or(Value::Null),
+    );
+    create_in.insert("group_type".into(), json!(scope.group_type));
+    create_in.insert("allowed_vms".into(), json!(scope.allowed_vms));
+    create_in.insert("vm_pool_id".into(), json!(scope.vm_pool_id));
+    if let Some(m) = get(body, "allowed_models") {
+        create_in.insert("allowed_models".into(), m.clone());
+    }
+    if let Some(t) = get(body, "device_id_trust") {
+        create_in.insert("device_id_trust".into(), t.clone());
+    }
+    create_in.insert(
+        "max_concurrency".into(),
+        match get(body, "max_concurrency") {
+            None | Some(Value::Null) => num(default_conc),
+            Some(v) => v.clone(),
+        },
+    );
+    create_in.insert("default_concurrency".into(), num(default_conc));
+    for k in ["quota_requests", "quota"] {
+        if let Some(v) = get(input, k) {
+            create_in.insert(k.into(), v.clone());
+        }
+    }
+    for k in ["rate_limit_5h", "rate_limit_1d", "rate_limit_7d"] {
+        if let Some(v) = get(body, k) {
+            create_in.insert(k.into(), v.clone());
+        }
+    }
+    let rpm = match get(body, "rpm") {
+        None | Some(Value::Null) => get(body, "rate_limit_rpm").cloned(),
+        Some(v) => Some(v.clone()),
+    };
+    if let Some(v) = rpm {
+        create_in.insert("rpm".into(), v);
+    }
+    let expires = if truthy(get(body, "expires_at")) {
+        get(body, "expires_at").cloned()
+    } else if truthy(get(body, "expires_in_days")) {
+        let days = to_number(get(body, "expires_in_days"));
+        let ms = data.store.now_ms() as f64 + days * 86_400_000.0;
+        if !ms.is_finite() {
+            return Err(KeyError::plain("Invalid time value"));
+        }
+        Some(json!(
+            vm2_store::jscompat_local::try_iso_from_ms(ms as i64)
+                .ok_or_else(|| KeyError::plain("Invalid time value"))?
+        ))
+    } else {
+        None
+    };
+    if let Some(e) = expires {
+        create_in.insert("expires_at".into(), e);
+    }
+    let (stored, plain) = create_record(state, data, &Value::Object(create_in)).await?;
+    let pools = data.store.scheduler_pools();
+    if let (true, Some(b)) = (admin, &binding) {
+        pools
+            .set_key_bindings(
+                &stored.id,
+                &b.allowed_pool_ids,
+                b.default_pool_id.as_deref(),
+                Some(&b.pool_binding_mode),
+            )
+            .await
+            .map_err(store_err)?
+            .publish(data.store.cache().as_ref());
+    } else if admin {
+        if let Some(p) = scope
+            .vm_pool_id
+            .as_ref()
+            .filter(|p| scope.group_type != "gemini" && sched_exists(p))
+        {
+            pools
+                .set_key_bindings(
+                    &stored.id,
+                    std::slice::from_ref(p),
+                    Some(p),
+                    Some("legacy_scope"),
+                )
+                .await
+                .map_err(store_err)?
+                .publish(data.store.cache().as_ref());
+        }
+    }
+    let latest = data
+        .store
+        .api_keys()
+        .get_by_id(&stored.id)
+        .await
+        .map_err(store_err)?
+        .unwrap_or(stored);
+    let mut latest_json = rec_json(&latest);
+    if let Some(o) = latest_json.as_object_mut() {
+        o.insert("_plain_key".into(), json!(plain));
+    }
+    let view = public_key_view(&latest_json, true, data);
+    let raw = HashMap::from([(latest.id.clone(), rec_json(&latest))]);
+    let item = enrich_with_pools(data, vec![view], &raw)
+        .await
+        .into_iter()
+        .next()
+        .map(Value::Object)
+        .unwrap_or(Value::Null);
+    Ok(json(
+        StatusCode::CREATED,
+        &json!({
+            "ok": true,
+            "item": item,
+            "note": "plaintext stays recoverable via POST /api/panel/api-keys/:id/reveal",
+        }),
+    ))
+}
+
+async fn gemini_owner_map(data: &PanelData) -> Result<BTreeMap<String, String>, KeyError> {
+    data.store
+        .gemini_owners()
+        .owner_map()
+        .await
+        .map_err(store_err)
+}
+
+// ------------------------------------------------------------------------------- update
+
+/// `ApiKeyStore._applyUpdatePatch(id, rec, patch)` + `updateAsync`: `Ok(None)` = row gone.
+async fn apply_update(
+    data: &PanelData,
+    current: &Value,
+    patch: &Value,
+) -> Result<Option<Value>, KeyError> {
+    let id = js_string(get(current, "id"));
+    let mut rec = current.as_object().cloned().unwrap_or_default();
+    let p = |k: &str| get(patch, k);
+    let set = |rec: &mut Map<String, Value>, k: &str, v: Value| {
+        rec.insert(k.into(), v);
+    };
+    if !is_nullish(p("name")) {
+        let t = slice_start(js_trim(&js_string(p("name"))), 100);
+        if !t.is_empty() {
+            set(&mut rec, "name", json!(t));
+        }
+    }
+    if !is_nullish(p("status")) {
+        let st = js_string(p("status")).to_lowercase();
+        if st != "active" && st != "disabled" {
+            return Err(KeyError::new("invalid_status", "invalid status"));
+        }
+        set(&mut rec, "status", json!(st));
+    }
+    let cur = |rec: &Map<String, Value>, k: &str| rec.get(k).cloned().unwrap_or(Value::Null);
+    if !is_nullish(p("max_concurrency")) {
+        let fb = cur(&rec, "max_concurrency");
+        set(
+            &mut rec,
+            "max_concurrency",
+            clamp_int(p("max_concurrency"), 0.0, 128.0, fb),
+        );
+    }
+    if !is_nullish(p("quota_requests")) {
+        let fb = cur(&rec, "quota_requests");
+        set(
+            &mut rec,
+            "quota_requests",
+            clamp_int(p("quota_requests"), 0.0, 1e9, fb),
+        );
+    }
+    for k in ["quota", "rate_limit_5h", "rate_limit_1d", "rate_limit_7d"] {
+        if !is_nullish(p(k)) {
+            set(&mut rec, k, non_neg(p(k)));
+        }
+    }
+    if !is_nullish(p("group_id")) {
+        let n = to_number(p("group_id"));
+        set(
+            &mut rec,
+            "group_id",
+            if n.is_nan() || n == 0.0 {
+                json!(1)
+            } else {
+                num(n)
+            },
+        );
+    }
+    if !is_nullish(p("user_id")) {
+        set(
+            &mut rec,
+            "user_id",
+            p("user_id").cloned().unwrap_or(Value::Null),
+        );
+    }
+    if !is_nullish(p("rpm")) {
+        let fb = cur(&rec, "rpm");
+        set(&mut rec, "rpm", clamp_int(p("rpm"), 0.0, 1e6, fb));
+    }
+    match p("expires_at") {
+        Some(Value::Null) => set(&mut rec, "expires_at", Value::Null),
+        None => {}
+        Some(v) => {
+            let iso = to_iso(v)?;
+            set(&mut rec, "expires_at", json!(iso));
+        }
+    }
+    if p("reset_quota") == Some(&Value::Bool(true)) {
+        set(&mut rec, "quota_requests_used", json!(0));
+        set(&mut rec, "quota_used", json!(0));
+    }
+    let n = |rec: &Map<String, Value>, k: &str| -> f64 {
+        match rec.get(k) {
+            None | Some(Value::Null) => 0.0,
+            v => to_number(v),
+        }
+    };
+    if rec.get("status") == Some(&json!("quota_exhausted")) {
+        let usd_cap = n(&rec, "quota") > 0.0 && n(&rec, "quota_used") >= n(&rec, "quota");
+        let req_cap = to_number(rec.get("quota_requests")) > 0.0
+            && n(&rec, "quota_requests_used") >= to_number(rec.get("quota_requests"));
+        if !usd_cap && !req_cap {
+            set(&mut rec, "status", json!("active"));
+        }
+    }
+    let current_v = Value::Object(rec.clone());
+    let tier = ks::normalize_multi_tier_key_config(patch, true, Some(&current_v))?;
+    set(&mut rec, "category", json!(tier.category));
+    set(&mut rec, "permission_tier", json!(tier.permission_tier));
+    set(&mut rec, "owner_id", json!(tier.owner_id));
+    set(
+        &mut rec,
+        "allowed_endpoints",
+        json!(json_text(&tier.allowed_endpoints)),
+    );
+    set(
+        &mut rec,
+        "allowed_gemini_envs",
+        json!(json_text(&tier.allowed_gemini_envs)),
+    );
+    if tier.category != "api" && tier.category != "all" {
+        set(&mut rec, "api_endpoint_id", Value::Null);
+    } else if has_own(patch, "api_endpoint_id") {
+        set(
+            &mut rec,
+            "api_endpoint_id",
+            p("api_endpoint_id").cloned().unwrap_or(Value::Null),
+        );
+    }
+    let mut scope_in = patch.as_object().cloned().unwrap_or_default();
+    scope_in.insert("category".into(), json!(tier.category));
+    scope_in.insert("permission_tier".into(), json!(tier.permission_tier));
+    scope_in.insert("owner_id".into(), json!(tier.owner_id));
+    let current_v = Value::Object(rec.clone());
+    if let Some(scope) = ks::normalize_key_scope(
+        &Value::Object(scope_in),
+        true,
+        Some(&current_v),
+        tier.category == "api",
+    )? {
+        set(&mut rec, "group_type", json!(scope.group_type));
+        set(
+            &mut rec,
+            "allowed_vms",
+            json!(json_text(&scope.allowed_vms)),
+        );
+        set(&mut rec, "vm_pool_id", json!(scope.vm_pool_id));
+    }
+    if has_own(patch, "allowed_models") {
+        let m = ks::normalize_key_allowed_models(p("allowed_models"))?;
+        set(&mut rec, "allowed_models", json!(json_text(&m)));
+    }
+    if has_own(patch, "device_id_trust") {
+        let trust = parse_device_id_trust_input(p("device_id_trust"))?;
+        set(&mut rec, "device_id_trust", json!(trust));
+    }
+    set(&mut rec, "updated_at", json!(data.store.now_iso()));
+    let rec_t = coerce_record(&Value::Object(rec))?;
+    let updated = data
+        .store
+        .api_keys()
+        .update(&rec_t)
+        .await
+        .map_err(store_err)?;
+    let _ = id;
+    Ok(updated.as_ref().map(rec_json))
+}
+
+/// `PATCH /api/panel/api-keys/:id`.
+async fn update_key(
+    State(state): State<PanelState>,
+    Extension(auth): Extension<AuthContext>,
+    Path(id): Path<String>,
+    body: Body,
+) -> Response {
+    let data = match data_of(&state) {
+        Ok(d) => d,
+        Err(e) => return e.into_response(),
+    };
+    let current = match owned(data, &auth, &id).await {
+        Ok(r) => r,
+        Err(r) => return *r,
+    };
+    let body = read_json_body(body, API_KEY_BODY_MAX)
+        .await
+        .unwrap_or_else(|_| json!({}));
+    let ident = auth.identity();
+    let admin = ident.role.as_str() == "admin";
+    if !admin
+        && (ks::normalize_group_type(get(&body, "group_type"), Some("all")).as_deref()
+            == Some("gemini")
+            || get(&current, "group_type") == Some(&json!("gemini")))
+    {
+        return forbidden("gemini_key_forbidden", "只有管理员可以修改 Gemini 密钥");
+    }
+    let non_empty = |k: &str| {
+        let v = get(&body, k);
+        !is_nullish(v) && !js_trim(&js_string(v)).is_empty()
+    };
+    let touches_binding = has_own(&body, "pool_binding_mode")
+        || has_own(&body, "default_pool_id")
+        || has_own(&body, "allowed_pool_ids");
+    let has_admin_pool = non_empty("vm_pool_id")
+        || non_empty("default_pool_id")
+        || get(&body, "allowed_pool_ids")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+        || get(&body, "pool_binding_mode") == Some(&json!("strict_pool"))
+        || (get(&current, "pool_binding_mode") == Some(&json!("strict_pool")) && touches_binding);
+    if !admin && has_admin_pool {
+        return forbidden("key_pool_forbidden", "只有管理员可以设置账号池");
+    }
+    let cat = category_text(get(&body, "category"));
+    if !admin && (cat == "api" || cat == "all") {
+        return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
+    }
+    match update_inner(data, &auth, admin, &id, &current, &body).await {
+        Ok(r) => r,
+        Err(e) => key_failure(e, None),
+    }
+}
+
+async fn update_inner(
+    data: &PanelData,
+    auth: &AuthContext,
+    admin: bool,
+    id: &str,
+    current: &Value,
+    body: &Value,
+) -> Result<Response, KeyError> {
+    let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
+    let sched_exists = |pid: &str| sched_ids.iter().any(|p| p == pid);
+    let pools = data.store.scheduler_pools();
+    let touches_binding = has_own(body, "pool_binding_mode")
+        || has_own(body, "default_pool_id")
+        || has_own(body, "allowed_pool_ids");
+    let binding = if admin && touches_binding {
+        let cur_bindings: Vec<String> = pools
+            .list_bindings_by_key(id)
+            .await
+            .map_err(store_err)?
+            .into_iter()
+            .map(|b| b.pool_id)
+            .collect();
+        ks::normalize_key_pool_binding_input(
+            body,
+            Some(current),
+            &cur_bindings,
+            true,
+            &sched_exists,
+        )?
+    } else {
+        None
+    };
+    let mut input = normalize_panel_api_key_input(body, auth, admin);
+    let tier = if admin {
+        let mut t_in = body.as_object().cloned().unwrap_or_default();
+        t_in.insert(
+            "user_id".into(),
+            get(current, "user_id").cloned().unwrap_or(Value::Null),
+        );
+        Some(ks::normalize_multi_tier_key_config(
+            &Value::Object(t_in),
+            true,
+            Some(current),
+        )?)
+    } else {
+        None
+    };
+    let effective_category = match &tier {
+        Some(t) => t.category.clone(),
+        None => match get(body, "category") {
+            None | Some(Value::Null) => js_string(get(current, "category")),
+            v => js_string(v),
+        },
+    };
+    let eff_cat = js_trim(&effective_category).to_lowercase();
+    let is_api = eff_cat == "api";
+    let allows_endpoint = eff_cat == "api" || eff_cat == "all";
+    if has_own(&input, "api_endpoint_id") {
+        let prev = get(current, "api_endpoint_id")
+            .and_then(Value::as_str)
+            .map(js_trim)
+            .filter(|s| !s.is_empty());
+        let validated =
+            validate_key_endpoint(data, get(&input, "api_endpoint_id"), allows_endpoint, prev)
+                .await?;
+        if let Some(o) = input.as_object_mut() {
+            o.insert("api_endpoint_id".into(), json!(validated));
+        }
+    }
+    let req_gt = ks::normalize_group_type(
+        match get(body, "group_type") {
+            None | Some(Value::Null) => get(current, "group_type"),
+            v => v,
+        },
+        Some("all"),
+    );
+    let strict = binding
+        .as_ref()
+        .is_some_and(|b| b.pool_binding_mode == "strict_pool");
+    let mut scope_in = Map::new();
+    scope_in.insert(
+        "group_type".into(),
+        if strict && req_gt.as_deref() != Some("gemini") {
+            json!("all")
+        } else {
+            get(body, "group_type").cloned().unwrap_or(Value::Null)
+        },
+    );
+    if strict {
+        scope_in.insert("allowed_vms".into(), json!([]));
+    } else if let Some(v) = get(body, "allowed_vms") {
+        scope_in.insert("allowed_vms".into(), v.clone());
+    }
+    scope_in.insert(
+        "category".into(),
+        json!(if effective_category.is_empty() {
+            "oauth".to_owned()
+        } else {
+            effective_category.clone()
+        }),
+    );
+    if let Some(t) = &tier {
+        scope_in.insert("permission_tier".into(), json!(t.permission_tier));
+        scope_in.insert("owner_id".into(), json!(t.owner_id));
+    }
+    if admin {
+        if let Some(b) = &binding {
+            let pool = b
+                .default_pool_id
+                .clone()
+                .filter(|d| req_gt.as_deref() != Some("gemini") && ks::is_pool_id(d));
+            scope_in.insert("vm_pool_id".into(), json!(pool));
+        } else if has_own(body, "vm_pool_id") {
+            scope_in.insert(
+                "vm_pool_id".into(),
+                get(body, "vm_pool_id").cloned().unwrap_or(Value::Null),
+            );
+        }
+    }
+    let scope = ks::normalize_key_scope(&Value::Object(scope_in), true, Some(current), is_api)?;
+    let vms = data.slots.list_views().await;
+    let mut scope = scope;
+    if let Some(sc) = scope.as_mut() {
+        if !admin && truthy(get(current, "vm_pool_id")) {
+            sc.vm_pool_id = get(current, "vm_pool_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        if !is_api {
+            if let Some(p) = &sc.vm_pool_id {
+                if !sched_exists(p) && !legacy_ids.iter().any(|l| l == p) {
+                    return Err(KeyError::new("vm_pool_unknown", "账号池不存在"));
+                }
+            } else if binding
+                .as_ref()
+                .and_then(|b| b.default_pool_id.as_ref())
+                .is_none()
+            {
+                let ident = auth.identity();
+                let visible = key_scope_vms(&vms, ident.role.as_str(), auth.user_id.as_deref());
+                ks::assert_vm_scope(&visible, sc)?;
+            }
+        }
+        if let Some(o) = input.as_object_mut() {
+            o.insert("group_type".into(), json!(sc.group_type));
+            o.insert("allowed_vms".into(), json!(sc.allowed_vms));
+            o.insert("vm_pool_id".into(), json!(sc.vm_pool_id));
+        }
+    }
+    if let Some(t) = &tier {
+        if let Some(o) = input.as_object_mut() {
+            o.insert("permission_tier".into(), json!(t.permission_tier));
+            o.insert("owner_id".into(), json!(t.owner_id));
+            o.insert("category".into(), json!(t.category));
+            o.insert("allowed_endpoints".into(), json!(t.allowed_endpoints));
+            o.insert("allowed_gemini_envs".into(), json!(t.allowed_gemini_envs));
+        }
+        let cur_tier = get(current, "permission_tier");
+        let enforce = is_delegated(auth)
+            || has_own(body, "permission_tier")
+            || has_own(body, "owner_id")
+            || has_own(body, "allowed_endpoints")
+            || has_own(body, "allowed_gemini_envs")
+            || has_own(body, "api_endpoint_id")
+            || truthy(get(current, "owner_id"))
+            || (truthy(cur_tier) && cur_tier != Some(&json!("platform")));
+        if enforce {
+            let mut merged = current.as_object().cloned().unwrap_or_default();
+            for (k, v) in input.as_object().cloned().unwrap_or_default() {
+                merged.insert(k, v);
+            }
+            let pick = |k: &str| -> Value {
+                match get(&input, k) {
+                    None | Some(Value::Null) => get(current, k).cloned().unwrap_or(Value::Null),
+                    Some(v) => v.clone(),
+                }
+            };
+            merged.insert("group_type".into(), pick("group_type"));
+            merged.insert("allowed_vms".into(), pick("allowed_vms"));
+            merged.insert(
+                "vm_pool_id".into(),
+                if has_own(&input, "vm_pool_id") {
+                    get(&input, "vm_pool_id").cloned().unwrap_or(Value::Null)
+                } else {
+                    get(current, "vm_pool_id").cloned().unwrap_or(Value::Null)
+                },
+            );
+            merged.insert(
+                "api_endpoint_id".into(),
+                if has_own(&input, "api_endpoint_id") {
+                    get(&input, "api_endpoint_id")
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                } else {
+                    get(current, "api_endpoint_id")
+                        .cloned()
+                        .unwrap_or(Value::Null)
+                },
+            );
+            let policy = ks::key_tier_policy_from_record(Some(&Value::Object(merged)));
+            let owner_scope = ks::owner_scope_from_api_key(
+                policy.owner_id.as_deref(),
+                get(current, "user_id"),
+                &policy.permission_tier,
+                auth.identity().role.as_str(),
+            );
+            let (endpoints, owners) =
+                tokio::try_join!(api_endpoints_raw(data), gemini_owner_map(data))?;
+            let default_pool = binding
+                .as_ref()
+                .and_then(|b| b.default_pool_id.clone())
+                .or_else(|| {
+                    get(current, "default_pool_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                });
+            ks::assert_key_resource_ownership(
+                &vms,
+                &endpoints,
+                &owners,
+                &policy,
+                default_pool.as_deref(),
+                binding
+                    .as_ref()
+                    .map(|b| b.allowed_pool_ids.as_slice())
+                    .unwrap_or(&[]),
+                &owner_scope,
+            )?;
+        }
+    }
+    let Some(rec) = apply_update(data, current, &input).await? else {
+        return Ok(not_found());
+    };
+    let rec_id = js_string(get(&rec, "id"));
+    if let (true, Some(b)) = (admin, &binding) {
+        pools
+            .set_key_bindings(
+                &rec_id,
+                &b.allowed_pool_ids,
+                b.default_pool_id.as_deref(),
+                Some(&b.pool_binding_mode),
+            )
+            .await
+            .map_err(store_err)?
+            .publish(data.store.cache().as_ref());
+    } else if admin && has_own(body, "vm_pool_id") {
+        let legacy = match &scope {
+            Some(sc) if sc.group_type != "gemini" => sc.vm_pool_id.clone(),
+            _ => None,
+        };
+        let cur_mode = get(current, "pool_binding_mode")
+            .filter(|v| truthy(Some(v)))
+            .map(|v| js_string(Some(v)))
+            .unwrap_or_else(|| "legacy_scope".into());
+        match legacy {
+            Some(l) if sched_exists(&l) => {
+                pools
+                    .set_key_bindings(&rec_id, std::slice::from_ref(&l), Some(&l), Some(&cur_mode))
+                    .await
+                    .map_err(store_err)?
+                    .publish(data.store.cache().as_ref());
+            }
+            Some(_) => {}
+            None => {
+                let mode = if cur_mode == "strict_pool" {
+                    "strict_pool"
+                } else {
+                    "legacy_scope"
+                };
+                pools
+                    .set_key_bindings(&rec_id, &[], None, Some(mode))
+                    .await
+                    .map_err(store_err)?
+                    .publish(data.store.cache().as_ref());
+            }
+        }
+    }
+    let latest = load(data, &rec_id).await.ok().flatten().unwrap_or(rec);
+    let view = public_key_view(&latest, false, data);
+    let raw = HashMap::from([(rec_id, latest)]);
+    let item = enrich_with_pools(data, vec![view], &raw)
+        .await
+        .into_iter()
+        .next()
+        .map(Value::Object)
+        .unwrap_or(Value::Null);
+    Ok(json(StatusCode::OK, &json!({ "ok": true, "item": item })))
+}

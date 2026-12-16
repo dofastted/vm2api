@@ -312,7 +312,7 @@ function ClaudeGates({
         <SliderSetting
           id='claude-critical-band'
           label='临界带宽'
-          desc='闸线下这一段与超出量一起构成临近闸线区：不再优先给新会话开席位，并按单笔冷缓存风险判断。'
+          desc='闸线下这一段与超出量一起构成临近闸线区：不再优先给新会话开会话占位，并按单笔冷缓存风险判断。'
           value={Math.round(numberOf(quota.critical_band, 0.05) * 100)}
           min={0}
           max={15}
@@ -423,7 +423,7 @@ function ClaudeConcurrency({
       <TierTabs tier={tier} onTier={onTier} />
       <StepperSetting
         id={`claude-${tier}-concurrency`}
-        label='执行并发'
+        label='同时请求数'
         desc='每个账号的在飞请求数；Claude 分档至少保留 1 个。'
         value={value}
         min={1}
@@ -432,7 +432,7 @@ function ClaudeConcurrency({
         onChange={(max_concurrency) => onChange({ max_concurrency })}
       />
       <ChipGroup
-        label='Claude 执行并发常用值'
+        label='同时请求数常用值'
         value={value}
         options={withCurrent(
           CONC_STEPS.filter(([next]) => next > 0),
@@ -608,30 +608,95 @@ function ClaudeDailySessionGate({
   )
 }
 
+export function RequestSizePane({
+  failover,
+  maxBodyMib,
+  onFailoverChange,
+  saving,
+}: {
+  failover: Obj
+  maxBodyMib?: number
+  onFailoverChange: (patch: Obj) => void
+  saving?: boolean
+}) {
+  const configuredMib = numberOf(
+    failover.max_request_mib,
+    REQUEST_BODY_DEFAULT_MIB
+  )
+  const ceilingMib =
+    typeof maxBodyMib === 'number' &&
+    Number.isFinite(maxBodyMib) &&
+    maxBodyMib > 0
+      ? Math.floor(maxBodyMib)
+      : null
+  const sliderMax =
+    ceilingMib != null ? Math.min(128, Math.max(8, ceilingMib)) : 128
+  const bodyPresets = [32, 64, 128]
+    .filter((value) => value < sliderMax)
+    .concat(sliderMax)
+  const exceedsCeiling = ceilingMib != null && configuredMib > ceilingMib
+  return (
+    <PaneSection
+      icon={HardDrive}
+      title='请求体上限'
+      desc='Claude 与 GPT 共用，Gemini 使用独立的宿主限制。图片和工具写入的大文件都计入请求体，超过上限返回 413。保存后 Claude 实例在无进行中请求时重载 kernel，GPT 实例的 codex-kernel 在下次空闲请求时应用新上限。'
+    >
+      <fieldset disabled={saving} className='min-w-0 border-0 p-0'>
+        <SliderSetting
+          id='quota-max-request'
+          label='允许的最大请求体'
+          value={configuredMib}
+          min={8}
+          max={sliderMax}
+          step={8}
+          format={(value) => `${value} MiB`}
+          fallback={Math.min(REQUEST_BODY_DEFAULT_MIB, sliderMax)}
+          presets={bodyPresets}
+          onChange={(value) =>
+            onFailoverChange({
+              max_request_mib: Math.min(
+                sliderMax,
+                Math.max(8, Math.round(value))
+              ),
+            })
+          }
+        >
+          {exceedsCeiling ? (
+            <p role='alert' className='text-xs text-destructive'>
+              当前配置值（{configuredMib} MiB）高于进程 KIN_MAX_BODY 上限（
+              {ceilingMib} MiB），入站实际封顶为 {ceilingMib}{' '}
+              MiB；需提高环境变量 KIN_MAX_BODY 并重启控制面才能生效。
+            </p>
+          ) : ceilingMib != null ? (
+            <p className='text-xs text-muted-foreground'>
+              当前进程 KIN_MAX_BODY 有效上限为 {ceilingMib} MiB
+              {ceilingMib < 128 ? '（滑块已按进程上限封顶）' : ''}。
+            </p>
+          ) : null}
+        </SliderSetting>
+      </fieldset>
+    </PaneSection>
+  )
+}
+
 export function QuotaTierPane({
   tiers,
   quota,
-  failover,
   onChange,
   onQuotaChange,
-  onFailoverChange,
   saving = false,
   pending = false,
   pendingCards,
-  maxBodyMib,
 }: {
   tiers: Record<string, QuotaTierPolicy>
   quota: Obj
-  failover: Obj
   onChange: (tier: QuotaTierKey, patch: QuotaTierPolicy) => void
   onQuotaChange: (patch: Obj) => void
-  onFailoverChange: (patch: Obj) => void
   saving?: boolean
   pending?: boolean
   pendingCards?: Partial<
     Record<'gates' | 'concurrency' | 'rpm' | 'dailySessions', boolean>
   >
-  maxBodyMib?: number
 }) {
   const list = useQuery(vmsListQueryOptions(5000))
   const [dialog, setDialog] = useState<DialogKind | null>(null)
@@ -747,31 +812,11 @@ export function QuotaTierPane({
   }
 
   const claudeItems = (list.data?.items || []).filter((vm) => !isCodexVm(vm))
-  const configuredMib = numberOf(
-    failover.max_request_mib,
-    REQUEST_BODY_DEFAULT_MIB
-  )
-  const ceilingMib =
-    typeof maxBodyMib === 'number' &&
-    Number.isFinite(maxBodyMib) &&
-    maxBodyMib > 0
-      ? Math.floor(maxBodyMib)
-      : null
-  const sliderMax =
-    ceilingMib != null ? Math.min(128, Math.max(8, ceilingMib)) : 128
-  const bodyPresets = Array.from(
-    new Set(
-      [32, 64, 128]
-        .filter((p) => p <= sliderMax)
-        .concat(sliderMax >= 8 ? [sliderMax] : [])
-    )
-  ).sort((a, b) => a - b)
-  const exceedsCeiling = ceilingMib != null && configuredMib > ceilingMib
   const title =
     dialog === 'gates'
       ? '配额闸线'
       : dialog === 'concurrency'
-        ? '执行并发'
+        ? '同时请求数'
         : dialog === 'rpm'
           ? '请求速率'
           : dialog === 'daily_sessions'
@@ -803,7 +848,7 @@ export function QuotaTierPane({
           />
           <QuotaSummary
             icon={ServerCog}
-            title='执行并发'
+            title='同时请求数'
             value={tierSummary(
               tiers,
               (policy, key) =>
@@ -865,47 +910,6 @@ export function QuotaTierPane({
             </span>
           </span>
         </Button>
-      </PaneSection>
-
-      <PaneSection
-        icon={HardDrive}
-        title='请求体上限'
-        desc='入站请求正文的最大大小（受当前进程 KIN_MAX_BODY 封顶），图片和工具写入的大文件都算在内，超过返回 413。Claude 与 GPT 共用（Gemini 独立走宿主限制）；保存后 Claude 实例在无进行中请求时重载 kernel，GPT 实例的 codex-kernel 在下次空闲请求时应用新上限。'
-      >
-        <fieldset disabled={saving} className='min-w-0 border-0 p-0'>
-          <SliderSetting
-            id='quota-max-request'
-            label='允许的最大请求体'
-            value={configuredMib}
-            min={8}
-            max={sliderMax}
-            step={8}
-            format={(value) => `${value} MiB`}
-            fallback={Math.min(REQUEST_BODY_DEFAULT_MIB, sliderMax)}
-            presets={bodyPresets}
-            onChange={(value) =>
-              onFailoverChange({
-                max_request_mib: Math.min(
-                  sliderMax,
-                  Math.max(8, Math.round(value))
-                ),
-              })
-            }
-          >
-            {exceedsCeiling ? (
-              <p role='alert' className='text-xs text-destructive'>
-                当前配置值（{configuredMib} MiB）高于进程 KIN_MAX_BODY 上限（
-                {ceilingMib} MiB），入站实际封顶为 {ceilingMib}{' '}
-                MiB；需提高环境变量 KIN_MAX_BODY 并重启控制面才能生效。
-              </p>
-            ) : ceilingMib != null ? (
-              <p className='text-xs text-muted-foreground'>
-                当前进程 KIN_MAX_BODY 有效上限为 {ceilingMib} MiB
-                {ceilingMib < 128 ? '（滑块已按进程上限封顶）' : ''}。
-              </p>
-            ) : null}
-          </SliderSetting>
-        </fieldset>
       </PaneSection>
 
       <Dialog

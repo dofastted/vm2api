@@ -233,6 +233,8 @@ export type UsageLogRow = {
   /** 长上下文（1M）计价档是否生效；null = 未计价。 */
   context1mApplied: boolean | null
   reasoningEffort: ReasoningEffort | null
+  /** 实际发往槽位/上游的思考强度（发生映射或夹紧时与 reasoningEffort 不同，如 ultra → xhigh）。历史行为 null。 */
+  actualReasoningEffort?: ReasoningEffort | null
   /** 读时派生，不落库。 */
   errorClass: string | null
   errorLabel: string | null

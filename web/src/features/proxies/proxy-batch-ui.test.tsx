@@ -563,6 +563,10 @@ describe('Anthropic badge in the proxy list', () => {
         c === wide.cols[i] ? [] : [[c, wide.cols[i]]]
       )
       expect(diff).toEqual([['36px', '80px']])
+      // Header and rows are separate grids: an `auto` track is 0px in the header and
+      // ~56px in a row, so the fr tracks differ and rows drift left of the header.
+      expect(narrow.cols.some((c) => c === 'auto')).toBe(false)
+      expect(wide.cols.some((c) => c === 'auto')).toBe(false)
     }
   })
 

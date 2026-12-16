@@ -242,12 +242,22 @@ export function geminiSlot(
       ? accountError
       : null) ??
     undefined
-  const seatsMax =
+  const configuredMax =
     typeof environment.max_concurrency === 'number' &&
     Number.isFinite(environment.max_concurrency) &&
     environment.max_concurrency > 0
       ? environment.max_concurrency
       : null
+  const seatsMax =
+    typeof environment.effective_max_concurrency === 'number' &&
+    Number.isFinite(environment.effective_max_concurrency) &&
+    environment.effective_max_concurrency > 0
+      ? environment.effective_max_concurrency
+      : configuredMax != null
+        ? environment.auth_method === 'api_key'
+          ? configuredMax
+          : 1
+        : null
   const activeSlots =
     typeof environment.inflight === 'number' &&
     Number.isSafeInteger(environment.inflight) &&
@@ -391,6 +401,15 @@ export function geminiSlot(
       ? { unschedulable_reason: unschedulableReason }
       : {}),
     unschedulable_text: unschedulableText,
+    ...(environment.health_mode !== undefined
+      ? { health_mode: environment.health_mode }
+      : {}),
+    ...(environment.health_verdict !== undefined
+      ? { health_verdict: environment.health_verdict }
+      : {}),
+    ...(Array.isArray(environment.model_cooldowns)
+      ? { model_cooldowns: environment.model_cooldowns }
+      : {}),
     ...(unschedulableDetail
       ? {
           unschedulable_detail: {

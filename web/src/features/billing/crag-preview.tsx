@@ -444,7 +444,7 @@ export function PreviewCanvas({
   }
 
   const selectedPlan = quotedPlan ?? plans[0]
-  const unitLabel = isGemini ? '席位' : '槽位'
+  const unitLabel = isGemini ? '授权名额' : '槽位'
   const summaryFields: Array<[string, string]> = isGemini
     ? accessPass && commerce
       ? [
@@ -464,9 +464,9 @@ export function PreviewCanvas({
         ]
       : [
           ['订阅状态', '订阅有效（预览）'],
-          ['席位额度', '10'],
-          ['已占用席位', '0'],
-          ['可用席位', '10'],
+          ['授权额度', '10'],
+          ['已占用授权名额', '0'],
+          ['可用授权名额', '10'],
           ['到期', '—'],
         ]
     : [
@@ -579,7 +579,7 @@ export function PreviewCanvas({
 
         <section
           aria-label={
-            isGemini ? 'CRAGGemini 订阅与席位概况' : 'CRAG 订阅与运行概况'
+            isGemini ? 'CRAGGemini 订阅与授权名额概况' : 'CRAG 订阅与运行概况'
           }
           className='overflow-hidden rounded-xl border bg-card shadow-xs'
         >
@@ -610,12 +610,12 @@ export function PreviewCanvas({
           <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t px-4 py-2 text-xs text-muted-foreground'>
             <p className='min-w-0'>
               {isGemini
-                ? 'CRAGGemini 订阅与 Claude CRAG 互相独立，仅用于本机 Google OAuth Gemini 环境席位，不占用 Claude 槽位。'
+                ? 'CRAGGemini 订阅与 Claude CRAG 互相独立，仅用于本机 Google OAuth Gemini 环境授权名额，不占用 Claude 槽位。'
                 : '本机与集群的 Docker、KVM 槽共享同一份订阅额度'}
             </p>
             <span className='font-medium text-primary'>
               {isGemini
-                ? '前往 Gemini 宿主环境管理席位'
+                ? '前往 Gemini 宿主环境管理授权名额'
                 : '前往内核页切换 VM 内核'}
             </span>
           </div>
@@ -860,7 +860,7 @@ export function PreviewCanvas({
 
                   <div className='flex flex-wrap items-center justify-between gap-2 border-t border-primary/15 pt-3 text-xs'>
                     <span className='text-muted-foreground'>
-                      仅需购买 1 次永久授权，后续如需更多席位可随时按{' '}
+                      仅需购买 1 次永久授权，后续如需更多授权名额可随时按{' '}
                       <span className='font-medium text-foreground tabular-nums'>
                         {yuan(commerce.unit_amount_minor)}/槽/月
                       </span>{' '}

@@ -286,4 +286,52 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
     expect(html).toContain('正常结束 (end_turn)')
     expect(html).toContain('CRAGGemini (craggemini)')
   })
+
+  it('renders requested/actual thinking effort mapping (ultra/xhigh) styled by actual effort', () => {
+    const mappedHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'verified',
+            errorCode: null,
+            errorDetails: null,
+            model: 'gemini-4-hydrogen',
+            originalModel: 'gemini-4-hydrogen',
+            actualResponseModel: 'gemini-4-hydrogen',
+            reasoningEffort: 'ultra',
+            actualReasoningEffort: 'xhigh',
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(mappedHtml).toContain('思考强度')
+    expect(mappedHtml).toContain('text-red-700')
+    expect(mappedHtml).toMatch(/ultra<\/span><span[^>]*>\/<\/span><span>xhigh/)
+
+    const nativeUltraHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <SummaryTab
+          row={baseRow({
+            statusCode: 200,
+            upstreamStatus: 200,
+            finalState: 'verified',
+            errorCode: null,
+            errorDetails: null,
+            model: 'gpt-6.2-sol',
+            originalModel: 'gpt-6.2-sol',
+            actualResponseModel: 'gpt-6.2-sol',
+            reasoningEffort: 'ultra',
+            actualReasoningEffort: 'ultra',
+          })}
+          scrollToRedirect={false}
+        />
+      </TooltipProvider>
+    )
+    expect(nativeUltraHtml).toContain('text-purple-800')
+    expect(nativeUltraHtml).toContain('>ultra<')
+    expect(nativeUltraHtml).not.toContain('ultra/xhigh')
+  })
 })

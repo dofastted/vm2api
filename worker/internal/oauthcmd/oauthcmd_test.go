@@ -196,7 +196,7 @@ func TestResetStatusRequestsCedarEmber(t *testing.T) {
 	if gotPath != "/api/oauth/usage?cedar_ember=1&skip_spend=1" || gotBeta != "oauth-2025-04-20" || gotApp != "cli" {
 		t.Fatalf("path=%q beta=%q app=%q", gotPath, gotBeta, gotApp)
 	}
-	if gotUA != "claude-cli/2.1.293 (external, cli)" {
+	if gotUA != "claude-cli/2.1.337 (external, cli)" {
 		t.Fatalf("user-agent=%q", gotUA)
 	}
 }

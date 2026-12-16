@@ -7,11 +7,20 @@ import { cn } from '@/lib/utils'
 import { useServerDraft } from '@/hooks/use-server-draft'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { apiKeysQueryOptions } from '@/features/keys/queries'
 import { SaveBar } from '@/features/settings/save-bar'
 import { Group, ToggleItem, ToggleList } from './blocks'
-import { jevInterceptQueryOptions } from './queries'
+import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
+import { formatDurationMinutes } from './upstream-400'
 
 const RULE_LABELS: Record<string, string> = {
   nsfw: '色情',
@@ -43,20 +52,24 @@ function ruleKey(rules: PolicyRule[] = []) {
 type Draft = {
   hard_regex_enabled: boolean
   openai_platform_enabled: boolean
+  google_platform_enabled: boolean
   expand_base64: boolean
   strip_reminders: boolean
   rules: PolicyRule[]
   patterns: string
+  bypass_api_key_id: string
 }
 
 function draftOf(data: JevInterceptConfig): Draft {
   return {
     hard_regex_enabled: data.hard_regex_enabled,
     openai_platform_enabled: data.openai_platform_enabled === true,
+    google_platform_enabled: data.google_platform_enabled === true,
     expand_base64: data.expand_base64 !== false,
     strip_reminders: data.strip_reminders !== false,
     rules: data.rules || [],
     patterns: (data.patterns || []).join('\n'),
+    bypass_api_key_id: data.bypass_api_key_id || '',
   }
 }
 
@@ -64,10 +77,12 @@ function draftDiffers(draft: Draft, saved: Draft) {
   return (
     draft.hard_regex_enabled !== saved.hard_regex_enabled ||
     draft.openai_platform_enabled !== saved.openai_platform_enabled ||
+    draft.google_platform_enabled !== saved.google_platform_enabled ||
     draft.expand_base64 !== saved.expand_base64 ||
     draft.strip_reminders !== saved.strip_reminders ||
     ruleKey(draft.rules) !== ruleKey(saved.rules) ||
-    linesOf(draft.patterns).join('\n') !== linesOf(saved.patterns).join('\n')
+    linesOf(draft.patterns).join('\n') !== linesOf(saved.patterns).join('\n') ||
+    draft.bypass_api_key_id !== saved.bypass_api_key_id
   )
 }
 
@@ -88,6 +103,8 @@ export function HardRegexSettings({
 }) {
   const qc = useQueryClient()
   const q = useQuery(jevInterceptQueryOptions())
+  const apiKeys = useQuery(apiKeysQueryOptions())
+  const guards = useQuery(refusalGuardsQueryOptions())
   const [draft, setDraft] = useServerDraft(q.data, draftOf, draftDiffers)
   const listRef = useRef<HTMLUListElement>(null)
 
@@ -110,9 +127,11 @@ export function HardRegexSettings({
       const body: Record<string, unknown> = {
         hard_regex_enabled: draft.hard_regex_enabled,
         openai_platform_enabled: draft.openai_platform_enabled,
+        google_platform_enabled: draft.google_platform_enabled,
         expand_base64: draft.expand_base64,
         strip_reminders: draft.strip_reminders,
         patterns: linesOf(draft.patterns),
+        bypass_api_key_id: draft.bypass_api_key_id,
       }
       const builtin = q.data?.builtin_rules || []
       const current = draft.rules.filter((rule) => rule.source.trim())
@@ -150,6 +169,9 @@ export function HardRegexSettings({
       ),
     })
   const enabledCount = draft.rules.filter((r) => r.enabled !== false).length
+  const sessionBlockLabel = formatDurationMinutes(
+    guards.data?.risk_audit?.session_block_minutes
+  )
 
   return (
     <div className='space-y-8 p-4'>
@@ -157,7 +179,7 @@ export function HardRegexSettings({
         <ToggleList>
           <ToggleItem
             label='硬正则'
-            desc='命中后直接拒绝、不再转发上游。普通规则仅拒绝本次请求（400），色情规则强制封禁，思考泄露仅封会话 10 分钟。'
+            desc={`命中后直接拒绝、不再转发上游。普通规则仅拒绝本次请求（400），色情规则强制封禁，思考泄露仅封会话 ${sessionBlockLabel}。`}
           >
             <Switch
               checked={draft.hard_regex_enabled}
@@ -168,12 +190,23 @@ export function HardRegexSettings({
           </ToggleItem>
           <ToggleItem
             label='OpenAI 平台'
-            desc='默认 Anthropic Claude 与 Google Gemini 进关卡；没设账号范围时，GPT 默认不过关卡。设了范围后，只有命中的平台和套餐进关卡'
+            desc='默认仅 Anthropic Claude 进关卡；没设账号范围时，GPT 与 Google Gemini 默认不过关卡。设了范围后，只有命中的平台和套餐进关卡'
           >
             <Switch
               checked={draft.openai_platform_enabled}
               onCheckedChange={(v) =>
                 setDraft({ ...draft, openai_platform_enabled: v })
+              }
+            />
+          </ToggleItem>
+          <ToggleItem
+            label='Google 平台'
+            desc='没设账号范围时，Google / Gemini 默认不过拦截关卡；开启后或账号范围命中 google:* 时才进入硬正则、蒸馏与 JEV 关卡'
+          >
+            <Switch
+              checked={draft.google_platform_enabled}
+              onCheckedChange={(v) =>
+                setDraft({ ...draft, google_platform_enabled: v })
               }
             />
           </ToggleItem>
@@ -201,6 +234,51 @@ export function HardRegexSettings({
             <span className='text-xs text-muted-foreground'>由蒸馏关控制</span>
           </ToggleItem>
         </ToggleList>
+      </Group>
+
+      <Group
+        title='单个 API Key 豁免'
+        hint='所选 Key 只跳过硬正则、蒸馏与 JEV。Refusal Guard、封禁和强制检查仍会执行。'
+      >
+        <div className='flex flex-wrap items-center gap-3'>
+          <Select
+            value={draft.bypass_api_key_id || 'none'}
+            onValueChange={(value) =>
+              setDraft({
+                ...draft,
+                bypass_api_key_id: value === 'none' ? '' : value,
+              })
+            }
+          >
+            <SelectTrigger aria-label='JEV 豁免 API Key' className='min-w-64'>
+              <SelectValue placeholder='不豁免任何 Key' />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='none'>不豁免任何 Key</SelectItem>
+              {(apiKeys.data?.keys || []).map((key) => (
+                <SelectItem key={key.id} value={key.id}>
+                  {key.name || key.key_prefix || key.id}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {draft.bypass_api_key_id ? (
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='cursor-pointer'
+              onClick={() => setDraft({ ...draft, bypass_api_key_id: '' })}
+            >
+              清除豁免
+            </Button>
+          ) : null}
+          {apiKeys.error ? (
+            <span className='text-xs text-destructive' role='alert'>
+              {(apiKeys.error as Error).message}
+            </span>
+          ) : null}
+        </div>
       </Group>
 
       <Group

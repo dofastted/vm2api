@@ -66,7 +66,7 @@ export function regionShort(country: string): string {
 }
 
 export type RegionTally = {
-  /** 当前其它筛选（席位 / 健康 / 搜索）下命中的条数。 */
+  /** 当前其它筛选（槽位绑定 / 健康 / 搜索）下命中的条数。 */
   count: number
   /** 命中项里可绑代理的空位合计。 */
   free: number

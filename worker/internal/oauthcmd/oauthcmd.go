@@ -225,9 +225,9 @@ func validateOperation(op string) error {
 
 func oauthHTTPClient(cfg config.Config) (*http.Client, error) {
 	if strings.TrimSpace(cfg.EgressMode) == "transparent" {
-		return upstream.NewTransparentOAuthHTTPClient(requestTimeout)
+		return upstream.NewTransparentAnthropicOAuthHTTPClient(requestTimeout)
 	}
-	return upstream.NewOAuthHTTPClient(cfg.ProxyURL, cfg.ProxyRequired, requestTimeout)
+	return upstream.NewAnthropicOAuthHTTPClient(cfg.ProxyURL, cfg.ProxyRequired, requestTimeout)
 }
 
 func requestHeaders(cfg config.Config, op string) map[string]string {
@@ -246,13 +246,13 @@ func userAgent(cfg config.Config) string {
 	if version := strings.TrimSpace(cfg.CLIVersion); version != "" {
 		return "claude-cli/" + version + " (external, cli)"
 	}
-	return "claude-cli/2.1.293 (external, cli)"
+	return "claude-cli/2.1.337 (external, cli)"
 }
 
 func claudeResetUserAgent(cfg config.Config) string {
 	version := strings.TrimSpace(cfg.CLIVersion)
 	if version == "" {
-		version = "2.1.293"
+		version = "2.1.337"
 	}
 	return "claude-cli/" + version + " (external, cli)"
 }
