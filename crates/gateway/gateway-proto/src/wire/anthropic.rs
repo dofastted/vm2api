@@ -4372,7 +4372,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                     .is_some_and(|blk| blk.open && blk.kind == AnthropicBlockKind::Thinking);
                 if !is_open_thinking_at_index && self.has_text_block {
                     // Never open a trailing empty `thinking` block after `text` (#4159);
-                    // stash any Gemini thoughtSignature for a subsequent `tool_use` and drop on `Stop`.
+                    // Stash any Gemini thoughtSignature for tool turns and drop it on pure-text turns.
                     self.attach_or_emit_gemini_thought_signature(out, &signature, false);
                     return Ok(());
                 }
@@ -4748,9 +4748,13 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                 reason,
                 stop_sequence,
             } => {
-                self.pending_gemini_thought_signature = None;
                 self.ensure_message_start(out);
                 self.close_open_blocks(out, None, true);
+                if let Some(sig) = self.pending_gemini_thought_signature.take()
+                    && self.has_tool_call
+                {
+                    self.attach_or_emit_gemini_thought_signature(out, &sig, true);
+                }
 
                 let effective_reason = if self.has_tool_call && reason == FlatStopReason::EndTurn {
                     FlatStopReason::ToolUse

@@ -4982,6 +4982,65 @@ mod tests {
     }
 
     #[test]
+    fn decoder_preserves_signature_arriving_after_anthropic_tool_use_4159() {
+        use bytes::BytesMut;
+        use gateway_proto::wire::anthropic::{AnthropicResponseRenderer, AnthropicStreamEncoder};
+        use gateway_proto::wire::{ClientResponseRenderer, ClientStreamEncoder};
+
+        for thought in [false, true] {
+            let signature = "CiQBIx_gemini_late_tool_turn_signature_4159";
+            let mut decoder = GeminiUpstreamEventDecoder::new(
+                Some(CompactString::const_new("acct-late-sig-4159")),
+                "gemini-3-pro",
+            );
+            let frame = json!({
+                "responseId": "resp_late_sig_4159",
+                "candidates": [{
+                    "content": { "role": "model", "parts": [
+                        { "text": "Checking" },
+                        { "functionCall": { "name": "lookup", "args": { "key": "demo" } } },
+                        { "thought": thought, "text": "", "thoughtSignature": signature }
+                    ] },
+                    "finishReason": "STOP"
+                }]
+            });
+            let mut events = Vec::new();
+            decoder
+                .decode_chunk(None, &frame.to_string(), &mut events)
+                .unwrap();
+            decoder.finish(&mut events).unwrap();
+
+            let mut encoder = AnthropicStreamEncoder::new();
+            let mut collector = FlatResultCollector::new();
+            let mut buffer = BytesMut::new();
+            for event in events {
+                collector.push(event.clone());
+                encoder.encode(event, &mut buffer).unwrap();
+            }
+            encoder.finish(&mut buffer).unwrap();
+            let rendered = AnthropicResponseRenderer
+                .render(&collector.finish().unwrap())
+                .unwrap();
+            let response: Value = serde_json::from_slice(&rendered.body).unwrap();
+            assert_eq!(response["content"][0]["signature"], signature);
+            assert_eq!(response["stop_reason"], "tool_use");
+
+            let sse = std::str::from_utf8(&buffer).unwrap();
+            let (_, after_tool) = sse
+                .split_once("\"type\":\"tool_use\"")
+                .expect("streamed tool_use");
+            let (before_stop, _) = after_tool
+                .split_once("\"stop_reason\":\"tool_use\"")
+                .expect("streamed stop_reason");
+            assert!(
+                before_stop.contains(signature),
+                "missing late signature: {sse}"
+            );
+            assert_eq!(sse.matches(signature).count(), 1);
+        }
+    }
+
+    #[test]
     fn builder_preserves_compaction_summaries_and_isolates_compact_turns() {
         let enc = gateway_proto::wire::openai_responses::encode_compaction_summary(
             "Prior checkpoint summary",
