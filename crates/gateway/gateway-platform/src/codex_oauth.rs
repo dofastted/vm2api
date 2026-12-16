@@ -1373,14 +1373,14 @@ pub(crate) fn build_responses_instructions_and_input_for_slot(
                                 == Some("input_video_reference")
                             {
                                 pending_user_parts.push(opaque_val);
-                                continue;
+                            } else {
+                                flush_user(
+                                    &mut input,
+                                    &mut pending_user_parts,
+                                    &mut promoted_tool_attachments,
+                                );
+                                input.push(opaque_val);
                             }
-                            flush_user(
-                                &mut input,
-                                &mut pending_user_parts,
-                                &mut promoted_tool_attachments,
-                            );
-                            input.push(opaque_val);
                         }
                     }
                     FlatBlock::ToolCall { .. } | FlatBlock::InlineToolOp(_) => {}
@@ -3232,6 +3232,35 @@ mod tests {
                     .contains("input_video_reference")
             );
         }
+    }
+
+    #[test]
+    fn responses_video_reference_preserves_following_directive() {
+        use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
+        let reference =
+            json!({"type":"input_video_reference","execution":"client","video_id":"clip"});
+        let raw = serde_json::to_vec(&json!({"model":"gpt-6.3-astra","input":[
+            {"role":"user","content":"start"},
+            {"role":"assistant","content":"ready"},
+            {"role":"user","content":[reference]},
+            {"role":"developer","content":"only report the colors"},
+            {"role":"user","content":"go"}
+        ]}))
+        .unwrap();
+        let mut req = OpenAiResponsesWireParser
+            .parse(&raw, &HeaderMap::new())
+            .unwrap();
+        req.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(req));
+        let ctx = SlotContext::new(TargetChannel::CodexOAuth, "video-slot");
+        let payload = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap().payload;
+        assert_eq!(payload.input[2]["content"][0], reference);
+        assert_eq!(payload.input[3]["role"], "developer");
+        assert_eq!(
+            payload.input[3]["content"][0]["text"],
+            "only report the colors"
+        );
+        assert_eq!(payload.input[4]["content"][0]["text"], "go");
     }
 
     #[test]
