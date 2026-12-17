@@ -1650,6 +1650,17 @@ pub fn is_session_side_call(body: &Value) -> bool {
     if system_lower.starts_with("you are a title generator") {
         return true;
     }
+    // Auto Mode's standalone safeguard classifier: a security-monitor system block plus
+    // the conversation transcript to classify. It is a per-tool-call side request, not a
+    // conversation turn — letting it take the session gate queues it ahead of the next
+    // real turn in the same-session FIFO and serializes the whole session behind
+    // classifier round-trips. Shape-based (no official-CC origin requirement, same as
+    // the title-generator branch above): the block prefix and markers are hard to
+    // forge and a false positive only costs the ephemeral-probe path (probe scheduling,
+    // no seat), which is exactly what a classifier wants anyway.
+    if crate::inbound::find_security_monitor_system_block(body.get("system")) {
+        return true;
+    }
     if trimmed.encode_utf16().count() > SIDE_CALL_MAX_CHARS {
         return false;
     }
@@ -2418,6 +2429,46 @@ mod tests {
     use super::*;
     use http::header::{HeaderName, HeaderValue};
     use serde_json::json;
+
+    #[test]
+    fn auto_mode_classifier_shape_is_a_session_side_call() {
+        // The Auto Mode safeguard classifier: a security-monitor system block plus the
+        // transcript to classify. It must not take the session gate (per-tool-call side
+        // request), independent of the official-CC origin check.
+        let monitor_block = format!(
+            "{}\n{}",
+            crate::inbound::CLAUDE_CODE_SECURITY_MONITOR_PREFIX,
+            {
+                let markers = crate::inbound::CLAUDE_CODE_SECURITY_MONITOR_MARKERS.join("\n");
+                let pad = crate::inbound::CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN
+                    .saturating_sub(markers.chars().count() + 1);
+                format!("{markers}\n{}", "x".repeat(pad))
+            }
+        );
+        let body = json!({
+            "model": "claude-sonnet-5",
+            "system": [
+                {"type": "text", "text": monitor_block}
+            ],
+            "messages": [
+                {"role": "user", "content": "<transcript>tool result transcript</transcript>"}
+            ]
+        });
+        assert!(
+            is_session_side_call(&body),
+            "security-monitor classifier shape must classify as a session side call"
+        );
+        // Without the monitor block, a single-user-message request is NOT a side call.
+        let plain = json!({
+            "model": "claude-sonnet-5",
+            "system": [{"type": "text", "text": "You are a helpful assistant."}],
+            "messages": [{"role": "user", "content": "hello"}]
+        });
+        assert!(
+            !is_session_side_call(&plain),
+            "ordinary single-turn request must not become a side call"
+        );
+    }
 
     #[test]
     fn alterdo_two_projects_same_first_prompt_derive_distinct_sessions() {
