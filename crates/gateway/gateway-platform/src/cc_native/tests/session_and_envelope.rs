@@ -5,7 +5,7 @@ use super::helpers::{count_cache_control, extract_top_level_json_keys};
 use gateway_ir::{
     CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE, ClientOrigin, DirectiveRole, FlatItem,
     FlatResultCollector, FlatToolDef, NormalizedFlatRequest, OfficialCcOriginTier, RoutingFacts,
-    TurnControls, WireProtocol,
+    TurnControls, VendorSignature, WireProtocol,
 };
 #[allow(unused_imports)]
 use std::sync::Arc;
