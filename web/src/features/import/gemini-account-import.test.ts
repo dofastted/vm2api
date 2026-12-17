@@ -620,4 +620,52 @@ describe('parseGeminiAccountImportData & parseGeminiAccountImportText', () => {
       )
     ).toThrow(/导入 JSON 包/)
   })
+
+  // #4392: AGY >= 1.5.2x marks a unified consumer token with `unified: true`. Dropping it here
+  // means the host later sees only the OAuth client that accepted the refresh, which flips a
+  // consumer account to gcp and makes AGY report "not logged in".
+  test('carries an explicit unified marker through to the host payload', () => {
+    const parsed = parseGeminiAccountImportData({
+      token: {
+        access_token: 'ya29.synthetic-access-token-for-tests',
+        refresh_token: '1//06SyntheticUnifiedFixture_abc',
+        expiry: '2099-01-01T00:00:00Z',
+      },
+      auth_method: 'consumer',
+      unified: true,
+    })
+    expect(parsed.accounts[0]).toMatchObject({
+      kind: 'oauth',
+      oauth_account: {
+        refresh_token: '1//06SyntheticUnifiedFixture_abc',
+        auth_method: 'consumer',
+        unified: true,
+      },
+    })
+  })
+
+  test('keeps unified:false and never invents the marker', () => {
+    const explicitFalse = parseGeminiAccountImportData({
+      refresh_token: '1//06SyntheticUnifiedFalse_abc',
+      auth_method: 'consumer',
+      unified: false,
+    })
+    expect(explicitFalse.accounts[0]).toMatchObject({
+      oauth_account: { unified: false },
+    })
+
+    // Missing stays missing, and a non-boolean is ignored rather than coerced.
+    for (const input of [
+      { refresh_token: '1//06SyntheticNoMarker_abc' },
+      { refresh_token: '1//06SyntheticNoMarker_abc', unified: 'true' },
+      { refresh_token: '1//06SyntheticNoMarker_abc', unified: 1 },
+    ]) {
+      const parsed = parseGeminiAccountImportData(input)
+      const account = parsed.accounts[0]
+      expect(account.kind).toBe('oauth')
+      expect(
+        account.kind === 'oauth' && 'unified' in account.oauth_account
+      ).toBe(false)
+    }
+  })
 })
