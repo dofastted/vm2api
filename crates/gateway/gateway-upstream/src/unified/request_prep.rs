@@ -1,0 +1,2697 @@
+//! Request preparation, scheduler identity, model/pool routing, prompt/cache policy, sanitizer prefix caching, and channel resolution.
+
+use super::*;
+
+#[derive(Clone, Debug)]
+pub(super) struct UnifiedSchedulerIdentityResolution {
+    pub(super) effective_pre_session_id: Option<CompactString>,
+    pub(super) legacy_session_id: Option<CompactString>,
+    pub(super) audit_session_id: Option<CompactString>,
+    pub(super) session_id_source: Option<CompactString>,
+    pub(super) parent_session_id: Option<CompactString>,
+    pub(super) is_ephemeral_probe: bool,
+    pub(super) has_stable_session: bool,
+}
+
+pub(super) fn resolve_unified_scheduler_identity(
+    ctx: &UnifiedRequestContext,
+    facts: &gateway_ir::RoutingFacts,
+    origin_pool_id: &PoolId,
+    effective_device_id: Option<&CompactString>,
+    inbound_body_json: &Value,
+    inbound_parent_session_id: Option<&CompactString>,
+    is_anthropic_count_tokens: bool,
+) -> UnifiedSchedulerIdentityResolution {
+    let resolved = resolve_scheduler_session_identity_with_model(
+        &SessionIdentityInput {
+            request_id: ctx.request_id.as_str(),
+            pool_id: origin_pool_id.as_str(),
+            api_key_id: ctx.api_key.id.as_str(),
+            machine_id: effective_device_id.map(CompactString::as_str),
+            explicit_metadata_session_id: facts.session_key.as_deref().unwrap_or(""),
+            explicit_parent_session_id: inbound_parent_session_id.map(CompactString::as_str),
+            headers: &ctx.headers,
+            body_json: inbound_body_json,
+        },
+        (!facts.requested_model.trim().is_empty()).then_some(facts.requested_model.as_str()),
+    );
+    // Exempt Claude Code `OfficialAuxiliary` / `summary_fork` / mid-turn side-calls from
+    // `SessionGate` FIFO serialization (matching Node `handle-protocol.mjs` / `sticky-router.mjs`)
+    // so concurrent title/compaction/WebFetch/summary calls never time out behind a long main turn.
+    let is_explicit_cache = resolved.session_id_source.as_deref() == Some("explicit_cache");
+    let has_auxiliary_class_header = facts.client_origin.is_verified_official_cc()
+        && ctx
+            .headers
+            .get("x-claude-code-request-class")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("auxiliary"));
+    let is_builtin_auxiliary_task = matches!(
+        gateway_proto::wire::anthropic::classify_anthropic_builtin_task_kind(
+            inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        ),
+        Some("title" | "auto_mode_classifier")
+    );
+    let is_auxiliary_or_side_call = !is_explicit_cache
+        && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesWs
+        && (matches!(
+            facts.client_origin,
+            ClientOrigin::OfficialClaudeCode {
+                tier: OfficialCcOriginTier::OfficialAuxiliary,
+                ..
+            }
+        ) || has_auxiliary_class_header
+            || is_builtin_auxiliary_task
+            || resolved.session_id_source.as_deref() == Some("summary_fork")
+            || is_official_auxiliary_request(inbound_body_json, None)
+            || is_session_side_call(inbound_body_json));
+    let is_ephemeral_probe = is_anthropic_count_tokens
+        || is_auxiliary_or_side_call
+        || (ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesWs
+            && resolved.is_ephemeral_probe);
+    let has_stable_session = matches!(
+        resolved.session_id_source.as_deref(),
+        Some(
+            "explicit_cache"
+                | "explicit"
+                | "subagent"
+                | "derived_multi_turn"
+                | "derived_first_turn"
+        )
+    );
+    let effective_pre_session_id = if has_stable_session {
+        Some(resolved.session_id)
+    } else {
+        Some(CompactString::from(uuid::Uuid::new_v4().to_string()))
+    };
+    let legacy_session_id = if has_stable_session {
+        resolved.legacy_session_id
+    } else {
+        None
+    };
+    let session_id_source = resolved
+        .session_id_source
+        .or_else(|| Some(CompactString::const_new("generated_random")));
+    let parent_session_id = resolved
+        .parent_session_id
+        .or_else(|| inbound_parent_session_id.cloned());
+    UnifiedSchedulerIdentityResolution {
+        effective_pre_session_id,
+        legacy_session_id,
+        audit_session_id: resolved.audit_session_id,
+        session_id_source,
+        parent_session_id,
+        is_ephemeral_probe,
+        has_stable_session,
+    }
+}
+
+pub(super) fn inbound_body_has_tools(val: &Value) -> bool {
+    gateway_proto::session_identity::body_has_tools(val)
+}
+
+/// `true` when the attempt carries `video/*` media (top-level or inside a tool result); used to
+/// weight the Gemini first-byte budget for slow video sampling.
+pub(super) fn draft_has_video(draft: &AttemptDraft) -> bool {
+    draft.items().iter().any(|it| match &it.block {
+        FlatBlock::Media(m) => m.kind == gateway_ir::MediaKind::Video,
+        FlatBlock::ToolResult { attachments, .. } => attachments
+            .iter()
+            .any(|m| m.kind == gateway_ir::MediaKind::Video),
+        _ => false,
+    })
+}
+
+/// Enabled target platform mask passed from `gateway-bin` (`KIN_RUST_DATAPLANE_PLATFORMS`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct EnabledTargetPlatforms {
+    pub anthropic: bool,
+    pub codex: bool,
+    pub gemini: bool,
+    pub api: bool,
+}
+
+impl EnabledTargetPlatforms {
+    pub const fn all() -> Self {
+        Self {
+            anthropic: true,
+            codex: true,
+            gemini: true,
+            api: true,
+        }
+    }
+
+    pub fn allows_family_or_api(&self, family: ModelFamily, has_api_candidate: bool) -> bool {
+        let oauth_ok = match family {
+            ModelFamily::Claude => self.anthropic,
+            ModelFamily::Openai => self.codex,
+            ModelFamily::Gemini => self.gemini,
+            ModelFamily::Other => self.anthropic || self.codex || self.gemini || self.api,
+        };
+        oauth_ok || (has_api_candidate && self.api)
+    }
+
+    pub fn allows_node_type(&self, nt: NodeType) -> bool {
+        match nt {
+            NodeType::ClaudeVm => self.anthropic,
+            NodeType::CodexVm => self.codex,
+            NodeType::GeminiEnv => self.gemini,
+            NodeType::ApiEndpoint => self.api,
+        }
+    }
+
+    /// Evaluates whether the concrete target channel is enabled in `KIN_RUST_DATAPLANE_PLATFORMS`.
+    /// Enabling `anthropic` automatically covers `ApiDirect(Anthropic)`, `codex` covers
+    /// `ApiDirect(OpenAiChat | OpenAiResponses)`, `gemini` covers `ApiDirect(Gemini)`, and
+    /// `api` explicitly covers all three `ApiDirect` protocols.
+    pub fn allows_target_channel(&self, channel: TargetChannel) -> bool {
+        match channel {
+            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => self.anthropic,
+            TargetChannel::CodexOAuth => self.codex,
+            TargetChannel::GeminiCrag => self.gemini,
+            TargetChannel::GoogleAiPlan => true,
+            TargetChannel::ApiDirect(WireProtocol::Anthropic) => self.api || self.anthropic,
+            TargetChannel::ApiDirect(WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses) => {
+                self.api || self.codex
+            }
+            TargetChannel::ApiDirect(WireProtocol::Gemini) => self.api || self.gemini,
+        }
+    }
+}
+
+/// Explicit request-level override for Gemini transport selection (standalone access point
+/// `/v1/google-ai-plan/*` or optional `x-vm2api-gemini-transport` header).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GeminiTransportOverride {
+    GoogleAiPlanOnly,
+    CragGeminiOnly,
+}
+
+/// Resolves an explicit Gemini transport override from the request path (`/v1/google-ai-plan/*`)
+/// or `x-vm2api-gemini-transport` header.
+pub fn resolve_gemini_transport_override(
+    path: &str,
+    headers: &HeaderMap,
+) -> Option<GeminiTransportOverride> {
+    let lower_path = path.trim().to_ascii_lowercase();
+    if lower_path == "/v1/google-ai-plan"
+        || lower_path.starts_with("/v1/google-ai-plan/")
+        || lower_path == "/google-ai-plan"
+        || lower_path.starts_with("/google-ai-plan/")
+    {
+        return Some(GeminiTransportOverride::GoogleAiPlanOnly);
+    }
+    let raw_hdr = headers
+        .get("x-vm2api-gemini-transport")
+        .and_then(|v| v.to_str().ok())?
+        .trim()
+        .to_ascii_lowercase();
+    match raw_hdr.as_str() {
+        "google_ai_plan" | "google-ai-plan" | "official" | "official_forward" => {
+            Some(GeminiTransportOverride::GoogleAiPlanOnly)
+        }
+        "craggemini" | "crag" | "native" => Some(GeminiTransportOverride::CragGeminiOnly),
+        _ => None,
+    }
+}
+
+/// Unified inbound context for `FailoverRunner::execute_unified`.
+#[derive(Clone, Debug)]
+pub struct UnifiedRequestContext {
+    pub request_id: CompactString,
+    pub endpoint_kind: InboundEndpointKind,
+    pub method: String,
+    pub path: String,
+    pub headers: HeaderMap,
+    pub raw_body: Bytes,
+    pub api_key: ApiKeyAuthRecord,
+    pub client_ip: Option<CompactString>,
+    pub device_id: Option<CompactString>,
+    pub enabled_platforms: EnabledTargetPlatforms,
+}
+
+/// Outcome of `FailoverRunner::execute_unified`.
+#[derive(Debug)]
+pub enum UnifiedExecutionOutcome {
+    /// Target platform is disabled in `KIN_RUST_DATAPLANE_PLATFORMS`; caller should proxy to Node.
+    FallbackToNode,
+    /// Immediate HTTP JSON response (e.g. non-streaming completion, count_tokens, or localized error).
+    Immediate(RenderedClientResponse),
+    /// Committed streaming HTTP response (SSE or Gemini JSON Array stream).
+    Stream(GatewayStreamResponse),
+}
+
+// ============================================================================
+// Bounded In-Memory `previous_response_id` Conversation Store
+// ============================================================================
+
+pub fn classify_model_family_and_virtual_pool(
+    endpoint_kind: &InboundEndpointKind,
+    model: &str,
+) -> Option<(ModelFamily, &'static str)> {
+    let bare = model
+        .trim()
+        .rsplit('/')
+        .next()
+        .unwrap_or(model.trim())
+        .to_ascii_lowercase();
+    let bare = bare.strip_suffix("[1m]").unwrap_or(&bare);
+    if bare.is_empty() {
+        if matches!(endpoint_kind, InboundEndpointKind::Gemini { .. }) {
+            return Some((ModelFamily::Gemini, "__virtual_gemini__"));
+        }
+        return None;
+    }
+    if bare.starts_with("ag-claude-") || bare.starts_with("antigravity-claude-") {
+        return None;
+    }
+    if bare.starts_with("gemini-")
+        || bare.starts_with("anti-claude-")
+        || bare.starts_with("ag-")
+        || bare.starts_with("antigravity-")
+        || bare == "nano-banana-2"
+        || bare.starts_with("nano-banana-")
+    {
+        return Some((ModelFamily::Gemini, "__virtual_gemini__"));
+    }
+    if bare.starts_with("claude-")
+        || bare.starts_with("anthropic.claude-")
+        || bare == "auto"
+        || bare == "sonnet"
+        || bare == "opus"
+        || bare == "haiku"
+        || bare == "fable"
+        || bare.starts_with("sonnet-")
+        || bare.starts_with("opus-")
+        || bare.starts_with("haiku-")
+        || bare.starts_with("fable-")
+        || bare.starts_with("mythos-")
+    {
+        return Some((ModelFamily::Claude, "__virtual_claude__"));
+    }
+    if bare.starts_with("gpt-")
+        || bare.starts_with("chatgpt-")
+        || bare.starts_with("codex")
+        || bare.starts_with("o1")
+        || bare.starts_with("o3")
+        || bare.starts_with("o4")
+    {
+        return Some((ModelFamily::Openai, "__virtual_codex__"));
+    }
+    None
+}
+
+pub(super) fn pool_is_gemini_oauth_scoped(routing_raw: &Value, pool_id: &str) -> bool {
+    if pool_id.is_empty() {
+        return false;
+    }
+    if pool_id == "__virtual_gemini__" {
+        return true;
+    }
+    let check_entry = |entry: &Value| -> bool {
+        if entry
+            .get("group_type")
+            .or_else(|| entry.get("platform"))
+            .and_then(Value::as_str)
+            .is_some_and(|g| g.trim().eq_ignore_ascii_case("gemini"))
+        {
+            return true;
+        }
+        let has_gemini_envs = entry
+            .get("gemini_env_ids")
+            .or_else(|| entry.get("allowed_gemini_envs"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_vms = entry
+            .get("vm_ids")
+            .or_else(|| entry.get("allowed_vms"))
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        has_gemini_envs && !has_vms
+    };
+    match routing_raw.get("pools") {
+        Some(Value::Array(arr)) => arr.iter().any(|p| {
+            p.get("id").and_then(Value::as_str).unwrap_or("") == pool_id && check_entry(p)
+        }),
+        Some(Value::Object(map)) => map.get(pool_id).is_some_and(check_entry),
+        _ => false,
+    }
+}
+
+pub(super) fn is_gemini_oauth_scoped_request(
+    api_key: &ApiKeyAuthRecord,
+    explicit_pool_id: Option<&str>,
+    routing_raw: &Value,
+) -> bool {
+    if api_key.effective_category() == "api" {
+        return false;
+    }
+    if api_key.effective_group_type() == "gemini" {
+        return true;
+    }
+    if let Some(pid) = explicit_pool_id {
+        if pool_is_gemini_oauth_scoped(routing_raw, pid) {
+            return true;
+        }
+    }
+    if api_key.allowed_pool_ids.len() == 1
+        && pool_is_gemini_oauth_scoped(routing_raw, api_key.allowed_pool_ids[0].as_str())
+    {
+        return true;
+    }
+    false
+}
+
+pub(super) fn push_unique_node_key(keys: &mut Vec<NodeKey>, nk: NodeKey) {
+    if !keys.contains(&nk) {
+        keys.push(nk);
+    }
+}
+
+pub(super) fn format_endpoint_node_key(
+    ep_id: &str,
+    fleet_store: &dyn FleetSnapshotStore,
+) -> NodeKey {
+    if ep_id.contains(':') {
+        return CompactString::from(ep_id);
+    }
+    if let Some(ep) = fleet_store.get_api_endpoint(ep_id) {
+        if !ep.node_key.is_empty() {
+            return ep.node_key.clone();
+        }
+    }
+    CompactString::from(format!("api_endpoint:{ep_id}"))
+}
+
+pub(super) fn api_endpoint_protocol_family(raw_protocol: &str) -> Option<ModelFamily> {
+    let p = raw_protocol.trim().to_ascii_lowercase();
+    if matches!(
+        p.as_str(),
+        "anthropic" | "claude" | "anthropic_messages" | "messages"
+    ) || p.contains("anthropic")
+        || p.contains("claude")
+    {
+        return Some(ModelFamily::Claude);
+    }
+    if matches!(
+        p.as_str(),
+        "openai"
+            | "openai_auto"
+            | "openai_chat"
+            | "openai-chat"
+            | "openai_responses"
+            | "openai-responses"
+            | "responses"
+            | "chat"
+            | "codex"
+    ) || p.contains("openai")
+        || p.contains("codex")
+    {
+        return Some(ModelFamily::Openai);
+    }
+    if matches!(p.as_str(), "google" | "gemini") || p.contains("google") || p.contains("gemini") {
+        return Some(ModelFamily::Gemini);
+    }
+    None
+}
+
+pub(super) fn effective_target_model_family(
+    model_family: ModelFamily,
+    inbound_proto: Option<WireProtocol>,
+) -> Option<ModelFamily> {
+    if model_family != ModelFamily::Other {
+        return Some(model_family);
+    }
+    inbound_proto.map(|proto| match proto {
+        WireProtocol::Anthropic => ModelFamily::Claude,
+        WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses => ModelFamily::Openai,
+        WireProtocol::Gemini => ModelFamily::Gemini,
+    })
+}
+
+pub(super) fn api_endpoint_matches_request(
+    ep: &ApiEndpointRecord,
+    model_family: ModelFamily,
+    inbound_proto: Option<WireProtocol>,
+    requested_model: Option<&str>,
+) -> bool {
+    if !ep.enabled {
+        return false;
+    }
+    if let Some(want_family) = effective_target_model_family(model_family, inbound_proto) {
+        if api_endpoint_protocol_family(ep.protocol.as_str()) != Some(want_family) {
+            return false;
+        }
+    }
+    if let Some(model) = requested_model.map(str::trim).filter(|m| !m.is_empty()) {
+        if (!ep.model_aliases.is_empty() || !ep.model_map.is_empty())
+            && resolve_upstream_pool(ep, model).is_empty()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn push_matching_endpoint_node_keys(
+    keys: &mut Vec<NodeKey>,
+    api_key: &ApiKeyAuthRecord,
+    model_family: ModelFamily,
+    inbound_proto: Option<WireProtocol>,
+    requested_model: Option<&str>,
+    fleet_store: &dyn FleetSnapshotStore,
+) {
+    match api_key.constrained_endpoint_pins() {
+        Some(ep_ids) => {
+            for ep_id in ep_ids {
+                let lookup_id = ep_id
+                    .strip_prefix("api_endpoint:")
+                    .unwrap_or(ep_id.as_str());
+                if let Some(ep) = fleet_store.get_api_endpoint(lookup_id) {
+                    if !api_endpoint_matches_request(
+                        &ep,
+                        model_family,
+                        inbound_proto,
+                        requested_model,
+                    ) {
+                        continue;
+                    }
+                }
+                push_unique_node_key(keys, format_endpoint_node_key(ep_id.as_str(), fleet_store));
+            }
+        }
+        None => {
+            for ep in fleet_store.list_api_endpoints() {
+                if !api_endpoint_matches_request(&ep, model_family, inbound_proto, requested_model)
+                {
+                    continue;
+                }
+                let nk = if !ep.node_key.is_empty() {
+                    ep.node_key.clone()
+                } else {
+                    CompactString::from(format!("api_endpoint:{}", ep.id))
+                };
+                push_unique_node_key(keys, nk);
+            }
+        }
+    }
+}
+
+/// Request-aware `resolve_legacy_allowed_node_keys` filtering `api_endpoints` by upstream
+/// protocol (`model_family` / `inbound_proto`) and `model_aliases`/`model_map`/`prefix`.
+pub(crate) fn resolve_legacy_allowed_node_keys_for_request(
+    api_key: &ApiKeyAuthRecord,
+    model_family: ModelFamily,
+    inbound_proto: Option<WireProtocol>,
+    requested_model: Option<&str>,
+    fleet_store: &dyn FleetSnapshotStore,
+) -> Vec<NodeKey> {
+    let cat = api_key.effective_category();
+    if cat == "api" {
+        let mut keys = Vec::new();
+        push_matching_endpoint_node_keys(
+            &mut keys,
+            api_key,
+            model_family,
+            inbound_proto,
+            requested_model,
+            fleet_store,
+        );
+        if keys.is_empty() {
+            keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+        }
+        return keys;
+    }
+
+    if model_family == ModelFamily::Gemini {
+        let Some(gem_envs) = api_key.constrained_gemini_env_pins() else {
+            return Vec::new();
+        };
+        let mut keys: Vec<NodeKey> = gem_envs
+            .into_iter()
+            .map(|env_id| {
+                if env_id.contains(':') {
+                    env_id
+                } else {
+                    CompactString::from(format!("gemini_env:{env_id}"))
+                }
+            })
+            .collect();
+        if cat == "all" {
+            push_matching_endpoint_node_keys(
+                &mut keys,
+                api_key,
+                model_family,
+                inbound_proto,
+                requested_model,
+                fleet_store,
+            );
+        }
+        if keys.is_empty() {
+            keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+        }
+        return keys;
+    }
+
+    let Some(vm_ids) = api_key.constrained_vm_pins() else {
+        return Vec::new();
+    };
+    let mut keys: Vec<NodeKey> = vm_ids
+        .into_iter()
+        .filter_map(|vm| {
+            if vm.contains(':') {
+                if let Some(ep_id) = vm.strip_prefix("api_endpoint:") {
+                    if let Some(ep) = fleet_store.get_api_endpoint(ep_id) {
+                        if !api_endpoint_matches_request(
+                            &ep,
+                            model_family,
+                            inbound_proto,
+                            requested_model,
+                        ) {
+                            return None;
+                        }
+                    }
+                }
+                return Some(vm);
+            }
+            if let Some(rec) = fleet_store.get_vm(vm.as_str()) {
+                if !rec.node_key.is_empty() {
+                    return Some(rec.node_key.clone());
+                }
+            }
+            if let Some(ep) = fleet_store.get_api_endpoint(vm.as_str()) {
+                if !api_endpoint_matches_request(&ep, model_family, inbound_proto, requested_model)
+                {
+                    return None;
+                }
+                return Some(if !ep.node_key.is_empty() {
+                    ep.node_key.clone()
+                } else {
+                    CompactString::from(format!("api_endpoint:{}", ep.id))
+                });
+            }
+            let prefix = match model_family {
+                ModelFamily::Openai => "codex_vm",
+                ModelFamily::Gemini => "gemini_env",
+                ModelFamily::Claude | ModelFamily::Other => "claude_vm",
+            };
+            Some(CompactString::from(format!("{prefix}:{vm}")))
+        })
+        .collect();
+    if cat == "all" {
+        push_matching_endpoint_node_keys(
+            &mut keys,
+            api_key,
+            model_family,
+            inbound_proto,
+            requested_model,
+            fleet_store,
+        );
+    }
+    if keys.is_empty() {
+        keys.push(CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL));
+    }
+    keys
+}
+
+#[inline]
+pub(super) fn is_fable_51_model_id(s: &str) -> bool {
+    s.starts_with("claude-fable-5-1") || s.starts_with("claude-fable-5.1")
+}
+
+#[inline]
+pub(super) fn is_opus_55_model_id(s: &str) -> bool {
+    s.starts_with("claude-opus-5-5") || s.starts_with("claude-opus-5.5")
+}
+
+/// Match `model` against a slot's `allowed_models` allowlist
+/// (parity with `src/lib/pool/slot-model-gate.mjs:modelMatchesAllowlist`).
+pub(crate) fn model_matches_allowlist_entry(model: &str, allowed: &[CompactString]) -> bool {
+    if allowed.is_empty() {
+        return true;
+    }
+    let a = model.trim().to_ascii_lowercase();
+    if a.is_empty() {
+        return false;
+    }
+    for entry in allowed {
+        let b = entry.trim().to_ascii_lowercase();
+        if b.is_empty() {
+            continue;
+        }
+        if a == b {
+            return true;
+        }
+        if is_fable_51_model_id(&a) != is_fable_51_model_id(&b) {
+            continue;
+        }
+        if is_opus_55_model_id(&a) != is_opus_55_model_id(&b) {
+            continue;
+        }
+        if a.strip_prefix(b.as_str())
+            .is_some_and(|rest| rest.starts_with('-'))
+            || b.strip_prefix(a.as_str())
+                .is_some_and(|rest| rest.starts_with('-'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Collect `NodeKey`s currently denied/cooled for `model` on `VmRuntimeRecord`
+/// (`model_denied_until`, `model_states`, `allowed_models`) so `keep_pin_on_model_gate`
+/// borrows cleanly without breaking session sticky affinity.
+pub(crate) fn collect_model_gated_nodes_for_request(
+    fleet: &dyn FleetSnapshotStore,
+    model: &str,
+    explicit_pin_node_key: Option<&NodeKey>,
+    model_family: ModelFamily,
+    now_ms: u64,
+) -> Vec<NodeKey> {
+    let mut out = Vec::new();
+    for vm in fleet.list_vms() {
+        if explicit_pin_node_key == Some(&vm.node_key) {
+            continue;
+        }
+        let matches_family = match model_family {
+            ModelFamily::Claude => {
+                !vm.node_key.starts_with("codex_vm:") && !vm.node_key.starts_with("gemini_env:")
+            }
+            ModelFamily::Openai => vm.node_key.starts_with("codex_vm:"),
+            ModelFamily::Gemini => vm.node_key.starts_with("gemini_env:"),
+            ModelFamily::Other => true,
+        };
+        if !matches_family {
+            continue;
+        }
+        let gated = vm.is_model_denied_or_cooling(model, now_ms)
+            || (!vm.allowed_models.is_empty()
+                && !model_matches_allowlist_entry(model, &vm.allowed_models));
+        if gated && !out.contains(&vm.node_key) {
+            out.push(vm.node_key.clone());
+        }
+    }
+    out
+}
+
+pub(crate) fn keep_pin_on_model_gate_enabled(routing_raw: &Value) -> bool {
+    routing_raw
+        .get("pool")
+        .and_then(|p| p.get("keep_pin_on_model_gate"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
+    routing_raw
+        .get("pool")
+        .and_then(|p| p.get("session_affinity_first"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+}
+
+pub(super) fn eager_tool_streaming_enabled(routing_raw: &Value) -> bool {
+    ["failover", "compatibility"]
+        .into_iter()
+        .find_map(|section| {
+            routing_raw
+                .get(section)?
+                .get("eager_tool_streaming")?
+                .as_bool()
+        })
+        .unwrap_or(true)
+}
+
+pub(crate) fn is_upstream_model_gate_error(status: u16, reason: &str, err_text: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    if matches!(
+        r.as_str(),
+        "model_not_found"
+            | "model_not_allowed"
+            | "model_cooldown"
+            | "model_denied"
+            | "fable_requires_max"
+            | "unsupported_model"
+    ) {
+        return true;
+    }
+    if matches!(status, 400 | 403 | 404) {
+        let lower = err_text.to_ascii_lowercase();
+        return lower.contains("model")
+            && (lower.contains("not_found")
+                || lower.contains("not found")
+                || lower.contains("unsupported")
+                || lower.contains("not allowed")
+                || lower.contains("does not exist")
+                || lower.contains("denied"));
+    }
+    false
+}
+
+#[inline]
+pub(super) fn strip_gemini_or_anti_prefix(s: &str) -> &str {
+    if let Some(rest) = s
+        .get(..5)
+        .filter(|p| p.eq_ignore_ascii_case("anti-"))
+        .and_then(|_| s.get(5..))
+    {
+        if rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("claude-"))
+        {
+            return rest;
+        }
+    } else if let Some(rest) = s
+        .get(..3)
+        .filter(|p| p.eq_ignore_ascii_case("ag-"))
+        .and_then(|_| s.get(3..))
+    {
+        if !rest
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("claude-"))
+        {
+            return rest;
+        }
+    }
+    s
+}
+
+/// Resolve Gemini quota bucket (`"3p"`, `"gemini-argon-wtu"`, or `"gemini"`)
+/// matching `src/lib/gemini/model-catalog.mjs:quotaGroupForModel`.
+pub(crate) fn quota_group_for_model(model: &str) -> Option<CompactString> {
+    let mut s = model.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
+        s = &s[7..];
+    }
+    s = strip_gemini_or_anti_prefix(s);
+    let lower = s.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.starts_with("claude-")
+        || lower.starts_with("gpt-")
+        || lower.starts_with("chatgpt-")
+        || lower.starts_with("codex")
+        || matches!(lower.as_str(), "o1" | "o3" | "o4")
+        || lower.starts_with("o1-")
+        || lower.starts_with("o3-")
+        || lower.starts_with("o4-")
+    {
+        Some(CompactString::const_new("3p"))
+    } else if lower.contains("argon") {
+        Some(CompactString::const_new("gemini-argon-wtu"))
+    } else {
+        Some(CompactString::const_new("gemini"))
+    }
+}
+
+/// Resolve Gemini per-model / effort `model_group` key with `quotaGroupForModel` fallback.
+pub(crate) fn resolve_gemini_model_group(
+    fleet: &dyn FleetSnapshotStore,
+    model: &str,
+    requested_effort: Option<&str>,
+) -> Option<CompactString> {
+    let mut s = model.trim();
+    if s.len() >= 7 && s.as_bytes()[..7].eq_ignore_ascii_case(b"models/") {
+        s = &s[7..];
+    }
+    s = strip_gemini_or_anti_prefix(s);
+    let cleaned = s.trim().to_ascii_lowercase();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let effort_key = requested_effort
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .map(|e| {
+            let e_lower = e.to_ascii_lowercase();
+            if cleaned.ends_with(&format!("-{e_lower}")) {
+                cleaned.clone()
+            } else {
+                format!("{cleaned}-{e_lower}")
+            }
+        });
+
+    for env in fleet.list_gemini_envs() {
+        if let Some(mg) = env
+            .model_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| !g.is_empty())
+        {
+            let mg_lower = mg.to_ascii_lowercase();
+            if mg_lower == cleaned || effort_key.as_deref() == Some(mg_lower.as_str()) {
+                return Some(CompactString::from(mg_lower));
+            }
+        }
+    }
+    if let Some(ek) = effort_key {
+        return Some(CompactString::from(ek));
+    }
+    quota_group_for_model(model)
+}
+
+pub(super) fn estimate_str_tokens_cjk_aware(s: &str) -> u64 {
+    let mut cjk = 0u64;
+    let mut non_cjk_bytes = 0u64;
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if (0x4E00..=0x9FFF).contains(&cp)
+            || (0x3400..=0x4DBF).contains(&cp)
+            || (0x3040..=0x30FF).contains(&cp)
+            || (0xAC00..=0xD7AF).contains(&cp)
+        {
+            cjk += 1;
+        } else {
+            non_cjk_bytes += ch.len_utf8() as u64;
+        }
+    }
+    cjk + non_cjk_bytes.div_ceil(3)
+}
+
+pub(super) fn estimate_value_tokens(v: &Value) -> u64 {
+    match v {
+        Value::String(s) => estimate_str_tokens_cjk_aware(s),
+        Value::Array(arr) => arr.iter().map(estimate_value_tokens).sum(),
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("image") {
+                return 1_600;
+            }
+            map.values().map(estimate_value_tokens).sum()
+        }
+        _ => 0,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct AnthropicPromptRisk {
+    pub(super) full: u64,
+    pub(super) initial: u64,
+    pub(super) threshold: u64,
+}
+
+impl AnthropicPromptRisk {
+    pub(super) fn for_attempt(self, attempt_no: u32) -> (bool, Option<u64>) {
+        // A switch may land on a different account. Do not carry over a cache discount.
+        let tokens = if attempt_no > 1 {
+            self.full
+        } else {
+            self.initial
+        };
+        (self.threshold > 0 && tokens >= self.threshold, Some(tokens))
+    }
+}
+
+pub(super) fn estimate_anthropic_large_cold(
+    raw_len: usize,
+    body_json: Option<&Value>,
+    routing_raw: &Value,
+) -> AnthropicPromptRisk {
+    let threshold = routing_raw
+        .get("quota")
+        .and_then(|q| q.get("large_cold_uncached_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(100_000);
+    let fallback = AnthropicPromptRisk {
+        full: raw_len as u64 / 4,
+        initial: raw_len as u64 / 4,
+        threshold,
+    };
+    if raw_len < 32_000 {
+        return AnthropicPromptRisk {
+            threshold: 0,
+            ..fallback
+        };
+    }
+    let Some(val) = body_json else {
+        return fallback;
+    };
+    // Only an explicit block breakpoint in the historical prefix is a hint.
+    // A tool schema/property named cache_control is data, not a cache hit.
+    let messages = val.get("messages").and_then(Value::as_array);
+    let last_assistant = messages.and_then(|msgs| {
+        msgs.iter()
+            .rposition(|msg| msg.get("role").and_then(Value::as_str) == Some("assistant"))
+    });
+    let mut full = 0;
+    let mut prefix = 0;
+    let mut push_segment = |item: &Value, historical: bool| {
+        full += estimate_value_tokens(item);
+        if historical
+            && item
+                .get("cache_control")
+                .and_then(|cc| cc.get("type"))
+                .and_then(Value::as_str)
+                == Some("ephemeral")
+        {
+            prefix = full;
+        }
+    };
+    if let Some(sys) = val.get("system") {
+        if let Some(arr) = sys.as_array() {
+            for item in arr {
+                push_segment(item, last_assistant.is_some());
+            }
+        } else {
+            push_segment(sys, last_assistant.is_some());
+        }
+    }
+    if let Some(tools) = val.get("tools").and_then(Value::as_array) {
+        for tool in tools {
+            push_segment(tool, last_assistant.is_some());
+        }
+    }
+    if let Some(msgs) = messages {
+        for (i, msg) in msgs.iter().enumerate() {
+            let historical = last_assistant.is_some_and(|last| i <= last);
+            if let Some(arr) = msg.get("content").and_then(Value::as_array) {
+                for block in arr {
+                    push_segment(block, historical);
+                }
+            } else {
+                push_segment(msg, historical);
+            }
+        }
+    }
+    if full == 0 {
+        return fallback;
+    }
+    AnthropicPromptRisk {
+        full,
+        initial: full - prefix,
+        threshold,
+    }
+}
+
+/// Request-scoped model family classifier (#70 B2 fix):
+/// Unprefixed 3P `claude-*` / `gpt-*` models ONLY route into `GeminiEnv` when the caller's
+/// `api_key.group_type == "gemini"` or the request is explicitly bound to a Gemini OAuth pool;
+/// otherwise model names strictly govern family selection regardless of inbound wire protocol!
+pub fn classify_model_family_for_request(
+    endpoint_kind: &InboundEndpointKind,
+    model: &str,
+    api_key: &ApiKeyAuthRecord,
+    explicit_pool_id: Option<&str>,
+    routing_raw: &Value,
+) -> Option<(ModelFamily, &'static str)> {
+    let base = classify_model_family_and_virtual_pool(endpoint_kind, model)?;
+    if base.0 == ModelFamily::Openai
+        && is_gemini_oauth_scoped_request(api_key, explicit_pool_id, routing_raw)
+    {
+        return Some((ModelFamily::Gemini, "__virtual_gemini__"));
+    }
+    Some(base)
+}
+
+pub fn build_redactor_from_routing(routing: &Value) -> (bool, NativeRedactor) {
+    let Some(red_obj) = routing.get("redaction").and_then(Value::as_object) else {
+        return (false, NativeRedactor::default_configured());
+    };
+    let enabled = red_obj
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !enabled {
+        return (false, NativeRedactor::default_configured());
+    }
+    // Allow explicit fail-closed negative testing via `routing.redaction.unconfigured = true`.
+    if red_obj
+        .get("unconfigured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return (true, NativeRedactor::unconfigured());
+    }
+    match serde_json::from_value::<RedactorConfig>(Value::Object(red_obj.clone())) {
+        Ok(cfg) => (true, NativeRedactor::new(cfg)),
+        Err(_) => (true, NativeRedactor::unconfigured()),
+    }
+}
+
+pub fn build_gemini_waf_config_from_routing(routing: &Value) -> GeminiWafConfig {
+    GeminiWafConfig::from_routing_json(routing)
+}
+
+pub(super) const DEFAULT_CODEX_MODEL_MAPPING_ALIAS: &str = "codex-auto-review";
+
+pub(super) const DEFAULT_CODEX_MODEL_MAPPING_TARGET: &str = "gpt-6-luna";
+
+pub(super) const DEFAULT_CODEX_MODEL_MAPPING_FALLBACK: &str = "gpt-6.1-sol";
+
+pub(super) fn is_known_gpt_catalog_model(bare_lower: &str) -> bool {
+    matches!(
+        bare_lower,
+        "gpt-6.2-astra"
+            | "gpt-6.2-sol"
+            | "gpt-6.1-sol"
+            | "gpt-6-astra"
+            | "gpt-6-sol"
+            | "gpt-6-luna"
+            | "gpt-5.4"
+            | "gpt-5.4-mini"
+            | "gpt-5.3-codex"
+            | "gpt-5.3-codex-spark"
+            | "gpt-5.2"
+            | "gpt-5.2-codex"
+            | "gpt-5.1"
+            | "gpt-5.1-codex"
+            | "gpt-5.1-codex-max"
+            | "gpt-5.1-codex-mini"
+            | "gpt-5"
+            | "gpt-5-codex"
+            | "gpt-5-codex-mini"
+            | "gpt-5-mini"
+            | "gpt-5-nano"
+    )
+}
+
+pub(super) fn is_valid_codex_mapping_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bare = trimmed.rsplit('/').next().unwrap_or(trimmed);
+    let lower = bare.to_ascii_lowercase();
+    let base = lower.strip_suffix("-fast").unwrap_or(&lower);
+    !base.is_empty()
+        && (base.starts_with("gpt-")
+            || base.starts_with("chatgpt-")
+            || base.starts_with("codex")
+            || base.starts_with("o1")
+            || base.starts_with("o3")
+            || base.starts_with("o4"))
+}
+
+pub(super) fn rewrite_model_preserving_prefix(original: &str, target: &str) -> String {
+    let trimmed = original.trim();
+    let mut parts: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 1 || target.contains('/') {
+        return target.to_owned();
+    }
+    if let Some(last) = parts.last_mut() {
+        *last = target;
+    }
+    parts.join("/")
+}
+
+/// Resolves inbound `routing.codex.model_mappings` (aligned with `codex-model-mapping.mjs:13-175`).
+///
+/// Returns:
+/// - `Ok(Some(upstream_model))` when `requested_model` matches a configured/default alias
+///   (preserving any leading provider prefix while keeping `facts.requested_model` untouched for
+///   client echo semantics).
+/// - `Ok(None)` when no alias applies (or when the bare id is an actual GPT catalog model).
+/// - `Err(CanonicalStreamError)` with HTTP 400 `codex_model_mapping_invalid` when a matched
+///   override points to a non-GPT target.
+pub(crate) fn resolve_codex_inbound_model_mapping(
+    requested_model: &str,
+    routing_raw: &Value,
+) -> Result<Option<String>, CanonicalStreamError> {
+    let trimmed = requested_model.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let bare = trimmed
+        .split('/')
+        .rfind(|s| !s.is_empty())
+        .unwrap_or(trimmed);
+    let bare_lower = bare.to_ascii_lowercase();
+    if is_known_gpt_catalog_model(&bare_lower) {
+        return Ok(None);
+    }
+
+    let root = routing_raw
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing_raw);
+    let mut normalized: BTreeMap<String, String> = BTreeMap::new();
+    normalized.insert(
+        DEFAULT_CODEX_MODEL_MAPPING_ALIAS.to_owned(),
+        DEFAULT_CODEX_MODEL_MAPPING_TARGET.to_owned(),
+    );
+    if let Some(raw_map) = root
+        .get("codex")
+        .and_then(|c| c.get("model_mappings"))
+        .and_then(Value::as_object)
+    {
+        for (raw_key, raw_val) in raw_map {
+            let alias = raw_key.trim();
+            if alias.is_empty() {
+                continue;
+            }
+            let alias_lower = alias.to_ascii_lowercase();
+            let cleared =
+                raw_val.is_null() || raw_val.as_str().is_some_and(|s| s.trim().is_empty());
+            if cleared {
+                if alias_lower == DEFAULT_CODEX_MODEL_MAPPING_ALIAS {
+                    normalized.insert(alias_lower, DEFAULT_CODEX_MODEL_MAPPING_FALLBACK.to_owned());
+                } else {
+                    normalized.remove(&alias_lower);
+                }
+            } else if let Some(target) = raw_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                normalized.insert(alias_lower, target.to_owned());
+            }
+        }
+    }
+
+    let Some(target) = normalized.get(&bare_lower) else {
+        return Ok(None);
+    };
+    if !is_valid_codex_mapping_target(target) {
+        return Err(CanonicalStreamError {
+            code: CompactString::const_new("codex_model_mapping_invalid"),
+            message: format!(
+                "model mapping target '{target}' must be an enabled GPT chat model id"
+            ),
+            status: 400,
+            retryable: false,
+            is_context_length_exceeded: false,
+        });
+    }
+    Ok(Some(rewrite_model_preserving_prefix(trimmed, target)))
+}
+
+/// Computes per-hop [`CodexKernelOptions`] policy fields from live `routing` config, aligned with
+/// `codexKernelRequestOptions` (`codex-kernel-supervisor.mjs:339-360`, `handle-codex.mjs:1532-1536`).
+pub(crate) fn codex_kernel_options_from_routing(routing_raw: &Value) -> CodexKernelOptions {
+    let root = routing_raw
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing_raw);
+    let codex = root.get("codex");
+    let ws_off = root
+        .get("websocket")
+        .and_then(|w| w.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let codex_ws_off = codex
+        .and_then(|c| c.get("websocket"))
+        .and_then(|w| w.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let explicit_http = codex
+        .and_then(|c| c.get("upstream_transport"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
+    let upstream_transport = if ws_off || codex_ws_off || explicit_http {
+        "http".to_owned()
+    } else {
+        "prefer_websocket".to_owned()
+    };
+    let user_agent = codex
+        .and_then(|c| c.get("user_agent"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_owned();
+    let client_features = codex
+        .and_then(|c| c.get("client_features"))
+        .and_then(|f| f.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let analytics = codex
+        .and_then(|c| c.get("analytics"))
+        .and_then(|a| a.get("enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    CodexKernelOptions {
+        upstream_transport: Some(upstream_transport),
+        user_agent: Some(user_agent),
+        client_features: Some(client_features),
+        analytics: Some(analytics),
+        ..Default::default()
+    }
+}
+
+/// Matches `countTokensEnabled(routing)` in `src/lib/protocol/user-count-tokens.mjs`.
+/// Default is `true` (open) unless `routing.compatibility.count_tokens === false`.
+pub fn is_count_tokens_enabled(routing_raw: &Value) -> bool {
+    proto_is_count_tokens_enabled(routing_raw)
+}
+
+pub fn extract_pinned_vm_id(headers: &HeaderMap) -> Option<String> {
+    ["x-kin-pin-vm", "x-kin-vm-id", "x-kin-vm", "x-vm2api-pin-vm"]
+        .iter()
+        .find_map(|hdr| {
+            headers
+                .get(*hdr)
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
+
+pub(super) fn resolve_pinned_node_key(
+    headers: &HeaderMap,
+    model_family: ModelFamily,
+    fleet_store: &dyn gateway_store::FleetSnapshotStore,
+) -> Option<NodeKey> {
+    let raw = extract_pinned_vm_id(headers)?;
+    if let Some(rest) = raw.strip_prefix("gemini:") {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            return Some(CompactString::from(format!("gemini_env:{trimmed}")));
+        }
+    }
+    if raw.contains(':') {
+        return Some(CompactString::from(raw));
+    }
+    if let Some(rec) = fleet_store.get_vm(&raw) {
+        if !rec.node_key.is_empty() {
+            return Some(rec.node_key.clone());
+        }
+    }
+    if let Some(ep) = fleet_store.get_api_endpoint(&raw) {
+        if !ep.node_key.is_empty() {
+            return Some(ep.node_key.clone());
+        }
+    }
+    let prefix = match model_family {
+        ModelFamily::Openai => "codex_vm",
+        ModelFamily::Gemini => "gemini_env",
+        ModelFamily::Claude | ModelFamily::Other => "claude_vm",
+    };
+    Some(CompactString::from(format!("{prefix}:{raw}")))
+}
+
+pub(super) fn resolve_risk_session_id(
+    headers: &HeaderMap,
+    pre_session: Option<&CompactString>,
+    facts_session: Option<&str>,
+) -> Option<CompactString> {
+    if let Some(s) = pre_session.filter(|s| !s.trim().is_empty()) {
+        return Some(s.clone());
+    }
+    if let Some(s) = facts_session.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(CompactString::from(s));
+    }
+    [
+        "x-claude-code-session-id",
+        "x-session-id",
+        "x-conversation-id",
+        "x-opencode-session",
+        "x-opencode-session-id",
+        "session-id",
+        "session_id",
+        "thread-id",
+    ]
+    .iter()
+    .find_map(|hdr| {
+        headers
+            .get(*hdr)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from)
+    })
+}
+
+pub fn is_panel_diagnostics_request(api_key: &ApiKeyAuthRecord, headers: &HeaderMap) -> bool {
+    let is_master = api_key.role.eq_ignore_ascii_case("master") || api_key.id == "__master__";
+    if !is_master {
+        return false;
+    }
+    extract_pinned_vm_id(headers).is_some()
+}
+
+/// Extract optional subagent `parent_session_id` from inbound headers or JSON metadata/body
+/// so `AcquireRequest.parent_session_id` preserves subagent-to-parent slot affinity and
+/// `max_subagents_per_session` accounting in `scheduler-core`.
+pub(super) fn extract_inbound_parent_session_id(
+    headers: &HeaderMap,
+    inbound_body_json: &Value,
+) -> Option<CompactString> {
+    for hdr in [
+        "x-claude-code-parent-session-id",
+        "x-parent-session-id",
+        "x-claude-code-root-session-id",
+    ] {
+        if let Some(val) = headers
+            .get(hdr)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(CompactString::from(val));
+        }
+    }
+    let from_body = inbound_body_json
+        .get("parent_session_id")
+        .or_else(|| {
+            inbound_body_json
+                .get("metadata")
+                .and_then(|m| m.get("parent_session_id"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    from_body.map(CompactString::from)
+}
+
+pub(super) fn normalize_cc_slot_preset(raw: Option<&str>) -> Option<&'static str> {
+    match raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("official") => Some("official"),
+        Some("official_full" | "official_303") => Some("official_full"),
+        Some("zero" | "0" | "replace" | "zero-inject" | "zero_inject") => Some("zero"),
+        Some("custom") => Some("custom"),
+        _ => None,
+    }
+}
+
+/// Resolve whether response masking + injected-token billing deduction is enabled.
+///
+/// Precedence:
+/// 1. Official Claude Code / passthrough exemption (`false`, preserves 1h KV cache)
+/// 2. Member override (`scheduler_pool_members.prompt_mask_override`) > pool (`scheduler_pools.prompt_mask_mode`)
+///    resolved onto `prompt_policy.prompt_mask_mode`
+/// 3. VM slot override (`vms.prompt_mask_override`)
+/// 4. Global `/system` `routing.compatibility.usage_passthrough_presets[preset]` (with `"official_303"` fallback for `"official_full"`)
+pub(super) fn resolve_effective_prompt_mask_enabled(
+    is_official_cc: bool,
+    is_official_aux: bool,
+    effective_official_passthrough: bool,
+    prompt_policy: &ResolvedPromptPolicy,
+    vm_rec: Option<&gateway_store::VmRuntimeRecord>,
+    resolved_persona_preset: Option<&str>,
+    routing_raw: &Value,
+) -> bool {
+    if is_official_cc || is_official_aux || effective_official_passthrough {
+        return false;
+    }
+    match prompt_policy.prompt_mask_mode {
+        PromptMaskMode::On => return true,
+        PromptMaskMode::Off => return false,
+        PromptMaskMode::Inherit => {}
+    }
+    if let Some(vm_override) = vm_rec
+        .and_then(|v| v.prompt_mask_override.as_deref())
+        .map(str::trim)
+    {
+        if vm_override.eq_ignore_ascii_case("on") {
+            return true;
+        }
+        if vm_override.eq_ignore_ascii_case("off") {
+            return false;
+        }
+    }
+    let preset_key = normalize_cc_slot_preset(resolved_persona_preset)
+        .or_else(|| {
+            resolved_persona_preset
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("official_full");
+    let Some(presets) = routing_raw
+        .get("compatibility")
+        .and_then(|c| c.get("usage_passthrough_presets"))
+        .and_then(Value::as_object)
+    else {
+        return false;
+    };
+    presets
+        .get(preset_key)
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            (preset_key == "official_full")
+                .then(|| presets.get("official_303").and_then(Value::as_bool))
+                .flatten()
+        })
+        .unwrap_or(false)
+}
+
+/// Apply `PersonaHideConfig` deductions in-place on `FlatUsage` for unified logging & billing.
+pub(super) fn apply_persona_hide_to_flat_usage(
+    usage: &mut FlatUsage,
+    cfg: &PersonaHideConfig,
+) -> bool {
+    if !cfg.is_active() {
+        return false;
+    }
+    let mut changed = false;
+    if cfg.wipe_cache {
+        for v in [
+            &mut usage.cache_read_input_tokens,
+            &mut usage.cache_creation_input_tokens,
+            &mut usage.cache_creation_5m_tokens,
+            &mut usage.cache_creation_1h_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if *v > 0 {
+                *v = 0;
+                changed = true;
+            }
+        }
+    }
+    let has_upstream_cache = usage.cache_read_input_tokens.unwrap_or(0) > 0
+        || usage.cache_creation_input_tokens.unwrap_or(0) > 0;
+    let mut total_input_hide = cfg.input_hide;
+    if cfg.cache_hide > 0 && !cfg.wipe_cache {
+        if has_upstream_cache {
+            let mut rem = cfg.cache_hide;
+            if let Some(ref mut r) = usage.cache_read_input_tokens {
+                if rem > 0 && *r > 0 {
+                    let take = (*r).min(rem);
+                    *r -= take;
+                    rem -= take;
+                    changed = true;
+                }
+            }
+            if rem > 0 {
+                if let Some(ref mut c) = usage.cache_creation_input_tokens {
+                    if *c > 0 {
+                        let take = (*c).min(rem);
+                        *c -= take;
+                        let mut split_rem = take;
+                        let first_1h = cfg.cache_ttl != "5m";
+                        let order: [&mut Option<u64>; 2] = if first_1h {
+                            [
+                                &mut usage.cache_creation_1h_tokens,
+                                &mut usage.cache_creation_5m_tokens,
+                            ]
+                        } else {
+                            [
+                                &mut usage.cache_creation_5m_tokens,
+                                &mut usage.cache_creation_1h_tokens,
+                            ]
+                        };
+                        for sub in order {
+                            if split_rem == 0 {
+                                break;
+                            }
+                            if let Some(s) = sub {
+                                let t = (*s).min(split_rem);
+                                *s -= t;
+                                split_rem -= t;
+                            }
+                        }
+                        changed = true;
+                    }
+                }
+            }
+        } else {
+            total_input_hide = total_input_hide.saturating_add(cfg.cache_hide);
+        }
+    }
+    if total_input_hide > 0 {
+        if let Some(ref mut inp) = usage.input_tokens {
+            let floor = if cfg.min_input_tokens > 0 {
+                (*inp).min(cfg.min_input_tokens)
+            } else {
+                0
+            };
+            let take = inp.saturating_sub(floor).min(total_input_hide);
+            if take > 0 {
+                *inp -= take;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+/// Resolve `(persona_preset, official_passthrough, fixed_official)` for `SlotContext`.
+///
+/// Strict SSOT precedence & Config 1 / Config 2 locking invariants:
+/// 1. `OfficialAuxiliary` 0-tool calls are ALWAYS passthrough-exempt (`official_passthrough=true, fixed_official=false`),
+///    with a valid non-`"passthrough"` `persona_preset` (`"official_full"`).
+/// 2. Explicit Anthropic pool policy (`source == PromptPolicySource::Pool`, `mode != InheritGlobal`):
+///    - `Passthrough` -> `(Some("official_full"), true, false)` (NEVER emits invalid `"passthrough"` mode!)
+///    - `ZeroInject` / `Override` -> `(Some("zero"), false, false)`
+///    - `Custom` -> `(Some("custom"), false, false)`
+///    - `Official` / `Append` -> Config 1 (`"official"`) or Config 2 (`"official_full"`):
+///      ALWAYS locks (`official_passthrough = false`, `fixed_official = is_cc_native`), regardless
+///      of inbound client / CC version / `official_cc_passthrough`.
+/// 3. Inherited / global policy:
+///    Precedence: per-VM `vm_persona_preset` > `prompt_policy.preset` > `global_persona_preset` > `"official_full"`.
+///    - Config 1 (`"official"`) or Config 2 (`"official_full"`): ALWAYS locks (`official_passthrough = false`,
+///      `fixed_official = is_cc_native`), zero passthrough bypass for verified Official CC!
+///    - `"zero"`: `(Some("zero"), false, false)`
+///    - `"custom"`: `(Some("custom"), is_official_cc && official_cc_passthrough_enabled, false)`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resolve_slot_prompt_flags(
+    target_channel: TargetChannel,
+    is_official_cc: bool,
+    is_official_aux: bool,
+    is_official_agy: bool,
+    official_cc_passthrough_enabled: bool,
+    gemini_official_passthrough_enabled: bool,
+    vm_persona_preset: Option<&str>,
+    global_persona_preset: Option<&str>,
+    gemini_persona_preset: Option<&str>,
+    prompt_policy: &ResolvedPromptPolicy,
+) -> (Option<CompactString>, bool, bool) {
+    let pool_mode = prompt_policy.mode;
+
+    if target_channel == TargetChannel::GeminiCrag {
+        let preset = match pool_mode {
+            SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
+                Some(CompactString::const_new("zero"))
+            }
+            _ if prompt_policy.source != PromptPolicySource::ProviderExempt => {
+                prompt_policy.preset.clone().or_else(|| {
+                    gemini_persona_preset
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(CompactString::from)
+                })
+            }
+            _ => gemini_persona_preset
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(CompactString::from)
+                .or_else(|| prompt_policy.preset.clone()),
+        };
+        let gemini_passthrough = match pool_mode {
+            SystemPromptMode::ZeroInject | SystemPromptMode::Override => false,
+            SystemPromptMode::Passthrough => true,
+            _ => is_official_agy && gemini_official_passthrough_enabled,
+        };
+        return (preset, gemini_passthrough, false);
+    }
+
+    let is_cc_native = matches!(
+        target_channel,
+        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+    );
+
+    if is_official_aux {
+        return (
+            Some(CompactString::const_new("official_full")),
+            !is_cc_native,
+            is_cc_native,
+        );
+    }
+
+    if prompt_policy.source == PromptPolicySource::Pool
+        && pool_mode != SystemPromptMode::InheritGlobal
+    {
+        return match pool_mode {
+            SystemPromptMode::Passthrough => (
+                Some(CompactString::const_new("official_full")),
+                !is_cc_native,
+                is_cc_native,
+            ),
+            SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
+                (Some(CompactString::const_new("zero")), false, false)
+            }
+            SystemPromptMode::Custom => {
+                let p =
+                    normalize_cc_slot_preset(prompt_policy.preset.as_deref()).unwrap_or("custom");
+                (Some(CompactString::const_new(p)), false, false)
+            }
+            SystemPromptMode::Official | SystemPromptMode::Append => {
+                let p = normalize_cc_slot_preset(prompt_policy.preset.as_deref())
+                    .or_else(|| normalize_cc_slot_preset(vm_persona_preset))
+                    .or_else(|| normalize_cc_slot_preset(global_persona_preset))
+                    .unwrap_or("official_full");
+                let fixed = is_cc_native && matches!(p, "official" | "official_full");
+                (Some(CompactString::const_new(p)), false, fixed)
+            }
+            SystemPromptMode::InheritGlobal => unreachable!(),
+        };
+    }
+
+    // Per-VM override takes precedence over global policy (`pool > per-VM > global`).
+    let vm_override = normalize_cc_slot_preset(vm_persona_preset);
+    if vm_override.is_none() && prompt_policy.source == PromptPolicySource::Global {
+        match pool_mode {
+            SystemPromptMode::Passthrough => {
+                return (
+                    Some(CompactString::const_new("official_full")),
+                    !is_cc_native,
+                    is_cc_native,
+                );
+            }
+            SystemPromptMode::ZeroInject | SystemPromptMode::Override => {
+                return (Some(CompactString::const_new("zero")), false, false);
+            }
+            SystemPromptMode::Custom => {
+                let p =
+                    normalize_cc_slot_preset(prompt_policy.preset.as_deref()).unwrap_or("custom");
+                let fixed = is_cc_native && matches!(p, "official" | "official_full");
+                let passthrough = !is_cc_native
+                    && p == "custom"
+                    && is_official_cc
+                    && official_cc_passthrough_enabled;
+                return (Some(CompactString::const_new(p)), passthrough, fixed);
+            }
+            SystemPromptMode::Official
+            | SystemPromptMode::Append
+            | SystemPromptMode::InheritGlobal => {}
+        }
+    }
+
+    // Inherit global / default: per-VM override > prompt_policy.preset > global preset > official_full.
+    let effective_preset = vm_override
+        .or_else(|| normalize_cc_slot_preset(prompt_policy.preset.as_deref()))
+        .or_else(|| normalize_cc_slot_preset(global_persona_preset))
+        .unwrap_or("official_full");
+
+    match effective_preset {
+        // Config 1 (`official`) & Config 2 (`official_full`): ALWAYS lock, ZERO passthrough bypass!
+        "official" | "official_full" => (
+            Some(CompactString::const_new(effective_preset)),
+            false,
+            is_cc_native,
+        ),
+        "zero" => (Some(CompactString::const_new("zero")), false, false),
+        "custom" => (
+            Some(CompactString::const_new("custom")),
+            !is_cc_native && is_official_cc && official_cc_passthrough_enabled,
+            false,
+        ),
+        _ => (
+            Some(CompactString::const_new("official_full")),
+            false,
+            is_cc_native,
+        ),
+    }
+}
+
+pub(super) fn pool_prompt_mode_str(mode: SystemPromptMode) -> &'static str {
+    match mode {
+        SystemPromptMode::Official => "official",
+        SystemPromptMode::ZeroInject => "zero_inject",
+        SystemPromptMode::Override => "override",
+        SystemPromptMode::Append => "append",
+        SystemPromptMode::Passthrough => "passthrough",
+        SystemPromptMode::InheritGlobal => "inherit_global",
+        SystemPromptMode::Custom => "custom",
+    }
+}
+
+pub(super) fn insert_leading_directive_tail(
+    directives: &mut Vec<SystemDirective>,
+    dir: SystemDirective,
+) {
+    let idx = directives
+        .iter()
+        .rposition(|d| d.position == DirectivePos::Leading)
+        .map_or(0, |pos| pos + 1);
+    directives.insert(idx, dir);
+}
+
+pub(super) fn make_pool_custom_directive(text: &str) -> SystemDirective {
+    SystemDirective {
+        origin: DirectiveOrigin::CustomSystem,
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::Leading,
+        wrapper: ReminderWrapper::Plain,
+        text: text.to_owned(),
+        cache_control: None,
+        turn_controls: None,
+    }
+}
+
+/// Propagate `acp_policy` and `acp_admission_v1` / `acp_custom_agent_v1` /
+/// `target_protocol_capabilities` into `AttemptDraft.passthrough().extra_fields` for
+/// `GeminiCrag` / WAF.
+///
+/// Precedence per flag: explicit `routing.json` value (including an explicit `false`) wins,
+/// otherwise the capability auto-negotiated from the target worker (`/infer-target` or worker
+/// `/internal/health`) applies, otherwise nothing is inserted (so `custom_agent_profile` is
+/// never emitted for workers that did not declare `acp_custom_agent_v1`).
+pub(super) fn populate_acp_extra_fields(
+    routing_raw: &Value,
+    target_channel: TargetChannel,
+    worker_caps: Option<crate::craggemini_client::WorkerAcpCapabilities>,
+    extra: &mut BTreeMap<String, Value>,
+) {
+    let gemini_obj = routing_raw.get("gemini");
+    if let Some(acp_cfg) = routing_raw
+        .get("acp_policy")
+        .or_else(|| gemini_obj.and_then(|g| g.get("acp_policy").or_else(|| g.get("acp_spec"))))
+        .filter(|v| v.is_object())
+    {
+        extra.insert("acp_policy".to_owned(), acp_cfg.clone());
+    }
+
+    if target_channel != TargetChannel::GeminiCrag {
+        return;
+    }
+
+    let caps_obj = routing_raw
+        .get("target_protocol_capabilities")
+        .or_else(|| {
+            gemini_obj.and_then(|g| {
+                g.get("target_protocol_capabilities")
+                    .or_else(|| g.get("protocol_capabilities"))
+            })
+        })
+        .or_else(|| routing_raw.get("protocol_capabilities"))
+        .and_then(Value::as_object)
+        .cloned();
+
+    let cap_list_has_acp = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "acp_admission_v1")
+        });
+
+    let acp_admission = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("acp_admission_v1"))
+        .and_then(Value::as_bool)
+        .or_else(|| routing_raw.get("acp_admission_v1").and_then(Value::as_bool))
+        .or_else(|| {
+            routing_raw
+                .get("acp_policy")
+                .and_then(|p| p.get("acp_admission_v1"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            gemini_obj.and_then(|g| {
+                g.get("acp_admission_v1")
+                    .or_else(|| g.get("acp_policy").and_then(|p| p.get("acp_admission_v1")))
+                    .or_else(|| g.get("acp_spec").and_then(|p| p.get("acp_admission_v1")))
+                    .or_else(|| {
+                        g.get("acp_overrides")
+                            .and_then(|p| p.get("acp_admission_v1"))
+                    })
+                    .and_then(Value::as_bool)
+            })
+        })
+        .or_else(|| {
+            routing_raw
+                .get("compatibility")
+                .and_then(|c| {
+                    c.get("craggemini_acp_admission_v1")
+                        .or_else(|| c.get("acp_admission_v1"))
+                })
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_acp.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.acp_admission_v1));
+
+    let cap_list_has_custom_agent = routing_raw
+        .get("capabilities")
+        .or_else(|| gemini_obj.and_then(|g| g.get("capabilities")))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .any(|s| s.trim() == "acp_custom_agent_v1")
+        });
+
+    let acp_custom_agent = caps_obj
+        .as_ref()
+        .and_then(|c| c.get("acp_custom_agent_v1"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_raw
+                .get("acp_custom_agent_v1")
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            routing_raw
+                .get("acp_policy")
+                .and_then(|p| p.get("acp_custom_agent_v1"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            gemini_obj.and_then(|g| {
+                g.get("acp_custom_agent_v1")
+                    .or_else(|| {
+                        g.get("acp_policy")
+                            .and_then(|p| p.get("acp_custom_agent_v1"))
+                    })
+                    .and_then(Value::as_bool)
+            })
+        })
+        .or_else(|| {
+            routing_raw
+                .get("compatibility")
+                .and_then(|c| {
+                    c.get("craggemini_acp_custom_agent_v1")
+                        .or_else(|| c.get("acp_custom_agent_v1"))
+                })
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| cap_list_has_custom_agent.then_some(true))
+        .or_else(|| worker_caps.and_then(|c| c.acp_custom_agent_v1));
+
+    let mut merged_caps = caps_obj;
+    if let Some(supported) = acp_admission {
+        extra.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("acp_admission_v1".to_owned(), Value::Bool(supported));
+    }
+    if let Some(supported) = acp_custom_agent {
+        extra.insert("acp_custom_agent_v1".to_owned(), Value::Bool(supported));
+        let map = merged_caps.get_or_insert_with(Default::default);
+        map.insert("acp_custom_agent_v1".to_owned(), Value::Bool(supported));
+    }
+    if let Some(caps) = merged_caps {
+        extra.insert(
+            "target_protocol_capabilities".to_owned(),
+            Value::Object(caps),
+        );
+    }
+}
+
+/// Whether this `GeminiCrag` attempt resolves to `system_prompt_mode=zero`, using the same
+/// precedence as `GeminiNativeBuilder` / WAF (slot preset, pool override, routing preset).
+pub(super) fn gemini_attempt_is_zero_mode(
+    slot_ctx: &SlotContext,
+    draft: &AttemptDraft,
+    gemini_cfg: &GeminiWafConfig,
+) -> bool {
+    let is_zero = |p: &str| normalize_frozen_gemini_preset(Some(p)) == "zero";
+    if let Some(preset) = slot_ctx
+        .persona_preset
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return is_zero(preset);
+    }
+    let extra = &draft.passthrough().extra_fields;
+    if extra
+        .get("pool_prompt_mode")
+        .and_then(Value::as_str)
+        .is_some_and(is_zero)
+    {
+        return true;
+    }
+    gemini_cfg.persona_preset.as_deref().is_some_and(is_zero)
+}
+
+pub(super) fn apply_pool_prompt_policy_to_draft(
+    draft: &mut AttemptDraft,
+    policy: &ResolvedPromptPolicy,
+    is_official_auxiliary: bool,
+    is_api_non_anthropic: bool,
+) {
+    if is_official_auxiliary || is_api_non_anthropic {
+        return;
+    }
+    if policy.mode != SystemPromptMode::InheritGlobal
+        && (policy.source != PromptPolicySource::ProviderExempt
+            || matches!(
+                policy.mode,
+                SystemPromptMode::ZeroInject
+                    | SystemPromptMode::Override
+                    | SystemPromptMode::Append
+            ))
+    {
+        draft.passthrough_mut().extra_fields.insert(
+            "pool_prompt_mode".to_owned(),
+            Value::String(pool_prompt_mode_str(policy.mode).to_owned()),
+        );
+    }
+    match policy.mode {
+        SystemPromptMode::Override => {
+            let merge_policy = policy
+                .client_system_policy
+                .unwrap_or(ClientSystemPolicy::PrependPool);
+            if merge_policy == ClientSystemPolicy::ReplaceClient {
+                draft.directives_mut().retain(|d| {
+                    !(d.position == DirectivePos::Leading
+                        && matches!(d.origin, DirectiveOrigin::CustomSystem))
+                });
+            }
+            let txt = policy.text.as_deref().unwrap_or("").trim();
+            if !txt.is_empty() {
+                draft
+                    .passthrough_mut()
+                    .extra_fields
+                    .insert("pool_prompt_text".to_owned(), Value::String(txt.to_owned()));
+                let dir = make_pool_custom_directive(txt);
+                match merge_policy {
+                    ClientSystemPolicy::AppendPool => {
+                        insert_leading_directive_tail(draft.directives_mut(), dir);
+                    }
+                    ClientSystemPolicy::PrependPool | ClientSystemPolicy::ReplaceClient => {
+                        draft.directives_mut().insert(0, dir);
+                    }
+                }
+            }
+        }
+        SystemPromptMode::Append => {
+            let txt = policy.text.as_deref().unwrap_or("").trim();
+            if !txt.is_empty() {
+                draft
+                    .passthrough_mut()
+                    .extra_fields
+                    .insert("pool_prompt_text".to_owned(), Value::String(txt.to_owned()));
+                insert_leading_directive_tail(
+                    draft.directives_mut(),
+                    make_pool_custom_directive(txt),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn proto_to_ir_cache_ttl(ttl: ProtoCacheTtl) -> gateway_ir::CacheTtl {
+    match ttl {
+        ProtoCacheTtl::FiveMin => gateway_ir::CacheTtl::FiveMin,
+        // `None` is never pinned/resolved as a requested TTL (`ProtoCacheTtl::parse` cannot
+        // yield it); breakpoint suppression travels via `CcNativeBuildOptions::cache_breakpoints_none`.
+        ProtoCacheTtl::OneHour | ProtoCacheTtl::None => gateway_ir::CacheTtl::OneHour,
+    }
+}
+
+/// dofastted/vm2api#4129: true when a request carries zero prompt-cache signals and is not
+/// official Claude Code traffic, i.e. a third-party Anthropic `/v1/messages` call with no
+/// `x-kin-cache-ttl` header and no caller `cache_control` marker anywhere (tools, system,
+/// messages, content blocks or top-level automatic caching). `compatibility.cache_ttl` is
+/// TTL-only and does not count as a signal. Such requests may be sent to CRAG with
+/// `cache_ttl: "none"` when the slot advertises `request_cache_ttl_none`.
+pub(super) fn third_party_request_has_zero_cache_signals(
+    draft: &AttemptDraft,
+    headers: &HeaderMap,
+    inbound_body: Option<&Value>,
+) -> bool {
+    let facts = draft.facts();
+    if facts.inbound_proto != WireProtocol::Anthropic
+        || draft.semantics().is_count_tokens
+        || facts.client_origin.is_verified_official_cc()
+    {
+        return false;
+    }
+    let has_ttl_header = headers
+        .get("x-kin-cache-ttl")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    !has_ttl_header
+        && !draft.semantics().has_client_cache_marks
+        && !inbound_body.is_some_and(gateway_proto::body_has_cache_control)
+}
+
+pub(super) fn resolve_proto_cache_ttl(draft: &AttemptDraft, routing_raw: &Value) -> ProtoCacheTtl {
+    for t in draft.tools() {
+        match t.cache_ttl {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
+        }
+    }
+    for d in draft.directives() {
+        match d.cache_ttl() {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
+        }
+    }
+    for it in draft.items() {
+        match it.cache_ttl {
+            Some(gateway_ir::CacheTtl::FiveMin) => return ProtoCacheTtl::FiveMin,
+            Some(gateway_ir::CacheTtl::OneHour) => return ProtoCacheTtl::OneHour,
+            Some(gateway_ir::CacheTtl::Omitted) | None => {}
+        }
+    }
+    if let Some(ttl) = draft
+        .passthrough()
+        .extra_fields
+        .get("cache_control")
+        .and_then(|cc| cc.get("ttl"))
+        .and_then(Value::as_str)
+    {
+        match ttl.trim() {
+            "5m" => return ProtoCacheTtl::FiveMin,
+            "1h" => return ProtoCacheTtl::OneHour,
+            _ => {}
+        }
+    }
+    match routing_raw
+        .get("compatibility")
+        .and_then(|c| c.get("cache_ttl"))
+        .and_then(Value::as_str)
+    {
+        Some(raw) => ProtoCacheTtl::parse(raw, ProtoCacheTtl::OneHour),
+        None => ProtoCacheTtl::OneHour,
+    }
+}
+
+pub(super) fn effective_api_direct_cache_ttl(
+    payload: &gateway_platform::api_direct::AnthropicApiDirectPayload,
+    fallback: ProtoCacheTtl,
+) -> ProtoCacheTtl {
+    let mut saw_1h = false;
+    let mut saw_5m = false;
+    let mut inspect = |cc: Option<&Value>| {
+        let Some(obj) = cc.and_then(Value::as_object) else {
+            return;
+        };
+        match obj.get("ttl").and_then(Value::as_str).map(str::trim) {
+            Some("1h") => saw_1h = true,
+            Some("5m") => saw_5m = true,
+            _ => {}
+        }
+    };
+    if let Some(tools) = &payload.tools {
+        for t in tools {
+            inspect(t.get("cache_control"));
+        }
+    }
+    if let Some(system) = &payload.system {
+        for s in system {
+            inspect(s.get("cache_control"));
+        }
+    }
+    for msg in &payload.messages {
+        inspect(msg.get("cache_control"));
+        if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+            for b in blocks {
+                inspect(b.get("cache_control"));
+            }
+        }
+    }
+    inspect(payload.cache_control.as_ref());
+    if saw_1h {
+        ProtoCacheTtl::OneHour
+    } else if saw_5m {
+        ProtoCacheTtl::FiveMin
+    } else {
+        fallback
+    }
+}
+
+pub(super) fn group_draft_items_by_turn(
+    items: &[FlatItem],
+) -> Vec<(u32, Value, Vec<Option<gateway_ir::CacheTtl>>)> {
+    let mut turns: Vec<(u32, Vec<&FlatItem>)> = Vec::new();
+    for item in items {
+        if let Some((last_idx, bucket)) = turns.last_mut() {
+            if *last_idx == item.turn_index {
+                bucket.push(item);
+                continue;
+            }
+        }
+        turns.push((item.turn_index, vec![item]));
+    }
+    turns
+        .into_iter()
+        .map(|(t_idx, bucket)| {
+            let ttls: Vec<Option<gateway_ir::CacheTtl>> =
+                bucket.iter().map(|it| it.cache_ttl).collect();
+            let stripped: Vec<FlatItem> = bucket
+                .into_iter()
+                .map(|it| {
+                    let mut c = it.clone();
+                    c.cache_ttl = None;
+                    c
+                })
+                .collect();
+            (
+                t_idx,
+                serde_json::to_value(&stripped).unwrap_or_else(|_| Value::Array(Vec::new())),
+                ttls,
+            )
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(super) fn run_sanitizer_with_prefix_cache(
+    cache_mutex: &Mutex<gateway_proto::SanitizerPrefixCache>,
+    target_channel: TargetChannel,
+    draft: &mut AttemptDraft,
+    slot_ctx: &SlotContext,
+    anthropic_cfg: &AnthropicSanitizerConfig,
+    gemini_cfg: &GeminiWafConfig,
+    api_key_id: &str,
+    session_seed: Option<&str>,
+    now_ms: u64,
+) -> Result<Option<(SanitizerChannel, SanitizerPrefixCommit)>, gateway_sanitize::SanitizeError> {
+    let prefix_meta: Option<(SanitizerChannel, &'static str, String, String)> = match target_channel
+    {
+        TargetChannel::CcNativeCrag
+        | TargetChannel::CcNativeShm
+        | TargetChannel::ApiDirect(WireProtocol::Anthropic) => {
+            let is_direct = matches!(
+                target_channel,
+                TargetChannel::ApiDirect(WireProtocol::Anthropic)
+            );
+            let ch = SanitizerChannel::from_anthropic_ingress(
+                is_direct,
+                slot_ctx.is_exempt_official_cc_passthrough(),
+                slot_ctx.official_passthrough && !slot_ctx.fixed_official,
+                false,
+            );
+            // Advisor history strips (forced retry, invalid / foreign `encrypted_content`) bypass
+            // the prefix cache: a cached pre-strip turn would otherwise restore the dropped blob.
+            let advisor_strip = slot_ctx.needs_advisor_strip
+                || gateway_sanitize::anthropic::advisor_history_needs_strip(draft, slot_ctx);
+            let scoped_key = session_seed
+                .filter(|s| !s.is_empty() && !slot_ctx.slot_switched && !advisor_strip)
+                .map(|seed| {
+                    let key_scope = if api_key_id.is_empty() {
+                        "anon"
+                    } else {
+                        api_key_id
+                    };
+                    let pur_tag = if slot_ctx.session_purified { ":p" } else { "" };
+                    let rg_tag = if slot_ctx.reset_generation > 0 {
+                        format!(":rg{}", slot_ctx.reset_generation)
+                    } else {
+                        String::new()
+                    };
+                    let signature_tag = if anthropic_cfg.preserve_thinking_signatures {
+                        ":keep-sig"
+                    } else {
+                        ":strip-sig"
+                    };
+                    format!(
+                        "{key_scope}:{}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}",
+                        slot_ctx.slot_id, slot_ctx.account_id
+                    )
+                })
+                .unwrap_or_default();
+            let pol_digest = serde_json::to_value(anthropic_cfg)
+                .map(|v| compute_policy_digest(&v))
+                .unwrap_or_default();
+            Some((ch, "anthropic", scoped_key, pol_digest))
+        }
+        TargetChannel::GeminiCrag | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
+            let is_direct = matches!(
+                target_channel,
+                TargetChannel::ApiDirect(WireProtocol::Gemini)
+            );
+            let is_official_agy =
+                draft.facts().client_origin.is_agy_cli() && slot_ctx.official_passthrough;
+            let ch = SanitizerChannel::from_gemini_ingress(is_direct, is_official_agy);
+            let signature_tag = if is_direct {
+                ""
+            } else if gemini_cfg.preserve_thought_signatures {
+                ":keep-sig"
+            } else {
+                ":strip-sig"
+            };
+            let scoped_key = session_seed
+                .filter(|s| !s.is_empty() && !slot_ctx.slot_switched)
+                .map(|seed| {
+                    let key_scope = if api_key_id.is_empty() {
+                        "anon"
+                    } else {
+                        api_key_id
+                    };
+                    let pur_tag = if slot_ctx.session_purified { ":p" } else { "" };
+                    let rg_tag = if slot_ctx.reset_generation > 0 {
+                        format!(":rg{}", slot_ctx.reset_generation)
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "{key_scope}:{}:{seed}{pur_tag}{rg_tag}{signature_tag}",
+                        slot_ctx.account_id
+                    )
+                })
+                .unwrap_or_default();
+            // Auto-negotiated worker capabilities live on the draft (not `gemini_cfg`) and change
+            // WAF output (host-tag deconfliction / custom agent), so they must key the policy digest.
+            let pol_digest = serde_json::to_value(gemini_cfg)
+                .map(|mut v| {
+                    if let (Some(obj), Some(caps)) = (
+                        v.as_object_mut(),
+                        draft
+                            .passthrough()
+                            .extra_fields
+                            .get("target_protocol_capabilities"),
+                    ) {
+                        obj.insert("__target_protocol_capabilities".to_owned(), caps.clone());
+                    }
+                    compute_policy_digest(&v)
+                })
+                .unwrap_or_default();
+            Some((ch, "gemini", scoped_key, pol_digest))
+        }
+        TargetChannel::CodexOAuth
+        | TargetChannel::GoogleAiPlan
+        | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+        | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => None,
+    };
+
+    // Snapshot raw segments before sanitization when eligible for `#3106` prefix caching.
+    let raw_snapshot: Option<(
+        SanitizerChannel,
+        Option<Value>,
+        Option<String>,
+        Option<Value>,
+        Option<String>,
+        Vec<(u32, Value, Vec<Option<gateway_ir::CacheTtl>>)>,
+        Vec<String>,
+        PreparedSanitizerPrefix,
+    )> = prefix_meta.as_ref().and_then(|(ch, ns, skey, pdigest)| {
+        if ch.is_exempt() || skey.is_empty() {
+            return None;
+        }
+        let raw_sys = (!draft.directives().is_empty())
+            .then(|| serde_json::to_value(draft.directives()).ok())
+            .flatten();
+        let raw_tools = (!draft.tools().is_empty())
+            .then(|| serde_json::to_value(draft.tools()).ok())
+            .flatten();
+        let raw_turns = group_draft_items_by_turn(draft.items());
+        let sys_digest = raw_sys.as_ref().map(compute_segment_digest);
+        let tools_digest = raw_tools.as_ref().map(compute_segment_digest);
+        let turn_digests: Vec<String> = raw_turns
+            .iter()
+            .map(|(_, v, _)| compute_segment_digest(v))
+            .collect();
+        let prepared = cache_mutex.lock().unwrap().prepare_for_channel(
+            *ch,
+            ns,
+            skey,
+            PreparePrefixRequest {
+                system_digest: sys_digest.as_deref(),
+                tools_digest: tools_digest.as_deref(),
+                turn_digests: &turn_digests,
+                policy_digest: pdigest,
+                initial_state: None,
+                now_ms,
+                limits: None,
+            },
+        )?;
+        Some((
+            *ch,
+            raw_sys,
+            sys_digest,
+            raw_tools,
+            tools_digest,
+            raw_turns,
+            turn_digests,
+            prepared,
+        ))
+    });
+
+    // Run live platform pre-sanitizer (populating `draft.id_map` and sanitizing tail turns).
+    match target_channel {
+        TargetChannel::CcNativeCrag
+        | TargetChannel::CcNativeShm
+        | TargetChannel::ApiDirect(WireProtocol::Anthropic) => {
+            ConfiguredAnthropicPreSanitizer::new(anthropic_cfg.clone())
+                .sanitize(draft, slot_ctx)?;
+        }
+        TargetChannel::CodexOAuth
+        | TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+        | TargetChannel::ApiDirect(WireProtocol::OpenAiResponses) => {
+            CodexPreSanitizer::default().sanitize(draft, slot_ctx)?;
+        }
+        TargetChannel::GeminiCrag
+        | TargetChannel::GoogleAiPlan
+        | TargetChannel::ApiDirect(WireProtocol::Gemini) => {
+            // `GeminiCrag` runs full CRAGGemini WAF + 46B tool bridge; `GoogleAiPlan` runs
+            // `GeminiWafPreSanitizer` with Interactions-safe settings (system_instruction kept
+            // in-place, `thought.signature` preserved, 64B tool bridge); `ApiDirect(Gemini)`
+            // stays 100% hard-exempt inside `GeminiWafPreSanitizer::sanitize`.
+            GeminiWafPreSanitizer::new(gemini_cfg.clone()).sanitize(draft, slot_ctx)?;
+        }
+    }
+
+    let Some((
+        ch,
+        raw_sys,
+        sys_digest,
+        raw_tools,
+        tools_digest,
+        raw_turns,
+        turn_digests,
+        mut prepared,
+    )) = raw_snapshot
+    else {
+        return Ok(None);
+    };
+
+    let mut cache = cache_mutex.lock().unwrap();
+
+    // 1. System segment: lock confirmed prefix (`system_hit`) or stage newly sanitized directives.
+    if let (Some(raw_s), Some(s_dig)) = (raw_sys.as_ref(), sys_digest.as_deref()) {
+        if let Some(ref hit) = prepared.system_hit {
+            let mat = materialize_cached_segment(Some(hit), raw_s);
+            if let Ok(frozen_dirs) = serde_json::from_value::<Vec<SystemDirective>>(mat) {
+                *draft.directives_mut() = frozen_dirs;
+            }
+        } else if let Ok(san_sys) = serde_json::to_value(draft.directives()) {
+            let mut input = BuildSegmentRecordInput::new(s_dig, &san_sys);
+            input.raw_value = Some(raw_s);
+            input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+            let rec = cache.build_segment_record(input);
+            prepared.commit_builder.set_system(rec, true);
+        }
+    }
+
+    // 2. Tools segment: lock confirmed tool definitions (`tools_hit`) or stage newly sanitized tools.
+    if let (Some(raw_t), Some(t_dig)) = (raw_tools.as_ref(), tools_digest.as_deref()) {
+        if let Some(ref hit) = prepared.tools_hit {
+            let mat = materialize_cached_segment(Some(hit), raw_t);
+            if let Ok(frozen_tools) = serde_json::from_value::<Vec<FlatToolDef>>(mat) {
+                *draft.tools_mut() = frozen_tools;
+            }
+        } else if let Ok(san_tools) = serde_json::to_value(draft.tools()) {
+            let mut input = BuildSegmentRecordInput::new(t_dig, &san_tools);
+            input.raw_value = Some(raw_t);
+            input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+            let rec = cache.build_segment_record(input);
+            prepared.commit_builder.set_tools(rec, true);
+        }
+    }
+
+    // 3. Conversation turn segments: lock confirmed prefix `0..matched_turn_count` (preserving
+    //    volatile `cache_control` movements via `reattach_cache_control`) and stage tail turns.
+    let san_turns = group_draft_items_by_turn(draft.items());
+    let turn_match = prepared.resolve_turn_prefix(None, &turn_digests);
+    let can_lock_turns = san_turns.len() == raw_turns.len();
+    let reused = if can_lock_turns {
+        turn_match.matched_turn_count.min(raw_turns.len())
+    } else {
+        0
+    };
+
+    if can_lock_turns {
+        let mut rebuilt_items: Vec<FlatItem> = Vec::with_capacity(draft.items().len());
+        let mut rebuild_ok = reused > 0;
+        for i in 0..raw_turns.len() {
+            if i < reused {
+                let hit = &turn_match.matched_turns[i];
+                prepared.commit_builder.add_turn(Some(Arc::clone(hit)));
+                if rebuild_ok {
+                    let mat = materialize_cached_segment(Some(hit), &raw_turns[i].1);
+                    match serde_json::from_value::<Vec<FlatItem>>(mat) {
+                        Ok(mut frozen_turn) => {
+                            for (it, ttl) in frozen_turn.iter_mut().zip(raw_turns[i].2.iter()) {
+                                it.cache_ttl = *ttl;
+                            }
+                            rebuilt_items.append(&mut frozen_turn);
+                        }
+                        Err(_) => rebuild_ok = false,
+                    }
+                }
+            } else {
+                let san_val = &san_turns[i].1;
+                let mut input = BuildSegmentRecordInput::new(&turn_digests[i], san_val);
+                input.raw_value = Some(&raw_turns[i].1);
+                input.max_entry_bytes = prepared.commit_builder.max_entry_bytes();
+                let rec = cache.build_segment_record(input);
+                prepared.commit_builder.add_turn(rec);
+                if rebuild_ok {
+                    match serde_json::from_value::<Vec<FlatItem>>(san_val.clone()) {
+                        Ok(mut tail_turn) => {
+                            for (it, ttl) in tail_turn.iter_mut().zip(san_turns[i].2.iter()) {
+                                it.cache_ttl = *ttl;
+                            }
+                            rebuilt_items.append(&mut tail_turn);
+                        }
+                        Err(_) => rebuild_ok = false,
+                    }
+                }
+            }
+        }
+        if rebuild_ok {
+            *draft.items_mut() = rebuilt_items;
+        }
+        prepared.commit_builder.record_turn_metrics(
+            &mut cache,
+            reused,
+            raw_turns.len().saturating_sub(reused),
+        );
+    } else {
+        prepared.commit_builder.stop_turns();
+    }
+
+    Ok(Some((ch, prepared.commit_builder.build())))
+}
+
+// ============================================================================
+// `FailoverRunner::execute_unified` Implementation
+// ============================================================================
+
+pub(super) fn build_health_probe_target(
+    endpoint_kind: &InboundEndpointKind,
+    path: &str,
+    stream: bool,
+) -> Option<(HealthProbeProtocol, Option<String>, bool, bool, bool)> {
+    match endpoint_kind {
+        InboundEndpointKind::AnthropicMessages => Some((
+            HealthProbeProtocol::AnthropicMessages,
+            None,
+            stream,
+            false,
+            false,
+        )),
+        InboundEndpointKind::OpenAiChatCompletions => {
+            let is_legacy_completions = path == "/v1/completions" || path == "/completions";
+            Some((
+                if is_legacy_completions {
+                    HealthProbeProtocol::OpenAiCompletions
+                } else {
+                    HealthProbeProtocol::OpenAiChat
+                },
+                None,
+                stream,
+                false,
+                false,
+            ))
+        }
+        InboundEndpointKind::OpenAiResponsesHttp => Some((
+            HealthProbeProtocol::OpenAiResponses,
+            None,
+            stream,
+            false,
+            false,
+        )),
+        InboundEndpointKind::OpenAiResponsesWs => Some((
+            HealthProbeProtocol::OpenAiResponses,
+            None,
+            true,
+            false,
+            true,
+        )),
+        InboundEndpointKind::Gemini { path_and_query } => {
+            let (gem_parser, alt_sse, is_count_tokens) = parse_gemini_endpoint_path(path_and_query);
+            (!is_count_tokens).then_some((
+                HealthProbeProtocol::GoogleGemini,
+                gem_parser.default_model,
+                gem_parser.default_stream || stream,
+                alt_sse,
+                false,
+            ))
+        }
+        InboundEndpointKind::AnthropicCountTokens
+        | InboundEndpointKind::OpenAiResponsesCompact
+        | InboundEndpointKind::OpenAiResponsesInputTokens => None,
+    }
+}
+
+/// Rolling-compat `body.crag_*` capabilities for a Claude slot: the record's own capability
+/// lists plus the scheduler's live `runtime_capabilities` (kernel `/health` cache and installed
+/// CRAG manifest pushed by control-plane telemetry). Unknown stays fail-safe (no `crag_*`).
+pub(crate) fn vm_crag_body_caps(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> gateway_store::CragBodyCaps {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return gateway_store::CragBodyCaps::default();
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => vm.crag_body_caps_with_runtime(&rt.inner.lock().runtime_capabilities),
+        None => vm.crag_body_caps(),
+    }
+}
+
+/// True when this slot is a CRAG kernel advertising `caller_cwd` or
+/// `caller_cwd_env_passthrough_v1` in record or live scheduler runtime capabilities.
+pub(crate) fn vm_accepts_caller_cwd(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return false;
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => vm.accepts_caller_cwd_with_runtime(&rt.inner.lock().runtime_capabilities),
+        None => vm.accepts_caller_cwd(),
+    }
+}
+
+/// True when this slot is a CRAG kernel advertising `request_cache_ttl_none` in record or live
+/// scheduler runtime capabilities (safe to dispatch `cache_ttl: "none"`; #4129).
+pub(crate) fn vm_supports_request_cache_ttl_none(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return false;
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => {
+            vm.supports_request_cache_ttl_none_with_runtime(&rt.inner.lock().runtime_capabilities)
+        }
+        None => vm.supports_request_cache_ttl_none_with_runtime(&BTreeMap::new()),
+    }
+}
+
+/// True when this slot is a CRAG kernel advertising `crag_count_tokens_prompt_spec_v1` in
+/// record or live scheduler runtime capabilities (safe to omit hardcoded `system` on
+/// `/internal/v1/messages/count_tokens` and delegate system assembly to CRAG).
+pub(crate) fn vm_supports_count_tokens_prompt_spec(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return false;
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => {
+            vm.supports_count_tokens_prompt_spec_with_runtime(&rt.inner.lock().runtime_capabilities)
+        }
+        None => vm.supports_count_tokens_prompt_spec(),
+    }
+}
+
+pub(super) fn resolve_target_channel(
+    node_type: NodeType,
+    inbound_proto: WireProtocol,
+    vm: Option<&gateway_store::VmRuntimeRecord>,
+    ep: Option<&ApiEndpointRecord>,
+) -> TargetChannel {
+    match node_type {
+        NodeType::ClaudeVm => {
+            if vm.is_some_and(|v| v.dataplane.eq_ignore_ascii_case("shm")) {
+                TargetChannel::CcNativeShm
+            } else {
+                TargetChannel::CcNativeCrag
+            }
+        }
+        NodeType::CodexVm => TargetChannel::CodexOAuth,
+        NodeType::GeminiEnv => TargetChannel::GeminiCrag,
+        NodeType::ApiEndpoint => {
+            let p = ep
+                .map(|e| e.protocol.to_ascii_lowercase())
+                .unwrap_or_default();
+            if p.contains("gemini") || p.contains("google") {
+                TargetChannel::ApiDirect(WireProtocol::Gemini)
+            } else if p.contains("responses") {
+                TargetChannel::ApiDirect(WireProtocol::OpenAiResponses)
+            } else if p.contains("openai") || p.contains("chat") {
+                if inbound_proto == WireProtocol::OpenAiResponses && p == "openai_auto" {
+                    TargetChannel::ApiDirect(WireProtocol::OpenAiResponses)
+                } else {
+                    TargetChannel::ApiDirect(WireProtocol::OpenAiChat)
+                }
+            } else {
+                TargetChannel::ApiDirect(WireProtocol::Anthropic)
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_gemini_target_channel_plan(
+    env_id: &str,
+    requested_model: &str,
+    override_mode: Option<GeminiTransportOverride>,
+    gap_client: Option<&crate::google_ai_plan::GoogleAiPlanClient>,
+    gap_config: &GoogleAiPlanConfig,
+) -> (TargetChannel, bool) {
+    match override_mode {
+        Some(GeminiTransportOverride::GoogleAiPlanOnly) => {
+            return (TargetChannel::GoogleAiPlan, false);
+        }
+        Some(GeminiTransportOverride::CragGeminiOnly) => {
+            return (TargetChannel::GeminiCrag, false);
+        }
+        None => {}
+    }
+
+    let Some(client) = gap_client else {
+        return (TargetChannel::GeminiCrag, false);
+    };
+    let store = client.store();
+    if store.is_standalone_env(env_id) {
+        return (TargetChannel::GoogleAiPlan, false);
+    }
+
+    let model_supported = is_google_ai_plan_model(requested_model);
+    let cred_ready = store.is_account_ready(env_id);
+    match store.get_transport_mode(env_id) {
+        GoogleAiPlanTransportMode::CragGemini => (TargetChannel::GeminiCrag, false),
+        GoogleAiPlanTransportMode::GoogleAiPlan => (TargetChannel::GoogleAiPlan, false),
+        GoogleAiPlanTransportMode::AutoFallback => {
+            if model_supported && cred_ready {
+                (TargetChannel::GoogleAiPlan, true)
+            } else {
+                (TargetChannel::GeminiCrag, false)
+            }
+        }
+        GoogleAiPlanTransportMode::Inherit => {
+            if !gap_config.enabled {
+                return (TargetChannel::GeminiCrag, false);
+            }
+            match gap_config.default_transport {
+                GoogleAiPlanDefaultTransport::CragGemini => (TargetChannel::GeminiCrag, false),
+                GoogleAiPlanDefaultTransport::GoogleAiPlan => {
+                    if model_supported && cred_ready {
+                        (TargetChannel::GoogleAiPlan, false)
+                    } else {
+                        (TargetChannel::GeminiCrag, false)
+                    }
+                }
+                GoogleAiPlanDefaultTransport::AutoFallback => {
+                    if model_supported && cred_ready {
+                        (TargetChannel::GoogleAiPlan, true)
+                    } else {
+                        (TargetChannel::GeminiCrag, false)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_continuing_node_keys_for_family(
+    engine: &SchedulerEngine,
+    has_stable_scheduler_session: bool,
+    model_family: ModelFamily,
+    api_key_id: &str,
+    session_id: &str,
+) -> Vec<NodeKey> {
+    if !has_stable_scheduler_session
+        || session_id.is_empty()
+        || !matches!(
+            model_family,
+            ModelFamily::Claude | ModelFamily::Gemini | ModelFamily::Openai
+        )
+    {
+        return Vec::new();
+    }
+    let platform = match model_family {
+        ModelFamily::Claude => Some("anthropic"),
+        ModelFamily::Gemini => Some("gemini"),
+        ModelFamily::Openai => Some("openai"),
+        _ => None,
+    };
+    let lookup_sid = if model_family == ModelFamily::Openai {
+        scheduler_core::daily_gate::DailySessionLedger::session_key(
+            NodeType::CodexVm,
+            api_key_id,
+            &CompactString::from(session_id),
+        )
+    } else {
+        CompactString::from(session_id)
+    };
+    engine.continuing_node_keys_for_session(lookup_sid.as_str(), platform)
+}

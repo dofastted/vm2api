@@ -1,0 +1,1031 @@
+//! Upstream raw/SSE stream decoding, stream masking, event encoding, tail flushing, pre-commit holding, and non-streaming aggregation.
+
+use super::*;
+
+pub(super) const MAX_UPSTREAM_JSON_BYTES: usize = 32 * 1024 * 1024;
+
+pub(super) enum UnifiedRawStream {
+    Crag(crate::crag_uds::CragBodyStream),
+    CodexOrGemini(CodexBodyStream),
+    Gemini(crate::gemini_turn::GeminiBody),
+    ApiDirect(crate::api_direct::ApiDirectBodyStream),
+}
+
+impl UnifiedRawStream {
+    pub(super) async fn next_chunk(&mut self) -> Option<Result<Bytes, UpstreamStreamError>> {
+        match self {
+            Self::Crag(s) => s.next_chunk().await,
+            Self::CodexOrGemini(s) => s.next_chunk().await,
+            Self::Gemini(body) => body.next_chunk().await,
+            Self::ApiDirect(s) => s.next_chunk().await,
+        }
+    }
+
+    pub(super) async fn collect_bounded(
+        &mut self,
+        max_bytes: usize,
+    ) -> Result<Bytes, UpstreamStreamError> {
+        match self {
+            Self::Crag(s) => s.collect_bounded(max_bytes).await,
+            Self::CodexOrGemini(s) => s.collect_bounded(max_bytes).await,
+            Self::Gemini(body) => body.collect_bounded(max_bytes).await,
+            Self::ApiDirect(s) => s.collect_bounded(max_bytes).await,
+        }
+    }
+
+    pub(super) fn submission_uncertain(&self, error: &CanonicalStreamError) -> bool {
+        matches!(self, Self::Gemini(body) if body.turn.is_some() || matches!(
+            error.code.as_str(),
+            "upstream_empty_stream" | "upstream_truncated_empty" | "truncated_response"
+                | "upstream_truncated" | "upstream_decode_error"
+        ))
+    }
+
+    pub(super) async fn abort_gemini_turn_for_failover(&mut self) {
+        if let Self::Gemini(body) = self {
+            body.abort_for_failover().await;
+        }
+    }
+}
+
+/// Upstream SSE framer (SSOT `Utf8SseFrameDecoder`), bounded like the raw `SseStreamProcessor`.
+pub(super) fn new_upstream_sse_framer() -> Utf8SseFrameDecoder {
+    Utf8SseFrameDecoder::new(gateway_proto::MAX_BUFFER_BYTES)
+}
+
+/// Decodes a complete non-streaming upstream JSON completion through the platform SSOT decoder
+/// (`decode_json_events(&Value)`, no re-serialization) so it flows through the same
+/// `SseRedactionRestorer` + `AttemptIdMap` + encoder / `FlatResultCollector` pipeline as SSE.
+/// Fills an empty `MessageStart.model` with the dispatched upstream model.
+pub(super) fn decode_upstream_json_events(
+    decoder: &mut AnyUpstreamDecoder,
+    val: &Value,
+    fallback_model: &str,
+) -> Result<Vec<FlatStreamEvent>, DecodeError> {
+    let mut out = Vec::new();
+    decoder.decode_json_events(val, &mut out)?;
+    if let Some(FlatStreamEvent::MessageStart { model, .. }) = out.first_mut()
+        && model.is_empty()
+    {
+        fallback_model.clone_into(model);
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Model Routing, Token Estimation & Redactor Config Helpers
+// ============================================================================
+
+#[derive(Default)]
+pub(super) struct GenericStreamMaskState {
+    pub(super) mask_cfg: Option<PersonaResponseMaskConfig>,
+    pub(super) hide_cfg: Option<PersonaHideConfig>,
+    pub(super) text_maskers: BTreeMap<u32, PersonaTextStreamMasker>,
+    pub(super) text_phases: BTreeMap<u32, CompactString>,
+    pub(super) thinking_maskers: BTreeMap<u32, PersonaTextStreamMasker>,
+    pub(super) raw_usage: FlatUsage,
+    pub(super) client_usage_hide_applied: bool,
+}
+
+impl GenericStreamMaskState {
+    pub(super) fn new(
+        mask_cfg: Option<PersonaResponseMaskConfig>,
+        hide_cfg: Option<PersonaHideConfig>,
+    ) -> Self {
+        Self {
+            mask_cfg,
+            hide_cfg: hide_cfg.filter(PersonaHideConfig::is_active),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn flush_thinking_index(&mut self, idx: u32, out: &mut Vec<FlatStreamEvent>) {
+        if let Some(mut m) = self.thinking_maskers.remove(&idx) {
+            let tail = m.flush();
+            if !tail.is_empty() {
+                out.push(FlatStreamEvent::ThinkingDelta {
+                    index: idx,
+                    text: tail,
+                });
+            }
+        }
+    }
+
+    pub(super) fn flush_text_index(&mut self, idx: u32, out: &mut Vec<FlatStreamEvent>) {
+        if let Some(mut m) = self.text_maskers.remove(&idx) {
+            let tail = m.flush();
+            let phase = self.text_phases.remove(&idx);
+            if !tail.is_empty() {
+                out.push(FlatStreamEvent::TextDelta {
+                    index: idx,
+                    text: tail,
+                    phase,
+                });
+            }
+        }
+    }
+
+    pub(super) fn flush_open_maskers(&mut self, out: &mut Vec<FlatStreamEvent>) {
+        let thinking_indices: Vec<u32> = self.thinking_maskers.keys().copied().collect();
+        for idx in thinking_indices {
+            self.flush_thinking_index(idx, out);
+        }
+        let text_indices: Vec<u32> = self.text_maskers.keys().copied().collect();
+        for idx in text_indices {
+            self.flush_text_index(idx, out);
+        }
+    }
+
+    pub(super) fn process_event(&mut self, event: FlatStreamEvent, out: &mut Vec<FlatStreamEvent>) {
+        match event {
+            FlatStreamEvent::Usage(ev_u) => {
+                self.raw_usage.merge_from(&ev_u);
+                if let Some(ref hide) = self.hide_cfg {
+                    let mut client_u = ev_u;
+                    let has_in_or_cache = client_u.input_tokens.is_some()
+                        || client_u.cache_read_input_tokens.is_some()
+                        || client_u.cache_creation_input_tokens.is_some();
+                    if has_in_or_cache {
+                        if !self.client_usage_hide_applied {
+                            apply_persona_hide_to_flat_usage(&mut client_u, hide);
+                            self.client_usage_hide_applied = true;
+                        } else {
+                            let mut deducted = self.raw_usage;
+                            apply_persona_hide_to_flat_usage(&mut deducted, hide);
+                            if client_u.input_tokens.is_some() {
+                                client_u.input_tokens = deducted.input_tokens;
+                            }
+                            if client_u.cache_read_input_tokens.is_some() {
+                                client_u.cache_read_input_tokens = deducted.cache_read_input_tokens;
+                            }
+                            if client_u.cache_creation_input_tokens.is_some() {
+                                client_u.cache_creation_input_tokens =
+                                    deducted.cache_creation_input_tokens;
+                            }
+                            if client_u.cache_creation_5m_tokens.is_some() {
+                                client_u.cache_creation_5m_tokens =
+                                    deducted.cache_creation_5m_tokens;
+                            }
+                            if client_u.cache_creation_1h_tokens.is_some() {
+                                client_u.cache_creation_1h_tokens =
+                                    deducted.cache_creation_1h_tokens;
+                            }
+                        }
+                    }
+                    out.push(FlatStreamEvent::Usage(client_u));
+                } else {
+                    out.push(FlatStreamEvent::Usage(ev_u));
+                }
+            }
+            FlatStreamEvent::TextDelta { index, text, phase } => {
+                if let Some(ref p) = phase {
+                    if !p.trim().is_empty() {
+                        self.text_phases.entry(index).or_insert_with(|| p.clone());
+                    }
+                }
+                let effective_phase = phase.or_else(|| self.text_phases.get(&index).cloned());
+                if let Some(ref cfg) = self.mask_cfg {
+                    if text.is_empty() {
+                        if effective_phase.is_some() {
+                            out.push(FlatStreamEvent::TextDelta {
+                                index,
+                                text,
+                                phase: effective_phase,
+                            });
+                        }
+                    } else {
+                        let m = self
+                            .text_maskers
+                            .entry(index)
+                            .or_insert_with(|| PersonaTextStreamMasker::new(cfg.clone()));
+                        let next = m.push(&text);
+                        if !next.is_empty() {
+                            out.push(FlatStreamEvent::TextDelta {
+                                index,
+                                text: next,
+                                phase: effective_phase,
+                            });
+                        }
+                    }
+                } else {
+                    out.push(FlatStreamEvent::TextDelta {
+                        index,
+                        text,
+                        phase: effective_phase,
+                    });
+                }
+            }
+            FlatStreamEvent::ThinkingDelta { index, text } => {
+                if let Some(ref cfg) = self.mask_cfg {
+                    let m = self
+                        .thinking_maskers
+                        .entry(index)
+                        .or_insert_with(|| PersonaTextStreamMasker::new(cfg.clone()));
+                    let next = m.push(&text);
+                    if !next.is_empty() {
+                        out.push(FlatStreamEvent::ThinkingDelta { index, text: next });
+                    }
+                } else {
+                    out.push(FlatStreamEvent::ThinkingDelta { index, text });
+                }
+            }
+            FlatStreamEvent::ThinkingSignature { index, signature } => {
+                self.flush_thinking_index(index, out);
+                out.push(FlatStreamEvent::ThinkingSignature { index, signature });
+            }
+            FlatStreamEvent::SealedThinking { index, sealed } => {
+                self.flush_thinking_index(index, out);
+                out.push(FlatStreamEvent::SealedThinking { index, sealed });
+            }
+            FlatStreamEvent::TextSignature { index, signature } => {
+                self.flush_text_index(index, out);
+                out.push(FlatStreamEvent::TextSignature { index, signature });
+            }
+            other @ (FlatStreamEvent::ToolCallStart { .. }
+            | FlatStreamEvent::SearchResult { .. }
+            | FlatStreamEvent::MediaOutput { .. }
+            | FlatStreamEvent::Stop { .. }
+            | FlatStreamEvent::Error(_)) => {
+                self.flush_open_maskers(out);
+                out.push(other);
+            }
+            other => {
+                out.push(other);
+            }
+        }
+    }
+
+    pub(super) fn into_billed_usage(self) -> FlatUsage {
+        let mut usage = self.raw_usage;
+        if let Some(ref hide) = self.hide_cfg {
+            apply_persona_hide_to_flat_usage(&mut usage, hide);
+        }
+        usage
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Events update the active stream's encoding, restoration, masking, limiter, and observation state"
+)]
+pub(super) fn encode_stream_events(
+    raw_events: Vec<FlatStreamEvent>,
+    restorer: &mut SseRedactionRestorer,
+    limiter: &mut Option<ClientOutputLimiter>,
+    encoder: &mut dyn ClientStreamEncoder,
+    usage: &mut FlatUsage,
+    collector: &mut Option<FlatResultCollector>,
+    saw_error_event: &mut bool,
+    saw_refusal: &mut bool,
+    observed_stop_reason: &mut Option<String>,
+    id_map: &AttemptIdMap,
+    mask_state: &mut GenericStreamMaskState,
+) -> BytesMut {
+    let mut out_bytes = BytesMut::new();
+    let mut emit_one = |event: FlatStreamEvent| {
+        if let FlatStreamEvent::Usage(ref event_usage) = event {
+            usage.merge_from(event_usage);
+        }
+        if matches!(event, FlatStreamEvent::Error(_)) {
+            *saw_error_event = true;
+        }
+        if let FlatStreamEvent::Stop { ref reason, .. } = event {
+            if *reason == FlatStopReason::Refusal {
+                *saw_refusal = true;
+            }
+            if let Some(sr) = flat_stop_reason_to_log(reason) {
+                *observed_stop_reason = Some(sr);
+            }
+        }
+        if let Some(collector) = collector.as_mut() {
+            collector.push(event.clone());
+        }
+        let _ = encoder.encode(event, &mut out_bytes);
+    };
+
+    for mut event in raw_events {
+        if limiter
+            .as_ref()
+            .is_some_and(ClientOutputLimiter::is_triggered)
+        {
+            break;
+        }
+        let mut pre_flushed = Vec::new();
+        restorer.restore_stream_event(&mut event, id_map, &mut pre_flushed);
+        let mut masked = Vec::new();
+        for flushed in pre_flushed {
+            mask_state.process_event(flushed, &mut masked);
+        }
+        mask_state.process_event(event, &mut masked);
+        if let Some(lim) = limiter.as_mut() {
+            let mut filtered = Vec::new();
+            for ev in masked {
+                lim.push_event(ev, &mut filtered);
+            }
+            for ev in filtered {
+                emit_one(ev);
+            }
+            if lim.is_triggered() {
+                break;
+            }
+        } else {
+            for ev in masked {
+                emit_one(ev);
+            }
+        }
+    }
+    out_bytes
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "EOF output shares the active stream's encoding, restoration, masking, limiter, and collection state"
+)]
+pub(super) async fn flush_stream_tail(
+    tx: &mpsc::Sender<Bytes>,
+    tail_events: Vec<FlatStreamEvent>,
+    restorer: &mut SseRedactionRestorer,
+    limiter: &mut Option<ClientOutputLimiter>,
+    encoder: &mut dyn ClientStreamEncoder,
+    usage: &mut FlatUsage,
+    collector: &mut Option<FlatResultCollector>,
+    saw_error_event: &mut bool,
+    saw_refusal: &mut bool,
+    observed_stop_reason: &mut Option<String>,
+    id_map: &AttemptIdMap,
+    truncated: bool,
+    mut debug_resp_tap: Option<&mut DebugResponseCapture>,
+    mask_state: &mut GenericStreamMaskState,
+) -> Result<(), mpsc::error::SendError<Bytes>> {
+    if !tail_events.is_empty()
+        && !limiter
+            .as_ref()
+            .is_some_and(ClientOutputLimiter::is_triggered)
+    {
+        let tail_bytes = encode_stream_events(
+            tail_events,
+            restorer,
+            limiter,
+            encoder,
+            usage,
+            collector,
+            saw_error_event,
+            saw_refusal,
+            observed_stop_reason,
+            id_map,
+            mask_state,
+        );
+        if !tail_bytes.is_empty() {
+            let frozen = tail_bytes.freeze();
+            if let Some(tap) = debug_resp_tap.as_deref_mut() {
+                tap.push_bytes(&frozen);
+            }
+            tx.send(frozen).await?;
+        }
+    }
+
+    // Defensive flush in case upstream closed cleanly without an explicit `Stop` event.
+    if !limiter
+        .as_ref()
+        .is_some_and(ClientOutputLimiter::is_triggered)
+    {
+        let mut remaining_events = Vec::new();
+        restorer.flush_remaining(id_map, &mut remaining_events);
+        let mut final_masked = Vec::new();
+        for event in remaining_events {
+            mask_state.process_event(event, &mut final_masked);
+        }
+        mask_state.flush_open_maskers(&mut final_masked);
+        let final_remaining = if let Some(lim) = limiter.as_mut() {
+            let mut filtered = Vec::new();
+            for ev in final_masked {
+                lim.push_event(ev, &mut filtered);
+            }
+            lim.flush_eof(&mut filtered);
+            filtered
+        } else {
+            final_masked
+        };
+        if !final_remaining.is_empty() {
+            let mut remaining_bytes = BytesMut::new();
+            for event in final_remaining {
+                if let FlatStreamEvent::Usage(ref event_usage) = event {
+                    usage.merge_from(event_usage);
+                }
+                if let FlatStreamEvent::Stop { ref reason, .. } = event {
+                    if *reason == FlatStopReason::Refusal {
+                        *saw_refusal = true;
+                    }
+                    if let Some(sr) = flat_stop_reason_to_log(reason) {
+                        *observed_stop_reason = Some(sr);
+                    }
+                }
+                if let Some(collector) = collector.as_mut() {
+                    collector.push(event.clone());
+                }
+                let _ = encoder.encode(event, &mut remaining_bytes);
+            }
+            if !remaining_bytes.is_empty() {
+                let frozen = remaining_bytes.freeze();
+                if let Some(tap) = debug_resp_tap.as_deref_mut() {
+                    tap.push_bytes(&frozen);
+                }
+                tx.send(frozen).await?;
+            }
+        }
+    }
+
+    // #22 Iron Law 6: Never synthesize a terminal frame on truncated or errored streams.
+    if !truncated && !*saw_error_event {
+        let mut finish_bytes = BytesMut::new();
+        if encoder.finish(&mut finish_bytes).is_ok() && !finish_bytes.is_empty() {
+            let frozen = finish_bytes.freeze();
+            if let Some(tap) = debug_resp_tap {
+                tap.push_bytes(&frozen);
+            }
+            tx.send(frozen).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {
+    matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.has_started_output())
+}
+
+pub(super) async fn hold_until_first_stream_commit(
+    diagnostics: &mut AttemptDiagnostics,
+    up_stream: &mut UnifiedRawStream,
+    decoder: &mut AnyUpstreamDecoder,
+    upstream_is_sse: bool,
+    upstream_model: &str,
+    deadline: Instant,
+) -> Result<(Vec<FlatStreamEvent>, bool, Utf8SseFrameDecoder, Vec<u8>), CanonicalStreamError> {
+    let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    if !upstream_is_sse && !decoder.is_gemini() {
+        // Upstream returned a full JSON response instead of SSE (e.g. non-streaming mock):
+        // decode once into canonical events and deliver immediately.
+        let bytes = tokio::time::timeout_at(
+            tokio_deadline,
+            up_stream.collect_bounded(MAX_UPSTREAM_JSON_BYTES),
+        )
+        .await
+        .map_err(|_| CanonicalStreamError {
+            code: CompactString::const_new("upstream_timeout"),
+            message: "upstream pre-commit deadline exceeded".to_owned(),
+            status: 504,
+            retryable: true,
+            is_context_length_exceeded: false,
+        })?
+        .map_err(|e| CanonicalStreamError {
+            code: CompactString::const_new("upstream_stream_error"),
+            message: e.to_string(),
+            status: 502,
+            retryable: true,
+            is_context_length_exceeded: false,
+        })?;
+        let decode_err = |message: String| CanonicalStreamError {
+            code: CompactString::const_new("upstream_decode_error"),
+            message,
+            status: 502,
+            retryable: true,
+            is_context_length_exceeded: false,
+        };
+        let body = serde_json::from_slice::<Value>(&bytes)
+            .map_err(|e| decode_err(DecodeError::from(e).to_string()))?;
+        diagnostics.observe_body(&body);
+        let evs = decode_upstream_json_events(decoder, &body, upstream_model)
+            .map_err(|e| decode_err(e.to_string()))?;
+        return Ok((evs, true, new_upstream_sse_framer(), Vec::new()));
+    }
+
+    let mut framer = new_upstream_sse_framer();
+    let mut utf8_rem = Vec::new();
+    let mut buffered = Vec::new();
+
+    loop {
+        let next_chunk = match tokio::time::timeout_at(tokio_deadline, up_stream.next_chunk()).await
+        {
+            Ok(opt) => opt,
+            Err(_) => {
+                return Err(CanonicalStreamError {
+                    code: CompactString::const_new("upstream_timeout"),
+                    message: "upstream pre-commit deadline exceeded".to_owned(),
+                    status: 504,
+                    retryable: true,
+                    is_context_length_exceeded: false,
+                });
+            }
+        };
+        match next_chunk {
+            Some(Ok(chunk)) => {
+                if upstream_is_sse {
+                    let batch = framer
+                        .push_events(&chunk)
+                        .map_err(|e| CanonicalStreamError {
+                            code: CompactString::const_new("upstream_decode_error"),
+                            message: e.to_string(),
+                            status: 502,
+                            retryable: true,
+                            is_context_length_exceeded: false,
+                        })?;
+                    for (ev_name, data) in batch {
+                        diagnostics.observe_frame(ev_name.as_deref(), &data);
+                        decoder
+                            .decode_chunk(ev_name.as_deref(), &data, &mut buffered)
+                            .map_err(|e| CanonicalStreamError {
+                                code: CompactString::const_new("upstream_decode_error"),
+                                message: e.to_string(),
+                                status: 502,
+                                retryable: !responses_output_started(decoder),
+                                is_context_length_exceeded: false,
+                            })?;
+                    }
+                } else {
+                    utf8_rem.extend_from_slice(&chunk);
+                    let valid_len = valid_utf8_prefix_len(&utf8_rem);
+                    if valid_len > 0 {
+                        let s = std::str::from_utf8(&utf8_rem[..valid_len])
+                            .unwrap()
+                            .to_owned();
+                        utf8_rem.drain(..valid_len);
+                        decoder.decode_chunk(None, &s, &mut buffered).map_err(|e| {
+                            CanonicalStreamError {
+                                code: CompactString::const_new("upstream_decode_error"),
+                                message: e.to_string(),
+                                status: 502,
+                                retryable: true,
+                                is_context_length_exceeded: false,
+                            }
+                        })?;
+                    }
+                }
+
+                // Drain the whole batch before handing off. A hosted tool can start and
+                // fail in the same chunk without producing a single flat content event.
+                if responses_output_started(decoder) {
+                    return Ok((buffered, false, framer, utf8_rem));
+                }
+
+                // Errors before content still go through the normal retry policy.
+                if let Some(FlatStreamEvent::Error(err)) = buffered
+                    .iter()
+                    .find(|e| matches!(e, FlatStreamEvent::Error(_)))
+                {
+                    if buffered.iter().all(|e| {
+                        matches!(
+                            e,
+                            FlatStreamEvent::MessageStart { .. }
+                                | FlatStreamEvent::KeepAlive
+                                | FlatStreamEvent::Error(_)
+                        )
+                    }) {
+                        if let UnifiedRawStream::Gemini(body) = up_stream {
+                            body.complete().await;
+                        }
+                        return Err(err.clone());
+                    }
+                }
+
+                // Responses opening frames also emit MessageStart. Keep it buffered
+                // until the decoder sees actual progress or a terminal event.
+                let has_meaningful = !matches!(decoder, AnyUpstreamDecoder::Responses(_))
+                    && buffered
+                        .iter()
+                        .any(|e| !matches!(e, FlatStreamEvent::KeepAlive));
+                if has_meaningful {
+                    return Ok((buffered, false, framer, utf8_rem));
+                }
+            }
+            Some(Err(e)) => {
+                return Err(CanonicalStreamError {
+                    code: CompactString::const_new("upstream_precommit_disconnect"),
+                    message: e.to_string(),
+                    status: 502,
+                    retryable: true,
+                    is_context_length_exceeded: false,
+                });
+            }
+            None => {
+                if upstream_is_sse {
+                    if let Some((ev_name, data)) = framer.finish_events() {
+                        diagnostics.observe_frame(ev_name.as_deref(), &data);
+                        decoder
+                            .decode_chunk(ev_name.as_deref(), &data, &mut buffered)
+                            .map_err(|e| CanonicalStreamError {
+                                code: CompactString::const_new("upstream_decode_error"),
+                                message: e.to_string(),
+                                status: 502,
+                                retryable: !responses_output_started(decoder),
+                                is_context_length_exceeded: false,
+                            })?;
+                    }
+                }
+                decoder
+                    .finish(&mut buffered)
+                    .map_err(|e| CanonicalStreamError {
+                        code: CompactString::const_new("upstream_truncated_empty"),
+                        message: e.to_string(),
+                        status: 502,
+                        retryable: !responses_output_started(decoder),
+                        is_context_length_exceeded: false,
+                    })?;
+                if let Some(FlatStreamEvent::Error(err)) = buffered
+                    .iter()
+                    .find(|e| matches!(e, FlatStreamEvent::Error(_)))
+                {
+                    if buffered.iter().all(|e| {
+                        matches!(
+                            e,
+                            FlatStreamEvent::MessageStart { .. }
+                                | FlatStreamEvent::KeepAlive
+                                | FlatStreamEvent::Error(_)
+                        )
+                    }) {
+                        return Err(err.clone());
+                    }
+                }
+                if buffered.is_empty() {
+                    return Err(CanonicalStreamError {
+                        code: CompactString::const_new("upstream_empty_stream"),
+                        message: "Upstream closed stream with zero events".to_owned(),
+                        status: 502,
+                        retryable: true,
+                        is_context_length_exceeded: false,
+                    });
+                }
+                return Ok((buffered, true, framer, utf8_rem));
+            }
+        }
+    }
+}
+
+/// Returns `true` when an SSE frame carries substantive provider generation progress
+/// (as opposed to stream-open stubs or keepalive pings). Used by non-streaming SSE
+/// assembly so active long responses past the 55s pre-commit deadline switch to the
+/// per-progress `stream_idle_timeout_ms`, while pre-commit ping-only stalls still fail
+/// fast at `total_retry_deadline_ms`.
+pub(super) fn sse_frame_is_substantive_progress(
+    ev_name: Option<&str>,
+    data: &str,
+    accept_start: bool,
+) -> bool {
+    let ev = ev_name.map(str::trim).unwrap_or("");
+    let metadata = |kind: &str| {
+        [
+            "ping",
+            "keepalive",
+            "response.created",
+            "response.in_progress",
+            "response.queued",
+            "response.keepalive",
+            "response.metadata",
+            "codex.response.metadata",
+            "codex.rate_limits",
+            "response.rate_limits",
+            "rate_limits",
+            "rate_limits.updated",
+        ]
+        .iter()
+        .any(|name| kind.eq_ignore_ascii_case(name))
+    };
+    if metadata(ev) {
+        return false;
+    }
+    let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(data) else {
+        return false;
+    };
+    let ty = obj.get("type").and_then(Value::as_str).unwrap_or(ev);
+    if obj.is_empty() || metadata(ty) {
+        return false;
+    }
+    if ev.eq_ignore_ascii_case("message_start") || ty.eq_ignore_ascii_case("message_start") {
+        return accept_start
+            && ty.eq_ignore_ascii_case("message_start")
+            && obj
+                .get("message")
+                .and_then(Value::as_object)
+                .is_some_and(|m| !m.is_empty());
+    }
+    if ty.starts_with("response.") && ty.ends_with(".delta") {
+        return obj
+            .get("delta")
+            .is_some_and(|d| !d.is_null() && d.as_str() != Some(""));
+    }
+    if ty == "content_block_delta" {
+        return obj
+            .get("delta")
+            .and_then(Value::as_object)
+            .is_some_and(|delta| {
+                delta.iter().any(|(key, value)| {
+                    key != "type" && !value.is_null() && value.as_str() != Some("")
+                })
+            });
+    }
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn collect_full_response_from_upstream(
+    diagnostics: &mut AttemptDiagnostics,
+    up_stream: &mut UnifiedRawStream,
+    decoder: &mut AnyUpstreamDecoder,
+    upstream_is_sse: bool,
+    upstream_model: &str,
+    id_map: &AttemptIdMap,
+    limiter: &mut Option<ClientOutputLimiter>,
+    mut collection: SseCollectionDeadline,
+) -> Result<
+    (
+        CollectedFlatResponse,
+        Option<CompactString>,
+        ExtraBillingUsage,
+    ),
+    CanonicalStreamError,
+> {
+    let mut extra_billing = ExtraBillingUsage::default();
+    let mut json_usage_iterations: Option<Vec<Value>> = None;
+    let mut restorer = SseRedactionRestorer::new();
+    let mut collector = FlatResultCollector::new();
+    let mut explicit_stream_err: Option<CanonicalStreamError> = None;
+
+    let push_batch = |events: Vec<FlatStreamEvent>,
+                      restorer: &mut SseRedactionRestorer,
+                      limiter: &mut Option<ClientOutputLimiter>,
+                      collector: &mut FlatResultCollector,
+                      explicit_stream_err: &mut Option<CanonicalStreamError>| {
+        for mut ev in events {
+            if limiter
+                .as_ref()
+                .is_some_and(ClientOutputLimiter::is_triggered)
+            {
+                break;
+            }
+            let mut pre_flushed = Vec::new();
+            restorer.restore_stream_event(&mut ev, id_map, &mut pre_flushed);
+            if let Some(lim) = limiter.as_mut() {
+                let mut filtered = Vec::new();
+                for pf in pre_flushed {
+                    lim.push_event(pf, &mut filtered);
+                }
+                lim.push_event(ev, &mut filtered);
+                for fev in filtered {
+                    if let FlatStreamEvent::Error(ref ce) = fev {
+                        *explicit_stream_err = Some(ce.clone());
+                    }
+                    collector.push(fev);
+                }
+                if lim.is_triggered() {
+                    break;
+                }
+            } else {
+                for pf in pre_flushed {
+                    collector.push(pf);
+                }
+                if let FlatStreamEvent::Error(ref ce) = ev {
+                    *explicit_stream_err = Some(ce.clone());
+                }
+                collector.push(ev);
+            }
+        }
+    };
+
+    let json_service_tier = if !upstream_is_sse && !decoder.is_gemini() {
+        let bytes = tokio::time::timeout_at(
+            collection.at,
+            up_stream.collect_bounded(MAX_UPSTREAM_JSON_BYTES),
+        )
+        .await
+        .map_err(|_| collection.timeout())?
+        .map_err(|e| CanonicalStreamError {
+            code: CompactString::const_new("upstream_stream_error"),
+            message: e.to_string(),
+            status: 502,
+            retryable: true,
+            is_context_length_exceeded: false,
+        })?;
+        let decode_err = |message: String| CanonicalStreamError {
+            code: CompactString::const_new("upstream_decode_error"),
+            message,
+            status: 502,
+            retryable: true,
+            is_context_length_exceeded: false,
+        };
+        let val = serde_json::from_slice::<Value>(&bytes)
+            .map_err(|e| decode_err(DecodeError::from(e).to_string()))?;
+        diagnostics.observe_body(&val);
+        extra_billing.merge_from_json(&val);
+        if let Some(iters) = val
+            .get("usage")
+            .and_then(|u| u.get("iterations"))
+            .and_then(Value::as_array)
+        {
+            if !iters.is_empty() {
+                json_usage_iterations = Some(iters.clone());
+            }
+        }
+        let evs = decode_upstream_json_events(decoder, &val, upstream_model)
+            .map_err(|e| decode_err(e.to_string()))?;
+        push_batch(
+            evs,
+            &mut restorer,
+            limiter,
+            &mut collector,
+            &mut explicit_stream_err,
+        );
+        decoder.upstream_service_tier()
+    } else {
+        let mut framer = new_upstream_sse_framer();
+        let mut utf8_rem = Vec::new();
+        let mut total_sse_bytes: usize = 0;
+        loop {
+            let chunk_res =
+                match tokio::time::timeout_at(collection.at, up_stream.next_chunk()).await {
+                    Ok(Some(res)) => res,
+                    Ok(None) => break,
+                    Err(_) => return Err(collection.timeout()),
+                };
+            let chunk = chunk_res.map_err(|e| CanonicalStreamError {
+                code: CompactString::const_new("upstream_truncated"),
+                message: e.to_string(),
+                status: 502,
+                retryable: false,
+                is_context_length_exceeded: false,
+            })?;
+            total_sse_bytes = total_sse_bytes.saturating_add(chunk.len());
+            if total_sse_bytes > MAX_UPSTREAM_JSON_BYTES {
+                return Err(CanonicalStreamError {
+                    code: CompactString::const_new("upstream_response_too_large"),
+                    message: format!(
+                        "upstream non-streaming SSE response exceeded {MAX_UPSTREAM_JSON_BYTES} bytes"
+                    ),
+                    status: 502,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                });
+            }
+            let mut evs = Vec::new();
+            if upstream_is_sse {
+                let batch = framer
+                    .push_events(&chunk)
+                    .map_err(|e| CanonicalStreamError {
+                        code: CompactString::const_new("upstream_response_too_large"),
+                        message: e.to_string(),
+                        status: 502,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    })?;
+                collection.observe_sse(&batch);
+                for (ev_name, data) in batch {
+                    diagnostics.observe_frame(ev_name.as_deref(), &data);
+                    extra_billing.maybe_merge_raw_str(&data);
+                    decoder
+                        .decode_chunk(ev_name.as_deref(), &data, &mut evs)
+                        .map_err(|e| CanonicalStreamError {
+                            code: CompactString::const_new("upstream_decode_error"),
+                            message: e.to_string(),
+                            status: 502,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        })?;
+                }
+            } else {
+                utf8_rem.extend_from_slice(&chunk);
+                let valid_len = valid_utf8_prefix_len(&utf8_rem);
+                if valid_len > 0 {
+                    let s = std::str::from_utf8(&utf8_rem[..valid_len])
+                        .unwrap()
+                        .to_owned();
+                    utf8_rem.drain(..valid_len);
+                    decoder
+                        .decode_chunk(None, &s, &mut evs)
+                        .map_err(|e| CanonicalStreamError {
+                            code: CompactString::const_new("upstream_decode_error"),
+                            message: e.to_string(),
+                            status: 502,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        })?;
+                }
+                if evs.iter().any(|e| {
+                    !matches!(
+                        e,
+                        FlatStreamEvent::MessageStart { .. } | FlatStreamEvent::KeepAlive
+                    )
+                }) {
+                    collection.progress();
+                }
+            }
+            push_batch(
+                evs,
+                &mut restorer,
+                limiter,
+                &mut collector,
+                &mut explicit_stream_err,
+            );
+            if limiter
+                .as_ref()
+                .is_some_and(ClientOutputLimiter::is_triggered)
+            {
+                break;
+            }
+        }
+        if !limiter
+            .as_ref()
+            .is_some_and(ClientOutputLimiter::is_triggered)
+        {
+            let mut tail_evs = Vec::new();
+            if upstream_is_sse {
+                if let Some((ev_name, data)) = framer.finish_events() {
+                    diagnostics.observe_frame(ev_name.as_deref(), &data);
+                    extra_billing.maybe_merge_raw_str(&data);
+                    decoder
+                        .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
+                        .map_err(|e| CanonicalStreamError {
+                            code: CompactString::const_new("upstream_decode_error"),
+                            message: e.to_string(),
+                            status: 502,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        })?;
+                }
+            }
+            decoder
+                .finish(&mut tail_evs)
+                .map_err(|e| CanonicalStreamError {
+                    code: CompactString::const_new("upstream_truncated"),
+                    message: e.to_string(),
+                    status: 502,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                })?;
+            push_batch(
+                tail_evs,
+                &mut restorer,
+                limiter,
+                &mut collector,
+                &mut explicit_stream_err,
+            );
+        }
+        decoder.upstream_service_tier()
+    };
+
+    collector.set_usage_iterations(
+        json_usage_iterations.or_else(|| decoder.usage_iterations().map(|s| s.to_vec())),
+    );
+    if !limiter
+        .as_ref()
+        .is_some_and(ClientOutputLimiter::is_triggered)
+    {
+        let mut eof_flushed = Vec::new();
+        restorer.flush_remaining(id_map, &mut eof_flushed);
+        if let Some(lim) = limiter.as_mut() {
+            let mut filtered = Vec::new();
+            for pf in eof_flushed {
+                lim.push_event(pf, &mut filtered);
+            }
+            lim.flush_eof(&mut filtered);
+            for fev in filtered {
+                collector.push(fev);
+            }
+        } else {
+            for pf in eof_flushed {
+                collector.push(pf);
+            }
+        }
+    }
+
+    let collected = collector.finish().map_err(|ir_err| {
+        if let Some(ce) = explicit_stream_err {
+            return ce;
+        }
+        match ir_err {
+            gateway_ir::IrError::StreamError {
+                code,
+                message,
+                status,
+            } => CanonicalStreamError {
+                is_context_length_exceeded: is_context_length_exceeded_message(&message),
+                code,
+                message,
+                status,
+                retryable: matches!(status, 429 | 500 | 503 | 504 | 529),
+            },
+            other => CanonicalStreamError {
+                code: CompactString::const_new("truncated_response"),
+                message: other.to_string(),
+                status: 502,
+                retryable: false,
+                is_context_length_exceeded: false,
+            },
+        }
+    })?;
+    Ok((collected, json_service_tier, extra_billing))
+}
+
+pub(super) fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
+    match std::str::from_utf8(buf) {
+        Ok(_) => buf.len(),
+        Err(e) => e.valid_up_to(),
+    }
+}
