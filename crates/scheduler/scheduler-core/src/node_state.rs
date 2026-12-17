@@ -1064,7 +1064,7 @@ impl NodeMutable {
             if !control_plane_only {
                 // `Some(None)` withdraws a previous numeric report (kernel switched to one
                 // that no longer reports the field); a missing field keeps the old value.
-                if self.kernel_ready_slots == Some(0) && v.map_or(true, |n| n > 0) {
+                if self.kernel_ready_slots == Some(0) && v.is_none_or(|n| n > 0) {
                     became_freer = true;
                 }
                 self.kernel_ready_slots = *v;
