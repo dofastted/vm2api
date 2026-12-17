@@ -209,6 +209,28 @@ pub fn parse_sse_frame_event(frame: &[u8]) -> Option<SseEventData> {
     Some((meta.event_name.map(str::to_owned), data))
 }
 
+/// A `kin-codex-kernel` defect can emit a multiline JSON payload with the `data:`
+/// prefix only on the first line (#4355): the spec-conformant aggregation then
+/// hands the decoder `{` and the real event (e.g. a `response.failed` carrying
+/// the upstream error) turns into a 502 decode failure. Recognize exactly that
+/// shape — bare continuation lines inside an otherwise well-formed frame — and
+/// reassemble them in order. Compliant frames never contain bare payload lines,
+/// so this cannot alter any spec-conformant stream.
+fn looks_like_prefixed_multiline_json(data: &str, bare_lines: &[&str]) -> Option<String> {
+    if bare_lines.is_empty() || !data.trim_start().starts_with('{') {
+        return None;
+    }
+    let mut candidate =
+        String::with_capacity(data.len() + bare_lines.iter().map(|l| l.len() + 1).sum::<usize>());
+    candidate.push_str(data);
+    for line in bare_lines {
+        candidate.push('\n');
+        candidate.push_str(line);
+    }
+    serde_json::from_str::<serde_json::Value>(&candidate).ok()?;
+    Some(candidate)
+}
+
 /// Locate the byte offset immediately after the first SSE blank-line delimiter (`\n\n` or `\r\n\r\n`).
 /// Because `0x0A` and `0x0D` never appear in UTF-8 multi-byte continuation bytes (`0x80..=0xBF`),
 /// scanning raw bytes is 100% UTF-8 safe.
@@ -236,6 +258,7 @@ struct ParsedFrameMeta<'a> {
 fn inspect_frame_text(frame_str: &str) -> ParsedFrameMeta<'_> {
     let mut event_name: Option<&str> = None;
     let mut data_lines: Vec<&str> = Vec::new();
+    let mut bare_lines: Vec<&str> = Vec::new();
     let mut non_empty_non_comment = false;
 
     for raw_line in frame_str.split('\n') {
@@ -252,6 +275,10 @@ fn inspect_frame_text(frame_str: &str) -> ParsedFrameMeta<'_> {
         } else if let Some(rest) = line.strip_prefix("data:") {
             let payload = rest.strip_prefix(' ').unwrap_or(rest);
             data_lines.push(payload);
+        } else {
+            // Spec-conformant frames only carry event/data/comment lines; a bare
+            // payload line is the kernel's missing-prefix defect (#4355).
+            bare_lines.push(line);
         }
     }
 
@@ -262,6 +289,9 @@ fn inspect_frame_text(frame_str: &str) -> ParsedFrameMeta<'_> {
     } else {
         Some(data_lines.join("\n"))
     };
+    // Repair the kernel's prefix-less multiline shape before returning.
+    let data_payload = data_payload
+        .and_then(|data| looks_like_prefixed_multiline_json(&data, &bare_lines).or(Some(data)));
 
     ParsedFrameMeta {
         event_name,
@@ -292,20 +322,18 @@ fn is_business_commit_event_name(name: &str) -> bool {
 fn pre_commit_sse_error_from_event(event: &Value) -> PreCommitSseError {
     let error_class = error_class_from_sse_error(event);
     let err = event.get("error").unwrap_or(event);
-    let error_type = err
+    let raw_error_type = err
         .get("type")
         .or_else(|| err.get("code"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or("api_error");
-    let message = err
+    let raw_message = err
         .get("message")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Upstream stream failed before first byte")
-        .to_owned();
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Upstream stream failed before first byte");
+    let error_type = raw_error_type.trim();
     let status = match error_type.to_ascii_lowercase().as_str() {
         "rate_limit_error" => 429,
         "overloaded_error" => 529,
@@ -322,10 +350,17 @@ fn pre_commit_sse_error_from_event(event: &Value) -> PreCommitSseError {
             _ => 502,
         },
     };
+    // Keep timeout error text verbatim: the scheduler distinguishes CRAG's exact first-output
+    // marker from ordinary timeouts, and the client should see the upstream message.
+    let (error_type, message) = if error_type == "timeout_error" {
+        (raw_error_type, raw_message)
+    } else {
+        (error_type, raw_message.trim())
+    };
     PreCommitSseError {
         error_class,
         error_type: CompactString::from(error_type),
-        message,
+        message: message.to_owned(),
         status,
     }
 }
@@ -368,6 +403,7 @@ struct StagedPreCommitFrame {
 
 /// Single-pass streaming SSE state machine with bounded channel backpressure.
 pub struct SseStreamProcessor {
+    cc_identity: Option<std::sync::Arc<crate::cc_identity::CcIdentity>>,
     mode: SseMode,
     plan: SseTransformPlan,
     config: SseProcessorConfig,
@@ -419,6 +455,7 @@ impl SseStreamProcessor {
             config,
             tx,
             decoder: Utf8SseFrameDecoder::new(max_buf),
+            cc_identity: None,
             outcome: StreamOutcome::default(),
             handoff,
             tracker: AnthropicStreamTracker::default(),
@@ -445,6 +482,14 @@ impl SseStreamProcessor {
             captured_response_total_bytes: 0,
             captured_response_truncated: false,
         }
+    }
+
+    pub fn with_cc_identity(
+        mut self,
+        identity: Option<std::sync::Arc<crate::cc_identity::CcIdentity>>,
+    ) -> Self {
+        self.cc_identity = identity;
+        self
     }
 
     async fn send_downstream(&mut self, chunk: Bytes) -> Result<(), ProtoError> {
@@ -1129,6 +1174,10 @@ impl SseStreamProcessor {
             modified |= m;
             suppress_frame = sup;
             extra_prefix_frames = extras;
+        }
+
+        if let Some(identity) = &self.cc_identity {
+            modified |= identity.restore_event(&event_type, &mut event);
         }
 
         // 4. Update stream tracker & keepalive state.

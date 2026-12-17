@@ -1451,6 +1451,7 @@ def open_worker_stream(
     *,
     startup_timeout=45,
     turn_timeout=TURN_TIMEOUT,
+    deadline=None,
     gateway_policy=None,
     restart_resume=False,
     wire_protocol=None,
@@ -1496,6 +1497,14 @@ def open_worker_stream(
     def _is_cancelled():
         return handle_cancel_event is not None and handle_cancel_event.is_set()
 
+    def budget(limit):
+        if deadline is None:
+            return limit
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise NativeFailure("gemini_inference_timeout", 504)
+        return min(limit, remaining)
+
     def _sync_handle(req_id, conn_obj):
         if handle is None:
             return
@@ -1537,7 +1546,7 @@ def open_worker_stream(
         return cancelled
 
     def _wait_worker_ready():
-        start_deadline = time.monotonic() + startup_timeout
+        start_deadline = time.monotonic() + budget(startup_timeout)
         while time.monotonic() < start_deadline:
             if _is_cancelled():
                 raise NativeFailure("gemini_inference_cancelled", 499)
@@ -1559,7 +1568,7 @@ def open_worker_stream(
                 if outcome is not None:
                     raise launcher_exit_failure(outcome)
                 raise NativeFailure("gemini_native_worker_unavailable", 503)
-            status = worker_status(socket_path, token, timeout=0.25)
+            status = worker_status(socket_path, token, timeout=budget(0.25))
             if status and status.get("license_valid") is False:
                 lic = status.get("license") if isinstance(status.get("license"), dict) else {}
                 lic_code = lic.get("code") if isinstance(lic.get("code"), str) and lic.get("code") in LICENSE_ERROR_CODES else "license_required"
@@ -1651,7 +1660,7 @@ def open_worker_stream(
     while True:
         if _is_cancelled():
             raise NativeFailure("gemini_inference_cancelled", 499)
-        connection = _UnixHTTPConnection(socket_path, turn_timeout)
+        connection = _UnixHTTPConnection(socket_path, budget(turn_timeout))
         try:
             diag_code = poll_diagnostic(diagnostic, include_advisory=False)
             if diag_code is not None:
@@ -1665,7 +1674,7 @@ def open_worker_stream(
                 payload,
             )
             if diagnostic is not None and connection.sock is not None:
-                header_deadline = time.monotonic() + turn_timeout
+                header_deadline = time.monotonic() + budget(turn_timeout)
                 while time.monotonic() < header_deadline:
                     if _is_cancelled():
                         connection.close()
@@ -1686,6 +1695,8 @@ def open_worker_stream(
                     )
                     if readable:
                         break
+            if deadline is not None and connection.sock is not None:
+                connection.sock.settimeout(budget(turn_timeout))
             response.begin()
             ct = (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
             if response.status != 200 or ct != "text/event-stream":
@@ -1710,6 +1721,7 @@ def open_worker_stream(
             _sync_handle(active_request_id, connection)
             return connection, response
         except NativeFailure:
+            connection.close()
             raise
         except (OSError, TimeoutError, HTTPException):
             sent_request = connection.sent

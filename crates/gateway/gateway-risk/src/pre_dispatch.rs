@@ -605,6 +605,14 @@ pub enum PreDispatchDecision {
     },
 }
 
+fn incomplete_review() -> PreDispatchDecision {
+    PreDispatchDecision::Block {
+        http_status: 400,
+        code: CompactString::const_new("policy_review_incomplete"),
+        message: vm2_review::jev::errors::REVIEW_INCOMPLETE_MESSAGE.to_owned(),
+    }
+}
+
 #[async_trait]
 pub trait PreDispatchGate: Send + Sync {
     async fn evaluate(
@@ -3237,10 +3245,7 @@ impl UnifiedPreDispatchGate {
                     .and_then(|v| v.as_str())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                if jev_profile == JevProfile::DowngradeOnly
-                    && outcome.decision.kind.as_deref() == Some("jev")
-                    && !outcome.decision.is_unavailable_block()
-                {
+                if jev_profile == JevProfile::DowngradeOnly && outcome.decision.is_jev_violation() {
                     if let Some(pool) = downgrade_pool {
                         let cat = outcome.decision.category.as_deref().unwrap_or("safety");
                         return Ok(PreDispatchDecision::Downgrade {
@@ -3341,12 +3346,14 @@ impl UnifiedPreDispatchGate {
             .get("expand_base64")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let long_context = crate::jev_protocol::typesafe_long_context(&snapshot.jev_config);
+        let max_chars = vm2_review::jev::config::state_limit(long_context);
         let max_state_chars = snapshot
             .jev_config
             .get("max_state_chars")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-            .filter(|&n| (256..=64_000).contains(&n))
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| (256..=max_chars).contains(&n))
             .unwrap_or(DEFAULT_MAX_STATE_CHARS);
         let prepared = prepare_intercept_text(
             &input.messages_tail_text,
@@ -3358,6 +3365,9 @@ impl UnifiedPreDispatchGate {
         );
         if prepared.is_empty() {
             return Ok(PreDispatchDecision::Allow);
+        }
+        if long_context && prepared.encode_utf16().count() > max_state_chars {
+            return Ok(incomplete_review());
         }
         let doc = slice_jev_state(&prepared, max_state_chars);
 
@@ -3397,6 +3407,9 @@ impl UnifiedPreDispatchGate {
             .unwrap_or(DEFAULT_ROUTE_MARGIN);
 
         if verdict.action == JevAction::Block {
+            if verdict.category == "review_incomplete" {
+                return Ok(incomplete_review());
+            }
             if verdict.unavailable {
                 if fail_open {
                     return Ok(PreDispatchDecision::Allow);
@@ -4241,6 +4254,33 @@ mod tests {
                 assert_eq!(decision, PreDispatchDecision::Allow, "ask: {ask:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn incomplete_review_cannot_fail_open_downgrade_or_penalize() {
+        let mut snap = RefusalPolicySnapshot {
+            jev_config: serde_json::json!({ "enabled": true, "fail_open": true }),
+            ..RefusalPolicySnapshot::default()
+        };
+        snap.settings.insert(
+            "risk_audit_policy".to_owned(),
+            serde_json::json!({"downgrade_pool": "pool-q"}),
+        );
+        let store = Arc::new(MockRiskStore::new(snap));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = UnifiedPreDispatchGate::with_classifier(
+            store.clone(),
+            Arc::new(MockJevClassifier {
+                verdict: JevClassification::block("review_incomplete", None),
+                calls: calls.clone(),
+            }),
+        );
+        let key = base_api_key();
+        let mut input = base_input(&key, "ordinary text");
+        input.pool_jev_profile = Some(scheduler_proto::JevProfile::DowngradeOnly);
+        assert_eq!(gate.evaluate(&input).await.unwrap(), incomplete_review());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(store.violation_calls.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

@@ -21,10 +21,13 @@ use axum::response::Response;
 use axum::routing::{MethodRouter, delete, get, post, put};
 use http::StatusCode;
 use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vm2_review::jev::config::{
-    JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, public_jev_config, read_jev_config,
+    JEV_SETTING, JevConfig, PatchOutcome, apply_jev_patch, decision_url, public_jev_config,
+    read_jev_config,
 };
+use vm2_review::jev::health::{JudgeTarget, TargetSnapshot, TargetState};
 use vm2_risk::policy as rp;
 
 pub fn handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
@@ -579,6 +582,188 @@ async fn policy_cooldown_delete(State(state): State<PanelState>, body: Body) -> 
 
 // ------------------------------------------------------------------------------ JEV
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConfiguredJevKey {
+    number: usize,
+    masked_key: String,
+    key_fingerprint: String,
+    retired: bool,
+    paused_reason: Option<&'static str>,
+    seconds_left: Option<i64>,
+}
+
+fn jev_endpoint_base(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').chars().take(300).collect()
+}
+
+/// `splitKeyLine(line)` (`jev-intercept.mjs:2894`): `https://host/... <key>` binds that host,
+/// a lone URL is keyless, and a bare token uses the configured base URL.
+fn split_jev_key_line(line: &str) -> (String, String) {
+    let text = line.trim();
+    if let Some((first, rest)) = text.split_once(char::is_whitespace) {
+        let key = rest.trim();
+        if (first.starts_with("http://") || first.starts_with("https://"))
+            && !key.is_empty()
+            && !key.contains(char::is_whitespace)
+        {
+            return (first.to_owned(), key.to_owned());
+        }
+    }
+    if (text.starts_with("http://") || text.starts_with("https://"))
+        && !text.contains(char::is_whitespace)
+    {
+        return (text.to_owned(), String::new());
+    }
+    (String::new(), text.to_owned())
+}
+
+/// `maskKey(apiKey)` (`jev-intercept.mjs:2881`): expose at most the first/last 4 characters.
+fn mask_jev_key(api_key: &str) -> String {
+    let chars: Vec<char> = api_key.chars().collect();
+    if chars.len() >= 12 {
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}********{tail}")
+    } else {
+        "********".to_owned()
+    }
+}
+
+/// `publicJevKeys(config)` (`jev-intercept.mjs:2934-2973`) paired with live `JudgeHealth` state.
+fn configured_jev_keys(cfg: &JevConfig, health: &[TargetSnapshot]) -> Vec<ConfiguredJevKey> {
+    let primary_base = String::from_utf16_lossy(&cfg.base_url);
+    let mut groups: Vec<Vec<ConfiguredJevKey>> = Vec::new();
+    let mut index: HashMap<String, usize> = HashMap::new();
+
+    let touch = |base: &str,
+                 groups: &mut Vec<Vec<ConfiguredJevKey>>,
+                 index: &mut HashMap<String, usize>|
+     -> Option<(usize, String)> {
+        let shown = jev_endpoint_base(base);
+        let u16_shown: Vec<u16> = shown.encode_utf16().collect();
+        let decision = String::from_utf16_lossy(&decision_url(&u16_shown));
+        if decision.is_empty() {
+            return None;
+        }
+        let idx = if let Some(&existing) = index.get(&decision) {
+            existing
+        } else {
+            let next = groups.len();
+            groups.push(Vec::new());
+            index.insert(decision.clone(), next);
+            next
+        };
+        Some((idx, decision))
+    };
+
+    let _ = touch(&primary_base, &mut groups, &mut index);
+    let mut number = 0usize;
+    for raw_line in &cfg.api_keys {
+        let line = String::from_utf16_lossy(raw_line);
+        let (bound_base, api_key) = split_jev_key_line(&line);
+        let source_base = if bound_base.is_empty() {
+            primary_base.as_str()
+        } else {
+            bound_base.as_str()
+        };
+        let Some((group_idx, decision)) = touch(source_base, &mut groups, &mut index) else {
+            continue;
+        };
+        if api_key.is_empty() {
+            continue;
+        }
+        number += 1;
+        let target = JudgeTarget {
+            url: decision,
+            api_key: api_key.clone(),
+        };
+        let fp = target.fingerprint();
+        let label = target.label();
+        let snap = health
+            .iter()
+            .find(|s| s.fingerprint == fp && s.label == label)
+            .or_else(|| health.iter().find(|s| s.fingerprint == fp));
+        let retired = snap.is_some_and(|s| s.state == TargetState::Retired);
+        let paused_reason = if retired {
+            Some(match snap.and_then(|s| s.retired_reason) {
+                Some(429) => "rate_limited",
+                Some(529) => "overloaded",
+                _ => "auth",
+            })
+        } else {
+            None
+        };
+        groups[group_idx].push(ConfiguredJevKey {
+            number,
+            masked_key: mask_jev_key(&api_key),
+            key_fingerprint: fp,
+            retired,
+            paused_reason,
+            seconds_left: None,
+        });
+    }
+    groups.into_iter().flatten().collect()
+}
+
+/// `latestKeyStatus(last, key)` (`jev-usage-repo.mjs:110-119`).
+fn latest_jev_key_status(
+    last: Option<&vm2_store::repos::jev_usage::JevKeyLatest>,
+    paused_reason: Option<&str>,
+    retired: bool,
+) -> &'static str {
+    if paused_reason == Some("auth") {
+        return "paused";
+    }
+    if paused_reason.is_some() {
+        return "cooling";
+    }
+    if let Some(last) = last {
+        if last.http_status == Some(402) {
+            return "insufficient_balance";
+        }
+        if last.outcome == "success" {
+            return "normal";
+        }
+        if matches!(last.http_status, Some(401 | 403)) {
+            return "auth_error";
+        }
+        if last.http_status == Some(429) {
+            return "rate_limited";
+        }
+        return "request_error";
+    }
+    if retired { "paused" } else { "unrequested" }
+}
+
+fn merge_jev_key_usage(
+    configured: &[ConfiguredJevKey],
+    stats: &vm2_store::repos::jev_usage::JevKeyUsageStats,
+) -> Vec<Value> {
+    configured
+        .iter()
+        .map(|k| {
+            let t = stats.totals.get(&k.key_fingerprint);
+            let last = stats.latest.get(&k.key_fingerprint);
+            let status = latest_jev_key_status(last, k.paused_reason, k.retired);
+            json!({
+                "number": k.number,
+                "masked_key": k.masked_key,
+                "key_fingerprint": k.key_fingerprint,
+                "retired": k.retired,
+                "paused_reason": k.paused_reason,
+                "seconds_left": k.seconds_left,
+                "requests": t.map_or(0, |v| v.requests),
+                "successful": t.map_or(0, |v| v.successful),
+                "estimated_cost_nano_usd": t.map_or(0, |v| v.estimated_cost_nano_usd),
+                "unknown_cost_requests": t.map_or(0, |v| v.unknown_cost_requests),
+                "status": status,
+                "last_request_at": last.map(|v| v.created_at.as_str()),
+                "last_http_status": last.and_then(|v| v.http_status),
+            })
+        })
+        .collect()
+}
+
 /// `GET /api/panel/jev-usage` (admin only).
 async fn jev_usage(
     State(state): State<PanelState>,
@@ -630,6 +815,25 @@ async fn jev_usage(
         Ok(o) => o,
         Err(e) => return store_failed(&e),
     };
+    let stored = match stored_jev(&d).await {
+        Ok(v) => v,
+        Err(e) => return store_failed(&e),
+    };
+    let normalized = read_jev_config(&d.jev_builtins, stored.as_ref());
+    let cfg = JevConfig::from_normalized(&normalized);
+    let health = d.jev.as_ref().map(|j| j.health()).unwrap_or_default();
+    let configured = configured_jev_keys(&cfg, &health);
+    let mut seen_fps = HashSet::new();
+    let fps: Vec<String> = configured
+        .iter()
+        .map(|k| k.key_fingerprint.clone())
+        .filter(|fp| !fp.is_empty() && seen_fps.insert(fp.clone()))
+        .collect();
+    let key_stats = match repo.key_usage_stats(&fps).await {
+        Ok(s) => s,
+        Err(e) => return store_failed(&e),
+    };
+    let keys = merge_jev_key_usage(&configured, &key_stats);
     let mut out = match serde_json::to_value(&overview) {
         Ok(Value::Object(m)) => m,
         _ => Map::new(),
@@ -637,6 +841,7 @@ async fn jev_usage(
     if let Ok(Value::Object(p)) = serde_json::to_value(&page) {
         out.extend(p);
     }
+    out.insert("keys".into(), Value::Array(keys));
     let errors = d.jev.as_ref().map_or(0, |j| j.usage_storage_errors());
     out.insert("storage_errors_since_start".into(), json!(errors));
     json(StatusCode::OK, &ok(Value::Object(out)))
@@ -1785,4 +1990,88 @@ async fn protocol_entry_events(
         StatusCode::OK,
         &ok(json!({ "logs": logs, "nextCursor": cursor, "hasMore": page.has_more })),
     )
+}
+
+#[cfg(test)]
+mod jev_usage_key_tests {
+    use super::*;
+    use vm2_review::jev::builtins::JevBuiltins;
+    use vm2_review::jev::health::WindowStats;
+    use vm2_store::repos::jev_usage::{JevKeyLatest, JevKeyTotals, JevKeyUsageStats};
+
+    #[test]
+    fn mask_jev_key_matches_node_format() {
+        assert_eq!(mask_jev_key("demo-ok-key-1234"), "demo********1234");
+        assert_eq!(mask_jev_key("short"), "********");
+        assert_eq!(mask_jev_key("123456789012"), "1234********9012");
+    }
+
+    #[test]
+    fn configured_jev_keys_groups_endpoints_and_skips_keyless_urls() {
+        let builtins = JevBuiltins::fallback_graceful();
+        let raw = to_js(&json!({
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": [
+                "demo-key-alpha-1111",
+                "https://judge-2.example demo-key-beta-2222",
+                "https://keyless.example",
+                "demo-key-gamma-3333"
+            ]
+        }));
+        let cfg = JevConfig::from_normalized(&read_jev_config(&builtins, Some(&raw)));
+        let t_beta = JudgeTarget {
+            url: "https://judge-2.example/v1/systemone".into(),
+            api_key: "demo-key-beta-2222".into(),
+        };
+        let health = vec![TargetSnapshot {
+            label: t_beta.label(),
+            fingerprint: t_beta.fingerprint(),
+            state: TargetState::Retired,
+            retired_reason: Some(529),
+            retired_at_ms: Some(1_700_000_000_000),
+            last_success_at_ms: None,
+            last_error_at_ms: Some(1_700_000_000_000),
+            last_error_class: Some("http_529".into()),
+            window_15m: WindowStats::default(),
+            window_60m: WindowStats::default(),
+            inflight: 0,
+        }];
+        let keys = configured_jev_keys(&cfg, &health);
+        // Primary endpoint keys come first (numbers 1 and 3), then judge-2 (number 2); keyless URL omitted.
+        assert_eq!(keys.len(), 3);
+        assert_eq!(keys[0].number, 1);
+        assert_eq!(keys[0].masked_key, "demo********1111");
+        assert!(!keys[0].retired);
+        assert_eq!(keys[1].number, 3);
+        assert_eq!(keys[1].masked_key, "demo********3333");
+        assert_eq!(keys[2].number, 2);
+        assert_eq!(keys[2].masked_key, "demo********2222");
+        assert!(keys[2].retired);
+        assert_eq!(keys[2].paused_reason, Some("overloaded"));
+
+        let mut stats = JevKeyUsageStats::default();
+        stats.totals.insert(
+            keys[0].key_fingerprint.clone(),
+            JevKeyTotals {
+                requests: 2,
+                successful: 1,
+                estimated_cost_nano_usd: 15_000,
+                unknown_cost_requests: 1,
+            },
+        );
+        stats.latest.insert(
+            keys[0].key_fingerprint.clone(),
+            JevKeyLatest {
+                created_at: "2026-12-17T10:00:00.000Z".into(),
+                http_status: Some(402),
+                outcome: "http_error".into(),
+            },
+        );
+        let merged = merge_jev_key_usage(&keys, &stats);
+        assert_eq!(merged[0]["status"], "insufficient_balance");
+        assert_eq!(merged[0]["requests"], 2);
+        assert_eq!(merged[0]["last_http_status"], 402);
+        assert_eq!(merged[1]["status"], "unrequested");
+        assert_eq!(merged[2]["status"], "cooling");
+    }
 }

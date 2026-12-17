@@ -682,6 +682,19 @@ pub fn build_vm_detail(
             a.get("account_id").cloned().unwrap_or(Value::Null),
         );
         o.spread(Some(&q));
+        if super::summary::is_codex_vm_val(&summary) {
+            for key in [
+                "utilization_5h",
+                "utilization_7d",
+                "reset_5h",
+                "reset_7d",
+                "status_5h",
+                "status_7d",
+                "codex_usage",
+            ] {
+                o.set(key, summary[key].clone());
+            }
+        }
         o.opt("inflight", a.get("inflight").cloned())
             .opt("max_concurrency", a.get("max_concurrency").cloned())
             .set(

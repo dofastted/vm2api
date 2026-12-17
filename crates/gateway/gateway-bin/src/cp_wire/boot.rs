@@ -73,6 +73,18 @@ pub trait BootHost: Send + Sync {
     fn kvm_probe<'a>(&'a self, routing: &'a Value) -> vm2_hostports::BoxFut<'a, Value>;
     /// `materializeResolvedKernel(projectRoot, vm, { uid, gid, routing })`.
     fn layout(&self, vm: &Value, dataplane: &str, uid: Option<u32>, gid: Option<u32>) -> Value;
+    /// Sync the host read-only shared store (`<storeDir>/{crag,claude,bin}`) for local
+    /// custom-OS (`crag-debian13`) Docker / KVM slots.
+    fn sync_shared_store(
+        &self,
+        _vm: &Value,
+        _store_dir: &Path,
+        _src_override: Option<&Path>,
+        _create_if_missing: bool,
+        _allow_previous_claude: bool,
+    ) -> Result<(), (String, String)> {
+        Ok(())
+    }
     /// `ensureSlotClaudeOwnership(home, uid, gid)` (throws → `Err`).
     fn claude_ownership(&self, home: &Path, uid: u32, gid: u32) -> Result<(), String>;
     /// Host facts the container spec reads.
@@ -145,6 +157,64 @@ impl BootHost for HostBoot {
     fn layout(&self, vm: &Value, dataplane: &str, uid: Option<u32>, gid: Option<u32>) -> Value {
         self.0.exec_deps_layout(vm, dataplane, uid, gid)
     }
+    fn sync_shared_store(
+        &self,
+        vm: &Value,
+        store_dir: &Path,
+        src_override: Option<&Path>,
+        create_if_missing: bool,
+        allow_previous_claude: bool,
+    ) -> Result<(), (String, String)> {
+        let env = self.0.package.env();
+        let arch = env.slot_arch(vm);
+        let src = match src_override {
+            Some(p) => p.to_path_buf(),
+            None => match env.package_root(&arch) {
+                Ok(Some(p)) => p,
+                Ok(None) => {
+                    return Err((
+                        "crag_v2_package_missing".into(),
+                        "CRAG v2 package missing".into(),
+                    ));
+                }
+                Err(e) => return Err((e, "CRAG 缓存缺少发行清单，请重新拉取".into())),
+            },
+        };
+        vm2_crag::shared_store::sync_shared_store_crag(
+            store_dir,
+            &arch,
+            &src,
+            self.0.package.digests(),
+            &vm2_crag::shared_store::StoreSyncOptions {
+                create_if_missing,
+                allow_previous_claude,
+                ..Default::default()
+            },
+        )
+        .map_err(|e| (e.code, e.error))?;
+        if store_dir.is_dir() {
+            let oauth_env = self.0.env.trimmed("KIN_OAUTH_AUTH_BIN");
+            let oauth_bin = if !oauth_env.is_empty() {
+                PathBuf::from(oauth_env)
+            } else {
+                self.0.project_root.join("bin").join("kin-oauth-auth")
+            };
+            let worker_env = self.0.env.trimmed("KIN_WORKER_BIN");
+            let worker_bin = if !worker_env.is_empty() {
+                PathBuf::from(worker_env)
+            } else {
+                self.0.project_root.join("bin").join("kin-worker")
+            };
+            let _ = vm2_crag::shared_store::sync_shared_store_guest_bins(
+                store_dir,
+                &[
+                    ("kin-oauth-auth", oauth_bin.as_path()),
+                    ("kin-worker", worker_bin.as_path()),
+                ],
+            );
+        }
+        Ok(())
+    }
     fn claude_ownership(&self, home: &Path, uid: u32, gid: u32) -> Result<(), String> {
         vm2_slot::kernel_config::ensure_slot_claude_ownership(&home.to_string_lossy(), uid, gid)
             .map_err(|e| e.to_string())
@@ -177,6 +247,10 @@ pub struct LocalSlots {
     pub egress: Arc<crate::cp_wire::egress::EgressHost>,
     /// Timestamps written into the worker files.
     pub clock: Arc<dyn vm2_slot::util::Clock>,
+    /// Cached mount table of the control-plane container itself (`discoverSelfMounts`), used to
+    /// translate container paths (`/opt/vm2api/...`) to host bind sources when `vm2api` runs in
+    /// Docker Compose without `VM2API_HOST_ROOT`.
+    pub self_mounts: tokio::sync::OnceCell<Vec<vm2_slot::host_path::MountEntry>>,
 }
 
 /// Guest logs `kin-kvm-entry` writes into the slot's `kvm/` directory: the qemu serial console
@@ -354,9 +428,126 @@ async fn image_base_id(
     }
 }
 
+fn extract_docker_container_id_from_mountinfo(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let mut rest = line;
+        while let Some(pos) = rest.find("/containers/") {
+            let after = &rest[pos + "/containers/".len()..];
+            if after.len() >= 65
+                && after.as_bytes()[64] == b'/'
+                && after[..64].bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Some(after[..64].to_ascii_lowercase());
+            }
+            rest = after;
+        }
+    }
+    None
+}
+
+fn self_container_id_from_proc() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    extract_docker_container_id_from_mountinfo(&raw)
+}
+
+fn path_covered_by_mounts(mounts: &[vm2_slot::host_path::MountEntry], cwd: &str, p: &str) -> bool {
+    if p.is_empty() {
+        return false;
+    }
+    let abs = vm2_slot::jscompat_local::path::resolve(cwd, &[p]);
+    mounts.iter().any(|e| {
+        abs == e.destination || {
+            let prefix = if e.destination.ends_with('/') {
+                e.destination.clone()
+            } else {
+                format!("{}/", e.destination)
+            };
+            abs.starts_with(&prefix)
+        }
+    })
+}
+
 impl LocalSlots {
     fn root(&self) -> String {
         self.project_root.to_string_lossy().to_string()
+    }
+
+    fn is_in_container(&self) -> bool {
+        Path::new(concat!("/", ".dockerenv")).exists()
+            || Path::new("/run/.containerenv").exists()
+            || !self.env.trimmed("VM2API_CONTAINER_NAME").is_empty()
+    }
+
+    fn host_root_env(&self) -> String {
+        let primary = self.env.trimmed("VM2API_HOST_ROOT");
+        if primary.is_empty() {
+            self.env.trimmed("KIN_HOST_ROOT")
+        } else {
+            primary
+        }
+    }
+
+    fn ensure_shared_store_mounted(&self, host: &HostFacts, store_dir: &str) -> Result<(), Value> {
+        if !self.is_in_container() {
+            return Ok(());
+        }
+        // When `discover_self_mounts` succeeded with real container mounts, check the actual
+        // container mount table rather than `host.host_map` alone: `deploy/install.sh` always
+        // writes `VM2API_HOST_ROOT` into `.env`, which injects a synthetic `project_root` entry
+        // into `host.host_map` even when an upgraded Compose file is missing `./store`.
+        if let Some(mounts) = self.self_mounts.get().filter(|m| !m.is_empty()) {
+            if path_covered_by_mounts(mounts, &host.cwd, store_dir) {
+                return Ok(());
+            }
+            return Err(fail(
+                "shared_store_not_mounted",
+                format!(
+                    "shared store directory {store_dir} is not bind-mounted into the control-plane container; bind-mount ./store:{store_dir} (or mount the whole project root with VM2API_HOST_ROOT) in Docker Compose and recreate the control-plane container"
+                ),
+            ));
+        }
+        if host.host_map.is_empty() {
+            return Ok(());
+        }
+        if path_covered_by_mounts(&host.host_map, &host.cwd, store_dir) {
+            return Ok(());
+        }
+        Err(fail(
+            "shared_store_not_mounted",
+            format!(
+                "shared store directory {store_dir} is not bind-mounted into the control-plane container; bind-mount ./store:{store_dir} in Docker Compose or set VM2API_HOST_ROOT"
+            ),
+        ))
+    }
+
+    fn active_crag_caps(&self, js: &JsValue, rjs: &JsValue, home: &Path) -> Option<JsValue> {
+        if vm2_slot::kind::is_codex_vm(js)
+            || vm2_slot::engine::resolve_kernel_dataplane(js, rjs) != Some("crag")
+        {
+            return None;
+        }
+        if let Some(manifest) = js
+            .get("kernel_installation")
+            .and_then(|k| k.get("manifest"))
+            .filter(|m| m.truthy())
+        {
+            return manifest.get("capabilities").filter(|c| c.truthy()).cloned();
+        }
+        let home_str = home.to_string_lossy();
+        if !home_str.is_empty() {
+            let installed = vm2_slot::jscompat_local::path::join(&[&home_str, ".kin", "crag-v2"]);
+            if let Some(m) = vm2_slot::kernel_config::read_manifest_json_from_dir(&installed) {
+                return m.get("capabilities").filter(|c| c.truthy()).cloned();
+            }
+        }
+        vm2_slot::kernel_config::active_crag_manifest_for_slot(
+            &self.root(),
+            js,
+            &home_str,
+            &self.env,
+            self.host.process_arch(),
+        )
+        .and_then(|m| m.get("capabilities").filter(|c| c.truthy()).cloned())
     }
 
     async fn inspect(&self, name: &str) -> Result<Option<ContainerDetails>, Value> {
@@ -365,6 +556,128 @@ impl LocalSlots {
             Err(DockerError::NotFound) => Ok(None),
             Err(e) => Err(fail("docker_unavailable", e.to_string())),
         }
+    }
+
+    async fn discover_self_mounts(
+        &self,
+        project_root: &str,
+    ) -> Result<Vec<vm2_slot::host_path::MountEntry>, String> {
+        let root = vm2_slot::jscompat_local::path::resolve("/", &[project_root]);
+        let prefix = if root.ends_with('/') {
+            root.clone()
+        } else {
+            format!("{root}/")
+        };
+        let mut candidates = Vec::new();
+        let explicit = self.env.trimmed("VM2API_CONTAINER_NAME");
+        if !explicit.is_empty() {
+            candidates.push(explicit);
+        }
+        if let Some(cid) = self_container_id_from_proc() {
+            if !candidates.contains(&cid) {
+                candidates.push(cid);
+            }
+        }
+        let hostname = vm2_cluster::local_status::system_hostname();
+        if !hostname.is_empty() && !candidates.contains(&hostname) {
+            candidates.push(hostname);
+        }
+        if !candidates.iter().any(|c| c == "vm2api") {
+            candidates.push("vm2api".to_owned());
+        }
+        for name in candidates {
+            let details = match self.engine.inspect(&name).await {
+                Ok(d) => d,
+                Err(DockerError::NotFound) => continue,
+                Err(e) => {
+                    tracing::warn!(
+                        container = %name,
+                        error = %e,
+                        "[boot] transient error inspecting control-plane container mounts"
+                    );
+                    // Fail closed immediately on non-404 Docker errors instead of falling
+                    // through to a fallback container name (e.g. a sibling blue/green container)
+                    // and poisoning the OnceCell cache with another container's mounts.
+                    return Err(e.to_string());
+                }
+            };
+            let Some(mounts_val) = details.inspected.mounts.as_ref() else {
+                continue;
+            };
+            let raw = vm2_slot::jscompat_local::json::stringify(mounts_val);
+            let parsed = vm2_slot::host_path::parse_mounts(&raw, "/");
+            if parsed
+                .iter()
+                .any(|m| m.destination == root || m.destination.starts_with(&prefix))
+            {
+                return Ok(parsed);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    async fn resolve_host_facts(&self) -> Result<HostFacts, Value> {
+        let mut host = self.host.host_facts();
+        if self.is_in_container() && !host.project_root.is_empty() {
+            let host_root = self.host_root_env();
+            match self
+                .self_mounts
+                .get_or_try_init(|| async { self.discover_self_mounts(&host.project_root).await })
+                .await
+            {
+                Ok(mounts) => {
+                    if !mounts.is_empty() {
+                        host.host_map = vm2_slot::host_path::build_host_map(
+                            &host.project_root,
+                            &host_root,
+                            mounts,
+                            &host.cwd,
+                        );
+                        // `build_host_map` only retains mounts inside `project_root`. When
+                        // `KIN_SHARED_STORE_DIR` points to a real bind mount outside
+                        // `project_root`, retain matching self-mount entries so `host.host_of`
+                        // and `recreate::custom_os_store_mount_matches` translate it accurately.
+                        let store_dir = vm2_slot::spec::shared_store_dir(&host, &self.env);
+                        if !store_dir.is_empty()
+                            && !path_covered_by_mounts(&host.host_map, &host.cwd, &store_dir)
+                        {
+                            let abs_store =
+                                vm2_slot::jscompat_local::path::resolve(&host.cwd, &[&store_dir]);
+                            let mut extra_added = false;
+                            for m in mounts {
+                                let covered = abs_store == m.destination || {
+                                    let prefix = if m.destination.ends_with('/') {
+                                        m.destination.clone()
+                                    } else {
+                                        format!("{}/", m.destination)
+                                    };
+                                    abs_store.starts_with(&prefix)
+                                };
+                                if covered {
+                                    host.host_map.push(m.clone());
+                                    extra_added = true;
+                                }
+                            }
+                            if extra_added {
+                                host.host_map
+                                    .sort_by_key(|e| std::cmp::Reverse(e.destination.len()));
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    if host_root.is_empty() {
+                        return Err(fail(
+                            "docker_unavailable",
+                            format!(
+                                "failed to inspect control-plane container mounts (set VM2API_HOST_ROOT or retry when Docker is healthy): {err}"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(host)
     }
 
     /// `runtimePatch(vm, info, extra)` (vm-runtime.mjs:832).
@@ -592,6 +905,107 @@ impl LocalSlots {
             if installed["ok"] != true {
                 return installed;
             }
+            if !truthy(vm.get("node_id"))
+                && vm2_slot::kind::is_custom_os_slot(
+                    &js_init,
+                    &vm2_slot::kind::ModeOpts::default(),
+                    &self.env,
+                )
+            {
+                let h = match self.resolve_host_facts().await {
+                    Ok(h) => h,
+                    Err(r) => return r,
+                };
+                let store_dir_str = vm2_slot::spec::shared_store_dir(&h, &self.env);
+                let kernel = s(vm, "kernel");
+                let auto_create =
+                    !store_dir_str.is_empty() && vm2_slot::kind::is_crag_debian13_kernel(&kernel);
+                let home_init = self.project_root.join("vms").join(&id).join("cli-home");
+                let caps_init = self.active_crag_caps(&js_init, &rjs, &home_init);
+                let mode_init = vm2_slot::kind::ModeOpts::default();
+                let must_fail_closed = vm2_slot::spec::is_v4_custom_os_docker_slot(
+                    &js_init,
+                    &rjs,
+                    caps_init.as_ref(),
+                    &self.env,
+                ) || (vm2_slot::kind::is_kvm_runtime(&js_init)
+                    && vm2_slot::kind::is_custom_kvm_mode(&js_init, &mode_init, &self.env));
+                let store_mount_check = self.ensure_shared_store_mounted(&h, &store_dir_str);
+                if must_fail_closed {
+                    if let Err(r) = store_mount_check {
+                        return r;
+                    }
+                }
+                let store_path = PathBuf::from(&store_dir_str);
+                if store_mount_check.is_ok()
+                    && !store_dir_str.is_empty()
+                    && (std::fs::symlink_metadata(&store_path).is_ok() || auto_create)
+                {
+                    let installed_dir = home_init.join(".kin").join("crag-v2");
+                    let current_store_dir = store_path
+                        .exists()
+                        .then(|| {
+                            vm2_crag::shared_store::resolve_shared_store_crag_current_dir(
+                                &store_path,
+                            )
+                        })
+                        .flatten()
+                        .filter(|p| p.join("manifest.json").is_file());
+                    let mut sync_sources = Vec::new();
+                    if use_installed_crag {
+                        if installed_dir.exists() {
+                            sync_sources.push(installed_dir);
+                        }
+                    } else {
+                        if let Some(cur) = current_store_dir {
+                            sync_sources.push(cur);
+                        }
+                        if installed_dir.exists()
+                            && !sync_sources.iter().any(|p| p == &installed_dir)
+                        {
+                            sync_sources.push(installed_dir);
+                        }
+                    }
+                    if sync_sources.is_empty() {
+                        if must_fail_closed {
+                            return fail(
+                                "crag_v2_package_missing",
+                                "Installed CRAG package is missing from slot and shared store",
+                            );
+                        }
+                    } else {
+                        let mut last_err: Option<(String, String)> = None;
+                        for src_dir in &sync_sources {
+                            match self.host.sync_shared_store(
+                                vm,
+                                &store_path,
+                                Some(src_dir),
+                                auto_create,
+                                true,
+                            ) {
+                                Ok(()) => {
+                                    last_err = None;
+                                    break;
+                                }
+                                Err(err) => {
+                                    last_err = Some(err);
+                                }
+                            }
+                        }
+                        if let Some((code, err)) = last_err {
+                            if must_fail_closed {
+                                return fail(&code, err);
+                            }
+                            tracing::warn!(
+                                vm = %id,
+                                code = %code,
+                                error = %err,
+                                "[boot] shared store sync failed on preserve_crag"
+                            );
+                        }
+                    }
+                }
+            }
         }
         // :1982 licence.
         let licensed = self
@@ -702,7 +1116,10 @@ impl LocalSlots {
             }
         }
         // :2040-2055 + :2101-2123 the rebuild decision.
-        let host = self.host.host_facts();
+        let host = match self.resolve_host_facts().await {
+            Ok(h) => h,
+            Err(r) => return r,
+        };
         let paths = vm2_slot::naming::slot_paths(&self.root(), &id, &js, &self.env);
         let target_id = match &existing {
             Some(ex) if !ex.inspected.info.running && pinned.is_none() => {
@@ -710,6 +1127,7 @@ impl LocalSlots {
             }
             _ => None,
         };
+        let pre_caps = self.active_crag_caps(&js, &rjs, &home);
         let ctx = vm2_slot::recreate::RecreateCtx {
             op: vm2_slot::recreate::RecreateOp::Start { explicit: recreate },
             vm: &js,
@@ -721,6 +1139,7 @@ impl LocalSlots {
                 == Some("host"),
             target_image_id: target_id.as_deref(),
             accel: (!accel.is_empty()).then_some(accel.as_str()),
+            active_crag_caps: pre_caps.as_ref(),
             cid_claim: vm2_slot::recreate::CidClaim::default(),
         };
         let desired = vm2_slot::recreate::Desired::for_vm(&js, &self.env);
@@ -805,6 +1224,46 @@ impl LocalSlots {
                 verified_base_image = Some(image_id);
             }
         }
+        // Fail closed before materializing into container overlayfs if the control-plane
+        // container is missing a bind mount covering the shared store directory.
+        if !node {
+            let pre_mode = vm2_slot::kind::ModeOpts::default();
+            let pre_v4_custom_docker = vm2_slot::spec::is_v4_custom_os_docker_slot(
+                &js,
+                &rjs,
+                pre_caps.as_ref(),
+                &self.env,
+            );
+            // If `layout()` will materialize the host CRAG package cache onto a slot currently
+            // carrying legacy V3 caps, inspect the incoming package manifest first so we fail
+            // closed BEFORE `layout()` writes into ephemeral container overlayfs.
+            let pkg_v4_custom_docker =
+                if !pre_v4_custom_docker && !is_codex && !preserve_crag && crag && !kvm {
+                    let mut probe = js.as_object().cloned().unwrap_or_default();
+                    probe.set("id", "");
+                    let pkg_caps = vm2_slot::kernel_config::active_crag_manifest_for_slot(
+                        &self.root(),
+                        &JsValue::Object(probe),
+                        "",
+                        &self.env,
+                        self.host.process_arch(),
+                    )
+                    .and_then(|m| m.get("capabilities").filter(|c| c.truthy()).cloned());
+                    pkg_caps.as_ref().is_some_and(|c| {
+                        vm2_slot::spec::is_v4_custom_os_docker_slot(&js, &rjs, Some(c), &self.env)
+                    })
+                } else {
+                    false
+                };
+            let pre_custom_kvm =
+                kvm && vm2_slot::kind::is_custom_kvm_mode(&js, &pre_mode, &self.env);
+            if pre_v4_custom_docker || pkg_v4_custom_docker || pre_custom_kvm {
+                let store_dir = vm2_slot::spec::shared_store_dir(&host, &self.env);
+                if let Err(r) = self.ensure_shared_store_mounted(&host, &store_dir) {
+                    return r;
+                }
+            }
+        }
         // :2070 the resolved kernel's layout (wrap sample / CRAG tree; Claude slots only).
         if !is_codex && !preserve_crag {
             let dp = dataplane.clone().unwrap_or_else(|| "wrap".into());
@@ -819,6 +1278,59 @@ impl LocalSlots {
         let mount_kernel = !is_codex && !kernel_bin.is_empty() && Path::new(&kernel_bin).exists();
         if !is_codex && !wrap_kernel.exists() && !mount_kernel {
             return refuse("kin-kernel missing; wrap CLI sample not materialized");
+        }
+        // Re-check shared store mount and recreate decision after layout() (in case layout
+        // upgraded a slot from legacy V3 caps to V4 caps) before touching worker files or
+        // removing/starting any existing container.
+        let mut replace = replace;
+        if !node {
+            let post_caps = self.active_crag_caps(&js, &rjs, &home);
+            let post_mode = vm2_slot::kind::ModeOpts::default();
+            let post_v4_custom_docker = vm2_slot::spec::is_v4_custom_os_docker_slot(
+                &js,
+                &rjs,
+                post_caps.as_ref(),
+                &self.env,
+            );
+            let post_custom_kvm =
+                kvm && vm2_slot::kind::is_custom_kvm_mode(&js, &post_mode, &self.env);
+            if post_v4_custom_docker || post_custom_kvm {
+                let store_dir = vm2_slot::spec::shared_store_dir(&host, &self.env);
+                if let Err(r) = self.ensure_shared_store_mounted(&host, &store_dir) {
+                    return r;
+                }
+            }
+            if !replace && existing.is_some() && post_caps != pre_caps {
+                let post_ctx = vm2_slot::recreate::RecreateCtx {
+                    op: vm2_slot::recreate::RecreateOp::Start { explicit: recreate },
+                    vm: &js,
+                    routing: &rjs,
+                    env: &self.env,
+                    host: &host,
+                    kernel_socket_exists: Path::new(&paths.kernel_socket).exists(),
+                    license_scope_host: licensed.pointer("/license/scope").and_then(Value::as_str)
+                        == Some("host"),
+                    target_image_id: target_id.as_deref(),
+                    accel: (!accel.is_empty()).then_some(accel.as_str()),
+                    active_crag_caps: post_caps.as_ref(),
+                    cid_claim: vm2_slot::recreate::CidClaim::default(),
+                };
+                match vm2_slot::recreate::evaluate(
+                    existing.as_ref().map(|e| &e.inspected),
+                    &desired,
+                    &post_ctx,
+                ) {
+                    Ok(r) if r.recreate() => replace = true,
+                    Ok(_) => {}
+                    Err(vm2_slot::recreate::RecreateError::CragHostMountInspectFailed) => {
+                        return fail(
+                            "crag_host_mount_inspect_failed",
+                            vm2_slot::recreate::RecreateError::CragHostMountInspectFailed
+                                .to_string(),
+                        );
+                    }
+                }
+            }
         }
         // :2093 worker files.
         let worker = match self.worker_files(vm, &routing, kvm.then_some(accel.as_str()), None) {
@@ -944,6 +1456,78 @@ impl LocalSlots {
                 .await
                 .is_some_and(|v| v == "1")
         };
+        let active_crag_caps = self.active_crag_caps(&js, &rjs, &home);
+        let mode = vm2_slot::kind::ModeOpts::default();
+        let custom_os = vm2_slot::kind::is_custom_os_slot(&js, &mode, &self.env);
+        let custom_kvm = kvm && vm2_slot::kind::is_custom_kvm_mode(&js, &mode, &self.env);
+        let v4_custom_docker = vm2_slot::spec::is_v4_custom_os_docker_slot(
+            &js,
+            &rjs,
+            active_crag_caps.as_ref(),
+            &self.env,
+        );
+        let mut custom = vm2_slot::spec::CustomFacts::default();
+        if !node && (custom_os || custom_kvm) {
+            let store_dir = vm2_slot::spec::shared_store_dir(&host, &self.env);
+            let store_mount_check = self.ensure_shared_store_mounted(&host, &store_dir);
+            if v4_custom_docker || custom_kvm {
+                if let Err(r) = store_mount_check {
+                    return r;
+                }
+            }
+            let kernel = s(vm, "kernel");
+            let auto_create =
+                !store_dir.is_empty() && vm2_slot::kind::is_crag_debian13_kernel(&kernel);
+            if store_mount_check.is_ok()
+                && !store_dir.is_empty()
+                && (std::fs::symlink_metadata(&store_dir).is_ok() || auto_create)
+            {
+                if !preserve_crag && !is_codex && (crag || custom_kvm) {
+                    if let Err((code, err)) = self.host.sync_shared_store(
+                        vm,
+                        Path::new(&store_dir),
+                        None,
+                        auto_create,
+                        false,
+                    ) {
+                        if v4_custom_docker || custom_kvm {
+                            return fail(&code, err);
+                        }
+                        tracing::warn!(
+                            vm = %id,
+                            code = %code,
+                            error = %err,
+                            "[boot] shared store sync failed before container create"
+                        );
+                    }
+                }
+                custom.store_dir = Path::new(&store_dir).is_dir();
+            }
+            custom.managed_settings = Path::new(&computer.dir)
+                .join("system")
+                .join("etc")
+                .join("claude-code")
+                .join("managed-settings.d")
+                .is_dir();
+            if custom_kvm {
+                let assets_dir = vm2_slot::spec::crag_debian13_os_dir(&host, &self.env);
+                if let Ok(rd) = std::fs::read_dir(&assets_dir) {
+                    custom.os_assets = rd
+                        .flatten()
+                        .filter_map(|e| {
+                            e.file_type()
+                                .ok()
+                                .filter(|t| t.is_file() || t.is_symlink())
+                                .map(|_| e.file_name().to_string_lossy().into_owned())
+                        })
+                        .collect();
+                }
+                let kvm_dir = self.project_root.join("vms").join(&id).join("kvm");
+                if let Ok(tok) = vm2_slot::slot_agent::ensure_slot_agent_token(&kvm_dir) {
+                    custom.agent_token = tok;
+                }
+            }
+        }
         let slot = vm2_slot::spec::SlotFacts {
             computer_mac: computer.mac.clone(),
             computer_hostname: computer.hostname.clone(),
@@ -957,7 +1541,7 @@ impl LocalSlots {
                 })
                 .map(|f| (*f).to_owned())
                 .collect(),
-            active_crag_caps: None,
+            active_crag_caps,
             smbios_args: std::fs::read_to_string(
                 self.project_root
                     .join("vms")
@@ -967,8 +1551,30 @@ impl LocalSlots {
             .ok(),
             fallback_uuid: vm2_slot::lifecycle::power::uuid_v4(),
             accel: accel.clone(),
-            ..Default::default()
+            custom,
         };
+        // `dockerSlotUserArgs` (vm-runtime.mjs:1559): a custom-username Docker slot bind-mounts
+        // `runtime-etc/{passwd,group}` as `/etc/passwd` / `/etc/group`, so they must exist as
+        // regular files before `docker run`; otherwise the daemon creates directories there and
+        // runc refuses to mount a directory onto a file (`runtime_start_failed`).
+        if !kvm
+            && !node
+            && vm2_slot::kind::slot_user(&js, &vm2_slot::kind::ModeOpts::default(), &self.env)
+                != vm2_slot::kind::DEFAULT_SLOT_USER
+        {
+            let owner = vm2_slot::owner::slot_runtime_owner(&js, &self.env);
+            if let Err(e) = vm2_slot::identity::projection::ensure_docker_slot_passwd_files(
+                &self.root(),
+                &js,
+                &JsValue::from(owner.uid),
+                &JsValue::from(owner.gid),
+                "",
+                "",
+                &self.env,
+            ) {
+                return refuse(e);
+            }
+        }
         let spec = match vm2_slot::spec::build_spec(&vm2_slot::spec::SpecInput {
             vm: &js,
             routing: &rjs,
@@ -1024,8 +1630,13 @@ impl LocalSlots {
         let routing = self.host.routing();
         let rjs = from_serde(&routing);
         let js = from_serde(vm);
-        let host = self.host.host_facts();
+        let host = match self.resolve_host_facts().await {
+            Ok(h) => h,
+            Err(r) => return r,
+        };
         let paths = vm2_slot::naming::slot_paths(&self.root(), &id, &js, &self.env);
+        let home = self.project_root.join("vms").join(&id).join("cli-home");
+        let pre_caps = self.active_crag_caps(&js, &rjs, &home);
         let ctx = vm2_slot::recreate::RecreateCtx {
             op: vm2_slot::recreate::RecreateOp::Reload,
             vm: &js,
@@ -1036,6 +1647,7 @@ impl LocalSlots {
             license_scope_host: false,
             target_image_id: None,
             accel: None,
+            active_crag_caps: pre_caps.as_ref(),
             cid_claim: vm2_slot::recreate::CidClaim::default(),
         };
         let desired = vm2_slot::recreate::Desired::for_vm(&js, &self.env);
@@ -1072,5 +1684,1716 @@ impl ModeCompat for std::fs::DirBuilder {
     fn mode_compat(&mut self, mode: u32) -> &mut Self {
         use std::os::unix::fs::DirBuilderExt as _;
         self.mode(mode)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{BTreeSet, HashMap};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::Mutex as StdMutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+    use vm2_slot::identity::computer::ComputerTool;
+    use vm2_slot::identity::source::{FixedPepper, SlotIdentity};
+    use vm2_slot::machine_spec::SystemRandom;
+    use vm2_slot::util::FixedClock;
+    use vm2_slot::vm_file::VmStore;
+
+    fn uniq_temp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-boot-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct UnusedComputerTool;
+    impl ComputerTool for UnusedComputerTool {
+        fn bin(&self) -> String {
+            "/nonexistent/kin-computer".into()
+        }
+        fn exists(&self) -> bool {
+            false
+        }
+        fn create_flags(&self) -> Option<BTreeSet<String>> {
+            None
+        }
+        fn run(&self, _argv: &[String], _timeout_ms: u64) -> Result<(), String> {
+            Err("computer tool should not be invoked when fingerprint dir is seeded".into())
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct SyncCall {
+        store_dir: PathBuf,
+        src_override: Option<PathBuf>,
+        create_if_missing: bool,
+        allow_previous_claude: bool,
+    }
+
+    struct TestBootHost {
+        root: PathBuf,
+        env: SlotEnv,
+        layout_calls: AtomicUsize,
+        sync_calls: StdMutex<Vec<SyncCall>>,
+        fail_sync_for: StdMutex<Vec<PathBuf>>,
+        fail_all_sync: std::sync::atomic::AtomicBool,
+        layout_caps: StdMutex<Option<Value>>,
+    }
+
+    impl TestBootHost {
+        fn new(root: PathBuf, env: SlotEnv) -> Self {
+            Self {
+                root,
+                env,
+                layout_calls: AtomicUsize::new(0),
+                sync_calls: StdMutex::new(Vec::new()),
+                fail_sync_for: StdMutex::new(Vec::new()),
+                fail_all_sync: std::sync::atomic::AtomicBool::new(false),
+                layout_caps: StdMutex::new(None),
+            }
+        }
+    }
+
+    fn seed_fake_store_claude(store_dir: &Path) {
+        let ver_dir = store_dir.join("claude").join("versions").join("2.1.321");
+        std::fs::create_dir_all(&ver_dir).unwrap();
+        let bin = ver_dir.join("claude");
+        if bin.exists() {
+            let _ = std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644));
+            let _ = std::fs::remove_file(&bin);
+        }
+        std::fs::write(&bin, "#!/bin/sh\necho \"2.1.321 (Claude Code)\"\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let link = store_dir.join("claude").join("current");
+        let _ = std::fs::remove_file(&link);
+        symlink("versions/2.1.321/claude", &link).unwrap();
+    }
+
+    impl BootHost for TestBootHost {
+        fn routing(&self) -> Value {
+            json!({
+                "inference": {
+                    "dataplane": "crag",
+                    "crag_kernel_version": "v2"
+                }
+            })
+        }
+        fn check_license(&self, _vm: &Value, _dataplane: &str) -> Value {
+            json!({ "ok": true, "license": { "scope": "slot" } })
+        }
+        fn project_universal(&self, _vm: &Value) {}
+        fn installed_crag_entry(&self, vm: &Value) -> Value {
+            let id = s(vm, "id");
+            let wrapper = self
+                .root
+                .join("vms")
+                .join(&id)
+                .join("cli-home")
+                .join(".kin")
+                .join("kin-kernel");
+            if wrapper.is_file() {
+                json!({ "ok": true, "wrapper": true })
+            } else {
+                json!({ "ok": false, "code": "crag_v2_package_missing", "error": "missing" })
+            }
+        }
+        fn kvm_probe<'a>(&'a self, _routing: &'a Value) -> vm2_hostports::BoxFut<'a, Value> {
+            Box::pin(async { json!({ "ok": false }) })
+        }
+        fn layout(
+            &self,
+            vm: &Value,
+            _dataplane: &str,
+            _uid: Option<u32>,
+            _gid: Option<u32>,
+        ) -> Value {
+            self.layout_calls.fetch_add(1, Ordering::SeqCst);
+            let id = s(vm, "id");
+            let kin_dir = self
+                .root
+                .join("vms")
+                .join(&id)
+                .join("cli-home")
+                .join(".kin");
+            let crag_dir = kin_dir.join("crag-v2");
+            std::fs::create_dir_all(&crag_dir).unwrap();
+            let wrapper = kin_dir.join("kin-kernel");
+            std::fs::write(
+                &wrapper,
+                vm2_hostports::node_boot::crag_v2_kernel_wrapper_script(),
+            )
+            .unwrap();
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let caps =
+                self.layout_caps.lock().unwrap().clone().unwrap_or_else(|| {
+                    json!(["headless_claude_bridge_v1", "native_multisession_v1"])
+                });
+            std::fs::write(
+                crag_dir.join("manifest.json"),
+                serde_json::to_vec(&json!({
+                    "family": "crag",
+                    "version": "v2",
+                    "arch": "amd64",
+                    "cragVersion": "5.1.0",
+                    "capabilities": caps,
+                    "officialClaude": {
+                        "version": "2.1.321",
+                        "bundled": true,
+                        "path": "claude-code-2.1.321/claude"
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            json!({ "ok": true, "changed": true, "kernel_changed": true })
+        }
+        fn sync_shared_store(
+            &self,
+            _vm: &Value,
+            store_dir: &Path,
+            src_override: Option<&Path>,
+            create_if_missing: bool,
+            allow_previous_claude: bool,
+        ) -> Result<(), (String, String)> {
+            self.sync_calls.lock().unwrap().push(SyncCall {
+                store_dir: store_dir.to_path_buf(),
+                src_override: src_override.map(Path::to_path_buf),
+                create_if_missing,
+                allow_previous_claude,
+            });
+            if self.fail_all_sync.load(Ordering::SeqCst)
+                || src_override.is_some_and(|p| {
+                    self.fail_sync_for
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|bad| bad == p)
+                })
+            {
+                return Err((
+                    "crag_v2_store_claude_sync_failed".into(),
+                    "injected store sync failure".into(),
+                ));
+            }
+            if create_if_missing || store_dir.exists() {
+                seed_fake_store_claude(store_dir);
+            }
+            Ok(())
+        }
+        fn claude_ownership(&self, _home: &Path, _uid: u32, _gid: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn host_facts(&self) -> HostFacts {
+            crate::cp_wire::slotexec::host_facts(&self.root, &self.env)
+        }
+        fn dev_kvm(&self) -> bool {
+            false
+        }
+        fn model_policy_models(&self) -> Option<Value> {
+            None
+        }
+        fn process_arch(&self) -> &'static str {
+            "x64"
+        }
+    }
+
+    struct MockBootDocker {
+        task: tokio::task::JoinHandle<()>,
+        socket: PathBuf,
+        created_bodies: Arc<StdMutex<Vec<Value>>>,
+        removed_ids: Arc<StdMutex<Vec<String>>>,
+        started_ids: Arc<StdMutex<Vec<String>>>,
+        inspect_fail_counts: Arc<StdMutex<HashMap<String, usize>>>,
+    }
+
+    impl Drop for MockBootDocker {
+        fn drop(&mut self) {
+            self.task.abort();
+            let _ = std::fs::remove_file(&self.socket);
+        }
+    }
+
+    async fn read_http(stream: &mut tokio::net::UnixStream) -> Option<(String, String, Vec<u8>)> {
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let head_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+        let mut lines = head.split("\r\n");
+        let first = lines.next()?;
+        let mut parts = first.split_whitespace();
+        let method = parts.next()?.to_owned();
+        let path = parts.next()?.to_owned();
+        let mut content_len = 0usize;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let body_start = head_end + 4;
+        while buf.len() < body_start + content_len {
+            let n = stream.read(&mut tmp).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let body = buf[body_start..(body_start + content_len).min(buf.len())].to_vec();
+        Some((method, path, body))
+    }
+
+    fn http_resp(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn create_mounts_to_inspect_mounts(parsed: &Value) -> Value {
+        let items = parsed
+            .pointer("/HostConfig/Mounts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Value::Array(
+            items
+                .into_iter()
+                .map(|m| {
+                    let ro = m.get("ReadOnly").and_then(Value::as_bool).unwrap_or(false);
+                    json!({
+                        "Type": m.get("Type").cloned().unwrap_or_else(|| json!("bind")),
+                        "Source": m.get("Source").cloned().unwrap_or_else(|| json!("")),
+                        "Destination": m.get("Target").cloned().unwrap_or_else(|| json!("")),
+                        "RW": !ro,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn start_mock_boot_docker(
+        socket: &Path,
+        initial_containers: HashMap<String, Value>,
+    ) -> MockBootDocker {
+        start_mock_boot_docker_with_failures(socket, initial_containers, HashMap::new())
+    }
+
+    fn start_mock_boot_docker_with_failures(
+        socket: &Path,
+        initial_containers: HashMap<String, Value>,
+        initial_inspect_failures: HashMap<String, usize>,
+    ) -> MockBootDocker {
+        let _ = std::fs::remove_file(socket);
+        let listener = UnixListener::bind(socket).unwrap();
+        let containers = Arc::new(StdMutex::new(initial_containers));
+        let created_bodies = Arc::new(StdMutex::new(Vec::new()));
+        let removed_ids = Arc::new(StdMutex::new(Vec::new()));
+        let started_ids = Arc::new(StdMutex::new(Vec::new()));
+        let inspect_fail_counts = Arc::new(StdMutex::new(initial_inspect_failures));
+        let seq = Arc::new(AtomicUsize::new(1));
+
+        let c_bg = containers.clone();
+        let cb_bg = created_bodies.clone();
+        let rm_bg = removed_ids.clone();
+        let st_bg = started_ids.clone();
+        let fl_bg = inspect_fail_counts.clone();
+        let seq_bg = seq.clone();
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let containers = c_bg.clone();
+                let created_bodies = cb_bg.clone();
+                let removed_ids = rm_bg.clone();
+                let started_ids = st_bg.clone();
+                let inspect_fail_counts = fl_bg.clone();
+                let seq = seq_bg.clone();
+                tokio::spawn(async move {
+                    let Some((method, path, body)) = read_http(&mut stream).await else {
+                        return;
+                    };
+                    let path_only = path.split('?').next().unwrap_or(&path);
+                    let resp = if method == "GET" && path_only.starts_with("/networks/") {
+                        let name = path_only.trim_start_matches("/networks/");
+                        http_resp(
+                            "200 OK",
+                            &json!({ "Id": "net-1", "Name": name, "Driver": "bridge" }).to_string(),
+                        )
+                    } else if method == "GET"
+                        && path_only.starts_with("/images/")
+                        && path_only.ends_with("/json")
+                    {
+                        http_resp(
+                            "200 OK",
+                            &json!({
+                                "Id": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                                "Config": {
+                                    "Labels": {
+                                        "org.vm2api.regular-etc-targets": "1"
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if method == "GET"
+                        && path_only.starts_with("/containers/")
+                        && path_only.ends_with("/json")
+                    {
+                        let name = path_only
+                            .trim_start_matches("/containers/")
+                            .trim_end_matches("/json");
+                        let should_fail = {
+                            let mut map = inspect_fail_counts.lock().unwrap();
+                            if let Some(rem) = map.get_mut(name) {
+                                if *rem > 0 {
+                                    *rem -= 1;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        };
+                        if should_fail {
+                            http_resp(
+                                "500 Internal Server Error",
+                                r#"{"message":"transient docker daemon error"}"#,
+                            )
+                        } else if let Some(doc) = containers.lock().unwrap().get(name).cloned() {
+                            http_resp("200 OK", &doc.to_string())
+                        } else {
+                            http_resp(
+                                "404 Not Found",
+                                &json!({ "message": format!("No such container: {name}") })
+                                    .to_string(),
+                            )
+                        }
+                    } else if method == "POST" && path_only == "/containers/create" {
+                        let parsed: Value =
+                            serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+                        let cname = path
+                            .split("name=")
+                            .nth(1)
+                            .unwrap_or("")
+                            .split('&')
+                            .next()
+                            .unwrap_or("")
+                            .to_owned();
+                        let cid = format!("{:064x}", seq.fetch_add(1, Ordering::SeqCst));
+                        created_bodies.lock().unwrap().push(parsed.clone());
+                        if !cname.is_empty() {
+                            let mounts = create_mounts_to_inspect_mounts(&parsed);
+                            let hc = parsed
+                                .get("HostConfig")
+                                .cloned()
+                                .unwrap_or_else(|| json!({}));
+                            containers.lock().unwrap().insert(
+                                cname.clone(),
+                                json!({
+                                    "Id": cid,
+                                    "Name": format!("/{cname}"),
+                                    "Image": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                                    "Config": {
+                                        "Image": parsed.get("Image").cloned().unwrap_or(Value::Null),
+                                        "Hostname": parsed.get("Hostname").cloned().unwrap_or(Value::Null),
+                                        "Labels": parsed.get("Labels").cloned().unwrap_or_else(|| json!({})),
+                                        "Env": parsed.get("Env").cloned().unwrap_or_else(|| json!([]))
+                                    },
+                                    "State": { "Running": true, "Restarting": false, "Pid": 4242, "StartedAt": "2026-04-01T00:00:00Z" },
+                                    "HostConfig": {
+                                        "NetworkMode": hc.get("NetworkMode").cloned().unwrap_or_else(|| json!("kin-eg-px1")),
+                                        "RestartPolicy": hc.get("RestartPolicy").cloned().unwrap_or_else(|| json!({ "Name": "no" })),
+                                        "SecurityOpt": hc.get("SecurityOpt").cloned().unwrap_or_else(|| json!([])),
+                                        "Init": hc.get("Init").cloned().unwrap_or(Value::Bool(false)),
+                                        "CapAdd": hc.get("CapAdd").cloned().unwrap_or_else(|| json!([])),
+                                        "CapDrop": hc.get("CapDrop").cloned().unwrap_or_else(|| json!([])),
+                                        "Privileged": hc.get("Privileged").cloned().unwrap_or(Value::Bool(false)),
+                                        "Tmpfs": hc.get("Tmpfs").cloned().unwrap_or_else(|| json!({}))
+                                    },
+                                    "Mounts": mounts
+                                }),
+                            );
+                        }
+                        http_resp("201 Created", &json!({ "Id": cid }).to_string())
+                    } else if method == "POST"
+                        && path_only.starts_with("/containers/")
+                        && path_only.ends_with("/start")
+                    {
+                        let id = path_only
+                            .trim_start_matches("/containers/")
+                            .trim_end_matches("/start")
+                            .to_owned();
+                        started_ids.lock().unwrap().push(id);
+                        b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec()
+                    } else if method == "DELETE" && path_only.starts_with("/containers/") {
+                        let id = path_only.trim_start_matches("/containers/").to_owned();
+                        removed_ids.lock().unwrap().push(id.clone());
+                        containers.lock().unwrap().retain(|_, v| {
+                            v.get("Id").and_then(Value::as_str) != Some(id.as_str())
+                        });
+                        b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".to_vec()
+                    } else {
+                        http_resp("404 Not Found", r#"{"message":"not found"}"#)
+                    };
+                    let _ = stream.write_all(&resp).await;
+                });
+            }
+        });
+        MockBootDocker {
+            task,
+            socket: socket.to_path_buf(),
+            created_bodies,
+            removed_ids,
+            started_ids,
+            inspect_fail_counts,
+        }
+    }
+
+    fn seed_container_computer(root: &Path, vm_id: &str, hostname: &str) {
+        let fp = root.join("vms").join(vm_id).join("kvm").join("fingerprint");
+        let etc = fp.join("system").join("etc");
+        let hw = fp.join("system").join("hardware");
+        let dmi = fp.join("system").join("dmi").join("id");
+        let managed = etc.join("claude-code").join("managed-settings.d");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::create_dir_all(&hw).unwrap();
+        std::fs::create_dir_all(&dmi).unwrap();
+        std::fs::write(etc.join("hostname"), format!("{hostname}\n")).unwrap();
+        std::fs::write(etc.join("machine-id"), "0123456789abcdef0123456789abcdef\n").unwrap();
+        std::fs::write(hw.join("mac"), "02:42:ac:11:00:42\n").unwrap();
+    }
+
+    fn crag_debian13_docker_vm(vm_id: &str) -> Value {
+        json!({
+            "id": vm_id,
+            "kernel": "crag-debian13",
+            "runtime_type": "docker",
+            "dataplane": "crag",
+            "crag_kernel_version": "v2",
+            "proxy_required": false,
+            "proxy": { "id": "px1", "host": "127.0.0.1", "port": 1080 },
+            "fingerprint": {
+                "username": "fthomas10",
+                "hostname": "21cf003wus-945ea0",
+                "guest_uid": 1000,
+                "guest_gid": 1000
+            }
+        })
+    }
+
+    fn build_local_slots(
+        root: &Path,
+        env: SlotEnv,
+        socket: &Path,
+    ) -> (LocalSlots, Arc<TestBootHost>) {
+        let engine = Arc::new(Engine::unix(socket, "127.0.0.1"));
+        let identity = Arc::new(SlotIdentity::new(
+            root.to_string_lossy().to_string(),
+            Arc::new(UnusedComputerTool),
+            Arc::new(SystemRandom),
+            env.clone(),
+            Arc::new(FixedPepper("test-pepper".into())),
+            Arc::new(FixedClock(1_700_000_000_000)),
+        ));
+        let host = Arc::new(TestBootHost::new(root.to_path_buf(), env.clone()));
+        let slots = LocalSlots {
+            project_root: root.to_path_buf(),
+            env,
+            engine: engine.clone(),
+            identity,
+            vm_store: Arc::new(VmStore::new(
+                root.to_string_lossy().to_string(),
+                Arc::new(FixedClock(1_700_000_000_000)),
+            )),
+            host: host.clone(),
+            egress: Arc::new(crate::cp_wire::egress::EgressHost::check_only(engine)),
+            clock: Arc::new(FixedClock(1_700_000_000_000)),
+            self_mounts: tokio::sync::OnceCell::new(),
+        };
+        (slots, host)
+    }
+
+    fn find_mount<'a>(create_body: &'a Value, target: &str) -> Option<&'a Value> {
+        create_body
+            .pointer("/HostConfig/Mounts")
+            .and_then(Value::as_array)?
+            .iter()
+            .find(|m| m.get("Target").and_then(Value::as_str) == Some(target))
+    }
+
+    #[tokio::test]
+    async fn fresh_local_crag_debian13_docker_slot_syncs_store_mounts_it_and_claude_shell_runs() {
+        let root = uniq_temp_dir("fresh");
+        let vm_id = "slot-fthomas";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let sock = root.join("d.sock");
+        let mock = start_mock_boot_docker(&sock, HashMap::new());
+        let (slots, host) = build_local_slots(&root, SlotEnv::empty(), &sock);
+
+        assert!(
+            !root.join("store").exists(),
+            "shared store must start absent to exercise auto-create"
+        );
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let res = slots.start(&mut vm, false).await;
+        assert_eq!(res["ok"], true, "boot failed: {res}");
+        assert_eq!(res["action"], "created");
+
+        let syncs = host.sync_calls.lock().unwrap().clone();
+        assert_eq!(syncs.len(), 1);
+        assert_eq!(syncs[0].store_dir, root.join("store"));
+        assert!(syncs[0].src_override.is_none());
+        assert!(syncs[0].create_if_missing);
+
+        let bodies = mock.created_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        let store_mount = find_mount(&bodies[0], "/opt/kin/store")
+            .expect("crag-debian13 Docker slot must mount /opt/kin/store");
+        assert_eq!(store_mount["Type"], "bind");
+        assert_eq!(
+            store_mount["Source"],
+            root.join("store").to_string_lossy().as_ref()
+        );
+        assert_eq!(store_mount["ReadOnly"], true);
+
+        let managed_mount = find_mount(&bodies[0], "/etc/claude-code/managed-settings.d")
+            .expect("crag-debian13 Docker slot must mount managed-settings.d when present");
+        assert_eq!(managed_mount["ReadOnly"], true);
+        assert!(
+            bodies[0]
+                .pointer("/HostConfig/Tmpfs")
+                .and_then(|t| t.get("/run/kin/bridge"))
+                .is_some(),
+            "crag-debian13 Docker slot must mount /run/kin/bridge tmpfs"
+        );
+        assert_eq!(mock.started_ids.lock().unwrap().len(), 1);
+
+        // Exercise the exact panel shell launcher used when the user runs `claude` inside the slot.
+        let synced_claude = root.join("store").join("claude").join("current");
+        let ok_launch = vm2_hostports::shell::panel_shell_launch(
+            &synced_claude.to_string_lossy(),
+            Some(
+                &root
+                    .join("vms")
+                    .join(vm_id)
+                    .join("cli-home")
+                    .to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        let ok_rc = root.join("ok.rc");
+        std::fs::write(&ok_rc, &ok_launch.rc).unwrap();
+        let ok_out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "source '{}' >/dev/null 2>&1; claude --version",
+                ok_rc.display()
+            ))
+            .env("HOME", root.join("vms").join(vm_id).join("cli-home"))
+            .output()
+            .unwrap();
+        assert!(
+            ok_out.status.success(),
+            "expected synced claude to succeed, stderr={}",
+            String::from_utf8_lossy(&ok_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&ok_out.stdout).contains("2.1.321 (Claude Code)"),
+            "unexpected stdout: {}",
+            String::from_utf8_lossy(&ok_out.stdout)
+        );
+
+        // Contrast against an unmounted empty store path (reproduces the exact reported failure).
+        let missing_claude = root.join("unmounted-store").join("claude").join("current");
+        let bad_launch = vm2_hostports::shell::panel_shell_launch(
+            &missing_claude.to_string_lossy(),
+            Some(
+                &root
+                    .join("vms")
+                    .join(vm_id)
+                    .join("cli-home")
+                    .to_string_lossy(),
+            ),
+        )
+        .unwrap();
+        let bad_rc = root.join("bad.rc");
+        std::fs::write(&bad_rc, &bad_launch.rc).unwrap();
+        let bad_out = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                "source '{}' >/dev/null 2>&1; claude --version",
+                bad_rc.display()
+            ))
+            .env("HOME", root.join("vms").join(vm_id).join("cli-home"))
+            .output()
+            .unwrap();
+        assert_eq!(bad_out.status.code(), Some(127));
+        assert!(
+            String::from_utf8_lossy(&bad_out.stderr)
+                .contains("原生 Claude Code 未安装，请同步客户端"),
+            "unexpected stderr: {}",
+            String::from_utf8_lossy(&bad_out.stderr)
+        );
+
+        // With the container running and kernel.sock alive, neither an idempotent start nor a
+        // reload may spuriously recreate the freshly created container.
+        let paths = vm2_slot::naming::slot_paths(
+            &root.to_string_lossy(),
+            vm_id,
+            &from_serde(&vm),
+            &SlotEnv::empty(),
+        );
+        std::fs::create_dir_all(Path::new(&paths.kernel_socket).parent().unwrap()).unwrap();
+        std::fs::write(&paths.kernel_socket, b"").unwrap();
+        let again = slots.start(&mut vm, false).await;
+        assert_eq!(again["ok"], true, "idempotent start failed: {again}");
+        assert_eq!(again["action"], "already-running");
+        let rel = slots.reload(&mut vm).await;
+        assert_eq!(rel["ok"], true, "reload failed: {rel}");
+        assert_eq!(rel["action"], "reloaded");
+        assert_eq!(
+            mock.created_bodies.lock().unwrap().len(),
+            1,
+            "fresh crag-debian13 container must not be recreated on start/reload"
+        );
+        assert!(mock.removed_ids.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stopped_crag_debian13_docker_container_missing_store_mount_is_recreated_with_store_mount()
+     {
+        let root = uniq_temp_dir("recreate");
+        let vm_id = "slot-old";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let sock = root.join("d.sock");
+        let cname = vm2_slot::naming::container_name(vm_id);
+        let old_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut initial = HashMap::new();
+        initial.insert(
+            cname.clone(),
+            json!({
+                "Id": old_id,
+                "Name": format!("/{cname}"),
+                "Image": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "Config": {
+                    "Image": vm2_slot::naming::image_for_kernel("crag-debian13", &SlotEnv::empty()),
+                    "Hostname": "21cf003wus-945ea0",
+                    "Labels": { "kin.vm.runtime": "docker" },
+                    "Env": []
+                },
+                "State": { "Running": false, "Restarting": false, "Pid": 0 },
+                "HostConfig": {
+                    "NetworkMode": "kin-eg-px1",
+                    "RestartPolicy": { "Name": "no" }
+                },
+                "Mounts": []
+            }),
+        );
+        let mock = start_mock_boot_docker(&sock, initial);
+        let (slots, _host) = build_local_slots(&root, SlotEnv::empty(), &sock);
+
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let res = slots.start(&mut vm, false).await;
+        assert_eq!(res["ok"], true, "boot failed: {res}");
+        assert_eq!(res["action"], "created");
+        assert_eq!(
+            mock.removed_ids.lock().unwrap().as_slice(),
+            &[old_id.to_string()],
+            "legacy container without /opt/kin/store must be removed"
+        );
+        let bodies = mock.created_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        let store_mount = find_mount(&bodies[0], "/opt/kin/store")
+            .expect("recreated container must mount /opt/kin/store");
+        assert_eq!(store_mount["ReadOnly"], true);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn preserve_crag_syncs_store_from_installed_dir_without_overwriting_from_package_root() {
+        let root = uniq_temp_dir("preserve");
+        let vm_id = "slot-pres";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let kin_dir = root.join("vms").join(vm_id).join("cli-home").join(".kin");
+        let installed_dir = kin_dir.join("crag-v2");
+        std::fs::create_dir_all(&installed_dir).unwrap();
+        let wrapper = kin_dir.join("kin-kernel");
+        std::fs::write(
+            &wrapper,
+            vm2_hostports::node_boot::crag_v2_kernel_wrapper_script(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            installed_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "family": "crag",
+                "version": "v2",
+                "arch": "amd64",
+                "cragVersion": "5.0.9",
+                "capabilities": ["headless_claude_bridge_v1"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let sock = root.join("d.sock");
+        let mock = start_mock_boot_docker(&sock, HashMap::new());
+        let (slots, host) = build_local_slots(&root, SlotEnv::empty(), &sock);
+
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        vm["kernel_installation"] = json!({ "kernel": "crag" });
+        let res = slots.start_with(&mut vm, false, true).await;
+        assert_eq!(res["ok"], true, "boot failed: {res}");
+        assert_eq!(
+            host.layout_calls.load(Ordering::SeqCst),
+            0,
+            "preserve_crag must skip layout()"
+        );
+        let syncs = host.sync_calls.lock().unwrap().clone();
+        assert_eq!(
+            syncs.len(),
+            1,
+            "preserve_crag must sync once from installed_dir and NOT overwrite from package_root"
+        );
+        assert_eq!(
+            syncs[0].src_override.as_deref(),
+            Some(installed_dir.as_path())
+        );
+        assert!(syncs[0].create_if_missing);
+        assert!(syncs[0].allow_previous_claude);
+
+        let bodies = mock.created_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            find_mount(&bodies[0], "/opt/kin/store").is_some(),
+            "preserve_crag container must still mount /opt/kin/store:ro"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn docker_compose_self_mounts_translate_store_source_without_host_root_env() {
+        let root = uniq_temp_dir("selfmnt");
+        let vm_id = "slot-compose";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let sock = root.join("d.sock");
+        let mut initial = HashMap::new();
+        initial.insert(
+            "vm2api-self".to_owned(),
+            json!({
+                "Id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "Name": "/vm2api-self",
+                "Config": { "Labels": {}, "Env": [] },
+                "State": { "Running": true, "Restarting": false, "Pid": 1 },
+                "HostConfig": { "NetworkMode": "host", "RestartPolicy": { "Name": "unless-stopped" } },
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": "/host-srv/vm2api/store",
+                        "Destination": root.join("store").to_string_lossy()
+                    },
+                    {
+                        "Type": "bind",
+                        "Source": "/host-srv/vm2api/vms",
+                        "Destination": root.join("vms").to_string_lossy()
+                    }
+                ]
+            }),
+        );
+        let mock = start_mock_boot_docker(&sock, initial);
+        let env = SlotEnv::empty().with("VM2API_CONTAINER_NAME", "vm2api-self");
+        let (slots, _host) = build_local_slots(&root, env, &sock);
+
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let res = slots.start(&mut vm, false).await;
+        assert_eq!(res["ok"], true, "boot failed: {res}");
+        let bodies = mock.created_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        let store_mount = find_mount(&bodies[0], "/opt/kin/store")
+            .expect("crag-debian13 Docker slot must mount /opt/kin/store");
+        assert_eq!(
+            store_mount["Source"], "/host-srv/vm2api/store",
+            "self-mount discovery must translate container store path to host path"
+        );
+        assert_eq!(store_mount["ReadOnly"], true);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn transient_docker_inspect_failure_fails_closed_without_poisoning_self_mounts_cache() {
+        let root = uniq_temp_dir("selfmnt-retry");
+        let vm_id = "slot-retry";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let sock = root.join("d.sock");
+        let mut initial = HashMap::new();
+        initial.insert(
+            "vm2api-self".to_owned(),
+            json!({
+                "Id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+                "Name": "/vm2api-self",
+                "Config": { "Labels": {}, "Env": [] },
+                "State": { "Running": true, "Restarting": false, "Pid": 1 },
+                "HostConfig": { "NetworkMode": "host", "RestartPolicy": { "Name": "unless-stopped" } },
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": "/host-srv/vm2api/store",
+                        "Destination": root.join("store").to_string_lossy()
+                    },
+                    {
+                        "Type": "bind",
+                        "Source": "/host-srv/vm2api/vms",
+                        "Destination": root.join("vms").to_string_lossy()
+                    }
+                ]
+            }),
+        );
+        // Seed a stale sibling `vm2api` container (missing `./store`, e.g. blue/green rollout)
+        // to prove a transient 500 on `VM2API_CONTAINER_NAME=vm2api-self` fails closed immediately
+        // instead of falling through and caching the sibling container's mounts.
+        initial.insert(
+            "vm2api".to_owned(),
+            json!({
+                "Id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccd",
+                "Name": "/vm2api",
+                "Config": { "Labels": {}, "Env": [] },
+                "State": { "Running": true, "Restarting": false, "Pid": 2 },
+                "HostConfig": { "NetworkMode": "host", "RestartPolicy": { "Name": "unless-stopped" } },
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": "/stale-sibling/vms",
+                        "Destination": root.join("vms").to_string_lossy()
+                    }
+                ]
+            }),
+        );
+        // Fail the first inspect of `vm2api-self` with HTTP 500; the second must succeed.
+        let mut failures = HashMap::new();
+        failures.insert("vm2api-self".to_owned(), 1);
+        let mock = start_mock_boot_docker_with_failures(&sock, initial, failures);
+        let env = SlotEnv::empty().with("VM2API_CONTAINER_NAME", "vm2api-self");
+        let (slots, host) = build_local_slots(&root, env, &sock);
+
+        // First boot encounters transient HTTP 500 and MUST fail closed without creating a
+        // container with unmapped container paths AND without caching the failure.
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let first = slots.start(&mut vm, false).await;
+        assert_eq!(
+            first["ok"], false,
+            "transient self-mount inspect failure must fail closed: {first}"
+        );
+        assert_eq!(first["code"], "docker_unavailable");
+        assert!(
+            mock.created_bodies.lock().unwrap().is_empty(),
+            "must not create container with unmapped container paths on transient inspect error"
+        );
+        assert!(
+            host.sync_calls.lock().unwrap().is_empty(),
+            "must not sync shared store before self-mounts resolve"
+        );
+        assert_eq!(host.layout_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            *mock
+                .inspect_fail_counts
+                .lock()
+                .unwrap()
+                .get("vm2api-self")
+                .unwrap(),
+            0
+        );
+
+        // Next boot retries self-mount discovery and maps `/opt/kin/store` to `/host-srv/vm2api/store`.
+        let res = slots.start(&mut vm, false).await;
+        assert_eq!(res["ok"], true, "boot failed after retry: {res}");
+        let bodies = mock.created_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        let store_mount = find_mount(&bodies[0], "/opt/kin/store")
+            .expect("crag-debian13 Docker slot must mount /opt/kin/store");
+        assert_eq!(
+            store_mount["Source"], "/host-srv/vm2api/store",
+            "self-mount discovery must recover after a transient Docker inspect error"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn containerized_control_plane_unmounted_store_fails_closed_for_custom_os() {
+        let root = uniq_temp_dir("unmounted-store");
+        let vm_id = "slot-unmounted";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let sock = root.join("d.sock");
+
+        // Upgraded Docker Compose control plane with ./vms and ./data mounted, but missing ./store.
+        let mut initial = HashMap::new();
+        initial.insert(
+            "vm2api-self".to_owned(),
+            json!({
+                "Id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+                "Name": "/vm2api-self",
+                "Config": { "Labels": {}, "Env": [] },
+                "State": { "Running": true, "Restarting": false, "Pid": 1 },
+                "HostConfig": { "NetworkMode": "host", "RestartPolicy": { "Name": "unless-stopped" } },
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": "/host-srv/vm2api/vms",
+                        "Destination": root.join("vms").to_string_lossy()
+                    },
+                    {
+                        "Type": "bind",
+                        "Source": "/host-srv/vm2api/data",
+                        "Destination": root.join("data").to_string_lossy()
+                    }
+                ]
+            }),
+        );
+        // Also seed a stopped legacy container for a second slot to verify we don't delete it.
+        let existing_vm_id = "slot-existing";
+        seed_container_computer(&root, existing_vm_id, "21cf003wus-945ea1");
+        let existing_cname = vm2_slot::naming::container_name(existing_vm_id);
+        let existing_cid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+        initial.insert(
+            existing_cname.clone(),
+            json!({
+                "Id": existing_cid,
+                "Name": format!("/{existing_cname}"),
+                "Image": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "Config": {
+                    "Image": vm2_slot::naming::image_for_kernel("crag-debian13", &SlotEnv::empty()),
+                    "Hostname": "21cf003wus-945ea1",
+                    "Labels": { "kin.vm.runtime": "docker" },
+                    "Env": []
+                },
+                "State": { "Running": false, "Restarting": false, "Pid": 0 },
+                "HostConfig": {
+                    "NetworkMode": "kin-eg-px1",
+                    "RestartPolicy": { "Name": "no" }
+                },
+                "Mounts": []
+            }),
+        );
+
+        let mock = start_mock_boot_docker(&sock, initial);
+        let env = SlotEnv::empty().with("VM2API_CONTAINER_NAME", "vm2api-self");
+        let (slots, host) = build_local_slots(&root, env, &sock);
+
+        // 1. Fresh crag-debian13 Docker slot must fail closed with shared_store_not_mounted
+        // without creating a container or writing into ephemeral container overlayfs.
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let res = slots.start(&mut vm, false).await;
+        assert_eq!(
+            res["ok"], false,
+            "unmounted store must fail closed for crag-debian13: {res}"
+        );
+        assert_eq!(res["code"], "shared_store_not_mounted");
+        let err_msg = res["error"].as_str().unwrap_or("");
+        assert!(
+            err_msg.contains("./store") && err_msg.contains("VM2API_HOST_ROOT"),
+            "error must guide operator to bind-mount ./store or set VM2API_HOST_ROOT: {err_msg}"
+        );
+        assert!(mock.created_bodies.lock().unwrap().is_empty());
+        assert!(host.sync_calls.lock().unwrap().is_empty());
+        assert_eq!(host.layout_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !root.join("store").exists(),
+            "must not write store into ephemeral container overlayfs"
+        );
+
+        // 2. Existing container needing recreate must NOT be removed before failing closed.
+        let mut existing_vm = crag_debian13_docker_vm(existing_vm_id);
+        let res_existing = slots.start(&mut existing_vm, false).await;
+        assert_eq!(res_existing["ok"], false);
+        assert_eq!(res_existing["code"], "shared_store_not_mounted");
+        assert!(
+            mock.removed_ids.lock().unwrap().is_empty(),
+            "existing container must not be removed when shared_store_not_mounted fires"
+        );
+
+        // 3. preserve_crag path also fails closed before syncing into overlayfs.
+        let kin_dir = root.join("vms").join(vm_id).join("cli-home").join(".kin");
+        std::fs::create_dir_all(kin_dir.join("crag-v2")).unwrap();
+        let wrapper = kin_dir.join("kin-kernel");
+        std::fs::write(
+            &wrapper,
+            vm2_hostports::node_boot::crag_v2_kernel_wrapper_script(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut pres_vm = crag_debian13_docker_vm(vm_id);
+        pres_vm["kernel_installation"] = json!({ "kernel": "crag" });
+        let res_pres = slots.start_with(&mut pres_vm, false, true).await;
+        assert_eq!(res_pres["ok"], false);
+        assert_eq!(res_pres["code"], "shared_store_not_mounted");
+        assert!(host.sync_calls.lock().unwrap().is_empty());
+
+        // 3b. custom_kvm (crag-debian13 KVM) slot also fails closed when ./store is unmounted.
+        let kvm_id = "slot-unmounted-kvm";
+        seed_container_computer(&root, kvm_id, "21cf003wus-945ea3");
+        let mut kvm_vm = crag_debian13_docker_vm(kvm_id);
+        kvm_vm["runtime_type"] = json!("kvm");
+        kvm_vm["runtime"] = json!({ "type": "kvm", "accel": "kvm" });
+        let res_kvm = slots.start(&mut kvm_vm, false).await;
+        assert_eq!(res_kvm["ok"], false);
+        assert_eq!(res_kvm["code"], "shared_store_not_mounted");
+        assert!(mock.created_bodies.lock().unwrap().is_empty());
+
+        // 4. Legacy non-custom-OS slot on the same Compose stack is NOT blocked.
+        let legacy_id = "slot-ubuntu";
+        seed_container_computer(&root, legacy_id, "21cf003wus-945ea2");
+        let mut legacy_vm = crag_debian13_docker_vm(legacy_id);
+        legacy_vm["kernel"] = json!("ubuntu-24.04");
+        let res_legacy = slots.start(&mut legacy_vm, false).await;
+        assert_eq!(
+            res_legacy["ok"], true,
+            "legacy non-custom-OS slot must still start without ./store mount: {res_legacy}"
+        );
+        assert_eq!(mock.created_bodies.lock().unwrap().len(), 1);
+
+        // 5a. Even with VM2API_HOST_ROOT set (as deploy/install.sh writes to .env), partial
+        // self_mounts missing ./store MUST STILL fail closed so writes never go to overlayfs.
+        let host_root_partial_env = SlotEnv::empty()
+            .with("VM2API_CONTAINER_NAME", "vm2api-self")
+            .with("VM2API_HOST_ROOT", "/host-srv/vm2api");
+        let (slots_hr_partial, host_hr_partial) =
+            build_local_slots(&root, host_root_partial_env, &sock);
+        let mut vm_partial = crag_debian13_docker_vm(vm_id);
+        let res_partial = slots_hr_partial.start(&mut vm_partial, false).await;
+        assert_eq!(
+            res_partial["ok"], false,
+            "VM2API_HOST_ROOT must NOT bypass unmounted store when self_mounts proves ./store is absent: {res_partial}"
+        );
+        assert_eq!(res_partial["code"], "shared_store_not_mounted");
+        assert!(host_hr_partial.sync_calls.lock().unwrap().is_empty());
+        assert_eq!(host_hr_partial.layout_calls.load(Ordering::SeqCst), 0);
+
+        // 5b. Legacy V3 slot on disk upgrading to a V4 package in share/crag/kernels/v2/amd64
+        // must fail closed BEFORE layout() when ./store is unmounted.
+        let upg_id = "slot-v3-to-v4";
+        seed_container_computer(&root, upg_id, "21cf003wus-945ea4");
+        let upg_crag = root
+            .join("vms")
+            .join(upg_id)
+            .join("cli-home")
+            .join(".kin")
+            .join("crag-v2");
+        std::fs::create_dir_all(&upg_crag).unwrap();
+        std::fs::write(
+            upg_crag.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "family": "crag",
+                "version": "v2",
+                "arch": "amd64",
+                "capabilities": ["official_full"],
+                "officialClaude": {
+                    "version": "2.1.321",
+                    "bundled": true,
+                    "path": "claude-code-2.1.321/claude"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let pkg_v4_dir = root.join("share/crag/kernels/v2/amd64");
+        std::fs::create_dir_all(&pkg_v4_dir).unwrap();
+        std::fs::write(
+            pkg_v4_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "family": "crag",
+                "version": "v2",
+                "arch": "amd64",
+                "capabilities": ["official_full", "headless_claude_bridge_v1"],
+                "officialClaude": {
+                    "version": "2.1.321",
+                    "bundled": true,
+                    "path": "claude-code-2.1.321/claude"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut upg_vm = crag_debian13_docker_vm(upg_id);
+        let res_upg = slots_hr_partial.start(&mut upg_vm, false).await;
+        assert_eq!(
+            res_upg["ok"], false,
+            "V3->V4 upgrade on unmounted store must fail closed before layout(): {res_upg}"
+        );
+        assert_eq!(res_upg["code"], "shared_store_not_mounted");
+        assert_eq!(
+            host_hr_partial.layout_calls.load(Ordering::SeqCst),
+            0,
+            "layout() must not run and pollute overlayfs before shared_store_not_mounted"
+        );
+
+        // 5c. When self_mounts is empty (self-inspect unavailable), VM2API_HOST_ROOT covers
+        // <project_root>/store and allows crag-debian13 to start, while an unmounted external
+        // KIN_SHARED_STORE_DIR still fails closed.
+        let host_root_fallback_env = SlotEnv::empty()
+            .with("VM2API_CONTAINER_NAME", "vm2api-unlisted")
+            .with("VM2API_HOST_ROOT", "/host-srv/vm2api");
+        let (slots_hr, _) = build_local_slots(&root, host_root_fallback_env, &sock);
+        let mut vm_ok = crag_debian13_docker_vm(vm_id);
+        let res_ok = slots_hr.start(&mut vm_ok, false).await;
+        assert_eq!(
+            res_ok["ok"], true,
+            "VM2API_HOST_ROOT fallback must cover project store when self_mounts is empty: {res_ok}"
+        );
+        let bodies = mock.created_bodies.lock().unwrap().clone();
+        let store_mount = find_mount(&bodies[1], "/opt/kin/store").expect(
+            "crag-debian13 must mount /opt/kin/store when VM2API_HOST_ROOT fallback applies",
+        );
+        assert_eq!(store_mount["Source"], "/host-srv/vm2api/store");
+
+        let ext_unmounted = uniq_temp_dir("ext-store-unmounted");
+        let host_root_ext_unmounted = SlotEnv::empty()
+            .with("VM2API_CONTAINER_NAME", "vm2api-unlisted")
+            .with("VM2API_HOST_ROOT", "/host-srv/vm2api")
+            .with("KIN_SHARED_STORE_DIR", &ext_unmounted.to_string_lossy());
+        let (slots_ext_fail, _) = build_local_slots(&root, host_root_ext_unmounted, &sock);
+        let mut vm_ext_fail = crag_debian13_docker_vm("slot-ext-fail");
+        seed_container_computer(&root, "slot-ext-fail", "21cf003wus-945ea5");
+        let res_ext_fail = slots_ext_fail.start(&mut vm_ext_fail, false).await;
+        assert_eq!(res_ext_fail["ok"], false);
+        assert_eq!(res_ext_fail["code"], "shared_store_not_mounted");
+        let _ = std::fs::remove_dir_all(&ext_unmounted);
+
+        // 5d. KIN_SHARED_STORE_DIR outside project_root that IS bind-mounted in self_mounts
+        // succeeds and translates its host path properly.
+        let ext_store = uniq_temp_dir("ext-store-mounted");
+        let ext_sock = root.join("d-ext.sock");
+        let mut ext_initial = HashMap::new();
+        ext_initial.insert(
+            "vm2api-ext".to_owned(),
+            json!({
+                "Id": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                "Name": "/vm2api-ext",
+                "Config": { "Labels": {}, "Env": [] },
+                "State": { "Running": true, "Restarting": false, "Pid": 1 },
+                "HostConfig": { "NetworkMode": "host", "RestartPolicy": { "Name": "unless-stopped" } },
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": "/host-srv/vm2api/vms",
+                        "Destination": root.join("vms").to_string_lossy()
+                    },
+                    {
+                        "Type": "bind",
+                        "Source": "/host-ext/shared-store",
+                        "Destination": ext_store.to_string_lossy()
+                    }
+                ]
+            }),
+        );
+        let ext_mock = start_mock_boot_docker(&ext_sock, ext_initial);
+        let ext_env = SlotEnv::empty()
+            .with("VM2API_CONTAINER_NAME", "vm2api-ext")
+            .with("KIN_SHARED_STORE_DIR", &ext_store.to_string_lossy());
+        let (slots_ext_ok, _) = build_local_slots(&root, ext_env, &ext_sock);
+        let ext_vm_id = "slot-ext-ok";
+        seed_container_computer(&root, ext_vm_id, "21cf003wus-945ea6");
+        let mut vm_ext_ok = crag_debian13_docker_vm(ext_vm_id);
+        let res_ext_ok = slots_ext_ok.start(&mut vm_ext_ok, false).await;
+        assert_eq!(
+            res_ext_ok["ok"], true,
+            "external bind-mounted KIN_SHARED_STORE_DIR must succeed: {res_ext_ok}"
+        );
+        let ext_bodies = ext_mock.created_bodies.lock().unwrap().clone();
+        let ext_store_mount = find_mount(&ext_bodies[0], "/opt/kin/store")
+            .expect("external KIN_SHARED_STORE_DIR must mount /opt/kin/store");
+        assert_eq!(
+            ext_store_mount["Source"], "/host-ext/shared-store",
+            "external KIN_SHARED_STORE_DIR must translate to its host bind source"
+        );
+        let _ = std::fs::remove_dir_all(&ext_store);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn stopped_v3_crag_debian13_container_upgraded_to_v4_by_layout_is_recreated_with_store_mount()
+     {
+        let root = uniq_temp_dir("v3-to-v4-recreate");
+        let vm_id = "slot-v3-stopped";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        // Seed disk manifest with legacy V3 caps so pre-layout evaluate() sees V3.
+        let crag_dir = root
+            .join("vms")
+            .join(vm_id)
+            .join("cli-home")
+            .join(".kin")
+            .join("crag-v2");
+        std::fs::create_dir_all(&crag_dir).unwrap();
+        std::fs::write(
+            crag_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "family": "crag",
+                "version": "v2",
+                "arch": "amd64",
+                "capabilities": ["official_full"],
+                "officialClaude": {
+                    "version": "2.1.321",
+                    "bundled": true,
+                    "path": "claude-code-2.1.321/claude"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let sock = root.join("d.sock");
+        let cname = vm2_slot::naming::container_name(vm_id);
+        let old_id = "abababababababababababababababababababababababababababababababab";
+        let seccomp_json = vm2_slot::spec::SeccompProfile::CragV2.json();
+        let seccomp_opt = format!(
+            "seccomp={}",
+            vm2_slot::jscompat_local::json::stringify(seccomp_json)
+        );
+        let mut initial = HashMap::new();
+        initial.insert(
+            cname.clone(),
+            json!({
+                "Id": old_id,
+                "Name": format!("/{cname}"),
+                "Image": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+                "Config": {
+                    "Image": vm2_slot::naming::image_for_kernel("crag-debian13", &SlotEnv::empty()),
+                    "Hostname": "21cf003wus-945ea0",
+                    "Labels": { "kin.vm.runtime": "docker" },
+                    "Env": []
+                },
+                "State": { "Running": false, "Restarting": false, "Pid": 0 },
+                "HostConfig": {
+                    "NetworkMode": "kin-eg-px1",
+                    "RestartPolicy": { "Name": "no" },
+                    "Init": true,
+                    "SecurityOpt": [seccomp_opt]
+                },
+                "Mounts": []
+            }),
+        );
+        let mock = start_mock_boot_docker(&sock, initial);
+        let (slots, _host) = build_local_slots(&root, SlotEnv::empty(), &sock);
+
+        // layout() upgrades cli-home/.kin/crag-v2/manifest.json from V3 -> V4.
+        // Post-layout recreate re-evaluation MUST replace the stopped V3 container with a V4 one.
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let res = slots.start(&mut vm, false).await;
+        assert_eq!(res["ok"], true, "boot failed: {res}");
+        assert_eq!(
+            res["action"], "created",
+            "stopped V3 container upgraded to V4 by layout() must be recreated, not started as-is"
+        );
+        assert_eq!(
+            mock.removed_ids.lock().unwrap().as_slice(),
+            &[old_id.to_string()],
+            "legacy V3 stopped container must be removed after V4 upgrade"
+        );
+        let bodies = mock.created_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        let store_mount = find_mount(&bodies[0], "/opt/kin/store")
+            .expect("recreated V4 container must mount /opt/kin/store");
+        assert_eq!(store_mount["ReadOnly"], true);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn active_crag_caps_prefers_kernel_installation_manifest_over_disk() {
+        let root = uniq_temp_dir("caps-prec");
+        let sock = root.join("d.sock");
+        let mock = start_mock_boot_docker(&sock, HashMap::new());
+        let (slots, _host) = build_local_slots(&root, SlotEnv::empty(), &sock);
+
+        // Case A: Disk manifest has V4 caps, while vm.kernel_installation.manifest has legacy caps.
+        let vm_id_a = "slot-prec-legacy";
+        seed_container_computer(&root, vm_id_a, "21cf003wus-945ea0");
+        let home_a = root.join("vms").join(vm_id_a).join("cli-home");
+        let kin_a = home_a.join(".kin");
+        std::fs::create_dir_all(kin_a.join("crag-v2")).unwrap();
+        let wrapper_a = kin_a.join("kin-kernel");
+        std::fs::write(
+            &wrapper_a,
+            vm2_hostports::node_boot::crag_v2_kernel_wrapper_script(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            kin_a.join("crag-v2").join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "family": "crag",
+                "version": "v2",
+                "arch": "amd64",
+                "capabilities": ["headless_claude_bridge_v1", "native_multisession_v1"],
+                "officialClaude": {
+                    "version": "2.1.321",
+                    "bundled": true,
+                    "path": "claude-code-2.1.321/claude"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut vm_a = crag_debian13_docker_vm(vm_id_a);
+        vm_a["kernel_installation"] = json!({
+            "kernel": "crag",
+            "manifest": {
+                "capabilities": ["official_full", "zero"],
+                "officialClaude": {
+                    "version": "2.1.321",
+                    "bundled": true,
+                    "path": "claude-code-2.1.321/claude"
+                }
+            }
+        });
+        let rjs = from_serde(&slots.host.routing());
+        let caps_a = slots.active_crag_caps(&from_serde(&vm_a), &rjs, &home_a);
+        assert_eq!(
+            caps_a.as_ref().map(to_serde),
+            Some(json!(["official_full", "zero"])),
+            "vm.kernel_installation.manifest.capabilities must override disk manifest"
+        );
+        let resolved_a = vm2_hostports::slothost::resolve_active_crag_claude(
+            &root.to_string_lossy(),
+            &vm_a,
+            false,
+            vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
+            "x64",
+            &SlotEnv::empty(),
+        );
+        assert!(!resolved_a.custom_os);
+        let start_a = slots.start(&mut vm_a, false).await;
+        assert_eq!(start_a["ok"], true, "boot failed: {start_a}");
+        let body_a = mock.created_bodies.lock().unwrap()[0].clone();
+        assert!(
+            find_mount(&body_a, "/opt/kin/store").is_none(),
+            "boot.rs must agree with slothost.rs and skip /opt/kin/store when kernel_installation.manifest omits headless_claude_bridge_v1"
+        );
+        let paths_a = vm2_slot::naming::slot_paths(
+            &root.to_string_lossy(),
+            vm_id_a,
+            &from_serde(&vm_a),
+            &SlotEnv::empty(),
+        );
+        std::fs::create_dir_all(Path::new(&paths_a.kernel_socket).parent().unwrap()).unwrap();
+        std::fs::write(&paths_a.kernel_socket, b"").unwrap();
+        let rel_a = slots.reload(&mut vm_a).await;
+        assert_eq!(rel_a["ok"], true, "reload A failed: {rel_a}");
+        assert_eq!(rel_a["action"], "reloaded");
+        assert!(mock.removed_ids.lock().unwrap().is_empty());
+
+        // Case B: Disk manifest has legacy caps, while vm.kernel_installation.manifest has V4 caps.
+        let vm_id_b = "slot-prec-v4";
+        seed_container_computer(&root, vm_id_b, "21cf003wus-945ea1");
+        let home_b = root.join("vms").join(vm_id_b).join("cli-home");
+        let kin_b = home_b.join(".kin");
+        std::fs::create_dir_all(kin_b.join("crag-v2")).unwrap();
+        let wrapper_b = kin_b.join("kin-kernel");
+        std::fs::write(
+            &wrapper_b,
+            vm2_hostports::node_boot::crag_v2_kernel_wrapper_script(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper_b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            kin_b.join("crag-v2").join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "family": "crag",
+                "version": "v2",
+                "arch": "amd64",
+                "capabilities": ["official_full"],
+                "officialClaude": {
+                    "version": "2.1.321",
+                    "bundled": true,
+                    "path": "claude-code-2.1.321/claude"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut vm_b = crag_debian13_docker_vm(vm_id_b);
+        vm_b["kernel_installation"] = json!({
+            "kernel": "crag",
+            "manifest": {
+                "capabilities": ["headless_claude_bridge_v1", "native_multisession_v1"],
+                "officialClaude": {
+                    "version": "2.1.321",
+                    "bundled": true,
+                    "path": "claude-code-2.1.321/claude"
+                }
+            }
+        });
+        let caps_b = slots.active_crag_caps(&from_serde(&vm_b), &rjs, &home_b);
+        assert_eq!(
+            caps_b.as_ref().map(to_serde),
+            Some(json!([
+                "headless_claude_bridge_v1",
+                "native_multisession_v1"
+            ])),
+            "vm.kernel_installation.manifest.capabilities must override legacy disk manifest"
+        );
+        let resolved_b = vm2_hostports::slothost::resolve_active_crag_claude(
+            &root.to_string_lossy(),
+            &vm_b,
+            false,
+            vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
+            "x64",
+            &SlotEnv::empty(),
+        );
+        assert!(resolved_b.custom_os);
+        let start_b = slots.start(&mut vm_b, false).await;
+        assert_eq!(start_b["ok"], true, "boot failed: {start_b}");
+        let body_b = mock.created_bodies.lock().unwrap()[1].clone();
+        assert!(
+            find_mount(&body_b, "/opt/kin/store").is_some(),
+            "boot.rs must agree with slothost.rs and mount /opt/kin/store when kernel_installation.manifest has headless_claude_bridge_v1"
+        );
+        let paths_b = vm2_slot::naming::slot_paths(
+            &root.to_string_lossy(),
+            vm_id_b,
+            &from_serde(&vm_b),
+            &SlotEnv::empty(),
+        );
+        std::fs::create_dir_all(Path::new(&paths_b.kernel_socket).parent().unwrap()).unwrap();
+        std::fs::write(&paths_b.kernel_socket, b"").unwrap();
+        let rel_b = slots.reload(&mut vm_b).await;
+        assert_eq!(rel_b["ok"], true, "reload B failed: {rel_b}");
+        assert_eq!(rel_b["action"], "reloaded");
+        assert!(mock.removed_ids.lock().unwrap().is_empty());
+
+        // Case C: Slot disk manifest has explicit legacy caps (even without officialClaude),
+        // while host package cache has V4 caps — boot.rs and slothost.rs must both pick the
+        // slot's installed manifest over the host package cache.
+        let vm_id_c = "slot-prec-slot-disk";
+        let home_c = root.join("vms").join(vm_id_c).join("cli-home");
+        std::fs::create_dir_all(home_c.join(".kin").join("crag-v2")).unwrap();
+        std::fs::write(
+            home_c.join(".kin").join("crag-v2").join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "family": "crag",
+                "version": "v2",
+                "capabilities": ["official_full"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let pkg_v4 = root.join("share/crag/kernels/v2/amd64");
+        std::fs::create_dir_all(&pkg_v4).unwrap();
+        std::fs::write(
+            pkg_v4.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "family": "crag",
+                "version": "v2",
+                "arch": "amd64",
+                "capabilities": ["headless_claude_bridge_v1"],
+                "officialClaude": {
+                    "version": "2.1.321",
+                    "bundled": true,
+                    "path": "claude-code-2.1.321/claude"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let vm_c = crag_debian13_docker_vm(vm_id_c);
+        let caps_c = slots.active_crag_caps(&from_serde(&vm_c), &rjs, &home_c);
+        assert_eq!(
+            caps_c.as_ref().map(to_serde),
+            Some(json!(["official_full"]))
+        );
+        let resolved_c = vm2_hostports::slothost::resolve_active_crag_claude(
+            &root.to_string_lossy(),
+            &vm_c,
+            false,
+            vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
+            "x64",
+            &SlotEnv::empty(),
+        );
+        assert!(!resolved_c.custom_os);
+        assert!(!vm2_slot::spec::is_v4_custom_os_docker_slot(
+            &from_serde(&vm_c),
+            &rjs,
+            caps_c.as_ref(),
+            &SlotEnv::empty(),
+        ));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn preserve_crag_falls_back_from_corrupt_store_to_installed_dir_and_fails_closed_on_store_error()
+     {
+        let root = uniq_temp_dir("preserve-fallback");
+        let vm_id = "slot-pres-fb";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let kin_dir = root.join("vms").join(vm_id).join("cli-home").join(".kin");
+        let installed_dir = kin_dir.join("crag-v2");
+        std::fs::create_dir_all(&installed_dir).unwrap();
+        let wrapper = kin_dir.join("kin-kernel");
+        std::fs::write(
+            &wrapper,
+            vm2_hostports::node_boot::crag_v2_kernel_wrapper_script(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            installed_dir.join("manifest.json"),
+            serde_json::to_vec(&json!({
+                "family": "crag",
+                "version": "v2",
+                "arch": "amd64",
+                "cragVersion": "5.0.9",
+                "capabilities": ["headless_claude_bridge_v1"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Seed a store/crag/current whose manifest exists but whose sync fails (simulating corrupt files).
+        let bad_store_ver = root
+            .join("store")
+            .join("crag")
+            .join("versions")
+            .join("5.0.8");
+        std::fs::create_dir_all(&bad_store_ver).unwrap();
+        std::fs::write(bad_store_ver.join("manifest.json"), b"{}").unwrap();
+        symlink(
+            "versions/5.0.8",
+            root.join("store").join("crag").join("current"),
+        )
+        .unwrap();
+        let bad_store_canon = std::fs::canonicalize(&bad_store_ver).unwrap();
+
+        let sock = root.join("d.sock");
+        let mock = start_mock_boot_docker(&sock, HashMap::new());
+        let (slots, host) = build_local_slots(&root, SlotEnv::empty(), &sock);
+        host.fail_sync_for
+            .lock()
+            .unwrap()
+            .push(bad_store_ver.clone());
+        host.fail_sync_for.lock().unwrap().push(bad_store_canon);
+
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        vm["kernel_installation"] = json!({ "kernel": "crag" });
+        let res = slots.start_with(&mut vm, false, false).await;
+        assert_eq!(
+            res["ok"], true,
+            "fallback to installed_dir must succeed: {res}"
+        );
+        let syncs = host.sync_calls.lock().unwrap().clone();
+        assert_eq!(
+            syncs.len(),
+            2,
+            "must try current_store_dir then fall back to installed_dir"
+        );
+        assert_eq!(
+            syncs[1].src_override.as_deref(),
+            Some(installed_dir.as_path())
+        );
+
+        // Now fail all store syncs on a fresh crag-debian13 Docker slot -> MUST fail closed
+        // without creating a broken container missing /opt/kin/store.
+        let vm_id_fail = "slot-fail-closed";
+        seed_container_computer(&root, vm_id_fail, "21cf003wus-945ea1");
+        host.fail_all_sync.store(true, Ordering::SeqCst);
+        let mut vm_fail = crag_debian13_docker_vm(vm_id_fail);
+        let fail_res = slots.start(&mut vm_fail, false).await;
+        assert_eq!(
+            fail_res["ok"], false,
+            "broken store sync must fail closed: {fail_res}"
+        );
+        assert_eq!(fail_res["code"], "crag_v2_store_claude_sync_failed");
+        assert_eq!(
+            mock.created_bodies.lock().unwrap().len(),
+            1,
+            "failed crag-debian13 Docker slot must not create a container without /opt/kin/store"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn crag_debian13_with_explicit_legacy_caps_does_not_recreate_loop() {
+        let root = uniq_temp_dir("legacy-caps");
+        let vm_id = "slot-legacy-caps";
+        seed_container_computer(&root, vm_id, "21cf003wus-945ea0");
+        let sock = root.join("d.sock");
+        let mock = start_mock_boot_docker(&sock, HashMap::new());
+        let (slots, host) = build_local_slots(&root, SlotEnv::empty(), &sock);
+        *host.layout_caps.lock().unwrap() = Some(json!(["official_full"]));
+
+        let mut vm = crag_debian13_docker_vm(vm_id);
+        let res = slots.start(&mut vm, false).await;
+        assert_eq!(res["ok"], true, "boot failed: {res}");
+        let bodies = mock.created_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 1);
+        assert!(
+            find_mount(&bodies[0], "/opt/kin/store").is_none(),
+            "explicit non-V4 caps must not mount /opt/kin/store"
+        );
+
+        // Reload must see the same explicit caps and NOT trigger CustomOsStoreMountMissing!
+        let paths = vm2_slot::naming::slot_paths(
+            &root.to_string_lossy(),
+            vm_id,
+            &from_serde(&vm),
+            &SlotEnv::empty(),
+        );
+        std::fs::create_dir_all(Path::new(&paths.kernel_socket).parent().unwrap()).unwrap();
+        std::fs::write(&paths.kernel_socket, b"").unwrap();
+        let rel = slots.reload(&mut vm).await;
+        assert_eq!(rel["ok"], true, "reload failed: {rel}");
+        assert_eq!(rel["action"], "reloaded");
+        assert_eq!(
+            mock.created_bodies.lock().unwrap().len(),
+            1,
+            "reload must not recreate loop on explicit non-V4 caps"
+        );
+        assert!(mock.removed_ids.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mountinfo_extracts_64_hex_docker_container_id() {
+        let sample = "512 480 259:2 /var/lib/docker/containers/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/hostname /etc/hostname rw,relatime - ext4 /dev/nvme0n1p2 rw\n";
+        assert_eq!(
+            extract_docker_container_id_from_mountinfo(sample).as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            extract_docker_container_id_from_mountinfo("1 2 0:1 / / rw - tmpfs tmpfs rw\n"),
+            None
+        );
     }
 }

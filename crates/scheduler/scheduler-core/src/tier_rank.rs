@@ -334,6 +334,8 @@ pub fn rank_candidates_with_context<'a, 'b>(
                     sub_bucket: candidate_sub_bucket(c),
                     in_flight: m.in_flight,
                     max_conc: m.max_concurrency,
+                    account_in_flight: m.account_in_flight,
+                    account_max_conc: m.account_max_concurrency,
                     active_sessions: m.occupied_seats.max(m.active_sessions),
                     max_sessions: m.max_sessions,
                     sunk: m.sink_seq > 0,

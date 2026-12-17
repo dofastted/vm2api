@@ -53,6 +53,7 @@ type StepOutcome = (String, Result<Value, (String, Value)>);
 
 /// A host that keeps one environment and an onboarding state machine like gemini-host.py.
 struct FakeHost {
+    io_started: tokio::sync::Notify,
     env: Mutex<Value>,
     calls: Mutex<Vec<(String, Value)>>,
     io: Mutex<VecDeque<Value>>,
@@ -63,6 +64,7 @@ struct FakeHost {
 impl FakeHost {
     fn new(env: Value) -> Arc<Self> {
         Arc::new(Self {
+            io_started: tokio::sync::Notify::new(),
             env: Mutex::new(env),
             calls: Mutex::new(Vec::new()),
             io: Mutex::new(VecDeque::new()),
@@ -126,13 +128,18 @@ impl HostApi for FakeHost {
             "get" => Ok(self.env.lock().clone()),
             "terminal-start" => Ok(json!({"ok": true})),
             "terminal-stop" => Ok(json!({})),
-            "terminal-io" => Ok(self
-                .io
-                .lock()
-                .pop_front()
-                .unwrap_or_else(|| json!({"data": "", "closed": false}))),
+            "terminal-io" => {
+                self.io_started.notify_one();
+                tokio::task::yield_now().await;
+                Ok(self
+                    .io
+                    .lock()
+                    .pop_front()
+                    .unwrap_or_else(|| json!({"data": "", "closed": false})))
+            }
             "onboarding-get" => Ok(self.answer()),
             "onboarding-reset" => {
+                tokio::task::yield_now().await;
                 Self::check_proxy(&payload)?;
                 if self.env.lock()["profile"].is_null() {
                     return Err(PanelError::host("gemini_oauth_required", 409));
@@ -256,6 +263,7 @@ impl vm2_gemini_admin::panel::MaintenanceApi for NoMaint {
 /// A browser that sends nothing and records what the bridge sends.
 #[derive(Default)]
 struct Browser {
+    disconnect: Option<Arc<FakeHost>>,
     frames: Vec<String>,
     binary: Vec<Vec<u8>>,
     closed: Option<u16>,
@@ -264,6 +272,10 @@ struct Browser {
 #[async_trait]
 impl TerminalSocket for Browser {
     async fn recv(&mut self) -> Option<InFrame> {
+        if let Some(host) = &self.disconnect {
+            host.io_started.notified().await;
+            return None;
+        }
         std::future::pending().await
     }
     async fn send_text(&mut self, text: String) -> bool {
@@ -440,6 +452,93 @@ async fn login_session_passes_login_and_proxy_digest_then_sends_login_frame() {
     assert_eq!(ws.closed, Some(1000));
     assert_no_secret(&frame);
     assert_eq!(b.session_count(), 0);
+}
+
+#[tokio::test]
+async fn disconnect_during_login_commit_still_drives_once() {
+    let host = FakeHost::new(base_env("authorized"));
+    host.begin_onboarding();
+    host.io
+        .lock()
+        .push_back(json!({"login_complete": true, "environment": host.env.lock().clone()}));
+    let sched = Arc::new(Sched::default());
+    let p = panel(host.clone(), sched.clone());
+    let b = bridge(&p, host.clone());
+    b.set_on_login_complete(Some(p.login_complete_hook()));
+    let mut browser = Browser {
+        disconnect: Some(host.clone()),
+        ..Default::default()
+    };
+    b.run_session(ENV, "", true, &mut browser).await;
+    wait_until(|| host.onboarding()["status"] == "completed").await;
+    assert!(browser.frames.is_empty());
+    assert_eq!(host.payload_of("terminal-io").len(), 1);
+    assert_eq!(host.payload_of("onboarding-step").len(), 3);
+    assert_eq!(sched.syncs.lock()[0], "gemini_onboarding_gated");
+}
+
+#[tokio::test]
+async fn concurrent_retries_claim_before_reset_and_release_after_error() {
+    let mut env = base_env("authorized");
+    env["profile"] = Value::Null;
+    let host = FakeHost::new(env);
+    host.begin_onboarding();
+    let p = panel(host.clone(), Arc::new(Sched::default()));
+    let retry = PanelRequest::new("POST", &onboarding_path("/retry"));
+    assert_eq!(p.handle(&retry).await.unwrap().status, 409);
+    host.env.lock()["profile"] = json!("a".repeat(32));
+    let (first, second) = tokio::join!(p.handle(&retry), p.handle(&retry));
+    assert_eq!(first.unwrap().status, 200);
+    assert_eq!(second.unwrap().status, 409);
+    assert_eq!(host.payload_of("onboarding-reset").len(), 2);
+    wait_until(|| host.onboarding()["status"] == "completed").await;
+}
+
+#[tokio::test]
+async fn missing_subscription_never_skips_init() {
+    let mut env = base_env("authorized");
+    env["payload_mode"] = json!("crag_subscription");
+    let host = FakeHost::new(env);
+    let p = panel(host.clone(), Arc::new(Sched::default()));
+    host.begin_onboarding();
+    p.login_complete_hook()
+        .on_login_complete(ENV, Some(host.answer()["environment"].clone()))
+        .await;
+    wait_until(|| host.onboarding()["status"] == "failed").await;
+    assert_eq!(host.payload_of("get").len(), 1);
+    assert_eq!(
+        host.onboarding()["steps"]["init"]["error_code"],
+        "gemini_onboarding_seat_unavailable"
+    );
+}
+
+#[test]
+fn rejects_encoded_redirects_and_quoted_credentials() {
+    use vm2_gemini_admin::onboarding::redact;
+    use vm2_gemini_admin::prefs::{safe_google_appeal_url, safe_google_validation_url};
+    for key in ["code", "id_token", "access_token", "refresh_token"] {
+        assert!(!redact(&json!({(key): "SENTINEL"}).to_string()).contains("SENTINEL"));
+    }
+    for query in [
+        "%2563ode=sentinel",
+        "id_token=test",
+        "continue=x",
+        "redirect_uri=x",
+        "plt=eyJabc.def.sig",
+    ] {
+        assert!(
+            safe_google_validation_url(Some(&json!(format!(
+                "https://accounts.google.com/signin?{query}"
+            ))))
+            .is_none()
+        );
+        assert!(
+            safe_google_appeal_url(Some(&json!(format!(
+                "https://support.google.com/help?{query}"
+            ))))
+            .is_none()
+        );
+    }
 }
 
 #[tokio::test]

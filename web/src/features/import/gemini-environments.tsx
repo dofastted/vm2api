@@ -2475,7 +2475,9 @@ export function GeminiEnvironments({
     isImport &&
     authMethod === 'oauth' &&
     Boolean(createdId) &&
-    environment?.auth_state !== 'authorized'
+    (loginEnvId === createdId ||
+      environment?.auth_state !== 'authorized' ||
+      (environment.onboarding != null && environment.onboarding.status !== 'completed'))
   const importCompleted =
     isImport &&
     (Boolean(batchImportSummary) || (Boolean(createdId) && !isOAuthInProgress))
@@ -2492,10 +2494,11 @@ export function GeminiEnvironments({
   // Keep the login terminal mounted until the authorized environment is in the
   // cache, so the import summary replaces it without flashing the start form.
   const handleLoggedIn = (updated?: GeminiEnvironment | null) => {
+    if (updated?.onboarding?.status !== 'completed' || updated.id !== loginEnvId) return
     const synced = updated
       ? syncGeminiEnvironment(client, updated)
       : client.invalidateQueries({ queryKey: QUERY_KEY })
-    void synced.finally(() => setLoginEnvId(null))
+    void synced.finally(() => setLoginEnvId((id) => id === updated.id ? null : id))
   }
 
   const detailAccount =
@@ -2886,7 +2889,7 @@ export function GeminiEnvironments({
             ) : null}
             {environment &&
             environment.auth_method !== 'api_key' &&
-            environment.auth_state !== 'authorized' ? (
+            (loginEnvId === environment.id || environment.auth_state !== 'authorized') ? (
               <div className='space-y-2 border-t pt-3'>
                 {loginEnvId === environment.id ? (
                   <GeminiLogin

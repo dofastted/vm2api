@@ -247,6 +247,23 @@ pub fn sla_ok_error_sql_list() -> String {
     sql_list(&sla_ok_error_codes())
 }
 
+/// `final_state` values on HTTP 2xx rows that denote a successful completion.
+/// Includes historical local 200 short-circuits that wrote `via` into `final_state`.
+pub const OK_FINAL_STATES: [&str; 4] = [
+    "verified",
+    "health-cache",
+    "warmup-intercept",
+    "desktop-connection-probe",
+];
+
+pub fn is_ok_final_state(final_state: &str) -> bool {
+    OK_FINAL_STATES.contains(&final_state)
+}
+
+pub fn ok_final_state_sql_list() -> String {
+    sql_list(&OK_FINAL_STATES)
+}
+
 pub const DEFAULT_MUTED_ERROR_CLASSES: [&str; 1] = ["auth"];
 
 /// `normalizeMutedErrorClasses` / `resolveMutedErrorClasses` (`None` = field missing → default mute).
@@ -775,4 +792,20 @@ pub fn collect_errors(rows: &[Value], slot_map: &HashMap<String, String>) -> Val
     let total: u64 = classes.iter().map(count).sum();
     classes.sort_by_key(|v| std::cmp::Reverse(count(v)));
     json!({ "total": total, "by_class": classes, "by_code": code_list, "recent": recent })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ok_final_state_includes_verified_and_legacy_short_circuits() {
+        for s in OK_FINAL_STATES {
+            assert!(is_ok_final_state(s), "{s} should be an ok final_state");
+            assert!(ok_final_state_sql_list().contains(&format!("'{s}'")));
+        }
+        for bad in ["rejected", "incomplete", "exhausted", "error", ""] {
+            assert!(!is_ok_final_state(bad), "{bad} must not be ok final_state");
+        }
+    }
 }

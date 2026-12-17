@@ -61,6 +61,11 @@ fn direct_worker_answered(v: &Value) -> bool {
             .is_some_and(|x| vm2_schedcfg::js::truthy(Some(x)))
 }
 
+fn probe_missed(value: &Value) -> bool {
+    value.get("ok") != Some(&Value::Bool(true))
+        && value.get("status").and_then(Value::as_f64) == Some(0.0)
+}
+
 impl WorkerHealthCache {
     /// `healthCache.get(id)`.
     pub fn get(&self, id: &str) -> Option<CachedHealth> {
@@ -152,9 +157,7 @@ impl WorkerHealthCache {
         timeout_ms: u64,
         ttl_ms: f64,
     ) -> Option<Value> {
-        if value.get("ok") == Some(&Value::Bool(true))
-            || value.get("status").and_then(Value::as_f64) != Some(0.0)
-        {
+        if !probe_missed(value) {
             self.misses.lock().remove(id);
             return None;
         }
@@ -287,18 +290,44 @@ pub fn build_pool_health(
         data_path: Arc::new(move |vm: &Value| data_path_of(&cluster2, vm)),
         routing,
         now: Arc::new(vm2_jscompat::time::now_millis),
-        on_answer: Arc::new(move |u: Value| {
-            if let Ok(upd) = serde_json::from_value::<NodeTelemetryUpdate>(u) {
-                let _ = engine.update_telemetry_from(
-                    TelemetrySource::ControlPlane,
-                    TelemetryBatchRequest {
-                        source: TelemetrySource::ControlPlane,
-                        nodes: vec![upd],
-                    },
-                );
-            }
-        }),
+        on_answer: Arc::new(move |u| apply_probe_answer(&engine, u)),
     })
+}
+
+fn apply_probe_answer(engine: &SchedulerEngine, update: Value) {
+    let mut health = match serde_json::from_value::<NodeTelemetryUpdate>(update) {
+        Ok(health) => health,
+        Err(error) => {
+            tracing::warn!(%error, "invalid kernel health telemetry");
+            return;
+        }
+    };
+    let send = |source, node| {
+        engine.update_telemetry(TelemetryBatchRequest {
+            source,
+            nodes: vec![node],
+        });
+    };
+    // Only the measured capacity belongs to the data plane. Install a zero before
+    // clearing busy, and install health failures before releasing a capacity gate:
+    // either update can synchronously hand a queued request to this node.
+    let Some(slots) = health.kernel_ready_slots.take() else {
+        send(TelemetrySource::ControlPlane, health);
+        return;
+    };
+    let capacity = NodeTelemetryUpdate {
+        node_key: health.node_key.clone(),
+        kernel_ready_slots: Some(slots),
+        kernel_ready_slots_ttl_ms: health.kernel_ready_slots_ttl_ms.take(),
+        ..Default::default()
+    };
+    if slots == Some(0) {
+        send(TelemetrySource::DataPlane, capacity);
+        send(TelemetrySource::ControlPlane, health);
+    } else {
+        send(TelemetrySource::ControlPlane, health);
+        send(TelemetrySource::DataPlane, capacity);
+    }
 }
 
 impl PoolHealth {
@@ -313,6 +342,27 @@ impl PoolHealth {
             _ => 5_000.0,
         }
     }
+}
+
+/// Build the telemetry update for one kernel health answer (`refresh` → `on_answer`).
+fn health_probe_update(key: &str, dp: DataPath, kept: &Value) -> Value {
+    let unanswered = (dp == DataPath::Direct && !direct_worker_answered(kept))
+        || (dp == DataPath::Ssh
+            && kept.get("status").and_then(Value::as_f64) == Some(0.0)
+            && kept.get("ok") != Some(&Value::Bool(true)));
+    if unanswered {
+        return serde_json::json!({ "node_key": key, "schedulable": false, "unschedulable_reason": "worker_unhealthy" });
+    }
+    let ok =
+        kept.get("ok") == Some(&Value::Bool(true)) || vm2_schedcfg::gate::kernel_busy(Some(kept));
+    serde_json::json!({
+        "node_key": key,
+        "schedulable": ok,
+        "unschedulable_reason": if ok { Value::Null } else { Value::from("worker_unhealthy") },
+        "kernel_busy": vm2_schedcfg::gate::kernel_admission_busy(Some(kept)),
+        "kernel_ready_slots": vm2_schedcfg::gate::extract_kernel_ready_slots(Some(kept)),
+        "runtime_max_concurrency": vm2_schedcfg::gate::extract_kernel_max_concurrency(Some(kept)),
+    })
 }
 
 impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
@@ -348,27 +398,22 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
                 return;
             }
             let now = (self.now)();
+            // A timeout can replay the last good answer via hold_through_miss.
+            // It provides no new sample, even when the retained answer says zero.
+            let missed = probe_missed(&value);
             let kept = self
                 .cache
                 .record(&id, dp, value, started, now, timeout, ttl);
             let key = format!("claude_vm:{id}");
-            let unanswered = (dp == DataPath::Direct && !direct_worker_answered(&kept))
-                || (dp == DataPath::Ssh
-                    && kept.get("status").and_then(Value::as_f64) == Some(0.0)
-                    && kept.get("ok") != Some(&Value::Bool(true)));
-            let update = if unanswered {
-                serde_json::json!({ "node_key": key, "schedulable": false, "unschedulable_reason": "worker_unhealthy" })
-            } else {
-                let busy = vm2_schedcfg::gate::kernel_busy(Some(&kept));
-                let ok = kept.get("ok") == Some(&Value::Bool(true)) || busy;
-                serde_json::json!({
-                    "node_key": key,
-                    "schedulable": ok,
-                    "unschedulable_reason": if ok { Value::Null } else { Value::from("worker_unhealthy") },
-                    "kernel_busy": busy,
-                    "runtime_max_concurrency": vm2_schedcfg::gate::extract_kernel_max_concurrency(Some(&kept)),
-                })
-            };
+            let mut update = health_probe_update(&key, dp, &kept);
+            if missed {
+                if let Some(fields) = update.as_object_mut() {
+                    fields.remove("kernel_ready_slots");
+                }
+            } else if update["kernel_ready_slots"].is_number() {
+                update["kernel_ready_slots_ttl_ms"] =
+                    Value::from(vm2_schedcfg::gate::worker_health_window_ms(ttl) as u64);
+            }
             (self.on_answer)(update);
         })
     }
@@ -582,5 +627,99 @@ impl LiveSources {
             per_slot,
             external,
         }
+    }
+}
+
+#[cfg(test)]
+mod health_probe_update_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn pure_capacity_exhaustion_is_not_kernel_busy_but_is_reported_as_ready_slots() {
+        // Full kernel: healthy, not recovering, cli process alive, zero free slots.
+        let kept = json!({
+            "ok": true, "healthy": true, "ready": true, "ready_slots": 0, "cli_pid": 1234
+        });
+        let u = health_probe_update("claude_vm:vm1", DataPath::Direct, &kept);
+        assert_eq!(
+            u["kernel_busy"],
+            json!(false),
+            "pure capacity must not flip busy"
+        );
+        assert_eq!(u["kernel_ready_slots"], json!(0));
+        assert_eq!(u["schedulable"], json!(true));
+
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        engine.set_dataplane_owned_node_types(&[scheduler_proto::NodeType::ClaudeVm]);
+        engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: "ep1".into(),
+            config_snapshot: serde_json::from_value(json!({
+                "config_version": 1,
+                "nodes": [{"node_key": "claude_vm:vm1", "node_type": "claude_vm",
+                           "node_id": "vm1", "provider": "anthropic"}]
+            }))
+            .unwrap(),
+            ..Default::default()
+        });
+        apply_probe_answer(&engine, u);
+        let live = engine.live_snapshot();
+        assert_eq!(live.nodes[0].kernel_ready_slots, Some(0));
+        assert!(!live.nodes[0].kernel_busy);
+        assert!(live.nodes[0].schedulable);
+    }
+
+    #[test]
+    fn recovering_stays_kernel_busy() {
+        let kept = json!({
+            "ok": true, "healthy": true, "ready": true, "ready_slots": 0, "recovering": true, "cli_pid": 1234
+        });
+        let u = health_probe_update("claude_vm:vm1", DataPath::Direct, &kept);
+        assert_eq!(
+            u["kernel_busy"],
+            json!(true),
+            "recovery keeps the busy guard"
+        );
+    }
+
+    #[test]
+    fn unhealthy_is_left_to_schedulable_not_busy() {
+        // `health::busy` returns false for `healthy: false` (its early exit), so the
+        // worker is NOT reported busy; with `ok: true` it stays schedulable here and
+        // the unhealthy signal travels through other paths (probe/watchdog), matching
+        // the pre-PR behavior we did not change.
+        let kept = json!({
+            "ok": true, "healthy": false, "ready": true, "ready_slots": 0, "cli_pid": 1234
+        });
+        let u = health_probe_update("claude_vm:vm1", DataPath::Direct, &kept);
+        assert_eq!(
+            u["kernel_busy"],
+            json!(false),
+            "unhealthy is not the busy guard"
+        );
+        assert_eq!(u["schedulable"], json!(true), "ok=true stays schedulable");
+    }
+
+    #[test]
+    fn free_kernel_reports_ready_slots_and_no_busy() {
+        let kept = json!({
+            "ok": true, "healthy": true, "ready": true, "ready_slots": 12, "cli_pid": 1234
+        });
+        let u = health_probe_update("claude_vm:vm1", DataPath::Direct, &kept);
+        assert_eq!(u["kernel_busy"], json!(false));
+        assert_eq!(u["kernel_ready_slots"], json!(12));
+        assert_eq!(u["schedulable"], json!(true));
+    }
+
+    #[test]
+    fn direct_unanswered_marks_worker_unhealthy_without_capacity_fields() {
+        let kept = json!({ "status": 500 });
+        let u = health_probe_update("claude_vm:vm1", DataPath::Direct, &kept);
+        assert_eq!(u["schedulable"], json!(false));
+        assert_eq!(u["unschedulable_reason"], json!("worker_unhealthy"));
+        assert!(
+            u.get("kernel_ready_slots").is_none(),
+            "unanswered carries no capacity fact"
+        );
     }
 }

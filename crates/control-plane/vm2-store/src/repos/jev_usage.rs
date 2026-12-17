@@ -16,6 +16,7 @@ use crate::jscompat_local::iso_from_ms;
 use crate::time::shanghai_usage_day;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use tokio_postgres::Row;
@@ -137,6 +138,30 @@ pub struct JevPage {
     pub next_cursor: Option<JevCursor>,
 }
 
+/// Per-key aggregated totals over retained `jev_usage_events` rows (`PG_CONFIGURED_KEYS_TOTALS_SQL`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JevKeyTotals {
+    pub requests: i64,
+    pub successful: i64,
+    pub estimated_cost_nano_usd: i64,
+    pub unknown_cost_requests: i64,
+}
+
+/// Most recent `jev_usage_events` row for one configured key (`PG_CONFIGURED_KEYS_LATEST_SQL`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JevKeyLatest {
+    pub created_at: String,
+    pub http_status: Option<i32>,
+    pub outcome: String,
+}
+
+/// Aggregated per-key totals + latest attempt keyed by `key_fingerprint`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JevKeyUsageStats {
+    pub totals: HashMap<String, JevKeyTotals>,
+    pub latest: HashMap<String, JevKeyLatest>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct JevListQuery {
     pub limit: Option<i64>,
@@ -174,6 +199,21 @@ const PHASES_SQL: &str = "SELECT phase,
   COALESCE(SUM(estimated_cost_nano_usd), 0)::bigint AS estimated_cost_nano_usd,
   COUNT(*) FILTER (WHERE estimated_cost_nano_usd IS NULL)::bigint AS unknown_cost_requests
 FROM jev_usage_events GROUP BY phase";
+
+const CONFIGURED_KEYS_TOTALS_SQL: &str = "SELECT key_fingerprint,
+  COUNT(*)::bigint AS requests,
+  COUNT(*) FILTER (WHERE outcome = 'success')::bigint AS successful,
+  COALESCE(SUM(estimated_cost_nano_usd), 0)::bigint AS estimated_cost_nano_usd,
+  COUNT(*) FILTER (WHERE estimated_cost_nano_usd IS NULL)::bigint AS unknown_cost_requests
+FROM jev_usage_events
+WHERE key_fingerprint = ANY($1::text[])
+GROUP BY key_fingerprint";
+
+const CONFIGURED_KEYS_LATEST_SQL: &str = "SELECT DISTINCT ON (key_fingerprint)
+  key_fingerprint, created_at, http_status, outcome
+FROM jev_usage_events
+WHERE key_fingerprint = ANY($1::text[])
+ORDER BY key_fingerprint, created_at DESC, id DESC";
 
 fn cursor_ts_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -397,5 +437,44 @@ impl JevUsageRepo {
             has_more: more,
             next_cursor,
         })
+    }
+
+    /// Per-key totals + latest attempt for the configured key fingerprints (`configuredKeysAsync`).
+    pub async fn key_usage_stats(&self, fingerprints: &[String]) -> Result<JevKeyUsageStats> {
+        if fingerprints.is_empty() {
+            return Ok(JevKeyUsageStats::default());
+        }
+        let c = self.store.db().hot().await?;
+        let totals_rows = c
+            .query(CONFIGURED_KEYS_TOTALS_SQL, &[&fingerprints])
+            .await?;
+        let latest_rows = c
+            .query(CONFIGURED_KEYS_LATEST_SQL, &[&fingerprints])
+            .await?;
+        let mut out = JevKeyUsageStats::default();
+        for r in &totals_rows {
+            let fp: String = r.get("key_fingerprint");
+            out.totals.insert(
+                fp,
+                JevKeyTotals {
+                    requests: r.get("requests"),
+                    successful: r.get("successful"),
+                    estimated_cost_nano_usd: r.get("estimated_cost_nano_usd"),
+                    unknown_cost_requests: r.get("unknown_cost_requests"),
+                },
+            );
+        }
+        for r in &latest_rows {
+            let fp: String = r.get("key_fingerprint");
+            out.latest.insert(
+                fp,
+                JevKeyLatest {
+                    created_at: r.get("created_at"),
+                    http_status: r.get("http_status"),
+                    outcome: r.get("outcome"),
+                },
+            );
+        }
+        Ok(out)
     }
 }

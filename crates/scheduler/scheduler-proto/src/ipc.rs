@@ -135,6 +135,13 @@ pub struct NodeTelemetryUpdate {
         with = "crate::serde_patch::double_option"
     )]
     pub quota_reset_7d_at_ms: Option<Option<u64>>,
+    /// True when the quota fields of this update come from the official `/usage` probe
+    /// (an admission fact), not from a passive response-header observation. The node
+    /// state keeps such readings out of the passive `quota_samples` cache: a probe
+    /// sample merged back into `unified.headers` would look newer than the probe itself
+    /// and suppress every later probe for that window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_official_probe: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to
@@ -158,11 +165,24 @@ pub struct NodeTelemetryUpdate {
         with = "crate::serde_patch::double_option"
     )]
     pub runtime_max_concurrency: Option<Option<u32>>,
-    /// True when the slot kernel reports transient out-of-band saturation or
-    /// CLI recovery (`ready_slots == 0` / `recovering`), blocking new dispatches
-    /// without flipping `schedulable` or evicting sticky pins.
+    /// Kernel-wide busy or CLI recovery blocks dispatch including sticky turns.
+    /// Pure process-slot exhaustion travels separately in `kernel_ready_slots`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_busy: Option<bool>,
+    /// Free process slots of the wrap kernel (`ready_slots` from `/internal/health`),
+    /// when it reports a number. `Some(Some(0))` means every resident `cli-node`
+    /// process slot is taken, so a NEW session would be refused by the kernel itself;
+    /// `Some(None)` explicitly withdraws a previous numeric report (kernel switched or
+    /// downgraded); a missing field is an incremental update that keeps the old value.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub kernel_ready_slots: Option<Option<u32>>,
+    /// Lifetime of this numeric sample only. Omitted by older senders (30 s health window).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_ready_slots_ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_capabilities: Option<BTreeMap<String, bool>>,
     #[serde(
@@ -844,11 +864,19 @@ pub struct LiveNodeSnapshot {
     pub effective_max_concurrency: u32,
     #[serde(default)]
     pub kernel_busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_ready_slots: Option<u32>,
     pub active_sessions: u32,
     pub max_sessions: u32,
     pub active_primary_sessions: u32,
     pub max_primary_sessions: u32,
     pub sessions: Vec<LiveSessionEntry>,
+    /// Requests currently waiting on THIS node's sticky session gate (a session pinned to
+    /// this node is in-flight and later turns of the same session queue behind it).
+    /// This is the node's own queue, unlike the pool-level `queue_depth` which the panel
+    /// used to project onto every member.
+    #[serde(default)]
+    pub session_queue_depth: u32,
     pub weight_tier: u16,
     pub sub_weight: u16,
     pub quota_util_5h_pct: f32,

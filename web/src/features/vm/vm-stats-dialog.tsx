@@ -598,7 +598,7 @@ function QuotaWindows({
     '5h': billing?.window_5h,
     '7d': billing?.window_7d,
   }
-  const current: WindowCell[] = vmWindows(vm).map((w) => {
+  const current: WindowCell[] = vmWindows(vm, now).map((w) => {
     const period = live[w.key]
     const clock = hasToken ? fmtResetClock(w.reset) : null
     const left = hasToken ? resetCountdown(w.reset, now) : null
@@ -720,8 +720,17 @@ function QuotaWindows({
   )
 }
 
-function StatsBody({ vm, accounts }: { vm: Vm; accounts?: UsageAccountRow[] }) {
-  const detail = useQuery(vmStatsDetailQueryOptions(vm.id, Boolean(vm.gemini)))
+function StatsBody({
+  vm: slot,
+  accounts,
+}: {
+  vm: Vm
+  accounts?: UsageAccountRow[]
+}) {
+  const detail = useQuery(
+    vmStatsDetailQueryOptions(slot.id, Boolean(slot.gemini))
+  )
+  const vm = slot.gemini ? slot : (detail.data?.vm ?? slot)
   const billing = detail.data?.billing
   const usage = billing?.usage_stats ?? null
   const view = summarizeUsageStats(usage)

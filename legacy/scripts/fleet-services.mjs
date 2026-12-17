@@ -218,7 +218,34 @@ try {
   if (unsupported.length) {
     console.warn(`[fleet-services] telemetry unsupported skipped: ${unsupported.map((item) => item.id).join(', ')}`)
   }
-  const realFailures = (report.items || []).filter((item) => !item.ok && item.code !== 'telemetry_unsupported')
+  // Telemetry policy confirmation is a post-upgrade nicety, not the upgrade itself:
+  // a CRAG that refuses or never acknowledges the launch policy (e.g. field-shape
+  // mismatch in `expected only a boolean enabled field`) leaves the slot runnable.
+  // Downgrade those confirmation-shaped codes to a warning so an already-verified
+  // image upgrade is not reported as failed (#4404). Slot-level breakage
+  // (`telemetry_sync_failed`, `invalid_vm`, node errors, ...) still fails the run.
+  const TELEMETRY_CONFIRMATION_CODES = new Set([
+    'telemetry_observation_unavailable',
+    'crag_telemetry_apply_unavailable',
+    'telemetry_preset_publish_failed',
+    'telemetry_publish_failed',
+    'telemetry_publication_superseded',
+    'telemetry_config_failed',
+    'telemetry_not_ready',
+    'telemetry_audit_unavailable',
+    'telemetry_update_failed',
+  ])
+  const unconfirmed = (report.items || []).filter(
+    (item) => !item.ok && TELEMETRY_CONFIRMATION_CODES.has(item.code),
+  )
+  if (unconfirmed.length) {
+    console.warn(
+      `[fleet-services] telemetry policy not confirmed on ${unconfirmed.map((item) => item.id).join(', ')}; inspect the per-slot report and re-run the panel telemetry sync`,
+    )
+  }
+  const realFailures = (report.items || []).filter(
+    (item) => !item.ok && item.code !== 'telemetry_unsupported' && !TELEMETRY_CONFIRMATION_CODES.has(item.code),
+  )
   if (!kernels.ok || realFailures.length > 0) process.exit(1)
 } catch (error) {
   console.error(`[fleet-services] ${error?.message || error}`)

@@ -190,6 +190,7 @@ import {
 import { repairAnthropicRequest } from '../pool/upstream-error-policy.mjs'
 import { profileForPreset } from '../identity/official-profiles.mjs'
 import { loadVmIdentity, OFFICIAL_CLI_VERSION } from '../identity/vm-identity.mjs'
+import { captureCcIdentity } from '../identity/cc-response.mjs'
 import {
   applyCrsIdentityReplace,
   subagentRootSession,
@@ -1621,6 +1622,7 @@ export function createHandleProtocol(deps) {
         }).body,
       )
     }
+    const ccIdentity = protocol === 'anthropic.messages' ? captureCcIdentity(inbound, req.headers) : null
     const gemPathMeta =
       protocol === 'google.gemini' ? parseGeminiGeneratePath(String(pathName || '').split('?')[0]) : null
     const effectiveRouteModel = routeMeta?.routeModel || gemPathMeta?.model || null
@@ -5355,6 +5357,7 @@ export function createHandleProtocol(deps) {
             })
           keepalive.arm()
           const skipResponseHeaders = createResponseHeadersSseFilter()
+          const ccFrame = ccIdentity ? { dataBuf: '' } : null
           const personaSseMasker = personaResponseMask ? createPersonaResponseSseMasker(personaResponseMask) : null
           let terminalSseEmitted = false
           const isTerminalSseDataLine = (rawLine) => {
@@ -5376,7 +5379,9 @@ export function createHandleProtocol(deps) {
               streamTracker?.observe(line)
               if (streamTracker?.isFinished()) terminalSseEmitted = true
               if (!res.headersSent) writeSSEHeaders(res, sseUpstreamHeaders)
-              const outbound = anthropicSseErrorRemapper ? anthropicSseErrorRemapper.remapLine(line) : line
+              const mapped = anthropicSseErrorRemapper ? anthropicSseErrorRemapper.remapLine(line) : line
+              const outbound = ccIdentity.line(mapped, ccFrame)
+              if (outbound === null) return
               res.write(String(outbound).endsWith('\n') ? String(outbound) : String(outbound) + '\n')
               publicStream?.observe(outbound)
               return
@@ -5504,6 +5509,7 @@ export function createHandleProtocol(deps) {
               onOutboundHeaders: noteOutboundHeaders,
               onCommit: (upstreamHeaders) => {
                 if (upstreamHeaders && typeof upstreamHeaders === 'object') sseUpstreamHeaders = upstreamHeaders
+                ccIdentity?.responseHeaders(res, sseUpstreamHeaders)
                 if (protocol === 'anthropic.messages' && !res.headersSent) writeSSEHeaders(res, sseUpstreamHeaders)
                 onCommit()
               },
@@ -5717,6 +5723,13 @@ export function createHandleProtocol(deps) {
       })
     }
 
+    const sendPoolError = (mapped) => {
+      if (!ccIdentity) return sendMapped(res, mapped)
+      ccIdentity.responseHeaders(res, result?.headers)
+      const body = ccIdentity.message(mapped.body)
+      return sendMapped(res, { ...mapped, body: { ...body, error: ccIdentity.message(body.error) } })
+    }
+
     if (clientStream) {
       if (isClientCancelledResult(result)) return finishClientCancel(res, result, logBag)
       if (!res.headersSent) {
@@ -5725,7 +5738,7 @@ export function createHandleProtocol(deps) {
           panelDiagnostics,
         })
         if (!isClientCancelledResult(result) && mapped.body?.error?.code !== 'client_cancelled') stats.errors++
-        return sendMapped(res, mapped)
+        return sendPoolError(mapped)
       }
       if (logBag.risk_upstream_reason && protocol !== 'anthropic.messages') {
         const mapped = mapProtocolClientError(result, logBag, 'upstream_error', { panelDiagnostics })
@@ -5835,7 +5848,7 @@ export function createHandleProtocol(deps) {
         panelDiagnostics,
       })
       if (mapped.body?.error?.code !== 'client_cancelled') stats.errors++
-      return sendMapped(res, mapped)
+      return sendPoolError(mapped)
     }
 
     let output
@@ -5861,7 +5874,8 @@ export function createHandleProtocol(deps) {
       output = fromClaudeToResponses(clientBody, inbound.model, result.vmId, converted.mode, converted.responseTools)
     }
     ctx = applyIntercept(cfg.intercept.rules, 'before_client', { ...ctx, body: output })
-    return sendPublicJson(ctx.body, result?.headers)
+    ccIdentity?.responseHeaders(res, result?.headers)
+    return sendPublicJson(ccIdentity ? ccIdentity.message(ctx.body) : ctx.body, result?.headers)
   }
 
   /** POST /v1/alpha/search (Codex web search): same logging, auth and body handling as handleProtocol. */

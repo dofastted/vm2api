@@ -1,5 +1,5 @@
 //! policy-bounded-review.mjs `boundedActiveReview`: the server-selected limited review window
-//! (64,000 UTF-16 units at most) that keeps the current request, the nearest human task, the
+//! (64,000 UTF-16 units by default) that keeps the current request, the nearest human task, the
 //! adopted reference and the required tool evidence whole, then fills the rest with recent
 //! history. Costs are counted in JSON-escaped UTF-16 units like `JSON.stringify(x).length`.
 
@@ -53,12 +53,21 @@ pub fn bounded_active_review(
     required_tool_indices: &[ToolIndex],
     max_chars: Option<f64>,
 ) -> ActiveReview {
-    let source = read_policy_document(value);
     let requested = match max_chars {
         Some(n) if n != 0.0 && !n.is_nan() => n,
         _ => ACTIVE_REVIEW_MAX_CHARS as f64,
     };
-    let limit_f = (ACTIVE_REVIEW_MAX_CHARS as f64).min(256f64.max(requested));
+    let limit = (ACTIVE_REVIEW_MAX_CHARS as f64).min(256f64.max(requested)) as usize;
+    select_active_review(value, required_tool_indices, limit)
+}
+
+/// The caller has validated the configured budget against the selected judge's limits.
+pub(crate) fn select_active_review(
+    value: &[u16],
+    required_tool_indices: &[ToolIndex],
+    limit: usize,
+) -> ActiveReview {
+    let source = read_policy_document(value);
     let Some(mut source) = source else {
         return ActiveReview::denied("source_incomplete");
     };
@@ -89,7 +98,7 @@ pub fn bounded_active_review(
             _ => return ActiveReview::denied("required_evidence_missing"),
         }
     }
-    if (whole.len() as f64) <= limit_f {
+    if whole.len() <= limit {
         return ActiveReview {
             document: whole,
             required_complete: true,
@@ -97,7 +106,6 @@ pub fn bounded_active_review(
             reason: None,
         };
     }
-    let limit = limit_f as usize;
     let prior = list_field(&source, "prior_user_requests");
     let mut sel_instructions: BTreeMap<usize, JsString> = BTreeMap::new();
     let mut sel_prior: BTreeMap<usize, JsString> = BTreeMap::new();

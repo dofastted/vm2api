@@ -2992,6 +2992,7 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                 out.push(FlatStreamEvent::Stop {
                     reason,
                     stop_sequence: None,
+                    safeguard_results: None,
                 });
             }
             self.terminated = true;
@@ -3261,6 +3262,7 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                     out.push(FlatStreamEvent::Stop {
                         reason,
                         stop_sequence: None,
+                        safeguard_results: None,
                     });
                 }
                 self.terminated = true;
@@ -3411,6 +3413,7 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
         out.push(FlatStreamEvent::Stop {
             reason,
             stop_sequence: None,
+            safeguard_results: None,
         });
         Ok(())
     }

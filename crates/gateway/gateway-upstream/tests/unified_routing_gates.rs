@@ -671,9 +671,47 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
         );
         assert_eq!(rows[0].request_id, "req-hp-log-1");
         assert_eq!(rows[0].via.as_deref(), Some("health-cache"));
-        assert_eq!(rows[0].final_state.as_deref(), Some("health-cache"));
+        assert_eq!(rows[0].final_state.as_deref(), Some("verified"));
         assert_eq!(rows[0].status, Some(200));
         assert_eq!(rows[0].attempt_count, Some(0));
+    }
+
+    // `warmup-intercept` short-circuit also keeps `via` distinct while recording `final_state = "verified"`.
+    fleet.set_routing(json!({
+        "health_probe": {
+            "realtime_probe": false,
+            "cache_default": { "enabled": false },
+            "intercept_warmup": true
+        }
+    }));
+    let warmup_out = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-warmup-log-1"),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(
+                br#"{"model":"claude-sonnet-4-6","max_tokens":32,"messages":[{"role":"user","content":[{"type":"text","text":"Warmup"}]}]}"#,
+            ),
+            api_key: managed_all_key(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await;
+    assert!(
+        matches!(warmup_out, Ok(UnifiedExecutionOutcome::Immediate(ref r)) if r.status == StatusCode::OK),
+        "enabled warmup-intercept must answer locally with 200"
+    );
+    {
+        let rows = sink.usage.lock().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].request_id, "req-warmup-log-1");
+        assert_eq!(rows[1].via.as_deref(), Some("warmup-intercept"));
+        assert_eq!(rows[1].final_state.as_deref(), Some("verified"));
+        assert_eq!(rows[1].status, Some(200));
+        assert_eq!(rows[1].attempt_count, Some(0));
     }
 
     // `logging.mode = off` still answers the probe but must not write a usage row.
@@ -691,7 +729,7 @@ async fn health_probe_cache_short_circuit_is_logged_as_health_cache_and_respects
     );
     assert_eq!(
         sink.usage.lock().unwrap().len(),
-        1,
+        2,
         "logging.mode=off must not write a usage row for the short-circuit"
     );
 }

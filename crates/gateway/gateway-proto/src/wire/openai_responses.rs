@@ -2750,6 +2750,19 @@ fn is_response_annotation(value: &Value) -> bool {
     )
 }
 
+/// Native Responses video callbacks and results, shared by the decoder and encoder.
+pub fn is_responses_video_item(item: &Value) -> bool {
+    matches!(
+        item["type"].as_str(),
+        Some(
+            "video_metadata_call"
+                | "video_read_call"
+                | "video_metadata_call_output"
+                | "video_read_call_output"
+        )
+    )
+}
+
 #[derive(Debug)]
 enum ActiveResponsesItem {
     Reasoning {
@@ -3013,6 +3026,7 @@ pub struct OpenAiResponsesStreamEncoder {
     saw_error: bool,
     active_item: Option<ActiveResponsesItem>,
     tool_items: HashMap<u32, ActiveToolCallItem>,
+    video_output_indices: HashMap<u32, usize>,
     ignored_indices: HashSet<u32>,
     next_output_index: usize,
     completed_output: Vec<(usize, Value)>,
@@ -3282,6 +3296,18 @@ impl OpenAiResponsesStreamEncoder {
                 self.completed_output.push((output_index, item_val));
             }
         }
+    }
+
+    fn add_video_item(&mut self, out: &mut BytesMut, item: Value) -> usize {
+        self.ensure_preamble(out);
+        self.close_active_item(out);
+        let output_index = self.next_output_index;
+        self.next_output_index += 1;
+        let mut added = Map::new();
+        added.insert("output_index".to_owned(), Value::from(output_index));
+        added.insert("item".to_owned(), item);
+        self.emit_event(out, "response.output_item.added", added);
+        output_index
     }
 
     fn close_tool_call(&mut self, out: &mut BytesMut, upstream_index: u32) {
@@ -3770,14 +3796,29 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                         });
                         self.close_active_item(out);
                     }
+                    SealedBlob::ResponsesVideoItemAdded { item }
+                        if is_responses_video_item(&item) =>
+                    {
+                        let output_index = self.add_video_item(out, item);
+                        self.video_output_indices.insert(index, output_index);
+                    }
                     SealedBlob::Opaque {
                         proto: VendorProto::OpenAiResponses,
                         payload,
                     } => {
-                        self.ensure_preamble(out);
-                        self.close_active_item(out);
-                        let output_index = self.next_output_index;
-                        self.next_output_index += 1;
+                        let output_index = if is_responses_video_item(&payload) {
+                            // Preserve .added order even if calls finish out of order. JSON
+                            // and terminal-only items have no preceding .added frame.
+                            self.video_output_indices
+                                .remove(&index)
+                                .unwrap_or_else(|| self.add_video_item(out, payload.clone()))
+                        } else {
+                            self.ensure_preamble(out);
+                            self.close_active_item(out);
+                            let output_index = self.next_output_index;
+                            self.next_output_index += 1;
+                            output_index
+                        };
                         let mut done_item = Map::new();
                         done_item.insert(
                             "output_index".to_owned(),
@@ -5281,6 +5322,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -5615,6 +5657,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -5663,6 +5706,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
         let mut enc2 = OpenAiResponsesStreamEncoder::new_sse();
@@ -5714,6 +5758,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -5951,6 +5996,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -6095,6 +6141,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 

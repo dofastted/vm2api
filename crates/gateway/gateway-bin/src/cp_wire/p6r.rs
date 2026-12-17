@@ -17,6 +17,7 @@ use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
+use scheduler_core::node_state::QuotaSample;
 use scheduler_proto::{NodeKey, UnrestRequest};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
@@ -145,6 +146,16 @@ pub struct OauthIngestOpts {
     pub active_calibration: bool,
     pub force_reconcile: bool,
     pub inflight: f64,
+    pub samples: [Option<QuotaSample>; 2],
+}
+
+impl OauthIngestOpts {
+    pub fn with_activity(mut self, engine: &SchedulerEngine, vm_id: &str, account: &str) -> Self {
+        let node = format!("claude_vm:{vm_id}");
+        self.inflight = f64::from(engine.node_inflight(&node));
+        self.samples = engine.node_quota_samples(&node, account);
+        self
+    }
 }
 
 /// What `ingestOAuthUsage` did besides updating the account row.
@@ -182,37 +193,50 @@ impl AccountQuotaBook {
         self.entries.lock().get(id).cloned()
     }
 
-    pub fn load(&self, acc: Map<String, Value>) {
+    /// Install `acc` as the hot row and return what is stored. Callers save full rows they read
+    /// earlier (probe metadata, tier, rebind, limits): any quota window the hot row observed after
+    /// that read (a passive header sample or an official probe landing in between) is carried
+    /// over instead of being reverted (#4016).
+    pub fn load(&self, mut acc: Map<String, Value>) -> Map<String, Value> {
         let Some(id) = acc
             .get("account_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
         else {
-            return;
+            return acc;
         };
         let used = window::parse_timestamp_ms(acc.get("last_used"))
             .or_else(|| window::parse_timestamp_ms(acc.get("last_used_at")));
         let mut map = self.entries.lock();
         if let Some(entry) = map.get(&id) {
             let mut g = entry.lock();
+            carry_newer_windows(&mut acc, &g.acc);
             g.acc = acc;
             if let Some(u) = used {
                 g.last_used_ms = Some(g.last_used_ms.map_or(u, |prev| prev.max(u)));
             }
+            g.acc.clone()
         } else {
             map.insert(
                 id,
                 Arc::new(Mutex::new(AccountEntry {
-                    acc,
+                    acc: acc.clone(),
                     last_used_ms: used,
                 })),
             );
+            acc
         }
     }
 
     pub fn account(&self, id: &str) -> Option<Map<String, Value>> {
         self.slot_lock(id).map(|e| e.lock().acc.clone())
+    }
+
+    /// Every loaded row (a snapshot copy).
+    pub fn accounts(&self) -> Vec<Map<String, Value>> {
+        let entries: Vec<_> = self.entries.lock().values().cloned().collect();
+        entries.iter().map(|e| e.lock().acc.clone()).collect()
     }
 
     pub fn last_used_ms(&self, id: &str) -> Option<f64> {
@@ -264,6 +288,27 @@ impl AccountQuotaBook {
             f.account(saved.clone());
         }
         Some((saved, outcome))
+    }
+
+    /// `ingestHeaders(accountId, headers)` for the Rust Anthropic dataplane (#4016): merge one
+    /// passive `anthropic-ratelimit-unified-*` snapshot into the hot row under its lock and queue
+    /// it on `QuotaFlusher`. Returns the saved row when any window changed; `None` when the
+    /// account is not loaded or every window was older than what is stored.
+    pub fn ingest_passive_headers(
+        &self,
+        ev: &gateway_upstream::AnthropicQuotaPersistEvent,
+        now: f64,
+    ) -> Option<Map<String, Value>> {
+        let entry = self.slot_lock(&ev.account_id)?;
+        let mut g = entry.lock();
+        if !apply_passive_headers(&mut g.acc, ev, now) {
+            return None;
+        }
+        let saved = g.acc.clone();
+        if let Some(f) = &self.flusher {
+            f.account(saved.clone());
+        }
+        Some(saved)
     }
 
     /// `recordLastProbe(accountId, probe)` on a loaded account: a test probe never overwrites a
@@ -359,18 +404,9 @@ fn first_v<'a>(vals: &[Option<&'a Value>]) -> Option<&'a Value> {
     last
 }
 
-fn write_official_win(
-    acc: &mut Map<String, Value>,
-    key: &str,
-    inc: &Value,
-    updated_at: &str,
-    observed_at: Option<&str>,
-) -> bool {
-    let Some(next) = quota_oauth::apply_official_window(inc) else {
-        return false;
-    };
-    let stale = truthy_v(next.get("stale"));
-    window::record_quota_observation(acc, "official", key, if stale { None } else { observed_at });
+fn write_official_win(acc: &mut Map<String, Value>, key: &str, mut next: Value, updated_at: &str) {
+    next["sampled_at"] = json!(updated_at);
+    window::record_quota_observation(acc, "official", key, Some(updated_at));
     let u = window::unified_mut(acc);
     if !truthy_v(u.get("official")) {
         u.insert("official".into(), json!({}));
@@ -380,6 +416,332 @@ fn write_official_win(
         o.insert("updated_at".into(), json!(updated_at));
     }
     u.insert(key.into(), next);
+}
+
+fn header_time(u: &Value, key: &str) -> Option<f64> {
+    window::parse_timestamp_ms(u["headers"][key].get("sampled_at"))
+        .or_else(|| window::parse_timestamp_ms(u["quota_observed_at"]["headers"].get(key)))
+}
+
+fn store_header(acc: &mut Map<String, Value>, key: &str, mut reading: Value, at: &str) {
+    reading["sampled_at"] = json!(at);
+    window::record_quota_observation(acc, "headers", key, Some(at));
+    let headers = window::obj_mut(window::unified_mut(acc), "headers");
+    headers.insert(key.into(), reading);
+    if window::parse_timestamp_ms(headers.get("sampled_at"))
+        < window::parse_timestamp_ms(Some(&json!(at)))
+    {
+        headers.insert("sampled_at".into(), json!(at));
+    }
+}
+
+pub(super) fn merge_passive_windows(
+    acc: &mut Map<String, Value>,
+    samples: [Option<QuotaSample>; 2],
+    now: f64,
+) {
+    for (key, sample) in ["5h", "7d"].into_iter().zip(samples) {
+        let Some(sample) = sample else { continue };
+        let at = sample.sampled_ms as f64;
+        if sample.reset_ms.is_some_and(|ms| ms as f64 <= now)
+            || at + window::history_window_ms(key) <= now
+            || !quota_oauth::check_reset_window_write(acc, key, None, Some(at), None, false).allowed
+        {
+            continue;
+        }
+        window::preserve_quota_observation_times(acc);
+        let u = &acc["unified"];
+        if header_time(u, key).is_some_and(|t| t >= at) {
+            continue;
+        }
+        let previous = &u["headers"][key];
+        let reset = sample
+            .reset_ms
+            .map(|ms| json!(window::iso(ms as f64)))
+            .or_else(|| {
+                previous
+                    .get("reset")
+                    .filter(|r| window::parse_reset_ms(Some(r)) > now)
+                    .cloned()
+            });
+        let reading = json!({
+            "utilization": f64::from(sample.used_pct) / 100.0,
+            "reset": reset, "status": if sample.used_pct >= 100.0 { "rejected" } else { "allowed" },
+        });
+        store_header(acc, key, reading, &window::iso(at));
+    }
+}
+
+/// `statusFromUtil(u)` (account-quota.mjs:3674): the status of a window whose header carried a
+/// utilization but no status.
+fn status_from_util(raw: f64) -> &'static str {
+    let ratio = if raw > 1.5 { raw / 100.0 } else { raw };
+    if ratio >= 1.0 {
+        "rate_limited"
+    } else if ratio >= 0.85 {
+        "warning"
+    } else {
+        "active"
+    }
+}
+
+fn is_rejected_text(s: &str) -> bool {
+    s.eq_ignore_ascii_case("rejected") || s.eq_ignore_ascii_case("rate_limited")
+}
+
+fn is_rejected_status(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str).is_some_and(is_rejected_text)
+}
+
+/// When each source last observed `key`: `(headers, official)`. `7d_oi` has no slot of its own
+/// under `headers`; the official probe and Node also keep that window at `unified["7d_oi"]`,
+/// which the panel reads first, so its stamp counts as a header observation.
+fn window_observed_ms(u: &Value, key: &str) -> (Option<f64>, Option<f64>) {
+    let headers = [
+        window::parse_timestamp_ms(u["headers"][key].get("sampled_at")),
+        window::parse_timestamp_ms(u["quota_observed_at"]["headers"].get(key)),
+        (key == "7d_oi")
+            .then(|| window::parse_timestamp_ms(u[key].get("sampled_at")))
+            .flatten(),
+    ];
+    let official = [
+        window::parse_timestamp_ms(u["official"][key].get("sampled_at")),
+        window::parse_timestamp_ms(u["quota_observed_at"]["official"].get(key)),
+    ];
+    let newest = |v: &[Option<f64>]| v.iter().flatten().copied().reduce(f64::max);
+    (newest(&headers), newest(&official))
+}
+
+/// A passive sample stamped `at` may replace the stored `key` window: it is newer than the
+/// stored official reading, and not older than the stored passive one. Equal passive stamps are
+/// allowed because the scheduler's lossy `QuotaSample` of the same response (`merge_passive_windows`)
+/// carries the same millisecond; the precise header snapshot must win over it.
+fn passive_sample_is_newer(u: &Value, key: &str, at: f64) -> bool {
+    let (headers, official) = window_observed_ms(u, key);
+    headers.is_none_or(|t| at >= t) && official.is_none_or(|t| at > t)
+}
+
+/// `load`'s merge: copy every quota window `hot` observed strictly after `incoming` did.
+fn carry_newer_windows(incoming: &mut Map<String, Value>, hot: &Map<String, Value>) {
+    let Some(Value::Object(hot_u)) = hot.get("unified") else {
+        return;
+    };
+    let hot_v = Value::Object(hot_u.clone());
+    let stamp = |v: &Value| window::parse_timestamp_ms(v.get("sampled_at"));
+    let newer = |h: Option<f64>, i: Option<f64>| h.is_some_and(|h| i.is_none_or(|i| h > i));
+    let mut carried_headers = false;
+    for key in ["5h", "7d", "7d_oi"] {
+        let in_v = incoming.get("unified").cloned().unwrap_or(Value::Null);
+        let (hot_h, hot_o) = window_observed_ms(&hot_v, key);
+        let (in_h, in_o) = window_observed_ms(&in_v, key);
+        // An operator clear drops the sample stamp on purpose; it must win.
+        let cleared = in_v["headers"][key]["stale_reason"] == "operator_clear";
+        if !cleared && newer(hot_h, in_h) {
+            let u = window::unified_mut(incoming);
+            if let Some(w) = hot_u.get("headers").and_then(|h| h.get(key)) {
+                window::obj_mut(u, "headers").insert(key.into(), w.clone());
+            }
+            if let Some(t) = hot_v["quota_observed_at"]["headers"].get(key) {
+                let times = window::obj_mut(u, "quota_observed_at");
+                window::obj_mut(times, "headers").insert(key.into(), t.clone());
+            }
+            carried_headers = true;
+        }
+        if newer(hot_o, in_o) {
+            let u = window::unified_mut(incoming);
+            if let Some(w) = hot_u.get("official").and_then(|o| o.get(key)) {
+                window::obj_mut(u, "official").insert(key.into(), w.clone());
+            }
+            if let Some(t) = hot_v["quota_observed_at"]["official"].get(key) {
+                let times = window::obj_mut(u, "quota_observed_at");
+                window::obj_mut(times, "official").insert(key.into(), t.clone());
+            }
+            if key != "7d_oi" {
+                if let Some(w) = hot_u.get(key) {
+                    u.insert(key.into(), w.clone());
+                }
+            }
+        }
+        if key == "7d_oi"
+            && let Some(w) = hot_u.get(key)
+            && newer(stamp(w), stamp(&in_v[key]))
+        {
+            window::unified_mut(incoming).insert(key.into(), w.clone());
+        }
+    }
+    if carried_headers {
+        let headers = window::obj_mut(window::unified_mut(incoming), "headers");
+        let hot_h = &hot_v["headers"];
+        if newer(stamp(hot_h), stamp(&Value::Object(headers.clone()))) {
+            headers.insert("sampled_at".into(), hot_h["sampled_at"].clone());
+        }
+        let exhausted = |v: Option<&Value>| window::parse_timestamp_ms(v);
+        if newer(
+            exhausted(hot_h.get("exhausted_at")),
+            exhausted(headers.get("exhausted_at")),
+        ) {
+            headers.insert("exhausted_at".into(), hot_h["exhausted_at"].clone());
+        }
+        let rejected = ["5h", "7d"]
+            .iter()
+            .any(|k| is_rejected_status(headers.get(*k).and_then(|w| w.get("status"))));
+        if !rejected && headers.get("exhausted_at").is_some_and(|v| !v.is_null()) {
+            headers.insert("exhausted_at".into(), Value::Null);
+        }
+    }
+}
+
+/// The stored reset as ISO when it parses, else the header text verbatim.
+fn reset_value(raw: Option<&str>) -> Option<Value> {
+    let raw = raw?;
+    let ms = window::parse_reset_ms(Some(&json!(raw)));
+    Some(if ms.is_finite() {
+        json!(window::iso(ms))
+    } else {
+        json!(raw)
+    })
+}
+
+/// `ingestHeaders(accountId, headers)` (account-quota.mjs:1093) for one passive Rust dataplane
+/// snapshot (#4016) → whether the row changed.
+///
+/// Each window (5h / 7d / 7d_oi) is written independently and only when the snapshot is newer
+/// than every observation the row already holds for that window, from passive headers or the
+/// official `/usage` probe. A late or out-of-order delivery is therefore a no-op instead of
+/// overwriting a fresher reading; the probe keeps its own `newer_headers` guard
+/// (`apply_oauth_usage`) for the opposite order. A response whose request started before a
+/// confirmed reset boundary is denied by `checkResetWindowWrite`. Only the passive slots are
+/// written (`unified.headers.*`, `unified["7d_oi"]`): `unified.official`, the request counters
+/// and the scheduler gate stay untouched.
+pub(crate) fn apply_passive_headers(
+    acc: &mut Map<String, Value>,
+    ev: &gateway_upstream::AnthropicQuotaPersistEvent,
+    now: f64,
+) -> bool {
+    let at_ms = ev.sampled_at_ms as f64;
+    let at = window::iso(at_ms);
+    let started = Some(ev.request_started_at_ms as f64).filter(|s| *s > 0.0);
+    window::preserve_quota_observation_times(acc);
+    // Claim / overage carry no stamp of their own: they follow the newest passive sample only.
+    let newest_sample = window::parse_timestamp_ms(acc["unified"]["headers"].get("sampled_at"));
+    let latest = newest_sample.is_none_or(|t| at_ms >= t);
+    let mut wrote = Vec::new();
+    let mut any_allowed = false;
+    for key in ["5h", "7d", "7d_oi"] {
+        let check = quota_oauth::check_reset_window_write(acc, key, None, started, None, false);
+        any_allowed |= check.allowed;
+        let Some(inc) = ev.window(key) else { continue };
+        if !check.allowed
+            || !passive_sample_is_newer(&acc["unified"], key, at_ms)
+            || (key == "7d_oi" && inc.utilization.is_none() && inc.status.is_none())
+        {
+            continue;
+        }
+        let reconcile = check.pending_reset
+            && (inc.utilization.is_some() || inc.status.as_deref().is_some_and(is_rejected_text));
+        let u = &acc["unified"];
+        let stored = if key == "7d_oi" {
+            &u[key]
+        } else {
+            &u["headers"][key]
+        };
+        let cur = if reconcile
+            || window::parse_reset_ms(stored.get("reset")) <= now
+            || window::is_lifted_no_reset_reject(Some(stored))
+        {
+            &Value::Null
+        } else {
+            stored
+        };
+        let utilization = inc
+            .utilization
+            .map(json_num)
+            .or_else(|| window::nn(cur.get("utilization")).cloned())
+            .unwrap_or(Value::Null);
+        let reset = reset_value(inc.reset.as_deref())
+            .or_else(|| window::nn(cur.get("reset")).cloned())
+            .unwrap_or(Value::Null);
+        let status = inc
+            .status
+            .clone()
+            .map(Value::String)
+            .or_else(|| inc.utilization.map(|v| json!(status_from_util(v))))
+            .or_else(|| window::nn(cur.get("status")).cloned())
+            .unwrap_or(Value::Null);
+        let mut reading = json!({ "utilization": utilization, "reset": reset, "status": status });
+        if let Some(t) = stored.get("rate_limit_type").filter(|v| truthy_v(Some(v))) {
+            reading["rate_limit_type"] = t.clone();
+        }
+        if key == "7d_oi" {
+            reading["sampled_at"] = json!(at);
+            window::unified_mut(acc).insert(key.into(), reading.clone());
+        }
+        store_header(acc, key, reading, &at);
+        if reconcile {
+            let b = window::obj_mut(window::unified_mut(acc), "reset_boundaries")
+                .entry(key)
+                .or_insert_with(|| json!({}));
+            b["reconciled"] = json!(true);
+            b["reconciled_at"] = json!(at);
+        }
+        wrote.push(key);
+    }
+    let claim = ev.representative_claim.as_deref();
+    let mut changed = !wrote.is_empty();
+    if any_allowed && latest {
+        let u = window::unified_mut(acc);
+        for (field, value) in [
+            ("representative_claim", claim),
+            ("overage_status", ev.overage_status.as_deref()),
+        ] {
+            if let Some(v) = value
+                && u.get(field) != Some(&json!(v))
+            {
+                u.insert(field.into(), json!(v));
+                changed = true;
+            }
+        }
+        if let Some(c) = claim.filter(|c| {
+            let c = c.to_ascii_lowercase();
+            c.contains("seven_day_overage_included") || c.contains("7d_oi")
+        }) && wrote.contains(&"7d_oi")
+            && let Some(Value::Object(oi)) = u.get_mut("7d_oi")
+        {
+            oi.insert("claim".into(), json!(c));
+        }
+    }
+    if !changed {
+        return false;
+    }
+    let u = window::unified_mut(acc);
+    u.insert("updated_at".into(), json!(at));
+    let headers = window::obj_mut(u, "headers");
+    // `settleElapsedHeaderWindows`: a window this snapshot did not read again, whose reset has
+    // passed, is stored stale now instead of sitting beside fresher numbers.
+    for key in ["5h", "7d"] {
+        if wrote.contains(&key) || headers.get(key).is_some_and(|w| w["stale"] == true) {
+            continue;
+        }
+        if let Some(w) = window::wipe_elapsed_window(headers.get(key), now) {
+            headers.insert(key.into(), w);
+        }
+    }
+    // `exhausted_at` anchors the panel's no-reset reject hold: refresh it on every rejected
+    // reading and clear it once neither 5h nor 7d is rejected any more.
+    let rejected = ["5h", "7d"]
+        .iter()
+        .any(|k| is_rejected_status(headers.get(*k).and_then(|w| w.get("status"))));
+    let fresh_reject = ["5h", "7d"].iter().any(|k| {
+        wrote.contains(k) && is_rejected_status(headers.get(*k).and_then(|w| w.get("status")))
+    });
+    if fresh_reject {
+        headers.insert("exhausted_at".into(), json!(at));
+    } else if !rejected && headers.get("exhausted_at").is_some_and(|v| !v.is_null()) {
+        headers.insert("exhausted_at".into(), Value::Null);
+    }
+    let readings = ["5h", "7d"].map(|key| (key, acc["unified"]["headers"].get(key).cloned()));
+    let history = window::roll_window_history(acc.get("window_history"), &readings, now);
+    acc.insert("window_history".into(), history);
     true
 }
 
@@ -398,6 +760,7 @@ fn apply_oauth_usage(
             .or_else(|| p("now")),
     )
     .unwrap_or(wall);
+    merge_passive_windows(acc, opts.samples, now_ms);
     let started_src = opts
         .started_at
         .as_ref()
@@ -500,18 +863,6 @@ fn apply_oauth_usage(
         .unwrap_or(&empty)
         .clone();
 
-    let observed = if usage_ok {
-        Some(now_iso.as_str())
-    } else {
-        None
-    };
-    let mut fresh = [false; 3];
-    if c5.allowed && write_official_win(acc, "5h", &w5, &now_iso, observed) {
-        fresh[0] = true;
-    }
-    if c7.allowed && write_official_win(acc, "7d", &w7, &now_iso, observed) {
-        fresh[1] = true;
-    }
     if let Some(son) = p("seven_day_sonnet").filter(|v| truthy_v(Some(v))) {
         window::unified_mut(acc).insert(
             "seven_day_sonnet".into(),
@@ -555,66 +906,116 @@ fn apply_oauth_usage(
     ])
     .filter(|v| truthy_v(Some(v)))
     .cloned();
-    if let Some(oi_val) = oi {
-        if coi.allowed && !fable_transport {
-            let invented =
-                fable.is_some_and(|fb| quota_oauth::is_invented_fable_window(fb, &oi_val));
-            if !invented && write_official_win(acc, "7d_oi", &oi_val, &now_iso, observed) {
-                fresh[2] = true;
-            }
-        }
-    }
+    let oi = oi.filter(|v| {
+        !fable_transport && !fable.is_some_and(|fb| quota_oauth::is_invented_fable_window(fb, v))
+    });
 
-    // Reconcile pending reset boundaries and mirror fresh official windows into `headers` when
-    // headers have no live reading or active calibration/force_reconcile was requested.
     let active = opts.active_calibration
         && p("ok") == Some(&Value::Bool(true))
         && usage_status == 200.0
         && p("limits_present") == Some(&Value::Bool(true));
     let mut reconciled_windows = Vec::new();
-    for (idx, (key, chk)) in [("5h", c5), ("7d", c7), ("7d_oi", coi)]
+    let mut retained = Vec::new();
+    let mut settle_ms = 0.0_f64;
+    let latest_activity = [acc.get("last_used"), acc.get("last_used_at")]
         .into_iter()
-        .enumerate()
-    {
-        if !fresh[idx] {
+        .filter_map(window::parse_timestamp_ms)
+        .reduce(f64::max);
+    let start = started_ms.or(probed_ms).unwrap_or(now_ms);
+    for (key, chk, incoming) in [
+        ("5h", c5, &w5),
+        ("7d", c7, &w7),
+        ("7d_oi", coi, oi.as_ref().unwrap_or(&empty)),
+    ] {
+        if !usage_ok || (!chk.allowed && !active) {
             continue;
         }
-        let off = window::at(window::at(acc.get("unified"), "official"), key).cloned();
-        let Some(off_obj) = off.filter(|v| v.is_object()) else {
+        let Some(mut off_obj) = quota_oauth::apply_official_window(incoming) else {
             continue;
         };
-        let hdr_existing = window::at(window::at(acc.get("unified"), "headers"), key).cloned();
-        let hdr_empty = !window::window_has_data(hdr_existing.as_ref());
-        let hdr_reset_elapsed = hdr_existing.as_ref().is_some_and(|h| {
-            let r = window::parse_reset_ms(h.get("reset"));
-            r.is_finite() && r <= now_ms
-        });
-        let should_write_header =
-            hdr_empty || hdr_reset_elapsed || chk.pending_reset || (active && opts.force_reconcile);
-        if should_write_header {
-            let u = window::unified_mut(acc);
-            if !u.get("headers").is_some_and(Value::is_object) {
-                u.insert("headers".into(), json!({}));
-            }
-            let mut hw = off_obj.as_object().cloned().unwrap_or_default();
-            hw.insert("sampled_at".into(), json!(now_iso));
-            if let Some(Value::Object(h)) = u.get_mut("headers") {
-                h.insert(key.into(), Value::Object(hw));
-                h.insert("sampled_at".into(), json!(now_iso));
-            }
-            if chk.pending_reset {
-                if let Some(Value::Object(b)) = u
-                    .get_mut("reset_boundaries")
-                    .and_then(Value::as_object_mut)
-                    .and_then(|m| m.get_mut(key))
-                {
-                    b.insert("reconciled".into(), json!(true));
-                    b.insert("reconciled_at".into(), json!(now_iso));
-                }
-                reconciled_windows.push(key);
-            }
+        if off_obj["stale"] == true || window::parse_reset_ms(off_obj.get("reset")) <= now_ms {
+            continue;
         }
+        let u = &acc["unified"];
+        let header = &u["headers"][key];
+        let sample = header_time(u, key);
+        let current = header["utilization"]
+            .as_f64()
+            .map(|v| if v > 1.5 { v / 100.0 } else { v });
+        let reset = window::parse_reset_ms(header.get("reset"));
+        let live = !chk.pending_reset
+            && current.is_some()
+            && header["stale"] != true
+            && (!reset.is_finite() || reset > now_ms);
+        let Some(used) = off_obj["utilization"].as_f64() else {
+            if chk.allowed && !live && !chk.pending_reset {
+                write_official_win(acc, key, off_obj, &now_iso);
+            }
+            continue;
+        };
+        let last_official = window::parse_timestamp_ms(u["quota_observed_at"]["official"].get(key));
+        let recent = sample.into_iter().chain(latest_activity).reduce(f64::max);
+        let remaining = recent.map_or(0.0, |t| (300_000.0 - (start - t)).max(0.0));
+        let large_drop = live && current.is_some_and(|v| v >= 0.4 && used <= 0.15);
+        let reason = if !chk.allowed {
+            Some("reset_boundary")
+        } else if active && opts.inflight > 0.0 {
+            Some("inflight")
+        } else if last_official.is_some_and(|t| t > probed_ms.unwrap_or(now_ms))
+            || recent.is_some_and(|t| t >= start || t > probed_ms.unwrap_or(now_ms))
+        {
+            Some("newer_headers")
+        } else if live && used >= 1.0 && reset > window::parse_reset_ms(off_obj.get("reset")) {
+            Some("official_leftover_limit")
+        } else if large_drop && remaining > 0.0 && !opts.force_reconcile {
+            Some("settle_window")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            if reason == "settle_window" {
+                write_official_win(acc, key, off_obj, &now_iso);
+            }
+            if active && current != Some(used) {
+                let wait = if reason == "settle_window" {
+                    remaining
+                } else {
+                    0.0
+                };
+                settle_ms = settle_ms.max(wait);
+                retained.push(
+                    json!({"window":key,"reason":reason,"official_utilization":used,
+                    "retained_utilization":current,"official_updated_at":now_iso,
+                    "header_sampled_at":sample.map(window::iso),"settle_remaining_ms":wait}),
+                );
+            }
+            continue;
+        }
+        if live && off_obj["reset"].is_null() {
+            off_obj["reset"] = header["reset"].clone();
+        }
+        let same_reset = header["reset"] == off_obj["reset"];
+        let was_limited = window::is_official_window_limited(header, now_ms);
+        write_official_win(acc, key, off_obj.clone(), &now_iso);
+        // Background probes can advance a live counter. A decrease in the same
+        // window needs explicit calibration or a new reset boundary.
+        if !active && live && current.is_some_and(|v| v > used) && same_reset && !was_limited {
+            continue;
+        }
+        store_header(acc, key, off_obj, &now_iso);
+        if chk.pending_reset {
+            let b = window::obj_mut(window::unified_mut(acc), "reset_boundaries")
+                .entry(key)
+                .or_insert_with(|| json!({}));
+            b["reconciled"] = json!(true);
+            b["reconciled_at"] = json!(now_iso);
+        }
+        reconciled_windows.push(key);
     }
+
+    let readings = ["5h", "7d"].map(|key| (key, acc["unified"]["headers"].get(key).cloned()));
+    let history = window::roll_window_history(acc.get("window_history"), &readings, now_ms);
+    acc.insert("window_history".into(), history);
 
     // Record `last_probe` and `updated_at`.
     let source = p("source")
@@ -647,6 +1048,10 @@ fn apply_oauth_usage(
     out.calibration = if active {
         json!({
             "active": true,
+            "reconciled": retained.is_empty(),
+            "can_force_reconcile": !retained.is_empty() && retained.iter().all(|w| w["reason"] == "settle_window"),
+            "retained_windows": retained,
+            "settle_remaining_ms": settle_ms,
             "force_reconcile": opts.force_reconcile,
             "reconciled_windows": reconciled_windows,
             "inflight": opts.inflight,
@@ -1028,8 +1433,8 @@ impl Accounts {
     }
 
     pub fn save(&self, acc: Map<String, Value>) {
-        self.quota.load(acc.clone());
-        self.flusher.account(acc);
+        let stored = self.quota.load(acc);
+        self.flusher.account(stored);
     }
 
     fn default_max(&self) -> f64 {
@@ -1629,6 +2034,8 @@ pub struct P6Runtime {
     pub test_chat: OnceLock<crate::cp_wire::monitors::Shared>,
     /// Shared `LateMonitors` fallback for `MonitorRuntime` methods if invoked via `SlotOpsRuntime`.
     pub monitors: OnceLock<Arc<crate::cp_wire::monitors::LateMonitors>>,
+    /// #4016: coalesced `event: quota` feed, notified on every quota window write.
+    pub quota_feed: OnceLock<Arc<crate::cp_wire::quota_feed::QuotaFeed>>,
 }
 
 /// Inputs of [`P6Runtime::new`].
@@ -1647,6 +2054,13 @@ pub struct P6Inputs {
 }
 
 impl P6Runtime {
+    /// Announce a quota window write of `account` (bound to `vm_id`) to the panel feed.
+    pub fn notify_quota_window(&self, vm_id: &str, account: &str) {
+        if let Some(feed) = self.quota_feed.get() {
+            feed.update(vm_id, account);
+        }
+    }
+
     pub fn new(i: P6Inputs) -> Arc<Self> {
         let host = i.host.clone();
         let p6 = host.p6();
@@ -1694,10 +2108,24 @@ impl P6Runtime {
                     });
                 },
             )),
-            proxy_row: Arc::new(move |proxy_id: &str| {
-                PoolProxies(proxies_c.clone())
-                    .row(proxy_id)
-                    .map(|r| val(&r))
+            proxy_row: Arc::new({
+                let svc = proxies_c.clone();
+                move |proxy_id: &str| {
+                    let svc = svc.clone();
+                    PoolProxies(svc.clone()).row(proxy_id).map(|mut r| {
+                        // The create route's picked-exit check reads `bind_limit` (the
+                        // snapshot view injects the pool-wide limit; the raw pool row does
+                        // not carry it). Mirror `public_proxy` here: the global limit from
+                        // `proxy_pool_config`.
+                        let limit = block(async move {
+                            let ctl = svc.ctl.lock().await;
+                            vm2_slot::proxy_pool::bind_limit_of(&ctl.pool.config)
+                        })
+                        .unwrap_or(5.0);
+                        r.set("bind_limit", JsValue::from(limit));
+                        val(&r)
+                    })
+                }
             }),
             random: Arc::new(vm2_slot::machine_spec::SystemRandom),
         });
@@ -1741,6 +2169,7 @@ impl P6Runtime {
             models: OnceLock::new(),
             test_chat: OnceLock::new(),
             monitors: OnceLock::new(),
+            quota_feed: OnceLock::new(),
         })
     }
 
@@ -1960,13 +2389,22 @@ impl P6Runtime {
                 started_at: Some(json!(started_at)),
                 reset_generations: (account_id == initial_account_id).then_some(reset_generations),
                 ..Default::default()
-            };
-            let _ = self.accounts.quota.ingest_oauth_usage(
+            }
+            .with_activity(&self.engine, vm_id, &account_id);
+            let saved = self.accounts.quota.ingest_oauth_usage(
                 &account_id,
                 &Value::Object(ingest_doc),
                 &opts,
                 now_ms() as f64,
             );
+            if let Some((acc, _)) = &saved {
+                // The kernel's official-CC usage stats are persisted: surface a hard
+                // rejected/100% official reading to the scheduler quota gate (wrap slots
+                // never flow passive rate-limit headers back on this path). The account
+                // row carries the authoritative `vm_id` binding for the node key.
+                crate::cp_wire::usage::push_official_quota_admission(&self.engine, Some(acc));
+                self.notify_quota_window(vm_id, &account_id);
+            }
         }
 
         let tier = stats
@@ -4384,3 +4822,150 @@ fn import_start_opts() -> vm2_slot::lifecycle::StartOpts {
         use_installed_crag: false,
     }
 }
+
+#[cfg(test)]
+mod usage_window_tests {
+    use super::*;
+
+    #[test]
+    fn live_quota_reaches_vm_list_and_detail_per_window() {
+        use vm2_panel::handlers::slots::{
+            ListInputs,
+            detail::{DetailFacts, build_vm_detail},
+            list::build_vm_list,
+        };
+        let now = 1_800_000_000_000.0;
+        let mut row = Map::new();
+        row.insert("account_id".into(), json!("acct"));
+        row.insert("vm_id".into(), json!("vm-01"));
+        row.insert("unified".into(), json!({
+            "official":{"5h":{"utilization":1,"status":"rejected","sampled_at":window::iso(now - 1000.0)}},
+            "headers":{"7d":{"utilization":0.38,"sampled_at":window::iso(now - 10.0), "reset":window::iso(now + 86400000.0)}}
+        }));
+        let sample = QuotaSample {
+            used_pct: 55.0,
+            sampled_ms: now as u64,
+            reset_ms: Some(now as u64 + 3600000),
+        };
+        merge_passive_windows(
+            &mut row,
+            [
+                Some(sample),
+                Some(QuotaSample {
+                    sampled_ms: now as u64 - 100,
+                    ..sample
+                }),
+            ],
+            now,
+        );
+        let snapshot = crate::cp_wire::p10live::format_account(&row, None, 0.0, now);
+        let inputs = ListInputs {
+            account_snapshot: Some(json!({"accounts":[snapshot]})),
+            ..Default::default()
+        };
+        let raw = json!({"id":"vm-01","name":"Claude", "status":"running", "claude":{"account_uuid":"acct","has_access":true}});
+        let list = build_vm_list(
+            std::slice::from_ref(&raw),
+            &inputs,
+            vm2_panel::acl::PanelRole::Admin,
+            None,
+            now,
+        );
+        let detail = build_vm_detail(
+            "vm-01",
+            Some(&raw),
+            &[],
+            &inputs,
+            &DetailFacts::default(),
+            "admin",
+            None,
+            true,
+            now,
+        )
+        .unwrap();
+        for vm in [
+            &list["data"]["items"][0],
+            &detail["data"]["vm"],
+            &detail["data"]["account"],
+        ] {
+            assert_eq!(vm["utilization_5h"], 0.55);
+            assert_eq!(vm["utilization_7d"], 0.38);
+            assert_eq!(vm["reset_5h"], window::iso(now + 3600000.0));
+            assert_eq!(vm["reset_7d"], window::iso(now + 86400000.0));
+        }
+    }
+
+    #[test]
+    fn panel_tracks_successive_official_windows_and_protects_newer_samples() {
+        let book = AccountQuotaBook::new(None);
+        book.load(
+            json!({"account_id":"acct", "vm_id":"slot"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let now = 1_800_000_000_000_i64;
+        let query = |offset: i64, five: f64, seven: f64, active, force, inflight| {
+            let at = now + offset;
+            let probe = json!({
+                "ok":true, "limits_present":true, "usage_status":200,
+                "probed_at":window::iso(at as f64),
+                "five_hour":{"utilization":five, "resets_at":window::iso((now + 3600000) as f64)},
+                "seven_day":{"utilization":seven, "resets_at":window::iso((now + 86400000) as f64)}
+            });
+            let opts = OauthIngestOpts {
+                started_at: Some(json!(at - 10)),
+                active_calibration: active,
+                force_reconcile: force,
+                inflight,
+                ..Default::default()
+            };
+            let (row, result) = book
+                .ingest_oauth_usage("acct", &probe, &opts, at as f64)
+                .unwrap();
+            let snapshot = crate::cp_wire::p10live::format_account(&row, None, inflight, at as f64);
+            let quota = vm2_panel::handlers::slots::quota::quota_from_account(
+                Some(&snapshot),
+                None,
+                at as f64,
+            );
+            (quota, result.calibration)
+        };
+        query(0, 0.12, 0.32, false, false, 0.0);
+        let (q, _) = query(100, 0.55, 0.38, false, false, 0.0);
+        assert_eq!(q["utilization_5h"], 0.55);
+        assert_eq!(q["utilization_7d"], 0.38);
+        let (q, cal) = query(200, 0.0, 0.35, true, false, 0.0);
+        assert_eq!(q["utilization_5h"], 0.55);
+        assert_eq!(q["utilization_7d"], 0.35);
+        assert_eq!(cal["reconciled"], false);
+        assert_eq!(cal["can_force_reconcile"], true);
+        assert_eq!(cal["retained_windows"][0]["reason"], "settle_window");
+        let (q, cal) = query(300, 0.0, 0.36, true, true, 1.0);
+        assert_eq!(cal["retained_windows"][0]["reason"], "inflight");
+        assert_eq!(q["utilization_5h"], 0.55);
+        let (q, cal) = query(400, 0.0, 0.36, true, true, 0.0);
+        assert_eq!(cal["reconciled_windows"], json!(["5h", "7d"]));
+        assert_eq!(q["utilization_5h"], 0);
+        let (q, cal) = query(350, 0.68, 0.42, true, true, 0.0);
+        assert_eq!(cal["retained_windows"][0]["reason"], "newer_headers");
+        assert_eq!(q["utilization_5h"], 0);
+        assert_eq!(q["utilization_7d"], 0.36);
+        let mut row = book.account("acct").unwrap();
+        let sample = QuotaSample {
+            used_pct: 100.0,
+            sampled_ms: (now + 500) as u64,
+            reset_ms: Some((now + 600) as u64),
+        };
+        merge_passive_windows(&mut row, [Some(sample), None], (now + 600) as f64);
+        assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0);
+        row.get_mut("unified").unwrap()["reset_boundaries"] =
+            json!({"5h":{"at_ms":now+510,"generation":1}});
+        merge_passive_windows(&mut row, [Some(sample), None], (now + 550) as f64);
+        assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0);
+    }
+}
+
+#[cfg(test)]
+#[path = "p6r_passive_tests.rs"]
+mod passive_header_tests;

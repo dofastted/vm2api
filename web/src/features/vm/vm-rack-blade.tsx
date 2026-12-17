@@ -21,6 +21,7 @@ import {
 } from '@/lib/gemini-account-status'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
+import { isCodexVm } from '@/lib/vm-kind'
 import {
   claudeTier,
   credentialStatus,
@@ -43,6 +44,7 @@ import {
   GeminiInlineQuotaPanel,
   GeminiProjectChip,
 } from '@/features/vm/gemini-account-quota'
+import { CodexQuotaRetry } from '@/features/vm/openai-quota-actions'
 import {
   SchedulableSwitch,
   vmSchedulableProps,
@@ -280,7 +282,8 @@ export function VmSeats({
   const { kind, used, max } = capacity
   if (used == null)
     return <span title='控制面在途请求数未知'>在途 —/{max}</span>
-  // Codex 的 queue_depth 是池级排队数，不重复计入每张卡片。
+  // queue_depth 优先取节点自身粘性会话的排队数（新引擎）；旧引擎回落池级投影时，
+  // Codex 不重复计入每张卡片。
   const queued = kind === 'codex' ? 0 : Number(vm.queue_depth) || 0
   const share = (n: number) => (max > 0 ? Math.min(100, (n / max) * 100) : 0)
   const active = share(used)
@@ -290,7 +293,9 @@ export function VmSeats({
       title={
         kind === 'codex'
           ? `GPT 在途请求 ${used}/${max}（并发上限）`
-          : seatTitle(vm)
+          : queued
+            ? `${seatTitle(vm)}；排队 ${queued} = 粘住本机、等本机会话占位释放的请求数`
+            : seatTitle(vm)
       }
     >
       {compact ? null : <span>{kind === 'claude' ? '会话占位' : '在途'}</span>}
@@ -566,12 +571,16 @@ export function BladeCallout({
       title='额度未探测'
       action={
         canCred ? (
-          <CalloutAction
-            icon={<RefreshCw />}
-            onClick={() => actions.refreshToken(vm)}
-          >
-            刷新并探测
-          </CalloutAction>
+          isCodexVm(vm) ? (
+            <CodexQuotaRetry vm={vm} />
+          ) : (
+            <CalloutAction
+              icon={<RefreshCw />}
+              onClick={() => actions.refreshToken(vm)}
+            >
+              刷新并探测
+            </CalloutAction>
+          )
         ) : null
       }
     >

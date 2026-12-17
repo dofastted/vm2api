@@ -1376,6 +1376,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "vm2-sched-helpers",
  "zeroize",
 ]
 
@@ -4347,6 +4348,7 @@ dependencies = [
  "hex",
  "parking_lot",
  "reqwest",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-postgres",

@@ -75,7 +75,7 @@ const counts = {
   estimated_cost_nano_usd: 0,
   unknown_cost_requests: 1,
 }
-function markup(errors = 0, open = true) {
+function markup(errors = 0, open = true, exceeded = false) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: Infinity } },
   })
@@ -109,8 +109,8 @@ function markup(errors = 0, open = true) {
             request_id: 'request-1',
             model: 'jev-1.14.0',
             key_fingerprint: 'abcdef123456',
-            http_status: 402,
-            outcome: 'http_error',
+            http_status: exceeded ? 400 : 402,
+            outcome: exceeded ? 'max_tokens_exceeded' : 'http_error',
             duration_ms: 9,
             input_tokens: null,
             output_tokens: null,
@@ -149,6 +149,10 @@ describe('JEV usage display', () => {
     expect(html).toContain('未返回')
     expect(html).toContain('未知')
     expect(html).not.toContain('role="alert"')
+  })
+  it('distinguishes a confirmed context limit from generic HTTP failures', () => {
+    expect(markup(0, true, true)).toContain('上下文超限')
+    expect(markup()).not.toContain('上下文超限')
   })
   it('folds by default while keeping summary meta in the trigger', () => {
     const html = markup(0, false)
@@ -404,6 +408,10 @@ describe('JEV prescreen advanced collapsible settings', () => {
           <ModelSettings onDirtyChange={() => {}} />
         </QueryClientProvider>
       )
+      expect(collapsed).toContain('jev-1.16.0')
+      expect(collapsed).toContain('TypeSafe 长上下文')
+      expect(collapsed).toContain('max="64000"')
+      expect(collapsed).toContain('max="8000"')
       expect(collapsed).toContain('前置小模型预筛')
       expect(collapsed).toContain('关闭')
       expect(collapsed).toContain('高级配置')
@@ -411,11 +419,42 @@ describe('JEV prescreen advanced collapsible settings', () => {
       expect(collapsed).not.toContain('jev-prescreen-api-key')
       expect(collapsed).not.toContain('jev-prescreen-system-prompt')
 
+      jevInterceptState.data = {
+        ...(jevInterceptState.data as object),
+        provider: 'laya',
+        model: 'jev-1.16.0',
+        endpoints: [
+          { base_url: 'http://127.0.0.1:8000' },
+          { base_url: 'https://api.typesafe.ai' },
+        ],
+        typesafe_long_context: true,
+        max_state_chars: 180000,
+        timeout_ms: 15000,
+      }
+      const mixed = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ModelSettings onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(mixed).not.toContain('TypeSafe 长上下文')
+      expect(mixed).toContain('value="64000"')
+      expect(mixed).toContain('value="8000"')
+      jevInterceptState.data = {
+        ...(jevInterceptState.data as object),
+        provider: 'jev',
+        endpoints: [
+          { base_url: 'https://api.typesafe.ai' },
+          { base_url: 'https://api.us.typesafe.ai/v1' },
+        ],
+      }
       const expanded = renderToStaticMarkup(
         <QueryClientProvider client={client}>
           <ModelSettings onDirtyChange={() => {}} defaultPrescreenOpen />
         </QueryClientProvider>
       )
+      expect(expanded).toContain('max="200000"')
+      expect(expanded).toContain('max="30000"')
+      expect(expanded).toContain('value="180000"')
       expect(expanded).toContain('启用前置小模型预筛')
       expect(expanded).toContain('jev-prescreen-base-url')
       expect(expanded).toContain('jev-prescreen-api-key')

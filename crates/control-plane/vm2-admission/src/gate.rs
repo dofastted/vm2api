@@ -320,6 +320,6 @@ pub fn desktop_probe_log() -> Value {
         "attempt_count": 0,
         "usage": { "input_tokens": 0, "output_tokens": 0 },
         "stop_reason": "end_turn",
-        "final_state": "desktop-connection-probe",
+        "final_state": "verified",
     })
 }

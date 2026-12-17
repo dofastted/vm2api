@@ -519,3 +519,388 @@ async fn two_factor_recovery(
         Err(e) => two_factor_failure(&e),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! #4436: the public factory password must not buy an admin session on an existing install.
+    //!
+    //! Every case drives the real `POST /api/panel/login` route through [`crate::app::panel_app`]
+    //! — the same gate, rate limiter, handler and session grant production uses. In-memory stores
+    //! and synthetic credentials only: no database, no network, no real deployment.
+    use crate::auth::{PUBLIC_DEFAULT_ADMIN_PASSWORD, rotate_public_default_admin_password};
+    use crate::config::{Env, PanelConfig};
+    use crate::password::{hash_password, verify_password};
+    use crate::state::{PanelState, PanelStateBuilder};
+    use crate::store::{MemorySessions, MemorySettings, MemoryUsers, PanelUserRecord};
+    use axum::body::Body;
+    use http::{Request, StatusCode};
+    use http_body_util::BodyExt as _;
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use tower::ServiceExt as _;
+
+    const CUSTOM: &str = "operator-chosen-passphrase";
+
+    struct Fixture {
+        state: PanelState,
+        users: Arc<MemoryUsers>,
+    }
+
+    /// A panel whose env admin is `admin` with `env_password`, plus the DB rows given.
+    fn fixture(env_password: &str, rows: Vec<PanelUserRecord>) -> Fixture {
+        let users = Arc::new(MemoryUsers::new());
+        for r in rows {
+            users.upsert(r);
+        }
+        let config = PanelConfig::from_env(Env::from_pairs([
+            ("VM2API_ADMIN_USER", "admin"),
+            ("VM2API_ADMIN_PASSWORD", env_password),
+        ]));
+        let state = PanelStateBuilder::new(
+            config,
+            Arc::new(MemorySettings::new()),
+            users.clone(),
+            Arc::new(MemorySessions::new()),
+        )
+        .build();
+        Fixture { state, users }
+    }
+
+    fn db_admin(password: &str) -> PanelUserRecord {
+        PanelUserRecord {
+            id: "u-admin".to_owned(),
+            username: "admin".to_owned(),
+            password_hash: hash_password(password),
+            role: "admin".to_owned(),
+            enabled: true,
+            vm_create_quota: 0.0,
+        }
+    }
+
+    /// `POST /api/panel/login` exactly as a browser sends it. Returns (status, body).
+    async fn login(state: &PanelState, username: &str, password: &str) -> (StatusCode, Value) {
+        // A fresh client IP per call so the login guard never masks the answer under test.
+        let ip = format!("198.51.100.{}", (rand_octet() % 250) + 1);
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/panel/login")
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", ip)
+            .body(Body::from(
+                json!({ "username": username, "password": password }).to_string(),
+            ))
+            .expect("login request");
+        let res = crate::app::panel_app(state.clone())
+            .oneshot(req)
+            .await
+            .expect("panel app response");
+        let status = res.status();
+        let bytes = res
+            .into_body()
+            .collect()
+            .await
+            .expect("login body")
+            .to_bytes();
+        let body = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, body)
+    }
+
+    fn rand_octet() -> u32 {
+        u32::from(crate::jscompat_local::random_bytes::<1>()[0])
+    }
+
+    fn granted(body: &Value) -> bool {
+        body.get("ok") == Some(&Value::Bool(true)) && body.get("token").is_some()
+    }
+
+    // ------------------------------------------------------------------ the hole #4459 left open
+
+    #[tokio::test]
+    async fn db_admin_still_on_the_public_default_cannot_sign_in() {
+        let fx = fixture("", vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
+        let (status, body) = login(&fx.state, "admin", PUBLIC_DEFAULT_ADMIN_PASSWORD).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+        assert!(
+            !granted(&body),
+            "the factory password must not grant a session (#4436)"
+        );
+    }
+
+    #[tokio::test]
+    async fn env_admin_still_on_the_public_default_cannot_sign_in() {
+        // No DB row at all: the env admin path is what answers here.
+        let fx = fixture(PUBLIC_DEFAULT_ADMIN_PASSWORD, Vec::new());
+        let (status, body) = login(&fx.state, "admin", PUBLIC_DEFAULT_ADMIN_PASSWORD).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+        assert!(!granted(&body));
+    }
+
+    #[tokio::test]
+    async fn the_default_is_refused_for_every_account_not_just_the_admin() {
+        let mut rec = db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD);
+        rec.id = "u-ops".to_owned();
+        rec.username = "operator".to_owned();
+        rec.role = "user".to_owned();
+        let fx = fixture("", vec![rec]);
+        let (status, body) = login(&fx.state, "operator", PUBLIC_DEFAULT_ADMIN_PASSWORD).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "body: {body}");
+        assert!(!granted(&body));
+    }
+
+    #[tokio::test]
+    async fn the_refusal_looks_like_any_other_wrong_password() {
+        let fx = fixture("", vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
+        let (blocked_status, blocked) =
+            login(&fx.state, "admin", PUBLIC_DEFAULT_ADMIN_PASSWORD).await;
+        let (wrong_status, wrong) = login(&fx.state, "admin", "some-other-wrong-password").await;
+        assert_eq!(blocked_status, wrong_status);
+        assert_eq!(
+            blocked, wrong,
+            "the answer must not tell the network which installs are still on the default"
+        );
+    }
+
+    #[tokio::test]
+    async fn neither_the_response_nor_the_echoed_fields_contain_the_password() {
+        let fx = fixture("", vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
+        let (_, body) = login(&fx.state, "admin", PUBLIC_DEFAULT_ADMIN_PASSWORD).await;
+        assert!(
+            !body.to_string().contains(PUBLIC_DEFAULT_ADMIN_PASSWORD),
+            "a refusal must never echo the password: {body}"
+        );
+    }
+
+    // ------------------------------------------------------------------------- nothing else moves
+
+    #[tokio::test]
+    async fn a_custom_db_password_still_signs_in() {
+        let fx = fixture("", vec![db_admin(CUSTOM)]);
+        let (status, body) = login(&fx.state, "admin", CUSTOM).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(granted(&body));
+        assert_eq!(body["role"], json!("admin"));
+    }
+
+    #[tokio::test]
+    async fn a_custom_env_password_still_signs_in() {
+        let fx = fixture(CUSTOM, Vec::new());
+        let (status, body) = login(&fx.state, "admin", CUSTOM).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+        assert!(granted(&body));
+        // `bootstrapFromEnv` still imports the env admin into the DB on first login.
+        assert!(fx.users.get_by_username_sync("admin").is_some());
+    }
+
+    #[tokio::test]
+    async fn an_empty_env_password_still_grants_nothing() {
+        let fx = fixture("", Vec::new());
+        let (status, _) = login(&fx.state, "admin", "").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_disabled_account_is_still_refused_and_never_falls_through_to_env() {
+        let mut rec = db_admin(CUSTOM);
+        rec.enabled = false;
+        let fx = fixture(CUSTOM, vec![rec]);
+        let (status, _) = login(&fx.state, "admin", CUSTOM).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "a disabled DB user must not be rescued by the env password"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_db_password_still_wins_over_a_different_env_password() {
+        let fx = fixture("env-side-passphrase", vec![db_admin(CUSTOM)]);
+        let (db_status, _) = login(&fx.state, "admin", CUSTOM).await;
+        assert_eq!(db_status, StatusCode::OK, "DB-first semantics must survive");
+        let (env_status, _) = login(&fx.state, "admin", "env-side-passphrase").await;
+        assert_eq!(
+            env_status,
+            StatusCode::UNAUTHORIZED,
+            "an existing DB user never falls through to the env password"
+        );
+    }
+
+    // ------------------------------------------------------------------------- host-side recovery
+
+    #[tokio::test]
+    async fn the_operator_recovers_by_setting_a_new_env_password_and_restarting() {
+        // A legacy install: the DB row still hashes the factory password, so login is refused.
+        let fx = fixture(CUSTOM, vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
+        let (before, _) = login(&fx.state, "admin", CUSTOM).await;
+        assert_eq!(
+            before,
+            StatusCode::UNAUTHORIZED,
+            "before the restart the DB hash is authoritative and still the default"
+        );
+
+        // The host admin writes a new VM2API_ADMIN_PASSWORD into the 0600 .env and restarts.
+        assert!(rotate_public_default_admin_password(&fx.state).await);
+
+        let (after, body) = login(&fx.state, "admin", CUSTOM).await;
+        assert_eq!(after, StatusCode::OK, "body: {body}");
+        assert!(granted(&body), "the operator is not locked out");
+        let (still_blocked, _) = login(&fx.state, "admin", PUBLIC_DEFAULT_ADMIN_PASSWORD).await;
+        assert_eq!(
+            still_blocked,
+            StatusCode::UNAUTHORIZED,
+            "and the factory password is still dead"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_refuses_to_rotate_onto_the_factory_password_again() {
+        let fx = fixture(
+            PUBLIC_DEFAULT_ADMIN_PASSWORD,
+            vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)],
+        );
+        assert!(
+            !rotate_public_default_admin_password(&fx.state).await,
+            "an .env still holding the factory password must not be treated as recovery"
+        );
+        let (status, _) = login(&fx.state, "admin", PUBLIC_DEFAULT_ADMIN_PASSWORD).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn recovery_never_touches_an_account_the_operator_already_secured() {
+        let fx = fixture("env-side-passphrase", vec![db_admin(CUSTOM)]);
+        assert!(!rotate_public_default_admin_password(&fx.state).await);
+        let rec = fx.users.get_by_username_sync("admin").expect("admin row");
+        assert!(
+            verify_password(CUSTOM, Some(&rec.password_hash)),
+            "a self-chosen password must never be overwritten by a restart"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_is_idempotent_across_restarts() {
+        let fx = fixture(CUSTOM, vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
+        assert!(rotate_public_default_admin_password(&fx.state).await);
+        let first = fx.users.get_by_username_sync("admin").expect("admin row");
+        assert!(!rotate_public_default_admin_password(&fx.state).await);
+        let second = fx.users.get_by_username_sync("admin").expect("admin row");
+        assert_eq!(
+            first.password_hash, second.password_hash,
+            "a second restart must not re-hash or rotate anything"
+        );
+        let (status, _) = login(&fx.state, "admin", CUSTOM).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn recovery_leaves_the_role_and_enabled_flag_alone() {
+        let mut rec = db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD);
+        rec.enabled = false;
+        let fx = fixture(CUSTOM, vec![rec]);
+        assert!(rotate_public_default_admin_password(&fx.state).await);
+        let after = fx.users.get_by_username_sync("admin").expect("admin row");
+        assert_eq!(after.role, "admin");
+        assert!(!after.enabled, "a disabled account stays disabled");
+    }
+
+    #[tokio::test]
+    async fn recovery_does_nothing_without_a_matching_account() {
+        let fx = fixture(CUSTOM, Vec::new());
+        assert!(!rotate_public_default_admin_password(&fx.state).await);
+    }
+
+    /// `VM2API_ADMIN_USER` names a username, not a role. An ordinary account that happens to
+    /// carry that name must not have its password rewritten by the administrator's recovery.
+    #[tokio::test]
+    async fn recovery_never_rewrites_a_same_named_non_admin_account() {
+        let mut rec = db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD);
+        rec.role = "user".to_owned();
+        let fx = fixture(CUSTOM, vec![rec]);
+
+        assert!(
+            !rotate_public_default_admin_password(&fx.state).await,
+            "a non-admin row is not the account this recovery is for"
+        );
+        let after = fx.users.get_by_username_sync("admin").expect("row");
+        assert!(
+            verify_password(PUBLIC_DEFAULT_ADMIN_PASSWORD, Some(&after.password_hash)),
+            "the ordinary account's password must be left exactly as it was"
+        );
+        assert_eq!(after.role, "user", "and its role must not change either");
+    }
+
+    /// The read and the write are separate awaits. If another session sets a real password in
+    /// between, that password wins: the stale rotation must not overwrite it.
+    #[tokio::test]
+    async fn a_password_set_between_the_read_and_the_write_is_not_clobbered() {
+        let fx = fixture(CUSTOM, vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
+        let rec = fx.users.get_by_username_sync("admin").expect("row");
+
+        // Another session (panel "change password") lands first.
+        let mut changed = rec.clone();
+        changed.password_hash = hash_password("chosen-by-the-operator");
+        fx.users.upsert(changed);
+
+        // The in-flight rotation now carries the hash it read before that change.
+        let wrote = fx
+            .state
+            .users
+            .compare_and_set_password_hash(
+                &rec.id,
+                &rec.password_hash,
+                &hash_password(CUSTOM),
+                "2026-01-01T00:00:00Z",
+            )
+            .await
+            .expect("store call");
+
+        assert!(!wrote, "a stale compare-and-set must not write");
+        let after = fx.users.get_by_username_sync("admin").expect("row");
+        assert!(
+            verify_password("chosen-by-the-operator", Some(&after.password_hash)),
+            "the password the operator just chose must survive"
+        );
+    }
+
+    /// The role guard also lives in the write itself, not only in the caller, so a row whose
+    /// role changed after it was read still cannot be rewritten.
+    #[tokio::test]
+    async fn compare_and_set_refuses_a_non_admin_row_on_its_own() {
+        let mut rec = db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD);
+        rec.role = "user".to_owned();
+        let fx = fixture(CUSTOM, vec![rec.clone()]);
+
+        let wrote = fx
+            .state
+            .users
+            .compare_and_set_password_hash(
+                &rec.id,
+                &rec.password_hash,
+                &hash_password(CUSTOM),
+                "2026-01-01T00:00:00Z",
+            )
+            .await
+            .expect("store call");
+        assert!(!wrote, "the write itself must refuse a non-admin row");
+    }
+
+    /// The ordinary path still has to work: same row, unchanged hash, admin role.
+    #[tokio::test]
+    async fn compare_and_set_writes_when_the_row_is_unchanged() {
+        let fx = fixture(CUSTOM, vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
+        let rec = fx.users.get_by_username_sync("admin").expect("row");
+        assert!(
+            fx.state
+                .users
+                .compare_and_set_password_hash(
+                    &rec.id,
+                    &rec.password_hash,
+                    &hash_password(CUSTOM),
+                    "2026-01-01T00:00:00Z",
+                )
+                .await
+                .expect("store call")
+        );
+        let (status, _) = login(&fx.state, "admin", CUSTOM).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+}

@@ -61,13 +61,24 @@ fn origin_of(u: &url::Url) -> String {
     u.origin().ascii_serialization()
 }
 
+fn safe_action_url(s: &str) -> Option<url::Url> {
+    static ACTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^https://(?:accounts\.google\.com|support\.google\.com|forms\.gle)/[A-Za-z0-9._~/-]+(?:\?(?:plt|sarp|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+(?:&(?:plt|sarp|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+)*)?$").expect("Google action URL")
+    });
+    let s = trim(s);
+    if !ACTION.is_match(s) || crate::onboarding::redact(s) != s {
+        return None;
+    }
+    whatwg(s)
+}
+
 /// `safeGoogleValidationUrl`.
 pub fn safe_google_validation_url(v: Option<&Value>) -> Option<String> {
     let s = v?.as_str()?;
     if s.is_empty() || jsv::len16(s) > 2048 {
         return None;
     }
-    let u = whatwg(s)?;
+    let u = safe_action_url(s)?;
     if origin_of(&u) != "https://accounts.google.com" || has_credentials_or_hash(&u) {
         return None;
     }
@@ -80,7 +91,7 @@ pub fn safe_google_appeal_url(v: Option<&Value>) -> Option<String> {
     if s.is_empty() || jsv::len16(s) > 2048 {
         return None;
     }
-    let u = whatwg(s)?;
+    let u = safe_action_url(s)?;
     if has_credentials_or_hash(&u) {
         return None;
     }
@@ -283,7 +294,7 @@ pub fn sanitize_unschedulable(raw: Option<&Value>, now_ms: i64) -> Option<Value>
     out.insert("reason".into(), Value::from(reason));
     out.insert("at".into(), Value::from(at));
     if let Some(d) = detail {
-        out.insert("detail".into(), Value::from(d));
+        out.insert("detail".into(), Value::from(crate::onboarding::redact(&d)));
     }
     if let Some(s) = safe_int(raw.get("upstream_status"))
         && (100..=599).contains(&s)

@@ -1221,6 +1221,7 @@ pub fn slot_env(env: &EnvMap) -> vm2_slot::env::SlotEnv {
         "KIN_KERNEL_BIN",
         "KIN_WRAP_CLI_ROOT",
         "PUBLIC_HOST",
+        "VM2API_CONTAINER_NAME",
     ] {
         if let Some(v) = env.get(k) {
             out = out.with(k, v);

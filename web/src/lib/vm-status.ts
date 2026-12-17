@@ -36,7 +36,11 @@ export function mainPoolOf(vm: Vm): MainPoolKind {
 export const RESTRICT_REASON_LABELS: Readonly<Record<string, string>> = {
   seats_full: '会话占位已满',
   concurrency_full: '同时请求数已满',
+  sessions_full: '对话窗口满',
+  rpm_full: '每分钟请求数已满',
+  kernel_busy: '内核会话槽已满',
   rate_limited_429: '429 限流',
+  upstream_overloaded: '上游过载',
   quota_gate_reached: '额度触线',
   new_sessions_blocked: '只接老会话，不开新会话',
   active_hours_rest: '休息时段',
@@ -791,6 +795,14 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         cls: 'caution',
       }
     }
+    // 上游过载（529 / no capacity 503）是供应侧问题，不是账号 429：单独成态，别引人去查账号。
+    if (reasons.includes('upstream_overloaded')) {
+      return {
+        key: 'cool',
+        text: restrictionLabel(vm, '上游过载'),
+        cls: 'caution',
+      }
+    }
     if (
       vm.availability?.key === 'cool' ||
       /cool|rate_limited|account_quota/i.test(reason) ||
@@ -805,6 +817,30 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         cls: 'caution',
       }
     }
+    // 饱和拆分后的多码组合：槽级硬阻塞（并发/内核/RPM）优先于 new-session 限制
+    // （会话占位/对话窗口）——vm-24 假「席位满」的教训就是 kernel_busy 被排在
+    // seats_full 后面显示。单因时各自的文案不变。
+    if (reasons.includes('concurrency_full')) {
+      return {
+        key: 'concurrency',
+        text: restrictionLabel(vm, '同时请求数已满'),
+        cls: 'caution',
+      }
+    }
+    if (reasons.includes('kernel_busy')) {
+      return {
+        key: 'kernel_busy',
+        text: restrictionLabel(vm, '内核会话槽已满'),
+        cls: 'caution',
+      }
+    }
+    if (reasons.includes('rpm_full')) {
+      return {
+        key: 'rpm',
+        text: restrictionLabel(vm, '每分钟请求数已满'),
+        cls: 'caution',
+      }
+    }
     if (
       reasons.includes('seats_full') &&
       !reasons.includes('quota_gate_reached')
@@ -815,10 +851,10 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
         cls: 'caution',
       }
     }
-    if (reasons.includes('concurrency_full')) {
+    if (reasons.includes('sessions_full')) {
       return {
-        key: 'concurrency',
-        text: restrictionLabel(vm, '同时请求数已满'),
+        key: 'sessions',
+        text: restrictionLabel(vm, '对话窗口满'),
         cls: 'caution',
       }
     }

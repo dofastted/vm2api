@@ -100,12 +100,18 @@ fn billing_window_of(
     vm: &Value,
     q: &Value,
 ) -> Value {
+    let codex = super::summary::is_codex_vm_val(vm);
+    let q = if codex {
+        &vm["codex_usage"]["quota"]
+    } else {
+        q
+    };
     json!({
         "account_id": account_id.cloned(),
         "vm_id": vm_id.cloned(),
         "reset_5h": super::js::or_null(&[q.get("reset_5h"), vm.get("reset_5h")]),
         "reset_7d": super::js::or_null(&[q.get("reset_7d"), vm.get("reset_7d")]),
-        "reset_7d_oi": super::js::or_null(&[q.get("reset_7d_oi"), vm.get("reset_7d_oi")]),
+        "reset_7d_oi": if codex { Value::Null } else { super::js::or_null(&[q.get("reset_7d_oi"), vm.get("reset_7d_oi")]) },
     })
 }
 
@@ -439,6 +445,24 @@ mod tests {
         view::ListInputs,
     };
     use crate::p10::dashboard::stamp_vm_billing_pub;
+
+    #[test]
+    fn legacy_probe_and_live_header_keep_independent_clocks_and_billing_resets() {
+        let acc = json!({"account_id":"a", "vm_id":"slot", "unified":{
+            "quota_observed_at":{"official":{"5h":1800000002000_i64,"7d":1800000001000_i64}},
+            "official":{"5h":{"utilization":0.55,"reset":"2027-01-15T10:00:00Z"},
+                        "7d":{"utilization":1,"reset":"2027-01-16T11:00:00Z"}},
+            "headers":{"5h":{"utilization":0.12,"sampled_at":1800000001000_i64,"reset":"2027-01-15T09:00:00Z"},
+                       "7d":{"utilization":0,"sampled_at":1800000002000_i64,"reset":"2027-01-17T11:00:00Z"}}
+        }});
+        let now = 1_800_000_003_000.0;
+        let quota = quota_from_account(Some(&acc), None, now);
+        let windows = account_windows_for_billing(&[acc], &[], now);
+        assert_eq!(quota["utilization_5h"], 0.55);
+        assert_eq!(quota["utilization_7d"], 0);
+        assert_eq!(windows[0]["reset_5h"], "2027-01-15T10:00:00Z");
+        assert_eq!(windows[0]["reset_7d"], "2027-01-17T11:00:00Z");
+    }
 
     #[test]
     fn list_detail_and_dashboard_agree_on_credential_and_account_totals() {

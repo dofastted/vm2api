@@ -507,3 +507,316 @@ pub fn record_quota_reset(
     u.insert("updated_at".into(), json!(iso(now)));
     (true, replayed, updated, true)
 }
+
+// --------------------------------------------------- official quota → scheduler admission
+
+/// One admission fact derived from the persisted official windows, mirroring what the panel's
+/// `headerHardBlocked` accepts as a hard block: `status` ∈ {rejected, rate_limited} (or
+/// utilization ≥ 100%) while the reset is still in the future.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OfficialQuotaWindowFact {
+    /// 0..=100 percent utilization to install (100.0 when only the status says rejected).
+    pub used_pct: Option<f32>,
+    /// Reset epoch milliseconds of the window, when present and still in the future.
+    pub reset_at_ms: Option<u64>,
+}
+
+impl OfficialQuotaWindowFact {
+    fn blocked(&self) -> bool {
+        self.used_pct.is_some_and(|p| p >= 100.0)
+    }
+}
+
+/// Read one official window (`unified.official.<key>`) of an ingested probe row and decide
+/// whether it is a hard admission block at `now_ms`.
+///
+/// Semantics (kept aligned with `header_hard_blocked` and `apply_official_window`):
+/// * only `status` ∈ {rejected, rate_limited} or utilization ≥ 100% blocks;
+/// * the percent reading wins over a non-blocking `status` (the panel treats a percentage
+///   below 100 as authoritative, so does the scheduler gate);
+/// * a reset already elapsed does not block — the scheduler's `effective_quota_*_pct`
+///   re-evaluates the window at that timestamp anyway;
+/// * a stale window (`reset_elapsed` / `stale` markers written by the ingest path) does not
+///   block.
+fn official_window_fact(
+    unified: Option<&Value>,
+    key: &str,
+    now_ms: u64,
+) -> Option<OfficialQuotaWindowFact> {
+    let off = at(at(unified, "official"), key)?;
+    let mut fact = OfficialQuotaWindowFact::default();
+    if truthy(at(Some(off), "stale")) {
+        return None;
+    }
+    let raw = nn(at(Some(off), "utilization")).map(|v| to_number(Some(v)));
+    let util_pct = raw
+        .filter(|r| r.is_finite())
+        .and_then(|r| official_util_to_extra(Some(&num(r))))
+        .map(|ratio| (ratio * 100.0).clamp(0.0, 100.0) as f32);
+    let status_rejected = {
+        let s = s_or_empty(at(Some(off), "status")).to_lowercase();
+        s == "rejected" || s == "rate_limited"
+    };
+    if status_rejected {
+        fact.used_pct = Some(util_pct.unwrap_or(100.0));
+    } else if let Some(p) = util_pct {
+        if p >= 100.0 {
+            fact.used_pct = Some(p);
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    }
+    let reset_ms = parse_reset_ms(at(Some(off), "reset"));
+    if reset_ms.is_finite() {
+        if reset_ms <= now_ms as f64 {
+            // Reset elapsed: the window will read empty again at its own boundary.
+            return None;
+        }
+        fact.reset_at_ms = Some(reset_ms as u64);
+    }
+    Some(fact)
+}
+
+/// The admission-relevant facts of a persisted `unified` snapshot: a hard block is surfaced
+/// only when no *newer* passive `unified.headers` reading of the same window exists. Real
+/// traffic samples (`quota_observed_at.headers.<key>`) reflect live requests and keep winning
+/// over an older official probe; the probe itself refreshes
+/// `quota_observed_at.official.<key>`, so a fresh rejected probe wins over an older header.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OfficialQuotaAdmission {
+    pub util_5h_pct: Option<f32>,
+    pub reset_5h_at_ms: Option<u64>,
+    pub util_7d_pct: Option<f32>,
+    pub reset_7d_at_ms: Option<u64>,
+}
+
+/// Derive the scheduler admission facts from an ingested account `unified` snapshot.
+///
+/// A window surfaces when the official probe reads a hard block (≥100% / rejected) and no
+/// newer traffic header sample exists for it; the *same probe* also surfaces the recovery:
+/// once a later probe reads the window healthy again (or its reset elapsed), the fresh
+/// non-blocking utilization replaces the stale 100% in the scheduler. Callers feed the
+/// result to the scheduler as a `DataPlane` telemetry update so the existing quota gates
+/// (`anthropic_quota_gate`) exclude the node until its reset timestamp.
+pub fn official_quota_admission(
+    unified: Option<&Value>,
+    now_ms: u64,
+) -> Option<OfficialQuotaAdmission> {
+    let mut out = OfficialQuotaAdmission::default();
+    let mut any = false;
+    for (key, util, reset) in [
+        ("5h", &mut out.util_5h_pct, &mut out.reset_5h_at_ms),
+        ("7d", &mut out.util_7d_pct, &mut out.reset_7d_at_ms),
+    ] {
+        let observed = at(unified, "quota_observed_at");
+        let official_at = parse_timestamp_ms(at(at(observed, "official"), key));
+        let header_at = parse_timestamp_ms(at(at(observed, "headers"), key));
+        // A newer traffic header sample is fresher evidence than the official probe: the
+        // window is owned by passive headers, the probe must not touch it.
+        if header_at.is_some_and(|h| official_at.is_none_or(|o| h > o)) {
+            continue;
+        }
+        match official_window_fact(unified, key, now_ms) {
+            Some(fact) if fact.blocked() => {
+                *util = fact.used_pct;
+                *reset = fact.reset_at_ms;
+                any = true;
+            }
+            // Recovery: the probe previously pushed a fact for this window and now reads it
+            // below the line or its reset elapsed. Push the fresh reading (0 once the reset
+            // boundary passed) so the gate reopens instead of waiting the whole window.
+            _ if official_at.is_some() => {
+                let off = at(at(unified, "official"), key);
+                let reset_ms = parse_reset_ms(at(off, "reset"));
+                let elapsed = reset_ms.is_finite() && reset_ms <= now_ms as f64;
+                let raw = nn(at(off, "utilization")).map(|v| to_number(Some(v)));
+                let pct = if elapsed {
+                    Some(0.0)
+                } else {
+                    raw.filter(|r| r.is_finite())
+                        .and_then(|r| official_util_to_extra(Some(&num(r))))
+                        .map(|ratio| (ratio * 100.0).clamp(0.0, 100.0) as f32)
+                };
+                if pct.is_some() {
+                    *util = pct;
+                    *reset = None;
+                    any = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    any.then_some(out)
+}
+
+#[cfg(test)]
+mod official_admission_tests {
+    use super::*;
+
+    const NOW_MS: u64 = 1_800_000_000_000;
+    const FUTURE_RESET_ISO: &str = "2027-01-15T09:00:00.000Z";
+
+    fn unified_with(official_5h: Value, headers_5h: Value) -> Value {
+        json!({
+            "official": { "5h": official_5h, "updated_at": FUTURE_RESET_ISO },
+            "headers": { "5h": headers_5h, "sampled_at": "2026-12-01T00:00:00.000Z" },
+        })
+    }
+
+    #[test]
+    fn rejected_official_window_blocks_with_reset() {
+        let u = unified_with(
+            json!({ "utilization": 1.0, "reset": FUTURE_RESET_ISO, "status": "rejected" }),
+            json!({}),
+        );
+        let out = official_quota_admission(Some(&u), NOW_MS).expect("must block");
+        assert_eq!(out.util_5h_pct, Some(100.0));
+        assert!(out.reset_5h_at_ms.is_some());
+        assert_eq!(out.util_7d_pct, None);
+    }
+
+    #[test]
+    fn rejected_status_without_utilization_still_blocks_at_100() {
+        let u = unified_with(
+            json!({ "utilization": null, "reset": FUTURE_RESET_ISO, "status": "rate_limited" }),
+            json!({}),
+        );
+        let out = official_quota_admission(Some(&u), NOW_MS).expect("must block");
+        assert_eq!(out.util_5h_pct, Some(100.0));
+    }
+
+    #[test]
+    fn utilization_pct_reading_at_100_blocks_even_with_allowed_status() {
+        let u = unified_with(
+            json!({ "utilization": 100, "reset": FUTURE_RESET_ISO, "status": "allowed" }),
+            json!({}),
+        );
+        let out = official_quota_admission(Some(&u), NOW_MS).expect("must block");
+        assert_eq!(out.util_5h_pct, Some(100.0));
+    }
+
+    #[test]
+    fn healthy_official_window_does_not_block() {
+        let u = unified_with(
+            json!({ "utilization": 0.21, "reset": FUTURE_RESET_ISO, "status": "allowed" }),
+            json!({}),
+        );
+        assert!(official_quota_admission(Some(&u), NOW_MS).is_none());
+    }
+
+    #[test]
+    fn fresher_header_traffic_reading_wins_over_stale_rejected_probe() {
+        // The probe said rejected/100%, but a NEWER traffic header sample says 30%.
+        let u = json!({
+            "official": { "5h": { "utilization": 1.0, "reset": FUTURE_RESET_ISO, "status": "rejected" } },
+            "headers": { "5h": { "utilization": 0.30, "reset": FUTURE_RESET_ISO, "status": "allowed" } },
+            "quota_observed_at": {
+                "official": { "5h": "2027-01-14T00:00:00.000Z" },
+                "headers": { "5h": "2027-01-15T00:00:00.000Z" },
+            },
+        });
+        assert!(official_quota_admission(Some(&u), NOW_MS).is_none());
+    }
+
+    #[test]
+    fn older_header_sample_does_not_override_a_fresh_rejected_probe() {
+        // Headers carry an older reading; the newer rejected probe must win.
+        let u = json!({
+            "official": { "5h": { "utilization": 1.0, "reset": FUTURE_RESET_ISO, "status": "rejected" } },
+            "headers": { "5h": { "utilization": 0.30, "reset": FUTURE_RESET_ISO, "status": "allowed" } },
+            "quota_observed_at": {
+                "official": { "5h": "2027-01-15T07:00:00.000Z" },
+                "headers": { "5h": "2027-01-14T00:00:00.000Z" },
+            },
+        });
+        let out = official_quota_admission(Some(&u), NOW_MS).expect("must block");
+        assert_eq!(out.util_5h_pct, Some(100.0));
+    }
+
+    #[test]
+    fn header_confirming_full_keeps_the_block() {
+        let u = unified_with(
+            json!({ "utilization": 1.0, "reset": FUTURE_RESET_ISO, "status": "rejected" }),
+            json!({ "utilization": 1.0, "reset": FUTURE_RESET_ISO, "status": "rejected" }),
+        );
+        let out = official_quota_admission(Some(&u), NOW_MS).expect("must block");
+        assert_eq!(out.util_5h_pct, Some(100.0));
+    }
+
+    #[test]
+    fn elapsed_reset_never_blocks() {
+        let past = "2026-12-01T00:00:00.000Z";
+        let u = unified_with(
+            json!({ "utilization": 1.0, "reset": past, "status": "rejected" }),
+            json!({}),
+        );
+        assert!(official_quota_admission(Some(&u), NOW_MS).is_none());
+    }
+
+    #[test]
+    fn seven_day_window_blocks_independently() {
+        let u = json!({
+            "official": {
+                "7d": { "utilization": 1.0, "reset": FUTURE_RESET_ISO, "status": "rejected" },
+            },
+            "headers": { "7d": { "utilization": 0.9, "reset": FUTURE_RESET_ISO, "status": "allowed" } },
+            "quota_observed_at": {
+                "official": { "7d": "2027-01-15T07:00:00.000Z" },
+                "headers": { "7d": "2027-01-14T00:00:00.000Z" },
+            },
+        });
+        let out = official_quota_admission(Some(&u), NOW_MS).expect("must block");
+        assert_eq!(out.util_7d_pct, Some(100.0));
+        assert_eq!(out.util_5h_pct, None);
+    }
+
+    #[test]
+    fn recovery_probe_pushes_the_fresh_healthy_reading() {
+        // The probe once said rejected (100% pushed); a later probe now reads 30%.
+        let u = json!({
+            "official": { "5h": { "utilization": 0.30, "reset": FUTURE_RESET_ISO, "status": "allowed" } },
+            "quota_observed_at": { "official": { "5h": "2027-01-15T07:00:00.000Z" } },
+        });
+        let out = official_quota_admission(Some(&u), NOW_MS).expect("must surface recovery");
+        assert_eq!(out.util_5h_pct, Some(30.0));
+        assert_eq!(out.reset_5h_at_ms, None);
+    }
+
+    #[test]
+    fn elapsed_reset_recovery_pushes_zero() {
+        // The probe's window still says 100% but its reset boundary has passed.
+        let u = json!({
+            "official": { "5h": { "utilization": 1.0, "reset": "2027-01-14T00:00:00.000Z", "status": "rejected" } },
+            "quota_observed_at": { "official": { "5h": "2027-01-13T00:00:00.000Z" } },
+        });
+        let out = official_quota_admission(Some(&u), NOW_MS).expect("must surface recovery");
+        assert_eq!(out.util_5h_pct, Some(0.0));
+        assert_eq!(out.reset_5h_at_ms, None);
+    }
+
+    #[test]
+    fn no_official_sample_no_recovery_push() {
+        // Never probed: nothing to recover, nothing to push.
+        let u = json!({
+            "official": { "5h": { "utilization": 0.30, "reset": FUTURE_RESET_ISO, "status": "allowed" } },
+        });
+        assert!(official_quota_admission(Some(&u), NOW_MS).is_none());
+    }
+
+    #[test]
+    fn empty_unified_never_blocks() {
+        assert!(official_quota_admission(None, NOW_MS).is_none());
+        assert!(official_quota_admission(Some(&json!({})), NOW_MS).is_none());
+    }
+
+    #[test]
+    fn stale_marker_on_official_window_prevents_block() {
+        let u = unified_with(
+            json!({ "utilization": 1.0, "reset": FUTURE_RESET_ISO, "status": "rejected", "stale": true, "stale_reason": "reset_elapsed" }),
+            json!({}),
+        );
+        assert!(official_quota_admission(Some(&u), NOW_MS).is_none());
+    }
+}

@@ -671,6 +671,10 @@ pub struct VmRuntimeRecord {
     #[serde(default)]
     pub slot_work_root: Option<String>,
     #[serde(default)]
+    pub slot_timezone: Option<String>,
+    #[serde(default)]
+    pub slot_locale: Option<String>,
+    #[serde(default)]
     pub persona_preset: Option<String>,
     #[serde(default)]
     pub prompt_mask_override: Option<String>,
@@ -717,6 +721,9 @@ pub const CAP_CALLER_CWD: &str = "caller_cwd";
 pub const CAP_CALLER_CWD_ENV_PASSTHROUGH_V1: &str = "caller_cwd_env_passthrough_v1";
 /// CRAG `/internal/v1/messages/count_tokens` `prompt_spec` + `builtin_task_kind` system-assembly capability.
 pub const CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1: &str = "crag_count_tokens_prompt_spec_v1";
+/// CRAG accepts dispatch `cache_ttl: "none"` (zero synthetic breakpoints, caller markers only;
+/// dofastted/crag#119). Older kernels reject `"none"` with HTTP 400, so this gate is mandatory.
+pub const CAP_REQUEST_CACHE_TTL_NONE: &str = "request_cache_ttl_none";
 
 /// Which CRAG rolling-compat `body.crag_*` fields a Claude slot kernel accepts
 /// (Rust parity of Node `gateCragBody` in `src/lib/transport/go-worker-client.mjs`).
@@ -796,6 +803,20 @@ impl VmRuntimeRecord {
         }
         self.has_kernel_capability(CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1)
             || runtime.get(CAP_CRAG_COUNT_TOKENS_PROMPT_SPEC_V1) == Some(&true)
+    }
+
+    /// True when this slot is a CRAG kernel advertising `request_cache_ttl_none` in its record
+    /// or live per-node `runtime_capabilities` (safe to send `cache_ttl: "none"`).
+    /// Non-CRAG slots always return `false`.
+    pub fn supports_request_cache_ttl_none_with_runtime(
+        &self,
+        runtime: &BTreeMap<String, bool>,
+    ) -> bool {
+        if !self.dataplane.eq_ignore_ascii_case("crag") {
+            return false;
+        }
+        self.has_kernel_capability(CAP_REQUEST_CACHE_TTL_NONE)
+            || runtime.get(CAP_REQUEST_CACHE_TTL_NONE) == Some(&true)
     }
     /// Returns true when `model` is currently denied by `model_denied_until` or cooling/denied
     /// in `model_states` at `now_ms`.

@@ -1281,6 +1281,26 @@ pub fn parse_vm_runtime_record(
         .filter(|s| !s.is_empty())
         .map(CompactString::from);
     let slot_epoch = obj.get("slot_epoch").and_then(|v| v.as_u64()).unwrap_or(0);
+    // Dedicated KVM probes may omit both fields. Prefer the configured VM over
+    // older records that store these facts only in the fingerprint or profile.
+    let slot_setting = |key: &str, limit: usize| {
+        [
+            obj.get(key),
+            obj.get("fingerprint").and_then(|fp| fp.get(key)),
+            obj.get("machine_profile").and_then(|mp| mp.get(key)),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|v| v.as_str())
+        .map(str::trim)
+        .find(|s| {
+            !s.is_empty()
+                && s.len() <= limit
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_-+./@".contains(&b))
+        })
+        .map(str::to_owned)
+    };
 
     Some(VmRuntimeRecord {
         vm_id: CompactString::from(id),
@@ -1304,6 +1324,8 @@ pub fn parse_vm_runtime_record(
         virtual_cwd,
         slot_os_family,
         slot_work_root,
+        slot_timezone: slot_setting("timezone", 128),
+        slot_locale: slot_setting("locale", 64),
         persona_preset,
         prompt_mask_override,
         model_denied_until,
@@ -2148,12 +2170,16 @@ mod tests {
                 "dataplane": "crag",
                 "runtime": { "type": "kvm" },
                 "virtual_cwd": "/Users/stale3os/work",
-                "machine_profile": { "virtual_cwd": "/Users/stale3os/work" },
+                "timezone": "Asia/Tokyo",
+                "fingerprint": { "timezone": "UTC", "locale": " " },
+                "machine_profile": { "virtual_cwd": "/Users/stale3os/work", "locale": "ja-JP" },
                 "capabilities": ["caller_cwd_env_passthrough_v1"]
             }),
             json!({}),
         );
         assert_eq!(kvm_stale.virtual_cwd, None);
+        assert_eq!(kvm_stale.slot_timezone.as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(kvm_stale.slot_locale.as_deref(), Some("ja-JP"));
         assert!(kvm_stale.accepts_caller_cwd());
     }
 

@@ -343,6 +343,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-evidence-") as temporary:
                     "login": True,
                     "proxy_id": "first",
                     "proxy_url": PROXY,
+                    "proxy_sha256": sha256(PROXY.encode()).hexdigest(),
                 },
             )
             == {"ok": True}

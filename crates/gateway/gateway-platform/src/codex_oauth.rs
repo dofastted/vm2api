@@ -27,8 +27,9 @@ use gateway_ir::{
 };
 use gateway_proto::wire::error_localize::is_context_length_exceeded_message;
 use gateway_proto::wire::openai_responses::{
-    codex_encrypted_content_allowed_on_account, record_codex_encrypted_content_owner,
-    sanitize_codex_client_metadata_map, serialize_ascii_json_string,
+    codex_encrypted_content_allowed_on_account, is_responses_video_item,
+    record_codex_encrypted_content_owner, sanitize_codex_client_metadata_map,
+    serialize_ascii_json_string,
 };
 use http::{HeaderMap, HeaderName, HeaderValue};
 use serde::ser::SerializeMap;
@@ -2012,6 +2013,10 @@ fn apply_unfit_strict_downgrade_in_tool_array(
     }
 }
 
+fn is_responses_video_state(item: &Value) -> bool {
+    item["type"] == "input_video_reference" || is_responses_video_item(item)
+}
+
 fn sanitize_native_codex_input_items(
     items: &mut Vec<Value>,
     ctx: &SlotContext,
@@ -2023,6 +2028,20 @@ fn sanitize_native_codex_input_items(
     items.retain_mut(|item| {
         if is_gateway_marked_gemini_reasoning_item_raw(item) {
             return false;
+        }
+        // Match the flat rebuild's credential boundary even on native passthrough.
+        if switched_or_purified {
+            if is_responses_video_state(item) {
+                return false;
+            }
+            if let Some(parts) = item.get_mut("content").and_then(Value::as_array_mut)
+                && !parts.is_empty()
+            {
+                parts.retain(|part| !is_responses_video_state(part));
+                if parts.is_empty() {
+                    return false;
+                }
+            }
         }
         let Some(obj) = item.as_object_mut() else {
             return true;
@@ -3754,6 +3773,9 @@ fn sealed_thinking_to_responses_item_for_slot(
             proto: VendorProto::OpenAiResponses,
             payload,
         } => {
+            if switched_or_purified && is_responses_video_state(payload) {
+                return None;
+            }
             if payload
                 .get("id")
                 .and_then(Value::as_str)
@@ -3842,6 +3864,8 @@ pub struct ResponsesUpstreamEventDecoder {
     text_by_key: HashMap<String, usize>,
     text_slots: Vec<TextItemState>,
     images_sent: std::collections::HashSet<String>,
+    video_by_key: HashMap<String, u32>,
+    pending_video: HashMap<u32, Value>,
     tool_by_key: HashMap<String, usize>,
     tool_slots: Vec<ToolCallItemState>,
     open_tool_slot: Option<usize>,
@@ -4473,6 +4497,75 @@ impl ResponsesUpstreamEventDecoder {
                     }
                 }
             }
+            _ if is_responses_video_item(item) => {
+                // Calls and their outputs share call_id, so scope aliases by type.
+                // Keep the aliases after completion to deduplicate the terminal replay.
+                let keys = [
+                    item["call_id"]
+                        .as_str()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|id| format!("{item_type}:call:{id}")),
+                    id_key.map(|key| format!("{item_type}:{key}")),
+                    idx_key.map(|key| format!("{item_type}:{key}")),
+                ];
+                if !is_done && keys.iter().all(Option::is_none) {
+                    return; // No identity with which to pair a subsequent .done.
+                }
+                let existing = keys
+                    .iter()
+                    .flatten()
+                    .find_map(|key| self.video_by_key.get(key).copied());
+                let index = existing.unwrap_or_else(|| self.alloc_index());
+                self.video_by_key
+                    .extend(keys.into_iter().flatten().map(|key| (key, index)));
+
+                let mut payload = if let Some(index) = existing {
+                    if !is_done {
+                        return;
+                    }
+                    let Some(mut added) = self.pending_video.remove(&index) else {
+                        return;
+                    };
+                    // Some upstreams only repeat changed fields on .done.
+                    if let (Some(prior), Some(done)) = (added.as_object_mut(), item.as_object()) {
+                        if prior.get("status").and_then(Value::as_str) == Some("in_progress") {
+                            prior.remove("status");
+                        }
+                        prior.extend(done.clone());
+                    }
+                    added
+                } else {
+                    item.clone()
+                };
+                if let Some(id) = item_id
+                    && payload["id"].is_null()
+                {
+                    payload["id"] = Value::from(id);
+                }
+                // A client read may omit execution. Do not lose the call_id if
+                // it only arrives on the terminal replay of a sparse .done.
+                if is_done
+                    && payload["execution"] != "server"
+                    && payload["file_id"].is_null()
+                    && payload["call_id"]
+                        .as_str()
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    self.pending_video.insert(index, payload);
+                    return;
+                }
+                self.ensure_message_started(out);
+                let sealed = if is_done {
+                    SealedBlob::Opaque {
+                        proto: VendorProto::OpenAiResponses,
+                        payload,
+                    }
+                } else {
+                    self.pending_video.insert(index, payload.clone());
+                    SealedBlob::ResponsesVideoItemAdded { item: payload }
+                };
+                out.push(FlatStreamEvent::SealedThinking { index, sealed });
+            }
             "image_generation_call" if is_done => {
                 if item["status"].as_str().is_some_and(|s| s != "completed") {
                     return;
@@ -4979,6 +5072,7 @@ impl ResponsesUpstreamEventDecoder {
                 out.push(FlatStreamEvent::Stop {
                     reason: stop_reason,
                     stop_sequence: None,
+                    safeguard_results: None,
                 });
             }
             _ => {}
@@ -5266,24 +5360,209 @@ mod tests {
 
     #[test]
     fn responses_video_tool_outputs_replay_as_user_items() {
+        use crate::api_direct::{OpenAiApiDirectBuilder, OpenAiDirectWireMode};
         use gateway_proto::wire::{InboundParser, openai_responses::OpenAiResponsesWireParser};
         for name in ["video_metadata_call", "video_read_call"] {
             let call = json!({"type":name,"call_id":"vc_1","video_id":"clip"});
             let result = json!({"type":format!("{name}_output"),"call_id":"vc_1","output":[]});
-            let raw = serde_json::to_vec(&json!({"model":"gpt-6.3-astra",
-                "input":[{"role":"user","content":"inspect clip"},call,result]}))
-            .unwrap();
+            let reference =
+                json!({"type":"input_video_reference","execution":"client","video_id":"clip"});
+            let raw = json!({"model":"gpt-6.3-astra","input":[
+                {"role":"user","content":[{"type":"input_text","text":"inspect"},reference]},
+                call,result
+            ]});
             let mut req = OpenAiResponsesWireParser
-                .parse(&raw, &HeaderMap::new())
+                .parse(&serde_json::to_vec(&raw).unwrap(), &HeaderMap::new())
                 .unwrap();
             req.after_parse();
+            assert_eq!(req.items[req.items.len() - 2].role, FlatRole::Assistant);
             assert_eq!(req.items.last().unwrap().role, FlatRole::User);
             let draft = AttemptDraft::from_shared(Arc::new(req));
-            let ctx = SlotContext::new(TargetChannel::CodexOAuth, "video-slot");
-            let payload = CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap().payload;
-            assert_eq!(payload.input[1], call);
-            assert_eq!(payload.input[2], result);
+            let native = CodexOAuthBuilder::new().with_envelope_config(CodexKernelEnvelopeConfig {
+                raw_inbound_body: Some(raw),
+                ..Default::default()
+            });
+            let direct = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses);
+            for (switched, purified) in [(false, false), (true, false), (false, true)] {
+                let mut ctx = SlotContext::new(TargetChannel::CodexOAuth, "video-slot");
+                ctx.slot_switched = switched;
+                ctx.session_purified = purified;
+                let mut api_ctx = ctx.clone();
+                api_ctx.channel = TargetChannel::ApiDirect(WireProtocol::OpenAiResponses);
+                for body in [
+                    json!(CodexOAuthBuilder::new().fill(&draft, &ctx).unwrap().payload),
+                    json!(native.fill(&draft, &ctx).unwrap().payload),
+                    json!(direct.fill(&draft, &api_ctx).unwrap().payload),
+                ] {
+                    let input = &body["input"];
+                    assert_eq!(input[0]["content"][0]["text"], "inspect");
+                    if switched || purified {
+                        assert_eq!(input.as_array().unwrap().len(), 1);
+                        assert_eq!(input[0]["content"].as_array().unwrap().len(), 1);
+                    } else {
+                        assert_eq!(input[0]["content"][1], reference);
+                        assert_eq!(input[1], call);
+                        assert_eq!(input[2], result);
+                    }
+                }
+            }
         }
+    }
+
+    #[test]
+    fn responses_video_callbacks_survive_json_sse_and_websocket_once_in_order() {
+        use gateway_proto::wire::anthropic::{AnthropicResponseRenderer, AnthropicStreamEncoder};
+        use gateway_proto::wire::openai_responses::{
+            OpenAiResponsesResponseRenderer, OpenAiResponsesStreamEncoder,
+        };
+        use gateway_proto::wire::{ClientResponseRenderer, ClientStreamEncoder};
+
+        let metadata = json!({"type":"video_metadata_call","id":"vm_1","call_id":"call_meta",
+            "execution":"client","video_id":"clip"});
+        let read = json!({"type":"video_read_call","id":"vr_1","call_id":"call_read",
+            "execution":"client","video_id":"clip","status":"completed","start_seconds":0.25,
+            "end_seconds":2.5,"frames":{"fps":2},"modalities":["frames","audio"]});
+        let message = json!({"type":"message","role":"assistant","id":"msg_1",
+            "content":[{"type":"output_text","text":"inspecting"}]});
+        let meta_result = json!({"type":"video_metadata_call_output","call_id":"call_meta",
+            "output":{"duration_seconds":3.5}});
+        let read_result = json!({"type":"video_read_call_output","call_id":"call_read",
+            "output":[{"type":"input_text","text":"frame"}]});
+        let server_read = json!({"type":"video_read_call","id":"vr_2","execution":"server",
+            "file_id":"file-sample","start_seconds":0,"end_seconds":1});
+        let unknown = json!({"type":"video_unknown_call","call_id":"ignored"});
+        let response = json!({"id":"resp_1","status":"completed",
+            "output":[metadata,read,message,meta_result,read_result,server_read,unknown]});
+        for mode in ["json", "stream", "compact", "terminal_only"] {
+            let mut decoder = ResponsesUpstreamEventDecoder::new();
+            let mut events = Vec::new();
+            if mode == "json" {
+                decoder.decode_json_events(&response, &mut events).unwrap();
+            } else {
+                let mut frames =
+                    vec![json!({"type":"response.created","response":{"id":"resp_1"}})];
+                if mode != "terminal_only" {
+                    let read_done = if mode == "compact" {
+                        read.clone()
+                    } else {
+                        // The terminal envelope supplies the missing call_id and read options.
+                        json!({"type":"video_read_call","status":"completed"})
+                    };
+                    frames.extend([
+                        json!({"type":"response.output_item.added","output_index":0,"item":metadata}),
+                        json!({"type":"response.output_item.added","output_index":1,
+                            "item":{"type":"video_read_call","id":"vr_1","status":"in_progress"}}),
+                        // A later message can arrive before either video callback completes.
+                        json!({"type":"response.output_item.done","output_index":2,"item":message}),
+                        json!({"type":"response.output_item.done","item_id":"vr_1","item":read_done}),
+                        json!({"type":"response.output_item.done","output_index":0,
+                            "item":{"type":"video_metadata_call"}}),
+                        json!({"type":"response.output_item.done","item":metadata}),
+                        json!({"type":"response.output_item.done","output_index":3,"item":meta_result}),
+                        json!({"type":"response.output_item.done","output_index":4,"item":read_result}),
+                        json!({"type":"response.output_item.done","output_index":5,"item":server_read}),
+                        json!({"type":"response.output_item.done","output_index":6,"item":unknown}),
+                    ]);
+                }
+                let mut terminal = response.clone();
+                if mode == "compact" {
+                    terminal["output"] = json!([]);
+                }
+                frames.push(json!({"type":"response.completed","response":terminal}));
+                for frame in frames {
+                    decoder
+                        .decode_chunk(None, &frame.to_string(), &mut events)
+                        .unwrap();
+                }
+                decoder.finish(&mut events).unwrap();
+            }
+
+            let mut collector = FlatResultCollector::new();
+            let mut sse = OpenAiResponsesStreamEncoder::new_sse();
+            let mut ws = OpenAiResponsesStreamEncoder::new_websocket();
+            let mut foreign = AnthropicStreamEncoder::new();
+            let mut sse_bytes = bytes::BytesMut::new();
+            let mut foreign_bytes = bytes::BytesMut::new();
+            let mut ws_frames = Vec::<Value>::new();
+            for event in events {
+                collector.push(event.clone());
+                sse.encode(event.clone(), &mut sse_bytes).unwrap();
+                foreign.encode(event.clone(), &mut foreign_bytes).unwrap();
+                for frame in ws.encode_ws_frames(event).unwrap() {
+                    ws_frames.push(serde_json::from_str(&frame).unwrap());
+                }
+            }
+            let sse_frames: Vec<Value> = std::str::from_utf8(&sse_bytes)
+                .unwrap()
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .map(|data| serde_json::from_str(data).unwrap())
+                .collect();
+            let collected = collector.finish().unwrap();
+            let rendered = OpenAiResponsesResponseRenderer.render(&collected).unwrap();
+            let aggregate: Value = serde_json::from_slice(&rendered.body).unwrap();
+            for frames in [&sse_frames, &ws_frames] {
+                let terminal = frames.last().unwrap();
+                assert_eq!(terminal["type"], "response.completed");
+                for index in [0, 1, 3, 4, 5] {
+                    let mut pair = frames.iter().filter(|frame| frame["output_index"] == index);
+                    assert_eq!(pair.next().unwrap()["type"], "response.output_item.added");
+                    let done = pair.next().unwrap();
+                    assert_eq!(done["type"], "response.output_item.done");
+                    assert_eq!(done["item"], response["output"][index], "{mode} {index}");
+                    assert!(
+                        pair.next().is_none(),
+                        "duplicate video event: {mode} {index}"
+                    );
+                }
+                for result in [&aggregate, &terminal["response"]] {
+                    assert_eq!(result["output"].as_array().unwrap().len(), 6);
+                    assert_eq!(result["output"][2]["content"][0]["text"], "inspecting");
+                    for index in [0, 1, 3, 4, 5] {
+                        assert_eq!(result["output"][index], response["output"][index], "{mode}");
+                    }
+                }
+            }
+            let other = AnthropicResponseRenderer.render(&collected).unwrap();
+            for bytes in [foreign_bytes.as_ref(), other.body.as_ref()] {
+                let text = std::str::from_utf8(bytes).unwrap();
+                assert!(text.contains("inspecting"));
+                assert!(!text.contains("video_") && !text.contains("call_read"));
+            }
+        }
+    }
+
+    #[test]
+    fn responses_video_added_alone_is_not_a_completed_callback() {
+        use gateway_proto::wire::openai_responses::OpenAiResponsesStreamEncoder;
+        let mut decoder = ResponsesUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        for frame in [
+            json!({"type":"response.output_item.added","output_index":0,
+                "item":{"type":"video_read_call","id":"vr_1","status":"in_progress"}}),
+            json!({"type":"response.incomplete","response":{"output":[]}}),
+        ] {
+            decoder
+                .decode_chunk(None, &frame.to_string(), &mut events)
+                .unwrap();
+        }
+        let mut collector = FlatResultCollector::new();
+        let mut ws = OpenAiResponsesStreamEncoder::new_websocket();
+        let mut frames = Vec::<Value>::new();
+        for event in events {
+            collector.push(event.clone());
+            for frame in ws.encode_ws_frames(event).unwrap() {
+                frames.push(serde_json::from_str(&frame).unwrap());
+            }
+        }
+        assert!(collector.finish().unwrap().blocks.is_empty());
+        assert!(
+            !frames
+                .iter()
+                .any(|frame| frame["type"] == "response.output_item.done")
+        );
+        assert_eq!(frames.last().unwrap()["type"], "response.incomplete");
+        assert_eq!(frames.last().unwrap()["response"]["output"], json!([]));
     }
 
     #[test]
@@ -7223,6 +7502,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ] {
             for line in cross_enc.encode_ws_frames(ev).unwrap() {

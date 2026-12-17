@@ -363,6 +363,19 @@ fn extract_meta(
                 out.insert("tos_accepted".into(), Value::Bool(*b));
             }
         }
+        // `unified` marks an AGY >= 1.5.2x unified consumer token (#4392). Only an explicit
+        // boolean counts: a missing key stays missing, so the host never infers the account
+        // type from a bare refresh token or from whichever OAuth client accepted the refresh.
+        if !out.contains_key("unified") {
+            let raw = if doc.contains_key("unified") {
+                doc.get("unified")
+            } else {
+                doc.get("isUnified")
+            };
+            if let Some(Value::Bool(b)) = raw {
+                out.insert("unified".into(), Value::Bool(*b));
+            }
+        }
         let mut pick2 = |key: &str, src: &[&str], pat: &Regex, extra: &dyn Fn(&str) -> bool| {
             if out.contains_key(key) {
                 return;
@@ -686,6 +699,7 @@ pub fn format_for_host(n: &Value) -> Value {
         "oauth_client_id",
         "is_gcp_tos",
         "tos_accepted",
+        "unified",
         "project_id",
         "principal_email",
         "firebase_id_token",
@@ -693,7 +707,7 @@ pub fn format_for_host(n: &Value) -> Value {
         let Some(v) = src.get(k) else { continue };
         let keep = match k {
             "expiry_timestamp" => !v.is_null(),
-            "is_gcp_tos" | "tos_accepted" => v.is_boolean(),
+            "is_gcp_tos" | "tos_accepted" | "unified" => v.is_boolean(),
             _ => crate::jsv::truthy(v),
         };
         if keep {
@@ -701,4 +715,102 @@ pub fn format_for_host(n: &Value) -> Value {
         }
     }
     Value::Object(m)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    // Fabricated values only: structurally valid, matching no real account.
+    const RT: &str = "1//synthetic-refresh-token-for-tests";
+    const AT: &str = "ya29.synthetic-access-token-for-tests";
+
+    fn host_payload(input: &Value) -> Value {
+        let n = normalize_import(input, Some(0)).expect("import must normalize");
+        format_for_host(&n)
+    }
+
+    /// #4392: AGY's unified consumer export nests the credential under `token` and marks the
+    /// account with `unified: true`. That boolean must reach the host, or the host cannot tell a
+    /// unified consumer token from a GCP one once a cloud client accepts the refresh.
+    #[test]
+    fn unified_boolean_survives_nested_token_import() {
+        let out = host_payload(&json!({
+            "token": {"access_token": AT, "refresh_token": RT, "expiry": "2099-01-01T00:00:00Z"},
+            "auth_method": "consumer",
+            "unified": true,
+            "id_token_email": "synthetic@example.invalid",
+        }));
+        assert_eq!(out.get("unified"), Some(&Value::Bool(true)));
+        assert_eq!(
+            out.get("auth_method").and_then(Value::as_str),
+            Some("consumer")
+        );
+        assert_eq!(out.get("refresh_token").and_then(Value::as_str), Some(RT));
+    }
+
+    /// `false` is a real answer ("explicitly not unified") and must not be dropped like a
+    /// missing key, which is what a truthiness filter would do.
+    #[test]
+    fn unified_false_is_preserved_and_missing_stays_missing() {
+        let explicit_false = host_payload(&json!({
+            "refresh_token": RT, "auth_method": "consumer", "unified": false,
+        }));
+        assert_eq!(explicit_false.get("unified"), Some(&Value::Bool(false)));
+
+        let absent = host_payload(&json!({"refresh_token": RT, "auth_method": "consumer"}));
+        assert!(
+            !absent.as_object().expect("object").contains_key("unified"),
+            "a missing marker must stay missing, never default to a value"
+        );
+    }
+
+    /// Only a real boolean counts. A string/number/null `unified` is ignored rather than
+    /// coerced, so no account type can be inferred from untrusted shapes.
+    #[test]
+    fn non_boolean_unified_is_ignored() {
+        for raw in [json!("true"), json!(1), json!(null), json!({"v": true})] {
+            let out = host_payload(&json!({"refresh_token": RT, "unified": raw}));
+            assert!(
+                !out.as_object().expect("object").contains_key("unified"),
+                "non-boolean unified must be ignored, got {raw}"
+            );
+        }
+    }
+
+    /// The marker also has to survive the wrapper/array shapes the panel accepts, including
+    /// inheritance from an enclosing account object.
+    #[test]
+    fn unified_survives_wrapper_and_credentials_shapes() {
+        let wrapped = host_payload(&json!({
+            "oauth_account": {"refresh_token": RT, "auth_method": "consumer", "unified": true},
+        }));
+        assert_eq!(wrapped.get("unified"), Some(&Value::Bool(true)));
+
+        let creds = host_payload(&json!({
+            "credentials": {"refresh_token": RT},
+            "auth_method": "consumer",
+            "unified": true,
+        }));
+        assert_eq!(creds.get("unified"), Some(&Value::Bool(true)));
+
+        let list = normalize_import_list(&json!([{
+            "refresh_token": RT, "auth_method": "consumer", "unified": true,
+        }]));
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            format_for_host(&list[0]).get("unified"),
+            Some(&Value::Bool(true))
+        );
+    }
+
+    /// A bare refresh token carries no account evidence: nothing may be invented for it.
+    #[test]
+    fn bare_refresh_token_gets_no_unified_marker() {
+        let out = host_payload(&json!(RT));
+        assert_eq!(out.get("refresh_token").and_then(Value::as_str), Some(RT));
+        assert!(!out.as_object().expect("object").contains_key("unified"));
+        assert!(!out.as_object().expect("object").contains_key("auth_method"));
+    }
 }

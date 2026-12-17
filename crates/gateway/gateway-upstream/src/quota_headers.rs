@@ -65,6 +65,105 @@ pub struct CodexRuntimePersistEvent {
     pub critical: bool,
 }
 
+/// One `anthropic-ratelimit-unified-<window>-*` reading exactly as upstream sent it: the raw
+/// utilization (ratio or percent, not rounded through the scheduler's `f32` percent), the
+/// reset header text and the status string verbatim.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnthropicQuotaWindowHeader {
+    pub utilization: Option<f64>,
+    pub reset: Option<String>,
+    pub status: Option<String>,
+}
+
+impl AnthropicQuotaWindowHeader {
+    fn read(headers: &HeaderMap, window: &str) -> Option<Self> {
+        let name = |field: &str| format!("anthropic-ratelimit-unified-{window}-{field}");
+        let text = |field: &str| {
+            header_str(headers, &name(field))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let w = Self {
+            utilization: text("utilization")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0),
+            reset: text("reset"),
+            status: text("status"),
+        };
+        (w.utilization.is_some() || w.reset.is_some() || w.status.is_some()).then_some(w)
+    }
+}
+
+/// Passive Anthropic unified quota snapshot emitted by the Rust dataplane after every upstream
+/// response, for write-behind into `accounts.extra.unified.headers` (Node's
+/// `accountQuota.ingestHeaders`, `account-quota.mjs:1093`). `sampled_at_ms` is stamped at
+/// ingress so late or out-of-order deliveries can never overwrite a newer stored window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnthropicQuotaPersistEvent {
+    pub vm_id: CompactString,
+    /// The scheduler node's `account_session_key` (the account row id) at dispatch time.
+    pub account_id: CompactString,
+    pub sampled_at_ms: u64,
+    /// The hop's request start (`checkResetWindowWrite`'s `startedAtMs`).
+    pub request_started_at_ms: u64,
+    pub http_status: u16,
+    pub five_hour: Option<AnthropicQuotaWindowHeader>,
+    pub seven_day: Option<AnthropicQuotaWindowHeader>,
+    pub seven_day_oi: Option<AnthropicQuotaWindowHeader>,
+    pub representative_claim: Option<String>,
+    pub overage_status: Option<String>,
+}
+
+impl AnthropicQuotaPersistEvent {
+    pub fn window(&self, key: &str) -> Option<&AnthropicQuotaWindowHeader> {
+        match key {
+            "5h" => self.five_hour.as_ref(),
+            "7d" => self.seven_day.as_ref(),
+            "7d_oi" => self.seven_day_oi.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// Extract the passive unified quota snapshot from an Anthropic upstream response; `None` when
+/// the response carries no `anthropic-ratelimit-unified-*` window, claim or overage header.
+pub fn extract_anthropic_quota_persist_event(
+    vm_id: &str,
+    account_id: &str,
+    status: StatusCode,
+    headers: &HeaderMap,
+    sampled_at_ms: u64,
+    request_started_at_ms: u64,
+) -> Option<AnthropicQuotaPersistEvent> {
+    let (vm_id, account_id) = (vm_id.trim(), account_id.trim());
+    if vm_id.is_empty() || account_id.is_empty() {
+        return None;
+    }
+    let text = |name: &str| {
+        header_str(headers, name)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let ev = AnthropicQuotaPersistEvent {
+        vm_id: CompactString::from(vm_id),
+        account_id: CompactString::from(account_id),
+        sampled_at_ms,
+        request_started_at_ms,
+        http_status: status.as_u16(),
+        five_hour: AnthropicQuotaWindowHeader::read(headers, "5h"),
+        seven_day: AnthropicQuotaWindowHeader::read(headers, "7d"),
+        seven_day_oi: AnthropicQuotaWindowHeader::read(headers, "7d_oi"),
+        representative_claim: text("anthropic-ratelimit-unified-representative-claim"),
+        overage_status: text("anthropic-ratelimit-unified-overage-status"),
+    };
+    (ev.five_hour.is_some()
+        || ev.seven_day.is_some()
+        || ev.seven_day_oi.is_some()
+        || ev.representative_claim.is_some()
+        || ev.overage_status.is_some())
+    .then_some(ev)
+}
+
 /// Extended passive telemetry & error classification extracted from an upstream response.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PassiveUpstreamSignals {
@@ -1239,12 +1338,36 @@ fn is_license_error_text(text_lower: &str) -> bool {
         || text_lower.contains("license_unconfigured")
 }
 
-fn is_overloaded_text(text_lower: &str) -> bool {
+pub(crate) fn is_overloaded_text(text_lower: &str) -> bool {
     text_lower.contains("overloaded_error") || text_lower.contains("overloaded")
 }
 
 fn is_runtime_queue_full_text(text_lower: &str) -> bool {
     text_lower.contains("runtime_queue_full") || text_lower.contains("runtime queue is full")
+}
+
+/// The wrap kernel's own 503 when every process slot of the slot is taken (a finished session
+/// stays resident for `session_idle_ttl_seconds`): a local capacity limit of this slot, not an
+/// upstream overload. It arrives as a plain HTTP 503 with the kernel's `worker_error` kind and
+/// `no_capacity` code, for streaming and non-streaming requests alike. This classifier is not
+/// wrap-specific, so the wording alone is not enough: the body must be the kernel's JSON
+/// envelope, kind and code included. Without this the refusal sorts as `upstream_5xx`, which bans
+/// the node for 30s and burns same-account retries on a slot that has no room anyway.
+fn is_local_slot_capacity_body(raw: &str) -> bool {
+    const WORDING: &str = "no compatible capacity is currently available";
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| {
+            let error = v.get("error")?;
+            let kind = error.get("type")?.as_str()?;
+            let code = error.get("code")?.as_str()?;
+            let message = error.get("message")?.as_str()?;
+            (kind == "worker_error"
+                && code == "no_capacity"
+                && message.to_ascii_lowercase().contains(WORDING))
+            .then_some(())
+        })
+        .is_some()
 }
 
 fn has_short_window_zero(headers: &HeaderMap) -> bool {
@@ -1588,6 +1711,18 @@ pub fn classify_upstream_http_response(
             retry_after_sec: signals.retry_after_sec,
             ..Default::default()
         },
+        503 if body_snippet.is_some_and(is_local_slot_capacity_body) => {
+            UpstreamHttpClassification {
+                error_class: ErrorClass::KernelBusy,
+                retryable: true,
+                retry_same_account: false,
+                auth_dead: false,
+                refusal: false,
+                reason: CompactString::const_new("kernel_no_capacity"),
+                retry_after_sec: signals.retry_after_sec,
+                ..Default::default()
+            }
+        }
         500..=599 => {
             if text_lower.contains("acp_models_uninitialized") {
                 // CRAGGemini >= 0.6.18 already performs an in-process session/new retry plus a
@@ -2309,6 +2444,102 @@ mod tests {
     use super::*;
     use http::{HeaderName, HeaderValue};
 
+    fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    /// #4016: the passive persist event keeps every unified window (5h / 7d / 7d_oi) verbatim:
+    /// raw ratios (zero included), reset header text and upstream status strings.
+    #[test]
+    fn anthropic_quota_persist_event_keeps_raw_5h_7d_and_7d_oi_windows() {
+        let h = header_map(&[
+            ("anthropic-ratelimit-unified-5h-utilization", "0"),
+            ("anthropic-ratelimit-unified-5h-reset", "1800000000"),
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.42"),
+            ("anthropic-ratelimit-unified-7d-reset", "1800500000"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed_warning"),
+            ("anthropic-ratelimit-unified-7d_oi-utilization", "0.13"),
+            ("anthropic-ratelimit-unified-7d_oi-reset", "1800600000"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "allowed"),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "five_hour",
+            ),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+        ]);
+        let ev = extract_anthropic_quota_persist_event(
+            " vm-a ",
+            "acct-a",
+            StatusCode::OK,
+            &h,
+            1_700_000_000_123,
+            1_700_000_000_000,
+        )
+        .expect("unified headers present");
+        assert_eq!(ev.vm_id, "vm-a");
+        assert_eq!(ev.account_id, "acct-a");
+        assert_eq!(ev.sampled_at_ms, 1_700_000_000_123);
+        assert_eq!(ev.request_started_at_ms, 1_700_000_000_000);
+        assert_eq!(ev.http_status, 200);
+        assert_eq!(
+            ev.five_hour,
+            Some(AnthropicQuotaWindowHeader {
+                utilization: Some(0.0),
+                reset: Some("1800000000".into()),
+                status: Some("allowed".into()),
+            })
+        );
+        let w7 = ev.window("7d").unwrap();
+        assert_eq!(w7.utilization, Some(0.42), "no f32 percent round trip");
+        assert_eq!(w7.status.as_deref(), Some("allowed_warning"));
+        let oi = ev.window("7d_oi").unwrap();
+        assert_eq!(oi.utilization, Some(0.13));
+        assert_eq!(oi.reset.as_deref(), Some("1800600000"));
+        assert_eq!(ev.representative_claim.as_deref(), Some("five_hour"));
+        assert_eq!(ev.overage_status.as_deref(), Some("rejected"));
+    }
+
+    #[test]
+    fn anthropic_quota_persist_event_requires_unified_headers_and_identity() {
+        let none = header_map(&[("anthropic-ratelimit-requests-remaining", "10")]);
+        assert!(
+            extract_anthropic_quota_persist_event("vm", "acct", StatusCode::OK, &none, 1, 1)
+                .is_none()
+        );
+        let some = header_map(&[("anthropic-ratelimit-unified-5h-status", "rejected")]);
+        assert!(
+            extract_anthropic_quota_persist_event("", "acct", StatusCode::OK, &some, 1, 1)
+                .is_none()
+        );
+        assert!(
+            extract_anthropic_quota_persist_event("vm", " ", StatusCode::OK, &some, 1, 1).is_none()
+        );
+        let ev = extract_anthropic_quota_persist_event(
+            "vm",
+            "acct",
+            StatusCode::TOO_MANY_REQUESTS,
+            &some,
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(ev.http_status, 429);
+        assert_eq!(
+            ev.five_hour.unwrap().status.as_deref(),
+            Some("rejected"),
+            "status-only window still surfaces"
+        );
+        assert!(ev.seven_day.is_none());
+    }
+
     #[test]
     fn parse_retry_after_sec_supports_http_date_imf_fixdate_rfc850_and_asctime() {
         // Wed, 21 Oct 2015 07:28:00 GMT == 1445412480000 ms
@@ -2711,6 +2942,61 @@ mod tests {
         assert_eq!(sse.error_class, ErrorClass::RateLimit429);
         assert!(sse.retryable);
         assert_eq!(sse.retry_after_sec, Some(9));
+    }
+
+    #[test]
+    fn classifies_wrap_kernel_slot_capacity_503_as_kernel_busy() {
+        let headers = HeaderMap::new();
+        // The wrap kernel's refusal when every process slot of the slot is taken, as captured from
+        // a production slot: a plain 503 with this body, for streaming and non-streaming requests.
+        const KERNEL_BODY: &str = r#"{"ok":false,"error":{"type":"worker_error","code":"no_capacity","message":"no compatible capacity is currently available","status":503}}"#;
+        let classify = |status: StatusCode, body: Option<&str>| {
+            classify_upstream_http_response(status, &headers, body, 0)
+        };
+        let local = classify(StatusCode::SERVICE_UNAVAILABLE, Some(KERNEL_BODY));
+        assert_eq!(local.error_class, ErrorClass::KernelBusy);
+        assert!(local.retryable);
+        assert!(!local.retry_same_account);
+        assert_eq!(local.reason.as_str(), "kernel_no_capacity");
+
+        // The same wording from anything but the kernel's envelope is not this condition.
+        for body in [
+            r#"{"type":"error","error":{"type":"api_error","message":"no compatible capacity is currently available"}}"#,
+            r#"{"ok":false,"error":{"type":"worker_error","code":"internal","message":"worker exited"}}"#,
+            r#"{"ok":false,"error":{"type":"worker_error","message":"no compatible capacity is currently available"}}"#,
+            r#"{"ok":false,"error":{"type":"worker_error","code":"internal","message":"no compatible capacity is currently available"}}"#,
+            r#"{"ok":false,"error":{"type":"api_error","code":"no_capacity","message":"no compatible capacity is currently available","status":503}}"#,
+            r#"{"ok":false,"error":{"type":"worker_error","code":"no_capacity","message":"worker exited","status":503}}"#,
+            "no compatible capacity is currently available",
+        ] {
+            let other = classify(StatusCode::SERVICE_UNAVAILABLE, Some(body));
+            assert_eq!(other.error_class, ErrorClass::Server5xx, "{body}");
+            assert_eq!(other.reason.as_str(), "upstream_5xx", "{body}");
+            assert!(other.retry_same_account, "{body}");
+        }
+        // An upstream overload with that wording stays a provider overload.
+        let overloaded = classify(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"no compatible capacity is currently available"}}"#,
+            ),
+        );
+        assert_eq!(overloaded.error_class, ErrorClass::Overloaded529);
+        assert_eq!(overloaded.reason.as_str(), "provider_overloaded");
+
+        // Only on 503, and only with a body.
+        let on_500 = classify(StatusCode::INTERNAL_SERVER_ERROR, Some(KERNEL_BODY));
+        assert_eq!(on_500.error_class, ErrorClass::Server5xx);
+        let no_body = classify(StatusCode::SERVICE_UNAVAILABLE, None);
+        assert_eq!(no_body.error_class, ErrorClass::Server5xx);
+
+        // The runtime queue wording keeps its own reason.
+        let queue = classify(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(r#"{"error":{"code":"runtime_queue_full"}}"#),
+        );
+        assert_eq!(queue.error_class, ErrorClass::KernelBusy);
+        assert_eq!(queue.reason.as_str(), "runtime_queue_full");
     }
 
     #[test]

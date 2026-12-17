@@ -501,6 +501,12 @@ pub struct CcNativeBuildOptions {
     /// Resolved & conversation-pinned prompt cache TTL (`x-kin-cache-ttl` -> body -> `routing.compatibility.cache_ttl` -> `1h`),
     /// capped to `5m` whenever `extended-cache-ttl-2025-04-11` is inactive or sticky-rejected.
     pub cache_ttl: Option<CacheTtl>,
+    /// dofastted/vm2api#4129: third-party request with zero cache signals routed to a CRAG slot
+    /// advertising `request_cache_ttl_none`. The gateway then adds no breakpoints of its own
+    /// (no rolling message breakpoint, no fixed `system` breakpoints) and the transport
+    /// envelope carries `cache_ttl: "none"` so CRAG injects none either. Caller-supplied
+    /// markers (if any) are still preserved. Default `false` keeps the existing behavior.
+    pub cache_breakpoints_none: bool,
 }
 
 /// Configured wrapper around [`CcNativeBuilder`].
@@ -865,10 +871,16 @@ impl CcNativeBuilder {
             gateway_ir::extract_caller_cwd_from_draft(draft)
         };
         let caller_only = ctx.channel == TargetChannel::CcNativeCrag && builtin_task_kind.is_none();
-        let caller_environment = if caller_only {
-            caller_environment_reminder(draft, &mut outbound_caller_cwd)
+        let cleaned_draft = caller_only.then(|| strip_caller_region(draft)).flatten();
+        let draft = cleaned_draft.as_ref().unwrap_or(draft);
+        let (caller_environment, slot_defaults) = if caller_only {
+            caller_environment_reminder(
+                draft,
+                &mut outbound_caller_cwd,
+                opts.prompt_sections.as_ref().map(|s| &s.environment),
+            )
         } else {
-            None
+            (None, Vec::new())
         };
         let local_render_cwd = (!caller_only).then(|| {
             outbound_caller_cwd
@@ -960,7 +972,7 @@ impl CcNativeBuilder {
                     let fp3 =
                         compute_fingerprint_from_text_utf16(fp3_source_text, CC_NATIVE_VERSION);
                     if resolved_sections.core_prompt || resolved_sections.behavior_guidance {
-                        Some(build_cc_2_1_337_fixed_system_blocks_with_options(
+                        let mut blocks = build_cc_2_1_337_fixed_system_blocks_with_options(
                             &fp3,
                             &model_lower,
                             local_render_cwd,
@@ -968,7 +980,15 @@ impl CcNativeBuilder {
                             default_ttl,
                             entrypoint,
                             subagent_telemetry.is_subagent,
-                        ))
+                        );
+                        if opts.cache_breakpoints_none {
+                            for block in &mut blocks {
+                                if let Some(obj) = block.as_object_mut() {
+                                    obj.remove("cache_control");
+                                }
+                            }
+                        }
+                        Some(blocks)
                     } else {
                         Some(build_cc_2_1_337_minimal_official_blocks(
                             &fp3,
@@ -1057,6 +1077,7 @@ impl CcNativeBuilder {
             default_ttl,
             allow_caching_scope,
             allow_extended_ttl,
+            !opts.cache_breakpoints_none,
         );
 
         // 13. Resolve session UUID, human-turn-derived `prompt_uuid`, and fresh per-attempt
@@ -1352,6 +1373,7 @@ impl CcNativeBuilder {
             opts,
             default_ttl,
             outbound_caller_cwd.as_deref(),
+            &slot_defaults,
             first_user_prefix_arg,
             tool_telemetry.is_tool_continuation,
             &ordered_wire_headers,
@@ -2792,23 +2814,112 @@ fn stripped_directive_as_pure_control(dir: &SystemDirective) -> Option<SystemDir
     })
 }
 
+// Surviving custom directives and embedded reminders must not reintroduce caller
+// locale settings. Keep ordinary text (e.g. "Language: Rust") outside the section.
+fn is_region_field(field: &str) -> bool {
+    field.split_once([':', '=']).is_some_and(|(label, _)| {
+        ["timezone", "time zone", "tz", "locale", "language"]
+            .iter()
+            .any(|key| label.trim().eq_ignore_ascii_case(key))
+    })
+}
+
+fn without_caller_region(text: &str) -> Option<String> {
+    if !text.contains("# Environment") && !text.contains("<env>") {
+        return None;
+    }
+    let mut in_env = false;
+    let mut output = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed == "<env>" || trimmed.starts_with("</") {
+            in_env = matches!(trimmed, "# Environment" | "<env>");
+        }
+        let start = offset;
+        offset += line.len();
+        let field = trimmed.trim_start_matches(['-', '*']).trim_start();
+        if in_env && is_region_field(field) {
+            output.get_or_insert_with(|| text[..start].to_owned());
+            continue;
+        }
+        // Older CC clients can put both region fields on the OS version bullet.
+        if in_env
+            && field
+                .split_once(':')
+                .is_some_and(|(k, _)| k.eq_ignore_ascii_case("OS Version"))
+            && let Some((pos, _)) = line
+                .match_indices(" - ")
+                .find(|(pos, _)| is_region_field(&line[pos + 3..]))
+        {
+            let out = output.get_or_insert_with(|| text[..start].to_owned());
+            out.push_str(&line[..pos]);
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        if let Some(out) = &mut output {
+            out.push_str(line);
+        }
+    }
+    output
+}
+
+fn strip_caller_region(draft: &AttemptDraft) -> Option<AttemptDraft> {
+    let mut cleaned = None;
+    for (index, dir) in draft.directives().iter().enumerate() {
+        if let Some(text) = without_caller_region(&dir.text) {
+            cleaned
+                .get_or_insert_with(|| draft.clone())
+                .directives_mut()[index]
+                .text = text;
+        }
+    }
+    for (index, item) in draft.items().iter().enumerate() {
+        if item.role != FlatRole::User || item.readonly_protected {
+            continue;
+        }
+        let FlatBlock::Text {
+            text,
+            signature: None,
+            ..
+        } = &item.block
+        else {
+            continue;
+        };
+        if !text.trim_start().starts_with("<system-reminder") {
+            continue;
+        }
+        if let Some(value) = without_caller_region(text) {
+            let item = &mut cleaned.get_or_insert_with(|| draft.clone()).items_mut()[index];
+            if let FlatBlock::Text { text, .. } = &mut item.block {
+                *text = value;
+            }
+        }
+    }
+    cleaned
+}
+
 // Recover only client facts from stripped CC boilerplate. Keep these as caller context,
 // never as VM process variables or instructions in the native system template.
-fn caller_environment_reminder(draft: &AttemptDraft, cwd: &mut Option<String>) -> Option<String> {
+fn caller_environment_reminder(
+    draft: &AttemptDraft,
+    cwd: &mut Option<String>,
+    env: Option<&CcPromptEnvConfig>,
+) -> (Option<String>, Vec<&'static str>) {
     let mut lines = Vec::new();
     for dir in draft.directives() {
-        if !matches!(
+        let stripped = matches!(
             dir.origin,
             DirectiveOrigin::OfficialHarness(
                 OfficialHarnessKind::OfficialEnvBlock | OfficialHarnessKind::TopSystemBoilerplate
             )
-        ) {
-            continue;
-        }
+        );
         let mut in_env = false;
         for line in dir.text.lines().map(str::trim) {
-            if line.starts_with('#') {
-                in_env = line == "# Environment";
+            if line.starts_with('#') || line == "<env>" || line == "</env>" {
+                in_env = matches!(line, "# Environment" | "<env>");
                 continue;
             }
             if !in_env {
@@ -2833,10 +2944,6 @@ fn caller_environment_reminder(draft: &AttemptDraft, cwd: &mut Option<String>) -
                 "Platform",
                 "Shell",
                 "OS Version",
-                "Timezone",
-                "Time zone",
-                "Language",
-                "Locale",
                 "Is a git repository",
                 "Is directory a git repo",
                 "Today's date",
@@ -2846,23 +2953,61 @@ fn caller_environment_reminder(draft: &AttemptDraft, cwd: &mut Option<String>) -
             .find(|label| key.trim().eq_ignore_ascii_case(label)) else {
                 continue;
             };
-            if !lines.iter().any(|(name, _)| *name == label) {
-                lines.push((label, value));
+            if !lines.iter().any(|(name, _, _)| *name == label) {
+                lines.push((label, value, stripped));
             }
         }
     }
+    // Directives that survive purification already carry their facts. Never let a
+    // missing project path request the slot's working directory or home directory.
+    let mut slot_defaults: Vec<_> = [
+        ("Platform", "platform"),
+        ("Shell", "shell"),
+        ("OS Version", "os_version"),
+    ]
+    .into_iter()
+    .filter(|(label, _)| !lines.iter().any(|(name, _, _)| name == label))
+    .map(|(_, key)| key)
+    .collect();
+    lines.retain(|(_, _, stripped)| *stripped);
+    for (key, label, enabled, value) in [
+        (
+            "timezone",
+            "Timezone",
+            env.is_none_or(|e| e.timezone),
+            env.and_then(|e| e.timezone_value.as_deref()),
+        ),
+        (
+            "locale",
+            "Language",
+            env.is_none_or(|e| e.locale),
+            env.and_then(|e| e.locale_value.as_deref()),
+        ),
+    ] {
+        if !enabled {
+            continue;
+        }
+        if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
+            lines.push((label, value, true));
+        } else {
+            slot_defaults.push(key);
+        }
+    }
     if cwd.is_none() && lines.is_empty() {
-        return None;
+        return (None, slot_defaults);
     }
     let mut text = String::from("# Environment");
     if let Some(path) = cwd {
         text.push_str("\n - Primary working directory: ");
         text.push_str(path);
     }
-    for (label, value) in lines {
+    for (label, value, _) in lines {
         text.push_str(&format!("\n - {label}: {value}"));
     }
-    Some(ReminderWrapper::wrap_bare_idempotent(&text, true))
+    (
+        Some(ReminderWrapper::wrap_bare_idempotent(&text, true)),
+        slot_defaults,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4312,6 +4457,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
     default_ttl: CacheTtl,
     allow_caching_scope: bool,
     allow_extended_ttl: bool,
+    allow_rolling_breakpoint: bool,
 ) {
     let existing_total_breakpoints = tools
         .as_ref()
@@ -4364,7 +4510,8 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
         && top_level_cache_control.is_none()
         && max_wire_breakpoints > 0
         && !has_tail_message_breakpoint(messages, 2);
-    if !is_official_cc_inbound
+    if allow_rolling_breakpoint
+        && !is_official_cc_inbound
         && !messages.is_empty()
         && top_level_cache_control.is_none()
         && (existing_total_breakpoints + reserved_gateway_system_breakpoints < 4
@@ -5572,6 +5719,9 @@ fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str
             .is_some_and(|s| !s.trim().is_empty())
     {
         ctx.tool_id_seed.as_deref().unwrap().trim()
+    } else if is_crag_native && !ctx.slot_id.is_empty() {
+        // A VM and a KVM guest may share an account, but not a device.
+        ctx.slot_id.as_str()
     } else if !ctx.account_id.is_empty() {
         ctx.account_id.as_str()
     } else if !ctx.slot_id.is_empty() {
@@ -5615,6 +5765,7 @@ fn build_cc_transport_envelope(
     opts: &CcNativeBuildOptions,
     default_ttl: CacheTtl,
     outbound_caller_cwd: Option<&str>,
+    slot_defaults: &[&str],
     first_user_prefix: Option<&str>,
     is_tool_continuation: bool,
     ordered_wire_headers: &[(String, String)],
@@ -5652,9 +5803,14 @@ fn build_cc_transport_envelope(
             env_obj.insert("virtual_cwd".to_owned(), Value::String(cwd.clone()));
         }
     }
+    let envelope_cache_ttl = if opts.cache_breakpoints_none {
+        "none"
+    } else {
+        default_ttl.as_str()
+    };
     env_obj.insert(
         "cache_ttl".to_owned(),
-        Value::String(default_ttl.as_str().to_owned()),
+        Value::String(envelope_cache_ttl.to_owned()),
     );
     env_obj.insert("preserve_cache_breakpoints".to_owned(), Value::Bool(true));
     env_obj.insert("slot_switched".to_owned(), Value::Bool(ctx.slot_switched));
@@ -5746,6 +5902,9 @@ fn build_cc_transport_envelope(
         }
 
         let mut env_sec = Map::new();
+        if !slot_defaults.is_empty() {
+            env_sec.insert("slot_defaults".to_owned(), json!(slot_defaults));
+        }
         env_sec.insert(
             "enabled".to_owned(),
             Value::Bool(sections.environment.enabled),
@@ -6454,6 +6613,8 @@ enum ActiveAnthropicBlock {
 /// Stateful upstream Anthropic SSE event decoder producing canonical [`FlatStreamEvent`]s.
 #[derive(Debug, Default)]
 pub struct ClaudeUpstreamEventDecoder {
+    cc_identity: Option<std::sync::Arc<gateway_proto::cc_identity::CcIdentity>>,
+    cc_echo: Option<gateway_proto::cc_identity::CcMessageEcho>,
     origin_account_id: Option<CompactString>,
     last_service_tier: Option<CompactString>,
     last_usage_iterations: Option<Vec<Value>>,
@@ -6461,6 +6622,7 @@ pub struct ClaudeUpstreamEventDecoder {
     last_stop_details_category: Option<CompactString>,
     active_blocks: BTreeMap<u32, ActiveAnthropicBlock>,
     pending_stop: Option<(FlatStopReason, Option<String>)>,
+    pending_safeguard_results: Option<Value>,
     saw_stream_activity: bool,
     saw_message_stop: bool,
     saw_error: bool,
@@ -6470,6 +6632,17 @@ pub struct ClaudeUpstreamEventDecoder {
 pub type CcUpstreamEventDecoder = ClaudeUpstreamEventDecoder;
 
 impl ClaudeUpstreamEventDecoder {
+    pub fn set_cc_identity(
+        &mut self,
+        identity: std::sync::Arc<gateway_proto::cc_identity::CcIdentity>,
+    ) {
+        self.cc_identity = Some(identity);
+    }
+
+    pub fn take_cc_echo(&mut self) -> Option<gateway_proto::cc_identity::CcMessageEcho> {
+        self.cc_echo.take()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -6684,6 +6857,9 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                             "message_start missing `message` object".to_owned(),
                         )
                     })?;
+                if let Some(identity) = &self.cc_identity {
+                    self.cc_echo = identity.project(msg);
+                }
                 let message_id = msg
                     .get("id")
                     .and_then(Value::as_str)
@@ -6888,6 +7064,12 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                     {
                         self.last_stop_details_category = Some(CompactString::from(cat));
                     }
+                    // Auto-mode safeguard approvals ride on the final message_delta
+                    // (#4423); keep them so the flat-IR path can restore them
+                    // instead of silently dropping the inline safety check.
+                    if let Some(sg) = delta_obj.get("safeguard_results") {
+                        self.pending_safeguard_results = Some(sg.clone());
+                    }
                     let stop_sequence = delta_obj
                         .get("stop_sequence")
                         .and_then(Value::as_str)
@@ -6935,6 +7117,7 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                 out.push(FlatStreamEvent::Stop {
                     reason,
                     stop_sequence,
+                    safeguard_results: self.pending_safeguard_results.take(),
                 });
             }
             "error" => {
@@ -6991,6 +7174,9 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
         val: &Value,
         out: &mut Vec<FlatStreamEvent>,
     ) -> Result<(), DecodeError> {
+        if let (Some(identity), Some(msg)) = (&self.cc_identity, val.as_object()) {
+            self.cc_echo = identity.project(msg);
+        }
         let id = val
             .get("id")
             .and_then(Value::as_str)
@@ -7151,10 +7337,14 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             .get("stop_sequence")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        // Non-stream Anthropic responses carry Auto-mode approvals top-level
+        // (#4423); preserve them on the terminal Stop event.
+        let safeguard_results = val.get("safeguard_results").cloned();
         self.saw_message_stop = true;
         out.push(FlatStreamEvent::Stop {
             reason,
             stop_sequence,
+            safeguard_results,
         });
         Ok(())
     }
@@ -7529,6 +7719,7 @@ fn classify_anthropic_error(raw_type: &str) -> (u16, bool) {
     match raw_type.trim() {
         "rate_limit_error" => (429, true),
         "overloaded_error" => (529, true),
+        "timeout_error" => (504, true),
         "api_error" | "internal_server_error" => (500, true),
         "authentication_error" => (401, false),
         "permission_error" => (403, false),
@@ -10960,6 +11151,81 @@ mod tests {
         ));
     }
 
+    fn count_cache_control(v: &Value) -> usize {
+        match v {
+            Value::Object(map) => {
+                usize::from(map.get("cache_control").is_some_and(Value::is_object))
+                    + map.values().map(count_cache_control).sum::<usize>()
+            }
+            Value::Array(arr) => arr.iter().map(count_cache_control).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn cc_native_cache_breakpoints_none_emits_zero_gateway_breakpoints_and_none_envelope() {
+        // dofastted/vm2api#4129: zero-signal third-party request on a CRAG slot advertising
+        // `request_cache_ttl_none` -> no gateway rolling / fixed-system breakpoints and
+        // envelope `cache_ttl: "none"` (+ `preserve_cache_breakpoints: true`).
+        let build = |none: bool, emit_fixed: bool, multi_turn: bool| {
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-sonnet-4-6",
+                false,
+            ));
+            req.items
+                .push(FlatItem::user_text(0, "The sky is blue. ".repeat(600)));
+            if multi_turn {
+                req.items.push(FlatItem::assistant_text(1, "OK"));
+                req.items
+                    .push(FlatItem::user_text(2, "Reply with OK again."));
+            }
+            req.after_parse();
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4129");
+            ctx.persona_preset = Some(CompactString::const_new("official_full"));
+            ctx.fixed_official = true;
+            CcNativeBuilder::new()
+                .fill_with_options(
+                    &AttemptDraft::from_shared(Arc::new(req)),
+                    &ctx,
+                    &CcNativeBuildOptions {
+                        emit_fixed_system_on_crag: emit_fixed,
+                        cache_ttl: Some(CacheTtl::OneHour),
+                        cache_breakpoints_none: none,
+                        ..CcNativeBuildOptions::default()
+                    },
+                )
+                .unwrap()
+        };
+        for emit_fixed in [false, true] {
+            for multi_turn in [false, true] {
+                let baseline = build(false, emit_fixed, multi_turn);
+                let baseline_json = serde_json::to_value(&baseline.payload).unwrap();
+                // Turn 1 with CRAG-delegated `system` defers breakpoint #3 to CRAG's
+                // `# Environment` rebuild, so the gateway stamps nothing there by design.
+                if emit_fixed || multi_turn {
+                    assert!(
+                        count_cache_control(&baseline_json) > 0,
+                        "default behavior must keep gateway breakpoints (emit_fixed={emit_fixed}, multi_turn={multi_turn})"
+                    );
+                }
+                let env = baseline.transport_envelope.as_ref().unwrap();
+                assert_eq!(env["cache_ttl"], "1h");
+
+                let none = build(true, emit_fixed, multi_turn);
+                let none_json = serde_json::to_value(&none.payload).unwrap();
+                assert_eq!(
+                    count_cache_control(&none_json),
+                    0,
+                    "cache_breakpoints_none must emit zero cache_control (emit_fixed={emit_fixed}, multi_turn={multi_turn}): {none_json}"
+                );
+                let env = none.transport_envelope.as_ref().unwrap();
+                assert_eq!(env["cache_ttl"], "none");
+                assert_eq!(env["preserve_cache_breakpoints"], true);
+            }
+        }
+    }
+
     #[test]
     fn cc_native_honors_resolved_cache_ttl_five_min_across_system_messages_and_envelope() {
         let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
@@ -12778,6 +13044,63 @@ mod tests {
 
         let draft_with_pwd = AttemptDraft::from_shared(Arc::new(req_with_pwd));
         let ctx_kvm = SlotContext::new(TargetChannel::CcNativeCrag, "vm-kvm-1");
+        let mut conflict = draft_with_pwd.clone();
+        conflict.directives_mut()[0]
+            .text
+            .push_str("\n - OS Version: Darwin 25 - Timezone: Europe/Berlin - Language: de-DE\n - Timezone: Europe/Berlin\n - Language: de-DE");
+        conflict.directives_mut().push(SystemDirective::custom_leading(
+            "<env>\nTime zone: Europe/Berlin\nLocale: de-DE\nShell: zsh\n</env>\nLanguage: Rust",
+        ));
+        let mut sections = CcPromptSectionsConfig::from_routing_compat(
+            &json!({
+                "compatibility": {
+                    "persona_timezone_presets": {"official_full": true},
+                    "persona_locale_presets": {"official_full": true}
+                }
+            }),
+            "official_full",
+        );
+        sections.environment.timezone_value = Some("Asia/Tokyo".into());
+        sections.environment.locale_value = Some("ja-JP".into());
+        let configured = CcNativeBuilder
+            .fill_with_options(
+                &conflict,
+                &ctx_kvm,
+                &CcNativeBuildOptions {
+                    prompt_sections: Some(sections.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let text = serde_json::to_string(&configured.payload.messages).unwrap();
+        assert!(!text.contains("Europe/Berlin") && !text.contains("de-DE"));
+        assert_eq!(text.matches("Timezone: Asia/Tokyo").count(), 1);
+        assert_eq!(text.matches("Language: ja-JP").count(), 1);
+        assert!(text.contains("Language: Rust"));
+        assert!(text.contains("OS Version: Darwin 25"));
+        assert!(
+            configured.transport_envelope.unwrap()["crag_prompt_spec"]["sections"]["environment"]
+                .get("slot_defaults")
+                .is_none()
+        );
+        sections.environment.timezone = false;
+        sections.environment.locale_value = None;
+        let partial = CcNativeBuilder
+            .fill_with_options(
+                &conflict,
+                &ctx_kvm,
+                &CcNativeBuildOptions {
+                    prompt_sections: Some(sections),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let text = serde_json::to_string(&partial.payload.messages).unwrap();
+        assert!(!text.contains("Timezone:") && !text.contains("de-DE"));
+        assert_eq!(
+            partial.transport_envelope.unwrap()["crag_prompt_spec"]["sections"]["environment"]["slot_defaults"],
+            json!(["locale"])
+        );
         let out_with_pwd = CcNativeBuilder
             .fill_with_options(&draft_with_pwd, &ctx_kvm, &CcNativeBuildOptions::default())
             .unwrap();
@@ -14429,5 +14752,51 @@ mod tests {
             payload_str.contains("ALPHA\\nBETA"),
             "enum directive must be injected into Anthropic prompt/messages: {payload_str}"
         );
+    }
+    #[test]
+    fn message_delta_safeguard_results_survive_the_flat_ir_path() {
+        // #4423: Auto-mode approvals ride the final message_delta; the decoder
+        // must attach them to the terminal Stop event so the flat-IR re-encode
+        // path (raw SSE fast path exited via path rewrites/redactions) can pass
+        // them through instead of silently dropping the inline safety check.
+        let mut dec = ClaudeUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        dec.decode_chunk(
+            Some("message_start"),
+            r#"{"type":"message_start","message":{"id":"msg_sg","model":"claude-fable-5-2"}}"#,
+            &mut events,
+        )
+        .unwrap();
+        dec.decode_chunk(
+            Some("message_delta"),
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"safeguard_results":[{"tool_use_ids":["toolu_ENC1"],"verdict":"approved"}]},"usage":{"output_tokens":10}}"#,
+            &mut events,
+        )
+        .unwrap();
+        dec.decode_chunk(
+            Some("message_stop"),
+            r#"{"type":"message_stop"}"#,
+            &mut events,
+        )
+        .unwrap();
+
+        let stop = events
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::Stop {
+                    safeguard_results, ..
+                } => Some(safeguard_results.clone()),
+                _ => None,
+            })
+            .expect("terminal Stop carries safeguard_results");
+        assert!(stop.is_some());
+        let sg = stop.unwrap();
+        assert_eq!(sg[0]["tool_use_ids"][0], "toolu_ENC1");
+
+        let mut collector = FlatResultCollector::new();
+        collector.extend_events(events);
+        let collected = collector.finish().unwrap();
+        assert!(collected.safeguard_results.is_some());
     }
 }

@@ -27,9 +27,32 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.18-crag-6.0.33",
+        label: Some(
+            "6.0.33（推荐）保留记忆与槽位一致的环境信息，加强 Claude Code 环境隔离，支持不缓存请求",
+        ),
+        size: 204534772,
+        manifest_sha256: "c7b59918717498d10ca7b107b0c37fd223133e068f308a163d9b8b9b4db07ba9",
+        sha256: "82469721640508cfd05b06bc4fbe4a4df376efdc22bd0f9d3f6ec5a42c788249",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.32",
+        label: Some("6.0.32 提示词时区和语言优先使用当前 VM 配置"),
+        size: 204488799,
+        manifest_sha256: "f2dfe07ffa2f6b5a587fec9659ee009c0b46f0047d07dfdc97715d22367b0029",
+        sha256: "cd5ad217fb2d00029e1e6bfa80b6bf7d23cbd0b78c9b95ea5ccce6d962e652c5",
+    },
+    PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.31",
+        label: Some("6.0.31 工作目录仅取自调用方，缺失的系统环境字段由当前槽位补齐"),
+        size: 204487071,
+        manifest_sha256: "753cd438c59dbf23372f6daa32bb3ebc5774d0cc801f36d925ddaa2c4e33cd09",
+        sha256: "4d34986146fb3e9ebddfbc3032dafdf564493f1902110ff3f64a1e2aa5756bec",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.17-crag-6.0.30",
         label: Some(
-            "6.0.30（推荐）CRAG 普通请求只使用调用方提供的工作目录和环境，避免注入 VM 环境与记忆路径",
+            "6.0.30 CRAG 普通请求只使用调用方提供的工作目录和环境，避免注入 VM 环境与记忆路径",
         ),
         size: 204485881,
         manifest_sha256: "be627a14373acf4e2ce02ef3f37ede85308ba7ed8236d0860b1d5a4f5e525419",
