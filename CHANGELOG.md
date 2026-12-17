@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.219 — 2026-12-17
+
+- **修复 Auto 模式回退客户端内置安全检查**（#4437，Fixes #4423）：路径虚拟化、Git SHA 映射或脱敏还原让响应退出原生透传后，flat-IR 重编码链路会丢弃 `safeguard_results`。现在流式 `message_delta` 与非流式响应都无损透传，`tool_use_ids` 和 `status.tool_uses` 还原为客户端 ID，带 `stop_sequences` / `max_tokens` 的 CRAG 请求同样保留。Auto 模式不再每次 `tool_use` 后额外发起审查请求。
+- **CRAG 提示词时区与语言取当前 VM 配置，载荷升级至 `6.0.32`**（#4429、#4432、#4439）：工作目录只取自调用方，缺失的系统环境字段由槽位补齐；普通请求与 `count_tokens` 优先使用 VM 配置的时区和语言。默认钉选 `payload-2026.12.17-crag-6.0.32`。
+- **面板提速与用量窗口对齐**（#4435 等）：health 桶查询改为两段聚合，并按 UTC 解析分钟桶；live 凭据探测并发由 10 提升到 32，`/vms` 与 `billingStats` 回到 1 秒以内。Rust 面板与 WebUI 的 5H、7D 用量及重置窗口按凭证与采样时间合并，各视图读数一致。
+- **修复建槽时出口误判已绑满**（#4442）：建槽选出口时改读出口池全局 `bind_limit`，不再固定按 5 判断，绑定 6 个以上槽位的出口不再返回 `409 proxy_unavailable`。
+- **调度与容量**（#4380、#4440、#4415、#4416、#4430）：满载原因分项上报；内核进程槽满时限制新会话；读取 cgroup v1 统计，容量调节器不再静默跳过；wrap 内核本地容量 503 归为 KernelBusy；`expected_slots` 改读真实 routing 文件。
+- **缓存、协议与风控**（#4424、#4426、#4438）：1h 缓存前缀的 verified read 跟随缓存自身生命周期，停顿超过 5 分钟不再误判为冷请求而切号；容错 kin-codex-kernel 缺少 `data:` 前缀的多行 JSON 帧，模型错误不再变成 502；Node 回退路径的相似拒答只拦截并计数，不再累计设备违规。
+- **Gemini 登录与面板升级**（#4425、#4441、#4422）：收紧 AGY 登录四步准入，断连与失败可重试，Onboarding 确认绑定到本次运行；一键升级后 CRAG 遥测策略确认失败只给警告，不再误报更新失败。
+- **升级说明**：无新增数据库迁移。CRAG 载荷随升级对齐至 `6.0.32`，其余载荷钉选与 `2.0.218` 相同。
+
 ## 2.0.218 — 2026-12-17
 
 - **修复 Codex 共享内核 409 身份不一致**（hotfix）：自 `2.0.216` 起，网关会为缺少 `fingerprint_machine_id` 的 Codex 槽位按槽位 ID 推算 `installation_id`，与共享内核登记的 `device_id` 不一致，请求被拒并返回 `409 request installation_id differs from the registered account`。现在已登记的槽位 `device_id` 优先，网关推算值不再覆盖它。
