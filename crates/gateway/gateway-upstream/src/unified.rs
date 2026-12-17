@@ -2937,6 +2937,21 @@ fn is_account_side_failure_class(class: ErrorClass) -> bool {
     )
 }
 
+/// A Codex slot answered HTTP 400 `... is not supported when using Codex with a ChatGPT account`:
+/// the account behind the slot cannot serve the requested model (seat revoked, plan downgraded,
+/// account catalog without the model). It describes the account, so the request must switch to
+/// another node. The wording is Codex-specific and only honoured on the Codex channel.
+fn is_codex_account_model_unsupported(
+    channel: TargetChannel,
+    canonical: &CanonicalStreamError,
+) -> bool {
+    channel == TargetChannel::CodexOAuth
+        && scheduler_core::health::is_account_model_unsupported_400(
+            canonical.status,
+            canonical.message.as_str(),
+        )
+}
+
 #[derive(Clone, Debug)]
 struct PendingAttemptFailure {
     canonical: CanonicalStreamError,
@@ -3159,6 +3174,19 @@ impl PendingAttemptFailure {
             && self.canonical.message == "request timed out: first_output"
         {
             self.scheduler_signature = Some(scheduler_core::health::FIRST_BYTE_TIMEOUT_SIGNATURE);
+        }
+        self
+    }
+
+    /// Make a Codex account-level "model not supported" 400 retryable so the request switches to
+    /// another node, and stamp the scheduler signature that cools this model on this node.
+    /// `error_class` stays `Client4xx`: the account is alive, and a caller that runs out of nodes
+    /// still gets the original 400 with the original message.
+    fn with_codex_account_model_unsupported(mut self, channel: TargetChannel) -> Self {
+        if is_codex_account_model_unsupported(channel, &self.canonical) {
+            self.canonical.retryable = true;
+            self.scheduler_signature =
+                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
         }
         self
     }
@@ -4050,9 +4078,12 @@ async fn resolve_unified_pre_commit_failure_inner(
     let now = Instant::now();
     // Break `keep_session_home` lock immediately on account-side failures (429 / QuotaExhausted /
     // AuthError / PermanentBan) and `model_not_found`, while retaining home wait/retry on
-    // `KernelBusy` (529) and transient `5xx`.
+    // `KernelBusy` (529) and transient `5xx`. A Codex account-level "model not supported" 400
+    // breaks it too: the home node cannot serve this model, so the retry must leave it.
     let break_home_lock = is_account_side_failure_class(pending.error_class)
-        || pending.canonical.code.as_str() == "model_not_found";
+        || pending.canonical.code.as_str() == "model_not_found"
+        || pending.scheduler_signature
+            == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
     if is_home_node && !break_home_lock {
         if !pending.canonical.retryable {
             release_active_lease_with_failure(active_lease, pending, exit_id);
@@ -10962,6 +10993,15 @@ impl FailoverRunner {
                         retryable: class.retryable && !is_ctx_overflow,
                         is_context_length_exceeded: is_ctx_overflow,
                     };
+                    // A Codex account that cannot serve the requested model answers an
+                    // account-level 400: make it retryable here so the refusal/replay recording
+                    // below (gated on `!canonical.retryable`) skips it and the request switches
+                    // to another node.
+                    let account_model_unsupported =
+                        is_codex_account_model_unsupported(target_channel, &canonical);
+                    if account_model_unsupported {
+                        canonical.retryable = true;
+                    }
                     let raw_upstream_error_message = canonical.message.clone();
                     let gem_error_details = (is_gemini_channel
                         && !log_cfg.is_off()
@@ -11094,7 +11134,8 @@ impl FailoverRunner {
                             class.error_class
                         };
                     let pending = PendingAttemptFailure {
-                        scheduler_signature: None,
+                        scheduler_signature: account_model_unsupported
+                            .then_some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE),
                         canonical: canonical.clone(),
                         error_class: failure_error_class,
                         retry_after_sec: class.retry_after_sec,
@@ -11116,7 +11157,9 @@ impl FailoverRunner {
                         &diagnostics,
                         Some(up_status.as_u16() as i32),
                         extract_upstream_error_type(&err_text),
-                        if class.retryable {
+                        // `canonical.retryable`, not `class.retryable`: an account-side 400 that
+                        // switches to another node is an upstream failure, not a request one.
+                        if canonical.retryable {
                             "upstream"
                         } else {
                             "request"
@@ -11607,7 +11650,8 @@ impl FailoverRunner {
                                     quota_hdrs.clone(),
                                     true,
                                 )
-                                .with_sse_timeout_signature(target_channel, upstream_is_sse);
+                                .with_sse_timeout_signature(target_channel, upstream_is_sse)
+                                .with_codex_account_model_unsupported(target_channel);
                                 push_pre_commit_auth_dead_telemetry(
                                     self.engine(),
                                     &node.node_key,
@@ -12137,6 +12181,7 @@ impl FailoverRunner {
                             } else {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
+                                    .with_codex_account_model_unsupported(target_channel)
                             };
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
@@ -12566,7 +12611,8 @@ impl FailoverRunner {
                         if let Some(sse_err) = pre_commit_sse_err {
                             let pending =
                                 pending_from_pre_commit_sse_error(sse_err, quota_hdrs.clone())
-                                    .with_sse_timeout_signature(target_channel, true);
+                                    .with_sse_timeout_signature(target_channel, true)
+                                    .with_codex_account_model_unsupported(target_channel);
                             push_pre_commit_auth_dead_telemetry(
                                 self.engine(),
                                 &node.node_key,
@@ -13368,6 +13414,7 @@ impl FailoverRunner {
                                         true,
                                     )
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
+                                    .with_codex_account_model_unsupported(target_channel)
                                 };
                                 if uncertain_gemini_turn {
                                     pending.retry_same_account = false;
@@ -24277,6 +24324,143 @@ mod tests {
             home_action(bad_request, &cfg).await,
             UnifiedAttemptFailureAction::ReturnImmediate(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn codex_account_model_unsupported_400_switches_nodes_and_keeps_the_original_400() {
+        async fn action(
+            pending: &PendingAttemptFailure,
+            is_home_node: bool,
+            distinct_nodes_count: usize,
+        ) -> UnifiedAttemptFailureAction {
+            let mut retries = 0usize;
+            let mut lease = None;
+            let now = Instant::now();
+            resolve_unified_pre_commit_failure_inner(
+                pending,
+                is_home_node,
+                false,
+                false,
+                false,
+                0,
+                1,
+                1,
+                4,
+                distinct_nodes_count,
+                4,
+                now,
+                now + Duration::from_secs(30),
+                &FailoverConfig::default(),
+                &mut retries,
+                &mut lease,
+                None,
+                WireProtocol::Anthropic,
+            )
+            .await
+        }
+        let mk = |status: u16, code: &str, message: &str| CanonicalStreamError {
+            code: CompactString::from(code),
+            message: message.to_owned(),
+            status,
+            retryable: false,
+            is_context_length_exceeded: false,
+        };
+        let codex = |canonical: CanonicalStreamError| {
+            PendingAttemptFailure::from_canonical(canonical, None, false)
+                .with_codex_account_model_unsupported(TargetChannel::CodexOAuth)
+        };
+        const WORDING: &str = "not supported when using Codex with a ChatGPT account";
+
+        // Wire shape 1: the upstream JSON error, reduced to `error.message`.
+        let plain = codex(mk(
+            400,
+            "model_not_found",
+            "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account.",
+        ));
+        // Wire shape 2: the same condition wrapped by the slot kernel.
+        let wrapped = codex(mk(
+            400,
+            "upstream_400",
+            "upstream status 400: {\"detail\":\"The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.\",\"error\":{\"type\":\"invalid_request_error\"}}",
+        ));
+
+        for pending in [&plain, &wrapped] {
+            assert!(pending.canonical.retryable);
+            // The account is alive: the class stays `Client4xx`, never auth-dead or banned.
+            assert_eq!(pending.error_class, ErrorClass::Client4xx);
+            assert!(!pending.auth_dead);
+            assert_eq!(
+                pending.scheduler_signature,
+                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE)
+            );
+            // The scheduler sees the upstream message and the distinct signature.
+            let report = pending.to_failure_report(None);
+            assert_eq!(report.http_status, 400);
+            assert_eq!(report.error_class, ErrorClass::Client4xx);
+            assert_eq!(
+                report.error_signature.as_deref(),
+                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE)
+            );
+            assert!(
+                report
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains(WORDING))
+            );
+            // A sticky home node and a plain failover both switch to another node.
+            assert!(matches!(
+                action(pending, true, 1).await,
+                UnifiedAttemptFailureAction::SwitchToNextNode
+            ));
+            assert!(matches!(
+                action(pending, false, 1).await,
+                UnifiedAttemptFailureAction::SwitchToNextNode
+            ));
+            // No other node can serve the request: the client still gets the original 400.
+            let UnifiedAttemptFailureAction::ReturnImmediate(rendered) =
+                action(pending, false, 4).await
+            else {
+                panic!("node cap reached must return the upstream error");
+            };
+            assert_eq!(rendered.status, http::StatusCode::BAD_REQUEST);
+            let body: Value = serde_json::from_slice(&rendered.body).expect("json body");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(WORDING))
+            );
+        }
+
+        // The match ignores case.
+        let upper = codex(mk(
+            400,
+            "model_not_found",
+            "The 'gpt-5.6-sol' model IS NOT SUPPORTED WHEN USING CODEX WITH A CHATGPT ACCOUNT.",
+        ));
+        assert!(upper.canonical.retryable);
+
+        // A generic 400 stays request-scoped and non-retryable.
+        let generic = codex(mk(400, "invalid_request_error", "messages: field required"));
+        assert!(!generic.canonical.retryable);
+        assert_eq!(generic.scheduler_signature, None);
+        assert!(matches!(
+            action(&generic, false, 1).await,
+            UnifiedAttemptFailureAction::ReturnImmediate(_)
+        ));
+
+        // The wording is Codex-specific: the same text on a Claude channel stays request-scoped.
+        let claude = PendingAttemptFailure::from_canonical(
+            mk(
+                400,
+                "invalid_request_error",
+                "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account.",
+            ),
+            None,
+            false,
+        )
+        .with_codex_account_model_unsupported(TargetChannel::CcNativeCrag);
+        assert!(!claude.canonical.retryable);
+        assert_eq!(claude.scheduler_signature, None);
     }
 
     #[tokio::test]
