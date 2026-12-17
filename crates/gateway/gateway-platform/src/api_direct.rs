@@ -3389,24 +3389,8 @@ impl UpstreamEventDecoder for OpenAiChatUpstreamEventDecoder {
                 };
             }
         }
-        if let Some(u) = val.get("usage").and_then(Value::as_object) {
-            let prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-            let cached = u
-                .get("prompt_tokens_details")
-                .and_then(|d| d.get("cached_tokens"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let reasoning = u
-                .get("completion_tokens_details")
-                .and_then(|d| d.get("reasoning_tokens"))
-                .and_then(Value::as_u64);
-            out.push(FlatStreamEvent::Usage(FlatUsage {
-                input_tokens: Some(prompt.saturating_sub(cached)),
-                output_tokens: u.get("completion_tokens").and_then(Value::as_u64),
-                cache_read_input_tokens: (cached > 0).then_some(cached),
-                reasoning_tokens: reasoning,
-                ..FlatUsage::default()
-            }));
+        if let Some(usage) = extract_chat_flat_usage(val.get("usage")) {
+            out.push(FlatStreamEvent::Usage(usage));
         }
         self.emitted_stop = true;
         self.terminated = true;
@@ -3534,7 +3518,8 @@ fn extract_chat_flat_usage(usage_val: Option<&Value>) -> Option<FlatUsage> {
                 .or_else(|| d.get("cache_creation_tokens"))
         })
         .and_then(Value::as_u64)
-        .or_else(|| usage.get("cache_write_tokens").and_then(Value::as_u64));
+        .or_else(|| usage.get("cache_write_tokens").and_then(Value::as_u64))
+        .or_else(|| usage.get("cache_creation_tokens").and_then(Value::as_u64));
 
     let anthropic_disjoint_read = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
     let anthropic_disjoint_write = usage
@@ -6776,5 +6761,116 @@ mod tests {
         assert!(contents_str.contains("\"functionResponse\""));
         assert!(contents_str.contains("\"shell\""));
         assert!(contents_str.contains("\"apply_patch\""));
+    }
+
+    #[test]
+    fn openai_chat_decode_json_extracts_cache_write_and_subtracts_disjoint_input() {
+        // 1. Nested `prompt_tokens_details.cache_write_tokens` + `cached_tokens`
+        let mut dec1 = OpenAiChatUpstreamEventDecoder::default();
+        let mut evs1 = Vec::new();
+        dec1.decode_json_events(
+            &json!({
+                "id": "chatcmpl_cw1",
+                "model": "gpt-6.2-sol",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "ok" }
+                }],
+                "usage": {
+                    "prompt_tokens": 1000,
+                    "completion_tokens": 50,
+                    "prompt_tokens_details": {
+                        "cached_tokens": 200,
+                        "cache_write_tokens": 300
+                    },
+                    "completion_tokens_details": {
+                        "reasoning_tokens": 12
+                    }
+                }
+            }),
+            &mut evs1,
+        )
+        .unwrap();
+        let u1 = evs1
+            .iter()
+            .find_map(|e| match e {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .expect("expected Usage event for cache_write_tokens");
+        assert_eq!(u1.input_tokens, Some(500));
+        assert_eq!(u1.output_tokens, Some(50));
+        assert_eq!(u1.cache_read_input_tokens, Some(200));
+        assert_eq!(u1.cache_creation_input_tokens, Some(300));
+        assert_eq!(u1.reasoning_tokens, Some(12));
+
+        // 2. Nested `prompt_tokens_details.cache_creation_tokens`
+        let mut dec2 = OpenAiChatUpstreamEventDecoder::default();
+        let mut evs2 = Vec::new();
+        dec2.decode_json_events(
+            &json!({
+                "id": "chatcmpl_cw2",
+                "model": "gpt-6.2-sol",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "ok" }
+                }],
+                "usage": {
+                    "prompt_tokens": 800,
+                    "completion_tokens": 25,
+                    "prompt_tokens_details": {
+                        "cache_creation_tokens": 250
+                    }
+                }
+            }),
+            &mut evs2,
+        )
+        .unwrap();
+        let u2 = evs2
+            .iter()
+            .find_map(|e| match e {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .expect("expected Usage event for cache_creation_tokens");
+        assert_eq!(u2.input_tokens, Some(550));
+        assert_eq!(u2.output_tokens, Some(25));
+        assert_eq!(u2.cache_read_input_tokens, None);
+        assert_eq!(u2.cache_creation_input_tokens, Some(250));
+
+        // 3. Top-level `cache_creation_tokens` and `cache_write_tokens`
+        let mut dec3 = OpenAiChatUpstreamEventDecoder::default();
+        let mut evs3 = Vec::new();
+        dec3.decode_json_events(
+            &json!({
+                "id": "chatcmpl_cw3",
+                "model": "gpt-6.2-sol",
+                "choices": [{
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": { "role": "assistant", "content": "ok" }
+                }],
+                "usage": {
+                    "prompt_tokens": 600,
+                    "completion_tokens": 10,
+                    "cached_tokens": 100,
+                    "cache_creation_tokens": 150
+                }
+            }),
+            &mut evs3,
+        )
+        .unwrap();
+        let u3 = evs3
+            .iter()
+            .find_map(|e| match e {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .expect("expected Usage event for top-level cache_creation_tokens");
+        assert_eq!(u3.input_tokens, Some(350));
+        assert_eq!(u3.cache_read_input_tokens, Some(100));
+        assert_eq!(u3.cache_creation_input_tokens, Some(150));
     }
 }

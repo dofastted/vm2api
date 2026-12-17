@@ -2510,3 +2510,395 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
 
     uds_handle.abort();
 }
+
+struct CaptureBillingAuthStore {
+    deltas: std::sync::Mutex<Vec<BillingDelta>>,
+}
+
+impl CaptureBillingAuthStore {
+    fn new() -> Self {
+        Self {
+            deltas: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_deltas(&self) -> Vec<BillingDelta> {
+        std::mem::take(&mut *self.deltas.lock().unwrap())
+    }
+}
+
+#[async_trait::async_trait]
+impl gateway_store::AuthStore for CaptureBillingAuthStore {
+    async fn authenticate_api_key(
+        &self,
+        _raw_key: &str,
+    ) -> Result<Option<gateway_store::ApiKeyAuthRecord>, gateway_store::StoreError> {
+        Ok(None)
+    }
+
+    async fn acquire_concurrency(
+        &self,
+        _key_id: &str,
+        _max: u32,
+    ) -> Result<gateway_store::ConcurrencyPermit, gateway_store::StoreError> {
+        Ok(gateway_store::ConcurrencyPermit::new("test", "slot", None))
+    }
+
+    async fn record_billing_delta(
+        &self,
+        delta: BillingDelta,
+    ) -> Result<(), gateway_store::StoreError> {
+        self.deltas.lock().unwrap().push(delta);
+        Ok(())
+    }
+}
+
+struct CaptureObservabilitySink {
+    deltas: std::sync::Mutex<Vec<gateway_store::CredentialLifecycleDelta>>,
+}
+
+impl CaptureObservabilitySink {
+    fn new() -> Self {
+        Self {
+            deltas: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take_deltas(&self) -> Vec<gateway_store::CredentialLifecycleDelta> {
+        std::mem::take(&mut *self.deltas.lock().unwrap())
+    }
+}
+
+#[async_trait::async_trait]
+impl SidebandObservabilitySink for CaptureObservabilitySink {
+    fn record_lifecycle_delta(&self, delta: gateway_store::CredentialLifecycleDelta) {
+        self.deltas.lock().unwrap().push(delta);
+    }
+
+    fn record_evidence_capture(&self, _input: gateway_store::EvidenceCaptureInput) {}
+
+    async fn flush(&self) -> Result<usize, gateway_store::StoreError> {
+        Ok(0)
+    }
+}
+
+pub(super) async fn client_cancelled_499_retains_observed_usage_applies_persona_hide_and_bills() {
+    let log_sink = Arc::new(CaptureLogSink::new());
+    let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
+    let auth_store = Arc::new(CaptureBillingAuthStore::new());
+    let auth_store_dyn: Arc<dyn gateway_store::AuthStore> = auth_store.clone();
+    let obs = Arc::new(CaptureObservabilitySink::new());
+    let obs_dyn: Arc<dyn SidebandObservabilitySink> = obs.clone();
+    let price_catalog = Arc::new(crate::pricing::PriceCatalog::new());
+
+    let ctx = UnifiedRequestContext {
+        request_id: CompactString::const_new("req-499-observed"),
+        api_key: gateway_store::ApiKeyAuthRecord {
+            id: CompactString::const_new("key-499-1"),
+            owner_id: Some(CompactString::const_new("user-499")),
+            rate_multiplier: 1.5,
+            ..Default::default()
+        },
+        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+        method: "POST".to_owned(),
+        path: "/v1/messages".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from_static(b"{}"),
+        client_ip: Some(CompactString::const_new("127.0.0.1")),
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+
+    // 1. Disconnected AFTER observing real non-zero usage + persona hide deduction.
+    let observed = FlatUsage {
+        input_tokens: Some(1_050),
+        output_tokens: Some(200),
+        cache_read_input_tokens: Some(500),
+        cache_creation_input_tokens: Some(300),
+        cache_creation_5m_tokens: Some(100),
+        cache_creation_1h_tokens: Some(200),
+        ..Default::default()
+    };
+    let hide_cfg = PersonaHideConfig {
+        input_hide: 50,
+        cache_hide: 100,
+        min_input_tokens: 1,
+        cache_ttl: "1h".to_owned(),
+        ..Default::default()
+    };
+    let pending = enqueue_client_cancelled_usage_log(
+        None,
+        &log_sink_dyn,
+        Some(&obs_dyn),
+        &ctx,
+        "claude-sonnet-4-6",
+        Some("claude-sonnet-4-6"),
+        true,
+        ResolvedRequestLog::default(),
+        Instant::now(),
+        Some("vm-cancel-1"),
+        Some("acct-cancel-1"),
+        Some("claude:acct-cancel-1"),
+        Some("crag-uds"),
+        1,
+        None,
+        Some(120),
+        Some(250),
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(CancelledUsageBilling {
+            auth_store: &auth_store_dyn,
+            price_catalog: &price_catalog,
+            inbound_json: None,
+            target_channel: TargetChannel::CcNativeCrag,
+            observed_usage: Some(&observed),
+            extra_billing: None,
+            persona_hide: Some(&hide_cfg),
+            cache_ttl: Some(ProtoCacheTtl::OneHour),
+            fast_mode: false,
+            service_tier: Some("standard"),
+            upstream_service_tier: Some("standard"),
+        }),
+    );
+    let (delta, staged) = pending.expect("499 with observed usage must emit billing delta");
+    auth_store_dyn
+        .record_billing_delta_with_stage(delta, staged)
+        .await
+        .unwrap();
+
+    let rows = log_sink.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.status, Some(499));
+    assert_eq!(row.final_state.as_deref(), Some("cancelled"));
+    assert_eq!(row.error_code.as_deref(), Some("client_cancelled"));
+    // Persona hide deducted 50 input and 100 cache_read.
+    assert_eq!(row.input_tokens, 1_000);
+    assert_eq!(row.output_tokens, 200);
+    assert_eq!(row.cache_read_tokens, 400);
+    assert_eq!(row.cache_creation_tokens, Some(300));
+    assert_eq!(row.cache_creation_5m_tokens, 100);
+    assert_eq!(row.cache_creation_1h_tokens, 200);
+    assert!(row.total_cost.unwrap_or(0.0) > 0.0);
+    assert!(row.actual_cost.unwrap_or(0.0) > row.total_cost.unwrap_or(0.0));
+    assert_eq!(row.upstream_service_tier.as_deref(), Some("standard"));
+
+    let billed = auth_store.take_deltas();
+    assert_eq!(billed.len(), 1);
+    assert_eq!(billed[0].tokens_in, 1_000);
+    assert_eq!(billed[0].tokens_out, 200);
+    assert_eq!(billed[0].cache_read, 400);
+    assert_eq!(billed[0].cache_write, 300);
+    assert!((billed[0].cost_usd - row.actual_cost.unwrap()).abs() < 1e-12);
+
+    let lc_deltas = obs.take_deltas();
+    assert_eq!(lc_deltas.len(), 1);
+    assert_eq!(lc_deltas[0].slot_id, "vm-cancel-1");
+    assert_eq!(lc_deltas[0].http_status, 499);
+    assert!(!lc_deltas[0].is_success);
+    assert_eq!(lc_deltas[0].input_tokens, 1_000);
+    assert!((lc_deltas[0].total_cost - row.total_cost.unwrap()).abs() < 1e-12);
+
+    // 2. Disconnected BEFORE any upstream usage was observed -> 0/NULL, no billing delta.
+    let empty_usage = FlatUsage::default();
+    let pending_empty = enqueue_client_cancelled_usage_log(
+        None,
+        &log_sink_dyn,
+        Some(&obs_dyn),
+        &ctx,
+        "claude-sonnet-4-6",
+        Some("claude-sonnet-4-6"),
+        true,
+        ResolvedRequestLog::default(),
+        Instant::now(),
+        Some("vm-cancel-1"),
+        Some("acct-cancel-1"),
+        Some("claude:acct-cancel-1"),
+        Some("crag-uds"),
+        1,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        Some(CancelledUsageBilling {
+            auth_store: &auth_store_dyn,
+            price_catalog: &price_catalog,
+            inbound_json: None,
+            target_channel: TargetChannel::CcNativeCrag,
+            observed_usage: Some(&empty_usage),
+            extra_billing: None,
+            persona_hide: Some(&hide_cfg),
+            cache_ttl: None,
+            fast_mode: false,
+            service_tier: None,
+            upstream_service_tier: None,
+        }),
+    );
+    assert!(
+        pending_empty.is_none(),
+        "499 with zero observed usage must not fabricate tokens or bill"
+    );
+    let rows_empty = log_sink.take_usage_rows();
+    assert_eq!(rows_empty.len(), 1);
+    assert_eq!(rows_empty[0].status, Some(499));
+    assert_eq!(rows_empty[0].input_tokens, 0);
+    assert_eq!(rows_empty[0].output_tokens, 0);
+    assert_eq!(rows_empty[0].total_cost, None);
+    assert_eq!(rows_empty[0].actual_cost, None);
+    assert!(auth_store.take_deltas().is_empty());
+}
+
+pub(super) fn raw_attempt_telemetry_preserves_observed_usage_and_extra_billing_on_truncation() {
+    let mut telemetry = RawAttemptTelemetry::default();
+    let mut diagnostics = AttemptDiagnostics::default();
+    // Simulate a Raw SSE stream that emits message_start + message_delta (with 0 input_tokens
+    // overwrite attempt) + partial content_block_delta and then truncates without message_stop.
+    let truncated_stream = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t1\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":4200,\"output_tokens\":2,\"cache_read_input_tokens\":18000,\"cache_creation_input_tokens\":1500,\"cache_creation\":{\"ephemeral_5m_input_tokens\":500,\"ephemeral_1h_input_tokens\":1000},\"service_tier\":\"standard\"}}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":0,\"output_tokens\":310,\"server_tool_use\":{\"web_search_requests\":3},\"iterations\":[{\"type\":\"advisor_message\",\"model\":\"claude-opus-4-6\",\"input_tokens\":120,\"output_tokens\":30}]}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"cut-mid-frame"
+    );
+    // Feed in small arbitrary chunks to verify cross-chunk boundary framing.
+    for chunk in truncated_stream.as_bytes().chunks(37) {
+        telemetry.observe(chunk, &mut diagnostics);
+    }
+    telemetry.finish(&mut diagnostics);
+
+    assert_eq!(telemetry.observed_usage.input_tokens, Some(4_200));
+    assert_eq!(telemetry.observed_usage.output_tokens, Some(310));
+    assert_eq!(
+        telemetry.observed_usage.cache_read_input_tokens,
+        Some(18_000)
+    );
+    assert_eq!(
+        telemetry.observed_usage.cache_creation_input_tokens,
+        Some(1_500)
+    );
+    assert_eq!(telemetry.observed_usage.cache_creation_5m_tokens, Some(500));
+    assert_eq!(
+        telemetry.observed_usage.cache_creation_1h_tokens,
+        Some(1_000)
+    );
+    assert_eq!(telemetry.observed_service_tier.as_deref(), Some("standard"));
+    assert_eq!(telemetry.observed_stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(telemetry.observed_extra_billing.web_search_requests, 3);
+    assert_eq!(telemetry.observed_extra_billing.advisor_usage.len(), 1);
+
+    // Stream with zero usage frames must never fabricate tokens.
+    let mut no_usage_tel = RawAttemptTelemetry::default();
+    let mut no_usage_diag = AttemptDiagnostics::default();
+    no_usage_tel.observe(
+        b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hello\"}}\n\n",
+        &mut no_usage_diag,
+    );
+    no_usage_tel.finish(&mut no_usage_diag);
+    assert_eq!(no_usage_tel.observed_usage, FlatUsage::default());
+}
+
+pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_service_tier() {
+    let log_sink = Arc::new(CaptureLogSink::new());
+    let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
+    let auth_store: Arc<dyn gateway_store::AuthStore> = Arc::new(NoopAuthStore);
+    let price_catalog = Arc::new(crate::pricing::PriceCatalog::new());
+
+    let inbound = json!({
+        "model": "gpt-5.4",
+        "service_tier": "priority",
+        "tools": [
+            { "type": "image_generation", "model": "gpt-image-2.6-flare" }
+        ]
+    });
+    let ctx = UnifiedRequestContext {
+        request_id: CompactString::const_new("req-img-tier-1"),
+        api_key: gateway_store::ApiKeyAuthRecord {
+            id: CompactString::const_new("key-img-1"),
+            owner_id: Some(CompactString::const_new("user-img")),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        },
+        endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+        method: "POST".to_owned(),
+        path: "/v1/responses".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from(serde_json::to_vec(&inbound).unwrap()),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+    let mut extra = ExtraBillingUsage::default();
+    extra.merge_from_json(&json!({
+        "type": "response.completed",
+        "response": {
+            "service_tier": "priority",
+            "tool_usage": {
+                "image_gen": {
+                    "input_tokens": 120,
+                    "output_tokens": 4160,
+                    "total_tokens": 4280,
+                    "input_tokens_details": {
+                        "text_tokens": 120,
+                        "image_tokens": 0,
+                        "cached_tokens": 0
+                    }
+                }
+            }
+        }
+    }));
+    let usage = FlatUsage {
+        input_tokens: Some(1_000),
+        output_tokens: Some(250),
+        ..Default::default()
+    };
+    record_usage_and_billing_standalone(
+        None,
+        &auth_store,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &ctx,
+        Some(&inbound),
+        "gpt-5.4",
+        "gpt-5.4",
+        "vm-codex-1",
+        "acct-codex-1",
+        TargetChannel::CodexOAuth,
+        &usage,
+        &extra,
+        true,
+        None,
+        false,
+        Some("priority"),
+        800,
+        None,
+        UnifiedUsageLogMeta {
+            upstream_service_tier: Some("priority".to_owned()),
+            ..UnifiedUsageLogMeta::default()
+        },
+    )
+    .await;
+
+    let rows = log_sink.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.image_model.as_deref(), Some("gpt-image-2.6-flare"));
+    assert_eq!(row.image_input_tokens, 120);
+    assert_eq!(row.image_output_tokens, 4_160);
+    assert!(row.image_usage.is_some());
+    assert!(row.image_cost.unwrap_or(0.0) > 0.0);
+    assert_eq!(row.service_tier.as_deref(), Some("fast"));
+    assert_eq!(row.upstream_service_tier.as_deref(), Some("priority"));
+}

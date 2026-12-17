@@ -1,14 +1,17 @@
 //! Lifecycle RAII guards, lease heartbeats, keepalive, pre-commit deadlines, and client-cancel logging.
 
 use super::{
-    Arc, AttemptDiagnostics, Bytes, BytesMut, CanonicalStreamError, ClientStreamEncoder,
-    ClientWireOptions, CompactString, DebugResponseCapture, Duration, FailoverConfig,
-    FlatStreamEvent, HeaderMap, HeartbeatRequest, InboundEndpointKind, InflightMeta, Instant,
-    LogSink, RequestAttemptRow, ResolvedRequestLog, SchedulerEngine, SidebandObservabilitySink,
-    SseStreamProcessor, UnifiedRequestContext, UsageLogRow, Value, api_key_kind_for_log,
-    build_client_stream_encoder, compute_model_mismatch, emit_sideband_observability,
-    extract_inbound_facts, group_id_for_log, mpsc, session_id_for_log,
-    sse_frame_is_substantive_progress,
+    Arc, AttemptDiagnostics, BillingDelta, Bytes, BytesMut, CanonicalStreamError,
+    ClientStreamEncoder, ClientWireOptions, CompactString, DebugResponseCapture, Duration,
+    ExtraBillingUsage, FailoverConfig, FlatStreamEvent, FlatUsage, HeaderMap, HeartbeatRequest,
+    InboundEndpointKind, InflightMeta, Instant, LogSink, PersonaHideConfig, PriceCatalog,
+    PricingChannelContext, ProtoCacheTtl, RequestAttemptRow, ResolvedRequestLog, SchedulerEngine,
+    SidebandObservabilitySink, SseStreamProcessor, TargetChannel, UnifiedPricingInput,
+    UnifiedRequestContext, UsageLogRow, Value, api_key_kind_for_log,
+    apply_persona_hide_to_flat_usage, build_client_stream_encoder, compute_model_mismatch,
+    emit_sideband_observability, extract_image_tool_model_from_inbound, extract_inbound_facts,
+    group_id_for_log, mpsc, session_id_for_log, should_force_sync_flush_for_request,
+    sse_frame_is_substantive_progress, target_channel_auth_method, target_channel_via,
 };
 
 /// RAII guard for unified data-plane live inflight tracking (`vm2api:live:inflight` +
@@ -461,7 +464,7 @@ impl Drop for ClientCancelDropGuard {
         if !self.armed || !self.state.dispatched {
             return;
         }
-        enqueue_client_cancelled_usage_log(
+        let _ = enqueue_client_cancelled_usage_log(
             Some(self.engine.as_ref()),
             &self.log_sink,
             self.observability.as_ref(),
@@ -485,6 +488,7 @@ impl Drop for ClientCancelDropGuard {
             self.state.reasoning_effort.clone(),
             self.state.inbound_device_id.clone(),
             self.state.attempt_has_tools,
+            None,
         );
     }
 }
@@ -495,6 +499,20 @@ pub(super) struct CommittedCancelAttempt<'a> {
     pub(super) diagnostics: &'a AttemptDiagnostics,
     pub(super) queue_wait_ms: Option<i64>,
     pub(super) scheduling_ms: Option<i64>,
+}
+
+pub(super) struct CancelledUsageBilling<'a> {
+    pub(super) auth_store: &'a Arc<dyn gateway_store::AuthStore>,
+    pub(super) price_catalog: &'a Arc<PriceCatalog>,
+    pub(super) inbound_json: Option<&'a Value>,
+    pub(super) target_channel: TargetChannel,
+    pub(super) observed_usage: Option<&'a FlatUsage>,
+    pub(super) extra_billing: Option<&'a ExtraBillingUsage>,
+    pub(super) persona_hide: Option<&'a PersonaHideConfig>,
+    pub(super) cache_ttl: Option<ProtoCacheTtl>,
+    pub(super) fast_mode: bool,
+    pub(super) service_tier: Option<&'a str>,
+    pub(super) upstream_service_tier: Option<&'a str>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -522,25 +540,141 @@ pub(super) fn enqueue_client_cancelled_usage_log(
     reasoning_effort: Option<String>,
     inbound_device_id: Option<String>,
     has_tools: bool,
-) {
-    if log_cfg.is_off() {
-        return;
-    }
+    billing: Option<CancelledUsageBilling<'_>>,
+) -> Option<(BillingDelta, bool)> {
     let now_ms = engine.map(SchedulerEngine::now_ms).unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
     });
+    let up_model_str = upstream_model.unwrap_or_default();
+
+    // (input, output, cache_read, cache_total, cost, extra, image_model, service_tier)
+    type BilledSnapshot = (
+        u64,
+        u64,
+        u64,
+        u64,
+        crate::pricing::UnifiedCostBreakdown,
+        ExtraBillingUsage,
+        Option<String>,
+        Option<String>,
+    );
+    let mut billed_snapshot: Option<BilledSnapshot> = None;
+    let mut billing_pending: Option<(BillingDelta, bool)> = None;
+
+    if let Some(b) = billing {
+        let mut usage = b.observed_usage.copied().unwrap_or_default();
+        if let Some(hide_cfg) = b.persona_hide {
+            apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
+        }
+        let extra = b.extra_billing.cloned().unwrap_or_default();
+        let in_tok = usage.input_tokens.unwrap_or(0);
+        let out_tok = usage.output_tokens.unwrap_or(0);
+        let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+        let cache_5m = usage.cache_creation_5m_tokens.unwrap_or(0);
+        let cache_1h = usage.cache_creation_1h_tokens.unwrap_or(0);
+        let cache_total = usage
+            .cache_creation_input_tokens
+            .unwrap_or(cache_5m + cache_1h);
+        let has_observed_usage =
+            in_tok > 0 || out_tok > 0 || cache_read > 0 || cache_total > 0 || extra.has_billable();
+
+        if has_observed_usage {
+            let resolved_image_model = extra.image.as_ref().and_then(|img| {
+                img.model
+                    .clone()
+                    .or_else(|| extract_image_tool_model_from_inbound(b.inbound_json))
+            });
+            let pricing_image = extra.image.as_ref().map(|img| {
+                let mut cloned = img.clone();
+                if cloned.model.is_none() {
+                    cloned.model = resolved_image_model.clone();
+                }
+                cloned
+            });
+            let channel_via = target_channel_via(b.target_channel);
+            let pricing_in = UnifiedPricingInput {
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cache_read_tokens: cache_read,
+                cache_creation_tokens: cache_total,
+                cache_creation_5m_tokens: cache_5m,
+                cache_creation_1h_tokens: cache_1h,
+                cache_ttl: b.cache_ttl,
+                web_search_requests: extra.web_search_requests,
+                speed: b.fast_mode.then(|| "fast".to_owned()),
+                service_tier: b.service_tier.map(str::to_owned),
+                advisor_usage: extra.advisor_usage.clone(),
+                image: pricing_image,
+                channel: PricingChannelContext {
+                    via: Some(channel_via.to_owned()),
+                    auth_method: target_channel_auth_method(b.target_channel).map(str::to_owned),
+                },
+            };
+            let mut cost = b.price_catalog.calculate_cost(
+                up_model_str,
+                &pricing_in,
+                ctx.api_key.rate_multiplier,
+                now_ms as i64,
+            );
+            if !cost.known && !requested_model.is_empty() && requested_model != up_model_str {
+                let fallback_cost = b.price_catalog.calculate_cost(
+                    requested_model,
+                    &pricing_in,
+                    ctx.api_key.rate_multiplier,
+                    now_ms as i64,
+                );
+                if fallback_cost.known {
+                    cost = fallback_cost;
+                }
+            }
+            let force_sync =
+                should_force_sync_flush_for_request(&ctx.api_key, cost.actual_cost, 1, now_ms);
+            let delta = BillingDelta {
+                api_key_id: ctx.api_key.id.clone(),
+                requests: 1,
+                tokens_in: in_tok,
+                tokens_out: out_tok,
+                cache_read,
+                cache_write: cache_total,
+                cost_usd: cost.actual_cost,
+                now_ms,
+                force_sync_flush: force_sync,
+            };
+            let staged = b.auth_store.stage_billing_overlay(&delta);
+            billing_pending = Some((delta, staged));
+            let upstream_service_tier_opt = b
+                .upstream_service_tier
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            billed_snapshot = Some((
+                in_tok,
+                out_tok,
+                cache_read,
+                cache_total,
+                cost,
+                extra,
+                resolved_image_model,
+                upstream_service_tier_opt,
+            ));
+        }
+    }
+
+    if log_cfg.is_off() {
+        return billing_pending;
+    }
+
     let user_agent = ctx
         .headers
         .get(http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let up_model_str = upstream_model.unwrap_or_default();
     let model_mismatch = compute_model_mismatch(requested_model, up_model_str);
     let upstream_model_opt = (!up_model_str.is_empty()).then(|| up_model_str.to_owned());
-    let row = UsageLogRow {
+    let mut row = UsageLogRow {
         id: uuid::Uuid::new_v4().to_string(),
         request_id: ctx.request_id.to_string(),
         created_at: crate::error::format_utc_rfc3339_ms(now_ms),
@@ -582,6 +716,55 @@ pub(super) fn enqueue_client_cancelled_usage_log(
         user_agent,
         ..UsageLogRow::default()
     };
+    if let Some((
+        in_tok,
+        out_tok,
+        cache_read,
+        cache_total,
+        cost,
+        extra,
+        resolved_image_model,
+        upstream_service_tier_opt,
+    )) = billed_snapshot
+    {
+        row.input_tokens = in_tok as i64;
+        row.output_tokens = out_tok as i64;
+        row.cache_read_tokens = cache_read as i64;
+        row.cache_creation_tokens = Some(cache_total as i64);
+        row.cache_creation_5m_tokens = cost.cache_creation_5m_tokens as i64;
+        row.cache_creation_1h_tokens = cost.cache_creation_1h_tokens as i64;
+        row.web_search_requests = cost.web_search_requests as i32;
+        row.input_cost = cost.known.then_some(cost.input_cost);
+        row.output_cost = cost.known.then_some(cost.output_cost);
+        row.cache_read_cost = cost.known.then_some(cost.cache_read_cost);
+        row.cache_creation_cost = cost.known.then_some(cost.cache_creation_cost);
+        row.web_search_cost = cost.known.then_some(cost.web_search_cost);
+        row.image_model = resolved_image_model;
+        row.image_input_tokens = extra
+            .image
+            .as_ref()
+            .map(|img| img.input_tokens as i64)
+            .unwrap_or(0);
+        row.image_output_tokens = extra
+            .image
+            .as_ref()
+            .map(|img| img.output_tokens as i64)
+            .unwrap_or(0);
+        row.image_cost = cost.known.then_some(cost.image_cost).flatten();
+        row.image_usage = extra.image_usage_json;
+        row.advisor_cost = cost.known.then_some(cost.advisor_cost).flatten();
+        row.advisor_usage = extra.advisor_usage_json;
+        row.total_cost = cost.known.then_some(cost.total_cost);
+        row.actual_cost = cost.known.then_some(cost.actual_cost);
+        row.pricing_model = Some(cost.db_pricing_model().to_owned());
+        row.price_source = cost.known.then_some(cost.price_source).flatten();
+        row.price_version = cost.known.then_some(cost.price_version).flatten();
+        row.rate_multiplier = Some(cost.effective_rate_multiplier);
+        row.service_tier = cost.service_tier;
+        row.upstream_service_tier = upstream_service_tier_opt;
+        row.speed = Some(cost.speed);
+        row.long_context = Some(i32::from(cost.long_context));
+    }
     if let Some(obs) = observability {
         emit_sideband_observability(obs, &row, now_ms, None);
     }
@@ -615,4 +798,5 @@ pub(super) fn enqueue_client_cancelled_usage_log(
         });
     }
     log_sink.enqueue_usage(row);
+    billing_pending
 }

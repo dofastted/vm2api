@@ -179,9 +179,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use billing_and_logging::{
-    DispatchedAttemptMeta, ExtraBillingUsage, UnifiedUsageLogMeta,
+    DispatchedAttemptMeta, ExtraBillingUsage, PreCommitRawSseCancelCtx, UnifiedUsageLogMeta,
     canonical_logged_usage_account_id, canonical_logged_vm_id, committed_stream_log_outcome,
-    observe_stream_events_for_log, record_usage_and_billing_standalone, target_channel_via,
+    extract_image_tool_model_from_inbound, observe_stream_events_for_log,
+    record_usage_and_billing_standalone, target_channel_auth_method, target_channel_via,
 };
 #[cfg(test)]
 pub(crate) use failure_and_retry::CLIENT_POOL_RATE_LIMITED_MESSAGE;
@@ -206,7 +207,7 @@ use failure_and_retry::{
     is_invalid_thinking_signature_400, resolve_unified_pre_commit_failure_inner,
 };
 use lifecycle::{
-    ActiveLeaseHeartbeatGuard, ClientCancelDropGuard, ClientCancelDropState,
+    ActiveLeaseHeartbeatGuard, CancelledUsageBilling, ClientCancelDropGuard, ClientCancelDropState,
     CommittedCancelAttempt, SseCollectionDeadline, UnifiedInflightGuard,
     enqueue_client_cancelled_usage_log,
 };
@@ -3922,39 +3923,38 @@ impl FailoverRunner {
                                                         "client_disconnected".into(),
                                                     ));
                                                 }
-                                                enqueue_client_cancelled_usage_log(
-                                                    Some(self.engine().as_ref()),
-                                                    self.log_sink(),
-                                                    self.observability(),
-                                                    &ctx,
-                                                    &facts.requested_model,
-                                                    Some(upstream_model.as_str()),
-                                                    facts.stream,
-                                                    log_cfg,
-                                                    started_at,
-                                                    Some(logged_vm_id.as_str()),
-                                                    Some(slot_ctx.account_id.as_str()),
-                                                    Some(logged_usage_account_id.as_str()),
-                                                    Some(target_channel_via(target_channel)),
-                                                    attempt_idx as i32,
-                                                    None,
-                                                    None,
-                                                    None,
-                                                    session_id_for_log(
-                                                        facts.session_key.as_deref(),
-                                                    ),
-                                                    session_id_for_log(
-                                                        effective_pre_session_id.as_deref(),
-                                                    ),
-                                                    session_id_for_log(
-                                                        attempt_outbound_session_id.as_deref(),
-                                                    ),
-                                                    attempt_reasoning_effort.clone(),
-                                                    session_id_for_log(
-                                                        effective_device_id.as_deref(),
-                                                    ),
-                                                    attempt_has_tools,
-                                                );
+                                                self.record_pre_commit_raw_sse_client_cancel(
+                                                    PreCommitRawSseCancelCtx {
+                                                        ctx: &ctx,
+                                                        parsed_inbound: &parsed_inbound,
+                                                        facts: &facts,
+                                                        upstream_model: &upstream_model,
+                                                        log_cfg,
+                                                        started_at,
+                                                        logged_vm_id: &logged_vm_id,
+                                                        account_id: &slot_ctx.account_id,
+                                                        logged_usage_account_id:
+                                                            &logged_usage_account_id,
+                                                        target_channel,
+                                                        attempt_idx,
+                                                        effective_pre_session_id:
+                                                            effective_pre_session_id.as_deref(),
+                                                        attempt_outbound_session_id:
+                                                            attempt_outbound_session_id.as_deref(),
+                                                        attempt_reasoning_effort:
+                                                            attempt_reasoning_effort.clone(),
+                                                        effective_device_id: effective_device_id
+                                                            .as_deref(),
+                                                        attempt_has_tools,
+                                                        attempt_persona_hide: attempt_persona_hide
+                                                            .as_ref(),
+                                                        effective_cache_ttl,
+                                                        effective_fast_mode,
+                                                    },
+                                                    &mut telemetry,
+                                                    &mut diagnostics,
+                                                )
+                                                .await;
                                                 return Err(GatewayError::Proto(proto_err));
                                             }
                                             let message = proto_err.to_string();
@@ -4040,31 +4040,35 @@ impl FailoverRunner {
                                         let _ = guard
                                             .release_aborted(Some("client_disconnected".into()));
                                     }
-                                    enqueue_client_cancelled_usage_log(
-                                        Some(self.engine().as_ref()),
-                                        self.log_sink(),
-                                        self.observability(),
-                                        &ctx,
-                                        &facts.requested_model,
-                                        Some(upstream_model.as_str()),
-                                        facts.stream,
-                                        log_cfg,
-                                        started_at,
-                                        Some(logged_vm_id.as_str()),
-                                        Some(slot_ctx.account_id.as_str()),
-                                        Some(logged_usage_account_id.as_str()),
-                                        Some(target_channel_via(target_channel)),
-                                        attempt_idx as i32,
-                                        None,
-                                        None,
-                                        None,
-                                        session_id_for_log(facts.session_key.as_deref()),
-                                        session_id_for_log(effective_pre_session_id.as_deref()),
-                                        session_id_for_log(attempt_outbound_session_id.as_deref()),
-                                        attempt_reasoning_effort.clone(),
-                                        session_id_for_log(effective_device_id.as_deref()),
-                                        attempt_has_tools,
-                                    );
+                                    self.record_pre_commit_raw_sse_client_cancel(
+                                        PreCommitRawSseCancelCtx {
+                                            ctx: &ctx,
+                                            parsed_inbound: &parsed_inbound,
+                                            facts: &facts,
+                                            upstream_model: &upstream_model,
+                                            log_cfg,
+                                            started_at,
+                                            logged_vm_id: &logged_vm_id,
+                                            account_id: &slot_ctx.account_id,
+                                            logged_usage_account_id: &logged_usage_account_id,
+                                            target_channel,
+                                            attempt_idx,
+                                            effective_pre_session_id: effective_pre_session_id
+                                                .as_deref(),
+                                            attempt_outbound_session_id:
+                                                attempt_outbound_session_id.as_deref(),
+                                            attempt_reasoning_effort: attempt_reasoning_effort
+                                                .clone(),
+                                            effective_device_id: effective_device_id.as_deref(),
+                                            attempt_has_tools,
+                                            attempt_persona_hide: attempt_persona_hide.as_ref(),
+                                            effective_cache_ttl,
+                                            effective_fast_mode,
+                                        },
+                                        &mut telemetry,
+                                        &mut diagnostics,
+                                    )
+                                    .await;
                                     return Err(GatewayError::Proto(
                                         gateway_proto::ProtoError::DownstreamClosed,
                                     ));
@@ -4767,16 +4771,13 @@ impl FailoverRunner {
                     let attempt_started_ms_val = hop_started_ms;
                     let queue_wait_ms_val = attempt_queue_wait_ms;
                     let scheduling_ms_val = attempt_scheduling_ms;
-                    let initial_service_tier = decoder
-                        .upstream_service_tier()
-                        .map(|s| s.to_string())
-                        .or_else(|| {
-                            get_raw_body_json().and_then(|v| {
-                                v.get("service_tier")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            })
-                        });
+                    let initial_upstream_service_tier =
+                        decoder.upstream_service_tier().map(|s| s.to_string());
+                    let req_service_tier_conv = get_raw_body_json().and_then(|v| {
+                        v.get("service_tier")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
                     let selected_node_key = node.node_key.clone();
                     let resp_headers_for_debug = resp_headers.clone();
                     let stream_outbound_capture = attempt_outbound_capture;
@@ -4874,7 +4875,8 @@ impl FailoverRunner {
                             resume_session_key_clone,
                             slot_id_str,
                             outbound_epoch_str,
-                            initial_service_tier,
+                            initial_upstream_service_tier,
+                            req_service_tier_conv,
                             stream_session_id_for_cont,
                             stream_continuation_binding,
                             stream_has_trailing_tool_results,

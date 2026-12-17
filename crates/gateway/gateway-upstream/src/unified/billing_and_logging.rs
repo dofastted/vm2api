@@ -2,23 +2,24 @@
 
 use super::{
     AdvisorIterationUsage, Arc, AttemptDiagnostics, BTreeMap, BillingDelta, CONTENT_TYPE,
-    CanonicalStreamError, CodexOverload, CompactString, DebugOutboundCapture, DebugRecordInput,
-    DebugResponseCapture, Duration, FailoverRunner, FlatStreamEvent, FlatUsage,
-    GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON, GatewayStreamResponse,
-    Gemini429StopLossLogCtx, HEALTH_VIA_CACHE, HeaderMap, HeaderValue, ImageUsageInput, Instant,
-    LastAttemptLogSnapshot, ParsedInbound, PendingAttemptFailure, PersonaHideConfig,
-    PersonaResponseMaskConfig, PoolId, PriceCatalog, PricingChannelContext, ProtoCacheTtl,
-    RenderedClientResponse, RequestAttemptRow, ResolvedRequestLog, RiskPrincipal, StatusCode,
-    TargetChannel, UnifiedExecutionOutcome, UnifiedPricingInput, UnifiedRequestContext,
-    UpstreamRefusalRememberInput, UsageLogRow, Value, WireProtocol,
-    advisor_usage_from_iterations_json, api_key_kind_for_log, build_health_probe_target,
-    build_request_debug_row, codex_overload, compute_model_mismatch, decide_health_probe_intercept,
-    emit_sideband_observability, extract_upstream_error_type, flat_stop_reason_to_log,
-    group_id_for_log, inbound_body_has_tools, insert_gemini_429_flavour_details,
-    is_gemini_resource_exhausted_429, is_session_block_refusal_message, mpsc,
-    reasoning_effort_of_inbound, render_health_probe_http_response, render_health_probe_ws_frames,
-    resolve_request_log, session_id_for_log, should_force_sync_flush_for_request,
-    summarize_schedule_error, with_no_retry_header, write_error_as,
+    CancelledUsageBilling, CanonicalStreamError, CodexOverload, CompactString,
+    DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, Duration, FailoverRunner,
+    FlatStreamEvent, FlatUsage, GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON,
+    GatewayStreamResponse, Gemini429StopLossLogCtx, HEALTH_VIA_CACHE, HeaderMap, HeaderValue,
+    ImageUsageInput, Instant, LastAttemptLogSnapshot, ParsedInbound, PendingAttemptFailure,
+    PersonaHideConfig, PersonaResponseMaskConfig, PoolId, PriceCatalog, PricingChannelContext,
+    ProtoCacheTtl, RawAttemptTelemetry, RenderedClientResponse, RequestAttemptRow,
+    ResolvedRequestLog, RiskPrincipal, StatusCode, TargetChannel, UnifiedExecutionOutcome,
+    UnifiedPricingInput, UnifiedRequestContext, UpstreamRefusalRememberInput, UsageLogRow, Value,
+    WireProtocol, advisor_usage_from_iterations_json, api_key_kind_for_log,
+    build_health_probe_target, build_request_debug_row, codex_overload, compute_model_mismatch,
+    decide_health_probe_intercept, emit_sideband_observability, enqueue_client_cancelled_usage_log,
+    extract_upstream_error_type, flat_stop_reason_to_log, group_id_for_log, inbound_body_has_tools,
+    insert_gemini_429_flavour_details, is_gemini_resource_exhausted_429,
+    is_session_block_refusal_message, mpsc, reasoning_effort_of_inbound,
+    render_health_probe_http_response, render_health_probe_ws_frames, resolve_request_log,
+    session_id_for_log, should_force_sync_flush_for_request, summarize_schedule_error,
+    with_no_retry_header, write_error_as,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -32,6 +33,10 @@ pub(super) struct ExtraBillingUsage {
 }
 
 impl ExtraBillingUsage {
+    pub(super) fn has_billable(&self) -> bool {
+        self.web_search_requests > 0 || !self.advisor_usage.is_empty() || self.image.is_some()
+    }
+
     pub(super) fn maybe_merge_raw_str(&mut self, data: &str) {
         if !data.contains("web_search_requests")
             && !data.contains("iterations")
@@ -84,11 +89,45 @@ impl ExtraBillingUsage {
                 self.advisor_usage = adv;
             }
         }
-        if let Some(ig) = val.get("tool_usage").and_then(|t| t.get("image_gen")) {
+        let ig = val
+            .get("tool_usage")
+            .and_then(|t| t.get("image_gen"))
+            .or_else(|| {
+                val.get("response")
+                    .and_then(|r| r.get("tool_usage"))
+                    .and_then(|t| t.get("image_gen"))
+            });
+        if let Some(ig) = ig {
+            let ig_model = ig
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             self.image_usage_json = serde_json::to_string(ig).ok();
-            self.image = Some(ImageUsageInput::from_usage_json(ig, None, false));
+            self.image = Some(ImageUsageInput::from_usage_json(ig, ig_model, false));
         }
     }
+}
+
+pub(super) fn extract_image_tool_model_from_inbound(
+    inbound_json: Option<&Value>,
+) -> Option<String> {
+    let tools = inbound_json?.get("tools")?.as_array()?;
+    for tool in tools {
+        let ty = tool.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "image_generation" || ty == "image_gen" {
+            if let Some(model) = tool
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(model.to_owned());
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn target_channel_via(ch: TargetChannel) -> &'static str {
@@ -166,6 +205,7 @@ pub(super) struct UnifiedUsageLogMeta {
     pub(super) generation_ms: Option<i64>,
     pub(super) final_state: &'static str,
     pub(super) error_code: Option<String>,
+    pub(super) upstream_service_tier: Option<String>,
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) outbound_capture: Option<DebugOutboundCapture>,
     pub(super) response_capture: Option<DebugResponseCapture>,
@@ -311,6 +351,18 @@ pub(super) async fn record_usage_and_billing_impl(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let via_str = target_channel_via(target_channel);
+    let resolved_image_model = extra_billing.image.as_ref().and_then(|img| {
+        img.model
+            .clone()
+            .or_else(|| extract_image_tool_model_from_inbound(inbound_json))
+    });
+    let pricing_image = extra_billing.image.as_ref().map(|img| {
+        let mut cloned = img.clone();
+        if cloned.model.is_none() {
+            cloned.model = resolved_image_model.clone();
+        }
+        cloned
+    });
     let pricing_in = UnifiedPricingInput {
         input_tokens: in_tok,
         output_tokens: out_tok,
@@ -323,7 +375,7 @@ pub(super) async fn record_usage_and_billing_impl(
         speed: fast_mode.then(|| "fast".to_owned()),
         service_tier: service_tier.map(str::to_owned),
         advisor_usage: extra_billing.advisor_usage.clone(),
-        image: extra_billing.image.clone(),
+        image: pricing_image,
         channel: PricingChannelContext {
             via: Some(via_str.to_owned()),
             auth_method: target_channel_auth_method(target_channel).map(str::to_owned),
@@ -493,6 +545,17 @@ pub(super) async fn record_usage_and_billing_impl(
                 cache_read_cost: cost.known.then_some(cost.cache_read_cost),
                 cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
                 web_search_cost: cost.known.then_some(cost.web_search_cost),
+                image_model: resolved_image_model,
+                image_input_tokens: extra_billing
+                    .image
+                    .as_ref()
+                    .map(|img| img.input_tokens as i64)
+                    .unwrap_or(0),
+                image_output_tokens: extra_billing
+                    .image
+                    .as_ref()
+                    .map(|img| img.output_tokens as i64)
+                    .unwrap_or(0),
                 image_cost: cost.known.then_some(cost.image_cost).flatten(),
                 image_usage: extra_billing.image_usage_json.clone(),
                 advisor_cost: cost.known.then_some(cost.advisor_cost).flatten(),
@@ -504,6 +567,12 @@ pub(super) async fn record_usage_and_billing_impl(
                 price_version: cost.known.then_some(cost.price_version).flatten(),
                 rate_multiplier: Some(cost.effective_rate_multiplier),
                 service_tier: cost.service_tier.clone(),
+                upstream_service_tier: meta
+                    .upstream_service_tier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 speed: Some(cost.speed.clone()),
                 long_context: Some(i32::from(cost.long_context)),
                 session_id: session_id_for_log(meta.client_session_id.as_deref()),
@@ -581,7 +650,87 @@ pub(super) async fn record_usage_and_billing_impl(
     }
 }
 
+pub(super) struct PreCommitRawSseCancelCtx<'a> {
+    pub(super) ctx: &'a UnifiedRequestContext,
+    pub(super) parsed_inbound: &'a ParsedInbound,
+    pub(super) facts: &'a gateway_ir::RoutingFacts,
+    pub(super) upstream_model: &'a str,
+    pub(super) log_cfg: ResolvedRequestLog,
+    pub(super) started_at: Instant,
+    pub(super) logged_vm_id: &'a str,
+    pub(super) account_id: &'a str,
+    pub(super) logged_usage_account_id: &'a str,
+    pub(super) target_channel: TargetChannel,
+    pub(super) attempt_idx: usize,
+    pub(super) effective_pre_session_id: Option<&'a str>,
+    pub(super) attempt_outbound_session_id: Option<&'a str>,
+    pub(super) attempt_reasoning_effort: Option<String>,
+    pub(super) effective_device_id: Option<&'a str>,
+    pub(super) attempt_has_tools: bool,
+    pub(super) attempt_persona_hide: Option<&'a PersonaHideConfig>,
+    pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
+    pub(super) effective_fast_mode: bool,
+}
+
 impl FailoverRunner {
+    pub(super) async fn record_pre_commit_raw_sse_client_cancel(
+        &self,
+        cancel: PreCommitRawSseCancelCtx<'_>,
+        telemetry: &mut RawAttemptTelemetry,
+        diagnostics: &mut AttemptDiagnostics,
+    ) {
+        telemetry.finish(diagnostics);
+        let pre_req_tier = cancel.parsed_inbound.raw_json_arc().and_then(|v| {
+            v.get("service_tier")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let pre_eff_tier = telemetry.observed_service_tier.clone().or(pre_req_tier);
+        if let Some((delta, staged)) = enqueue_client_cancelled_usage_log(
+            Some(self.engine().as_ref()),
+            self.log_sink(),
+            self.observability(),
+            cancel.ctx,
+            &cancel.facts.requested_model,
+            Some(cancel.upstream_model),
+            cancel.facts.stream,
+            cancel.log_cfg,
+            cancel.started_at,
+            Some(cancel.logged_vm_id),
+            Some(cancel.account_id),
+            Some(cancel.logged_usage_account_id),
+            Some(target_channel_via(cancel.target_channel)),
+            cancel.attempt_idx as i32,
+            None,
+            None,
+            None,
+            session_id_for_log(cancel.facts.session_key.as_deref()),
+            session_id_for_log(cancel.effective_pre_session_id),
+            session_id_for_log(cancel.attempt_outbound_session_id),
+            cancel.attempt_reasoning_effort,
+            session_id_for_log(cancel.effective_device_id),
+            cancel.attempt_has_tools,
+            Some(CancelledUsageBilling {
+                auth_store: self.auth_store(),
+                price_catalog: self.price_catalog(),
+                inbound_json: cancel.parsed_inbound.raw_json(),
+                target_channel: cancel.target_channel,
+                observed_usage: Some(&telemetry.observed_usage),
+                extra_billing: Some(&telemetry.observed_extra_billing),
+                persona_hide: cancel.attempt_persona_hide,
+                cache_ttl: cancel.effective_cache_ttl,
+                fast_mode: cancel.effective_fast_mode,
+                service_tier: pre_eff_tier.as_deref(),
+                upstream_service_tier: telemetry.observed_service_tier.as_deref(),
+            }),
+        ) {
+            let _ = self
+                .auth_store()
+                .record_billing_delta_with_stage(delta, staged)
+                .await;
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_short_circuit_health_probe(
         &self,

@@ -449,3 +449,19 @@ fn codex_kernel_options_from_routing_maps_transport_ua_and_toggles() {
 fn codex_model_mappings_rewrites_aliases_and_protects_catalog_models() {
     session_identity_and_codex::codex_model_mappings_rewrites_aliases_and_protects_catalog_models();
 }
+
+#[tokio::test]
+async fn client_cancelled_499_retains_observed_usage_applies_persona_hide_and_bills() {
+    billing_crag_and_audit::client_cancelled_499_retains_observed_usage_applies_persona_hide_and_bills().await;
+}
+
+#[test]
+fn raw_attempt_telemetry_preserves_observed_usage_and_extra_billing_on_truncation() {
+    billing_crag_and_audit::raw_attempt_telemetry_preserves_observed_usage_and_extra_billing_on_truncation();
+}
+
+#[tokio::test]
+async fn record_usage_and_billing_writes_image_columns_and_upstream_service_tier() {
+    billing_crag_and_audit::record_usage_and_billing_writes_image_columns_and_upstream_service_tier()
+        .await;
+}

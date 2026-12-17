@@ -2,12 +2,12 @@
 
 use super::{
     Arc, BTreeMap, Bytes, CanonicalStreamError, CcEchoHeaders, CodexOverload, CompactString,
-    DebugOutboundCapture, Duration, ErrorClass, FailoverConfig, FailureReport,
-    GEMINI_FIRST_BYTE_TIMEOUT_CODE, HeaderMap, HeaderName, HeaderValue, Instant, LeaseGuard,
-    LogSink, NodeKey, NodeTelemetryUpdate, ParsedInbound, PreCommitSseError, QuotaHeaders,
-    ReleaseOutcome, RenderedClientResponse, RequestAttemptRow, ResolvedRequestLog, SchedulerEngine,
-    StatusCode, TargetChannel, TelemetryBatchRequest, TelemetrySource, Value, WireError,
-    WireProtocol, build_session_home_slot_busy_payload, classify_gemini_canonical_error,
+    DebugOutboundCapture, Duration, ErrorClass, ExtraBillingUsage, FailoverConfig, FailureReport,
+    FlatUsage, GEMINI_FIRST_BYTE_TIMEOUT_CODE, HeaderMap, HeaderName, HeaderValue, Instant,
+    LeaseGuard, LogSink, NodeKey, NodeTelemetryUpdate, ParsedInbound, PreCommitSseError,
+    QuotaHeaders, ReleaseOutcome, RenderedClientResponse, RequestAttemptRow, ResolvedRequestLog,
+    SchedulerEngine, StatusCode, TargetChannel, TelemetryBatchRequest, TelemetrySource, Value,
+    WireError, WireProtocol, build_session_home_slot_busy_payload, classify_gemini_canonical_error,
     codex_overload, fable_cooldown_scope, gemini_429_flavour_details,
     is_context_length_exceeded_message, is_gemini_individual_quota_text,
     is_zero_execution_slot_busy, parse_sse_frame_event, write_error_as,
@@ -721,12 +721,16 @@ pub(super) struct RawAttemptTelemetry {
     pub(super) frame: Vec<u8>,
     pub(super) oversized: bool,
     pub(super) line_has_data: bool,
+    pub(super) observed_usage: FlatUsage,
+    pub(super) observed_extra_billing: ExtraBillingUsage,
+    pub(super) observed_service_tier: Option<String>,
+    pub(super) observed_stop_reason: Option<String>,
 }
 
 impl RawAttemptTelemetry {
     pub(super) fn observe(&mut self, chunk: &[u8], diagnostics: &mut AttemptDiagnostics) {
         for part in chunk.split_inclusive(|b| *b == b'\n') {
-            self.oversized |= self.frame.len() + part.len() > 16 * 1024;
+            self.oversized |= self.frame.len() + part.len() > 64 * 1024;
             if !self.oversized {
                 self.frame.extend_from_slice(part);
             }
@@ -734,15 +738,113 @@ impl RawAttemptTelemetry {
             if !part.ends_with(b"\n") || std::mem::take(&mut self.line_has_data) {
                 continue;
             }
-            if !self.oversized
-                && self.frame.starts_with(b"event:")
-                && let Some((name, data)) = parse_sse_frame_event(&self.frame)
-            {
-                diagnostics.observe_frame(name.as_deref(), &data);
-            }
+            self.process_buffered_frame(diagnostics);
             self.frame.clear();
             self.oversized = false;
         }
+    }
+
+    pub(super) fn finish(&mut self, diagnostics: &mut AttemptDiagnostics) {
+        if !self.frame.is_empty() {
+            self.process_buffered_frame(diagnostics);
+            self.frame.clear();
+            self.oversized = false;
+            self.line_has_data = false;
+        }
+    }
+
+    fn process_buffered_frame(&mut self, diagnostics: &mut AttemptDiagnostics) {
+        if self.oversized {
+            return;
+        }
+        let has_event_prefix = self.frame.starts_with(b"event:");
+        let has_data_prefix = self.frame.starts_with(b"data:");
+        if !has_event_prefix && !has_data_prefix {
+            return;
+        }
+        let Some((name, data)) = parse_sse_frame_event(&self.frame) else {
+            return;
+        };
+        if has_event_prefix {
+            diagnostics.observe_frame(name.as_deref(), &data);
+        }
+        let should_parse_billing =
+            matches!(name.as_deref(), Some("message_start" | "message_delta"))
+                || data.contains("\"usage\"")
+                || data.contains("web_search_requests")
+                || data.contains("iterations")
+                || data.contains("image_gen")
+                || data.contains("stop_details");
+        if should_parse_billing {
+            if let Ok(val) = serde_json::from_str::<Value>(&data) {
+                self.merge_observed_event_json(&val);
+            }
+        }
+    }
+
+    fn merge_observed_event_json(&mut self, val: &Value) {
+        fn merge_u64(slot: &mut Option<u64>, incoming: u64) {
+            if incoming > 0 || slot.unwrap_or(0) == 0 {
+                *slot = Some(incoming);
+            }
+        }
+        if let Some(sr) = val
+            .get("delta")
+            .and_then(|d| d.get("stop_reason"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.observed_stop_reason = Some(sr.to_owned());
+        }
+        let usage_obj = val
+            .get("usage")
+            .or_else(|| val.get("message").and_then(|m| m.get("usage")))
+            .or_else(|| val.get("response").and_then(|r| r.get("usage")));
+        if let Some(u) = usage_obj {
+            if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
+                merge_u64(&mut self.observed_usage.input_tokens, v);
+            }
+            if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
+                merge_u64(&mut self.observed_usage.output_tokens, v);
+            }
+            if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                merge_u64(&mut self.observed_usage.cache_read_input_tokens, v);
+            }
+            if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+                merge_u64(&mut self.observed_usage.cache_creation_input_tokens, v);
+            }
+            if let Some(cc) = u.get("cache_creation").and_then(Value::as_object) {
+                if let Some(v) = cc.get("ephemeral_5m_input_tokens").and_then(Value::as_u64) {
+                    if v > 0 || self.observed_usage.cache_creation_5m_tokens.is_none() {
+                        self.observed_usage.cache_creation_5m_tokens = Some(v);
+                    }
+                }
+                if let Some(v) = cc.get("ephemeral_1h_input_tokens").and_then(Value::as_u64) {
+                    if v > 0 || self.observed_usage.cache_creation_1h_tokens.is_none() {
+                        self.observed_usage.cache_creation_1h_tokens = Some(v);
+                    }
+                }
+            }
+            if let Some(st) = u
+                .get("service_tier")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.observed_service_tier = Some(st.to_owned());
+            }
+        }
+        if let Some(st) = val
+            .get("response")
+            .and_then(|r| r.get("service_tier"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.observed_service_tier = Some(st.to_owned());
+        }
+        self.observed_extra_billing.merge_from_json(val);
     }
 }
 

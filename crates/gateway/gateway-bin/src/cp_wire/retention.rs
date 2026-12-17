@@ -20,6 +20,55 @@ const DEFAULT_CLEANUP_BATCH_SIZE: i64 = 5000;
 const DEFAULT_CLEANUP_MAX_BATCHES: i64 = 200;
 const RETENTION_LOCK_KEY: &str = "vm2api_retention_cleanup_v1";
 const PRUNED_THROUGH_KEY: &str = "usage_logs_pruned_through";
+const V2_WATERMARK_KEY: &str = "dashboard_rollup_v2_watermark";
+
+const PG_AGGREGATION_WATERMARK_SQL: &str = "
+SELECT
+  (SELECT last_aggregated_at FROM usage_dashboard_aggregation_watermark WHERE id = 1) AS last_aggregated_at,
+  (SELECT value FROM settings WHERE key = $1) AS v2_watermark
+";
+
+fn parse_setting_iso_ms(raw: Option<&str>) -> Option<f64> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let text = match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::String(s)) => s,
+        Ok(_) => return None,
+        Err(_) => trimmed.to_owned(),
+    };
+    let s = text.trim();
+    if s.is_empty() {
+        return None;
+    }
+    vm2_core::jscompat_local::time::date_parse(s).filter(|ms| ms.is_finite())
+}
+
+/// Guard `usage_logs` retention pruning against deleting unaggregated rows:
+/// - Empty/invalid aggregation watermark or v2 watermark -> `Err(reason)` (skip usage prune).
+/// - Otherwise clamp cutoff to `min(usage_cutoff, last_aggregated_at, v2_watermark)`.
+pub fn resolve_effective_usage_cutoff(
+    usage_cutoff: &str,
+    last_aggregated_at: Option<&str>,
+    v2_watermark: Option<&str>,
+) -> std::result::Result<(String, bool), &'static str> {
+    let wm_ms = last_aggregated_at
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(vm2_core::jscompat_local::time::date_parse)
+        .filter(|ms| ms.is_finite())
+        .ok_or("aggregation_watermark_empty")?;
+    let v2_ms = parse_setting_iso_ms(v2_watermark).ok_or("v2_watermark_empty")?;
+    let safe_ms = wm_ms.min(v2_ms);
+    let cutoff_ms =
+        vm2_core::jscompat_local::time::date_parse(usage_cutoff).filter(|ms| ms.is_finite());
+    if cutoff_ms.is_none_or(|c| c <= safe_ms) {
+        return Ok((usage_cutoff.to_owned(), false));
+    }
+    let clamped = vm2_jscompat::time::iso_millis(safe_ms).ok_or("aggregation_watermark_empty")?;
+    Ok((clamped, true))
+}
 
 /// Retention settings of the request log (`retainDays` / `debugRetainDays` / `maxMb`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -527,23 +576,67 @@ async fn run_locked(c: &Client, cfg: &CleanupOptions) -> Result<Value, PgError> 
             Err(e) => return Err(e),
         };
 
+    // 0b. Verify dashboard aggregation watermark (including v2 rollup watermark) before pruning
+    //     `usage_logs` so unaggregated rows are never permanently deleted.
+    let (wm_at, v2_wm) = match c
+        .query_opt(PG_AGGREGATION_WATERMARK_SQL, &[&V2_WATERMARK_KEY])
+        .await
+    {
+        Ok(Some(row)) => (
+            row.try_get::<_, Option<String>>("last_aggregated_at")
+                .ok()
+                .flatten(),
+            row.try_get::<_, Option<String>>("v2_watermark")
+                .ok()
+                .flatten(),
+        ),
+        Ok(None) => (None, None),
+        Err(e) if missing_table(&e) => (None, None),
+        Err(e) => return Err(e),
+    };
+    let (effective_usage_cutoff, usage_cutoff_clamped, usage_prune_skip_reason) =
+        match resolve_effective_usage_cutoff(&cfg.usage_cutoff, wm_at.as_deref(), v2_wm.as_deref())
+        {
+            Ok((cutoff, clamped)) => {
+                if clamped {
+                    tracing::warn!(
+                        requested = %cfg.usage_cutoff,
+                        effective = %cutoff,
+                        "[request-log] clamped usage_logs retention cutoff to aggregation watermark"
+                    );
+                }
+                (Some(cutoff), clamped, None)
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    reason,
+                    "[request-log] skipping usage_logs retention prune: aggregation watermark unavailable"
+                );
+                (None, false, Some(reason))
+            }
+        };
+
     // 1. Archive & delete expired usage_logs in ctid-bounded atomic batches.
     let usage_sql = ctid_archive_and_delete_usage_sql();
     let (mut usage_deleted, mut usage_batches) = (0i64, 0i64);
-    for _ in 0..cfg.max_batches {
-        let n = count_of(c, &usage_sql, &[&cfg.usage_cutoff, &cfg.batch_size]).await?;
-        if n <= 0 {
-            break;
-        }
-        usage_deleted += n;
-        usage_batches += 1;
-        if n < cfg.batch_size {
-            break;
+    if let Some(usage_cutoff) = effective_usage_cutoff.as_deref() {
+        for _ in 0..cfg.max_batches {
+            let n = count_of(c, &usage_sql, &[&usage_cutoff, &cfg.batch_size]).await?;
+            if n <= 0 {
+                break;
+            }
+            usage_deleted += n;
+            usage_batches += 1;
+            if n < cfg.batch_size {
+                break;
+            }
         }
     }
 
     // 2. Monotonically advance `settings.usage_logs_pruned_through`.
-    if usage_deleted > 0 {
+    if usage_deleted > 0
+        && let Some(usage_cutoff) = effective_usage_cutoff.as_deref()
+    {
         let prev = c
             .query_opt(
                 "SELECT value FROM settings WHERE key = $1",
@@ -554,7 +647,7 @@ async fn run_locked(c: &Client, cfg: &CleanupOptions) -> Result<Value, PgError> 
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
         let advance = match &prev {
             None | Some(Value::Null) => true,
-            Some(Value::String(s)) => s.is_empty() || s.as_str() < cfg.usage_cutoff.as_str(),
+            Some(Value::String(s)) => s.is_empty() || s.as_str() < usage_cutoff,
             Some(Value::Bool(false)) => true,
             Some(Value::Number(n)) => n.as_f64() == Some(0.0),
             _ => false,
@@ -565,7 +658,7 @@ async fn run_locked(c: &Client, cfg: &CleanupOptions) -> Result<Value, PgError> 
            ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
                 &[
                     &PRUNED_THROUGH_KEY,
-                    &serde_json::to_string(&cfg.usage_cutoff).unwrap_or_default(),
+                    &serde_json::to_string(&usage_cutoff).unwrap_or_default(),
                     &vm2_jscompat::time::now_iso(),
                 ],
             )
@@ -630,22 +723,24 @@ async fn run_locked(c: &Client, cfg: &CleanupOptions) -> Result<Value, PgError> 
         }
     }
 
-    // 5. Delete expired request_attempts rows.
+    // 5. Delete expired request_attempts rows (aligned with effective_usage_cutoff).
     let (mut attempts_deleted, mut attempts_batches) = (0i64, 0i64);
-    for _ in 0..cfg.max_batches {
-        let n = c
-            .execute(
-                CTID_DELETE_OLD_ATTEMPTS_SQL,
-                &[&cfg.usage_cutoff, &cfg.batch_size],
-            )
-            .await? as i64;
-        if n <= 0 {
-            break;
-        }
-        attempts_deleted += n;
-        attempts_batches += 1;
-        if n < cfg.batch_size {
-            break;
+    if let Some(usage_cutoff) = effective_usage_cutoff.as_deref() {
+        for _ in 0..cfg.max_batches {
+            let n = c
+                .execute(
+                    CTID_DELETE_OLD_ATTEMPTS_SQL,
+                    &[&usage_cutoff, &cfg.batch_size],
+                )
+                .await? as i64;
+            if n <= 0 {
+                break;
+            }
+            attempts_deleted += n;
+            attempts_batches += 1;
+            if n < cfg.batch_size {
+                break;
+            }
         }
     }
 
@@ -668,6 +763,10 @@ async fn run_locked(c: &Client, cfg: &CleanupOptions) -> Result<Value, PgError> 
         "attempts_batches": attempts_batches,
         "refusal_evidence_archived": refusal_evidence_archived,
         "refusal_evidence_pruned": refusal_evidence_pruned,
+        "usage_prune_skipped": effective_usage_cutoff.is_none(),
+        "usage_prune_skip_reason": usage_prune_skip_reason,
+        "effective_usage_cutoff": effective_usage_cutoff,
+        "usage_cutoff_clamped": usage_cutoff_clamped,
     }))
 }
 
@@ -787,4 +886,53 @@ pub fn register(runner: &std::sync::Arc<vm2_jobs::JobRunner>, r: std::sync::Arc<
             })
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_effective_usage_cutoff_skips_when_watermark_missing_and_clamps_to_min_watermark() {
+        let cutoff = "2026-12-10T00:00:00.000Z";
+        assert_eq!(
+            resolve_effective_usage_cutoff(cutoff, None, Some("\"2026-12-15T00:00:00.000Z\"")),
+            Err("aggregation_watermark_empty")
+        );
+        assert_eq!(
+            resolve_effective_usage_cutoff(cutoff, Some(""), Some("\"2026-12-15T00:00:00.000Z\"")),
+            Err("aggregation_watermark_empty")
+        );
+        assert_eq!(
+            resolve_effective_usage_cutoff(cutoff, Some("2026-12-15T00:00:00.000Z"), None),
+            Err("v2_watermark_empty")
+        );
+        // Watermarks ahead of cutoff -> keep requested cutoff unchanged.
+        assert_eq!(
+            resolve_effective_usage_cutoff(
+                cutoff,
+                Some("2026-12-15T00:00:00.000Z"),
+                Some("\"2026-12-15T00:00:00.000Z\"")
+            ),
+            Ok((cutoff.to_owned(), false))
+        );
+        // Primary watermark behind cutoff -> clamp to primary watermark.
+        assert_eq!(
+            resolve_effective_usage_cutoff(
+                cutoff,
+                Some("2026-12-08T12:30:00.000Z"),
+                Some("\"2026-12-15T00:00:00.000Z\"")
+            ),
+            Ok(("2026-12-08T12:30:00.000Z".to_owned(), true))
+        );
+        // v2 watermark behind both cutoff and primary watermark -> clamp to v2 watermark.
+        assert_eq!(
+            resolve_effective_usage_cutoff(
+                cutoff,
+                Some("2026-12-15T00:00:00.000Z"),
+                Some("\"2026-12-07T06:00:00.000Z\"")
+            ),
+            Ok(("2026-12-07T06:00:00.000Z".to_owned(), true))
+        );
+    }
 }
