@@ -1112,6 +1112,7 @@ fn encode_stream_with_encoder(
         FlatStreamEvent::Stop {
             reason: FlatStopReason::EndTurn,
             stop_sequence: None,
+            safeguard_results: None,
         },
         &mut out,
     )?;

@@ -3603,6 +3603,7 @@ impl GeminiUpstreamEventDecoder {
             out.push(FlatStreamEvent::Stop {
                 reason,
                 stop_sequence: None,
+                safeguard_results: None,
             });
         }
     }

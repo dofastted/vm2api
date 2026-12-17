@@ -4979,6 +4979,7 @@ impl ResponsesUpstreamEventDecoder {
                 out.push(FlatStreamEvent::Stop {
                     reason: stop_reason,
                     stop_sequence: None,
+                    safeguard_results: None,
                 });
             }
             _ => {}
@@ -7223,6 +7224,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ] {
             for line in cross_enc.encode_ws_frames(ev).unwrap() {
