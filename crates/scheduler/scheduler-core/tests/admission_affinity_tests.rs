@@ -4648,7 +4648,18 @@ async fn kernel_ready_slots_not_reported_leaves_admission_to_the_seat_estimate()
     let got = eng.acquire(req).await.unwrap();
     assert_eq!(got.selected_node.node_key, "claude_vm:vm1");
     release_ok(&eng, &got.lease_id);
-    assert_eq!(eng.live_snapshot().nodes[0].kernel_ready_slots, None);
+    let live = eng.live_snapshot();
+    assert_eq!(live.nodes[0].kernel_ready_slots, None);
+    // No numeric report must NOT look like a seat-saturated kernel in the rank view.
+    let entry = live.pools[0]
+        .ranked_nodes
+        .iter()
+        .find(|e| e.node_key == "claude_vm:vm1")
+        .expect("vm1 must stay in the ranked pool view");
+    assert!(
+        !entry.restricted,
+        "a node without a kernel report must not be restricted by this feature"
+    );
 }
 
 #[tokio::test]

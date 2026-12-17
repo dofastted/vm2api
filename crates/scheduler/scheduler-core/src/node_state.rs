@@ -32,7 +32,6 @@ pub const FLAG_COLD_INSPECT: u16 = 1 << 9;
 pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
 /// Set when the kernel reported a numeric `ready_slots == 0`: every resident process slot of
 /// the wrap kernel is taken, so a NEW session would be refused by the kernel itself.
-pub const FLAG_KERNEL_SLOTS_FULL: u16 = 1 << 11;
 
 /// Effective `sink_seq` at `now_ms`.
 ///
@@ -593,9 +592,6 @@ impl NodeMutable {
         let mut f = 0u16;
         if self.kernel_busy {
             f |= FLAG_KERNEL_BUSY;
-        }
-        if self.kernel_ready_slots == Some(0) {
-            f |= FLAG_KERNEL_SLOTS_FULL;
         }
         if !self.effective_schedulable() {
             f |= FLAG_UNSCHEDULABLE;
