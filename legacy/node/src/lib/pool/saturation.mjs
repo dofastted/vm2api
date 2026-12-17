@@ -35,12 +35,6 @@ export function attributeSaturation(reasons, node) {
   const idx = list.indexOf('seats_full')
   if (idx < 0 || !node) return list
 
-  // Post-split snapshots already name each saturation cause; a co-reported
-  // `seats_full` is then a real seat-book condition and must stay as-is.
-  if (list.some((r) => r === 'concurrency_full' || r === 'sessions_full' || r === 'rpm_full' || r === 'kernel_busy')) {
-    return list
-  }
-
   const sessions = count(node.active_sessions)
   const sessionCap = count(node.max_sessions)
   if (sessions == null || sessionCap == null || sessionCap <= 0) return list
@@ -65,9 +59,6 @@ export function attributeSaturation(reasons, node) {
  * for them means exactly that. Report it as concurrency saturation, replacing
  * the kernel's code so the two never appear side by side.
  *
- * Split-aware snapshots already carry `concurrency_full` from the scheduler;
- * keep those as-is so the list stays idempotent (never two identical codes).
- *
  * @param {unknown} reasons restrict reasons as reported by the kernel
  * @param {{ inflight?: unknown, maxConcurrency?: unknown }} usage
  * @returns {string[]}
@@ -77,7 +68,6 @@ export function attributeGeminiSaturation(reasons, { inflight, maxConcurrency } 
   const now = count(inflight)
   const cap = count(maxConcurrency)
   if (now == null || cap == null || cap <= 0 || now < cap) return list
-  if (list.includes('concurrency_full')) return list
   const idx = list.indexOf('seats_full')
   if (idx >= 0) list[idx] = 'concurrency_full'
   else list.push('concurrency_full')

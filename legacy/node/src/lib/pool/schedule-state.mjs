@@ -78,10 +78,6 @@ const RESTRICTED_SLOT = [
   // Saturated concurrency blocks any new request, not just new sessions, so it
   // is not a new-session-only state.
   { match: /^concurrency_full$/, text: '同时请求数已满', soft: false },
-  // Saturation-split codes: kernel_busy (wrap 内核自报会话槽全忙) and rpm_full
-  // block any new request too, not just new sessions.
-  { match: /^kernel_busy$/, text: '内核会话槽已满', soft: false },
-  { match: /^rpm_full$/, text: '每分钟请求数已满', soft: false },
   { match: /^(cooldown|account_cooldown|restricted)$/, text: '冷却中' },
 ]
 
@@ -89,7 +85,7 @@ const RESTRICTED_SLOT = [
 const RESTRICTED_NEW_SESSION = [
   { match: /^gate_(5h|7d)_draining$/, text: '临近闸线', soft: true },
   { match: /^seats_full$/, text: '会话占位已满', soft: false },
-  { match: /^sessions_full$/, text: '对话窗口满', soft: false },
+  { match: /^sessions_full$/, text: '窗口已满', soft: false },
   { match: /^daily_session_limit$/, text: '今日新会话上限', soft: false },
   // Machine memory (host-memory-pressure.mjs): tight still takes new conversations when no machine has room.
 ]
@@ -368,9 +364,6 @@ function staleProxyHoldText(vm) {
 const CANONICAL_RESTRICT_REASONS = new Set([
   'seats_full',
   'concurrency_full',
-  'sessions_full',
-  'rpm_full',
-  'kernel_busy',
   'rate_limited_429',
   'quota_gate_reached',
   'new_sessions_blocked',
@@ -394,6 +387,7 @@ export function mapRestrictReasonCode(rawReason, scope = null) {
     .toLowerCase()
   if (!code) return scope === 'new_session' ? 'new_sessions_blocked' : null
   if (CANONICAL_RESTRICT_REASONS.has(code)) return code
+  if (code === 'seats_full' || code === 'sessions_full') return 'seats_full'
   if (code === 'rest_period' || code.includes('active_hours')) return 'active_hours_rest'
   if (code === 'daily_session_limit' || code === 'new_sessions_blocked' || scope === 'new_session') {
     if (/^(quota_|gate_)/.test(code)) return 'quota_gate_reached'

@@ -2317,11 +2317,12 @@ pub fn enrich_vm_with(
                 .get("restrict_reasons")
                 .and_then(Value::as_array)
                 .map(|arr| {
-                    arr.iter()
-                        .any(|r| matches!(
+                    arr.iter().any(|r| {
+                        matches!(
                             r.as_str().unwrap_or(""),
                             "concurrency_full" | "kernel_busy" | "rpm_full"
-                        ))
+                        )
+                    })
                 })
                 .unwrap_or(false);
             if any_slot_scope {
