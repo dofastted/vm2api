@@ -169,7 +169,8 @@ pub fn error_pred() -> String {
 
 pub fn failed_only_pred() -> String {
     format!(
-        "((status IS NULL OR status < 200 OR status >= 300) OR (final_state IS NOT NULL AND final_state != '' AND final_state != 'verified') OR {})",
+        "((status IS NULL OR status < 200 OR status >= 300) OR (final_state IS NOT NULL AND final_state != '' AND final_state NOT IN ({})) OR {})",
+        ec::ok_final_state_sql_list(),
         error_pred()
     )
 }
@@ -782,5 +783,19 @@ impl UsageLogsView {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_only_pred_exempts_verified_and_legacy_short_circuit_finals() {
+        let pred = failed_only_pred();
+        assert!(pred.contains("final_state NOT IN ("));
+        for s in ec::OK_FINAL_STATES {
+            assert!(pred.contains(&format!("'{s}'")), "missing {s} in {pred}");
+        }
     }
 }
