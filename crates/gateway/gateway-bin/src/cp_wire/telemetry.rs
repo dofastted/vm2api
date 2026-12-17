@@ -320,7 +320,7 @@ pub fn build_pool_health(
                         TelemetryBatchRequest {
                             source: TelemetrySource::DataPlane,
                             nodes: vec![NodeTelemetryUpdate {
-                                node_key,
+                                node_key: key,
                                 kernel_ready_slots: ready,
                                 ..Default::default()
                             }],
