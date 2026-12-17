@@ -4696,6 +4696,80 @@ async fn kernel_ready_slots_not_reported_leaves_admission_to_the_seat_estimate()
 }
 
 #[tokio::test]
+async fn kernel_ready_slots_reaches_admission_through_the_production_two_batch_path() {
+    // The health probe pushes one ControlPlane batch (schedulable/busy facts) plus one
+    // DataPlane batch carrying `kernel_ready_slots` (gateway `on_answer`). Under the
+    // default data-plane ownership of ClaudeVm, a ControlPlane-only submission is ignored
+    // by `apply_telemetry_scoped` (`control_plane_only`), so this pins the split.
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    eng.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("pool_ready_prod"),
+            session_overflow_policy: SessionOverflowPolicy::Strict,
+            session_busy_wait_ms: 0,
+            queue_wait_ms: 0,
+            unbound_idle_first_window_seconds: 0,
+            members: vec![member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0)],
+            ..Default::default()
+        }],
+        nodes: vec![node_cfg(
+            "claude_vm:vm1",
+            NodeType::ClaudeVm,
+            "vm1",
+            Provider::Anthropic,
+            9,
+            4,
+            4,
+        )],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    // The production `on_answer` split: health facts on ControlPlane, capacity on DataPlane.
+    let cp_facts: NodeTelemetryUpdate = serde_json::from_value(serde_json::json!({
+        "node_key": "claude_vm:vm1",
+        "schedulable": true,
+        "kernel_busy": false,
+        "kernel_ready_slots": 0,
+    }))
+    .unwrap();
+    let ready = cp_facts.kernel_ready_slots;
+    let mut cp_facts = cp_facts;
+    cp_facts.kernel_ready_slots = None;
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::ControlPlane,
+        nodes: vec![cp_facts],
+    });
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            kernel_ready_slots: ready,
+            ..Default::default()
+        }],
+    });
+    let live = eng.live_snapshot();
+    assert_eq!(
+        live.nodes[0].kernel_ready_slots,
+        Some(0),
+        "the DataPlane batch must carry the capacity fact past the control_plane_only gate"
+    );
+}
+
+#[tokio::test]
 async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_on_ungated_spill() {
     let eng = SchedulerEngine::new(EngineOptions::default());
     let mut vm1_cfg = node_cfg(
