@@ -3768,7 +3768,11 @@ impl GeminiUpstreamEventDecoder {
             if let Some(obj) = chunk.as_object() {
                 self.merge_provider_result_object(obj);
             }
-            if let Some(usage_obj) = chunk.get("usageMetadata").and_then(Value::as_object) {
+            if let Some(usage_obj) = chunk
+                .get("usageMetadata")
+                .or_else(|| chunk.get("usage_metadata"))
+                .and_then(Value::as_object)
+            {
                 self.emit_normalized_usage(usage_obj, out);
             } else if let Some(usage_obj) = chunk.get("usage").and_then(Value::as_object) {
                 self.emit_provider_result_usage(usage_obj, out);
@@ -3857,8 +3861,12 @@ impl GeminiUpstreamEventDecoder {
             }
         }
 
-        // 4. `usageMetadata` (#22 Rule 6: `input_tokens = promptTokenCount - cachedContentTokenCount`)
-        if let Some(usage_obj) = chunk.get("usageMetadata").and_then(Value::as_object) {
+        // 4. `usageMetadata` / `usage_metadata` (#22 Rule 6: `input_tokens = promptTokenCount - cachedContentTokenCount`)
+        if let Some(usage_obj) = chunk
+            .get("usageMetadata")
+            .or_else(|| chunk.get("usage_metadata"))
+            .and_then(Value::as_object)
+        {
             self.ensure_message_start(&chunk, out);
             self.emit_normalized_usage(usage_obj, out);
         }
@@ -4159,11 +4167,22 @@ impl GeminiUpstreamEventDecoder {
                 .unwrap_or(0)
         };
 
-        let prompt = read_u64(&["promptTokenCount"]);
-        let candidates = read_u64(&["candidatesTokenCount"]);
-        let thoughts = read_u64(&["thoughtsTokenCount", "reasoning_tokens", "thinking_tokens"]);
-        let cached = read_u64(&["cachedContentTokenCount"]);
-        let total = read_u64(&["totalTokenCount"]);
+        let prompt = read_u64(&["promptTokenCount", "prompt_token_count"]);
+        let candidates = read_u64(&["candidatesTokenCount", "candidates_token_count"]);
+        let thoughts = read_u64(&[
+            "thoughtsTokenCount",
+            "thoughts_token_count",
+            "reasoning_tokens",
+            "thinking_tokens",
+        ]);
+        let cached = read_u64(&["cachedContentTokenCount", "cached_content_token_count"]);
+        let cache_creation = read_u64(&[
+            "cachedWriteTokens",
+            "cached_write_tokens",
+            "cacheCreationInputTokenCount",
+            "cache_creation_input_tokens",
+        ]);
+        let total = read_u64(&["totalTokenCount", "total_token_count"]);
 
         if prompt > 0 {
             self.cum_prompt_tokens = self.cum_prompt_tokens.max(prompt);
@@ -4176,6 +4195,9 @@ impl GeminiUpstreamEventDecoder {
         }
         if cached > 0 {
             self.cum_cached_tokens = self.cum_cached_tokens.max(cached);
+        }
+        if cache_creation > 0 {
+            self.cum_cache_creation_tokens = self.cum_cache_creation_tokens.max(cache_creation);
         }
         if total > 0 {
             self.cum_total_tokens = self.cum_total_tokens.max(total);
@@ -4196,7 +4218,9 @@ impl GeminiUpstreamEventDecoder {
         out: &mut Vec<FlatStreamEvent>,
     ) {
         if usage_obj.contains_key("promptTokenCount")
+            || usage_obj.contains_key("prompt_token_count")
             || usage_obj.contains_key("candidatesTokenCount")
+            || usage_obj.contains_key("candidates_token_count")
         {
             self.emit_normalized_usage(usage_obj, out);
             return;
@@ -4209,11 +4233,26 @@ impl GeminiUpstreamEventDecoder {
         };
 
         let input_uncached = read_u64(&["input_tokens"]);
-        let cached = read_u64(&["cache_read_input_tokens", "cachedContentTokenCount"]);
-        let cache_creation = read_u64(&["cache_creation_input_tokens"]);
+        let cached = read_u64(&[
+            "cache_read_input_tokens",
+            "cache_read_tokens",
+            "cachedContentTokenCount",
+            "cached_content_token_count",
+        ]);
+        let cache_creation = read_u64(&[
+            "cache_creation_input_tokens",
+            "cachedWriteTokens",
+            "cached_write_tokens",
+            "cacheCreationInputTokenCount",
+        ]);
         let output_total = read_u64(&["output_tokens"]);
-        let thoughts = read_u64(&["thinking_tokens", "reasoning_tokens", "thoughtsTokenCount"]);
-        let total = read_u64(&["total_tokens", "totalTokenCount"]);
+        let thoughts = read_u64(&[
+            "thinking_tokens",
+            "reasoning_tokens",
+            "thoughtsTokenCount",
+            "thoughts_token_count",
+        ]);
+        let total = read_u64(&["total_tokens", "totalTokenCount", "total_token_count"]);
 
         let prompt_incl_cache = input_uncached.saturating_add(cached);
         if prompt_incl_cache > 0 {
@@ -4442,6 +4481,7 @@ impl UpstreamEventDecoder for GeminiUpstreamEventDecoder {
             && trimmed.ends_with('}')
             && !trimmed.contains("\"error\"")
             && !trimmed.contains("\"usageMetadata\"")
+            && !trimmed.contains("\"usage_metadata\"")
             && !trimmed.contains("\"finishReason\"")
             && !trimmed.contains("\"functionCall\"")
             && !trimmed.contains("\"thoughtSignature\"")
@@ -8140,5 +8180,100 @@ mod tests {
             has_fr,
             "missing apply_patch functionResponse in {contents:?}"
         );
+    }
+
+    #[test]
+    fn gemini_decoder_extracts_cache_write_tokens_camel_and_snake_case() {
+        // 1. camelCase `usageMetadata` with `cachedWriteTokens` — aligns with Node `normalizeGeminiUsage`:
+        // `input_tokens = promptTokenCount - cachedContentTokenCount` (does NOT subtract cache write).
+        let mut dec_camel = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut evs = Vec::new();
+        dec_camel
+            .decode_chunk(
+                None,
+                r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"cachedContentTokenCount":400,"cachedWriteTokens":250,"candidatesTokenCount":30,"thoughtsTokenCount":20,"totalTokenCount":1300}}"#,
+                &mut evs,
+            )
+            .unwrap();
+        dec_camel.finish(&mut evs).unwrap();
+        let usage = evs
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .expect("expected Usage event");
+        assert_eq!(usage.input_tokens, Some(600));
+        assert_eq!(usage.output_tokens, Some(50));
+        assert_eq!(usage.cache_read_input_tokens, Some(400));
+        assert_eq!(usage.cache_creation_input_tokens, Some(250));
+        assert_eq!(usage.reasoning_tokens, Some(20));
+
+        // 2. camelCase `cacheCreationInputTokenCount`
+        let mut dec_alt = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut evs_alt = Vec::new();
+        dec_alt
+            .decode_chunk(
+                None,
+                r#"{"usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":100,"cacheCreationInputTokenCount":120,"candidatesTokenCount":15}}"#,
+                &mut evs_alt,
+            )
+            .unwrap();
+        let usage_alt = evs_alt
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .expect("expected Usage event");
+        assert_eq!(usage_alt.input_tokens, Some(400));
+        assert_eq!(usage_alt.cache_read_input_tokens, Some(100));
+        assert_eq!(usage_alt.cache_creation_input_tokens, Some(120));
+
+        // 3. snake_case `usage_metadata` with `cached_write_tokens` and `cache_creation_input_tokens`
+        let mut dec_snake = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut evs_snake = Vec::new();
+        dec_snake
+            .decode_chunk(
+                None,
+                r#"{"usage_metadata":{"prompt_token_count":900,"cached_content_token_count":200,"cached_write_tokens":180,"candidates_token_count":40,"thoughts_token_count":10,"total_token_count":1130}}"#,
+                &mut evs_snake,
+            )
+            .unwrap();
+        let usage_snake = evs_snake
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .expect("expected snake_case Usage event");
+        assert_eq!(usage_snake.input_tokens, Some(700));
+        assert_eq!(usage_snake.output_tokens, Some(50));
+        assert_eq!(usage_snake.cache_read_input_tokens, Some(200));
+        assert_eq!(usage_snake.cache_creation_input_tokens, Some(180));
+        assert_eq!(usage_snake.reasoning_tokens, Some(10));
+
+        let mut dec_snake2 = GeminiUpstreamEventDecoder::new(None, "gemini-4-neon");
+        let mut evs_snake2 = Vec::new();
+        dec_snake2
+            .decode_chunk(
+                None,
+                r#"{"usageMetadata":{"prompt_token_count":600,"cache_creation_input_tokens":95,"candidates_token_count":12}}"#,
+                &mut evs_snake2,
+            )
+            .unwrap();
+        let usage_snake2 = evs_snake2
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                FlatStreamEvent::Usage(u) => Some(*u),
+                _ => None,
+            })
+            .expect("expected snake_case cache_creation_input_tokens Usage event");
+        assert_eq!(usage_snake2.input_tokens, Some(600));
+        assert_eq!(usage_snake2.cache_creation_input_tokens, Some(95));
     }
 }

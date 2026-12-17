@@ -217,7 +217,7 @@ pub trait SidebandObservabilitySink: Send + Sync {
 
 #[derive(Default)]
 struct PendingObservability {
-    lifecycle_deltas: VecDeque<CredentialLifecycleDelta>,
+    lifecycle_deltas: BTreeMap<String, CoalescedSlotDelta>,
     evidence_captures: VecDeque<EvidenceCaptureInput>,
     staged_snapshots: HashMap<String, EvidenceCaptureInput>,
 }
@@ -238,6 +238,7 @@ pub struct GatewayObservabilityStore {
     max_body_bytes: usize,
     pin_days: u64,
     pin_window_days: u64,
+    max_pending: usize,
     pending: Mutex<PendingObservability>,
     flush_lock: AsyncMutex<()>,
     counters: ObservabilityCounters,
@@ -256,6 +257,7 @@ impl GatewayObservabilityStore {
             max_body_bytes: EVIDENCE_DEFAULT_MAX_BODY_BYTES,
             pin_days: EVIDENCE_DEFAULT_PIN_DAYS,
             pin_window_days: EVIDENCE_DEFAULT_PIN_WINDOW_DAYS,
+            max_pending: MAX_PENDING_OBSERVABILITY_ITEMS,
             pending: Mutex::new(PendingObservability::default()),
             flush_lock: AsyncMutex::new(()),
             counters: ObservabilityCounters::default(),
@@ -374,10 +376,7 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
             return;
         }
         let mut p = self.pending.lock();
-        if p.lifecycle_deltas.len() >= MAX_PENDING_OBSERVABILITY_ITEMS {
-            p.lifecycle_deltas.pop_front();
-        }
-        p.lifecycle_deltas.push_back(delta);
+        merge_raw_delta_into_map(&mut p.lifecycle_deltas, delta, self.max_pending);
     }
 
     fn record_evidence_capture(&self, input: EvidenceCaptureInput) {
@@ -385,7 +384,7 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
         if input.kind == EVIDENCE_KIND_SESSION_SNAPSHOT {
             if let Some(sess) = clean_opt_str(input.session_key.as_deref()) {
                 if !p.staged_snapshots.contains_key(&sess)
-                    && p.staged_snapshots.len() >= MAX_PENDING_OBSERVABILITY_ITEMS
+                    && p.staged_snapshots.len() >= self.max_pending
                 {
                     if let Some(evict) = p.staged_snapshots.keys().next().cloned() {
                         p.staged_snapshots.remove(&evict);
@@ -395,7 +394,7 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
                 return;
             }
         }
-        if p.evidence_captures.len() >= MAX_PENDING_OBSERVABILITY_ITEMS {
+        if p.evidence_captures.len() >= self.max_pending {
             p.evidence_captures.pop_front();
         }
         p.evidence_captures.push_back(input);
@@ -403,7 +402,7 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
 
     async fn flush(&self) -> Result<usize, StoreError> {
         let _guard = self.flush_lock.lock().await;
-        let (deltas, captures, snapshots) = {
+        let (deltas_map, captures, snapshots) = {
             let mut p = self.pending.lock();
             (
                 std::mem::take(&mut p.lifecycle_deltas),
@@ -416,9 +415,12 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
         let mut first_err: Option<StoreError> = None;
 
         // 1. Flush `credential_lifecycles` additive deltas (PG18 UNNEST).
-        if !deltas.is_empty() {
-            let delta_count = deltas.len();
-            match flush_lifecycle_deltas(&self.db, deltas).await {
+        // On PG failure, restore the failed batch back into `pending.lifecycle_deltas`
+        // with additive merging (`restoreFailedBatch` parity) bounded by `max_pending`.
+        if !deltas_map.is_empty() {
+            let delta_count: usize = deltas_map.values().map(|d| d.event_count).sum();
+            let coalesced: Vec<CoalescedSlotDelta> = deltas_map.values().cloned().collect();
+            match flush_coalesced_lifecycle_deltas(&self.db, &coalesced).await {
                 Ok(()) => {
                     self.counters
                         .lifecycle_deltas_flushed
@@ -426,6 +428,12 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
                     total_processed += delta_count;
                 }
                 Err(err) => {
+                    let mut p = self.pending.lock();
+                    restore_failed_lifecycle_deltas(
+                        &mut p.lifecycle_deltas,
+                        deltas_map,
+                        self.max_pending,
+                    );
                     first_err.get_or_insert(err);
                 }
             }
@@ -573,6 +581,7 @@ struct CoalescedSlotDelta {
     duration_ms_sum: i64,
     ttft_ms_sum: i64,
     ttft_count: i64,
+    event_count: usize,
 }
 
 /// Normalize provider identifiers (`"anthropic" | "openai" | "gemini"`).
@@ -702,116 +711,180 @@ fn derive_fallback_credential_key(d: &CoalescedSlotDelta) -> String {
     format!("{}:slot:{raw_slot}", d.provider)
 }
 
-fn coalesce_lifecycle_deltas(
-    deltas: VecDeque<CredentialLifecycleDelta>,
-) -> Vec<CoalescedSlotDelta> {
-    let mut by_slot: BTreeMap<String, CoalescedSlotDelta> = BTreeMap::new();
-    for d in deltas {
-        let prov = normalize_lifecycle_provider(&d.provider, &d.slot_id);
-        let slot_id = canonical_lifecycle_slot_id(&d.slot_id, prov);
-        if slot_id.is_empty() {
-            continue;
-        }
-        let ts = if d.timestamp_iso.trim().is_empty() {
-            now_iso()
+fn merge_raw_delta_into_map(
+    by_slot: &mut BTreeMap<String, CoalescedSlotDelta>,
+    d: CredentialLifecycleDelta,
+    max_pending: usize,
+) {
+    let prov = normalize_lifecycle_provider(&d.provider, &d.slot_id);
+    let slot_id = canonical_lifecycle_slot_id(&d.slot_id, prov);
+    if slot_id.is_empty() {
+        return;
+    }
+    let ts = if d.timestamp_iso.trim().is_empty() {
+        now_iso()
+    } else {
+        d.timestamp_iso.trim().to_string()
+    };
+    let status_code = d
+        .upstream_status
+        .filter(|&s| s > 0)
+        .unwrap_or(d.http_status);
+    let (s429, s401, s403, s5xx, s529) = classify_status_buckets(status_code);
+
+    if !by_slot.contains_key(&slot_id) && by_slot.len() >= max_pending {
+        by_slot.pop_first();
+    }
+
+    let entry = by_slot
+        .entry(slot_id.clone())
+        .or_insert_with(|| CoalescedSlotDelta {
+            slot_id,
+            provider: prov.to_string(),
+            account_id: clean_opt_str(d.account_id.as_deref()),
+            credential_key: clean_opt_str(d.credential_key.as_deref()),
+            owner_user_id: clean_opt_str(d.owner_user_id.as_deref()),
+            first_used_at: None,
+            last_used_at: None,
+            updated_at: ts.clone(),
+            requests: 0,
+            success_requests: 0,
+            error_requests: 0,
+            status_429_count: 0,
+            status_401_count: 0,
+            status_403_count: 0,
+            status_5xx_count: 0,
+            status_529_count: 0,
+            attempt_errors: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_creation_tokens: 0,
+            total_cost: 0.0,
+            actual_cost: 0.0,
+            duration_ms_sum: 0,
+            ttft_ms_sum: 0,
+            ttft_count: 0,
+            event_count: 0,
+        });
+
+    if entry.account_id.is_none() {
+        entry.account_id = clean_opt_str(d.account_id.as_deref());
+    }
+    if entry.credential_key.is_none() {
+        entry.credential_key = clean_opt_str(d.credential_key.as_deref());
+    }
+    if entry.owner_user_id.is_none() {
+        entry.owner_user_id = clean_opt_str(d.owner_user_id.as_deref());
+    }
+    if ts > entry.updated_at {
+        entry.updated_at = ts.clone();
+    }
+
+    entry.event_count = entry.event_count.saturating_add(1);
+    entry.status_429_count += s429;
+    entry.status_401_count += s401;
+    entry.status_403_count += s403;
+    entry.status_5xx_count += s5xx;
+    entry.status_529_count += s529;
+
+    if d.is_attempt_error {
+        entry.attempt_errors += 1;
+    } else {
+        entry.requests += 1;
+        if d.is_success {
+            entry.success_requests += 1;
         } else {
-            d.timestamp_iso.trim().to_string()
+            entry.error_requests += 1;
+        }
+        entry.input_tokens += d.input_tokens.max(0);
+        entry.output_tokens += d.output_tokens.max(0);
+        entry.cache_read_tokens += d.cache_read_tokens.max(0);
+        entry.cache_creation_tokens += d.cache_creation_tokens.max(0);
+        entry.total_cost += if d.total_cost.is_finite() && d.total_cost > 0.0 {
+            d.total_cost
+        } else {
+            0.0
         };
-        let status_code = d
-            .upstream_status
-            .filter(|&s| s > 0)
-            .unwrap_or(d.http_status);
-        let (s429, s401, s403, s5xx, s529) = classify_status_buckets(status_code);
-
-        let entry = by_slot
-            .entry(slot_id.clone())
-            .or_insert_with(|| CoalescedSlotDelta {
-                slot_id,
-                provider: prov.to_string(),
-                account_id: clean_opt_str(d.account_id.as_deref()),
-                credential_key: clean_opt_str(d.credential_key.as_deref()),
-                owner_user_id: clean_opt_str(d.owner_user_id.as_deref()),
-                first_used_at: None,
-                last_used_at: None,
-                updated_at: ts.clone(),
-                requests: 0,
-                success_requests: 0,
-                error_requests: 0,
-                status_429_count: 0,
-                status_401_count: 0,
-                status_403_count: 0,
-                status_5xx_count: 0,
-                status_529_count: 0,
-                attempt_errors: 0,
-                input_tokens: 0,
-                output_tokens: 0,
-                cache_read_tokens: 0,
-                cache_creation_tokens: 0,
-                total_cost: 0.0,
-                actual_cost: 0.0,
-                duration_ms_sum: 0,
-                ttft_ms_sum: 0,
-                ttft_count: 0,
-            });
-
-        if entry.account_id.is_none() {
-            entry.account_id = clean_opt_str(d.account_id.as_deref());
-        }
-        if entry.credential_key.is_none() {
-            entry.credential_key = clean_opt_str(d.credential_key.as_deref());
-        }
-        if entry.owner_user_id.is_none() {
-            entry.owner_user_id = clean_opt_str(d.owner_user_id.as_deref());
-        }
-        if ts > entry.updated_at {
-            entry.updated_at = ts.clone();
-        }
-
-        entry.status_429_count += s429;
-        entry.status_401_count += s401;
-        entry.status_403_count += s403;
-        entry.status_5xx_count += s5xx;
-        entry.status_529_count += s529;
-
-        if d.is_attempt_error {
-            entry.attempt_errors += 1;
+        entry.actual_cost += if d.actual_cost.is_finite() && d.actual_cost > 0.0 {
+            d.actual_cost
         } else {
-            entry.requests += 1;
-            if d.is_success {
-                entry.success_requests += 1;
-            } else {
-                entry.error_requests += 1;
-            }
-            entry.input_tokens += d.input_tokens.max(0);
-            entry.output_tokens += d.output_tokens.max(0);
-            entry.cache_read_tokens += d.cache_read_tokens.max(0);
-            entry.cache_creation_tokens += d.cache_creation_tokens.max(0);
-            entry.total_cost += if d.total_cost.is_finite() && d.total_cost > 0.0 {
-                d.total_cost
-            } else {
-                0.0
-            };
-            entry.actual_cost += if d.actual_cost.is_finite() && d.actual_cost > 0.0 {
-                d.actual_cost
-            } else {
-                0.0
-            };
-            entry.duration_ms_sum += d.duration_ms.max(0);
-            if let Some(ttft) = d.first_token_ms.filter(|&t| t >= 0) {
-                entry.ttft_ms_sum += ttft;
-                entry.ttft_count += 1;
-            }
-            match &entry.first_used_at {
-                Some(cur) if ts >= *cur => {}
-                _ => entry.first_used_at = Some(ts.clone()),
-            }
-            match &entry.last_used_at {
-                Some(cur) if ts <= *cur => {}
-                _ => entry.last_used_at = Some(ts),
-            }
+            0.0
+        };
+        entry.duration_ms_sum += d.duration_ms.max(0);
+        if let Some(ttft) = d.first_token_ms.filter(|&t| t >= 0) {
+            entry.ttft_ms_sum += ttft;
+            entry.ttft_count += 1;
+        }
+        match &entry.first_used_at {
+            Some(cur) if ts >= *cur => {}
+            _ => entry.first_used_at = Some(ts.clone()),
+        }
+        match &entry.last_used_at {
+            Some(cur) if ts <= *cur => {}
+            _ => entry.last_used_at = Some(ts),
         }
     }
-    by_slot.into_values().collect()
+}
+
+fn merge_coalesced_slot_delta(target: &mut CoalescedSlotDelta, incoming: &CoalescedSlotDelta) {
+    if target.account_id.is_none() {
+        target.account_id = incoming.account_id.clone();
+    }
+    if target.credential_key.is_none() {
+        target.credential_key = incoming.credential_key.clone();
+    }
+    if target.owner_user_id.is_none() {
+        target.owner_user_id = incoming.owner_user_id.clone();
+    }
+    if incoming.updated_at > target.updated_at {
+        target.updated_at = incoming.updated_at.clone();
+    }
+    if let Some(ref ts) = incoming.first_used_at {
+        match &target.first_used_at {
+            Some(cur) if ts >= cur => {}
+            _ => target.first_used_at = Some(ts.clone()),
+        }
+    }
+    if let Some(ref ts) = incoming.last_used_at {
+        match &target.last_used_at {
+            Some(cur) if ts <= cur => {}
+            _ => target.last_used_at = Some(ts.clone()),
+        }
+    }
+    target.requests += incoming.requests;
+    target.success_requests += incoming.success_requests;
+    target.error_requests += incoming.error_requests;
+    target.status_429_count += incoming.status_429_count;
+    target.status_401_count += incoming.status_401_count;
+    target.status_403_count += incoming.status_403_count;
+    target.status_5xx_count += incoming.status_5xx_count;
+    target.status_529_count += incoming.status_529_count;
+    target.attempt_errors += incoming.attempt_errors;
+    target.input_tokens += incoming.input_tokens;
+    target.output_tokens += incoming.output_tokens;
+    target.cache_read_tokens += incoming.cache_read_tokens;
+    target.cache_creation_tokens += incoming.cache_creation_tokens;
+    target.total_cost += incoming.total_cost;
+    target.actual_cost += incoming.actual_cost;
+    target.duration_ms_sum += incoming.duration_ms_sum;
+    target.ttft_ms_sum += incoming.ttft_ms_sum;
+    target.ttft_count += incoming.ttft_count;
+    target.event_count = target.event_count.saturating_add(incoming.event_count);
+}
+
+fn restore_failed_lifecycle_deltas(
+    pending: &mut BTreeMap<String, CoalescedSlotDelta>,
+    failed: BTreeMap<String, CoalescedSlotDelta>,
+    max_pending: usize,
+) {
+    for (slot_id, failed_delta) in failed {
+        if let Some(existing) = pending.get_mut(&slot_id) {
+            merge_coalesced_slot_delta(existing, &failed_delta);
+        } else if pending.len() < max_pending {
+            pending.insert(slot_id, failed_delta);
+        }
+    }
 }
 
 fn is_missing_table_msg(msg: &str) -> bool {
@@ -819,16 +892,15 @@ fn is_missing_table_msg(msg: &str) -> bool {
     lower.contains("no such table") || lower.contains("does not exist")
 }
 
-async fn flush_lifecycle_deltas(
+async fn flush_coalesced_lifecycle_deltas(
     db: &StoreDatabase,
-    deltas: VecDeque<CredentialLifecycleDelta>,
+    coalesced: &[CoalescedSlotDelta],
 ) -> Result<(), StoreError> {
-    let coalesced = coalesce_lifecycle_deltas(deltas);
     if coalesced.is_empty() {
         return Ok(());
     }
     match db {
-        StoreDatabase::Postgres(pool) => apply_lifecycle_deltas_pg(pool, &coalesced).await,
+        StoreDatabase::Postgres(pool) => apply_lifecycle_deltas_pg(pool, coalesced).await,
     }
 }
 
@@ -2604,5 +2676,159 @@ mod tests {
             canonical_gemini_usage_account_id("celly131417", "gemini:email:already@ok.test"),
             "gemini:email:already@ok.test"
         );
+    }
+
+    #[tokio::test]
+    async fn flush_failure_restores_and_accumulates_lifecycle_deltas_within_max_pending() {
+        let lazy_pg = StoreDatabase::Postgres(
+            crate::db::build_pg_pool("postgresql://vm2api:test@127.0.0.1:1/vm2api", 2)
+                .expect("build lazy pg pool"),
+        );
+        let dir = temp_test_dir("obs_requeue");
+        let store = GatewayObservabilityStore::new(lazy_pg, None, dir.clone());
+
+        store.record_lifecycle_delta(CredentialLifecycleDelta {
+            slot_id: "vm-01".to_string(),
+            provider: "anthropic".to_string(),
+            account_id: Some("acct-1".to_string()),
+            http_status: 200,
+            is_success: true,
+            input_tokens: 100,
+            output_tokens: 40,
+            total_cost: 0.10,
+            actual_cost: 0.12,
+            duration_ms: 500,
+            first_token_ms: Some(120),
+            timestamp_iso: "2026-12-17T01:00:00.000Z".to_string(),
+            ..Default::default()
+        });
+
+        // PG is unreachable -> flush must fail AND restore delta back into `pending.lifecycle_deltas`.
+        assert!(store.flush().await.is_err());
+        assert_eq!(store.stats().lifecycle_deltas_flushed, 0);
+        assert_eq!(store.pending_counts().0, 1);
+
+        // Record a second delta for the same slot after failure, then flush again (still unreachable):
+        // both deltas must remain numerically accumulated rather than overwritten.
+        store.record_lifecycle_delta(CredentialLifecycleDelta {
+            slot_id: "vm-01".to_string(),
+            provider: "anthropic".to_string(),
+            account_id: Some("acct-1".to_string()),
+            http_status: 200,
+            is_success: true,
+            input_tokens: 250,
+            output_tokens: 60,
+            total_cost: 0.35,
+            actual_cost: 0.42,
+            duration_ms: 700,
+            first_token_ms: Some(180),
+            timestamp_iso: "2026-12-17T01:05:00.000Z".to_string(),
+            ..Default::default()
+        });
+        assert!(store.flush().await.is_err());
+        {
+            let p = store.pending.lock();
+            let vm01 = p.lifecycle_deltas.get("vm-01").expect("vm-01 restored");
+            assert_eq!(vm01.requests, 2);
+            assert_eq!(vm01.success_requests, 2);
+            assert_eq!(vm01.input_tokens, 350);
+            assert_eq!(vm01.output_tokens, 100);
+            assert!((vm01.total_cost - 0.45).abs() < 1e-12);
+            assert!((vm01.actual_cost - 0.54).abs() < 1e-12);
+            assert_eq!(vm01.event_count, 2);
+            assert_eq!(
+                vm01.first_used_at.as_deref(),
+                Some("2026-12-17T01:00:00.000Z")
+            );
+            assert_eq!(
+                vm01.last_used_at.as_deref(),
+                Some("2026-12-17T01:05:00.000Z")
+            );
+        }
+
+        // Concurrent arrival during a failed flush: `restore_failed_lifecycle_deltas` must merge
+        // numerically for matching keys AND enforce `max_pending` cap for new keys.
+        let mut pending = BTreeMap::new();
+        merge_raw_delta_into_map(
+            &mut pending,
+            CredentialLifecycleDelta {
+                slot_id: "vm-01".to_string(),
+                provider: "anthropic".to_string(),
+                http_status: 200,
+                is_success: true,
+                input_tokens: 50,
+                total_cost: 0.05,
+                actual_cost: 0.05,
+                timestamp_iso: "2026-12-17T02:00:00.000Z".to_string(),
+                ..Default::default()
+            },
+            2,
+        );
+        merge_raw_delta_into_map(
+            &mut pending,
+            CredentialLifecycleDelta {
+                slot_id: "vm-02".to_string(),
+                provider: "anthropic".to_string(),
+                http_status: 200,
+                is_success: true,
+                input_tokens: 80,
+                total_cost: 0.08,
+                actual_cost: 0.08,
+                timestamp_iso: "2026-12-17T02:01:00.000Z".to_string(),
+                ..Default::default()
+            },
+            2,
+        );
+
+        let mut failed = BTreeMap::new();
+        merge_raw_delta_into_map(
+            &mut failed,
+            CredentialLifecycleDelta {
+                slot_id: "vm-01".to_string(),
+                provider: "anthropic".to_string(),
+                http_status: 200,
+                is_success: true,
+                input_tokens: 150,
+                total_cost: 0.15,
+                actual_cost: 0.15,
+                timestamp_iso: "2026-12-17T01:50:00.000Z".to_string(),
+                ..Default::default()
+            },
+            2,
+        );
+        merge_raw_delta_into_map(
+            &mut failed,
+            CredentialLifecycleDelta {
+                slot_id: "vm-03".to_string(),
+                provider: "anthropic".to_string(),
+                http_status: 200,
+                is_success: true,
+                input_tokens: 999,
+                total_cost: 0.99,
+                actual_cost: 0.99,
+                timestamp_iso: "2026-12-17T01:55:00.000Z".to_string(),
+                ..Default::default()
+            },
+            2,
+        );
+
+        restore_failed_lifecycle_deltas(&mut pending, failed, 2);
+        assert_eq!(pending.len(), 2, "must not exceed max_pending cap");
+        let merged_vm01 = pending.get("vm-01").expect("vm-01 present");
+        assert_eq!(merged_vm01.requests, 2);
+        assert_eq!(merged_vm01.input_tokens, 200);
+        assert!((merged_vm01.total_cost - 0.20).abs() < 1e-12);
+        assert_eq!(
+            merged_vm01.first_used_at.as_deref(),
+            Some("2026-12-17T01:50:00.000Z")
+        );
+        assert_eq!(
+            merged_vm01.last_used_at.as_deref(),
+            Some("2026-12-17T02:00:00.000Z")
+        );
+        assert!(pending.contains_key("vm-02"));
+        assert!(!pending.contains_key("vm-03"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
