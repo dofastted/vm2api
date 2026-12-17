@@ -7,8 +7,8 @@
 //!
 //! Read-only: this module never writes the cache (pull / select / install stay with the installer).
 
-use crate::package::{verify_crag_v2_tree, DigestCache, PackageEnv, VerifyOpts};
-use serde_json::{json, Map, Value};
+use crate::package::{DigestCache, PackageEnv, VerifyOpts, verify_crag_v2_tree};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -28,7 +28,9 @@ pub struct PinnedRelease {
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
         tag: "payload-2026.12.18-crag-6.0.33",
-        label: Some("6.0.33（推荐）保留记忆与槽位一致的环境信息，加强 Claude Code 环境隔离，支持不缓存请求"),
+        label: Some(
+            "6.0.33（推荐）保留记忆与槽位一致的环境信息，加强 Claude Code 环境隔离，支持不缓存请求",
+        ),
         size: 204534772,
         manifest_sha256: "c7b59918717498d10ca7b107b0c37fd223133e068f308a163d9b8b9b4db07ba9",
         sha256: "82469721640508cfd05b06bc4fbe4a4df376efdc22bd0f9d3f6ec5a42c788249",
