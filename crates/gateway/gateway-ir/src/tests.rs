@@ -826,6 +826,7 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
         FlatStreamEvent::Stop {
             reason: FlatStopReason::EndTurn,
             stop_sequence: None,
+            safeguard_results: None,
         },
     ];
 
@@ -872,6 +873,7 @@ fn flat_stream_event_and_result_collector_preserve_zero_arg_tools_and_detect_tru
     truncated.push(FlatStreamEvent::Stop {
         reason: FlatStopReason::ToolUse,
         stop_sequence: None,
+        safeguard_results: None,
     });
     assert!(matches!(
         truncated.finish(),
@@ -977,6 +979,7 @@ fn reverse_mappings_restore_git_shas_without_cyclic_double_rewrite_and_collector
         FlatStreamEvent::Stop {
             reason: FlatStopReason::ToolUse,
             stop_sequence: None,
+            safeguard_results: None,
         },
     ];
 

@@ -6595,6 +6595,7 @@ pub struct ClaudeUpstreamEventDecoder {
     last_stop_details_category: Option<CompactString>,
     active_blocks: BTreeMap<u32, ActiveAnthropicBlock>,
     pending_stop: Option<(FlatStopReason, Option<String>)>,
+    pending_safeguard_results: Option<Value>,
     saw_stream_activity: bool,
     saw_message_stop: bool,
     saw_error: bool,
@@ -7022,6 +7023,12 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                     {
                         self.last_stop_details_category = Some(CompactString::from(cat));
                     }
+                    // Auto-mode safeguard approvals ride on the final message_delta
+                    // (#4423); keep them so the flat-IR path can restore them
+                    // instead of silently dropping the inline safety check.
+                    if let Some(sg) = delta_obj.get("safeguard_results") {
+                        self.pending_safeguard_results = Some(sg.clone());
+                    }
                     let stop_sequence = delta_obj
                         .get("stop_sequence")
                         .and_then(Value::as_str)
@@ -7069,6 +7076,7 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                 out.push(FlatStreamEvent::Stop {
                     reason,
                     stop_sequence,
+                    safeguard_results: self.pending_safeguard_results.take(),
                 });
             }
             "error" => {
@@ -7285,10 +7293,14 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
             .get("stop_sequence")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        // Non-stream Anthropic responses carry Auto-mode approvals top-level
+        // (#4423); preserve them on the terminal Stop event.
+        let safeguard_results = val.get("safeguard_results").cloned();
         self.saw_message_stop = true;
         out.push(FlatStreamEvent::Stop {
             reason,
             stop_sequence,
+            safeguard_results,
         });
         Ok(())
     }
@@ -14620,5 +14632,51 @@ mod tests {
             payload_str.contains("ALPHA\\nBETA"),
             "enum directive must be injected into Anthropic prompt/messages: {payload_str}"
         );
+    }
+    #[test]
+    fn message_delta_safeguard_results_survive_the_flat_ir_path() {
+        // #4423: Auto-mode approvals ride the final message_delta; the decoder
+        // must attach them to the terminal Stop event so the flat-IR re-encode
+        // path (raw SSE fast path exited via path rewrites/redactions) can pass
+        // them through instead of silently dropping the inline safety check.
+        let mut dec = ClaudeUpstreamEventDecoder::new();
+        let mut events = Vec::new();
+        dec.decode_chunk(
+            Some("message_start"),
+            r#"{"type":"message_start","message":{"id":"msg_sg","model":"claude-fable-5-2"}}"#,
+            &mut events,
+        )
+        .unwrap();
+        dec.decode_chunk(
+            Some("message_delta"),
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null,"safeguard_results":[{"tool_use_ids":["toolu_ENC1"],"verdict":"approved"}]},"usage":{"output_tokens":10}}"#,
+            &mut events,
+        )
+        .unwrap();
+        dec.decode_chunk(
+            Some("message_stop"),
+            r#"{"type":"message_stop"}"#,
+            &mut events,
+        )
+        .unwrap();
+
+        let stop = events
+            .iter()
+            .rev()
+            .find_map(|ev| match ev {
+                FlatStreamEvent::Stop {
+                    safeguard_results, ..
+                } => Some(safeguard_results.clone()),
+                _ => None,
+            })
+            .expect("terminal Stop carries safeguard_results");
+        assert!(stop.is_some());
+        let sg = stop.unwrap();
+        assert_eq!(sg[0]["tool_use_ids"][0], "toolu_ENC1");
+
+        let mut collector = FlatResultCollector::new();
+        collector.extend_events(events);
+        let collected = collector.finish().unwrap();
+        assert!(collected.safeguard_results.is_some());
     }
 }

@@ -213,6 +213,25 @@ describe('rackTotals', () => {
 })
 
 describe('vmWindows', () => {
+  it('keeps each Rust window paired with its own reset and distinguishes missing from zero', () => {
+    const reset = '2026-12-17T11:00:00Z'
+    const slot = vm({
+      platform: 'openai',
+      codex_usage: {
+        quota: { utilization_5h: 0.99, utilization_7d: 0 },
+        windows: [{ id: '5h', used_percent: 1, reset_at: reset }],
+      },
+    })
+    expect(vmWindows(slot, Date.parse(reset) - 1)[0]).toMatchObject({
+      pct: 1,
+      reset,
+    })
+    const [five, seven] = vmWindows(slot, Date.parse(reset))
+    expect(five).toMatchObject({ pct: null, note: '待刷新', reset: null })
+    expect(seven.pct).toBe(0)
+    expect(vmWindows(vm({ utilization_5h: null }))[0].pct).toBeNull()
+  })
+
   it('shows measured Fable usage for Pro and Max after 5H and 7D', () => {
     const max = vmWindows(
       vm({

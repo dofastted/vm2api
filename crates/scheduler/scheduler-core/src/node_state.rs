@@ -277,6 +277,15 @@ impl AtomicNodeFast {
     }
 }
 
+/// Upstream readings have independent clocks. The scheduler's default and expired
+/// values are both zero, so its effective admission counters cannot serve as samples.
+#[derive(Clone, Copy, Debug)]
+pub struct QuotaSample {
+    pub used_pct: f32,
+    pub reset_ms: Option<u64>,
+    pub sampled_ms: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct NodeMutable {
     // Telemetry state (updated in-place via /nodes/telemetry without ArcSwap rebuild)
@@ -292,6 +301,8 @@ pub struct NodeMutable {
     pub quota_fable_util_7d_pct: f32,
     pub quota_reset_5h_at_ms: Option<u64>,
     pub quota_reset_7d_at_ms: Option<u64>,
+    pub quota_sample_account: Option<CompactString>,
+    pub quota_samples: [Option<QuotaSample>; 2],
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     pub daily_sessions_used: u32,
@@ -422,6 +433,8 @@ impl Default for NodeMutable {
             quota_fable_util_7d_pct: 0.0,
             quota_reset_5h_at_ms: None,
             quota_reset_7d_at_ms: None,
+            quota_sample_account: None,
+            quota_samples: [None; 2],
             host_memory_pressure: false,
             new_sessions_blocked: false,
             daily_sessions_used: 0,
@@ -1427,7 +1440,13 @@ impl NodeRuntimeState {
         control_plane_only: bool,
         source: TelemetrySource,
     ) -> bool {
-        self.apply_telemetry_scoped_synced_at(upd, control_plane_only, source, crate::now_ms())
+        self.apply_telemetry_scoped_synced_at(
+            upd,
+            control_plane_only,
+            source,
+            crate::now_ms(),
+            None,
+        )
     }
 
     pub(crate) fn apply_telemetry_scoped_synced_at(
@@ -1436,9 +1455,35 @@ impl NodeRuntimeState {
         control_plane_only: bool,
         source: TelemetrySource,
         now_ms: u64,
+        account: Option<&CompactString>,
     ) -> bool {
         let mut st = self.inner.lock();
         let freer = st.apply_telemetry_scoped_at(upd, control_plane_only, source, now_ms);
+        // Only timestamp the response at ingress. The same headers can be replayed
+        // at lease release, after a later official query has already completed.
+        if source == TelemetrySource::DataPlane
+            && let Some(account) = account
+        {
+            if st.quota_sample_account.as_ref() != Some(account) {
+                st.quota_samples = [None; 2];
+                st.quota_sample_account = Some(account.clone());
+            }
+            let windows = [
+                (upd.quota_util_5h_pct, upd.quota_reset_5h_at_ms),
+                (upd.quota_util_7d_pct, upd.quota_reset_7d_at_ms),
+            ];
+            for (slot, (pct, reset)) in st.quota_samples.iter_mut().zip(windows) {
+                if let Some(used_pct) = pct.filter(|p| p.is_finite()) {
+                    *slot = Some(QuotaSample {
+                        used_pct: used_pct.clamp(0.0, 100.0),
+                        reset_ms: reset.unwrap_or_else(|| {
+                            slot.and_then(|s| s.reset_ms).filter(|ms| *ms > now_ms)
+                        }),
+                        sampled_ms: now_ms,
+                    });
+                }
+            }
+        }
         st.sync_fast(&self.fast);
         freer
     }

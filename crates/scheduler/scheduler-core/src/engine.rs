@@ -1794,7 +1794,7 @@ impl SchedulerEngine {
         let mut telemetry_loaded = 0usize;
         for upd in &req.initial_telemetry {
             let rt = self.get_or_ensure_node_state(&upd.node_key);
-            rt.apply_telemetry_scoped_synced_at(upd, false, TelemetrySource::Full, now);
+            rt.apply_telemetry_scoped_synced_at(upd, false, TelemetrySource::Full, now, None);
             self.schedule_node_wakeup_if_needed(&upd.node_key, now);
             if let Some(used) = upd.daily_sessions_used {
                 let acc_key = snap_ref
@@ -2303,8 +2303,13 @@ impl SchedulerEngine {
                 let st = rt.inner.lock();
                 admission::is_node_state_hard_unavailable(&st, node_cfg, now)
             };
-            let mut became_freer =
-                rt.apply_telemetry_scoped_synced_at(effective_upd, control_plane_only, source, now);
+            let mut became_freer = rt.apply_telemetry_scoped_synced_at(
+                effective_upd,
+                control_plane_only,
+                source,
+                now,
+                node_cfg.and_then(|node| node.account_session_key.as_ref()),
+            );
             if health_mode == CredentialHealthMode::Enforce
                 && (source == TelemetrySource::ControlPlane || gemini_full)
             {
@@ -7603,6 +7608,22 @@ impl SchedulerEngine {
             main_pools,
             health_breakers: Some(self.health_tracker.breaker_snapshot_json(now)),
         }
+    }
+
+    /// Actual 5h / 7d observations for the current credential, in window order.
+    pub fn node_quota_samples(
+        &self,
+        node_key: &str,
+        account: &str,
+    ) -> [Option<crate::node_state::QuotaSample>; 2] {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return [None; 2];
+        };
+        let st = rt.inner.lock();
+        if st.quota_sample_account.as_deref() != Some(account) {
+            return [None; 2];
+        }
+        st.quota_samples
     }
 
     /// Helper for tests & observability to inspect current in-flight count on a node.
