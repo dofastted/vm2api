@@ -277,12 +277,26 @@ if [ -z "${VM2API_ADMIN_USER:-}" ]; then
 fi
 if [ -z "${VM2API_ADMIN_PASSWORD:-}" ]; then
   # Never seed a publicly known password on a panel that may be bound to 0.0.0.0 (#4436).
-  # Generate a unique one and point the operator at the 0600 .env instead of logging it.
-  VM2API_ADMIN_PASSWORD="$(rand_hex | cut -c1-32)"
-  export VM2API_ADMIN_PASSWORD
-  env_upsert_if_empty VM2API_ADMIN_PASSWORD "$VM2API_ADMIN_PASSWORD" "$ENVF"
-  echo "vm2api: VM2API_ADMIN_PASSWORD was empty; generated a unique admin password." >&2
-  echo "vm2api: read it with: grep '^VM2API_ADMIN_PASSWORD=' ${ENVF}" >&2
+  # A generated password is only safe if the operator can read it back afterwards, so it must
+  # land in a file that survives this container. Under the one-click installer $ENVF is the
+  # host's .env (written before the container starts); under a hand-written docker compose
+  # the host .env is only injected through env_file and no such file exists in here — a
+  # generated password would then live in this process alone and change on every restart,
+  # locking the operator out. Refuse to start instead and say exactly what to set.
+  if [ -f "$ENVF" ] && [ -w "$ENVF" ]; then
+    VM2API_ADMIN_PASSWORD="$(rand_hex | cut -c1-32)"
+    export VM2API_ADMIN_PASSWORD
+    env_upsert_if_empty VM2API_ADMIN_PASSWORD "$VM2API_ADMIN_PASSWORD" "$ENVF"
+    echo "vm2api: VM2API_ADMIN_PASSWORD was empty; generated a unique admin password." >&2
+    echo "vm2api: read it with: grep '^VM2API_ADMIN_PASSWORD=' ${ENVF}" >&2
+  else
+    echo "vm2api: VM2API_ADMIN_PASSWORD is empty and ${ENVF} is not writable from this" >&2
+    echo "vm2api: container, so a generated password could not be read back and would change" >&2
+    echo "vm2api: on every restart. Set VM2API_ADMIN_PASSWORD in the .env on the host (the" >&2
+    echo "vm2api: file docker compose passes through env_file) and start again. Pick your own" >&2
+    echo "vm2api: value, for example: openssl rand -hex 16" >&2
+    exit 1
+  fi
 fi
 if [ -z "${VM2API_API_KEY:-}" ] && [ -z "${KIN_API_KEY:-}" ]; then
   VM2API_API_KEY="$(rand_hex)"

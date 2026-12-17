@@ -57,18 +57,30 @@ printf 'SEEDED=%s\\n' "${{WROTE_GENERATED_PASSWORD:-0}}"
     )
 
 
+def _entrypoint_admin_password_block():
+    """The real `VM2API_ADMIN_PASSWORD` block from scripts/docker-entrypoint.sh, verbatim."""
+    text = ENTRYPOINT.read_text()
+    match = re.search(
+        r'^if \[ -z "\$\{VM2API_ADMIN_PASSWORD:-\}" \]; then\n.*?^fi$',
+        text,
+        re.S | re.M,
+    )
+    if not match:
+        raise RuntimeError("admin-password block not found in docker-entrypoint.sh")
+    return match.group(0)
+
+
 def run_entrypoint_seed(env_file: Path, preset_password=None):
-    """Drive the entrypoint's admin-credential block against a temp .env."""
-    defs, _, _ = ENTRYPOINT.read_text().partition("\nif [ \"$STANDBY\" = 0 ]; then")
-    # Keep only the helper definitions and the credential seeding block.
+    """Drive the entrypoint's real admin-credential block against a temp .env.
+
+    The block itself is lifted from the shipped script (not re-implemented), so a
+    regression in production code shows up here.
+    """
     body = f"""
+set -euo pipefail
 ENVF={env_file}
 VM2API_ADMIN_PASSWORD={preset_password or ""}
-if [ -z "${{VM2API_ADMIN_PASSWORD:-}}" ]; then
-  VM2API_ADMIN_PASSWORD="$(rand_hex | cut -c1-32)"
-  env_upsert_if_empty VM2API_ADMIN_PASSWORD "$VM2API_ADMIN_PASSWORD" "$ENVF"
-  echo "generated" >&2
-fi
+{_entrypoint_admin_password_block()}
 printf 'EFFECTIVE=%s\\n' "$VM2API_ADMIN_PASSWORD"
 """
     helpers = _extract_shell_functions(ENTRYPOINT.read_text(), ("env_get_file", "env_upsert_if_empty", "rand_hex"))
@@ -247,6 +259,56 @@ class EntrypointSeedTests(unittest.TestCase):
                 first,
                 "restarting a container must not rotate the admin password",
             )
+
+
+    def test_an_unwritable_env_refuses_to_start_instead_of_locking_the_operator_out(self):
+        """Hand-written docker compose: the host .env is not inside the container.
+
+        A password generated here would only live in this process and change on every
+        restart, so the operator could never read it back. Refusing to start, with the
+        fix spelled out, is the honest answer (maintainer review of #4459).
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "not-mounted" / ".env"
+            proc = run_entrypoint_seed(missing)
+            self.assertNotEqual(proc.returncode, 0, "must not start with an unreadable password")
+            self.assertIn("VM2API_ADMIN_PASSWORD", proc.stderr)
+            self.assertNotIn(
+                "EFFECTIVE=", proc.stdout, "the credential block must not fall through"
+            )
+            self.assertFalse(missing.exists())
+
+    def test_the_refusal_message_does_not_suggest_the_old_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = run_entrypoint_seed(Path(tmp) / "absent" / ".env")
+            self.assertNotIn(LEAKED_DEFAULT, proc.stderr)
+            self.assertNotIn(LEAKED_DEFAULT, proc.stdout)
+
+
+class LegacyDefaultLoginTests(unittest.TestCase):
+    """#4436 follow-up: the public default must not buy admin on an existing install."""
+
+    def test_panel_login_refuses_the_public_default(self):
+        auth = (REPO / "crates/control-plane/vm2-panel/src/auth.rs").read_text()
+        self.assertIn(
+            f'PUBLIC_DEFAULT_ADMIN_PASSWORD: &str = "{LEAKED_DEFAULT}"',
+            auth,
+            "verify_panel_login must know which password is the public factory one",
+        )
+        self.assertIn(
+            "rotate_public_default_admin_password",
+            auth,
+            "and must ship the host-side recovery that keeps operators from being locked out",
+        )
+
+    def test_recovery_is_documented_for_operators(self):
+        deploy = (REPO / "docs/DEPLOY.md").read_text()
+        self.assertIn("VM2API_ADMIN_PASSWORD", deploy)
+        self.assertNotIn(
+            f"`admin` / `{LEAKED_DEFAULT}`",
+            deploy,
+            "DEPLOY.md must stop telling operators to sign in with the public default",
+        )
 
 
 class OnboardingDetectionTests(unittest.TestCase):
