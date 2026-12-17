@@ -6,6 +6,8 @@ import {
   activeKeyCooldowns,
   draftFromStored,
   endpointBodyPolicyRequest,
+  endpointDeleteRequest,
+  removeEndpointRow,
   endpointModelRequest,
   endpointSaveRequest,
   formatRemainingCooldown,
@@ -335,5 +337,54 @@ describe('anthropic console endpoint save', () => {
         label: '…a1b2 冷却中 · 45 秒后恢复',
       },
     ])
+  })
+})
+
+describe('API channel deletion', () => {
+  it('uses the saved id after creating a row with a different client id', () => {
+    expect(
+      endpointDeleteRequest({
+        ...stored,
+        id: 'draft',
+        storedId: 'ep 1',
+        baseUrl: 'https://edited.example',
+      })
+    ).toEqual({
+      method: 'DELETE',
+      path: '/api/panel/api-endpoints/ep%201',
+      storedId: 'ep 1',
+    })
+  })
+
+  it('discards a draft locally and keeps other edits', () => {
+    const draft = { ...stored, id: 'draft', storedId: undefined }
+    const edited = { ...stored, baseUrl: 'https://edited.example' }
+    expect(endpointDeleteRequest(draft)).toBeNull()
+    const remaining = removeEndpointRow([draft, edited], draft.id, () => draft)
+    expect(remaining).toEqual([edited])
+    expect(remaining[0]).toBe(edited)
+  })
+
+  it('leaves a new empty draft when the last saved row of one protocol is deleted', () => {
+    const other = draftFromStored({ id: 'ep_2', protocol: 'openai' })
+    const remaining = removeEndpointRow(
+      [stored, other],
+      stored.id,
+      (protocol) => ({
+        id: 'fresh',
+        protocol,
+        ...API_DEFAULTS[protocol],
+        proxyId: DIRECT,
+        apiKey: '',
+      })
+    )
+    expect(remaining).toHaveLength(2)
+    expect(remaining[0]).toBe(other)
+    expect(remaining[1]).toMatchObject({
+      id: 'fresh',
+      protocol: 'anthropic',
+      apiKey: '',
+    })
+    expect(endpointDeleteRequest(remaining[1])).toBeNull()
   })
 })

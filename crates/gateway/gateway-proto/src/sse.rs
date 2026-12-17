@@ -322,20 +322,18 @@ fn is_business_commit_event_name(name: &str) -> bool {
 fn pre_commit_sse_error_from_event(event: &Value) -> PreCommitSseError {
     let error_class = error_class_from_sse_error(event);
     let err = event.get("error").unwrap_or(event);
-    let error_type = err
+    let raw_error_type = err
         .get("type")
         .or_else(|| err.get("code"))
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .unwrap_or("api_error");
-    let message = err
+    let raw_message = err
         .get("message")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Upstream stream failed before first byte")
-        .to_owned();
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Upstream stream failed before first byte");
+    let error_type = raw_error_type.trim();
     let status = match error_type.to_ascii_lowercase().as_str() {
         "rate_limit_error" => 429,
         "overloaded_error" => 529,
@@ -352,10 +350,17 @@ fn pre_commit_sse_error_from_event(event: &Value) -> PreCommitSseError {
             _ => 502,
         },
     };
+    // Keep timeout error text verbatim: the scheduler distinguishes CRAG's exact first-output
+    // marker from ordinary timeouts, and the client should see the upstream message.
+    let (error_type, message) = if error_type == "timeout_error" {
+        (raw_error_type, raw_message)
+    } else {
+        (error_type, raw_message.trim())
+    };
     PreCommitSseError {
         error_class,
         error_type: CompactString::from(error_type),
-        message,
+        message: message.to_owned(),
         status,
     }
 }

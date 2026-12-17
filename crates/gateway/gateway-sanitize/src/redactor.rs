@@ -1055,7 +1055,7 @@ impl SseRedactionRestorer {
 
     /// Restores placeholders (and virtual paths / tool IDs / tool names) on a [`FlatStreamEvent`]
     /// in-place, buffering per block index across delta chunks and automatically emitting any
-    /// flushed tail deltas into `flushed_before_terminal` prior to `ToolCallEnd`, `Stop`, or `Error`.
+    /// flushed tail deltas into `flushed_before_terminal` before the current event.
     pub fn restore_stream_event(
         &mut self,
         event: &mut FlatStreamEvent,
@@ -1067,27 +1067,59 @@ impl SseRedactionRestorer {
         }
         match event {
             FlatStreamEvent::ToolCallStart { call_id, name, .. } => {
+                self.flush_content_except(None, id_map, flushed_before_terminal);
                 *call_id = restore_tool_id_for_client(id_map, call_id);
                 *name = id_map.to_client_tool_name(name).to_owned();
             }
             FlatStreamEvent::TextDelta { index, text, phase } => {
+                let key = StreamBufKey::Text(*index);
+                self.flush_content_except(Some(key), id_map, flushed_before_terminal);
                 if let Some(p) = phase.as_ref().filter(|s| !s.trim().is_empty()) {
                     self.text_phases.entry(*index).or_insert_with(|| p.clone());
                 } else if let Some(saved) = self.text_phases.get(index) {
                     *phase = Some(saved.clone());
                 }
-                let buf = self
-                    .event_buffers
-                    .entry(StreamBufKey::Text(*index))
-                    .or_default();
+                let buf = self.event_buffers.entry(key).or_default();
                 *text = Self::push_into_buf(buf, text, id_map, false);
             }
             FlatStreamEvent::ThinkingDelta { index, text } => {
-                let buf = self
-                    .event_buffers
-                    .entry(StreamBufKey::Thinking(*index))
-                    .or_default();
+                let key = StreamBufKey::Thinking(*index);
+                self.flush_content_except(Some(key), id_map, flushed_before_terminal);
+                let buf = self.event_buffers.entry(key).or_default();
                 *text = Self::push_into_buf(buf, text, id_map, false);
+            }
+            FlatStreamEvent::ThinkingStart { index, .. } => {
+                self.flush_content_except(
+                    Some(StreamBufKey::Thinking(*index)),
+                    id_map,
+                    flushed_before_terminal,
+                );
+            }
+            FlatStreamEvent::TextCitation { index, .. } => {
+                self.flush_content_except(
+                    Some(StreamBufKey::Text(*index)),
+                    id_map,
+                    flushed_before_terminal,
+                );
+            }
+            FlatStreamEvent::TextSignature { index, .. } => {
+                self.flush_event_buffer(
+                    StreamBufKey::Text(*index),
+                    id_map,
+                    None,
+                    flushed_before_terminal,
+                );
+            }
+            FlatStreamEvent::ThinkingSignature { index, .. } => {
+                self.flush_event_buffer(
+                    StreamBufKey::Thinking(*index),
+                    id_map,
+                    None,
+                    flushed_before_terminal,
+                );
+            }
+            FlatStreamEvent::SearchResult { .. } | FlatStreamEvent::MediaOutput { .. } => {
+                self.flush_content_except(None, id_map, flushed_before_terminal);
             }
             FlatStreamEvent::ToolCallArgsDelta {
                 index,
@@ -1107,27 +1139,15 @@ impl SseRedactionRestorer {
                 if let Some(cid) = call_id {
                     *cid = restore_tool_id_for_client(id_map, cid);
                 }
-                if let Some(mut rem) = self.event_buffers.remove(&StreamBufKey::ToolArgs(*index)) {
-                    let tail = Self::flush_buf(&mut rem, id_map, true);
-                    if !tail.is_empty() {
-                        flushed_before_terminal.push(FlatStreamEvent::ToolCallArgsDelta {
-                            index: *index,
-                            call_id: call_id.clone(),
-                            partial_json: tail,
-                        });
-                    }
-                }
+                self.flush_event_buffer(
+                    StreamBufKey::ToolArgs(*index),
+                    id_map,
+                    call_id.as_deref(),
+                    flushed_before_terminal,
+                );
             }
-            FlatStreamEvent::SealedThinking { index, sealed } => {
-                if let Some(mut rem) = self.event_buffers.remove(&StreamBufKey::Thinking(*index)) {
-                    let tail = Self::flush_buf(&mut rem, id_map, false);
-                    if !tail.is_empty() {
-                        flushed_before_terminal.push(FlatStreamEvent::ThinkingDelta {
-                            index: *index,
-                            text: tail,
-                        });
-                    }
-                }
+            FlatStreamEvent::SealedThinking { sealed, .. } => {
+                self.flush_content_except(None, id_map, flushed_before_terminal);
                 if let gateway_ir::SealedBlob::Opaque {
                     proto: gateway_ir::VendorProto::Anthropic,
                     payload,
@@ -1159,34 +1179,57 @@ impl SseRedactionRestorer {
     pub fn flush_remaining(&mut self, id_map: &AttemptIdMap, out: &mut Vec<FlatStreamEvent>) {
         let keys: Vec<StreamBufKey> = self.event_buffers.keys().copied().collect();
         for key in keys {
-            if let Some(mut rem) = self.event_buffers.remove(&key) {
-                let is_json = matches!(key, StreamBufKey::ToolArgs(_));
-                let tail = Self::flush_buf(&mut rem, id_map, is_json);
-                if tail.is_empty() {
-                    continue;
-                }
-                match key {
-                    StreamBufKey::Text(index) => {
-                        let phase = self.text_phases.remove(&index);
-                        out.push(FlatStreamEvent::TextDelta {
-                            index,
-                            text: tail,
-                            phase,
-                        });
-                    }
-                    StreamBufKey::Thinking(index) => {
-                        out.push(FlatStreamEvent::ThinkingDelta { index, text: tail });
-                    }
-                    StreamBufKey::ToolArgs(index) => {
-                        out.push(FlatStreamEvent::ToolCallArgsDelta {
-                            index,
-                            call_id: None,
-                            partial_json: tail,
-                        });
-                    }
-                }
-            }
+            self.flush_event_buffer(key, id_map, None, out);
         }
+        self.text_phases.clear();
+    }
+
+    // Content switches can close the current text/thinking block at the encoder. Tool arguments
+    // may still be streaming for another index and must keep their own tail until the tool ends.
+    fn flush_content_except(
+        &mut self,
+        continuation: Option<StreamBufKey>,
+        id_map: &AttemptIdMap,
+        out: &mut Vec<FlatStreamEvent>,
+    ) {
+        let keys: Vec<_> = self
+            .event_buffers
+            .keys()
+            .copied()
+            .filter(|key| Some(*key) != continuation && !matches!(key, StreamBufKey::ToolArgs(_)))
+            .collect();
+        for key in keys {
+            self.flush_event_buffer(key, id_map, None, out);
+        }
+    }
+
+    fn flush_event_buffer(
+        &mut self,
+        key: StreamBufKey,
+        id_map: &AttemptIdMap,
+        call_id: Option<&str>,
+        out: &mut Vec<FlatStreamEvent>,
+    ) {
+        let Some(mut rem) = self.event_buffers.remove(&key) else {
+            return;
+        };
+        let tail = Self::flush_buf(&mut rem, id_map, matches!(key, StreamBufKey::ToolArgs(_)));
+        if tail.is_empty() {
+            return;
+        }
+        out.push(match key {
+            StreamBufKey::Text(index) => FlatStreamEvent::TextDelta {
+                index,
+                text: tail,
+                phase: self.text_phases.get(&index).cloned(),
+            },
+            StreamBufKey::Thinking(index) => FlatStreamEvent::ThinkingDelta { index, text: tail },
+            StreamBufKey::ToolArgs(index) => FlatStreamEvent::ToolCallArgsDelta {
+                index,
+                call_id: call_id.map(str::to_owned),
+                partial_json: tail,
+            },
+        });
     }
 
     fn push_into_buf(
@@ -1678,6 +1721,209 @@ mod tests {
         assert_eq!(
             sha_out,
             "commit 1111111111112222222222223333333333334444 ok"
+        );
+    }
+
+    #[test]
+    fn sse_restorer_emits_text_tail_before_tool_start() {
+        use gateway_ir::{FlatStopReason, FlatStreamEvent::*};
+
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_path_mapping("/Users/alice/project", "/home/slot/workspace");
+        let mut restorer = SseRedactionRestorer::new();
+        let mut flushed = Vec::new();
+        let mut text = TextDelta {
+            index: 0,
+            text: "Updated /home/slot/workspace.".into(),
+            phase: Some("commentary".into()),
+        };
+        restorer.restore_stream_event(&mut text, &id_map, &mut flushed);
+        assert!(matches!(text, TextDelta { text, .. } if text == "Updated "));
+        assert!(flushed.is_empty());
+
+        let mut tool = ToolCallStart {
+            index: 1,
+            call_id: "call_1".into(),
+            name: "Write".into(),
+            signature: None,
+            is_custom: false,
+            namespace: None,
+        };
+        restorer.restore_stream_event(&mut tool, &id_map, &mut flushed);
+        assert_eq!(
+            flushed,
+            [TextDelta {
+                index: 0,
+                text: "/Users/alice/project.".into(),
+                phase: Some("commentary".into()),
+            }]
+        );
+        flushed.clear();
+
+        for mut event in [
+            ToolCallEnd {
+                index: 1,
+                call_id: Some("call_1".into()),
+            },
+            Stop {
+                reason: FlatStopReason::EndTurn,
+                stop_sequence: None,
+                safeguard_results: None,
+            },
+        ] {
+            restorer.restore_stream_event(&mut event, &id_map, &mut flushed);
+            assert!(flushed.is_empty());
+        }
+        restorer.flush_remaining(&id_map, &mut flushed);
+        assert!(flushed.is_empty());
+    }
+
+    #[test]
+    fn sse_restorer_flushes_content_at_block_boundaries() {
+        use gateway_ir::{FlatMedia, FlatStreamEvent::*, MediaKind, MediaSource, SealedBlob};
+
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_redaction("[[KIN_REDACT_0001]]", "restored");
+        for mut boundary in [
+            TextDelta {
+                index: 1,
+                text: "REDACT_0001]]".into(),
+                phase: None,
+            },
+            ThinkingStart {
+                index: 0,
+                item_id: None,
+            },
+            SealedThinking {
+                index: 1,
+                sealed: SealedBlob::AnthropicRedactedThinking {
+                    data: "sealed".into(),
+                    origin_account_id: None,
+                },
+            },
+            SearchResult {
+                index: 1,
+                query: None,
+                payload: serde_json::json!([]),
+            },
+            MediaOutput {
+                index: 1,
+                media: FlatMedia {
+                    kind: MediaKind::Image,
+                    media_type: "image/png".into(),
+                    source: MediaSource::Base64 { data: "".into() },
+                    detail: None,
+                    filename: None,
+                    context: None,
+                    citations: None,
+                    video_metadata: None,
+                    media_resolution: None,
+                },
+            },
+        ] {
+            let mut restorer = SseRedactionRestorer::new();
+            let tail = TextDelta {
+                index: 0,
+                text: "[[KIN_".into(),
+                phase: None,
+            };
+            let mut chunk = tail.clone();
+            let mut flushed = Vec::new();
+            restorer.restore_stream_event(&mut chunk, &id_map, &mut flushed);
+            assert!(matches!(chunk, TextDelta { text, .. } if text.is_empty()));
+            assert!(flushed.is_empty());
+            restorer.restore_stream_event(&mut boundary, &id_map, &mut flushed);
+            assert_eq!(flushed, [tail], "before {boundary:?}");
+        }
+    }
+
+    #[test]
+    fn sse_restorer_keeps_same_block_chunks_and_independent_tool_args() {
+        use gateway_ir::{FlatStreamEvent::*, VendorProto, VendorSignature};
+
+        let mut id_map = AttemptIdMap::new();
+        id_map.record_redaction("[[KIN_REDACT_0001]]", "restored");
+        id_map.record_path_mapping("/Users/alice/project", "/home/slot/workspace");
+        let mut restorer = SseRedactionRestorer::new();
+        let mut step = |mut event| {
+            let mut flushed = Vec::new();
+            restorer.restore_stream_event(&mut event, &id_map, &mut flushed);
+            (event, flushed)
+        };
+        let text = |text: &str| TextDelta {
+            index: 1,
+            text: text.into(),
+            phase: None,
+        };
+        let thinking = |text: &str| ThinkingDelta {
+            index: 1,
+            text: text.into(),
+        };
+        let args = |partial_json: &str| ToolCallArgsDelta {
+            index: 0,
+            call_id: Some("call_0".into()),
+            partial_json: partial_json.into(),
+        };
+        let sig = || VendorSignature::new(VendorProto::Anthropic, None, "signature");
+        let text_signature = |index| TextSignature {
+            index,
+            signature: sig(),
+        };
+        let thinking_signature = |index| ThinkingSignature {
+            index,
+            signature: sig(),
+        };
+
+        assert_eq!(
+            step(args(r#"{"path":"/home/slot/work"#)),
+            (args(r#"{"path":""#), vec![])
+        );
+        assert_eq!(step(text("[[KIN_")), (text(""), vec![]));
+        assert!(
+            step(TextCitation {
+                index: 1,
+                citation: serde_json::json!({})
+            })
+            .1
+            .is_empty()
+        );
+        assert!(step(text_signature(2)).1.is_empty());
+        assert_eq!(
+            step(text("REDACT_0001]] at /home/slot/work")),
+            (text("restored at "), vec![])
+        );
+        assert_eq!(step(text("space.")), (text(""), vec![]));
+        assert_eq!(step(text_signature(1)).1, [text("/Users/alice/project.")]);
+
+        assert_eq!(step(thinking("[[KIN_")), (thinking(""), vec![]));
+        assert!(
+            step(ThinkingStart {
+                index: 1,
+                item_id: None
+            })
+            .1
+            .is_empty()
+        );
+        assert!(step(thinking_signature(2)).1.is_empty());
+        assert_eq!(
+            step(thinking("REDACT_0001]] at /home/slot/workspace.")),
+            (thinking("restored at "), vec![])
+        );
+        assert_eq!(
+            step(thinking_signature(1)).1,
+            [thinking("/Users/alice/project.")]
+        );
+        assert_eq!(
+            step(thinking("/home/slot/workspace.")),
+            (thinking(""), vec![])
+        );
+        assert_eq!(
+            step(text("Done")),
+            (text("Done"), vec![thinking("/Users/alice/project.")])
+        );
+        assert_eq!(
+            step(args(r#"space"}"#)),
+            (args(r#"/Users/alice/project"}"#), vec![])
         );
     }
 

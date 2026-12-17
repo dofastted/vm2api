@@ -853,6 +853,19 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None, pl
     )
     if refreshed.get("state") == "ok" and isinstance(refreshed.get("token_doc"), dict):
         token_doc = refreshed["token_doc"]
+        # Which OAuth client accepted the refresh does not identify the account type.
+        # An imported unified consumer token must stay `consumer` even when the cloud
+        # client is the one that refreshed it, or AGY reports "not logged in" (#4392).
+        declared_method = (
+            auth_method.strip() if isinstance(auth_method, str) and auth_method.strip() else None
+        )
+        unified_hint = oauth_token.get("unified") is True
+        if declared_method:
+            token_doc["auth_method"] = declared_method
+        elif unified_hint:
+            token_doc["auth_method"] = "consumer"
+        if unified_hint:
+            token_doc["unified"] = True
         if oauth_client_id_hint and not token_doc.get("oauth_client_id"):
             token_doc["oauth_client_id"] = oauth_client_id_hint
         if isinstance(is_gcp_tos, bool) and "is_gcp_tos" not in token_doc:
@@ -1267,8 +1280,15 @@ def probe_api_key(proxy_url, api_key, *, chat_only=False):
 def _merge_refreshed_token_doc(existing_token, refreshed_doc):
     merged = dict(existing_token) if isinstance(existing_token, dict) else {}
     merged["token"] = dict(refreshed_doc["token"])
-    if isinstance(refreshed_doc.get("auth_method"), str) and refreshed_doc["auth_method"]:
-        merged["auth_method"] = refreshed_doc["auth_method"]
+    # The account type is a property of the account, not of whichever OAuth client
+    # happened to accept the refresh. A unified consumer token can be refreshed by the
+    # cloud client, and overwriting `auth_method` with that client's tag flips a
+    # `consumer` account to `gcp`, which AGY then rejects as "not logged in" (#4392).
+    # Keep a recorded auth_method; only fill it in when we have none.
+    existing_method = merged.get("auth_method")
+    if not (isinstance(existing_method, str) and existing_method.strip()):
+        if isinstance(refreshed_doc.get("auth_method"), str) and refreshed_doc["auth_method"]:
+            merged["auth_method"] = refreshed_doc["auth_method"]
     for extra_key in (
         "wif_provider",
         "saved_wif_provider",
