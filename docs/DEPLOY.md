@@ -308,11 +308,13 @@ docker compose up -d --build
 cd /opt/vm2api
 sed -i "s|^VM2API_ADMIN_PASSWORD=.*|VM2API_ADMIN_PASSWORD=$(openssl rand -hex 16)|" .env
 chmod 600 .env
-docker compose restart vm2api
+docker compose up -d vm2api        # 不能用 restart：见下
 grep '^VM2API_ADMIN_PASSWORD=' .env     # 用这个密码登录
 ```
 
-启动时面板会把管理员账号上那份旧出厂口令的 hash 轮换成 `.env` 里的新值；自定义密码、角色与禁用状态一律不动，重复重启幂等。
+**必须用 `up -d`，不是 `restart`**：`env_file` 只在创建容器时读取一次，`docker compose restart` 重启的是同一个容器，环境变量仍是旧值，改完 `.env` 也不会生效（实测：改 `.env` 后 `restart`，容器里仍是旧口令；`up -d` 才按新 `.env` 重建容器并带入新值）。
+
+启动时面板会把管理员账号上那份旧出厂口令的 hash 轮换成 `.env` 里的新值；只认 `role=admin` 的账号，且在写入时再次核对读到的旧 hash，所以同名普通账号、以及期间被其他会话改成自定义密码的记录都不会被改写；角色与禁用状态一律不动，重复重启幂等。
 
 ```bash
 # 安装
