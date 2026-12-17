@@ -126,6 +126,13 @@ pub struct OrderEntry {
     pub sub_bucket: u8,
     pub in_flight: u32,
     pub max_conc: u32,
+    /// In-flight leases across every node sharing this node's upstream account
+    /// (`codex.quota.account_max_concurrency`). Both are `0` when the cap is off or the node
+    /// is not aggregated.
+    #[serde(default)]
+    pub account_in_flight: u32,
+    #[serde(default)]
+    pub account_max_conc: u32,
     pub active_sessions: u32,
     pub max_sessions: u32,
     pub sunk: bool,

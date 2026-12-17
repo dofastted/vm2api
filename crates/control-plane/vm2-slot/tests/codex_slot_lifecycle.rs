@@ -688,6 +688,7 @@ async fn codex_create_validation_and_legacy_docker_spec_recreate() {
         target_image_id: None,
         accel: None,
         cid_claim: CidClaim::default(),
+        active_crag_caps: None,
     };
     let report = evaluate(Some(&stale), &desired, &ctx).expect("evaluate must succeed");
     assert!(

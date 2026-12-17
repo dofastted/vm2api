@@ -36,6 +36,8 @@
 //! - [`panelwb`]: `PanelPrices` + `GatewayPriceEngine`, `OutboundProfile`, `EvidenceStore`,
 //!   `ScopeSlots`, `PersonaPreviewVars`, lifecycle helpers, and boot hydration.
 //! - [`pool_source`]: `/api/panel/pool/stream` SSE seat source (`ProcessPoolSeats` + `OwnedSlots`).
+//! - [`quota_feed`]: #4016 passive Anthropic quota ingest, the coalesced panel `event: quota`
+//!   feed, and the restart scheduler seed.
 //! - [`probe`]: real `ProbeLoop` (`HelperCheck`, `ClusterProbeNodes`, `on_cascade`) over `SlotPlane`.
 //! - [`refresh_record`]: whole-record OAuth refresh patching, pool IPv6 flag, dead-slot reap
 //!   config, and `oauth_slot_ref` / `refresh_slot_ref_with`.
@@ -74,6 +76,7 @@ pub mod panel_facts;
 pub mod panelwb;
 pub mod pool_source;
 pub mod probe;
+pub mod quota_feed;
 pub mod refresh_record;
 pub mod release;
 pub mod retention;

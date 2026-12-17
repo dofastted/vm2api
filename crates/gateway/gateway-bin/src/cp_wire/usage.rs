@@ -419,6 +419,16 @@ impl ProbeHostImpl {
         opts.with_activity(&self.rt.engine, vm_id, id)
     }
 
+    /// `onWindowUpdate(acc)`: a probe wrote the account's windows; refresh the panel feed.
+    fn notify_window(&self, id: &str, saved: Option<&Map<String, Value>>) {
+        let vm_id = saved
+            .and_then(|a| a.get("vm_id"))
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(id);
+        self.rt.notify_quota_window(vm_id, id);
+    }
+
     fn record(&self, id: &str) -> Option<Value> {
         self.rt.slots.vm_store.read(id).ok().flatten().map(|o| {
             vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(o))
@@ -520,6 +530,7 @@ impl ProbeHost for ProbeHostImpl {
         // reading to the scheduler so the quota gate stops dispatching until the reset.
         // Fail-closed: no push for healthy readings (the gate releases at the reset).
         push_official_quota_admission(&self.rt.engine, saved.as_ref());
+        self.notify_window(id, saved.as_ref());
     }
 
     fn ingest_active(
@@ -550,6 +561,7 @@ impl ProbeHost for ProbeHostImpl {
             .ingest_oauth_usage(id, result, &opts, now_ms() as f64)
             .map(|(saved, o)| {
                 push_official_quota_admission(&self.rt.engine, Some(&saved));
+                self.notify_window(id, Some(&saved));
                 o.calibration
             })
             .filter(|c| !c.is_null())

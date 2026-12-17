@@ -23,6 +23,12 @@ pub enum CacheTtl {
     #[default]
     #[serde(rename = "1h")]
     OneHour,
+    /// CRAG `cache_ttl: "none"` (`request_cache_ttl_none` capability, dofastted/vm2api#4129):
+    /// inject zero synthetic breakpoints and keep only caller-supplied ones. Never produced by
+    /// [`CacheTtl::parse`], so headers / routing config can never select it on a slot that
+    /// does not advertise the capability.
+    #[serde(rename = "none")]
+    None,
 }
 
 impl CacheTtl {
@@ -30,13 +36,17 @@ impl CacheTtl {
         match self {
             Self::FiveMin => "5m",
             Self::OneHour => "1h",
+            Self::None => "none",
         }
     }
 
+    /// Conversation pin lifetime. `None` never pins (`0`), so a later turn that opts into
+    /// caching resolves its own TTL immediately.
     pub fn ttl_ms(self) -> u64 {
         match self {
             Self::FiveMin => 5 * 60_000,
             Self::OneHour => 60 * 60_000,
+            Self::None => 0,
         }
     }
 
@@ -142,6 +152,32 @@ pub fn body_cache_ttl(body: &Value) -> Option<CacheTtl> {
         }
     }
     check(body)
+}
+
+/// True when the inbound Anthropic body carries any caller `cache_control` object (with or
+/// without `ttl`) on `tools[]`, `system[]`, `messages[]` / their content blocks, or the root
+/// (top-level automatic caching). Any marker counts as an explicit cache signal (#4129).
+pub fn body_has_cache_control(body: &Value) -> bool {
+    let marked = |node: &Value| node.get("cache_control").is_some_and(Value::is_object);
+    let any_in = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(marked))
+    };
+    if marked(body) || any_in("tools") || any_in("system") {
+        return true;
+    }
+    body.get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|msgs| {
+            msgs.iter().any(|msg| {
+                marked(msg)
+                    || msg
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|blocks| blocks.iter().any(marked))
+            })
+        })
 }
 
 pub fn resolve_cache_ttl(

@@ -37,6 +37,7 @@ use vm2_review::jev::config::{
     public_jev_config, questions_for, questions_value, read_jev_config, resolved_policy_model,
 };
 use vm2_review::jev::health::{JudgeHealth, JudgeTarget, TargetSnapshot};
+use vm2_review::jev::http::{LONG_CONTEXT_HEADER, is_typesafe_systemone, read_http_error};
 use vm2_review::jev::verdict::{hits_of, policy_scores};
 use vm2_store::repos::jev_usage::JevUsageEvent;
 
@@ -392,6 +393,11 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
         body.get("timeout_ms").and_then(Value::as_f64),
         cfg.timeout_ms,
     );
+    let long_context = body
+        .get("typesafe_long_context")
+        .and_then(Value::as_bool)
+        .unwrap_or(cfg.typesafe_long_context)
+        && is_typesafe_systemone(&decision);
     let wait = Duration::from_millis(wait_ms);
     let keys: Vec<String> = if picked_keys.is_empty() {
         vec![String::new()]
@@ -494,12 +500,16 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                 if !model_c.is_empty() {
                     payload["model"] = json!(model_c);
                 }
+                let deadline = tokio::time::Instant::now() + wait;
                 let mut req = cp_ref
                     .http_direct
                     .post(&url)
                     .header("content-type", "application/json")
                     .timeout(wait)
                     .json(&payload);
+                if long_context {
+                    req = req.header(LONG_CONTEXT_HEADER, "true");
+                }
                 if !key_c.is_empty() {
                     req = req.header("authorization", format!("Bearer {key_c}"));
                 }
@@ -527,6 +537,7 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                             .jev_health
                             .mark_retired(&tgt, st, CpRoutesState::now_ms());
                     }
+                    let outcome = read_http_error(resp, deadline).await;
                     note_probe_event(
                         &cp_ref,
                         prov,
@@ -534,7 +545,7 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                         &key_c,
                         started,
                         Some(st),
-                        "http_error",
+                        outcome,
                         None,
                     )
                     .await;

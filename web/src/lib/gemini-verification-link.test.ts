@@ -112,6 +112,17 @@ describe('paid-tier verification link is an action, not an eligibility verdict',
     }
   })
 
+  it('accepts Google Cloud Code Assist signin continue validation URLs and rejects arbitrary continue redirects', () => {
+    const realUrl =
+      'https://accounts.google.com/v3/signin/continue?plt=AKgnsbu3ZuQGx6YibEZ3zYFj&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser'
+    expect(
+      geminiEligibilityNotice({ validation_url: realUrl })?.validationUrl
+    ).toBe(realUrl)
+    const badRedirect =
+      'https://accounts.google.com/v3/signin/continue?plt=AKgnsbu3&continue=https://evil.example/phish&sarp=1&scc=1&authuser'
+    expect(geminiEligibilityNotice({ validation_url: badRedirect })).toBeNull()
+  })
+
   it('preserves blocking notices independently of link availability', () => {
     const blocking = geminiEligibilityNotice({
       eligibility: 'verification_required',

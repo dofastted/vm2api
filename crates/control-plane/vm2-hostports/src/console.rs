@@ -685,4 +685,83 @@ mod tests {
         assert!(!cmd.iter().any(|a| a.contains("/opt/kin-live")), "{cmd:?}");
         assert_eq!(res, Ok(()));
     }
+
+    #[tokio::test]
+    async fn check_claude_probes_baked_live_claude_on_node_crag_debian13_docker() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-hostports-console-nd-{}-{}",
+            std::process::id(),
+            vm2_slot::slot_agent::new_request_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let want = format!(
+            "/opt/kin-live/crag-v2/claude-code-{}/claude",
+            crate::slothost::DEFAULT_CRAG_CLAUDE_VERSION
+        );
+        let want_c = want.clone();
+        let docker = start_mock_docker(&dir.join("docker.sock"), move |cmd, _| {
+            let ok = cmd.last().map(String::as_str) == Some(want_c.as_str());
+            (if ok { 0 } else { 1 }, String::new(), String::new())
+        });
+        let vm = json!({
+            "id": "vm-8",
+            "node_id": "node-1",
+            "kernel": "crag-debian13",
+            "runtime_type": "docker",
+            "runtime": { "type": "docker", "user": "10008:987" },
+        });
+        let console = DockerSlotConsole::new(
+            Arc::new(PathSlot {
+                vm,
+                env: SlotEnv::empty(),
+            }),
+            docker.docker_hosts(),
+            SlotEnv::empty(),
+        );
+        let res = console.check_claude("vm-8").await;
+        let calls = docker.exec_calls.lock().unwrap().clone();
+        drop(docker);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].cmd.last().map(String::as_str), Some(want.as_str()));
+        assert_eq!(res, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn check_claude_probes_shared_store_claude_on_local_crag_debian13_docker() {
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-hostports-console-ld-{}-{}",
+            std::process::id(),
+            vm2_slot::slot_agent::new_request_id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let docker = start_mock_docker(&dir.join("docker.sock"), |cmd, _| {
+            let ok = cmd.last().map(String::as_str) == Some("/opt/kin/store/claude/current");
+            (if ok { 0 } else { 1 }, String::new(), String::new())
+        });
+        let vm = json!({
+            "id": "vm-9",
+            "kernel": "crag-debian13",
+            "runtime_type": "docker",
+            "runtime": { "type": "docker" },
+        });
+        let console = DockerSlotConsole::new(
+            Arc::new(PathSlot {
+                vm,
+                env: SlotEnv::empty(),
+            }),
+            docker.docker_hosts(),
+            SlotEnv::empty(),
+        );
+        let res = console.check_claude("vm-9").await;
+        let calls = docker.exec_calls.lock().unwrap().clone();
+        drop(docker);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(
+            calls[0].cmd.last().map(String::as_str),
+            Some("/opt/kin/store/claude/current")
+        );
+        assert_eq!(res, Ok(()));
+    }
 }

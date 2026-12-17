@@ -1001,11 +1001,18 @@ function passiveGoogleAction(value: string) {
   const [path, query, ...extra] = value.trim().split('?')
   return (
     !extra.length &&
-    /^https:\/\/(?:accounts\.google\.com|support\.google\.com|forms\.gle)\/[a-zA-Z\d._~/-]+$/.test(path) &&
+    /^https:\/\/(?:accounts\.google\.com|support\.google\.com|forms\.gle)\/[a-zA-Z\d._~/-]+$/.test(
+      path
+    ) &&
     safeGeminiDetail(value) === value &&
-    (query === undefined || query.split('&').every((item) =>
-      /^(?:plt|sarp|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+$/.test(item)
-    ))
+    (query === undefined ||
+      query
+        .split('&')
+        .every((item) =>
+          /^(?:(?:plt|sarp|scc|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+|authuser|continue=https:\/\/developers\.google\.com\/gemini-code-assist\/auth\/[A-Za-z0-9._~/-]+)$/.test(
+            item
+          )
+        ))
   )
 }
 

@@ -835,6 +835,14 @@ pub fn codex_quota(routing: &Value) -> Value {
     {
         result["daily_session_limit"] = n(value);
     }
+    // Optional cap on the in-flight sum across every Codex slot sharing one upstream account.
+    // Absent / invalid = off, which keeps the snapshot byte-identical to before.
+    if let Some(value) = prop(src, "account_max_concurrency")
+        .and_then(Value::as_f64)
+        .filter(|v| v.fract() == 0.0 && (1.0..=1024.0).contains(v))
+    {
+        result["account_max_concurrency"] = n(value);
+    }
     result
 }
 
@@ -972,6 +980,30 @@ fn codex_new_session_ratio_survives_panel_normalization_and_snapshot_projection(
         let snapshot = codex_quota(&json!({"codex":{"quota":quota}}));
         assert_eq!(snapshot.get("new_session_ratio"), expected.as_ref());
     }
+}
+
+#[test]
+fn codex_account_max_concurrency_is_off_by_default_and_projected_when_set() {
+    // Unset (and invalid) = off: the key must not appear, so `CodexQuotaPolicy` keeps its
+    // serde default of 0 and behaviour is unchanged.
+    assert_eq!(
+        codex_quota(&json!({"codex":{"quota":{}}})).get("account_max_concurrency"),
+        None
+    );
+    for bad in [json!(0), json!(1025), json!(1.5), json!("3"), json!(null)] {
+        assert_eq!(
+            codex_quota(&json!({"codex":{"quota":{"account_max_concurrency": bad}}}))
+                .get("account_max_concurrency"),
+            None,
+            "invalid value must stay off: {bad}"
+        );
+    }
+    assert_eq!(
+        codex_quota(&json!({"codex":{"quota":{"account_max_concurrency": 6}}}))
+            .get("account_max_concurrency")
+            .and_then(Value::as_u64),
+        Some(6)
+    );
 }
 
 #[test]

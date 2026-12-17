@@ -501,6 +501,12 @@ pub struct CcNativeBuildOptions {
     /// Resolved & conversation-pinned prompt cache TTL (`x-kin-cache-ttl` -> body -> `routing.compatibility.cache_ttl` -> `1h`),
     /// capped to `5m` whenever `extended-cache-ttl-2025-04-11` is inactive or sticky-rejected.
     pub cache_ttl: Option<CacheTtl>,
+    /// dofastted/vm2api#4129: third-party request with zero cache signals routed to a CRAG slot
+    /// advertising `request_cache_ttl_none`. The gateway then adds no breakpoints of its own
+    /// (no rolling message breakpoint, no fixed `system` breakpoints) and the transport
+    /// envelope carries `cache_ttl: "none"` so CRAG injects none either. Caller-supplied
+    /// markers (if any) are still preserved. Default `false` keeps the existing behavior.
+    pub cache_breakpoints_none: bool,
 }
 
 /// Configured wrapper around [`CcNativeBuilder`].
@@ -966,7 +972,7 @@ impl CcNativeBuilder {
                     let fp3 =
                         compute_fingerprint_from_text_utf16(fp3_source_text, CC_NATIVE_VERSION);
                     if resolved_sections.core_prompt || resolved_sections.behavior_guidance {
-                        Some(build_cc_2_1_337_fixed_system_blocks_with_options(
+                        let mut blocks = build_cc_2_1_337_fixed_system_blocks_with_options(
                             &fp3,
                             &model_lower,
                             local_render_cwd,
@@ -974,7 +980,15 @@ impl CcNativeBuilder {
                             default_ttl,
                             entrypoint,
                             subagent_telemetry.is_subagent,
-                        ))
+                        );
+                        if opts.cache_breakpoints_none {
+                            for block in &mut blocks {
+                                if let Some(obj) = block.as_object_mut() {
+                                    obj.remove("cache_control");
+                                }
+                            }
+                        }
+                        Some(blocks)
                     } else {
                         Some(build_cc_2_1_337_minimal_official_blocks(
                             &fp3,
@@ -1063,6 +1077,7 @@ impl CcNativeBuilder {
             default_ttl,
             allow_caching_scope,
             allow_extended_ttl,
+            !opts.cache_breakpoints_none,
         );
 
         // 13. Resolve session UUID, human-turn-derived `prompt_uuid`, and fresh per-attempt
@@ -4442,6 +4457,7 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
     default_ttl: CacheTtl,
     allow_caching_scope: bool,
     allow_extended_ttl: bool,
+    allow_rolling_breakpoint: bool,
 ) {
     let existing_total_breakpoints = tools
         .as_ref()
@@ -4494,7 +4510,8 @@ fn apply_cc_2_1_337_rolling_cache_and_repair(
         && top_level_cache_control.is_none()
         && max_wire_breakpoints > 0
         && !has_tail_message_breakpoint(messages, 2);
-    if !is_official_cc_inbound
+    if allow_rolling_breakpoint
+        && !is_official_cc_inbound
         && !messages.is_empty()
         && top_level_cache_control.is_none()
         && (existing_total_breakpoints + reserved_gateway_system_breakpoints < 4
@@ -5702,6 +5719,9 @@ fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str
             .is_some_and(|s| !s.trim().is_empty())
     {
         ctx.tool_id_seed.as_deref().unwrap().trim()
+    } else if is_crag_native && !ctx.slot_id.is_empty() {
+        // A VM and a KVM guest may share an account, but not a device.
+        ctx.slot_id.as_str()
     } else if !ctx.account_id.is_empty() {
         ctx.account_id.as_str()
     } else if !ctx.slot_id.is_empty() {
@@ -5783,9 +5803,14 @@ fn build_cc_transport_envelope(
             env_obj.insert("virtual_cwd".to_owned(), Value::String(cwd.clone()));
         }
     }
+    let envelope_cache_ttl = if opts.cache_breakpoints_none {
+        "none"
+    } else {
+        default_ttl.as_str()
+    };
     env_obj.insert(
         "cache_ttl".to_owned(),
-        Value::String(default_ttl.as_str().to_owned()),
+        Value::String(envelope_cache_ttl.to_owned()),
     );
     env_obj.insert("preserve_cache_breakpoints".to_owned(), Value::Bool(true));
     env_obj.insert("slot_switched".to_owned(), Value::Bool(ctx.slot_switched));
@@ -6588,6 +6613,8 @@ enum ActiveAnthropicBlock {
 /// Stateful upstream Anthropic SSE event decoder producing canonical [`FlatStreamEvent`]s.
 #[derive(Debug, Default)]
 pub struct ClaudeUpstreamEventDecoder {
+    cc_identity: Option<std::sync::Arc<gateway_proto::cc_identity::CcIdentity>>,
+    cc_echo: Option<gateway_proto::cc_identity::CcMessageEcho>,
     origin_account_id: Option<CompactString>,
     last_service_tier: Option<CompactString>,
     last_usage_iterations: Option<Vec<Value>>,
@@ -6605,6 +6632,17 @@ pub struct ClaudeUpstreamEventDecoder {
 pub type CcUpstreamEventDecoder = ClaudeUpstreamEventDecoder;
 
 impl ClaudeUpstreamEventDecoder {
+    pub fn set_cc_identity(
+        &mut self,
+        identity: std::sync::Arc<gateway_proto::cc_identity::CcIdentity>,
+    ) {
+        self.cc_identity = Some(identity);
+    }
+
+    pub fn take_cc_echo(&mut self) -> Option<gateway_proto::cc_identity::CcMessageEcho> {
+        self.cc_echo.take()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -6819,6 +6857,9 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                             "message_start missing `message` object".to_owned(),
                         )
                     })?;
+                if let Some(identity) = &self.cc_identity {
+                    self.cc_echo = identity.project(msg);
+                }
                 let message_id = msg
                     .get("id")
                     .and_then(Value::as_str)
@@ -7133,6 +7174,9 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
         val: &Value,
         out: &mut Vec<FlatStreamEvent>,
     ) -> Result<(), DecodeError> {
+        if let (Some(identity), Some(msg)) = (&self.cc_identity, val.as_object()) {
+            self.cc_echo = identity.project(msg);
+        }
         let id = val
             .get("id")
             .and_then(Value::as_str)
@@ -11105,6 +11149,81 @@ mod tests {
             1,
             512
         ));
+    }
+
+    fn count_cache_control(v: &Value) -> usize {
+        match v {
+            Value::Object(map) => {
+                usize::from(map.get("cache_control").is_some_and(Value::is_object))
+                    + map.values().map(count_cache_control).sum::<usize>()
+            }
+            Value::Array(arr) => arr.iter().map(count_cache_control).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn cc_native_cache_breakpoints_none_emits_zero_gateway_breakpoints_and_none_envelope() {
+        // dofastted/vm2api#4129: zero-signal third-party request on a CRAG slot advertising
+        // `request_cache_ttl_none` -> no gateway rolling / fixed-system breakpoints and
+        // envelope `cache_ttl: "none"` (+ `preserve_cache_breakpoints: true`).
+        let build = |none: bool, emit_fixed: bool, multi_turn: bool| {
+            let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+                WireProtocol::Anthropic,
+                "claude-sonnet-4-6",
+                false,
+            ));
+            req.items
+                .push(FlatItem::user_text(0, "The sky is blue. ".repeat(600)));
+            if multi_turn {
+                req.items.push(FlatItem::assistant_text(1, "OK"));
+                req.items
+                    .push(FlatItem::user_text(2, "Reply with OK again."));
+            }
+            req.after_parse();
+            let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-4129");
+            ctx.persona_preset = Some(CompactString::const_new("official_full"));
+            ctx.fixed_official = true;
+            CcNativeBuilder::new()
+                .fill_with_options(
+                    &AttemptDraft::from_shared(Arc::new(req)),
+                    &ctx,
+                    &CcNativeBuildOptions {
+                        emit_fixed_system_on_crag: emit_fixed,
+                        cache_ttl: Some(CacheTtl::OneHour),
+                        cache_breakpoints_none: none,
+                        ..CcNativeBuildOptions::default()
+                    },
+                )
+                .unwrap()
+        };
+        for emit_fixed in [false, true] {
+            for multi_turn in [false, true] {
+                let baseline = build(false, emit_fixed, multi_turn);
+                let baseline_json = serde_json::to_value(&baseline.payload).unwrap();
+                // Turn 1 with CRAG-delegated `system` defers breakpoint #3 to CRAG's
+                // `# Environment` rebuild, so the gateway stamps nothing there by design.
+                if emit_fixed || multi_turn {
+                    assert!(
+                        count_cache_control(&baseline_json) > 0,
+                        "default behavior must keep gateway breakpoints (emit_fixed={emit_fixed}, multi_turn={multi_turn})"
+                    );
+                }
+                let env = baseline.transport_envelope.as_ref().unwrap();
+                assert_eq!(env["cache_ttl"], "1h");
+
+                let none = build(true, emit_fixed, multi_turn);
+                let none_json = serde_json::to_value(&none.payload).unwrap();
+                assert_eq!(
+                    count_cache_control(&none_json),
+                    0,
+                    "cache_breakpoints_none must emit zero cache_control (emit_fixed={emit_fixed}, multi_turn={multi_turn}): {none_json}"
+                );
+                let env = none.transport_envelope.as_ref().unwrap();
+                assert_eq!(env["cache_ttl"], "none");
+                assert_eq!(env["preserve_cache_breakpoints"], true);
+            }
+        }
     }
 
     #[test]
