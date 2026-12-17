@@ -1,19 +1,21 @@
-use super::super::*;
-#[allow(unused_imports)]
-use super::helpers::{count_cache_control, extract_top_level_json_keys};
-#[allow(unused_imports)]
-use crate::UpstreamEventDecoder;
-#[allow(unused_imports)]
-use gateway_ir::{
-    CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE, CacheControlMark, ClientOrigin, DirectiveOrigin,
-    DirectivePos, DirectiveRole, FlatItem, FlatMedia, FlatResultCollector, FlatRole,
-    FlatStopReason, FlatStreamEvent, FlatToolDef, MediaKind, MediaSource, NormalizedFlatRequest,
-    OfficialCcOriginTier, OfficialHarnessKind, ReminderWrapper, RoutingFacts, SystemDirective,
-    ThinkingMode, ToolChoice, TurnControls, VendorSignature, WireProtocol,
+use super::super::cache::is_pure_control_wire_msg;
+use super::super::session_envelope::is_uuid_v4_lower;
+use super::super::{
+    CC_2_1_337_SYSTEM_2_HARNESS, CC_CLI_IDENTITY, CcNativeBuildOptions, CcNativeBuilder,
+    CcPromptSectionsConfig,
 };
-#[allow(unused_imports)]
+use super::helpers::extract_top_level_json_keys;
+use crate::PlatformBuilder;
+use compact_str::CompactString;
+use gateway_ir::{
+    AttemptDraft, ClientOrigin, DirectiveOrigin, DirectivePos, DirectiveRole, FlatBlock, FlatItem,
+    FlatRole, NormalizedFlatRequest, OfficialCcOriginTier, OfficialHarnessKind, ReminderWrapper,
+    RoutingFacts, SlotContext, SystemDirective, TargetChannel, VendorProto, VendorSignature,
+    WireProtocol,
+};
+use gateway_proto::compute_fingerprint_from_text_utf16;
 use http::{HeaderMap, HeaderValue};
-#[allow(unused_imports)]
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(super) fn cc_native_outbound_session_honors_rebuild_passthrough_seed_and_stateless_isolation() {

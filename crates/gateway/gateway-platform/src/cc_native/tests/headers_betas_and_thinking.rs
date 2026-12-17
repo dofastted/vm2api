@@ -1,19 +1,28 @@
-use super::super::*;
-#[allow(unused_imports)]
-use super::helpers::{count_cache_control, extract_top_level_json_keys};
-#[allow(unused_imports)]
-use crate::UpstreamEventDecoder;
-#[allow(unused_imports)]
-use gateway_ir::{
-    CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE, CacheControlMark, ClientOrigin, DirectiveOrigin,
-    DirectivePos, DirectiveRole, FlatItem, FlatMedia, FlatResultCollector, FlatRole,
-    FlatStopReason, FlatStreamEvent, FlatToolDef, MediaKind, MediaSource, NormalizedFlatRequest,
-    OfficialCcOriginTier, OfficialHarnessKind, ReminderWrapper, RoutingFacts, SystemDirective,
-    ThinkingMode, ToolChoice, TurnControls, VendorSignature, WireProtocol,
+use super::super::headers::{
+    BETA_ADVANCED_TOOL_USE, BETA_COMPACT_20260112, BETA_COMPACT_20260904, BETA_CONTEXT_1M,
+    BETA_EFFORT, BETA_EXTENDED_CACHE_TTL, BETA_FALLBACK_CREDIT, BETA_INTERLEAVED_THINKING,
+    BETA_PER_TURN_CONTROL, BETA_SERVER_SIDE_FALLBACK, BETA_SERVER_SIDE_FALLBACK_DEFAULT,
+    BETA_STRUCTURED_OUTPUTS, BETA_THINKING_BINDING, BETA_THINKING_DISPLAY_UPDATES,
+    BETA_TOOL_PROVENANCE, HAIKU_4_5_11_BETAS,
 };
-#[allow(unused_imports)]
-use http::{HeaderMap, HeaderValue};
-#[allow(unused_imports)]
+use super::super::protocol::{
+    resolve_cc_max_tokens, sanitize_turn_output_config, supports_adaptive_thinking,
+};
+use super::super::{
+    CC_2_1_337_SYSTEM_2_HARNESS, CcNativeBuilder, CcNativeMessagesPayload,
+    build_ordered_anthropic_betas,
+};
+use crate::PlatformBuilder;
+use compact_str::CompactString;
+use gateway_ir::{
+    AttemptDraft, CacheControlMark, ClientOrigin, DirectiveOrigin, DirectivePos, DirectiveRole,
+    FlatBlock, FlatItem, FlatRole, FlatToolDef, NormalizedFlatRequest, OfficialCcOriginTier,
+    OfficialHarnessKind, ReminderWrapper, RoutingFacts, SlotContext, SystemDirective,
+    TargetChannel, ThinkingMode, ToolChoice, VendorProto, VendorSignature, WireProtocol,
+};
+use http::HeaderMap;
+use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 pub(super) fn count_tokens_excludes_tool_provenance_without_changing_messages() {

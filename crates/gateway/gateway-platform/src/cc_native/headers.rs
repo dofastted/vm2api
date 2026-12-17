@@ -1,6 +1,7 @@
 //! Ordered `anthropic-beta` token lists, wire headers (`2.1.337`), and subagent/tool telemetry.
 
-use super::{CC_NATIVE_VERSION, CcPromptMode, is_claude_5_plus};
+use super::protocol::is_claude_5_plus;
+use super::{CC_NATIVE_VERSION, CcPromptMode};
 use crate::BuildError;
 use gateway_ir::{
     AttemptDraft, DirectiveOrigin, DirectivePos, FlatBlock, FlatRole, InlineToolOp, SealedBlob,
@@ -15,8 +16,8 @@ use http::{HeaderMap, HeaderName, HeaderValue};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
-pub(super) const BETA_CLAUDE_CODE: &str = "claude-code-20250219";
-pub(super) const BETA_OAUTH: &str = "oauth-2025-04-20";
+const BETA_CLAUDE_CODE: &str = "claude-code-20250219";
+const BETA_OAUTH: &str = "oauth-2025-04-20";
 pub(super) const BETA_INTERLEAVED_THINKING: &str = "interleaved-thinking-2025-05-14";
 pub(super) const BETA_CONTEXT_MGMT: &str = "context-management-2025-06-27";
 pub(super) const BETA_COMPACT_20260112: &str = "compact-2026-01-12";
@@ -25,7 +26,7 @@ pub(super) const BETA_PER_TURN_CONTROL: &str = "per-turn-control-2026-07-01";
 pub(super) const BETA_MID_CONV_TOOLS: &str = "mid-conversation-tool-changes-2026-07-01";
 pub(super) const BETA_TOOL_PROVENANCE: &str = "tool-provenance-2026-10-26";
 pub(super) const BETA_ADVISOR_TOOL: &str = "advisor-tool-2026-03-01";
-pub(super) const BETA_THINKING_TOKEN_COUNT: &str = "thinking-token-count-2026-05-13";
+const BETA_THINKING_TOKEN_COUNT: &str = "thinking-token-count-2026-05-13";
 pub(super) const BETA_ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
 pub(super) const BETA_MID_CONV_CLEAR_AT: &str = "mid-conversation-system-clear-at-2026-08-21";
 pub(super) const BETA_EFFORT: &str = "effort-2025-11-24";
@@ -43,7 +44,7 @@ pub(super) const BETA_INLINE_TOOLS: &str = "inline-tools-2026-09-15";
 pub(super) const BETA_TASK_BUDGETS: &str = "task-budgets-2026-03-13";
 pub(super) const BETA_DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
 
-pub(super) const DEFAULT_15_BETAS: &[&str] = &[
+const DEFAULT_15_BETAS: &[&str] = &[
     BETA_CLAUDE_CODE,
     BETA_OAUTH,
     BETA_INTERLEAVED_THINKING,
@@ -61,7 +62,7 @@ pub(super) const DEFAULT_15_BETAS: &[&str] = &[
     BETA_CACHE_DIAGNOSIS,
 ];
 
-pub(super) const HAIKU_15_BETAS: &[&str] = &[
+const HAIKU_15_BETAS: &[&str] = &[
     BETA_OAUTH,
     BETA_INTERLEAVED_THINKING,
     BETA_CONTEXT_MGMT,
@@ -96,7 +97,7 @@ pub(super) const HAIKU_4_5_11_BETAS: &[&str] = &[
     BETA_CACHE_DIAGNOSIS,
 ];
 
-pub(super) const AUTO_14_BETAS: &[&str] = &[
+const AUTO_14_BETAS: &[&str] = &[
     BETA_CLAUDE_CODE,
     BETA_OAUTH,
     BETA_INTERLEAVED_THINKING,
@@ -261,17 +262,17 @@ pub(super) fn detect_required_compact_beta(
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct CcSubagentTelemetry {
-    pub(super) first_party_request_class: &'static str,
+    first_party_request_class: &'static str,
     pub(super) code_request_class: &'static str,
-    pub(super) agent_id: Option<String>,
-    pub(super) agent_type: Option<String>,
-    pub(super) parent_agent_id: Option<String>,
-    pub(super) auxiliary_type: Option<String>,
-    pub(super) wiggly_dove: Option<String>,
-    pub(super) compaction_request: Option<String>,
-    pub(super) claude_code_compaction: Option<String>,
-    pub(super) context_compacted: Option<String>,
-    pub(super) claude_code_context_compacted: Option<String>,
+    agent_id: Option<String>,
+    agent_type: Option<String>,
+    parent_agent_id: Option<String>,
+    auxiliary_type: Option<String>,
+    wiggly_dove: Option<String>,
+    compaction_request: Option<String>,
+    claude_code_compaction: Option<String>,
+    context_compacted: Option<String>,
+    claude_code_context_compacted: Option<String>,
     pub(super) is_subagent: bool,
 }
 
@@ -536,7 +537,7 @@ pub(super) fn resolve_cc_subagent_telemetry(
     }
 }
 
-pub(super) fn is_opt_in_1m_context_model(model_lower: &str) -> bool {
+fn is_opt_in_1m_context_model(model_lower: &str) -> bool {
     if model_lower == "auto"
         || is_claude_5_plus(model_lower)
         || model_lower.contains("fable")
@@ -675,7 +676,7 @@ pub(super) struct CcToolTelemetryState {
     pub(super) is_tool_continuation: bool,
 }
 
-pub(super) fn resolve_header_duration_tool_name(
+fn resolve_header_duration_tool_name(
     draft: &AttemptDraft,
     raw_name: &str,
     declared_wire_names: &HashSet<&str>,

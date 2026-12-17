@@ -1,19 +1,13 @@
-use super::super::*;
-#[allow(unused_imports)]
-use super::helpers::{count_cache_control, extract_top_level_json_keys};
-#[allow(unused_imports)]
-use crate::UpstreamEventDecoder;
-#[allow(unused_imports)]
+use super::super::headers::BETA_ADVISOR_TOOL;
+use super::super::{CcNativeBuilder, ClaudeUpstreamEventDecoder};
+use crate::{PlatformBuilder, UpstreamEventDecoder};
+use compact_str::CompactString;
 use gateway_ir::{
-    CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE, CacheControlMark, ClientOrigin, DirectiveOrigin,
-    DirectivePos, DirectiveRole, FlatItem, FlatMedia, FlatResultCollector, FlatRole,
-    FlatStopReason, FlatStreamEvent, FlatToolDef, MediaKind, MediaSource, NormalizedFlatRequest,
-    OfficialCcOriginTier, OfficialHarnessKind, ReminderWrapper, RoutingFacts, SystemDirective,
-    ThinkingMode, ToolChoice, TurnControls, VendorSignature, WireProtocol,
+    AttemptDraft, FlatBlock, FlatItem, FlatResultCollector, FlatRole, FlatStopReason,
+    FlatStreamEvent, FlatToolDef, NormalizedFlatRequest, RoutingFacts, SealedBlob, SlotContext,
+    TargetChannel, VendorProto, VendorSignature, WireProtocol,
 };
-#[allow(unused_imports)]
-use http::{HeaderMap, HeaderValue};
-#[allow(unused_imports)]
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(super) fn claude_upstream_event_decoder_handles_full_sse_lifecycle_and_rejects_truncation() {

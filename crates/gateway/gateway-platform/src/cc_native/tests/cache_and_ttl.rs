@@ -1,19 +1,17 @@
-use super::super::*;
-#[allow(unused_imports)]
-use super::helpers::{count_cache_control, extract_top_level_json_keys};
-#[allow(unused_imports)]
-use crate::UpstreamEventDecoder;
-#[allow(unused_imports)]
-use gateway_ir::{
-    CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE, CacheControlMark, ClientOrigin, DirectiveOrigin,
-    DirectivePos, DirectiveRole, FlatItem, FlatMedia, FlatResultCollector, FlatRole,
-    FlatStopReason, FlatStreamEvent, FlatToolDef, MediaKind, MediaSource, NormalizedFlatRequest,
-    OfficialCcOriginTier, OfficialHarnessKind, ReminderWrapper, RoutingFacts, SystemDirective,
-    ThinkingMode, ToolChoice, TurnControls, VendorSignature, WireProtocol,
+use super::super::cache::{clear_message_cache_controls, rolling_prefix_reaches_cache_minimum};
+use super::super::{
+    CC_CLI_IDENTITY, CcNativeBuildOptions, CcNativeBuilder, CcNativeMessagesPayload,
+    CcPromptSectionsConfig,
 };
-#[allow(unused_imports)]
+use super::helpers::count_cache_control;
+use crate::PlatformBuilder;
+use compact_str::CompactString;
+use gateway_ir::{
+    AttemptDraft, CacheTtl, FlatBlock, FlatItem, FlatRole, FlatToolDef, NormalizedFlatRequest,
+    RoutingFacts, SealedBlob, SlotContext, TargetChannel, VendorProto, WireProtocol,
+};
 use http::{HeaderMap, HeaderValue};
-#[allow(unused_imports)]
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(super) fn d2_multi_breakpoint_and_d9_pdf_document_citations_preserved_under_official_full() {

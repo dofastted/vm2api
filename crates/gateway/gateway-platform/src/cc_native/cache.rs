@@ -1,6 +1,6 @@
 //! Prompt-caching breakpoint budget conservation, monotonic TTL repair, and rolling cache placement.
 
-use super::build_cc_2_1_337_minimal_official_blocks;
+use super::system_prompt::build_cc_2_1_337_minimal_official_blocks;
 use gateway_ir::{CacheControlMark, CacheTtl};
 use gateway_proto::estimate_calibrated_text_tokens;
 use serde_json::{Map, Value, json};
@@ -15,14 +15,14 @@ pub(super) fn is_pure_control_wire_msg(msg: &Value) -> bool {
         && msg.get("output_config").is_some_and(Value::is_object)
 }
 
-pub(super) fn is_thinking_wire_block(block: &Value) -> bool {
+fn is_thinking_wire_block(block: &Value) -> bool {
     matches!(
         block.get("type").and_then(Value::as_str),
         Some("thinking" | "redacted_thinking")
     )
 }
 
-pub(super) fn is_stampable_wire_msg(msg: &Value) -> bool {
+fn is_stampable_wire_msg(msg: &Value) -> bool {
     if is_pure_control_wire_msg(msg) {
         return false;
     }
@@ -31,7 +31,7 @@ pub(super) fn is_stampable_wire_msg(msg: &Value) -> bool {
         .is_some_and(|blocks| blocks.iter().any(|b| !is_thinking_wire_block(b)))
 }
 
-pub(super) fn wire_msg_has_cache_control(msg: &Value) -> bool {
+fn wire_msg_has_cache_control(msg: &Value) -> bool {
     msg.get("content")
         .and_then(Value::as_array)
         .is_some_and(|blocks| {
@@ -41,7 +41,7 @@ pub(super) fn wire_msg_has_cache_control(msg: &Value) -> bool {
         })
 }
 
-pub(super) fn has_tail_message_breakpoint(messages: &[Value], tail_window: usize) -> bool {
+fn has_tail_message_breakpoint(messages: &[Value], tail_window: usize) -> bool {
     let stampable: Vec<usize> = messages
         .iter()
         .enumerate()
@@ -517,7 +517,7 @@ pub(super) fn rolling_prefix_reaches_cache_minimum(
     false
 }
 
-pub(super) fn estimate_cache_prefix_block_tokens(block: &Value) -> u64 {
+fn estimate_cache_prefix_block_tokens(block: &Value) -> u64 {
     match block.get("type").and_then(Value::as_str) {
         Some("text") => block["text"]
             .as_str()
@@ -537,7 +537,7 @@ pub(super) fn estimate_cache_prefix_block_tokens(block: &Value) -> u64 {
     }
 }
 
-pub(super) fn stamp_cacheable_block(block: &mut Value, ttl: CacheTtl) {
+fn stamp_cacheable_block(block: &mut Value, ttl: CacheTtl) {
     if let Some(obj) = block.as_object_mut() {
         obj.entry("cache_control").or_insert_with(|| {
             json!({

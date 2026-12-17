@@ -1,6 +1,6 @@
 //! Protocol conversion helpers: tools, server tool sanitization, thinking/output_config, and schema normalization.
 
-use super::{BETA_ADVISOR_TOOL, detect_required_compact_beta, is_advisor_history_payload};
+use super::headers::{BETA_ADVISOR_TOOL, detect_required_compact_beta, is_advisor_history_payload};
 use crate::BuildError;
 use gateway_ir::{
     AttemptDraft, CacheTtl, FlatBlock, FlatRole, InlineToolOp, ReminderWrapper, SealedBlob,
@@ -10,7 +10,7 @@ use gateway_proto::ClaudeCodeSpec;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 
-pub(super) const VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const VALID_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 pub(super) fn serialize_inline_tool_op(
     op: &InlineToolOp,
@@ -187,7 +187,7 @@ pub(super) fn build_cc_tools_array(
     Ok(Some(out))
 }
 
-pub(super) fn strip_rejected_tool_beta_fields_in_value(
+fn strip_rejected_tool_beta_fields_in_value(
     val: &mut Value,
     rejected_betas: &HashSet<String>,
     spec: &ClaudeCodeSpec,
@@ -289,7 +289,7 @@ pub(super) fn find_pasted_content_close(haystack: &str, open_id: &str) -> Option
 /// Strips leading `<pasted_content id="...">...</pasted_content...>` wrappers (#69 #11) so a pure
 /// pasted block at `messages[0].content[0]` never pollutes third-party `fp3` calculation!
 /// Returns `(non_pasted_remainder, first_pasted_inner_fallback)`.
-pub(super) fn strip_leading_pasted_content_blocks(text: &str) -> (&str, Option<&str>) {
+fn strip_leading_pasted_content_blocks(text: &str) -> (&str, Option<&str>) {
     let mut rest = text;
     let mut first_inner: Option<&str> = None;
     let mut stripped_any = false;
@@ -386,7 +386,7 @@ pub(super) fn is_claude_5_plus(model_lower: &str) -> bool {
     false
 }
 
-pub(super) fn is_claude_4_6_to_4_9(model_lower: &str) -> bool {
+fn is_claude_4_6_to_4_9(model_lower: &str) -> bool {
     model_lower.contains("4-6")
         || model_lower.contains("4.6")
         || model_lower.contains("4-7")
@@ -561,13 +561,13 @@ pub(super) fn model_rejects_per_turn_control(model_lower: &str) -> bool {
         || model_lower.contains("haiku-4-5")
 }
 
-pub(super) fn is_legacy_haiku_model(model_lower: &str) -> bool {
+fn is_legacy_haiku_model(model_lower: &str) -> bool {
     model_lower.contains("3-5-haiku")
         || model_lower.contains("haiku-3-5")
         || model_lower.contains("claude-3-haiku")
 }
 
-pub(super) fn is_haiku_4_5_model(model_lower: &str) -> bool {
+fn is_haiku_4_5_model(model_lower: &str) -> bool {
     !is_legacy_haiku_model(model_lower)
         && (model_lower.contains("haiku-4-5") || model_lower.contains("4-5-haiku"))
 }
@@ -746,7 +746,7 @@ pub(super) fn build_top_level_output_config(
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-pub(super) const ANTHROPIC_SERVER_TOOL_DROP: &[&str] = &[
+const ANTHROPIC_SERVER_TOOL_DROP: &[&str] = &[
     "input_schema",
     "description",
     "parameters",
@@ -754,7 +754,7 @@ pub(super) const ANTHROPIC_SERVER_TOOL_DROP: &[&str] = &[
     "strict",
 ];
 
-pub(super) const ANTHROPIC_WEB_SEARCH_KEEP: &[&str] = &[
+const ANTHROPIC_WEB_SEARCH_KEEP: &[&str] = &[
     "type",
     "name",
     "allowed_domains",
@@ -765,19 +765,19 @@ pub(super) const ANTHROPIC_WEB_SEARCH_KEEP: &[&str] = &[
     "defer_loading",
 ];
 
-pub(super) fn is_versioned_anthropic_server_tool_type(ty: &str) -> bool {
+fn is_versioned_anthropic_server_tool_type(ty: &str) -> bool {
     let bytes = ty.as_bytes();
     bytes.len() > 9
         && bytes[bytes.len() - 9] == b'_'
         && bytes[bytes.len() - 8..].iter().all(u8::is_ascii_digit)
 }
 
-pub(super) fn is_anthropic_compatible_web_search_type(ty: &str) -> bool {
+fn is_anthropic_compatible_web_search_type(ty: &str) -> bool {
     let lower = ty.trim().to_ascii_lowercase();
     lower.starts_with("web_search") || lower == "google_search"
 }
 
-pub(super) fn is_output_web_search_tool(val: &Value) -> bool {
+fn is_output_web_search_tool(val: &Value) -> bool {
     val.get("type")
         .and_then(Value::as_str)
         .is_some_and(|t| t.starts_with("web_search"))
@@ -877,7 +877,7 @@ pub(crate) fn convert_response_format_to_anthropic(fmt: &Value) -> Option<Value>
             .and_then(|js| js.get("schema").or(Some(js)))
             .or_else(|| obj.get("schema"))?
             .clone();
-        ensure_additional_properties_false(&mut schema, 0);
+        super::ensure_additional_properties_false(&mut schema, 0);
         return Some(json!({
             "type": "json_schema",
             "schema": schema,

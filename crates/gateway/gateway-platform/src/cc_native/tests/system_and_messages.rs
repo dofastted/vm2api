@@ -1,19 +1,26 @@
-use super::super::*;
-#[allow(unused_imports)]
-use super::helpers::{count_cache_control, extract_top_level_json_keys};
-#[allow(unused_imports)]
-use crate::UpstreamEventDecoder;
-#[allow(unused_imports)]
-use gateway_ir::{
-    CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE, CacheControlMark, ClientOrigin, DirectiveOrigin,
-    DirectivePos, DirectiveRole, FlatItem, FlatMedia, FlatResultCollector, FlatRole,
-    FlatStopReason, FlatStreamEvent, FlatToolDef, MediaKind, MediaSource, NormalizedFlatRequest,
-    OfficialCcOriginTier, OfficialHarnessKind, ReminderWrapper, RoutingFacts, SystemDirective,
-    ThinkingMode, ToolChoice, TurnControls, VendorSignature, WireProtocol,
+use super::super::headers::{
+    BETA_COMPACT_20260112, BETA_COMPACT_20260904, BETA_THINKING_DISPLAY_UPDATES,
 };
-#[allow(unused_imports)]
-use http::{HeaderMap, HeaderValue};
-#[allow(unused_imports)]
+use super::super::protocol::{
+    find_pasted_content_close, match_leading_pasted_open, strip_1m_model_suffix,
+};
+use super::super::system_prompt::{canonical_cc_prompt_model, current_utc_date_ymd};
+use super::super::{
+    CC_2_1_337_SYSTEM_1_SDK, CC_2_1_337_SYSTEM_2_HARNESS, CC_CLI_IDENTITY, CcNativeBuildOptions,
+    CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig, ClaudeUpstreamEventDecoder,
+    build_cc_2_1_337_system_3_guidance, official_cc_model_line,
+};
+use super::helpers::extract_top_level_json_keys;
+use crate::{PlatformBuilder, UpstreamEventDecoder};
+use compact_str::CompactString;
+use gateway_ir::{
+    AttemptDraft, CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE, CacheControlMark, DirectiveOrigin,
+    DirectivePos, DirectiveRole, FlatBlock, FlatItem, FlatRole, FlatToolDef, NormalizedFlatRequest,
+    OfficialHarnessKind, ReminderWrapper, RoutingFacts, SlotContext, SystemDirective,
+    TargetChannel, TurnControls, WireProtocol,
+};
+use http::HeaderMap;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(super) fn third_party_fill_enforces_system_4_blocks_c3_fp3_bare_reminder_and_turn1_env() {

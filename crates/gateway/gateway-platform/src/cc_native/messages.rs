@@ -1,10 +1,10 @@
 //! Outbound `messages[]` staging, C3 placement rules, caller environment reminders, and block serialization.
 
-use super::{
-    BETA_ADVISOR_TOOL, BETA_TOOL_PROVENANCE, CONTINUE_FALLBACK_TEXT, CcPromptEnvConfig,
-    CcPromptMode, attach_carried_breakpoint_to_out_messages, is_advisor_history_payload,
-    is_pure_control_wire_msg, sanitize_turn_output_config, serialize_inline_tool_op,
-};
+use super::cache::{attach_carried_breakpoint_to_out_messages, is_pure_control_wire_msg};
+use super::headers::{BETA_ADVISOR_TOOL, BETA_TOOL_PROVENANCE, is_advisor_history_payload};
+use super::protocol::{sanitize_turn_output_config, serialize_inline_tool_op};
+use super::system_prompt::CONTINUE_FALLBACK_TEXT;
+use super::{CcPromptEnvConfig, CcPromptMode};
 use gateway_ir::{
     AttemptDraft, CacheControlMark, CacheTtl, DirectiveOrigin, DirectivePos, FlatBlock, FlatMedia,
     FlatRole, InlineToolOp, MediaKind, MediaSource, OfficialHarnessKind, ReminderWrapper,
@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashSet};
 // ============================================================================
 
 #[derive(Clone, Debug)]
-pub(super) enum StagedMessage {
+enum StagedMessage {
     Conversation {
         role: FlatRole,
         blocks: Vec<Value>,
@@ -37,12 +37,12 @@ pub(super) enum StagedMessage {
     CarryBreakpoint(CacheControlMark),
 }
 
-pub(super) fn is_wrapped_caveat_block(text: &str) -> bool {
+fn is_wrapped_caveat_block(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed.starts_with("<local-command-caveat>") && trimmed.ends_with("</local-command-caveat>")
 }
 
-pub(super) fn is_user_system_reminder_item(item: &gateway_ir::FlatItem) -> bool {
+fn is_user_system_reminder_item(item: &gateway_ir::FlatItem) -> bool {
     if item.role != FlatRole::User {
         return false;
     }
@@ -64,7 +64,7 @@ pub(super) fn is_user_system_reminder_item(item: &gateway_ir::FlatItem) -> bool 
     false
 }
 
-pub(super) fn is_wire_reminder_block(block: &Value) -> bool {
+fn is_wire_reminder_block(block: &Value) -> bool {
     if block.get("type").and_then(Value::as_str) != Some("text") {
         return false;
     }
@@ -75,10 +75,7 @@ pub(super) fn is_wire_reminder_block(block: &Value) -> bool {
         || is_wrapped_caveat_block(text)
 }
 
-pub(super) fn build_ordered_user_wire_blocks(
-    blocks: &[Value],
-    reminder_blocks: &[Value],
-) -> Vec<Value> {
+fn build_ordered_user_wire_blocks(blocks: &[Value], reminder_blocks: &[Value]) -> Vec<Value> {
     let mut tool_results = Vec::new();
     let mut body = Vec::new();
     for b in blocks {
@@ -95,7 +92,7 @@ pub(super) fn build_ordered_user_wire_blocks(
     out
 }
 
-pub(super) fn merge_user_wire_blocks(
+fn merge_user_wire_blocks(
     existing: &mut Vec<Value>,
     incoming_body: &[Value],
     incoming_reminders: &[Value],
@@ -128,7 +125,7 @@ pub(super) fn merge_user_wire_blocks(
 
 /// Splits leading balanced `<system-reminder>` segments concatenated ahead of real user text
 /// inside a single non-`is_system_context` `user` text block (e.g. OpenAI Chat/Responses/Gemini).
-pub(super) fn split_leading_reminders_from_user_text(raw: &str) -> Option<(Vec<String>, String)> {
+fn split_leading_reminders_from_user_text(raw: &str) -> Option<(Vec<String>, String)> {
     let mut cursor = raw;
     let mut reminders = Vec::new();
     while let Some(seg_end) = ReminderWrapper::find_leading_balanced_reminder_end(cursor) {
@@ -152,7 +149,7 @@ pub(super) fn split_leading_reminders_from_user_text(raw: &str) -> Option<(Vec<S
     Some((reminders, rest.to_owned()))
 }
 
-pub(super) fn directive_cache_control(dir: &SystemDirective) -> Option<CacheControlMark> {
+fn directive_cache_control(dir: &SystemDirective) -> Option<CacheControlMark> {
     dir.cache_control.clone().or_else(|| {
         dir.turn_controls
             .as_ref()
@@ -160,7 +157,7 @@ pub(super) fn directive_cache_control(dir: &SystemDirective) -> Option<CacheCont
     })
 }
 
-pub(super) fn staged_has_preceding_content(staged: &[StagedMessage]) -> bool {
+fn staged_has_preceding_content(staged: &[StagedMessage]) -> bool {
     staged.iter().any(|entry| match entry {
         StagedMessage::Conversation {
             blocks,
@@ -181,10 +178,7 @@ pub(super) fn staged_has_preceding_content(staged: &[StagedMessage]) -> bool {
     })
 }
 
-pub(super) fn push_staged_after_item_entries(
-    staged: &mut Vec<StagedMessage>,
-    entries: Vec<StagedMessage>,
-) {
+fn push_staged_after_item_entries(staged: &mut Vec<StagedMessage>, entries: Vec<StagedMessage>) {
     for entry in entries {
         if matches!(entry, StagedMessage::CarryBreakpoint(_))
             && !staged_has_preceding_content(staged)
@@ -195,7 +189,7 @@ pub(super) fn push_staged_after_item_entries(
     }
 }
 
-pub(super) fn stripped_directive_as_pure_control(dir: &SystemDirective) -> Option<SystemDirective> {
+fn stripped_directive_as_pure_control(dir: &SystemDirective) -> Option<SystemDirective> {
     let tc = dir.turn_controls.as_ref()?;
     let out_cfg = tc.output_config.as_ref().filter(|v| !v.is_null())?.clone();
     Some(SystemDirective {
@@ -215,7 +209,7 @@ pub(super) fn stripped_directive_as_pure_control(dir: &SystemDirective) -> Optio
 
 // Surviving custom directives and embedded reminders must not reintroduce caller
 // locale settings. Keep ordinary text (e.g. "Language: Rust") outside the section.
-pub(super) fn is_region_field(field: &str) -> bool {
+fn is_region_field(field: &str) -> bool {
     field.split_once([':', '=']).is_some_and(|(label, _)| {
         ["timezone", "time zone", "tz", "locale", "language"]
             .iter()
@@ -223,7 +217,7 @@ pub(super) fn is_region_field(field: &str) -> bool {
     })
 }
 
-pub(super) fn without_caller_region(text: &str) -> Option<String> {
+fn without_caller_region(text: &str) -> Option<String> {
     if !text.contains("# Environment") && !text.contains("<env>") {
         return None;
     }
@@ -1165,7 +1159,7 @@ pub(super) fn assemble_cc_messages(
     (out_messages, used_synthetic_continue_for_fp3)
 }
 
-pub(super) fn can_precede_non_directive_system(out_messages: &[Value]) -> bool {
+fn can_precede_non_directive_system(out_messages: &[Value]) -> bool {
     let Some(anchor) = out_messages
         .iter()
         .rev()
@@ -1186,7 +1180,7 @@ pub(super) fn can_precede_non_directive_system(out_messages: &[Value]) -> bool {
     }
 }
 
-pub(super) fn find_next_non_pure_role(rest: &[StagedMessage]) -> Option<FlatRole> {
+fn find_next_non_pure_role(rest: &[StagedMessage]) -> Option<FlatRole> {
     for item in rest {
         match item {
             StagedMessage::Conversation {
@@ -1217,7 +1211,7 @@ pub(super) fn find_next_non_pure_role(rest: &[StagedMessage]) -> Option<FlatRole
     None
 }
 
-pub(super) fn push_or_merge_non_directive_system(out_messages: &mut Vec<Value>, sys_msg: Value) {
+fn push_or_merge_non_directive_system(out_messages: &mut Vec<Value>, sys_msg: Value) {
     let mut trailing_pure = Vec::new();
     while out_messages.last().is_some_and(is_pure_control_wire_msg) {
         trailing_pure.push(out_messages.pop().unwrap());
@@ -1248,10 +1242,7 @@ pub(super) fn push_or_merge_non_directive_system(out_messages: &mut Vec<Value>, 
     }
 }
 
-pub(super) fn fold_reminder_into_nearest_user(
-    out_messages: &mut Vec<Value>,
-    reminder_block: Value,
-) {
+fn fold_reminder_into_nearest_user(out_messages: &mut Vec<Value>, reminder_block: Value) {
     if let Some(u_msg) = out_messages
         .iter_mut()
         .rev()
@@ -1307,7 +1298,7 @@ pub(super) fn make_text_block_no_global_scope(
     Value::Object(obj)
 }
 
-pub(super) fn serialize_flat_item_block(
+fn serialize_flat_item_block(
     item: &gateway_ir::FlatItem,
     default_ttl: CacheTtl,
     rejected_betas: &HashSet<String>,
@@ -1469,7 +1460,7 @@ pub(super) fn serialize_flat_item_block(
     }
 }
 
-pub(super) fn serialize_flat_media_block(media: &FlatMedia) -> Option<Map<String, Value>> {
+fn serialize_flat_media_block(media: &FlatMedia) -> Option<Map<String, Value>> {
     let block_type = match media.kind {
         MediaKind::Image => "image",
         MediaKind::Document => "document",

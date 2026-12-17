@@ -1,8 +1,9 @@
 //! Session UUID isolation, outbound `metadata`, and `crag_prompt_spec` transport envelope builders.
 
+use super::headers::resolve_validated_compaction_trigger;
+use super::protocol::first_real_user_text_from_draft;
 use super::{
     CC_CLI_IDENTITY, CcNativeBuildOptions, CcPromptEnvConfig, CcPromptMode, CcPromptSectionsConfig,
-    first_real_user_text_from_draft, resolve_validated_compaction_trigger,
 };
 use gateway_ir::{AttemptDraft, CacheTtl, SlotContext, TargetChannel, ToolChoice};
 use gateway_proto::uuid_from_seed;
@@ -169,7 +170,7 @@ pub(super) fn build_cc_metadata(
     json!({ "user_id": user_id_json })
 }
 
-pub(super) fn truncate_utf16_prefix(s: &str, max_utf16_units: usize) -> String {
+fn truncate_utf16_prefix(s: &str, max_utf16_units: usize) -> String {
     let mut out = String::with_capacity(max_utf16_units.min(64) * 2);
     let mut utf16_units = 0usize;
     for ch in s.chars() {

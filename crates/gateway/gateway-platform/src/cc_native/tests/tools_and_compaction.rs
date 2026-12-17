@@ -1,19 +1,18 @@
-use super::super::*;
-#[allow(unused_imports)]
-use super::helpers::{count_cache_control, extract_top_level_json_keys};
-#[allow(unused_imports)]
-use crate::UpstreamEventDecoder;
-#[allow(unused_imports)]
-use gateway_ir::{
-    CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE, CacheControlMark, ClientOrigin, DirectiveOrigin,
-    DirectivePos, DirectiveRole, FlatItem, FlatMedia, FlatResultCollector, FlatRole,
-    FlatStopReason, FlatStreamEvent, FlatToolDef, MediaKind, MediaSource, NormalizedFlatRequest,
-    OfficialCcOriginTier, OfficialHarnessKind, ReminderWrapper, RoutingFacts, SystemDirective,
-    ThinkingMode, ToolChoice, TurnControls, VendorSignature, WireProtocol,
+use super::super::headers::{
+    BETA_ADVISOR_TOOL, BETA_COMPACT_20260112, BETA_CONTEXT_MGMT, BETA_DANGEROUS_TOOL_USE,
+    BETA_EXTENDED_CACHE_TTL, BETA_FALLBACK_CREDIT, BETA_SERVER_SIDE_FALLBACK, BETA_TASK_BUDGETS,
 };
-#[allow(unused_imports)]
-use http::{HeaderMap, HeaderValue};
-#[allow(unused_imports)]
+use super::super::{CcNativeBuildOptions, CcNativeBuilder, ClaudeUpstreamEventDecoder};
+use crate::{PlatformBuilder, UpstreamEventDecoder};
+use compact_str::CompactString;
+use gateway_ir::{
+    AttemptDraft, CacheTtl, ClientOrigin, FlatBlock, FlatItem, FlatMedia, FlatResultCollector,
+    FlatRole, FlatStopReason, FlatStreamEvent, FlatToolDef, MediaKind, MediaSource,
+    NormalizedFlatRequest, OfficialCcOriginTier, RoutingFacts, SealedBlob, SlotContext,
+    TargetChannel, ThinkingMode, VendorProto, WireProtocol,
+};
+use http::HeaderMap;
+use serde_json::{Value, json};
 use std::sync::Arc;
 
 pub(super) fn compaction_subagent_and_advisor_end_to_end_cc_native() {

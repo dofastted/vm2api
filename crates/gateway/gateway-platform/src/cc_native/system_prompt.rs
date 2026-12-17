@@ -1,6 +1,7 @@
 //! Official CC `2.1.337` fixed system prompt templates, model catalog, and guidance rendering.
 
-use super::{CC_NATIVE_VERSION, make_text_block_no_global_scope};
+use super::CC_NATIVE_VERSION;
+use super::messages::make_text_block_no_global_scope;
 use gateway_ir::{AttemptDraft, CacheTtl, DirectiveOrigin, DirectivePos, ReminderWrapper};
 use gateway_proto::wire::anthropic::strip_official_boilerplate_from_reminder_text;
 use serde_json::{Map, Value, json};
@@ -41,7 +42,7 @@ pub(super) const CONTINUE_FALLBACK_TEXT: &str = "Continue.";
 // Fixed `system[0..3]` & `# Environment` Templates (`2.1.337`)
 // ============================================================================
 
-pub(super) fn format_cc_billing_header(fp3: &str, entrypoint: &str, is_subagent: bool) -> String {
+fn format_cc_billing_header(fp3: &str, entrypoint: &str, is_subagent: bool) -> String {
     if is_subagent {
         format!(
             "x-anthropic-billing-header: cc_version={CC_NATIVE_VERSION}.{fp3}; cc_entrypoint={entrypoint}; cch=00000; cc_is_subagent=true;"
@@ -271,7 +272,7 @@ pub fn build_cc_2_1_337_system_3_guidance(model_lower: &str, slot_cwd: &str) -> 
     render_cc_session_guidance(model_lower, Some(slot_cwd))
 }
 
-pub(super) fn cc_memory_directory(slot_cwd: &str) -> String {
+fn cc_memory_directory(slot_cwd: &str) -> String {
     let mut slug = String::new();
     for ch in slot_cwd.trim_end_matches(['/', '\\']).chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' {
@@ -288,7 +289,7 @@ pub(super) fn cc_memory_directory(slot_cwd: &str) -> String {
     format!("/home/user/.claude/projects/{slug}/memory/")
 }
 
-pub(super) fn render_cc_session_guidance(model_lower: &str, slot_cwd: Option<&str>) -> String {
+fn render_cc_session_guidance(model_lower: &str, slot_cwd: Option<&str>) -> String {
     let canon = canonical_cc_prompt_model(model_lower).replace('.', "-");
 
     let mut out = String::with_capacity(9984);

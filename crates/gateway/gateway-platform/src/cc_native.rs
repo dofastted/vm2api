@@ -44,11 +44,10 @@ pub use persona_audit::{
     CcPersonaMaskAudit, PERSONA_HIDE_TOKEN_CHAR_DIVISOR, ZERO_CLI_BILLING_INPUT_TOKENS,
     build_cc_persona_mask_audit, estimate_cc_count_tokens_net_overhead,
 };
-#[allow(unused_imports)]
-pub(crate) use protocol::ensure_additional_properties_false;
 pub(crate) use protocol::{
     append_sanitized_anthropic_server_tool, convert_response_format_to_anthropic,
-    has_assistant_without_signed_thinking_in_open_loop, supports_adaptive_thinking_model,
+    ensure_additional_properties_false, has_assistant_without_signed_thinking_in_open_loop,
+    supports_adaptive_thinking_model,
 };
 #[cfg(test)]
 pub(crate) use system_prompt::official_cc_model_line;
@@ -58,18 +57,32 @@ pub use system_prompt::{
     build_cc_2_1_337_system_3_guidance,
 };
 
-#[allow(unused_imports)]
-use cache::*;
-#[allow(unused_imports)]
-use headers::*;
-#[allow(unused_imports)]
-use messages::*;
-#[allow(unused_imports)]
-use protocol::*;
-#[allow(unused_imports)]
-use session_envelope::*;
-#[allow(unused_imports)]
-use system_prompt::*;
+use cache::{apply_cc_2_1_337_rolling_cache_and_repair, extract_sanitized_top_level_cache_control};
+use headers::{
+    BETA_ADVANCED_TOOL_USE, BETA_CACHE_DIAGNOSIS, BETA_CACHING_SCOPE, BETA_COMPACT_20260112,
+    BETA_COMPACT_20260904, BETA_CONTEXT_MGMT, BETA_DANGEROUS_TOOL_USE, BETA_EFFORT,
+    BETA_EXTENDED_CACHE_TTL, BETA_FALLBACK_CREDIT, BETA_INLINE_TOOLS, BETA_INTERLEAVED_THINKING,
+    BETA_MID_CONV_CLEAR_AT, BETA_MID_CONV_TOOLS, BETA_PER_TURN_CONTROL, BETA_SERVER_SIDE_FALLBACK,
+    BETA_SERVER_SIDE_FALLBACK_DEFAULT, BETA_TASK_BUDGETS, BETA_THINKING_BINDING,
+    BETA_THINKING_DISPLAY_UPDATES, BETA_TOOL_PROVENANCE, build_cc_2_1_337_wire_headers_full,
+    collect_cc_tool_telemetry, count_human_prompt_turns, detect_cc_builtin_task_kind,
+    detect_required_compact_beta, draft_uses_advisor, has_non_empty_safeguards,
+    inbound_has_anthropic_beta, resolve_cc_subagent_telemetry, wire_headers_to_headermap,
+};
+use messages::{
+    assemble_cc_messages, caller_environment_reminder, ends_with_non_directive_assistant,
+    strip_caller_region,
+};
+use protocol::{
+    build_cc_thinking_value, build_cc_tools_array, build_top_level_output_config,
+    first_real_user_text_from_draft, model_rejects_per_turn_control, normalize_effort,
+    resolve_cc_max_tokens, strip_1m_model_suffix, supports_effort_by_default,
+};
+use session_envelope::{build_cc_metadata, build_cc_transport_envelope, resolve_cc_session_uuid};
+use system_prompt::{
+    CONTINUE_FALLBACK_TEXT, build_cc_2_1_337_fixed_system_blocks_with_options,
+    build_cc_2_1_337_minimal_official_blocks, build_custom_or_zero_system_blocks,
+};
 
 use crate::{BuildError, OutboundRequest, PlatformBuilder};
 use compact_str::CompactString;
