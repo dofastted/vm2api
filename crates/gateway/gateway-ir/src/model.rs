@@ -1078,6 +1078,11 @@ pub struct PlatformPassthrough {
     /// incremental additions during `previous_response_id` expansion.
     #[serde(default, skip_serializing_if = "is_false")]
     pub responses_explicit_tools: bool,
+    /// True when `PreviousResponseStore::expand_into_request` locally materialized a
+    /// `previous_response_id` turn into flat IR, so downstream native Responses builders must
+    /// emit the expanded IR rather than passing the unexpanded raw inbound JSON through.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub responses_prev_expanded: bool,
     pub extra_fields: BTreeMap<String, Value>,
 }
 

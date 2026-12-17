@@ -1325,28 +1325,19 @@ impl CodexDirectWsHttpTransport {
         };
 
         tokio::spawn(async move {
-            let mut clean_terminal = false;
+            let cancelled = async {
+                match &cancel {
+                    Some(tok) => tok.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::pin!(cancelled);
             loop {
-                let next_msg = if let Some(ref tok) = cancel {
-                    tokio::select! {
-                        biased;
-                        () = tok.cancelled() => {
-                            metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
-                            let _ = timeout(
-                                Duration::from_millis(300),
-                                socket.client.send_text(r#"{"type":"response.cancel"}"#),
-                            ).await;
-                            socket.client.send_close().await;
-                            let _ = tx.send(Err(UpstreamStreamError::new(
-                                UpstreamTransportKind::StreamReset,
-                                "codex ws cancelled by downstream",
-                            ))).await;
-                            return;
-                        }
-                        res = timeout(idle_timeout, socket.client.read_message()) => res,
-                    }
-                } else {
-                    timeout(idle_timeout, socket.client.read_message()).await
+                let next_msg = tokio::select! {
+                    biased;
+                    () = &mut cancelled => break,
+                    res = timeout(idle_timeout, socket.client.read_message()) => res,
+                    () = tx.closed() => break,
                 };
 
                 let msg = match next_msg {
@@ -1399,24 +1390,21 @@ impl CodexDirectWsHttpTransport {
                             Some(t) => format!("event: {t}\ndata: {trimmed}\n\n"),
                             None => format!("data: {trimmed}\n\n"),
                         };
-                        if tx.send(Ok(Bytes::from(sse_frame))).await.is_err() {
-                            // Downstream receiver dropped: cancel upstream and discard socket.
-                            metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
-                            let _ = timeout(
-                                Duration::from_millis(300),
-                                socket.client.send_text(r#"{"type":"response.cancel"}"#),
-                            )
-                            .await;
-                            socket.client.send_close().await;
-                            return;
-                        }
+                        let sent = tx.send(Ok(Bytes::from(sse_frame))).await;
                         if is_terminal {
-                            clean_terminal = matches!(
+                            if matches!(
                                 ev_type.as_deref(),
                                 Some(
                                     "response.completed" | "response.done" | "response.incomplete"
                                 )
-                            );
+                            ) {
+                                pool.park_idle(pool_key_owned, socket).await;
+                            } else {
+                                socket.client.send_close().await;
+                            }
+                            return;
+                        }
+                        if sent.is_err() {
                             break;
                         }
                     }
@@ -1426,23 +1414,30 @@ impl CodexDirectWsHttpTransport {
                             if !trimmed.is_empty() {
                                 let sse = format!("data: {trimmed}\n\n");
                                 if tx.send(Ok(Bytes::from(sse))).await.is_err() {
-                                    socket.client.send_close().await;
-                                    return;
+                                    break;
                                 }
                             }
                         }
                     }
                     WsMessage::Close => {
-                        break;
+                        socket.client.send_close().await;
+                        return;
                     }
                 }
             }
 
-            if clean_terminal {
-                pool.park_idle(pool_key_owned, socket).await;
-            } else {
-                socket.client.send_close().await;
-            }
+            // The unified stream drops its receiver even when dispatch had no token.
+            metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
+            let _ = timeout(
+                Duration::from_millis(300),
+                socket.client.send_text(r#"{"type":"response.cancel"}"#),
+            )
+            .await;
+            socket.client.send_close().await;
+            let _ = tx.try_send(Err(UpstreamStreamError::new(
+                UpstreamTransportKind::StreamReset,
+                "codex ws cancelled by downstream",
+            )));
         });
 
         Ok(CodexUpstreamResponse {
@@ -1722,17 +1717,19 @@ fn build_ws_response_create_frame(envelope: &CodexKernelEnvelope) -> Result<Stri
         "type".to_owned(),
         Value::String("response.create".to_owned()),
     );
-    if let Some(prev) = envelope
-        .session
-        .previous_response_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        frame.insert(
-            "previous_response_id".to_owned(),
-            Value::String(prev.to_owned()),
-        );
+    if !obj.contains_key("previous_response_id") {
+        if let Some(prev) = envelope
+            .session
+            .previous_response_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            frame.insert(
+                "previous_response_id".to_owned(),
+                Value::String(prev.to_owned()),
+            );
+        }
     }
     for (k, v) in std::mem::take(obj) {
         if k == "stream" {
@@ -1741,6 +1738,54 @@ fn build_ws_response_create_frame(envelope: &CodexKernelEnvelope) -> Result<Stri
         }
         frame.insert(k, v);
     }
+
+    // Project HTTP-only Codex turn/lite headers into `client_metadata` on WS frames
+    // (`codex-proxy-rs::project_websocket_request` & `kin-codex-kernel::project_websocket_client_metadata`).
+    if envelope.options.as_ref().and_then(|o| o.client_features) != Some(false) {
+        let header_non_empty = |name: &str| -> Option<&str> {
+            envelope
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.trim())
+                .filter(|v| !v.is_empty())
+        };
+        let lite_hdr = header_non_empty("x-openai-internal-codex-responses-lite");
+        let turn_state_hdr = header_non_empty("x-codex-turn-state");
+        let has_cm = frame.get("client_metadata").is_some_and(Value::is_object);
+        if has_cm || lite_hdr.is_some() || turn_state_hdr.is_some() {
+            if !has_cm {
+                frame.insert("client_metadata".to_owned(), Value::Object(Map::new()));
+            }
+            if let Some(Value::Object(cm)) = frame.get_mut("client_metadata") {
+                if let Some(lite) = lite_hdr {
+                    cm.insert(
+                        "ws_request_header_x_openai_internal_codex_responses_lite".to_owned(),
+                        Value::String(lite.to_owned()),
+                    );
+                }
+                if let Some(ts) = turn_state_hdr {
+                    cm.insert(
+                        "x-codex-turn-state".to_owned(),
+                        Value::String(ts.to_owned()),
+                    );
+                } else {
+                    cm.remove("x-codex-turn-state");
+                }
+                if !cm.contains_key("x-codex-ws-stream-request-start-ms") {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis())
+                        .unwrap_or(0);
+                    cm.insert(
+                        "x-codex-ws-stream-request-start-ms".to_owned(),
+                        Value::String(now_ms.to_string()),
+                    );
+                }
+            }
+        }
+    }
+
     serde_json::to_string(&Value::Object(frame))
         .map_err(|e| WsClientError::Protocol(format!("encode ws frame: {e}")))
 }
@@ -1833,6 +1878,7 @@ mod tests {
                 client_metadata: None,
                 store: false,
                 stream: true,
+                raw_passthrough: None,
             },
             headers: BTreeMap::from([("session-id".to_owned(), sess.to_owned())]),
             stream: true,
@@ -2057,6 +2103,7 @@ mod tests {
         let ws_handshakes_srv = Arc::clone(&ws_handshakes);
         let cancelled_seen = Arc::new(AtomicU64::new(0));
         let cancelled_seen_srv = Arc::clone(&cancelled_seen);
+        let (closed_tx, mut closed_rx) = mpsc::channel(2);
 
         let srv = tokio::spawn(async move {
             loop {
@@ -2065,6 +2112,7 @@ mod tests {
                 };
                 let ws_hs = Arc::clone(&ws_handshakes_srv);
                 let cancel_cnt = Arc::clone(&cancelled_seen_srv);
+                let closed_tx = closed_tx.clone();
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 8192];
                     let Ok(n) = sock.read(&mut buf).await else {
@@ -2115,6 +2163,8 @@ mod tests {
                             let txt = String::from_utf8_lossy(&payload);
                             if txt.contains("response.cancel") {
                                 cancel_cnt.fetch_add(1, Ordering::Relaxed);
+                                let close = read_server_ws_frame(&mut sock).await;
+                                let _ = closed_tx.send(close.map(|(op, _)| op)).await;
                                 break;
                             }
                             if txt.contains("trigger-post-send-drop") {
@@ -2229,6 +2279,7 @@ mod tests {
             "post-send drop must NEVER trigger HTTP fallback"
         );
 
+        assert_eq!(transport.stats_snapshot().cancelled_total, 0);
         // 4. CancelToken cancels in-flight WS stream and transmits response.cancel upstream!
         let mut env_cancel = sample_envelope("sess-cancel");
         env_cancel.body.instructions = Some("trigger-cancel-midstream".to_owned());
@@ -2249,10 +2300,81 @@ mod tests {
         assert!(String::from_utf8_lossy(&first).contains("partial"));
         cancel.cancel();
         while r_cancel.body.next_chunk().await.is_some() {}
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        assert!(transport.stats_snapshot().cancelled_total >= 1);
-        assert!(cancelled_seen.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            timeout(Duration::from_secs(1), closed_rx.recv())
+                .await
+                .unwrap(),
+            Some(Some(OP_CLOSE))
+        );
+        assert_eq!(transport.stats_snapshot().cancelled_total, 1);
+        assert_eq!(cancelled_seen.load(Ordering::Relaxed), 1);
+
+        // Dispatch without a token, then drop the receiver while the server is silent.
+        let mut stream = transport
+            .dispatch_responses_envelope(
+                &base,
+                None,
+                Some("acct-drop-rx"),
+                &env_cancel,
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+                None,
+            )
+            .await
+            .unwrap();
+        let first = stream.body.next_chunk().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&first).contains("partial"));
+        drop(stream);
+        assert_eq!(
+            timeout(Duration::from_secs(1), closed_rx.recv())
+                .await
+                .unwrap(),
+            Some(Some(OP_CLOSE))
+        );
+        assert_eq!(transport.stats_snapshot().cancelled_total, 2);
+        assert_eq!(cancelled_seen.load(Ordering::Relaxed), 2);
 
         srv.abort();
+    }
+
+    #[test]
+    fn ws_response_create_frame_projects_lite_turn_state_and_start_ms_into_client_metadata() {
+        let mut env = sample_envelope("sess-ws-proj");
+        env.headers.insert(
+            "x-openai-internal-codex-responses-lite".to_owned(),
+            "true".to_owned(),
+        );
+        env.headers
+            .insert("x-codex-turn-state".to_owned(), "ts-live".to_owned());
+        env.body.client_metadata = Some(serde_json::json!({
+            "x-codex-installation-id": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+            "x-codex-turn-state": "ts-stale"
+        }));
+
+        let frame_str = build_ws_response_create_frame(&env).unwrap();
+        let frame: Value = serde_json::from_str(&frame_str).unwrap();
+        assert_eq!(frame["type"], "response.create");
+        assert!(frame.get("stream").is_none());
+        let cm = frame["client_metadata"].as_object().unwrap();
+        assert_eq!(
+            cm["ws_request_header_x_openai_internal_codex_responses_lite"],
+            "true"
+        );
+        assert_eq!(cm["x-codex-turn-state"], "ts-live");
+        assert!(
+            cm["x-codex-ws-stream-request-start-ms"]
+                .as_str()
+                .is_some_and(|s| s.parse::<u128>().is_ok())
+        );
+
+        // Removing x-codex-turn-state from headers strips stale turn-state from client_metadata.
+        env.headers.remove("x-codex-turn-state");
+        let frame2: Value =
+            serde_json::from_str(&build_ws_response_create_frame(&env).unwrap()).unwrap();
+        assert!(
+            frame2["client_metadata"]
+                .get("x-codex-turn-state")
+                .is_none()
+        );
     }
 }

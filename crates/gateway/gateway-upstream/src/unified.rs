@@ -80,8 +80,7 @@ use gateway_platform::cc_native::{
 };
 use gateway_platform::codex_oauth::{
     CodexKernelEnvelopeConfig, CodexKernelOptions, CodexOAuthBuilder,
-    ResponsesUpstreamEventDecoder, default_codex_client_environment,
-    default_codex_telemetry_runtime, ensure_uuid_v4_installation_id,
+    ResponsesUpstreamEventDecoder, ensure_uuid_v4_installation_id,
 };
 use gateway_platform::gemini_native::{
     GeminiNativeBuilder, GeminiObservedToolCall, GeminiProviderResultMeta,
@@ -779,9 +778,51 @@ impl PreviousResponseStore {
         let Some(mut prev_turn) = prev_turn else {
             return false;
         };
-        if req.directives.is_empty() && !prev_turn.directives.is_empty() {
-            req.directives = prev_turn.directives;
+        // Only the current input uses indices relative to the new turn. Move its
+        // leading messages behind history before after_parse classifies them.
+        let offset = prev_turn.items.len();
+        let instructions = req
+            .passthrough
+            .extra_fields
+            .get("responses_has_instructions");
+        let prefix = if instructions == Some(&Value::Bool(true)) {
+            req.directives
+                .iter()
+                .take_while(|d| is_leading_system(d))
+                .count()
+        } else {
+            0
+        };
+        for dir in &mut req.directives[prefix..] {
+            match &mut dir.position {
+                DirectivePos::AfterItem(idx) => *idx += offset,
+                DirectivePos::Leading if offset > 0 => {
+                    dir.position = DirectivePos::AfterItem(offset - 1)
+                }
+                DirectivePos::Leading => {}
+            }
         }
+        // Only generate=false warmups retain a pending system prompt. An explicit
+        // empty string overrides it just like a replacement prompt.
+        let inherited_top_level =
+            prev_turn.directives.iter().any(is_leading_system) && instructions.is_none();
+        if prev_turn.directives.iter().any(is_leading_system) {
+            if instructions.is_some() {
+                prev_turn.directives.retain(|d| !is_leading_system(d));
+            } else {
+                req.passthrough
+                    .extra_fields
+                    .insert("responses_has_instructions".into(), Value::Bool(true));
+            }
+        }
+        if offset == 0 && inherited_top_level {
+            for dir in &mut req.directives[prefix..] {
+                if is_leading_system(dir) {
+                    dir.role_hint = DirectiveRole::Developer;
+                }
+            }
+        }
+        req.directives.splice(prefix..prefix, prev_turn.directives);
         if !req.passthrough.responses_explicit_tools && !prev_turn.tools.is_empty() {
             let mut merged = prev_turn.tools;
             for tool in std::mem::take(&mut req.tools) {
@@ -814,6 +855,7 @@ impl PreviousResponseStore {
         // Clear `previous_response_id` once materialized into full flat items so cross-protocol
         // targets (Anthropic / Gemini / Chat) receive the complete conversation without error.
         req.passthrough.previous_response_id = None;
+        req.passthrough.responses_prev_expanded = true;
         req.after_parse();
         true
     }
@@ -827,6 +869,31 @@ impl PreviousResponseStore {
         req.after_parse();
         false
     }
+}
+
+fn is_leading_system(dir: &SystemDirective) -> bool {
+    dir.position == DirectivePos::Leading && dir.role_hint == DirectiveRole::System
+}
+
+// Completed turns carry input messages only. As in the Responses parser, mark
+// input system messages as developer when sharing a prefix with instructions.
+fn response_history_directives(req: &NormalizedFlatRequest) -> Vec<SystemDirective> {
+    let has_top = req
+        .passthrough
+        .extra_fields
+        .get("responses_has_instructions")
+        == Some(&Value::Bool(true));
+    req.directives
+        .iter()
+        .filter(|d| !(has_top && is_leading_system(d)))
+        .cloned()
+        .map(|mut d| {
+            if is_leading_system(&d) {
+                d.role_hint = DirectiveRole::Developer;
+            }
+            d
+        })
+        .collect()
 }
 
 fn collect_response_custom_call_ids(
@@ -11658,7 +11725,7 @@ impl FailoverRunner {
                                 );
                                 self.previous_responses().record_turn(
                                     collected.message_id.clone(),
-                                    shared_flat.directives.clone(),
+                                    response_history_directives(&shared_flat),
                                     full_items,
                                     shared_flat.tools.clone(),
                                     full_custom_ids,
@@ -13413,7 +13480,7 @@ impl FailoverRunner {
                     let stream_session_id_for_cont = session_id.to_string();
                     let record_prev = inbound_proto == WireProtocol::OpenAiResponses
                         && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact;
-                    let base_dirs = shared_flat.directives.clone();
+                    let base_dirs = response_history_directives(&shared_flat);
                     let base_items = shared_flat.items.clone();
                     let base_tools = shared_flat.tools.clone();
                     let base_custom_call_ids = shared_flat.passthrough.custom_tool_call_ids.clone();
@@ -14880,7 +14947,7 @@ impl FailoverRunner {
                     vm_rec.and_then(|v| v.fingerprint_machine_id.as_deref()),
                     codex_slot_seed,
                 );
-                let codex_ws_replay = if slot_ctx.slot_switched {
+                let codex_ws_replay = if slot_ctx.slot_switched || slot_ctx.session_purified {
                     None
                 } else {
                     draft
@@ -14898,9 +14965,18 @@ impl FailoverRunner {
                         })
                 };
                 codex_options.installation_id = Some(codex_install_id);
-                codex_options.client_environment = Some(default_codex_client_environment());
-                codex_options.telemetry_runtime = Some(default_codex_telemetry_runtime());
+                // Leave `client_environment` and `telemetry_runtime` unset here so
+                // `codex_uds.rs::inject_codex_identity_options` fills per-slot
+                // `computer-profile.json` instead of stomping it with a hardcoded Debian default.
                 codex_options.ws_replay = codex_ws_replay;
+                let raw_codex_inbound_body = if draft.facts().inbound_proto
+                    == WireProtocol::OpenAiResponses
+                    && !draft.passthrough().responses_prev_expanded
+                {
+                    inbound_val.cloned()
+                } else {
+                    None
+                };
                 let builder = CodexOAuthBuilder::new()
                     .with_instructions_kept(instructions_kept)
                     .with_unfit_cache(Arc::clone(self.unfit_cache()))
@@ -14909,6 +14985,7 @@ impl FailoverRunner {
                         session_id: Some(codex_session_id.clone()),
                         request_id: Some(ctx.request_id.to_string()),
                         options: codex_options,
+                        raw_inbound_body: raw_codex_inbound_body,
                         ..CodexKernelEnvelopeConfig::default()
                     });
                 let mut outbound = builder.fill(draft, slot_ctx).map_err(|e| {
@@ -14917,16 +14994,19 @@ impl FailoverRunner {
                 // Align Node `applyCodexRebuildBody` (`handle-codex.mjs:292`): ensure Codex always
                 // sends a slot-isolated `prompt_cache_key` under `rebuild`, after slot failover, or
                 // when upstream relays (e.g. `new-api` Chat->Responses) stripped `prompt_cache_key`.
-                if outbound_session_mode == "rebuild"
+                let force_rebuild_pck = outbound_session_mode == "rebuild"
                     || slot_ctx.slot_switched
-                    || slot_ctx.session_purified
+                    || slot_ctx.session_purified;
+                if force_rebuild_pck
                     || outbound
                         .payload
                         .prompt_cache_key
                         .as_deref()
                         .is_none_or(|s| s.trim().is_empty())
                 {
-                    outbound.payload.prompt_cache_key = Some(codex_session_id);
+                    outbound
+                        .payload
+                        .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
                 }
                 let upstream_model = outbound.payload.model.clone();
                 let envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
@@ -14937,12 +15017,18 @@ impl FailoverRunner {
                         .as_deref()
                         .or(envelope.body.prompt_cache_key.as_deref()),
                 );
-                let reasoning_effort =
-                    resolve_codex_logged_reasoning_effort(envelope.body.reasoning.as_ref(), None);
-                let has_tools = !draft.tools().is_empty() || !envelope.body.tools.is_empty();
+                let reasoning_effort = resolve_codex_logged_reasoning_effort(
+                    envelope.body.effective_reasoning(),
+                    None,
+                );
+                let has_tools = !draft.tools().is_empty() || envelope.body.has_any_tools();
                 let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
                     body: serde_json::to_value(&envelope.body).ok(),
-                    body_source: Some("gateway"),
+                    body_source: Some(if envelope.body.is_raw_passthrough() {
+                        "passthrough"
+                    } else {
+                        "gateway"
+                    }),
                     headers: Some(envelope.headers.clone()),
                     cli_final_headers: None,
                 });
@@ -21911,6 +21997,107 @@ mod tests {
     }
 
     #[test]
+    fn previous_response_store_keeps_input_but_only_warmup_instructions() {
+        let parse = |body: Value| {
+            gateway_proto::convert::parse_inbound(
+                &InboundEndpointKind::OpenAiResponsesHttp,
+                &serde_json::to_vec(&body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap()
+        };
+        let store = PreviousResponseStore::new();
+        let mut first = parse(json!({"model":"gpt-5.4","instructions":"old","input":[
+            {"role":"developer","content":"history"}, {"role":"user","content":"first"}
+        ]}));
+        first.after_parse();
+        store.record("warmup", first.directives.clone(), first.items.clone());
+        let mut warmup = parse(json!({"model":"gpt-5.4","generate":false,"input":[
+            {"role":"system","content":"system input"}, {"role":"user","content":"first"}
+        ]}));
+        warmup.after_parse();
+        store.record("system_input", warmup.directives, warmup.items);
+        let mut cleared = parse(
+            json!({"model":"gpt-5.4","previous_response_id":"system_input","instructions":"","input":"next"}),
+        );
+        assert!(store.expand_and_finalize(&mut cleared));
+        assert_eq!(cleared.directives.len(), 1);
+        assert_eq!(cleared.directives[0].text, "system input");
+        first.items.push(FlatItem::assistant_text(1, "ok"));
+        store.record("done", response_history_directives(&first), first.items);
+        for id in ["done", "warmup"] {
+            for top in [None, Some(""), Some("new")] {
+                let mut raw = json!({"model":"gpt-5.4","previous_response_id":id,"input":[
+                    {"role":"developer","content":"current"}, {"role":"user","content":"next"}
+                ]});
+                if let Some(text) = top {
+                    raw["instructions"] = json!(text);
+                }
+                let mut req = parse(raw);
+                assert!(store.expand_and_finalize(&mut req));
+                let texts: Vec<_> = req.directives.iter().map(|d| d.text.as_str()).collect();
+                let expected = match (id, top) {
+                    ("warmup", None) => vec!["old", "history", "current"],
+                    (_, Some("new")) => vec!["new", "history", "current"],
+                    _ => vec!["history", "current"],
+                };
+                assert_eq!(texts, expected);
+                if id == "done" {
+                    assert_eq!(
+                        req.directives.last().unwrap().position,
+                        DirectivePos::AfterItem(1)
+                    );
+                }
+                assert_eq!(response_history_directives(&req).len(), 2);
+            }
+        }
+
+        // Warmup with no input items (offset == 0) + top-level instructions followed by a turn
+        // with an input system message and omitted instructions keeps top-level instructions
+        // separate from the input system message.
+        let mut empty_warmup =
+            parse(json!({"model":"gpt-5.4","generate":false,"instructions":"old","input":[]}));
+        empty_warmup.after_parse();
+        store.record("warmup_empty", empty_warmup.directives, empty_warmup.items);
+        let mut turn2_sys = parse(
+            json!({"model":"gpt-5.4","previous_response_id":"warmup_empty","input":[
+                {"role":"system","content":"turn2 input sys"},{"role":"user","content":"go"}
+            ]}),
+        );
+        assert!(store.expand_and_finalize(&mut turn2_sys));
+        assert_eq!(turn2_sys.directives.len(), 2);
+        assert_eq!(turn2_sys.directives[0].text, "old");
+        assert_eq!(turn2_sys.directives[0].role_hint, DirectiveRole::System);
+        assert_eq!(turn2_sys.directives[1].text, "turn2 input sys");
+        assert_eq!(turn2_sys.directives[1].role_hint, DirectiveRole::Developer);
+        let hist = response_history_directives(&turn2_sys);
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].text, "turn2 input sys");
+    }
+
+    #[test]
+    fn previous_response_store_offsets_current_directives_before_normalizing() {
+        let store = PreviousResponseStore::new();
+        store.record(
+            "resp_prev",
+            vec![],
+            vec![
+                FlatItem::user_text(0, "first"),
+                FlatItem::assistant_text(1, "ok"),
+            ],
+        );
+        let mut req = gateway_proto::convert::parse_inbound(
+            &InboundEndpointKind::OpenAiResponsesHttp,
+            br#"{"model":"gpt-5.4","previous_response_id":"resp_prev","input":[{"role":"user","content":"next"},{"role":"developer","content":"here"}]}"#,
+            &HeaderMap::new(),
+        ).unwrap();
+        assert_eq!(req.directives[0].position, DirectivePos::AfterItem(0));
+        assert!(store.expand_and_finalize(&mut req));
+        assert_eq!(req.directives[0].position, DirectivePos::AfterItem(2));
+        assert_eq!(req.directives[0].origin, DirectiveOrigin::MidTurnContext);
+    }
+
+    #[test]
     fn previous_response_store_chains_root_session_and_unified_identity_handles_gemini_variants() {
         // 1. PreviousResponseStore root-session collapse: resp_1 -> resp_2 -> resp_3 all map to root.
         let store = PreviousResponseStore::new();
@@ -26040,16 +26227,8 @@ mod tests {
             );
         }
 
-        // 6. Inbound `pwd` -> CRAG UDS `caller_cwd` + `prompt_spec.sections.environment.cwd` matrix:
-        //    - CRAG with `caller_cwd_env_passthrough_v1` (or legacy `caller_cwd`) & `virtual_cwd == None`:
-        //      forwards exact user `pwd` in `envelope.caller_cwd` + `prompt_spec.sections.environment.cwd`,
-        //      omits `virtual_cwd`.
-        //    - No inbound `pwd` (both `virtual_cwd == None` and `Some(...)`):
-        //      omits `caller_cwd`, `virtual_cwd`, `sections.environment.cwd`; NEVER sends `/tmp/workspace`.
-        //    - Virtualized slot (`virtual_cwd == Some("/workspace/slot-1")`) with inbound `pwd`:
-        //      rewrites body to `/workspace/slot-1` and sends `caller_cwd` + `virtual_cwd` = `/workspace/slot-1`.
-        //    - `wrap` / CRAG without `caller_cwd` caps: gates off `caller_cwd` and `sections.environment.cwd`.
-        //    - Internal probe path `/run/kin/work`: rejected fail-closed.
+        // 6. Only the UDS control field is capability-gated. Caller facts travel in the
+        // prompt while sampled environment injection stays disabled on virtual slots too.
         let cc_pwd_body = Bytes::from(
             serde_json::to_vec(&json!({
                 "model": "claude-sonnet-4-6",
@@ -26097,15 +26276,11 @@ mod tests {
             vcwd: Option<&'a str>,
             body: &'a Bytes,
             exp_caller_cwd: Option<&'a str>,
-            exp_virtual_cwd: Option<&'a str>,
         }
 
         let cwd_cases = [
             CwdCase {
-                // Stage 3 auto cross-OS virtualization: macOS `/Users/alice/my-repo` targeting
-                // a Linux KVM slot with `virtual_cwd == None` auto-virtualizes to Linux
-                // `/home/user/work/my-repo` so the Linux slot NEVER sees `/Users/...`!
-                label: "crag-v6-kvm-cross-os-auto-virtualized",
+                label: "crag-v6-kvm-cross-os-caller-pwd",
                 dataplane: "crag",
                 caps: &[
                     "headless_claude_bridge_v1",
@@ -26114,17 +26289,15 @@ mod tests {
                 ],
                 vcwd: None,
                 body: &cc_pwd_body,
-                exp_caller_cwd: Some("/home/user/work/my-repo"),
-                exp_virtual_cwd: Some("/home/user/work/my-repo"),
+                exp_caller_cwd: Some("/Users/alice/my-repo"),
             },
             CwdCase {
-                label: "crag-legacy-cap-cross-os-auto-virtualized",
+                label: "crag-legacy-cap-cross-os-caller-pwd",
                 dataplane: "crag",
                 caps: &["headless_claude_bridge_v1", "prompt_spec_v1", "caller_cwd"],
                 vcwd: None,
                 body: &cc_pwd_body,
-                exp_caller_cwd: Some("/home/user/work/my-repo"),
-                exp_virtual_cwd: Some("/home/user/work/my-repo"),
+                exp_caller_cwd: Some("/Users/alice/my-repo"),
             },
             CwdCase {
                 label: "crag-no-pwd-omits-caller-cwd",
@@ -26137,7 +26310,6 @@ mod tests {
                 vcwd: None,
                 body: &cc_no_pwd_body,
                 exp_caller_cwd: None,
-                exp_virtual_cwd: None,
             },
             CwdCase {
                 label: "crag-virtualized-with-pwd",
@@ -26149,8 +26321,7 @@ mod tests {
                 ],
                 vcwd: Some("/workspace/slot-1"),
                 body: &cc_pwd_body,
-                exp_caller_cwd: Some("/workspace/slot-1"),
-                exp_virtual_cwd: Some("/workspace/slot-1"),
+                exp_caller_cwd: Some("/Users/alice/my-repo"),
             },
             CwdCase {
                 label: "crag-virtualized-without-pwd-no-fabrication",
@@ -26163,7 +26334,6 @@ mod tests {
                 vcwd: Some("/workspace/slot-1"),
                 body: &cc_no_pwd_body,
                 exp_caller_cwd: None,
-                exp_virtual_cwd: None,
             },
             CwdCase {
                 label: "crag-missing-caller-cwd-cap-gated",
@@ -26172,7 +26342,6 @@ mod tests {
                 vcwd: None,
                 body: &cc_pwd_body,
                 exp_caller_cwd: None,
-                exp_virtual_cwd: None,
             },
             CwdCase {
                 label: "crag-rejects-internal-probe-pwd",
@@ -26185,7 +26354,6 @@ mod tests {
                 vcwd: None,
                 body: &cc_probe_pwd_body,
                 exp_caller_cwd: None,
-                exp_virtual_cwd: None,
             },
             CwdCase {
                 label: "wrap-slot-gates-off-caller-cwd",
@@ -26198,7 +26366,6 @@ mod tests {
                 vcwd: None,
                 body: &cc_pwd_body,
                 exp_caller_cwd: None,
-                exp_virtual_cwd: None,
             },
         ];
 
@@ -26209,7 +26376,6 @@ mod tests {
             vcwd,
             body,
             exp_caller_cwd,
-            exp_virtual_cwd,
         } in cwd_cases
         {
             {
@@ -26252,33 +26418,26 @@ mod tests {
                 exp_caller_cwd,
                 "{label}: envelope.caller_cwd mismatch"
             );
-            assert_eq!(
-                env.get("virtual_cwd").and_then(Value::as_str),
-                exp_virtual_cwd,
-                "{label}: envelope.virtual_cwd mismatch"
-            );
-            assert_eq!(
-                env["prompt_spec"]["sections"]["environment"]
-                    .get("cwd")
-                    .and_then(Value::as_str),
-                exp_caller_cwd,
-                "{label}: envelope.prompt_spec.sections.environment.cwd mismatch"
-            );
+            assert!(env.get("virtual_cwd").is_none(), "{label}");
+            let env_spec = &env["prompt_spec"]["sections"]["environment"];
+            assert_eq!(env_spec["enabled"], false, "{label}");
+            assert!(env_spec.get("cwd").is_none());
             if let Some(body_spec) = env["body"].get("crag_prompt_spec") {
-                assert_eq!(
-                    body_spec["sections"]["environment"]
-                        .get("cwd")
-                        .and_then(Value::as_str),
-                    exp_caller_cwd,
-                    "{label}: body.crag_prompt_spec.sections.environment.cwd mismatch"
-                );
+                assert_eq!(&body_spec["sections"]["environment"], env_spec);
             }
-            if label == "crag-virtualized-with-pwd" {
-                let msg0 = serde_json::to_string(&env["body"]["messages"][0]).unwrap();
-                assert!(
-                    msg0.contains("/workspace/slot-1/Cargo.toml"),
-                    "{label}: virtualized request body must rewrite path to /workspace/slot-1"
-                );
+            let messages = env["body"]["messages"].to_string();
+            assert!(!messages.contains("/workspace/slot-1"));
+            assert_eq!(
+                messages.contains("Platform: linux"),
+                body == &cc_probe_pwd_body
+            );
+            assert!(!messages.contains("/run/kin/work"));
+            assert!(!messages.contains("Shell: bash"));
+            if body == &cc_pwd_body {
+                assert!(messages.contains("/Users/alice/my-repo/Cargo.toml"));
+                assert!(messages.contains("Platform: darwin"));
+            } else if body == &cc_no_pwd_body {
+                assert!(!messages.contains("# Environment"));
             }
         }
         uds_handle.abort();
@@ -31336,7 +31495,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stage3_unified_crag_auto_cross_os_cwd_restore_and_delegated_count_tokens() {
+    async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() {
         use http_body_util::BodyExt;
         use hyper::server::conn::http1 as srv_http1;
         use hyper::service::service_fn;
@@ -31421,13 +31580,13 @@ mod tests {
             "event: content_block_start\n",
             "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
             "event: content_block_delta\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked /home/kvmdev/work/win-repo/src/lib.rs\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked C:\\\\Users\\\\bob\\\\win-repo\\\\src\\\\lib.rs\"}}\n\n",
             "event: content_block_stop\n",
             "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
             "event: content_block_start\n",
             "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01s3\",\"name\":\"Read\",\"input\":{}}}\n\n",
             "event: content_block_delta\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/home/kvmdev/work/win-repo/src/lib.rs\\\"}\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"C:\\\\\\\\Users\\\\\\\\bob\\\\\\\\win-repo\\\\\\\\src\\\\\\\\lib.rs\\\"}\"}}\n\n",
             "event: content_block_stop\n",
             "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
             "event: message_delta\n",
@@ -31581,10 +31740,7 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Windows caller targeting Linux KVM slot with `virtual_cwd == None`:
-        //    CRAG UDS receives `/home/kvmdev/work/win-repo` (ZERO `C:\Users` leaks),
-        //    leaked caller headers are stripped, and JSON response + tool call restore
-        //    `C:\Users\bob\win-repo` cleanly!
+        // 1. Windows paths survive the Linux KVM slot and the tool call round trip.
         let mut leak_hdrs = HeaderMap::new();
         leak_hdrs.insert(
             "x-claude-code-auxiliary-type",
@@ -31640,15 +31796,17 @@ mod tests {
             let log = captured_uds.lock().unwrap();
             let env: Value = serde_json::from_slice(&log[0].1).unwrap();
             let raw_env_str = String::from_utf8_lossy(&log[0].1);
-            assert!(
-                !raw_env_str.contains(r"C:\Users\bob"),
-                "Linux slot UDS envelope must NEVER contain Windows C:\\Users path: {raw_env_str}"
-            );
-            assert_eq!(env["caller_cwd"], "/home/kvmdev/work/win-repo");
-            assert_eq!(env["virtual_cwd"], "/home/kvmdev/work/win-repo");
+            assert!(!raw_env_str.contains("/home/kvmdev/work"));
+            assert_eq!(env["caller_cwd"], r"C:\Users\bob\win-repo");
+            assert!(env.get("virtual_cwd").is_none());
             assert_eq!(
-                env["prompt_spec"]["sections"]["environment"]["cwd"],
-                "/home/kvmdev/work/win-repo"
+                env["prompt_spec"]["sections"]["environment"]["enabled"],
+                false
+            );
+            assert!(
+                env["body"]["messages"]
+                    .to_string()
+                    .contains("Platform: win32")
             );
             assert!(env["headers"].get("x-claude-code-auxiliary-type").is_none());
             assert!(env["headers"].get("x-claude-code-agent-id").is_none());
@@ -31810,6 +31968,294 @@ mod tests {
         );
 
         uds_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_unified_codex_astra_responses_lite_passthrough_1to1() {
+        use http_body_util::BodyExt;
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+
+        struct AstraFleetStore {
+            routing: Value,
+            vms: Vec<gateway_store::VmRuntimeRecord>,
+        }
+        impl FleetSnapshotStore for AstraFleetStore {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot {
+                    raw: self.routing.clone(),
+                    ..Default::default()
+                })
+            }
+            fn get_vm(&self, vm_id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms
+                    .iter()
+                    .find(|v| v.vm_id.as_str() == vm_id)
+                    .cloned()
+                    .map(Arc::new)
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                self.vms.iter().cloned().map(Arc::new).collect()
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                Vec::new()
+            }
+            fn read_token_cached(
+                &self,
+                path: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Err(gateway_store::StoreError::NotFound(
+                    path.display().to_string(),
+                ))
+            }
+        }
+        struct StubLicense;
+        impl gateway_risk::CragLicenseVerifier for StubLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        type CapturedOutbound = (Value, BTreeMap<String, String>);
+        let captured: Arc<Mutex<Vec<CapturedOutbound>>> = Arc::new(Mutex::new(Vec::new()));
+        let cap_srv = Arc::clone(&captured);
+        let (mock_url, srv) = spawn_qa_mock_server(move |req| {
+            let cap = Arc::clone(&cap_srv);
+            async move {
+                let mut hdrs = BTreeMap::new();
+                for (k, v) in req.headers() {
+                    if let Ok(s) = v.to_str() {
+                        hdrs.insert(k.as_str().to_owned(), s.to_owned());
+                    }
+                }
+                let body_bytes = req
+                    .into_body()
+                    .collect()
+                    .await
+                    .map(|c| c.to_bytes())
+                    .unwrap_or_default();
+                let body_val: Value = serde_json::from_slice(&body_bytes).unwrap();
+                cap.lock().unwrap().push((body_val, hdrs));
+                let sse = concat!(
+                    "event: response.created\n",
+                    "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_astra_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-6.3-astra\"}}\n\n",
+                    "event: response.completed\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_astra_1\",\"object\":\"response\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n",
+                );
+                http::Response::builder()
+                    .status(200)
+                    .header("content-type", "text/event-stream")
+                    .body(http_body_util::Full::new(Bytes::from(sse)))
+                    .unwrap()
+            }
+        })
+        .await;
+
+        let eng = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        eng.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
+        eng.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-astra"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm-astra"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm-astra"),
+                    provider: Provider::Openai,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 9,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_codex__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("codex_vm:cvm-astra"),
+                        node_type: NodeType::CodexVm,
+                        node_id: CompactString::const_new("cvm-astra"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let slot_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        let down_uuid = "11111111-2222-4333-8444-555555555555";
+        let fleet = Arc::new(AstraFleetStore {
+            routing: json!({
+                "codex": {
+                    "upstream_transport": "http",
+                    "client_features": { "enabled": true }
+                }
+            }),
+            vms: vec![gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("cvm-astra"),
+                node_key: CompactString::const_new("codex_vm:cvm-astra"),
+                dataplane: CompactString::const_new("http_mock"),
+                account_id: Some(CompactString::const_new("acct-astra")),
+                fingerprint_machine_id: Some(CompactString::const_new(slot_uuid)),
+                proxy_url: Some(mock_url),
+                schedulable: true,
+                ..Default::default()
+            }],
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&eng),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet.clone(),
+                Arc::new(StubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-openai-internal-codex-responses-lite",
+            "true".parse().unwrap(),
+        );
+        hdrs.insert("originator", "codex-tui".parse().unwrap());
+        hdrs.insert(
+            http::header::USER_AGENT,
+            "codex-tui/0.177.4 (Debian 12.0.0; x86_64) xterm-256color (codex-tui; 0.177.4)"
+                .parse()
+                .unwrap(),
+        );
+        hdrs.insert(
+            "x-codex-turn-metadata",
+            format!(r#"{{"installation_id":"{down_uuid}","cwd":"/中文路径"}}"#)
+                .parse()
+                .unwrap(),
+        );
+
+        let req_body = serde_json::to_vec(&json!({
+            "model": "gpt-6.3-astra",
+            "stream": true,
+            "store": false,
+            "tools": [],
+            "tool_choice": "auto",
+            "parallel_tool_calls": true,
+            "client_metadata": {
+                "x-codex-installation-id": down_uuid,
+                "x-openai-subagent": "review"
+            },
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "d1"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "d2"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "d3"}]},
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "d4"}]},
+                {"type": "additional_tools", "tools": [{"type": "function", "name": "shell", "parameters": {"type": "object"}}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "u1"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "u2"}]}
+            ]
+        }))
+        .unwrap();
+
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::const_new("req-astra-e2e"),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                method: "POST".to_owned(),
+                path: "/v1/responses".to_owned(),
+                headers: hdrs,
+                raw_body: Bytes::from(req_body),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak-astra"),
+                    status: CompactString::const_new("active"),
+                    ..Default::default()
+                },
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        if let UnifiedExecutionOutcome::Stream(mut s) = out {
+            assert_eq!(s.status, StatusCode::OK);
+            while s.body_rx.recv().await.is_some() {}
+        } else {
+            panic!("expected Stream 200 OK");
+        }
+
+        let caps = captured.lock().unwrap();
+        assert_eq!(caps.len(), 1);
+        let (sent_body, sent_hdrs) = &caps[0];
+        assert!(sent_body.get("instructions").is_none());
+        assert_eq!(sent_body["tools"], json!([]));
+        assert_eq!(sent_body["tool_choice"], json!("auto"));
+        let sent_input = sent_body["input"].as_array().unwrap();
+        assert_eq!(sent_input.len(), 7);
+        assert_eq!(sent_input[0]["role"], "developer");
+        assert_eq!(sent_input[3]["role"], "developer");
+        assert_eq!(sent_input[4]["type"], "additional_tools");
+        assert_eq!(sent_input[5]["role"], "user");
+        assert_eq!(sent_input[6]["role"], "user");
+        assert_eq!(
+            sent_body["client_metadata"]["x-codex-installation-id"],
+            slot_uuid
+        );
+        assert_eq!(sent_body["client_metadata"]["x-openai-subagent"], "review");
+        assert_eq!(
+            sent_hdrs
+                .get("x-openai-internal-codex-responses-lite")
+                .map(String::as_str),
+            Some("true")
+        );
+        assert_eq!(
+            sent_hdrs.get("version").map(String::as_str),
+            Some("0.177.4")
+        );
+        let tm_hdr = sent_hdrs.get("x-codex-turn-metadata").unwrap();
+        assert!(tm_hdr.is_ascii());
+        assert!(tm_hdr.contains(slot_uuid));
+        assert!(!tm_hdr.contains(down_uuid));
+
+        srv.abort();
     }
 
     #[test]

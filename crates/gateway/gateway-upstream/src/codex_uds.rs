@@ -3339,6 +3339,7 @@ mod tests {
                 client_metadata: None,
                 store: false,
                 stream: true,
+                raw_passthrough: None,
             },
             headers: BTreeMap::new(),
             stream: true,

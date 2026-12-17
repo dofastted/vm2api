@@ -160,6 +160,146 @@ pub fn codex_encrypted_content_allowed_on_account(
     }
 }
 
+/// Cross-account auth/identity keys always stripped inside Codex `client_metadata`
+/// (`codex-proxy-rs/transport/request.rs::CROSS_ACCOUNT_IDENTITY_KEYS`).
+static CODEX_CLIENT_METADATA_ALWAYS_STRIP_KEYS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| {
+        HashSet::from([
+            "authorization",
+            "x-api-key",
+            "x-openai-actor-authorization",
+            "cookie",
+            "cookie2",
+            "chatgpt-account-id",
+            "chatgpt_account_id",
+            "chatgpt-project-id",
+            "chatgpt_project_id",
+            "openai-organization",
+            "openai_organization",
+            "openai-project",
+            "openai_project",
+            "account_id",
+            "accountid",
+            "organization_id",
+            "organizationid",
+            "project_id",
+            "projectid",
+            "user_id",
+            "userid",
+            "x-oai-is",
+            "x-oai-is-update",
+            "x-oai-attestation",
+            "x-openai-internal-codex-residency",
+            "x-openai-account-routing-override",
+            "x-codex-routing-hint",
+        ])
+    });
+
+/// Account-bound session/turn/WS-header keys stripped inside `client_metadata` on slot switch
+/// or session purification (`codex-proxy-rs/transport/request.rs`).
+static CODEX_CLIENT_METADATA_SWITCH_STRIP_KEYS: LazyLock<HashSet<&'static str>> =
+    LazyLock::new(|| {
+        HashSet::from([
+            "x-codex-turn-state",
+            "turn_state",
+            "turnstate",
+            "x-codex-turn-metadata",
+            "turn_metadata",
+            "turnmetadata",
+            "x-codex-window-id",
+            "window_id",
+            "windowid",
+            "x-codex-parent-thread-id",
+            "parent_thread_id",
+            "parentthreadid",
+            "parent_response_id",
+            "parentresponseid",
+            "previous_response_id",
+            "previousresponseid",
+            "x-client-request-id",
+            "client_request_id",
+            "clientrequestid",
+            "x-codex-turn-id",
+            "turn_id",
+            "turnid",
+            "session_id",
+            "session-id",
+            "thread_id",
+            "thread-id",
+            "conversation_id",
+            "traceparent",
+            "tracestate",
+            "x-codex-ws-stream-request-start-ms",
+        ])
+    });
+
+fn is_codex_client_metadata_key_stripped(key: &str, switched_or_purified: bool) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    let ws_header_canonical = lower
+        .strip_prefix("ws_request_header_")
+        .map(|rest| rest.replace('_', "-"));
+    let canonical = ws_header_canonical.as_deref().unwrap_or(lower.as_str());
+    if CODEX_CLIENT_METADATA_ALWAYS_STRIP_KEYS.contains(lower.as_str())
+        || CODEX_CLIENT_METADATA_ALWAYS_STRIP_KEYS.contains(canonical)
+        || (ws_header_canonical.is_some()
+            && matches!(
+                canonical,
+                "x-codex-installation-id" | "originator" | "user-agent" | "version"
+            ))
+    {
+        return true;
+    }
+    switched_or_purified
+        && (CODEX_CLIENT_METADATA_SWITCH_STRIP_KEYS.contains(lower.as_str())
+            || CODEX_CLIENT_METADATA_SWITCH_STRIP_KEYS.contains(canonical))
+}
+
+/// Returns `true` if `val` is a `client_metadata` JSON object containing any key that must be
+/// stripped for the current slot state.
+pub fn codex_client_metadata_needs_scrub(val: &Value, switched_or_purified: bool) -> bool {
+    val.as_object().is_some_and(|map| {
+        map.keys()
+            .any(|k| is_codex_client_metadata_key_stripped(k, switched_or_purified))
+    })
+}
+
+/// Sanitizes a Codex `client_metadata` JSON object in-place:
+/// - Always removes cross-account auth/identity keys (and `ws_request_header_*` auth variants).
+/// - On `switched_or_purified`, additionally strips account-bound turn/session/trace/header keys.
+///
+/// Returns `true` if any key was removed.
+pub fn sanitize_codex_client_metadata_map(
+    map: &mut Map<String, Value>,
+    switched_or_purified: bool,
+) -> bool {
+    let before = map.len();
+    map.retain(|k, _| !is_codex_client_metadata_key_stripped(k, switched_or_purified));
+    map.len() != before
+}
+
+/// Serializes `value` as strict ASCII-safe compact JSON, escaping every non-ASCII character as
+/// `\uXXXX` (with UTF-16 surrogate pairs for non-BMP codepoints), matching official Codex CLI's
+/// `to_ascii_json_string` for `x-codex-turn-metadata` HTTP headers.
+pub fn serialize_ascii_json_string(value: &Value) -> Option<String> {
+    let raw = serde_json::to_string(value).ok()?;
+    if raw.is_ascii() {
+        return Some(raw);
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    Some(out)
+}
+
 fn unix_timestamp_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1033,10 +1173,12 @@ fn parse_responses_full(
     // 1. Top-level `instructions`
     if let Some(inst) = obj.get("instructions").and_then(Value::as_str) {
         preview.push_system(inst);
+        // Preserve explicit clearing across a previous_response_id warmup.
+        req.passthrough.extra_fields.insert(
+            "responses_has_instructions".to_owned(),
+            Value::Bool(!inst.trim().is_empty()),
+        );
         if !inst.is_empty() {
-            req.passthrough
-                .extra_fields
-                .insert("responses_has_instructions".to_owned(), Value::Bool(true));
             push_classified_directive(
                 inst,
                 DirectiveRole::System,
@@ -1067,6 +1209,14 @@ fn parse_responses_full(
         parse_responses_tools(arr, &mut req.tools)?;
     }
     if let Some(tc_val) = obj.get("tool_choice").filter(|v| !v.is_null()) {
+        if tc_val
+            .as_str()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("auto"))
+        {
+            req.passthrough
+                .extra_fields
+                .insert("explicit_tool_choice_auto".to_owned(), Value::Bool(true));
+        }
         req.tool_choice =
             parse_responses_tool_choice(tc_val, &mut req.passthrough.namespaced_tools)?;
     }
@@ -1234,6 +1384,19 @@ fn parse_responses_full(
                         })
                 })
             })
+        })
+        .or_else(|| {
+            obj.get("client_metadata")
+                .and_then(Value::as_object)
+                .and_then(|meta| {
+                    ["session_id", "thread_id"].iter().find_map(|k| {
+                        meta.get(*k)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                })
         });
 
     for (k, v) in obj {
@@ -1321,7 +1484,10 @@ fn parse_responses_input_items(
                         .get("responses_has_instructions")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
-                    let role_hint = if r_lower == "developer" || has_top_level_inst {
+                    // Warmup caches the pending system prompt separately from input history.
+                    let is_warmup =
+                        req.passthrough.extra_fields.get("generate") == Some(&Value::Bool(false));
+                    let role_hint = if r_lower == "developer" || has_top_level_inst || is_warmup {
                         DirectiveRole::Developer
                     } else {
                         DirectiveRole::System

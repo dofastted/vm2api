@@ -856,7 +856,7 @@ impl CcNativeBuilder {
         //   when virtualization is off, or `None` when caller supplied no `pwd`).
         // - Fallback to direct draft extraction when builder is called without sanitizer.
         // - NEVER fabricate `"/tmp/workspace"` for CRAG transport envelopes!
-        let outbound_caller_cwd: Option<String> = if draft.caller_cwd_resolved {
+        let mut outbound_caller_cwd: Option<String> = if draft.caller_cwd_resolved {
             draft
                 .outbound_caller_cwd
                 .as_deref()
@@ -864,20 +864,26 @@ impl CcNativeBuilder {
         } else {
             gateway_ir::extract_caller_cwd_from_draft(draft)
         };
-        // Local-only CWD for `is_count_tokens` / `emit_fixed_opt` `system[]` rendering;
-        // never written into the CRAG transport envelope.
-        let local_render_cwd = outbound_caller_cwd
-            .as_deref()
-            .or_else(|| {
-                ctx.virtual_cwd
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            })
-            .unwrap_or("/workspace");
-
+        let caller_only = ctx.channel == TargetChannel::CcNativeCrag && builtin_task_kind.is_none();
+        let caller_environment = if caller_only {
+            caller_environment_reminder(draft, &mut outbound_caller_cwd)
+        } else {
+            None
+        };
+        let local_render_cwd = (!caller_only).then(|| {
+            outbound_caller_cwd
+                .as_deref()
+                .or_else(|| {
+                    ctx.virtual_cwd
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or("/workspace")
+        });
         let (mut messages, used_synthetic_continue_for_fp3) = assemble_cc_messages(
             draft,
+            caller_environment,
             prompt_mode,
             builtin_task_kind,
             is_shm_channel,
@@ -2374,7 +2380,7 @@ pub fn build_cc_2_1_337_fixed_system_blocks(
     build_cc_2_1_337_fixed_system_blocks_with_options(
         fp3,
         model_lower,
-        slot_cwd,
+        Some(slot_cwd),
         allow_caching_scope,
         ttl,
         "cli",
@@ -2385,7 +2391,7 @@ pub fn build_cc_2_1_337_fixed_system_blocks(
 fn build_cc_2_1_337_fixed_system_blocks_with_options(
     fp3: &str,
     model_lower: &str,
-    slot_cwd: &str,
+    slot_cwd: Option<&str>,
     allow_caching_scope: bool,
     ttl: CacheTtl,
     _entrypoint: &str,
@@ -2405,7 +2411,7 @@ fn build_cc_2_1_337_fixed_system_blocks_with_options(
         "ttl": ttl.as_str(),
     });
 
-    let sys3_text = build_cc_2_1_337_system_3_guidance(model_lower, slot_cwd);
+    let sys3_text = render_cc_session_guidance(model_lower, slot_cwd);
 
     vec![
         json!({
@@ -2526,6 +2532,10 @@ fn current_utc_date_ymd() -> String {
 }
 
 pub fn build_cc_2_1_337_system_3_guidance(model_lower: &str, slot_cwd: &str) -> String {
+    render_cc_session_guidance(model_lower, Some(slot_cwd))
+}
+
+fn cc_memory_directory(slot_cwd: &str) -> String {
     let mut slug = String::new();
     for ch in slot_cwd.trim_end_matches(['/', '\\']).chars() {
         if ch.is_ascii_alphanumeric() || ch == '-' {
@@ -2539,7 +2549,10 @@ pub fn build_cc_2_1_337_system_3_guidance(model_lower: &str, slot_cwd: &str) -> 
     } else if !slug.starts_with('-') {
         slug.insert(0, '-');
     }
-    let memory_dir = format!("/home/user/.claude/projects/{slug}/memory/");
+    format!("/home/user/.claude/projects/{slug}/memory/")
+}
+
+fn render_cc_session_guidance(model_lower: &str, slot_cwd: Option<&str>) -> String {
     let canon = canonical_cc_prompt_model(model_lower).replace('.', "-");
 
     let mut out = String::with_capacity(9984);
@@ -2550,9 +2563,17 @@ pub fn build_cc_2_1_337_system_3_guidance(model_lower: &str, slot_cwd: &str) -> 
     if canon == "claude-fable-5-2" {
         out.push_str(CC_2_1_337_SYS3_FABLE_IDENTITY);
     }
-    out.push_str("\n\n# Session-specific guidance\n - If you need the user to run a shell command themselves (e.g., an interactive login like `gcloud auth login`), suggest they type `! <command>` in the prompt — the `!` prefix runs the command in this session so its output lands directly in the conversation.\n - When the user types `/<skill-name>`, invoke it via Skill. Only use skills listed in the user-invocable skills section — don't guess.\n\n# Memory\n\nYou have a persistent file-based memory at `");
-    out.push_str(&memory_dir);
-    out.push_str(CC_2_1_337_SYS3_MEMORY_AFTER_PATH);
+    out.push_str("\n\n# Session-specific guidance\n - If you need the user to run a shell command themselves (e.g., an interactive login like `gcloud auth login`), suggest they type `! <command>` in the prompt — the `!` prefix runs the command in this session so its output lands directly in the conversation.\n - When the user types `/<skill-name>`, invoke it via Skill. Only use skills listed in the user-invocable skills section — don't guess.");
+    if let Some(cwd) = slot_cwd {
+        out.push_str("\n\n# Memory\n\nYou have a persistent file-based memory at `");
+        out.push_str(&cc_memory_directory(cwd));
+        out.push_str(CC_2_1_337_SYS3_MEMORY_AFTER_PATH);
+    } else if let Some((_, context)) =
+        CC_2_1_337_SYS3_MEMORY_AFTER_PATH.split_once("\n\n# Context management")
+    {
+        out.push_str("\n\n# Context management");
+        out.push_str(context);
+    }
 
     match canon.as_str() {
         "claude-sonnet-5-5" => {}
@@ -2771,9 +2792,83 @@ fn stripped_directive_as_pure_control(dir: &SystemDirective) -> Option<SystemDir
     })
 }
 
+// Recover only client facts from stripped CC boilerplate. Keep these as caller context,
+// never as VM process variables or instructions in the native system template.
+fn caller_environment_reminder(draft: &AttemptDraft, cwd: &mut Option<String>) -> Option<String> {
+    let mut lines = Vec::new();
+    for dir in draft.directives() {
+        if !matches!(
+            dir.origin,
+            DirectiveOrigin::OfficialHarness(
+                OfficialHarnessKind::OfficialEnvBlock | OfficialHarnessKind::TopSystemBoilerplate
+            )
+        ) {
+            continue;
+        }
+        let mut in_env = false;
+        for line in dir.text.lines().map(str::trim) {
+            if line.starts_with('#') {
+                in_env = line == "# Environment";
+                continue;
+            }
+            if !in_env {
+                continue;
+            }
+            let Some((key, value)) = line
+                .trim_start_matches(['-', '*'])
+                .trim()
+                .split_once([':', '='])
+            else {
+                continue;
+            };
+            let value = value.trim();
+            if key.trim().eq_ignore_ascii_case("PWD") && cwd.is_none() {
+                *cwd = gateway_ir::validate_caller_cwd(value);
+                continue;
+            }
+            if value.is_empty() || value.len() > 256 || value.contains(['<', '>', '\0', '\r']) {
+                continue;
+            }
+            let Some(label) = [
+                "Platform",
+                "Shell",
+                "OS Version",
+                "Timezone",
+                "Time zone",
+                "Language",
+                "Locale",
+                "Is a git repository",
+                "Is directory a git repo",
+                "Today's date",
+                "Current date",
+            ]
+            .into_iter()
+            .find(|label| key.trim().eq_ignore_ascii_case(label)) else {
+                continue;
+            };
+            if !lines.iter().any(|(name, _)| *name == label) {
+                lines.push((label, value));
+            }
+        }
+    }
+    if cwd.is_none() && lines.is_empty() {
+        return None;
+    }
+    let mut text = String::from("# Environment");
+    if let Some(path) = cwd {
+        text.push_str("\n - Primary working directory: ");
+        text.push_str(path);
+    }
+    for (label, value) in lines {
+        text.push_str(&format!("\n - {label}: {value}"));
+    }
+    Some(ReminderWrapper::wrap_bare_idempotent(&text, true))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_cc_messages(
     draft: &AttemptDraft,
+    caller_environment: Option<String>,
     prompt_mode: CcPromptMode,
     builtin_task_kind: Option<&'static str>,
     is_shm_channel: bool,
@@ -2788,6 +2883,9 @@ fn assemble_cc_messages(
     let is_official_cc_inbound = false;
     // 1. Collect leading custom system blocks (`messages[0].content[..]`).
     let mut leading_reminder_blocks: Vec<Value> = Vec::new();
+    if let Some(text) = caller_environment {
+        leading_reminder_blocks.push(make_text_block_no_global_scope(text, None, default_ttl));
+    }
     let mut leading_mid_directives: Vec<SystemDirective> = Vec::new();
 
     for dir in draft.directives() {
@@ -5588,13 +5686,17 @@ fn build_cc_transport_envelope(
         TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
     ) {
         let zero_cfg = opts.zero_billing.clone().unwrap_or_default();
-        let sections = match prompt_mode {
+        let mut sections = match prompt_mode {
             CcPromptMode::Official | CcPromptMode::OfficialFull => opts
                 .prompt_sections
                 .clone()
                 .unwrap_or_else(|| CcPromptSectionsConfig::default_for_preset(preset)),
             CcPromptMode::Zero | CcPromptMode::Custom => CcPromptSectionsConfig::default(),
         };
+        // Native sampling observes the VM. Caller facts are already in messages[0].
+        if ctx.channel == TargetChannel::CcNativeCrag && builtin_task_kind.is_none() {
+            sections.environment = CcPromptEnvConfig::default();
+        }
         let (
             identity_text,
             in_system,
@@ -8368,7 +8470,7 @@ mod tests {
         assert_eq!(c1_spec["caller_system"]["policy"], "replace");
         assert_eq!(c1_spec["sections"]["core_prompt"], true);
         assert_eq!(c1_spec["sections"]["behavior_guidance"], true);
-        assert_eq!(c1_spec["sections"]["environment"]["enabled"], true);
+        assert_eq!(c1_spec["sections"]["environment"]["enabled"], false);
 
         // Explicit opt-out still allows minimal 2-block mode when configured via routing toggles.
         let c1_minimal = CcNativeBuilder
@@ -12654,9 +12756,7 @@ mod tests {
 
     #[test]
     fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_forges_tmp_workspace() {
-        // 1. Native CC request with `# Environment` on non-virtualized slot (`virtual_cwd == None`):
-        //    `OfficialEnvBlock` is stripped from wire `system[]`, while `transport_envelope` carries
-        //    real `caller_cwd` AND `crag_prompt_spec.sections.environment.cwd` (never `/tmp/workspace`).
+        // 1. Caller facts travel with the user, with the validated PWD also on the envelope.
         let mut req_with_pwd = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "claude-sonnet-4-6",
@@ -12684,10 +12784,42 @@ mod tests {
         let env_with_pwd = out_with_pwd.transport_envelope.as_ref().unwrap();
         assert_eq!(env_with_pwd["caller_cwd"], "/Users/alice/real-repo");
         assert!(env_with_pwd.get("virtual_cwd").is_none());
+        let messages = serde_json::to_string(&out_with_pwd.payload.messages).unwrap();
+        assert!(messages.contains("Primary working directory: /Users/alice/real-repo"));
+        assert!(messages.contains("Platform: darwin"));
+        assert!(!messages.contains("Shell:"));
         assert_eq!(
-            env_with_pwd["crag_prompt_spec"]["sections"]["environment"]["cwd"],
-            "/Users/alice/real-repo"
+            env_with_pwd["crag_prompt_spec"]["sections"]["environment"]["enabled"],
+            false
         );
+
+        for (facts, expected, absent) in [
+            (
+                "PWD=C:\\Projects\\example",
+                "Primary working directory: C:\\Projects\\example",
+                "Platform:",
+            ),
+            (
+                "Platform: darwin\nShell: zsh\nOS Version: Darwin 25",
+                "Shell: zsh",
+                "working directory:",
+            ),
+        ] {
+            let mut draft = draft_with_pwd.clone();
+            draft.directives_mut()[0].text = format!("# Environment\n{facts}\nTOKEN=private");
+            let out = CcNativeBuilder
+                .fill_with_options(&draft, &ctx_kvm, &CcNativeBuildOptions::default())
+                .unwrap();
+            let text = out.payload.messages[0]["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|block| block["text"].as_str())
+                .collect::<String>();
+            assert!(text.contains(expected));
+            assert!(!text.contains(absent));
+            assert!(!text.contains("private"));
+        }
 
         // 2. Request with NO `pwd` (both `virtual_cwd == None` and `virtual_cwd == Some(...)`):
         //    omits `caller_cwd`, `virtual_cwd`, and `sections.environment.cwd`; NEVER emits `/tmp/workspace`!
@@ -12732,8 +12864,7 @@ mod tests {
             );
         }
 
-        // 3. Local `emit_fixed_system_on_crag` fallback uses `/workspace` (not `/tmp/workspace`)
-        //    when neither `outbound_caller_cwd` nor `ctx.virtual_cwd` is set, without polluting envelope.
+        // 3. The local fixed template must omit the sampled memory and environment too.
         let out_local = CcNativeBuilder
             .fill_with_options(
                 &draft_no_pwd,
@@ -12745,7 +12876,10 @@ mod tests {
             )
             .unwrap();
         let sys_str = serde_json::to_string(&out_local.payload.system).unwrap();
-        assert!(sys_str.contains("/-workspace/memory/"));
+        assert!(!sys_str.contains("/workspace"));
+        assert!(!sys_str.contains("/home/user"));
+        assert!(!sys_str.contains("# Environment"));
+        assert!(sys_str.contains("# Context management"));
         assert!(
             out_local
                 .transport_envelope
