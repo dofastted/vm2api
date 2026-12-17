@@ -961,6 +961,9 @@ fn pg_text_array(items: &[String]) -> String {
 /// expression: rows whose text prefix differs always fall into different buckets of the
 /// original slot grid too (a slot boundary at `start + k * slot_ms` with `slot_ms >= 60_000`
 /// never splits inside one minute bucket), so the result set is identical.
+/// The bucket text drops the `Z` suffix, so it is re-anchored as `bucket || ':00Z'` before the
+/// cast; a bare `bucket::timestamptz` would be read in the PG session `TimeZone` (compose `TZ`)
+/// and shift every slot by the zone offset.
 pub fn health_query(now: i64, slots: i64, slot_min: i64) -> (Query, i64, i64) {
     let slot_ms = slot_min * 60_000;
     let start = now - slots * slot_ms;
@@ -991,7 +994,7 @@ pub fn health_query(now: i64, slots: i64, slot_min: i64) -> (Query, i64, i64) {
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
         {vm} AS vm_id,
-        LEAST(CAST({a} AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM bucket::timestamptz) * 1000.0) - CAST({b} AS DOUBLE PRECISION)) / CAST({c} AS DOUBLE PRECISION))::int)) AS slot_idx,
+        LEAST(CAST({a} AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM (bucket || ':00Z')::timestamptz) * 1000.0) - CAST({b} AS DOUBLE PRECISION)) / CAST({c} AS DOUBLE PRECISION))::int)) AS slot_idx,
         SUM(success) AS success,
         SUM(errors) AS errors
       FROM minute_buckets
@@ -1709,6 +1712,19 @@ fn assemble(a: Assemble<'_>, u: Unpacked, health: HashMap<String, Vec<[f64; 2]>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_query_minute_bucket_is_anchored_to_utc() {
+        // `SUBSTR(created_at, 1, 16)` drops the `Z`; casting it bare would read it in the PG
+        // session TimeZone (compose `TZ`) and shift every health slot by the zone offset.
+        let (q, _, _) = health_query(1_797_487_200_000, 48, 30);
+        assert!(
+            q.sql.contains("(bucket || ':00Z')::timestamptz"),
+            "{}",
+            q.sql
+        );
+        assert!(!q.sql.contains("bucket::timestamptz"), "{}", q.sql);
+    }
 
     #[test]
     fn lifetime_accounts_merge_archive_and_all_retained_token_buckets_by_recorded_identity() {
