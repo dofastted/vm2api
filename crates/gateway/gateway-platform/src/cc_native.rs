@@ -865,10 +865,16 @@ impl CcNativeBuilder {
             gateway_ir::extract_caller_cwd_from_draft(draft)
         };
         let caller_only = ctx.channel == TargetChannel::CcNativeCrag && builtin_task_kind.is_none();
-        let caller_environment = if caller_only {
-            caller_environment_reminder(draft, &mut outbound_caller_cwd)
+        let cleaned_draft = caller_only.then(|| strip_caller_region(draft)).flatten();
+        let draft = cleaned_draft.as_ref().unwrap_or(draft);
+        let (caller_environment, slot_defaults) = if caller_only {
+            caller_environment_reminder(
+                draft,
+                &mut outbound_caller_cwd,
+                opts.prompt_sections.as_ref().map(|s| &s.environment),
+            )
         } else {
-            None
+            (None, Vec::new())
         };
         let local_render_cwd = (!caller_only).then(|| {
             outbound_caller_cwd
@@ -1352,6 +1358,7 @@ impl CcNativeBuilder {
             opts,
             default_ttl,
             outbound_caller_cwd.as_deref(),
+            &slot_defaults,
             first_user_prefix_arg,
             tool_telemetry.is_tool_continuation,
             &ordered_wire_headers,
@@ -2792,23 +2799,112 @@ fn stripped_directive_as_pure_control(dir: &SystemDirective) -> Option<SystemDir
     })
 }
 
+// Surviving custom directives and embedded reminders must not reintroduce caller
+// locale settings. Keep ordinary text (e.g. "Language: Rust") outside the section.
+fn is_region_field(field: &str) -> bool {
+    field.split_once([':', '=']).is_some_and(|(label, _)| {
+        ["timezone", "time zone", "tz", "locale", "language"]
+            .iter()
+            .any(|key| label.trim().eq_ignore_ascii_case(key))
+    })
+}
+
+fn without_caller_region(text: &str) -> Option<String> {
+    if !text.contains("# Environment") && !text.contains("<env>") {
+        return None;
+    }
+    let mut in_env = false;
+    let mut output = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed == "<env>" || trimmed.starts_with("</") {
+            in_env = matches!(trimmed, "# Environment" | "<env>");
+        }
+        let start = offset;
+        offset += line.len();
+        let field = trimmed.trim_start_matches(['-', '*']).trim_start();
+        if in_env && is_region_field(field) {
+            output.get_or_insert_with(|| text[..start].to_owned());
+            continue;
+        }
+        // Older CC clients can put both region fields on the OS version bullet.
+        if in_env
+            && field
+                .split_once(':')
+                .is_some_and(|(k, _)| k.eq_ignore_ascii_case("OS Version"))
+            && let Some((pos, _)) = line
+                .match_indices(" - ")
+                .find(|(pos, _)| is_region_field(&line[pos + 3..]))
+        {
+            let out = output.get_or_insert_with(|| text[..start].to_owned());
+            out.push_str(&line[..pos]);
+            if line.ends_with('\n') {
+                out.push('\n');
+            }
+            continue;
+        }
+        if let Some(out) = &mut output {
+            out.push_str(line);
+        }
+    }
+    output
+}
+
+fn strip_caller_region(draft: &AttemptDraft) -> Option<AttemptDraft> {
+    let mut cleaned = None;
+    for (index, dir) in draft.directives().iter().enumerate() {
+        if let Some(text) = without_caller_region(&dir.text) {
+            cleaned
+                .get_or_insert_with(|| draft.clone())
+                .directives_mut()[index]
+                .text = text;
+        }
+    }
+    for (index, item) in draft.items().iter().enumerate() {
+        if item.role != FlatRole::User || item.readonly_protected {
+            continue;
+        }
+        let FlatBlock::Text {
+            text,
+            signature: None,
+            ..
+        } = &item.block
+        else {
+            continue;
+        };
+        if !text.trim_start().starts_with("<system-reminder") {
+            continue;
+        }
+        if let Some(value) = without_caller_region(text) {
+            let item = &mut cleaned.get_or_insert_with(|| draft.clone()).items_mut()[index];
+            if let FlatBlock::Text { text, .. } = &mut item.block {
+                *text = value;
+            }
+        }
+    }
+    cleaned
+}
+
 // Recover only client facts from stripped CC boilerplate. Keep these as caller context,
 // never as VM process variables or instructions in the native system template.
-fn caller_environment_reminder(draft: &AttemptDraft, cwd: &mut Option<String>) -> Option<String> {
+fn caller_environment_reminder(
+    draft: &AttemptDraft,
+    cwd: &mut Option<String>,
+    env: Option<&CcPromptEnvConfig>,
+) -> (Option<String>, Vec<&'static str>) {
     let mut lines = Vec::new();
     for dir in draft.directives() {
-        if !matches!(
+        let stripped = matches!(
             dir.origin,
             DirectiveOrigin::OfficialHarness(
                 OfficialHarnessKind::OfficialEnvBlock | OfficialHarnessKind::TopSystemBoilerplate
             )
-        ) {
-            continue;
-        }
+        );
         let mut in_env = false;
         for line in dir.text.lines().map(str::trim) {
-            if line.starts_with('#') {
-                in_env = line == "# Environment";
+            if line.starts_with('#') || line == "<env>" || line == "</env>" {
+                in_env = matches!(line, "# Environment" | "<env>");
                 continue;
             }
             if !in_env {
@@ -2833,10 +2929,6 @@ fn caller_environment_reminder(draft: &AttemptDraft, cwd: &mut Option<String>) -
                 "Platform",
                 "Shell",
                 "OS Version",
-                "Timezone",
-                "Time zone",
-                "Language",
-                "Locale",
                 "Is a git repository",
                 "Is directory a git repo",
                 "Today's date",
@@ -2846,23 +2938,61 @@ fn caller_environment_reminder(draft: &AttemptDraft, cwd: &mut Option<String>) -
             .find(|label| key.trim().eq_ignore_ascii_case(label)) else {
                 continue;
             };
-            if !lines.iter().any(|(name, _)| *name == label) {
-                lines.push((label, value));
+            if !lines.iter().any(|(name, _, _)| *name == label) {
+                lines.push((label, value, stripped));
             }
         }
     }
+    // Directives that survive purification already carry their facts. Never let a
+    // missing project path request the slot's working directory or home directory.
+    let mut slot_defaults: Vec<_> = [
+        ("Platform", "platform"),
+        ("Shell", "shell"),
+        ("OS Version", "os_version"),
+    ]
+    .into_iter()
+    .filter(|(label, _)| !lines.iter().any(|(name, _, _)| name == label))
+    .map(|(_, key)| key)
+    .collect();
+    lines.retain(|(_, _, stripped)| *stripped);
+    for (key, label, enabled, value) in [
+        (
+            "timezone",
+            "Timezone",
+            env.is_none_or(|e| e.timezone),
+            env.and_then(|e| e.timezone_value.as_deref()),
+        ),
+        (
+            "locale",
+            "Language",
+            env.is_none_or(|e| e.locale),
+            env.and_then(|e| e.locale_value.as_deref()),
+        ),
+    ] {
+        if !enabled {
+            continue;
+        }
+        if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
+            lines.push((label, value, true));
+        } else {
+            slot_defaults.push(key);
+        }
+    }
     if cwd.is_none() && lines.is_empty() {
-        return None;
+        return (None, slot_defaults);
     }
     let mut text = String::from("# Environment");
     if let Some(path) = cwd {
         text.push_str("\n - Primary working directory: ");
         text.push_str(path);
     }
-    for (label, value) in lines {
+    for (label, value, _) in lines {
         text.push_str(&format!("\n - {label}: {value}"));
     }
-    Some(ReminderWrapper::wrap_bare_idempotent(&text, true))
+    (
+        Some(ReminderWrapper::wrap_bare_idempotent(&text, true)),
+        slot_defaults,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5615,6 +5745,7 @@ fn build_cc_transport_envelope(
     opts: &CcNativeBuildOptions,
     default_ttl: CacheTtl,
     outbound_caller_cwd: Option<&str>,
+    slot_defaults: &[&str],
     first_user_prefix: Option<&str>,
     is_tool_continuation: bool,
     ordered_wire_headers: &[(String, String)],
@@ -5746,6 +5877,9 @@ fn build_cc_transport_envelope(
         }
 
         let mut env_sec = Map::new();
+        if !slot_defaults.is_empty() {
+            env_sec.insert("slot_defaults".to_owned(), json!(slot_defaults));
+        }
         env_sec.insert(
             "enabled".to_owned(),
             Value::Bool(sections.environment.enabled),
@@ -12790,6 +12924,63 @@ mod tests {
 
         let draft_with_pwd = AttemptDraft::from_shared(Arc::new(req_with_pwd));
         let ctx_kvm = SlotContext::new(TargetChannel::CcNativeCrag, "vm-kvm-1");
+        let mut conflict = draft_with_pwd.clone();
+        conflict.directives_mut()[0]
+            .text
+            .push_str("\n - OS Version: Darwin 25 - Timezone: Europe/Berlin - Language: de-DE\n - Timezone: Europe/Berlin\n - Language: de-DE");
+        conflict.directives_mut().push(SystemDirective::custom_leading(
+            "<env>\nTime zone: Europe/Berlin\nLocale: de-DE\nShell: zsh\n</env>\nLanguage: Rust",
+        ));
+        let mut sections = CcPromptSectionsConfig::from_routing_compat(
+            &json!({
+                "compatibility": {
+                    "persona_timezone_presets": {"official_full": true},
+                    "persona_locale_presets": {"official_full": true}
+                }
+            }),
+            "official_full",
+        );
+        sections.environment.timezone_value = Some("Asia/Tokyo".into());
+        sections.environment.locale_value = Some("ja-JP".into());
+        let configured = CcNativeBuilder
+            .fill_with_options(
+                &conflict,
+                &ctx_kvm,
+                &CcNativeBuildOptions {
+                    prompt_sections: Some(sections.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let text = serde_json::to_string(&configured.payload.messages).unwrap();
+        assert!(!text.contains("Europe/Berlin") && !text.contains("de-DE"));
+        assert_eq!(text.matches("Timezone: Asia/Tokyo").count(), 1);
+        assert_eq!(text.matches("Language: ja-JP").count(), 1);
+        assert!(text.contains("Language: Rust"));
+        assert!(text.contains("OS Version: Darwin 25"));
+        assert!(
+            configured.transport_envelope.unwrap()["crag_prompt_spec"]["sections"]["environment"]
+                .get("slot_defaults")
+                .is_none()
+        );
+        sections.environment.timezone = false;
+        sections.environment.locale_value = None;
+        let partial = CcNativeBuilder
+            .fill_with_options(
+                &conflict,
+                &ctx_kvm,
+                &CcNativeBuildOptions {
+                    prompt_sections: Some(sections),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let text = serde_json::to_string(&partial.payload.messages).unwrap();
+        assert!(!text.contains("Timezone:") && !text.contains("de-DE"));
+        assert_eq!(
+            partial.transport_envelope.unwrap()["crag_prompt_spec"]["sections"]["environment"]["slot_defaults"],
+            json!(["locale"])
+        );
         let out_with_pwd = CcNativeBuilder
             .fill_with_options(&draft_with_pwd, &ctx_kvm, &CcNativeBuildOptions::default())
             .unwrap();

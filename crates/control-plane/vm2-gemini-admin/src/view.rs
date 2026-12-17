@@ -92,7 +92,10 @@ pub fn redact_proxy_auth(s: &str) -> String {
 /// `text(value, size = 128)`.
 pub fn text(v: Option<&Value>, size: usize) -> Option<String> {
     match v {
-        Some(Value::String(s)) if !s.is_empty() => Some(slice16(&redact_proxy_auth(s), size)),
+        Some(Value::String(s)) if !s.is_empty() => Some(slice16(
+            &crate::onboarding::redact(&redact_proxy_auth(s)),
+            size,
+        )),
         _ => None,
     }
 }

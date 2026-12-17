@@ -9,6 +9,10 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 const TTL_MS: u64 = 300_000;
+/// Verified reads of a 1h-ephemeral prefix stay valid for the cache's own
+/// lifetime; a 5-minute TTL would expire mid-pause and re-admit the next turn
+/// as a cold request, forcing a cache-rewriting slot switch (#4388).
+const TTL_1H_MS: u64 = 3_600_000;
 const CAPACITY: usize = 8192;
 type DigestKey = [u8; 32];
 
@@ -72,11 +76,40 @@ fn prefix(body: &Value, messages: &[Value]) -> Option<DigestKey> {
     ))
 }
 
+/// Mirrors `effective_api_direct_cache_ttl`'s request scan: a `ttl: "1h"`
+/// cache_control marker anywhere in tools/system/messages means the verified
+/// read must live as long as the 1h cache, not the 5-minute default.
+fn request_cache_ttl_ms(body: &Value, messages: &[Value]) -> u64 {
+    let inspect = |cc: Option<&Value>| -> bool {
+        cc.and_then(Value::as_object)
+            .and_then(|obj| obj.get("ttl"))
+            .and_then(Value::as_str)
+            .is_some_and(|ttl| ttl.trim() == "1h")
+    };
+    let one_hour = ["tools", "system"].iter().any(|key| {
+        body.get(*key)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|item| inspect(item.get("cache_control"))))
+    }) || messages.iter().any(|msg| {
+        inspect(msg.get("cache_control"))
+            || msg
+                .get("content")
+                .and_then(Value::as_array)
+                .is_some_and(|blocks| {
+                    blocks
+                        .iter()
+                        .any(|block| inspect(block.get("cache_control")))
+                })
+    });
+    if one_hour { TTL_1H_MS } else { TTL_MS }
+}
+
 pub(super) struct QuotaTurn {
     scope: DigestKey,
     count: usize,
     prefix: DigestKey,
     threshold: u64,
+    ttl_ms: u64,
     pub(super) read: Option<VerifiedQuotaRead>,
 }
 
@@ -96,6 +129,7 @@ impl QuotaTurn {
         let scope = digest(scope)?;
         // Recount the prior final message: clients can move its cache marker.
         let current = prefix(body, &messages[..count])?;
+        let ttl_ms = request_cache_ttl_ms(body, &messages[..count]);
         let read = store.get(&scope).and_then(|entry| {
             let (n, expected, mut read) = entry.hit?;
             if n > count || now_ms < entry.started_ms || now_ms >= read.expires_at_ms {
@@ -119,6 +153,7 @@ impl QuotaTurn {
             count,
             prefix: current,
             threshold,
+            ttl_ms,
             read,
         })
     }
@@ -136,6 +171,7 @@ impl QuotaTurn {
             count: self.count,
             prefix: self.prefix,
             threshold: self.threshold,
+            ttl_ms: self.ttl_ms,
             node_key: node_key.clone(),
             account_id: account_id.clone(),
             started_ms,
@@ -151,6 +187,7 @@ pub(super) struct PendingRead {
     count: usize,
     prefix: DigestKey,
     threshold: u64,
+    ttl_ms: u64,
     node_key: CompactString,
     account_id: CompactString,
     started_ms: u64,
@@ -173,7 +210,7 @@ impl PendingRead {
                     VerifiedQuotaRead {
                         node_key: self.node_key,
                         account_id: self.account_id,
-                        expires_at_ms: self.started_ms.saturating_add(TTL_MS),
+                        expires_at_ms: self.started_ms.saturating_add(self.ttl_ms),
                         uncached_tokens,
                     },
                 ))
@@ -255,5 +292,104 @@ mod tests {
             ..hit
         });
         assert!(prepare(&body, 10).read.is_none());
+    }
+
+    #[test]
+    fn one_hour_cache_marker_extends_verified_read_ttl_beyond_five_minutes() {
+        // #4388: a 1h-ephemeral prefix survives pauses of 5-60 minutes; a
+        // verified read must not expire at the 5-minute default and re-admit
+        // the continuing turn as a cold request (forcing a cache rewrite).
+        let store = Arc::new(QuotaReads::default());
+        let body = json!({
+            "system": [{"type":"text","text":"instructions","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+            "messages":[
+                {"role":"user","content":"a".repeat(360_000)}, {"role":"assistant","content":"ok"},
+                {"role":"user","content":"start"}
+            ]
+        });
+        let turn = QuotaTurn::prepare(&store, &"scope", &body, 100_000, 1).unwrap();
+        assert!(turn.read.is_none());
+        let hit = FlatUsage {
+            input_tokens: Some(10),
+            cache_read_input_tokens: Some(120_000),
+            cache_creation_1h_tokens: Some(45),
+            ..Default::default()
+        };
+        turn.dispatch(&store, &"claude_vm:v".into(), &"a".into(), 1)
+            .finish(hit);
+        let read = QuotaTurn::prepare(&store, &"scope", &body, 100_000, 2)
+            .unwrap()
+            .read
+            .unwrap();
+        assert_eq!(read.expires_at_ms, 1 + TTL_1H_MS);
+        // A pause past the old 5-minute default keeps the verified read alive.
+        let after_pause = QuotaTurn::prepare(&store, &"scope", &body, 100_000, 1 + TTL_MS + 60_000)
+            .unwrap()
+            .read;
+        assert!(after_pause.is_some());
+        // ...but not past the 1h cache lifetime.
+        assert!(
+            QuotaTurn::prepare(&store, &"scope", &body, 100_000, TTL_1H_MS + 2)
+                .unwrap()
+                .read
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn five_minute_default_ttl_applies_without_one_hour_marker() {
+        let store = Arc::new(QuotaReads::default());
+        let body = json!({"system":"instructions", "messages":[
+            {"role":"user","content":"a".repeat(360_000)}, {"role":"assistant","content":"ok"},
+            {"role":"user","content":"start"}
+        ]});
+        let turn = QuotaTurn::prepare(&store, &"scope", &body, 100_000, 1).unwrap();
+        let hit = FlatUsage {
+            input_tokens: Some(10),
+            cache_read_input_tokens: Some(120_000),
+            cache_creation_5m_tokens: Some(45),
+            ..Default::default()
+        };
+        turn.dispatch(&store, &"claude_vm:v".into(), &"a".into(), 1)
+            .finish(hit);
+        let read = QuotaTurn::prepare(&store, &"scope", &body, 100_000, 2)
+            .unwrap()
+            .read
+            .unwrap();
+        assert_eq!(read.expires_at_ms, 1 + TTL_MS);
+        assert!(
+            QuotaTurn::prepare(&store, &"scope", &body, 100_000, TTL_MS + 2)
+                .unwrap()
+                .read
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn one_hour_marker_inside_message_blocks_is_detected() {
+        // The 1h marker can also live on a content block of any prefix message,
+        // not only on system/tools.
+        let store = Arc::new(QuotaReads::default());
+        let body = json!({"messages":[
+            {"role":"user","content":[
+                {"type":"text","text":"a".repeat(360_000),"cache_control":{"type":"ephemeral","ttl":"1h"}}
+            ]},
+            {"role":"assistant","content":"ok"},
+            {"role":"user","content":"start"}
+        ]});
+        let turn = QuotaTurn::prepare(&store, &"scope", &body, 100_000, 1).unwrap();
+        let hit = FlatUsage {
+            input_tokens: Some(10),
+            cache_read_input_tokens: Some(120_000),
+            cache_creation_1h_tokens: Some(45),
+            ..Default::default()
+        };
+        turn.dispatch(&store, &"claude_vm:v".into(), &"a".into(), 1)
+            .finish(hit);
+        let read = QuotaTurn::prepare(&store, &"scope", &body, 100_000, 2)
+            .unwrap()
+            .read
+            .unwrap();
+        assert_eq!(read.expires_at_ms, 1 + TTL_1H_MS);
     }
 }

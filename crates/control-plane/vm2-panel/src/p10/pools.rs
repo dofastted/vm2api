@@ -1512,6 +1512,10 @@ fn saturation_node_count(node: &Value, keys: &[&str]) -> Option<f64> {
 /// both the seat book (`active_sessions < max_sessions`) and primary-session book
 /// (`active_primary_sessions < max_primary_sessions`, when bounded) are demonstrably below
 /// their caps while in-flight requests have reached the enforced concurrency cap.
+///
+/// Since the scheduler saturation split (per-condition restrict reasons), a live node that
+/// is concurrency-saturated already reports `concurrency_full` itself and never reports the
+/// collapsed `seats_full`; the rewrite below only fires on legacy single-reason snapshots.
 pub fn attribute_saturation(reasons: Option<&Value>, node: Option<&Value>) -> Vec<String> {
     let mut list: Vec<String> = reasons
         .and_then(Value::as_array)
@@ -1520,6 +1524,12 @@ pub fn attribute_saturation(reasons: Option<&Value>, node: Option<&Value>) -> Ve
     let Some(idx) = list.iter().position(|r| r == "seats_full") else {
         return list;
     };
+    // Split-cause snapshot: the kernel already names its saturation causes; keep them as-is.
+    if list.iter().any(|r| {
+        r == "concurrency_full" || r == "sessions_full" || r == "rpm_full" || r == "kernel_busy"
+    }) {
+        return list;
+    }
     let Some(node) = node else {
         return list;
     };
@@ -3110,5 +3120,72 @@ async fn pool_members(
             )
         }
         Err(e) => pool_failure(&e, "update_members_failed"),
+    }
+}
+
+#[cfg(test)]
+mod saturation_attribute_tests {
+    use super::attribute_saturation;
+    use serde_json::json;
+
+    /// Legacy collapsed snapshot (pre-split): `seats_full` with full concurrency
+    /// evidence still gets renamed to `concurrency_full` (#4167 behavior unchanged).
+    #[test]
+    fn legacy_single_seats_full_still_renamed() {
+        let reasons = json!(["seats_full"]);
+        let node = json!({
+            "active_sessions": 1, "max_sessions": 20,
+            "active_primary_sessions": 1, "max_primary_sessions": 20,
+            "in_flight": 8, "max_concurrency": 8
+        });
+        assert_eq!(
+            attribute_saturation(Some(&reasons), Some(&node)),
+            vec!["concurrency_full"]
+        );
+    }
+
+    /// Legacy snapshot with a genuinely full seat book keeps `seats_full`.
+    #[test]
+    fn legacy_full_seat_book_keeps_seats_full() {
+        let reasons = json!(["seats_full"]);
+        let node = json!({
+            "active_sessions": 20, "max_sessions": 20,
+            "in_flight": 1, "max_concurrency": 8
+        });
+        assert_eq!(
+            attribute_saturation(Some(&reasons), Some(&node)),
+            vec!["seats_full"]
+        );
+    }
+
+    /// Split snapshot (post-split): the kernel already names its saturation causes,
+    /// so a co-reported `seats_full` is a real seat-book condition and must NOT be
+    /// rewritten (would otherwise produce two `concurrency_full` entries).
+    #[test]
+    fn split_snapshot_is_never_rewritten() {
+        let reasons = json!(["concurrency_full", "seats_full"]);
+        let node = json!({
+            "active_sessions": 1, "max_sessions": 20,
+            "active_primary_sessions": 1, "max_primary_sessions": 20,
+            "in_flight": 8, "max_concurrency": 8
+        });
+        assert_eq!(
+            attribute_saturation(Some(&reasons), Some(&node)),
+            vec!["concurrency_full", "seats_full"]
+        );
+    }
+
+    /// Split snapshot with kernel_busy / rpm_full / sessions_full passes through as-is.
+    #[test]
+    fn split_kernel_busy_rpm_pass_through() {
+        let reasons = json!(["kernel_busy", "rpm_full"]);
+        let node = json!({
+            "active_sessions": 1, "max_sessions": 20,
+            "in_flight": 1, "max_concurrency": 8
+        });
+        assert_eq!(
+            attribute_saturation(Some(&reasons), Some(&node)),
+            vec!["kernel_busy", "rpm_full"]
+        );
     }
 }

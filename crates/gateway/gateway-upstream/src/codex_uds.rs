@@ -1218,8 +1218,9 @@ pub fn resolve_codex_slot_identity(
     })
 }
 
-/// Inject missing `options.{client_environment, telemetry_runtime, installation_id}` into
-/// `envelope` without overwriting caller-supplied fields or creating an empty `options` block.
+/// Inject missing `options.{client_environment, telemetry_runtime}` into `envelope` without
+/// overwriting caller-supplied fields or creating an empty `options` block. `installation_id`
+/// is always pinned to the slot's registered `device_id` when one is known.
 pub fn inject_codex_identity_options(
     envelope: &mut CodexKernelEnvelope,
     identity: &ResolvedCodexSlotIdentity,
@@ -1231,12 +1232,10 @@ pub fn inject_codex_identity_options(
     if opts.telemetry_runtime.is_none() {
         opts.telemetry_runtime = identity.telemetry_runtime.clone();
     }
-    if opts
-        .installation_id
-        .as_deref()
-        .map(str::trim)
-        .is_none_or(str::is_empty)
-    {
+    // The slot's registered `device_id` is authoritative: the shared kernel rejects any other
+    // `installation_id` for this account with 409 `AccountIdentityMismatch`, so a gateway-synthesized
+    // id (e.g. `ensure_uuid_v4_installation_id` seeded from the slot id) must not win over it.
+    if identity.device_id.is_some() {
         opts.installation_id = identity.device_id.clone();
     }
     if !opts.is_empty() {
@@ -3286,6 +3285,54 @@ impl CodexUdsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inject_identity_pins_registered_installation_id_over_synthesized() {
+        use gateway_platform::codex_oauth::CodexKernelOptions;
+        let registered = "9c2aff04-451e-4a76-b550-4da28744764a";
+        let identity = ResolvedCodexSlotIdentity {
+            device_id: Some(registered.to_owned()),
+            client_environment: None,
+            telemetry_runtime: None,
+        };
+        let mut envelope = sample_codex_envelope();
+        envelope.options = Some(CodexKernelOptions {
+            installation_id: Some("00000000-0000-4000-8000-000000000001".to_owned()),
+            ..Default::default()
+        });
+        inject_codex_identity_options(&mut envelope, &identity);
+        assert_eq!(
+            envelope
+                .options
+                .as_ref()
+                .unwrap()
+                .installation_id
+                .as_deref(),
+            Some(registered)
+        );
+
+        // Without a registered id the caller-supplied value is kept.
+        let unknown = ResolvedCodexSlotIdentity {
+            device_id: None,
+            client_environment: None,
+            telemetry_runtime: None,
+        };
+        let mut envelope = sample_codex_envelope();
+        envelope.options = Some(CodexKernelOptions {
+            installation_id: Some("caller-id".to_owned()),
+            ..Default::default()
+        });
+        inject_codex_identity_options(&mut envelope, &unknown);
+        assert_eq!(
+            envelope
+                .options
+                .as_ref()
+                .unwrap()
+                .installation_id
+                .as_deref(),
+            Some("caller-id")
+        );
+    }
     use crate::cluster_direct::ClusterDirectLinkConfig;
     use crate::cluster_direct::tests::{build_mock_gate_acceptor, make_mock_gate_tls_identity};
     use compact_str::CompactString;
