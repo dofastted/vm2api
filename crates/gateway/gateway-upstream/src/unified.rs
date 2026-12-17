@@ -2989,6 +2989,14 @@ impl PendingAttemptFailure {
             || lower_msg.contains("runtime queue is full")
         {
             ErrorClass::KernelBusy
+        } else if matches!(canonical.status, 500..=599)
+            && crate::quota_headers::is_overloaded_text(&combined)
+        {
+            // An upstream overload that arrives as a pre-first-frame stream error (Codex
+            // `server_is_overloaded`, Anthropic `overloaded_error`) is the same failure the HTTP
+            // path already sorts as `Overloaded529`; without this it fell through to `Server5xx`
+            // (30s transient ban plus the node cooldown ladder).
+            ErrorClass::Overloaded529
         } else if html_or_edge_403 {
             ErrorClass::Transport
         } else if matches!(canonical.status, 400..=403) && is_perm_ban {
@@ -24431,6 +24439,41 @@ mod tests {
         assert_eq!(
             class_of(502, "api_error", "bad gateway", false),
             ErrorClass::Server5xx
+        );
+
+        // An upstream overload arriving in-stream sorts like the HTTP 5xx overload body
+        // (`classify_upstream_http_response` -> `Overloaded529`), not as a generic 5xx.
+        assert_eq!(
+            class_of(502, "server_is_overloaded", "busy", false),
+            ErrorClass::Overloaded529
+        );
+        assert_eq!(
+            class_of(
+                502,
+                "api_error",
+                "The server is overloaded or not ready yet.",
+                false
+            ),
+            ErrorClass::Overloaded529
+        );
+        assert_eq!(
+            class_of(503, "overloaded_error", "Overloaded", false),
+            ErrorClass::Overloaded529
+        );
+        // Only 5xx carries that meaning in-stream, as on the HTTP path: a 4xx that merely
+        // mentions overload stays a client error, and a queue-full 503 stays kernel saturation.
+        assert_eq!(
+            class_of(400, "api_error", "model overloaded", false),
+            ErrorClass::Client4xx
+        );
+        assert_eq!(
+            class_of(
+                503,
+                "api_error",
+                "runtime queue is full (overloaded)",
+                false
+            ),
+            ErrorClass::KernelBusy
         );
 
         // A prompt-too-long failure is the request's fault and must not penalise the node.
