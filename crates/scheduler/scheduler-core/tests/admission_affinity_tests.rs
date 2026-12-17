@@ -4517,6 +4517,23 @@ async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_sticky_sessio
     let node = &live.nodes[0];
     assert!(node.schedulable, "a full kernel must not flip schedulable");
     assert_eq!(node.kernel_ready_slots, Some(0));
+    // The pool rank view sees the kernel-full node as seat-saturated (restricted, waitable).
+    let pool = &live.pools[0];
+    let entry = pool
+        .ranked_nodes
+        .iter()
+        .find(|e| e.node_key == "claude_vm:vm1")
+        .expect("vm1 must stay in the ranked pool view");
+    assert!(
+        entry.restricted,
+        "kernel-ready-slots=0 must mark the node restricted in the rank view"
+    );
+    assert!(
+        entry
+            .restrict_reasons
+            .iter()
+            .any(|r| matches!(r, scheduler_proto::RestrictReason::SeatsFull))
+    );
 
     // A NEW session is refused admission for this node (nothing else in the pool).
     let mut req_new = base_req(
@@ -4568,6 +4585,16 @@ async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_sticky_sessio
     let admitted = eng.acquire(req_new2).await.unwrap();
     assert_eq!(admitted.selected_node.node_key, "claude_vm:vm1");
     release_ok(&eng, &admitted.lease_id);
+    let live2 = eng.live_snapshot();
+    let entry2 = live2.pools[0]
+        .ranked_nodes
+        .iter()
+        .find(|e| e.node_key == "claude_vm:vm1")
+        .expect("vm1 must stay in the ranked pool view");
+    assert!(
+        !entry2.restricted,
+        "a freed kernel must clear the rank-view restriction"
+    );
 }
 
 #[tokio::test]
