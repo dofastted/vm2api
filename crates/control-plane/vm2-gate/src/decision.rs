@@ -153,6 +153,14 @@ impl Decision {
                 }))
     }
 
+    /// Incomplete reviews must not cause a downgrade or confirm a device penalty.
+    pub fn is_jev_violation(&self) -> bool {
+        self.is_block()
+            && self.kind_is("jev")
+            && !self.is_unavailable_block()
+            && self.category.as_deref() != Some("review_incomplete")
+    }
+
     /// intercept-gate.mjs:883 `stripInternalDecision`.
     pub fn strip_internal(&mut self) {
         self.raw_verdict = None;
