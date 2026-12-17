@@ -33,6 +33,10 @@ pub fn is_typesafe_systemone(url: &str) -> bool {
         url.origin().ascii_serialization().as_str(),
         "https://api.typesafe.ai" | "https://api.us.typesafe.ai"
     ) && url.path() == "/v1/systemone"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
 }
 
 /// Error messages may echo the submitted document. Only persist a fixed code.

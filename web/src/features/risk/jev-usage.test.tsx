@@ -431,12 +431,28 @@ describe('JEV prescreen advanced collapsible settings', () => {
         max_state_chars: 180000,
         timeout_ms: 15000,
       }
+      const mixed = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <ModelSettings onDirtyChange={() => {}} />
+        </QueryClientProvider>
+      )
+      expect(mixed).not.toContain('TypeSafe 长上下文')
+      expect(mixed).toContain('value="64000"')
+      expect(mixed).toContain('value="8000"')
+      jevInterceptState.data = {
+        ...(jevInterceptState.data as object),
+        provider: 'jev',
+        endpoints: [
+          { base_url: 'https://api.typesafe.ai' },
+          { base_url: 'https://api.us.typesafe.ai/v1' },
+        ],
+      }
       const expanded = renderToStaticMarkup(
         <QueryClientProvider client={client}>
           <ModelSettings onDirtyChange={() => {}} defaultPrescreenOpen />
         </QueryClientProvider>
       )
-      expect(expanded).toContain('max="1048576"')
+      expect(expanded).toContain('max="200000"')
       expect(expanded).toContain('max="30000"')
       expect(expanded).toContain('value="180000"')
       expect(expanded).toContain('启用前置小模型预筛')

@@ -135,11 +135,26 @@ function isTypeSafe(base: string) {
     return (
       ['https://api.typesafe.ai', 'https://api.us.typesafe.ai'].includes(
         url.origin
-      ) && url.pathname === '/v1/systemone'
+      ) &&
+      url.pathname === '/v1/systemone' &&
+      !url.username &&
+      !url.password &&
+      !url.search &&
+      !url.hash
     )
   } catch {
     return false
   }
+}
+
+function supportsLongContext(form: EndpointForm) {
+  return (
+    isTypeSafe(form.base_url) &&
+    form.keys.every((line) => {
+      const target = line.trim().split(/\s+/, 1)[0]
+      return !/^https?:\/\//i.test(target) || isTypeSafe(target)
+    })
+  )
 }
 
 function providerFor(
@@ -226,6 +241,17 @@ export function ModelSettings({
   const [forms, setForms] = useState<EndpointForm[] | null>(() =>
     q.data ? formsFrom(q.data) : null
   )
+  const filled = forms?.filter((form) => form.base_url.trim()) ?? []
+  const onlyTypeSafe = filled.length > 0 && filled.every(supportsLongContext)
+  const longContext = onlyTypeSafe && draft?.typesafe_long_context === true
+  // Removing the last eligible address also opts out. Show what will be saved.
+  const clampToStandard = !longContext && draft?.typesafe_long_context === true
+  const timeoutMs = clampToStandard
+    ? Math.min(draft.timeout_ms, 8000)
+    : draft?.timeout_ms
+  const stateChars = clampToStandard
+    ? Math.min(draft.max_state_chars, 64000)
+    : (draft?.max_state_chars ?? 16000)
   const [prescreenOpen, setPrescreenOpen] = useState(defaultPrescreenOpen)
   const [prescreenApiKey, setPrescreenApiKey] = useState('')
   const [clearPrescreenApiKey, setClearPrescreenApiKey] = useState(false)
@@ -278,21 +304,17 @@ export function ModelSettings({
   const save = useMutation({
     mutationFn: () => {
       if (!draft || !forms) throw new Error('没有可保存的配置')
-      const filled = forms.filter((form) => form.base_url.trim())
-      const longContext =
-        draft.typesafe_long_context === true &&
-        filled.some((form) => isTypeSafe(form.base_url))
       const body: Record<string, unknown> = {
         enabled: draft.enabled,
         model: draft.model,
         typesafe_long_context: longContext,
-        timeout_ms: Number(draft.timeout_ms),
+        timeout_ms: Number(timeoutMs),
         safety_instruction: draft.safety_instruction || '',
         safety_threshold: Number(draft.safety_threshold ?? 0.5),
         block_if_below: draft.block_if_below !== false,
         fail_open: draft.fail_open !== false,
         dedup_sec: Number(draft.dedup_sec ?? 60),
-        max_state_chars: Number(draft.max_state_chars ?? 16000),
+        max_state_chars: Number(stateChars),
         questions: draft.question_bank || [],
       }
       const prescreen = prescreenOf(draft)
@@ -317,13 +339,11 @@ export function ModelSettings({
         body.provider = 'jev'
       } else {
         body.base_url = filled[0].base_url.trim()
-        body.provider = longContext
-          ? 'jev'
-          : providerFor(
-              filled[0].base_url,
-              draft.model,
-              draft.provider || 'jev'
-            )
+        body.provider = providerFor(
+          filled[0].base_url,
+          draft.model,
+          draft.provider || 'jev'
+        )
         body.endpoints = filled.map((form) => {
           const typed = form.keys.map((key) => key.trim()).filter(Boolean)
           const row: Record<string, unknown> = {
@@ -377,9 +397,9 @@ export function ModelSettings({
           api_keys: typed,
           model: draft.model,
           ...(kind === 'probe' && {
-            typesafe_long_context: draft.typesafe_long_context === true,
+            typesafe_long_context: longContext,
           }),
-          timeout_ms: Number(draft.timeout_ms) || 4000,
+          timeout_ms: Number(timeoutMs) || 4000,
         }),
       })
       const results = data.results || []
@@ -578,9 +598,7 @@ export function ModelSettings({
   const savedPrescreenPrompt = q.data?.prescreen?.system_prompt ?? ''
   const defaultPrescreenPrompt =
     q.data?.defaults?.prescreen?.system_prompt ?? ''
-  const hasTypeSafe = forms.some((form) => isTypeSafe(form.base_url))
-  const longContext = hasTypeSafe && draft.typesafe_long_context === true
-  const models = hasTypeSafe
+  const models = onlyTypeSafe
     ? [...new Set(['jev-latest', 'jev-1.16.0', ...listed])]
     : listed
   const modelPlaceholder = isTypeSafe(forms[0]?.base_url || '')
@@ -608,7 +626,7 @@ export function ModelSettings({
           </ToggleItem>
           <ToggleItem
             label='失败放行'
-            desc='打分失败照常出站，记为「模型故障放行」。关掉后只拦截这一次，不封禁设备'
+            desc='模型暂时不可用时允许出站。已确认超限、长上下文材料不完整或长上下文接口返回 400 时仍会拦截本次请求，不计违规。'
           >
             <Switch
               checked={draft.fail_open !== false}
@@ -1103,7 +1121,7 @@ export function ModelSettings({
               min={200}
               max={longContext ? 30000 : 8000}
               className='tabular-nums'
-              value={draft.timeout_ms}
+              value={timeoutMs}
               onChange={(e) =>
                 setDraft({ ...draft, timeout_ms: Number(e.target.value) })
               }
@@ -1129,11 +1147,11 @@ export function ModelSettings({
             ))}
           </div>
         ) : null}
-        {hasTypeSafe && (
+        {onlyTypeSafe && (
           <ToggleList>
             <ToggleItem
               label='TypeSafe 长上下文'
-              desc='仅向 TypeSafe 官方接口发送长上下文请求头。单题与整次请求上限均为 262K Token，含审核问题。送模字符上限和超时需单独设置。'
+              desc='仅限全部地址为 TypeSafe 官方接口。完整请求中的工具返回文本会作为审核证据发送。单题和整次请求各限 262K Token，含审核问题。本地最多 20 万个 UTF-16 代码单元，超时最长 30 秒。'
             >
               <Switch
                 aria-label='TypeSafe 长上下文'
@@ -1205,9 +1223,9 @@ export function ModelSettings({
               id='jev-state'
               type='number'
               min={256}
-              max={longContext ? 1048576 : 64000}
+              max={longContext ? 200000 : 64000}
               className='tabular-nums'
-              value={draft.max_state_chars ?? 16000}
+              value={stateChars}
               onChange={(e) =>
                 setDraft({ ...draft, max_state_chars: Number(e.target.value) })
               }

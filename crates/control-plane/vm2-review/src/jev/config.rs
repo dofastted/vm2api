@@ -9,7 +9,7 @@
 
 use vm2_jscompat::json::{Object, Value, to_js_string};
 use vm2_jscompat::regexp::{Re, Regex};
-use vm2_jscompat::string::{JsString, eq_str, slice_head, to_lower, trim, w};
+use vm2_jscompat::string::{JsString, eq_str, lossy, slice_head, to_lower, trim, w};
 
 use super::builtins::JevBuiltins;
 use super::scope::{pairs_from_legacy_plans, scope_list, scope_pairs};
@@ -28,7 +28,7 @@ pub const TIMEOUT_DEFAULT: i64 = 4000;
 /// Local limits are UTF-16 units and milliseconds. The provider's 262k token
 /// window also includes the questions and cannot be inferred from string length.
 pub const fn state_limit(long_context: bool) -> usize {
-    if long_context { 1_048_576 } else { 64_000 }
+    if long_context { 200_000 } else { 64_000 }
 }
 
 pub const fn timeout_limit(long_context: bool) -> i64 {
@@ -322,6 +322,46 @@ fn normalize_keys(raw: &Value) -> Vec<JsString> {
     list
 }
 
+/// Both request paths accept a base, a full URL, or a key bound to its own URL.
+/// Check the whole pool before increasing the document budget, not just the first host.
+pub fn is_typesafe_base(base: &str) -> bool {
+    super::http::is_typesafe_systemone(&lossy(&decision_url(&w(base))))
+}
+
+pub fn is_typesafe_key_line(line: &str) -> bool {
+    let target = line.split_whitespace().next().unwrap_or_default();
+    !target.starts_with("https://") && !target.starts_with("http://") || is_typesafe_base(target)
+}
+
+fn official_targets(base: Option<&Value>, keys: &Value, endpoints: Option<&Value>) -> bool {
+    let official = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .is_some_and(|s| is_typesafe_base(&lossy(s)))
+    };
+    let bound_keys_ok = |row: &Value| {
+        let key_ok = |key: &Value| {
+            key.as_str()
+                .is_some_and(|s| is_typesafe_key_line(&lossy(s)))
+        };
+        match row.get("api_keys") {
+            Some(Value::Array(keys)) => keys.iter().all(key_ok),
+            Some(_) => false,
+            None => row
+                .get("api_key")
+                .is_none_or(|key| key.is_nullish() || key_ok(key)),
+        }
+    };
+    official(base)
+        && bound_keys_ok(keys)
+        && match endpoints {
+            None => true,
+            Some(Value::Array(rows)) => rows
+                .iter()
+                .all(|row| official(row.get("base_url")) && bound_keys_ok(row)),
+            _ => false,
+        }
+}
+
 // ------------------------------------------------------------------------------- normalization
 
 /// `defaultJevConfig()` (raw, not normalized: no `questions`).
@@ -367,8 +407,9 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
         Some(v @ Value::Object(_)) => v,
         _ => return normalize_jev_config(b, Some(&default_jev_config(b))),
     };
-    let long_context =
-        provider_of(get(raw, "provider")).0 == "jev" && is_true(get(raw, "typesafe_long_context"));
+    let long_context = is_true(raw.get("typesafe_long_context"))
+        && provider_of(raw.get("provider")).0 == "jev"
+        && official_targets(raw.get("base_url"), raw, raw.get("endpoints"));
     let timeout = number(get(raw, "timeout_ms"));
     let account_types = scope_list(get(raw, "account_types"));
     let account_plan_types = scope_list(get(raw, "account_plan_types"));
@@ -1008,10 +1049,21 @@ fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec
     if has(o, "api_key") && !matches!(o.get("api_key"), Some(Value::Null | Value::String(_))) {
         problems.push(w("api_key 必须是字符串"));
     }
-    // A partial update inherits the stored provider and opt-in.
+    // Validate the effective pool, including key replacements in partial updates.
     let effective = |key: &str| o.get(key).or_else(|| current.and_then(|c| c.get(key)));
-    let long_context = provider_of(effective("provider")).0 == "jev"
-        && is_true(effective("typesafe_long_context"));
+    let long_context = is_true(effective("typesafe_long_context"));
+    if long_context {
+        let keys = if has(o, "api_keys") || has(o, "api_key") {
+            body
+        } else {
+            current.unwrap_or(body)
+        };
+        if provider_of(effective("provider")).0 != "jev"
+            || !official_targets(effective("base_url"), keys, effective("endpoints"))
+        {
+            problems.push(w("长上下文只支持全部地址均为 TypeSafe 官方接口的 Jev 配置"));
+        }
+    }
     let max_timeout = timeout_limit(long_context);
     let max_chars = state_limit(long_context);
     if has(o, "timeout_ms") {
@@ -1208,6 +1260,19 @@ pub fn apply_jev_patch(
         cur.get("api_keys").cloned().unwrap_or(Value::Null)
     };
     merged.set("api_keys", api_keys);
+    // A switch-only opt-out clamps the existing values instead of resetting both to defaults.
+    if is_true(cur.get("typesafe_long_context"))
+        && matches!(patch.get("typesafe_long_context"), Some(Value::Bool(false)))
+    {
+        for (key, ceiling) in [
+            ("timeout_ms", TIMEOUT_MAX as f64),
+            ("max_state_chars", state_limit(false) as f64),
+        ] {
+            if !patch.has(key) && number(cur.get(key)) > ceiling {
+                merged.set(key, Value::Number(ceiling));
+            }
+        }
+    }
     let patterns = if patch.has("patterns") {
         patch.get("patterns")
     } else {
