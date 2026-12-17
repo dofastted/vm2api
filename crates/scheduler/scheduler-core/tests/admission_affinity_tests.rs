@@ -4450,6 +4450,181 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
 }
 
 #[tokio::test]
+async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_sticky_session() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("pool_ready_slots"),
+            session_overflow_policy: SessionOverflowPolicy::Strict,
+            session_busy_wait_ms: 0,
+            queue_wait_ms: 0,
+            unbound_idle_first_window_seconds: 0,
+            members: vec![member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0)],
+            ..Default::default()
+        }],
+        nodes: vec![node_cfg(
+            "claude_vm:vm1",
+            NodeType::ClaudeVm,
+            "vm1",
+            Provider::Anthropic,
+            9,
+            4,
+            4,
+        )],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    // Seed a committed session pin on vm1 (the session whose process is resident in the kernel).
+    let seed = eng
+        .acquire(base_req(
+            "seed_pin",
+            "pool_ready_slots",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_pin",
+            None,
+        ))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: seed.lease_id.clone(),
+    });
+    release_ok(&eng, &seed.lease_id);
+
+    // The wrap kernel reports every process slot taken (`ready_slots == 0`).
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            kernel_ready_slots: Some(0),
+            ..Default::default()
+        }],
+    });
+    let live = eng.live_snapshot();
+    let node = &live.nodes[0];
+    assert!(node.schedulable, "a full kernel must not flip schedulable");
+    assert_eq!(node.kernel_ready_slots, Some(0));
+
+    // A NEW session is refused admission for this node (nothing else in the pool).
+    let mut req_new = base_req(
+        "new_session",
+        "pool_ready_slots",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_new",
+        None,
+    );
+    req_new.no_queue = true;
+    let err_new = eng.acquire(req_new).await.unwrap_err();
+    assert_eq!(err_new.code(), ErrorCode::PoolExhausted);
+
+    // The session already resident on the kernel keeps being served by its own process.
+    let resumed = eng
+        .acquire(base_req(
+            "pin_resumed",
+            "pool_ready_slots",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_pin",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resumed.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(resumed.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&eng, &resumed.lease_id);
+
+    // A freed slot re-admits new sessions again.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            kernel_ready_slots: Some(2),
+            ..Default::default()
+        }],
+    });
+    let mut req_new2 = base_req(
+        "new_session2",
+        "pool_ready_slots",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_new2",
+        None,
+    );
+    req_new2.no_queue = true;
+    let admitted = eng.acquire(req_new2).await.unwrap();
+    assert_eq!(admitted.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &admitted.lease_id);
+}
+
+#[tokio::test]
+async fn kernel_ready_slots_not_reported_leaves_admission_to_the_seat_estimate() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("pool_ready_none"),
+            session_overflow_policy: SessionOverflowPolicy::Strict,
+            session_busy_wait_ms: 0,
+            queue_wait_ms: 0,
+            unbound_idle_first_window_seconds: 0,
+            members: vec![member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0)],
+            ..Default::default()
+        }],
+        nodes: vec![node_cfg(
+            "claude_vm:vm1",
+            NodeType::ClaudeVm,
+            "vm1",
+            Provider::Anthropic,
+            9,
+            4,
+            4,
+        )],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    // No kernel report at all (a native or not-yet-probed slot): admission is unchanged.
+    let mut req = base_req(
+        "plain",
+        "pool_ready_none",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_x",
+        None,
+    );
+    req.no_queue = true;
+    let got = eng.acquire(req).await.unwrap();
+    assert_eq!(got.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &got.lease_id);
+    assert_eq!(eng.live_snapshot().nodes[0].kernel_ready_slots, None);
+}
+
+#[tokio::test]
 async fn keep_pin_on_model_gate_stand_in_remembers_reuses_reborrows_and_clears_on_ungated_spill() {
     let eng = SchedulerEngine::new(EngineOptions::default());
     let mut vm1_cfg = node_cfg(
