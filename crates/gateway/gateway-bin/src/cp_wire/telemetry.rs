@@ -231,6 +231,14 @@ pub fn node_probe_target(cluster: &vm2_cluster::manager::ClusterManager, vm: &Va
 }
 
 /// The kernel probe `pool-maintenance` runs (`workerHealth: rustKernelHealth`).
+/// `node_key` of a serialized health-probe update (always present in every update we build).
+fn ready_key(u: &Value) -> scheduler_proto::NodeKey {
+    u.get("node_key")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
 pub type HealthProbe = Arc<dyn Fn(Value, u64) -> BoxFut<'static, Value> + Send + Sync>;
 
 /// `pool-maintenance` (pool-scheduler.mjs:1360 `maintain()`): probe every running, schedulable,
@@ -289,6 +297,15 @@ pub fn build_pool_health(
         now: Arc::new(vm2_jscompat::time::now_millis),
         on_answer: Arc::new(move |u: Value| {
             if let Ok(upd) = serde_json::from_value::<NodeTelemetryUpdate>(u) {
+                // The kernel capacity fact is a data-plane observation: under default
+                // ownership (`ClaudeVm` is data-plane owned) a ControlPlane-only batch is
+                // ignored by `apply_telemetry_scoped`, so the number would never reach the
+                // admission state. Split it into its own DataPlane batch; the health-derived
+                // `schedulable`/`kernel_busy`/`runtime_max_concurrency` fields keep their
+                // existing ControlPlane ownership semantics.
+                let ready = upd.kernel_ready_slots;
+                let mut upd = upd;
+                upd.kernel_ready_slots = None;
                 let _ = engine.update_telemetry_from(
                     TelemetrySource::ControlPlane,
                     TelemetryBatchRequest {
@@ -296,6 +313,19 @@ pub fn build_pool_health(
                         nodes: vec![upd],
                     },
                 );
+                if ready.is_some() {
+                    let _ = engine.update_telemetry_from(
+                        TelemetrySource::DataPlane,
+                        TelemetryBatchRequest {
+                            source: TelemetrySource::DataPlane,
+                            nodes: vec![NodeTelemetryUpdate {
+                                node_key: ready_key(&u),
+                                kernel_ready_slots: ready,
+                                ..Default::default()
+                            }],
+                        },
+                    );
+                }
             }
         }),
     })
@@ -359,7 +389,23 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
             let update = if unanswered {
                 serde_json::json!({ "node_key": key, "schedulable": false, "unschedulable_reason": "worker_unhealthy" })
             } else {
-                let busy = vm2_schedcfg::gate::kernel_busy(Some(&kept));
+                let mut busy = vm2_schedcfg::gate::kernel_busy(Some(&kept));
+                // Pure capacity exhaustion (`ready_slots == 0` on an otherwise healthy,
+                // non-recovering kernel with a live cli process) is NOT kernel business:
+                // `health::busy` would flag it via `!cli_ready + cli_pid > 0` and block even
+                // sticky sessions in the admission CAS. Leave it to the numeric
+                // `kernel_ready_slots` gate, which exempts resident sessions.
+                if busy
+                    && vm2_schedcfg::gate::extract_kernel_ready_slots(Some(&kept)) == Some(0)
+                    && kept.get("healthy") != Some(&Value::Bool(false))
+                    && kept.get("recovering") != Some(&Value::Bool(true))
+                    && kept
+                        .get("cli_pid")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|p| p > 0.0)
+                {
+                    busy = false;
+                }
                 let ok = kept.get("ok") == Some(&Value::Bool(true)) || busy;
                 serde_json::json!({
                     "node_key": key,

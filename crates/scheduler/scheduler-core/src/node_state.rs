@@ -1060,12 +1060,14 @@ impl NodeMutable {
                 self.kernel_busy = v;
             }
         }
-        if let Some(v) = upd.kernel_ready_slots {
+        if let Some(v) = &upd.kernel_ready_slots {
             if !control_plane_only {
-                if self.kernel_ready_slots == Some(0) && v > 0 {
+                // `Some(None)` withdraws a previous numeric report (kernel switched to one
+                // that no longer reports the field); a missing field keeps the old value.
+                if self.kernel_ready_slots == Some(0) && v.map_or(true, |n| n > 0) {
                     became_freer = true;
                 }
-                self.kernel_ready_slots = Some(v);
+                self.kernel_ready_slots = *v;
             }
         }
         if (!prev_eff_sched && self.effective_schedulable())

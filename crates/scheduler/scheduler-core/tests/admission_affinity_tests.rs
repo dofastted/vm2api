@@ -4509,7 +4509,7 @@ async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_sticky_sessio
         source: TelemetrySource::DataPlane,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm1"),
-            kernel_ready_slots: Some(0),
+            kernel_ready_slots: Some(Some(0)),
             ..Default::default()
         }],
     });
@@ -4569,7 +4569,7 @@ async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_sticky_sessio
         source: TelemetrySource::DataPlane,
         nodes: vec![NodeTelemetryUpdate {
             node_key: CompactString::const_new("claude_vm:vm1"),
-            kernel_ready_slots: Some(2),
+            kernel_ready_slots: Some(Some(2)),
             ..Default::default()
         }],
     });
@@ -4660,6 +4660,39 @@ async fn kernel_ready_slots_not_reported_leaves_admission_to_the_seat_estimate()
         !entry.restricted,
         "a node without a kernel report must not be restricted by this feature"
     );
+
+    // An explicit withdrawal (`Some(None)`) after a numeric zero report clears the
+    // capacity gate and wakes waiters (kernel switched to one that no longer reports).
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            kernel_ready_slots: Some(Some(0)),
+            ..Default::default()
+        }],
+    });
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            kernel_ready_slots: Some(None),
+            ..Default::default()
+        }],
+    });
+    let live2 = eng.live_snapshot();
+    assert_eq!(live2.nodes[0].kernel_ready_slots, None);
+    let mut req2 = base_req(
+        "after_withdrawal",
+        "pool_ready_none",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_w",
+        None,
+    );
+    req2.no_queue = true;
+    let got2 = eng.acquire(req2).await.unwrap();
+    assert_eq!(got2.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &got2.lease_id);
 }
 
 #[tokio::test]

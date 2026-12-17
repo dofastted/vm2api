@@ -164,11 +164,16 @@ pub struct NodeTelemetryUpdate {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_busy: Option<bool>,
     /// Free process slots of the wrap kernel (`ready_slots` from `/internal/health`),
-    /// when it reports a number. `Some(0)` means every resident `cli-node` process
-    /// slot is taken, so a NEW session would be refused by the kernel itself;
-    /// `None` (no numeric report) leaves admission to the seat estimate.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kernel_ready_slots: Option<u32>,
+    /// when it reports a number. `Some(Some(0))` means every resident `cli-node`
+    /// process slot is taken, so a NEW session would be refused by the kernel itself;
+    /// `Some(None)` explicitly withdraws a previous numeric report (kernel switched or
+    /// downgraded); a missing field is an incremental update that keeps the old value.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub kernel_ready_slots: Option<Option<u32>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_capabilities: Option<BTreeMap<String, bool>>,
     #[serde(

@@ -114,7 +114,9 @@ pub fn extract_kernel_ready_slots(h: Js<'_>) -> Option<u32> {
         return None;
     };
     let n = n.as_f64()?;
-    (n.fract() == 0.0 && n >= 0.0).then_some(n as u32)
+    // Reject integers beyond `u32::MAX` (a saturating `as u32` cast would turn them into
+    // misleading values) and keep the "not reported" fallback for them.
+    (n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&n)).then_some(n as u32)
 }
 
 /// `extractKernelMaxConcurrency(health)` (pool-scheduler.mjs:131).
@@ -944,6 +946,13 @@ mod kernel_ready_slots_tests {
         );
         assert_eq!(
             extract_kernel_ready_slots(Some(&json!({"ready_slots": -1}))),
+            None
+        );
+        // Beyond `u32::MAX` must stay "not reported" (a saturating cast would lie).
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({
+                "ready_slots": u32::MAX as i64 + 1
+            }))),
             None
         );
         assert_eq!(extract_kernel_ready_slots(None), None);
