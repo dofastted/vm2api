@@ -276,10 +276,13 @@ if [ -z "${VM2API_ADMIN_USER:-}" ]; then
   env_upsert_if_empty VM2API_ADMIN_USER admin "$ENVF"
 fi
 if [ -z "${VM2API_ADMIN_PASSWORD:-}" ]; then
-  VM2API_ADMIN_PASSWORD=123456
+  # Never seed a publicly known password on a panel that may be bound to 0.0.0.0 (#4436).
+  # Generate a unique one and point the operator at the 0600 .env instead of logging it.
+  VM2API_ADMIN_PASSWORD="$(rand_hex | cut -c1-32)"
   export VM2API_ADMIN_PASSWORD
-  env_upsert_if_empty VM2API_ADMIN_PASSWORD 123456 "$ENVF"
-  echo "vm2api: VM2API_ADMIN_PASSWORD was empty; using default admin / 123456 (change after login)." >&2
+  env_upsert_if_empty VM2API_ADMIN_PASSWORD "$VM2API_ADMIN_PASSWORD" "$ENVF"
+  echo "vm2api: VM2API_ADMIN_PASSWORD was empty; generated a unique admin password." >&2
+  echo "vm2api: read it with: grep '^VM2API_ADMIN_PASSWORD=' ${ENVF}" >&2
 fi
 if [ -z "${VM2API_API_KEY:-}" ] && [ -z "${KIN_API_KEY:-}" ]; then
   VM2API_API_KEY="$(rand_hex)"
