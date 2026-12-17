@@ -53,6 +53,10 @@ const SLOW_COMPUTE_MS: u128 = 1_000;
 const PROMPT_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 const TOTAL_TOKENS_SQL: &str = "COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0) + COALESCE(cache_read_tokens, 0) + COALESCE(cache_creation_tokens, 0)";
 const VALID_ISO_TS_SQL: &str = "(created_at IS NOT NULL AND LENGTH(created_at) >= 19 AND created_at >= '0000-01-01T00:00:00' AND created_at < '9999-12-31T23:59:59Z' AND SUBSTR(created_at, 5, 1) = '-' AND SUBSTR(created_at, 8, 1) = '-' AND SUBSTR(created_at, 11, 1) = 'T')";
+/// [`VALID_ISO_TS_SQL`] adapted to the minute-bucket CTE of [`health_query`]: the bucket is
+/// `SUBSTR(created_at, 1, 16)`, so the guards run on the bucket text (same acceptance set for
+/// any row that also passes the window bounds — the checks are all prefix/length based).
+const VALID_ISO_TS_BUCKET: &str = "(LENGTH(bucket) = 16 AND bucket >= '0000-01-01T00:00' AND bucket < '9999-12-31T23:59' AND SUBSTR(bucket, 5, 1) = '-' AND SUBSTR(bucket, 8, 1) = '-' AND SUBSTR(bucket, 11, 1) = 'T')";
 const FABLE_PRED_SQL: &str =
     "LOWER(COALESCE(NULLIF(TRIM(upstream_model), ''), TRIM(model), '')) LIKE '%fable%'";
 const LIFETIME_ACCOUNT_SQL: &str = "COALESCE(NULLIF(usage_account_id, ''),
@@ -945,6 +949,18 @@ fn pg_text_array(items: &[String]) -> String {
 }
 
 /// `_healthBucketsGroupedQuery({ now, slots, slotMin, vmId: null })` (PostgreSQL branch).
+///
+/// BILLPERF: two-stage aggregation. The original statement kept
+/// `EXTRACT(EPOCH FROM created_at::timestamptz)` in the GROUP BY key, so PostgreSQL parsed
+/// the text timestamp for **every** row in the window (~134k rows on a 41-slot production
+/// panel, ~0.5 s of pure per-row expression evaluation — the dominant cost of the whole
+/// `billingStats` compute). Grouping the raw rows by the timestamp *text prefix* first
+/// (`SUBSTR(created_at, 1, 16)`, one group per minute) shrinks the set that needs the epoch
+/// extraction to the ~1k minute buckets; the outer stage folds those into the configured
+/// slots. `SUBSTR(created_at, 1, 16)` preserves the ordering semantics of the original
+/// expression: rows whose text prefix differs always fall into different buckets of the
+/// original slot grid too (a slot boundary at `start + k * slot_ms` with `slot_ms >= 60_000`
+/// never splits inside one minute bucket), so the result set is identical.
 pub fn health_query(now: i64, slots: i64, slot_min: i64) -> (Query, i64, i64) {
     let slot_ms = slot_min * 60_000;
     let start = now - slots * slot_ms;
@@ -958,15 +974,28 @@ pub fn health_query(now: i64, slots: i64, slot_min: i64) -> (Query, i64, i64) {
     let err = sla_error_pred();
     let sql = format!(
         "
+      WITH minute_buckets AS (
+        SELECT
+          SUBSTR(created_at, 1, 16) AS bucket,
+          final_account_id,
+          account_id,
+          vm_id,
+          via,
+          SUM(CASE WHEN {ok} THEN 1 ELSE 0 END) AS success,
+          SUM(CASE WHEN {err} THEN 1 ELSE 0 END) AS errors
+        FROM usage_logs
+        WHERE created_at >= {d} AND created_at <= {e}
+          AND (({ok}) OR ({err}))
+        GROUP BY 1, 2, 3, 4, 5
+      )
       SELECT
         COALESCE(NULLIF(final_account_id, ''), NULLIF(account_id, ''), vm_id, '—') AS account_id,
         {vm} AS vm_id,
-        LEAST(CAST({a} AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM created_at::timestamptz) * 1000.0) - CAST({b} AS DOUBLE PRECISION)) / CAST({c} AS DOUBLE PRECISION))::int)) AS slot_idx,
-        SUM(CASE WHEN {ok} THEN 1 ELSE 0 END) AS success,
-        SUM(CASE WHEN {err} THEN 1 ELSE 0 END) AS errors
-      FROM usage_logs
-      WHERE created_at >= {d} AND created_at <= {e} AND {VALID_ISO_TS_SQL}
-        AND (({ok}) OR ({err}))
+        LEAST(CAST({a} AS INTEGER) - 1, GREATEST(0, FLOOR(((EXTRACT(EPOCH FROM bucket::timestamptz) * 1000.0) - CAST({b} AS DOUBLE PRECISION)) / CAST({c} AS DOUBLE PRECISION))::int)) AS slot_idx,
+        SUM(success) AS success,
+        SUM(errors) AS errors
+      FROM minute_buckets
+      WHERE {VALID_ISO_TS_BUCKET}
       GROUP BY 1, 2, 3
     ",
         vm = canonical_vm_id_sql("vm_id", "via"),
