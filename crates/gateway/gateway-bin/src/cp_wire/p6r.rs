@@ -2074,12 +2074,22 @@ impl P6Runtime {
                 ..Default::default()
             }
             .with_activity(&self.engine, vm_id, &account_id);
-            let _ = self.accounts.quota.ingest_oauth_usage(
+            let saved = self.accounts.quota.ingest_oauth_usage(
                 &account_id,
                 &Value::Object(ingest_doc),
                 &opts,
                 now_ms() as f64,
             );
+            if let Some((acc, _)) = &saved {
+                // The kernel's official-CC usage stats are persisted: surface a hard
+                // rejected/100% official reading to the scheduler quota gate (wrap slots
+                // never flow passive rate-limit headers back on this path).
+                crate::cp_wire::usage::push_official_quota_admission(
+                    &self.engine,
+                    vm_id,
+                    acc.get("unified"),
+                );
+            }
         }
 
         let tier = stats

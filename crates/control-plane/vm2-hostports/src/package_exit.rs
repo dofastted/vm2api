@@ -166,6 +166,11 @@ impl ControllerPackageExit {
     }
 }
 
+// Unnamed proxies are exported with a JSON null. Do not stringify it as a name.
+fn package_proxy_label(spec: &JsObject) -> Option<&str> {
+    spec.get("label").and_then(JsValue::as_str)
+}
+
 impl PackageExit for ControllerPackageExit {
     fn exists(&self, proxy_id: &str) -> bool {
         self.with(|c| c.pool.pool.row(proxy_id).is_some())
@@ -194,19 +199,19 @@ impl PackageExit for ControllerPackageExit {
     ) -> Result<(String, bool), Fail> {
         let r = self.with(|c| {
             let owner_v = owner.map(JsValue::from);
-            let label = spec.get("label").map(JsValue::to_js_string);
-            let (created, row) = c
-                .pool
-                .ensure_socks(spec, owner_v.as_ref(), label.as_deref())
-                .map_err(|e| {
-                    let kind = spec
-                        .get("kind")
-                        .filter(|v| v.truthy())
-                        .map(JsValue::to_js_string)
-                        .unwrap_or_else(|| "socks5".into())
-                        .to_uppercase();
-                    fail(e.code_str(), &format!("{kind} 无法写入"))
-                })?;
+            let label = package_proxy_label(spec);
+            let (created, row) =
+                c.pool
+                    .ensure_socks(spec, owner_v.as_ref(), label)
+                    .map_err(|e| {
+                        let kind = spec
+                            .get("kind")
+                            .filter(|v| v.truthy())
+                            .map(JsValue::to_js_string)
+                            .unwrap_or_else(|| "socks5".into())
+                            .to_uppercase();
+                        fail(e.code_str(), &format!("{kind} 无法写入"))
+                    })?;
             let id = row.get("id").map(JsValue::to_js_string).unwrap_or_default();
             // domain_forward / dns_disable_svcb_https flags of a new or unbound row.
             let mut flag_patch = JsObject::new();
@@ -320,5 +325,54 @@ impl PackageExit for ControllerPackageExit {
                 let _ = c.pool.remove(p);
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm2_slot::proxy_pool::Pool;
+
+    fn spec() -> JsObject {
+        JsObject::new()
+            .with("kind", "socks5")
+            .with("host", "192.0.2.1")
+            .with("port", 1080.0)
+    }
+
+    #[test]
+    fn empty_package_label_does_not_create_a_literal_null_name() {
+        let exported = vm2_slot::package::proxy_document(Some(&JsValue::Object(spec())), None);
+        let exported = exported.as_object().unwrap();
+        assert_eq!(exported.get("label"), Some(&JsValue::Null));
+        for fields in [spec(), exported.clone(), spec().with("label", "  ")] {
+            let mut pool = Pool::load(&[], None, 0);
+            let (created, row) = pool
+                .ensure_socks(&fields, None, package_proxy_label(&fields))
+                .unwrap();
+            assert!(created);
+            assert!(row.get("label").and_then(JsValue::as_str).is_none());
+        }
+    }
+
+    #[test]
+    fn proxy_label_is_preserved_on_create_and_reuse() {
+        let mut pool = Pool::load(&[], None, 0);
+        let named = spec().with("label", "  Office  ");
+        let (created, row) = pool
+            .ensure_socks(&named, None, package_proxy_label(&named))
+            .unwrap();
+        assert!(created);
+        assert_eq!(row.get("label").and_then(JsValue::as_str), Some("Office"));
+        let unnamed = spec().with("label", JsValue::Null);
+        let (created, reused) = pool
+            .ensure_socks(&unnamed, None, package_proxy_label(&unnamed))
+            .unwrap();
+        assert!(!created);
+        assert_eq!(reused.get("id"), row.get("id"));
+        assert_eq!(
+            reused.get("label").and_then(JsValue::as_str),
+            Some("Office")
+        );
     }
 }

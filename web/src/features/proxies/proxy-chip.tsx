@@ -1,5 +1,5 @@
 import { useMutation, useQuery } from '@tanstack/react-query'
-import type { Vm } from '@/types/panel-vm'
+import type { ProxyGeo, Vm } from '@/types/panel-vm'
 import { Globe } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
@@ -56,13 +56,38 @@ export function ProxyChip({
         method: 'POST',
       }) as Promise<{
         // api() 已拆掉 { ok, data } 外壳。
-        geo?: { ip?: string; country?: string; city?: string; isp?: string }
+        proxy_id?: string
+        geo?: ProxyGeo | null
       }>,
     onSuccess: (res, _vars, toastId) => {
-      const geo = res?.geo || {}
+      const geo = res?.geo
+      const ip = geo?.ip?.trim()
+      if (!geo || geo.error || !ip) {
+        // A successful connectivity check does not imply a fresh exit IP.
+        // Only show a previous reading when it belongs to this exact binding.
+        const cached = vm.proxy?.geo
+        if (
+          !nodeLocal &&
+          res?.proxy_id &&
+          res.proxy_id === vm.proxy?.id &&
+          cached?.ip?.trim() &&
+          cached.checked_at &&
+          !cached.error
+        ) {
+          toast.warning(
+            `本次未获取到出口 IP，上次记录为 ${cached.ip.trim()}。请在代理管理中点击“测地理”。`,
+            { id: toastId }
+          )
+          return
+        }
+        toast.error('未获取到出口 IP，请在代理管理中点击“测地理”。', {
+          id: toastId,
+        })
+        return
+      }
       const where = [geo.country, geo.city].filter(Boolean).join(' · ')
       toast.success(
-        `出口 ${geo.ip || '未知'}${where ? ` · ${where}` : ''}${geo.isp ? ` · ${geo.isp}` : ''}`,
+        `出口 ${ip}${where ? ` · ${where}` : ''}${geo.isp ? ` · ${geo.isp}` : ''}`,
         { id: toastId }
       )
       // 本地代理的结果写回那台 VPS 的代理行，代理池页同步刷新。

@@ -49,3 +49,6 @@ tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+vm2-sched-helpers.workspace = true
