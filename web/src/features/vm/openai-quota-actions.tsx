@@ -88,6 +88,24 @@ function useOpenaiQuotaActions(vm: Vm) {
   }
 }
 
+export function CodexQuotaRetry({ vm }: { vm: Vm }) {
+  const { busy, queryQuota } = useOpenaiQuotaActions(vm)
+  const canUse = useVmPerms().credential
+  if (!canUse) return null
+  return (
+    <Button
+      type='button'
+      size='sm'
+      variant='outline'
+      disabled={busy}
+      onClick={() => queryQuota.mutate()}
+    >
+      <RefreshCw className={cn('size-3', busy && 'animate-spin')} />
+      {busy ? '刷新中' : '刷新额度'}
+    </Button>
+  )
+}
+
 export function OpenaiQuotaActions({
   vm,
   compact = false,
