@@ -174,6 +174,18 @@ pub trait UserStore: Send + Sync {
         password_hash: &str,
         now_iso: &str,
     ) -> Result<Option<PanelUserRecord>, StoreError>;
+
+    /// Replace one account's password hash; `Ok(false)` when no live row matched.
+    ///
+    /// Only the host-side factory-password recovery calls this
+    /// ([`crate::auth::rotate_public_default_admin_password`], #4436); panel password changes keep
+    /// going through the users handler so they stay audited and validated.
+    async fn set_password_hash(
+        &self,
+        id: &str,
+        password_hash: &str,
+        now_iso: &str,
+    ) -> Result<bool, StoreError>;
 }
 
 /// In-memory users (tests).
@@ -253,6 +265,22 @@ impl UserStore for MemoryUsers {
         };
         self.rows.lock().push(rec.clone());
         Ok(Some(rec))
+    }
+
+    async fn set_password_hash(
+        &self,
+        id: &str,
+        password_hash: &str,
+        _now_iso: &str,
+    ) -> Result<bool, StoreError> {
+        let mut rows = self.rows.lock();
+        match rows.iter_mut().find(|r| r.id == id) {
+            Some(rec) => {
+                rec.password_hash = password_hash.to_owned();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 }
 
@@ -342,6 +370,24 @@ impl UserStore for PgUsers {
             Err(e) if e.code().map(|c| c.code()) == Some("23505") => Ok(None),
             Err(e) => Err(pg_err(e)),
         }
+    }
+
+    async fn set_password_hash(
+        &self,
+        id: &str,
+        password_hash: &str,
+        now_iso: &str,
+    ) -> Result<bool, StoreError> {
+        let client = pg_client(&self.pool).await?;
+        let n = client
+            .execute(
+                "UPDATE users SET password_hash = $1, updated_at = $2 \
+                 WHERE id = $3 AND deleted_at IS NULL",
+                &[&password_hash, &now_iso, &id],
+            )
+            .await
+            .map_err(pg_err)?;
+        Ok(n > 0)
     }
 }
 

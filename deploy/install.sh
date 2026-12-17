@@ -38,8 +38,9 @@ NO_START=0
 SYNC_WRAP=1
 FROM_SOURCE=0
 DEFAULT_ADMIN_USER="admin"
-DEFAULT_ADMIN_PASSWORD="123456"
-WROTE_DEFAULT_PASSWORD=0
+# The old factory credential (#4436): only ever matched to rotate it away, never written.
+LEGACY_PUBLIC_PASSWORD="123456"
+WROTE_GENERATED_PASSWORD=0
 HOST_ARCH=""
 REQUESTED_ARCH=""
 GEMINI_PAYLOAD_SOURCE=""
@@ -648,12 +649,8 @@ guide_auth_error() {
   echo "  识别: 总览「加载失败」或 toast「鉴权失效，请重新登录」"
   echo "  处理: 打开登录页，不要直接进总览"
   echo "    http://127.0.0.1:${port}/cc#/login"
-  if [ "${WROTE_DEFAULT_PASSWORD:-0}" = 1 ]; then
-    echo "  默认账密: admin / 123456（本次写入的空密码默认值，登录后请改）"
-  else
-    echo "  已有密码见:"
-    echo "    grep '^VM2API_ADMIN_PASSWORD=' ${INSTALL_DIR}/.env"
-  fi
+  echo "  账号: ${DEFAULT_ADMIN_USER}，密码见:"
+  echo "    grep '^VM2API_ADMIN_PASSWORD=' ${INSTALL_DIR}/.env"
   echo ""
 }
 
@@ -664,12 +661,11 @@ print_login_banner() {
   echo ""
   info "管理台登录: http://127.0.0.1:${port}/cc#/login"
   info "探活:       curl -sS --noproxy '*' http://127.0.0.1:${port}/health"
-  if [ "${WROTE_DEFAULT_PASSWORD:-0}" = 1 ]; then
-    info "默认账号:   ${DEFAULT_ADMIN_USER}"
-    info "默认密码:   ${DEFAULT_ADMIN_PASSWORD}（仅空字段写入；请登录后尽快改）"
-  else
-    info "管理台密码见 ${INSTALL_DIR}/.env 的 VM2API_ADMIN_PASSWORD"
+  info "管理台账号: ${DEFAULT_ADMIN_USER}"
+  if [ "${WROTE_GENERATED_PASSWORD:-0}" = 1 ]; then
+    info "本次已生成随机密码（未打印到终端或日志）"
   fi
+  info "管理台密码见 ${INSTALL_DIR}/.env 的 VM2API_ADMIN_PASSWORD"
   info "若总览报鉴权失效: 先打开上面的登录页"
 }
 
@@ -719,9 +715,19 @@ ensure_env() {
   fi
   chmod 600 "$envf" || true
   env_set_if_empty VM2API_ADMIN_USER "$DEFAULT_ADMIN_USER" || true
-  if env_set_if_empty VM2API_ADMIN_PASSWORD "$DEFAULT_ADMIN_PASSWORD"; then
-    WROTE_DEFAULT_PASSWORD=1
-    ok "已补默认管理台账密  ${DEFAULT_ADMIN_USER} / ${DEFAULT_ADMIN_PASSWORD}（只填空，已有密码未改）"
+  # Generate a unique admin password instead of the publicly known default (#4436).
+  # Only empty fields are filled; an existing password is never overwritten, and the
+  # generated value is not echoed to the terminal or logs — it lives in the 0600 .env.
+  if env_set_if_empty VM2API_ADMIN_PASSWORD "$(gen_secret | cut -c1-32)"; then
+    WROTE_GENERATED_PASSWORD=1
+    ok "已生成管理台随机密码（只填空，已有密码未改）"
+  elif [ "$(env_get VM2API_ADMIN_PASSWORD)" = "$LEGACY_PUBLIC_PASSWORD" ]; then
+    # The panel no longer accepts the public factory password (#4436). Rotate it here so a
+    # one-click upgrade does not lock the operator out: the panel's startup recovery then
+    # moves the stored admin hash onto this value. Only this exact legacy value is replaced.
+    env_set VM2API_ADMIN_PASSWORD "$(gen_secret | cut -c1-32)"
+    WROTE_GENERATED_PASSWORD=1
+    warn "管理台仍在使用公开的出厂密码，已换成随机密码（面板启动时自动同步到账号）"
   else
     info "保留已有管理台密码"
   fi

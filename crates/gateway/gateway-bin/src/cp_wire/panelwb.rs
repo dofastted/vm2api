@@ -679,6 +679,9 @@ pub async fn boot(store: &vm2_store::Store, state: &vm2_panel::PanelState) {
         vm2_jscompat::time::now_millis() as i64,
     )
     .await;
+    // Host-side recovery for #4436: an install still on the public factory password can no longer
+    // sign in, so a new VM2API_ADMIN_PASSWORD in the 0600 .env plus a restart rotates it here.
+    vm2_panel::auth::rotate_public_default_admin_password(state).await;
 }
 
 /// Per-slot active lifecycle summaries for `/api/panel/vms`.

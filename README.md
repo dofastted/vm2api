@@ -216,7 +216,7 @@ docker compose pull && docker compose up -d
 
 服务启动后，系统暴露统一服务端口（默认 `8787`）：
 
-- **登录与管理台**：`http://<您的IP>:8787/cc#/login`（亦可用 `http://<您的IP>:8787/console` 进入欢迎页后点「登录」）。默认账号 `admin` / `123456`，或由 `.env` 中 `VM2API_ADMIN_USER` / `VM2API_ADMIN_PASSWORD` 指定。
+- **登录与管理台**：`http://<您的IP>:8787/cc#/login`（亦可用 `http://<您的IP>:8787/console` 进入欢迎页后点「登录」）。默认账号 `admin`；密码在首次启动时随机生成并写入 `.env`，用 `grep '^VM2API_ADMIN_PASSWORD=' .env` 取回（也可自行在 `.env` 里预设 `VM2API_ADMIN_USER` / `VM2API_ADMIN_PASSWORD`）。
 - **服务健康探活**：`GET http://<您的IP>:8787/health`（升级排空期间可能返回 503 `shutting_down`）
 - **Anthropic 协议调用**：`POST http://<您的IP>:8787/v1/messages`
 - **OpenAI 兼容协议**：`POST http://<您的IP>:8787/v1/chat/completions`
@@ -402,7 +402,7 @@ curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install
 ```
 
 After deployment, access:
-- **Login / console**: `http://<YOUR_IP>:8787/cc#/login` (or `/console` welcome → Sign in). Default `admin` / `123456` unless set in `.env`.
+- **Login / console**: `http://<YOUR_IP>:8787/cc#/login` (or `/console` welcome → Sign in). User `admin`; the password is generated on first start and written to `.env` — read it with `grep '^VM2API_ADMIN_PASSWORD=' .env`, or preset it in `.env`.
 - **Health Check**: `http://<YOUR_IP>:8787/health` (may return 503 `shutting_down` during drain)
 - **API Endpoint**: `POST http://<YOUR_IP>:8787/v1/messages`
 
