@@ -1695,8 +1695,13 @@ fn two_state(
     }
     let mut reasons = Vec::new();
     if let Some((_, reason)) = penalty {
-        reasons.push(if reason.to_lowercase().contains("quota") {
+        let r = reason.to_lowercase();
+        // Upstream overload (529 / "no capacity" 503) is provider-level, not a per-account
+        // rate limit: badge it as upstream overload so the panel does not read 429 限流.
+        reasons.push(if r.contains("quota") {
             "quota_gate_reached"
+        } else if r.contains("overloaded") || r.contains("529") {
+            "upstream_overloaded"
         } else {
             "rate_limited_429"
         });

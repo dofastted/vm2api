@@ -1283,7 +1283,8 @@ pub fn classify_node_with_state(
     // - hard fault (5xx / transport / timeout / auth_error) -> Unavailable (HardFaultCooldown / AuthDead),
     //   preserving all-cooled probeOne.
     // - quota_exhausted -> Available + Restricted(QuotaGateReached) (Gemini forbids probeOne).
-    // - rate_limit_429 / overloaded_529 -> Available + Restricted(RateLimited429) (probeOne allowed).
+    // - rate_limit_429 -> Available + Restricted(RateLimited429); overloaded_529 ->
+    //   Available + Restricted(UpstreamOverloaded). probeOne allowed for both.
     if let Some(st) = st_opt {
         if st.node_cooldown_until_ms > now_ms {
             let reason_str = st.node_cooldown_reason.as_deref().unwrap_or("");
@@ -1301,8 +1302,18 @@ pub fn classify_node_with_state(
                     cls.probe_in_flight = st.probe_in_flight;
                     cls.last_probe_at_ms = st.last_probe_at_ms;
                 }
-            } else if reason_str == "rate_limit_429" || reason_str == "overloaded_529" {
+            } else if reason_str == "rate_limit_429" {
                 cls.push_restrict(RestrictReason::RateLimited429);
+                cls.restricted_band = 2;
+                cls.dispatchable_now = false;
+                cls.note_until(st.node_cooldown_until_ms, now_ms);
+                cls.exclude_reason = Some(ExcludeReason::NodeCooldown);
+                cls.exclude_detail = Some(format!("cooldown_left_ms={left}"));
+                cls.probe_eligible_until_ms = Some(st.node_cooldown_until_ms);
+                cls.probe_in_flight = st.probe_in_flight;
+                cls.last_probe_at_ms = st.last_probe_at_ms;
+            } else if reason_str == "overloaded_529" {
+                cls.push_restrict(RestrictReason::UpstreamOverloaded);
                 cls.restricted_band = 2;
                 cls.dispatchable_now = false;
                 cls.note_until(st.node_cooldown_until_ms, now_ms);
@@ -1581,16 +1592,26 @@ pub fn classify_node_with_state(
             }
             None => {
                 let mut earliest_mc: Option<u64> = None;
+                let mut any_overloaded = false;
                 for mc in st.model_cooldowns.values() {
                     if mc.until_ms > now_ms {
                         earliest_mc = Some(match earliest_mc {
                             Some(prev) => prev.min(mc.until_ms),
                             None => mc.until_ms,
                         });
+                        if mc.reason.as_str() == "overloaded_529" {
+                            any_overloaded = true;
+                        }
                     }
                 }
                 if let Some(until) = earliest_mc {
-                    cls.push_restrict(RestrictReason::RateLimited429);
+                    // 529-overload cooldowns read as upstream overload, not as a per-account
+                    // 429; the panel badge must not say "429 限流" for provider overload.
+                    cls.push_restrict(if any_overloaded {
+                        RestrictReason::UpstreamOverloaded
+                    } else {
+                        RestrictReason::RateLimited429
+                    });
                     cls.restricted_band = cls.restricted_band.max(2);
                     cls.dispatchable_now = false;
                     cls.note_until(until, now_ms);
@@ -2836,6 +2857,116 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         continuing_known_session: false,
         continuing_own_session: false,
     })
+}
+
+#[cfg(test)]
+mod overload_reason_split_tests {
+    use super::*;
+    use scheduler_proto::{ConfigSnapshot, NodeCapacityConfig, WeightTierMode};
+
+    fn codex_node(id: &str) -> BackendNodeConfig {
+        BackendNodeConfig {
+            node_key: CompactString::from(format!("codex_vm:{id}")),
+            node_type: NodeType::CodexVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Openai,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 10,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 2,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        }
+    }
+
+    fn snap_of(node: BackendNodeConfig) -> IndexedSnapshot {
+        IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![node.clone()],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("pool-ol"),
+                members: vec![PoolMemberConfig {
+                    node_key: node.node_key.clone(),
+                    node_type: node.node_type,
+                    node_id: node.node_id.clone(),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    }
+
+    /// An `overloaded_529` node cooldown must badge as `UpstreamOverloaded`, never as the
+    /// per-account `RateLimited429`, while `rate_limit_429` keeps its legacy badge. The
+    /// panel reads these strings verbatim; conflating provider overload with account
+    /// rate-limiting misdirects ops triage.
+    #[test]
+    fn node_cooldown_529_badges_upstream_overloaded_not_429() {
+        let node = codex_node("ol-1");
+        let snap = snap_of(node.clone());
+        let pool = &snap.raw.pools[0];
+        let now_ms: u64 = 1_000;
+
+        for (reason, expect_overloaded) in [("overloaded_529", true), ("rate_limit_429", false)] {
+            let state = Arc::new(NodeRuntimeState::new());
+            {
+                let mut st = state.inner.lock();
+                st.node_cooldown_until_ms = now_ms + 60_000;
+                st.node_cooldown_reason = Some(CompactString::const_new(reason));
+                st.sync_fast(&state.fast);
+            }
+            let (cls, _) = classify_node_with_state(
+                &snap,
+                pool,
+                &pool.members[0],
+                &node,
+                Some(&state.inner.lock()),
+                None,
+                false,
+                false,
+                false,
+                None,
+                now_ms,
+            );
+            assert!(cls.restricted, "{reason} must restrict");
+            assert_eq!(
+                cls.restrict_reasons
+                    .contains(&RestrictReason::UpstreamOverloaded),
+                expect_overloaded,
+                "{reason}: UpstreamOverloaded presence must be {expect_overloaded}, got {:?}",
+                cls.restrict_reasons
+            );
+            assert_eq!(
+                cls.restrict_reasons
+                    .contains(&RestrictReason::RateLimited429),
+                !expect_overloaded,
+                "{reason}: RateLimited429 presence must be {}",
+                !expect_overloaded
+            );
+        }
+    }
 }
 
 #[cfg(test)]
