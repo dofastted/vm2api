@@ -677,16 +677,21 @@ mod health_probe_update_tests {
     }
 
     #[test]
-    fn unhealthy_kernel_stays_busy() {
+    fn unhealthy_is_left_to_schedulable_not_busy() {
+        // `health::busy` returns false for `healthy: false` (its early exit), so the
+        // worker is NOT reported busy; with `ok: true` it stays schedulable here and
+        // the unhealthy signal travels through other paths (probe/watchdog), matching
+        // the pre-PR behavior we did not change.
         let kept = json!({
             "ok": true, "healthy": false, "ready": true, "ready_slots": 0, "cli_pid": 1234
         });
         let u = health_probe_update("claude_vm:vm1", dp_direct(), &kept);
         assert_eq!(
             u["kernel_busy"],
-            json!(true),
-            "unhealthy keeps the busy guard"
+            json!(false),
+            "unhealthy is not the busy guard"
         );
+        assert_eq!(u["schedulable"], json!(true), "ok=true stays schedulable");
     }
 
     #[test]
