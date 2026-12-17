@@ -5719,6 +5719,9 @@ fn build_cc_metadata(draft: &AttemptDraft, ctx: &SlotContext, session_uuid: &str
             .is_some_and(|s| !s.trim().is_empty())
     {
         ctx.tool_id_seed.as_deref().unwrap().trim()
+    } else if is_crag_native && !ctx.slot_id.is_empty() {
+        // A VM and a KVM guest may share an account, but not a device.
+        ctx.slot_id.as_str()
     } else if !ctx.account_id.is_empty() {
         ctx.account_id.as_str()
     } else if !ctx.slot_id.is_empty() {
