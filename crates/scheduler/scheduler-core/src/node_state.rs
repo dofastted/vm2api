@@ -30,9 +30,6 @@ pub const FLAG_PROBE_IN_FLIGHT: u16 = 1 << 8;
 pub const FLAG_COLD_INSPECT: u16 = 1 << 9;
 /// Set when `sink_seq > 0` was caused by HTTP 429 rate-limiting (global `restricted_band = 1`).
 pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
-/// Set when the kernel reported a numeric `ready_slots == 0`: every resident process slot of
-/// the wrap kernel is taken, so a NEW session would be refused by the kernel itself.
-
 /// Effective `sink_seq` at `now_ms`.
 ///
 /// A non-429 sink carries `sink_expires_at_ms != 0` and
