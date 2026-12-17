@@ -252,6 +252,8 @@ impl AtomicNodeFast {
         NodeMetricsSnapshot {
             in_flight: (in_f as u32).saturating_add(ext as u32),
             max_concurrency: eff_max,
+            account_in_flight: 0,
+            account_max_concurrency: 0,
             active_sessions,
             occupied_seats,
             oldest_idle_held_ms: self.oldest_idle_held_ms.load(Ordering::Acquire),
@@ -1372,6 +1374,8 @@ impl NodeMutable {
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
             max_concurrency: self.effective_max_concurrency(cap),
+            account_in_flight: 0,
+            account_max_concurrency: 0,
             active_sessions: self.active_sessions.len() as u32,
             occupied_seats: self.occupied_seat_count_at(now_ms),
             oldest_idle_held_ms: self.oldest_idle_held_last_seen_ms(now_ms),
@@ -1394,6 +1398,8 @@ impl NodeMutable {
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
             max_concurrency: self.effective_max_concurrency(cap),
+            account_in_flight: 0,
+            account_max_concurrency: 0,
             active_sessions: self.active_sessions.len() as u32,
             occupied_seats,
             oldest_idle_held_ms,
@@ -1542,6 +1548,11 @@ impl NodeRuntimeState {
 pub struct NodeMetricsSnapshot {
     pub in_flight: u32,
     pub max_concurrency: u32,
+    /// In-flight leases across every node sharing this node's upstream account, and the
+    /// configured `codex.quota.account_max_concurrency`. Both are `0` when the cap is off or
+    /// the node is not aggregated, which keeps every existing metric consumer unchanged.
+    pub account_in_flight: u32,
+    pub account_max_concurrency: u32,
     pub active_sessions: u32,
     pub occupied_seats: u32,
     pub oldest_idle_held_ms: u64,
@@ -1565,12 +1576,39 @@ impl NodeMetricsSnapshot {
         self.quota_util_5h_pct.max(self.quota_util_7d_pct)
     }
 
+    /// True when the shared upstream account is at `codex.quota.account_max_concurrency`.
+    /// `account_max_concurrency == 0` means the cap is off.
+    #[inline]
+    pub fn account_saturated(&self) -> bool {
+        self.account_max_concurrency > 0 && self.account_in_flight >= self.account_max_concurrency
+    }
+
+    /// True when this node cannot take one more concurrent request because of its own
+    /// concurrency cap or the shared account cap.
+    #[inline]
+    pub fn concurrency_saturated(&self) -> bool {
+        self.max_concurrency == 0
+            || self.in_flight >= self.max_concurrency
+            || self.account_saturated()
+    }
+
+    /// Same snapshot with every concurrency counter cleared: what the node would look like
+    /// with nothing in flight (used to ask "would waiting help?").
+    #[inline]
+    pub fn idle_copy(&self) -> Self {
+        let mut idle = *self;
+        idle.in_flight = 0;
+        idle.account_in_flight = 0;
+        idle
+    }
+
     #[inline]
     pub fn has_free_slot(&self) -> bool {
         !self.kernel_busy
             && !self.kernel_slots_full
             && self.max_concurrency > 0
             && self.in_flight < self.max_concurrency
+            && !self.account_saturated()
             && (self.max_sessions == 0 || self.active_sessions < self.max_sessions)
             && (self.max_primary_sessions == 0
                 || self.active_primary_sessions < self.max_primary_sessions)
@@ -1591,7 +1629,10 @@ impl NodeMetricsSnapshot {
         if self.kernel_busy || self.kernel_slots_full {
             out.push(RestrictReason::KernelBusy);
         }
-        if self.max_concurrency == 0 || self.in_flight >= self.max_concurrency {
+        if self.max_concurrency == 0
+            || self.in_flight >= self.max_concurrency
+            || self.account_saturated()
+        {
             out.push(RestrictReason::ConcurrencyFull);
         }
         if self.max_sessions > 0 && self.active_sessions >= self.max_sessions {
@@ -1754,6 +1795,8 @@ mod saturation_split_tests {
             NodeMetricsSnapshot {
                 in_flight: self.in_flight,
                 max_concurrency: self.max_concurrency,
+                account_in_flight: 0,
+                account_max_concurrency: 0,
                 active_sessions: self.active_sessions,
                 occupied_seats: self.active_sessions,
                 oldest_idle_held_ms: 0,
