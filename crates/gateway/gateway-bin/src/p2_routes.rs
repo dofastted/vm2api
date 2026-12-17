@@ -2036,10 +2036,31 @@ pub async fn handle_models_route(
         .unwrap_or_else(default_gemini_seed_models);
 
     let group_type = api_key.effective_group_type();
-    let effective_category = api_key.effective_category();
-    let backend_api = effective_category == "api";
-    let backend_all = effective_category == "all";
+    let afo_buyer_scope = dp.fleet_store.afo_runtime().resolve_buyer_scope(
+        &api_key,
+        &dp.fleet_store.list_vms(),
+        &dp.fleet_store.list_api_endpoints(),
+    );
+    let effective_category = afo_buyer_scope
+        .as_ref()
+        .map(|scope| scope.category)
+        .unwrap_or_else(|| api_key.effective_category());
     let endpoint_pins = api_key.constrained_endpoint_pins();
+    let api_catalog = |group| {
+        let mut endpoints = dp.fleet_store.list_api_endpoints();
+        if let Some(scope) = &afo_buyer_scope {
+            endpoints.retain(|ep| scope.allows_endpoint(ep.id.as_str(), ep.node_key.as_str()));
+        }
+        build_api_endpoints_catalog(
+            &endpoints,
+            group,
+            endpoint_pins.as_deref(),
+            &claude_models,
+            &gpt_public_models,
+            &gemini_models,
+            api_force_prefix,
+        )
+    };
 
     let mut catalog: Vec<Value> = Vec::new();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -2052,59 +2073,48 @@ pub async fn handle_models_route(
         }
     };
 
+    let allow_gemini = afo_buyer_scope
+        .as_ref()
+        .is_none_or(|scope| !scope.allowed_gemini_envs.is_empty());
     if is_gemini_sessions {
-        for m in gemini_models {
-            push_unique(m);
-        }
-    } else if backend_api {
-        let api_items = build_api_endpoints_catalog(
-            &dp.fleet_store.list_api_endpoints(),
-            group_type,
-            endpoint_pins.as_deref(),
-            &claude_models,
-            &gpt_public_models,
-            &gemini_models,
-            api_force_prefix,
-        );
-        for m in api_items {
-            push_unique(m);
-        }
+        gemini_models.iter().cloned().for_each(&mut push_unique);
+    } else if effective_category == "api" {
+        api_catalog(group_type)
+            .into_iter()
+            .for_each(&mut push_unique);
     } else if is_v1beta || group_type == "gemini" {
-        for m in gemini_models {
-            push_unique(m);
+        if allow_gemini {
+            gemini_models.iter().cloned().for_each(&mut push_unique);
+        }
+        if effective_category == "all" && afo_buyer_scope.is_some() {
+            api_catalog("gemini").into_iter().for_each(&mut push_unique);
         }
     } else {
-        if group_type != "anthropic" {
-            for m in &gpt_public_models {
-                push_unique(m.clone());
-            }
-            for m in &gpt_image_models {
-                push_unique(m.clone());
-            }
+        let has_vm_family = |prefix| {
+            afo_buyer_scope.as_ref().is_none_or(|scope| {
+                scope
+                    .allowed_vm_node_keys
+                    .iter()
+                    .any(|nk| nk.starts_with(prefix))
+            })
+        };
+        if group_type != "anthropic" && has_vm_family("codex_vm:") {
+            gpt_public_models
+                .iter()
+                .chain(&gpt_image_models)
+                .cloned()
+                .for_each(&mut push_unique);
         }
-        if group_type != "openai" {
-            for m in &claude_models {
-                push_unique(m.clone());
-            }
+        if group_type != "openai" && has_vm_family("claude_vm:") {
+            claude_models.iter().cloned().for_each(&mut push_unique);
         }
-        if group_type == "all" {
-            for m in &gemini_models {
-                push_unique(m.clone());
-            }
+        if group_type == "all" && allow_gemini {
+            gemini_models.iter().cloned().for_each(&mut push_unique);
         }
-        if backend_all {
-            let api_items = build_api_endpoints_catalog(
-                &dp.fleet_store.list_api_endpoints(),
-                group_type,
-                endpoint_pins.as_deref(),
-                &claude_models,
-                &gpt_public_models,
-                &gemini_models,
-                api_force_prefix,
-            );
-            for m in api_items {
-                push_unique(m);
-            }
+        if effective_category == "all" {
+            api_catalog(group_type)
+                .into_iter()
+                .for_each(&mut push_unique);
         }
     }
 
@@ -2994,7 +3004,12 @@ pub async fn handle_user_usage(
         }
     };
 
-    let (owner_id_opt, owner_strict) = api_key.resolve_scheduler_owner_scope(false);
+    let afo_buyer_scope = dp.fleet_store.afo_runtime().resolve_buyer_scope(
+        &api_key,
+        &dp.fleet_store.list_vms(),
+        &dp.fleet_store.list_api_endpoints(),
+    );
+    let (default_owner_id_opt, default_owner_strict) = api_key.resolve_scheduler_owner_scope(false);
     let has_virtual_api_pool = dp.engine.has_pool("__virtual_api__");
     let candidate_families =
         usage_candidate_families(wanted, group_type, bound_pool, &snap.raw.nodes);
@@ -3032,25 +3047,32 @@ pub async fn handle_user_usage(
             .filter(|s| !s.is_empty())
             .map(CompactString::from)
             .unwrap_or_else(|| CompactString::from(format!("usage_sess_{:x}", current_time_ms())));
-        let is_managed_pool = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
-            || !allowed_pool_ids.is_empty();
-        let allowed_node_keys: Vec<NodeKey> = if !is_managed_pool {
-            resolve_usage_allowed_node_keys(
-                &api_key,
-                family,
-                dp.fleet_store.as_ref(),
-                &snap.raw.nodes,
-            )
-        } else {
-            Vec::new()
-        };
+        let (allowed_node_keys, owner_id_opt, owner_strict) =
+            if let Some(ref scope) = afo_buyer_scope {
+                let (owner, strict) = scope.resolve_scheduler_owner_scope(family);
+                (scope.resolve_allowed_node_keys(family), owner, strict)
+            } else {
+                let is_managed_pool = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
+                    || !allowed_pool_ids.is_empty();
+                let allowed: Vec<NodeKey> = if !is_managed_pool {
+                    resolve_usage_allowed_node_keys(
+                        &api_key,
+                        family,
+                        dp.fleet_store.as_ref(),
+                        &snap.raw.nodes,
+                    )
+                } else {
+                    Vec::new()
+                };
+                (allowed, default_owner_id_opt.clone(), default_owner_strict)
+            };
         let scope = ApiKeyScope {
             api_key_id: api_key.id.clone(),
             pool_binding_mode,
             default_pool_id: default_pool_id.clone(),
             allowed_pool_ids: allowed_pool_ids.clone(),
             allowed_models: api_key.allowed_models.clone(),
-            owner_id: owner_id_opt.clone(),
+            owner_id: owner_id_opt,
             strict_tenant_only: owner_strict,
             allowed_node_keys,
         };
@@ -3729,7 +3751,6 @@ pub(crate) fn build_action_acquire_request(
         session_id_override,
         max_wait_ms,
     } = spec;
-    let (owner_id_opt, owner_strict) = api_key.resolve_scheduler_owner_scope(false);
     let default_pool_cs = CompactString::from(default_pool);
     let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
         api_key.resolve_scheduler_pool_scope(&default_pool_cs);
@@ -3737,34 +3758,46 @@ pub(crate) fn build_action_acquire_request(
     let origin_pool_id = api_key
         .resolve_requested_pool_id(requested_hdr.as_deref())
         .unwrap_or(default_pool_cs);
-    let is_managed_pool =
-        matches!(pool_binding_mode, PoolBindingMode::StrictPool) || !allowed_pool_ids.is_empty();
-    let allowed_node_keys: Vec<NodeKey> = if !is_managed_pool {
-        if model_family == ModelFamily::Gemini {
-            match api_key.constrained_gemini_env_pins() {
-                Some(envs) if envs.is_empty() => {
-                    vec![CompactString::const_new("__no_eligible_node__")]
+    let afo_buyer_scope = dp.fleet_store.afo_runtime().resolve_buyer_scope(
+        api_key,
+        &dp.fleet_store.list_vms(),
+        &dp.fleet_store.list_api_endpoints(),
+    );
+    let (allowed_node_keys, owner_id_opt, owner_strict) = if let Some(ref scope) = afo_buyer_scope {
+        let (owner, strict) = scope.resolve_scheduler_owner_scope(model_family);
+        (scope.resolve_allowed_node_keys(model_family), owner, strict)
+    } else {
+        let (owner, strict) = api_key.resolve_scheduler_owner_scope(false);
+        let is_managed_pool = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
+            || !allowed_pool_ids.is_empty();
+        let allowed_node_keys: Vec<NodeKey> = if !is_managed_pool {
+            if model_family == ModelFamily::Gemini {
+                match api_key.constrained_gemini_env_pins() {
+                    Some(envs) if envs.is_empty() => {
+                        vec![CompactString::const_new("__no_eligible_node__")]
+                    }
+                    Some(envs) => envs
+                        .iter()
+                        .map(|id| CompactString::from(format!("gemini_env:{id}")))
+                        .collect(),
+                    None => Vec::new(),
                 }
-                Some(envs) => envs
-                    .iter()
-                    .map(|id| CompactString::from(format!("gemini_env:{id}")))
-                    .collect(),
-                None => Vec::new(),
+            } else {
+                match api_key.constrained_vm_pins() {
+                    Some(vms) if vms.is_empty() => {
+                        vec![CompactString::const_new("__no_eligible_node__")]
+                    }
+                    Some(vms) => vms
+                        .iter()
+                        .map(|id| CompactString::from(format!("codex_vm:{id}")))
+                        .collect(),
+                    None => Vec::new(),
+                }
             }
         } else {
-            match api_key.constrained_vm_pins() {
-                Some(vms) if vms.is_empty() => {
-                    vec![CompactString::const_new("__no_eligible_node__")]
-                }
-                Some(vms) => vms
-                    .iter()
-                    .map(|id| CompactString::from(format!("codex_vm:{id}")))
-                    .collect(),
-                None => Vec::new(),
-            }
-        }
-    } else {
-        Vec::new()
+            Vec::new()
+        };
+        (allowed_node_keys, owner, strict)
     };
     let no_queue = force_no_queue
         || header_trimmed(headers, "x-no-queue")
@@ -7649,7 +7682,16 @@ async fn execute_images_authorized(
     let mut free_excluded_nodes: Vec<NodeKey> = Vec::new();
     let mut free_excluded_count = 0usize;
     let mut usable_count = 0usize;
-    let (owner_id_opt, owner_strict) = api_key.resolve_scheduler_owner_scope(false);
+    let afo_buyer_scope = dp.fleet_store.afo_runtime().resolve_buyer_scope(
+        &api_key,
+        &dp.fleet_store.list_vms(),
+        &dp.fleet_store.list_api_endpoints(),
+    );
+    let (owner_id_opt, owner_strict) = if let Some(ref scope) = afo_buyer_scope {
+        scope.resolve_scheduler_owner_scope(ModelFamily::Openai)
+    } else {
+        api_key.resolve_scheduler_owner_scope(false)
+    };
     let requested_pool_hdr = header_trimmed(&parts.headers, "x-vm2api-pool");
     let effective_pool_id = api_key
         .resolve_requested_pool_id(requested_pool_hdr.as_deref())
@@ -7672,8 +7714,12 @@ async fn execute_images_authorized(
                 continue;
             }
         }
-        let in_scope = api_key.allowed_vms.is_empty()
-            || api_key.allowed_vms.iter().any(|id| id == node.node_id);
+        let in_scope = if let Some(ref scope) = afo_buyer_scope {
+            scope.allows_vm(node.node_id.as_str(), node.node_key.as_str())
+        } else {
+            api_key.allowed_vms.is_empty()
+                || api_key.allowed_vms.iter().any(|id| id == node.node_id)
+        };
         let is_free = node
             .plan_tier
             .as_deref()
@@ -8006,6 +8052,266 @@ async fn execute_images_authorized(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gateway_risk::LocalCragLicenseVerifier;
+    use gateway_store::{
+        AfoRuntimeSnapshot, ApiEndpointRecord, BillingDelta, ConcurrencyPermit, DrainStats,
+        InflightMeta, NO_ELIGIBLE_NODE_SENTINEL, RequestAttemptRow, RequestDebugRow,
+        RoutingSnapshot, StoreError, UNOWNED_DENY_SENTINEL, UsageLogRow, VmRuntimeRecord,
+    };
+    use gateway_upstream::{
+        AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CragUdsClient, FailoverRunner,
+        PriceCatalog,
+    };
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    struct DummyAuth;
+    #[async_trait::async_trait]
+    impl gateway_store::AuthStore for DummyAuth {
+        async fn authenticate_api_key(
+            &self,
+            _raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            Ok(None)
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _max: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            Ok(ConcurrencyPermit::new(key_id, "s1", None))
+        }
+        async fn record_billing_delta(&self, _delta: BillingDelta) -> Result<(), StoreError> {
+            Ok(())
+        }
+    }
+
+    struct DummyLogs;
+    #[async_trait::async_trait]
+    impl gateway_store::LogSink for DummyLogs {
+        fn enqueue_usage(&self, _row: UsageLogRow) {}
+        fn enqueue_attempt(&self, _row: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _row: RequestDebugRow) {}
+        fn mark_inflight(&self, _req_id: &str, _meta: &InflightMeta) {}
+        fn clear_inflight(&self, _req_id: &str) {}
+        async fn drain(&self, _timeout: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    struct DummyPreDispatch;
+    #[async_trait::async_trait]
+    impl gateway_risk::PreDispatchGate for DummyPreDispatch {
+        async fn evaluate(
+            &self,
+            _input: &gateway_risk::PreDispatchInput<'_>,
+        ) -> Result<gateway_risk::PreDispatchDecision, gateway_risk::RiskError> {
+            Ok(gateway_risk::PreDispatchDecision::Allow)
+        }
+    }
+
+    struct TestAfoFleet {
+        vms: Vec<Arc<VmRuntimeRecord>>,
+        afo: Arc<AfoRuntimeSnapshot>,
+    }
+    impl gateway_store::FleetSnapshotStore for TestAfoFleet {
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::new(RoutingSnapshot::default())
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            self.vms.iter().find(|v| v.vm_id == vm_id).cloned()
+        }
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            self.vms.clone()
+        }
+        fn get_api_endpoint(&self, _id: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(&self, path: &Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::NotFound(path.display().to_string()))
+        }
+        fn afo_runtime(&self) -> Arc<AfoRuntimeSnapshot> {
+            Arc::clone(&self.afo)
+        }
+    }
+
+    fn make_test_dataplane(fleet: Arc<dyn gateway_store::FleetSnapshotStore>) -> GatewayDataPlane {
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let auth_store: Arc<dyn gateway_store::AuthStore> = Arc::new(DummyAuth);
+        let log_sink: Arc<dyn gateway_store::LogSink> = Arc::new(DummyLogs);
+        let pre_dispatch: Arc<dyn gateway_risk::PreDispatchGate> = Arc::new(DummyPreDispatch);
+        let crag_client = Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            Arc::clone(&fleet),
+            Arc::new(LocalCragLicenseVerifier::new()),
+        ));
+        let api_client = Arc::new(ApiDirectClient::default());
+        let failover = Arc::new(FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::clone(&auth_store),
+            Arc::clone(&fleet),
+            Arc::clone(&log_sink),
+            Arc::clone(&pre_dispatch),
+            Arc::clone(&crag_client),
+            api_client,
+        ));
+        GatewayDataPlane {
+            engine,
+            auth_store,
+            fleet_store: fleet,
+            pre_dispatch,
+            failover,
+            log_sink,
+            agent_sessions: Arc::new(AgentSessionClient::new(crag_client)),
+            price_catalog: Arc::new(PriceCatalog::new()),
+            direct_dialer: Arc::new(ClusterDirectDialer::new()),
+            observability: None,
+        }
+    }
+
+    #[test]
+    fn p2_action_acquire_applies_afo_buyer_scope_for_codex_and_gemini_and_fails_closed() {
+        let afo_snap = Arc::new(AfoRuntimeSnapshot::from_settings_values(
+            Some(&json!({ "mode": "afo" })),
+            Some(&json!({
+                "key_p2_buyer": { "role": "buyer", "afo_user_id": "u-p2", "format": "all" }
+            })),
+            Some(&json!({
+                "vm:cx-sup": { "supplier_id": "sup-1", "external_source": "afo" },
+                "gemini:gem-sup": { "supplier_id": "sup-2", "external_source": "afo" }
+            })),
+            None,
+            None,
+        ));
+        let fleet: Arc<dyn gateway_store::FleetSnapshotStore> = Arc::new(TestAfoFleet {
+            vms: vec![
+                Arc::new(VmRuntimeRecord {
+                    vm_id: CompactString::const_new("cx-sup"),
+                    node_key: CompactString::const_new("codex_vm:cx-sup"),
+                    owner_id: Some(CompactString::const_new("sup-1")),
+                    schedulable: true,
+                    ..Default::default()
+                }),
+                Arc::new(VmRuntimeRecord {
+                    vm_id: CompactString::const_new("cx-untagged"),
+                    node_key: CompactString::const_new("codex_vm:cx-untagged"),
+                    owner_id: None,
+                    schedulable: true,
+                    ..Default::default()
+                }),
+            ],
+            afo: afo_snap,
+        });
+        let dp = make_test_dataplane(fleet);
+        let buyer_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key_p2_buyer"),
+            owner_id: Some(CompactString::const_new("afo-buyer:u-p2")),
+            role: CompactString::const_new("user"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({
+                "category": "oauth",
+                "group_type": "all",
+                "permission_tier": "tenant",
+                "owner_id": "afo-buyer:u-p2"
+            })),
+            ..Default::default()
+        };
+
+        let codex_acq = build_action_acquire_request(
+            &dp,
+            &buyer_key,
+            &HeaderMap::new(),
+            ActionAcquireSpec {
+                request_id: CompactString::const_new("req-img-1"),
+                attempt_no: 1,
+                model_family: ModelFamily::Openai,
+                protocol: "openai.images",
+                model: "gpt-image-1",
+                default_pool: "__virtual_codex__",
+                jev_downgrade_pool_id: None,
+                exclude_nodes: vec![],
+                transient_tried_nodes: vec![],
+                force_no_queue: false,
+                session_id_override: None,
+                max_wait_ms: None,
+            },
+        );
+        assert_eq!(codex_acq.api_key_scope.owner_id, None);
+        assert!(!codex_acq.api_key_scope.strict_tenant_only);
+        assert_eq!(
+            codex_acq.api_key_scope.allowed_node_keys,
+            vec![CompactString::const_new("codex_vm:cx-sup")]
+        );
+
+        let gem_acq = build_action_acquire_request(
+            &dp,
+            &buyer_key,
+            &HeaderMap::new(),
+            ActionAcquireSpec {
+                request_id: CompactString::const_new("req-search-1"),
+                attempt_no: 1,
+                model_family: ModelFamily::Gemini,
+                protocol: "google.gemini",
+                model: "gemini-2.5-flash",
+                default_pool: "__virtual_gemini__",
+                jev_downgrade_pool_id: None,
+                exclude_nodes: vec![],
+                transient_tried_nodes: vec![],
+                force_no_queue: false,
+                session_id_override: None,
+                max_wait_ms: None,
+            },
+        );
+        assert_eq!(gem_acq.api_key_scope.owner_id, None);
+        assert_eq!(
+            gem_acq.api_key_scope.allowed_node_keys,
+            vec![CompactString::const_new("gemini_env:gem-sup")]
+        );
+
+        // Fail-closed when buyer has zero AFO-tagged resources.
+        let empty_fleet: Arc<dyn gateway_store::FleetSnapshotStore> = Arc::new(TestAfoFleet {
+            vms: vec![],
+            afo: Arc::new(AfoRuntimeSnapshot::from_settings_values(
+                Some(&json!({ "mode": "afo" })),
+                Some(&json!({
+                    "key_p2_buyer": { "role": "buyer", "afo_user_id": "u-p2" }
+                })),
+                Some(&json!({})),
+                None,
+                None,
+            )),
+        });
+        let empty_dp = make_test_dataplane(empty_fleet);
+        let denied_acq = build_action_acquire_request(
+            &empty_dp,
+            &buyer_key,
+            &HeaderMap::new(),
+            ActionAcquireSpec {
+                request_id: CompactString::const_new("req-img-deny"),
+                attempt_no: 1,
+                model_family: ModelFamily::Openai,
+                protocol: "openai.images",
+                model: "gpt-image-1",
+                default_pool: "__virtual_codex__",
+                jev_downgrade_pool_id: None,
+                exclude_nodes: vec![],
+                transient_tried_nodes: vec![],
+                force_no_queue: false,
+                session_id_override: None,
+                max_wait_ms: None,
+            },
+        );
+        assert_eq!(
+            denied_acq.api_key_scope.owner_id.as_deref(),
+            Some(UNOWNED_DENY_SENTINEL)
+        );
+        assert!(denied_acq.api_key_scope.strict_tenant_only);
+        assert_eq!(
+            denied_acq.api_key_scope.allowed_node_keys,
+            vec![CompactString::const_new(NO_ELIGIBLE_NODE_SENTINEL)]
+        );
+    }
 
     #[test]
     fn gpt_seed_lists_gpt_63_astra_first_and_enabled() {

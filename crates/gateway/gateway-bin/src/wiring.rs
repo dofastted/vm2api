@@ -655,6 +655,7 @@ pub(crate) fn should_wake_metadata_sync(prefixes: &[String]) -> bool {
     prefixes.iter().any(|p| {
         p.starts_with("settings")
             || p.starts_with("entity:setting")
+            || p.starts_with("afo:")
             || p.starts_with("cluster_node_direct_links")
             || p.starts_with("entity:cluster_node_direct_links")
             || p.starts_with("scheduler_pools")
@@ -2712,6 +2713,7 @@ impl WiredGatewayRuntime {
                             }
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
+                            let _ = fleet.refresh_afo_runtime_from_db().await;
                             if !rust_topology_owner && !eng.is_control_plane_bootstrapped() {
                                 let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
                             }
@@ -2729,6 +2731,7 @@ impl WiredGatewayRuntime {
                             }
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
+                            let _ = fleet.refresh_afo_runtime_from_db().await;
                             if !rust_topology_owner && !eng.is_control_plane_bootstrapped() {
                                 let _ = refresh_topology_from_db(&sched_store, fleet.as_ref(), &eng).await;
                             }

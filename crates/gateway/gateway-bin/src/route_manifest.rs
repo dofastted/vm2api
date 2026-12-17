@@ -981,4 +981,22 @@ mod tests {
             (MAX_UNREGISTERED_SAMPLES + 20) as u64
         );
     }
+
+    #[test]
+    fn afo_usage_is_served_by_rust_by_default_and_by_node_when_requested() {
+        let m = RouteManifest::embedded();
+        for path in ["/api/panel/afo/usage", "/api/integration/v1/afo/usage"] {
+            assert!(
+                matches!(m.classify("GET", path), RouteClass::Registered(_)),
+                "{path} must be in the embedded manifest"
+            );
+        }
+        let rust_owners = OwnerConfig::from_vars(&m, vars(&[])).unwrap();
+        let rust = RouteOwnership::new(RouteManifest::embedded(), rust_owners);
+        assert!(rust.should_serve_control_plane_http_in_rust("GET", "/api/panel/afo/usage"));
+        let node_owners =
+            OwnerConfig::from_vars(&m, vars(&[("KIN_CONTROL_PLANE", "node")])).unwrap();
+        let node = RouteOwnership::new(RouteManifest::embedded(), node_owners);
+        assert!(!node.should_serve_control_plane_http_in_rust("GET", "/api/panel/afo/usage"));
+    }
 }

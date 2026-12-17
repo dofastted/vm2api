@@ -3601,6 +3601,17 @@
   },
   {
    "method": "GET",
+   "path": "/api/panel/afo/usage",
+   "aliases": [],
+   "group": "vm_cluster",
+   "node_impl": "lib/afo/integration-ext.mjs:540（usage-query.mjs queryAfoUsage）",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
    "path": "/api/panel/suppliers",
    "aliases": [],
    "group": "vm_cluster",
@@ -5407,6 +5418,17 @@
    "aliases": [],
    "group": "integration",
    "node_impl": "lib/afo/integration-ext.mjs:317",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "GET",
+   "path": "/api/integration/v1/afo/usage",
+   "aliases": [],
+   "group": "integration",
+   "node_impl": "lib/afo/integration-ext.mjs:324",
    "owner_default": "rust",
    "owner_all": "rust",
    "status": "ported",

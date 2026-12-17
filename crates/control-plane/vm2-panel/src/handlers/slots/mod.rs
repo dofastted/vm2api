@@ -33,6 +33,7 @@
 // `?` on helpers); boxing it would only add an allocation per error path.
 #![allow(clippy::result_large_err)]
 
+pub mod afo_usage;
 pub mod availability;
 pub mod billing;
 pub mod cache;
@@ -203,6 +204,7 @@ fn ops_handlers() -> Vec<(Method, &'static str, MethodRouter<PanelState>)> {
             "/api/panel/afo/mode",
             patch(ops::afo_mode_put),
         ),
+        (Method::Get, "/api/panel/afo/usage", get(afo_usage::afo_usage)),
         (Method::Get, "/api/panel/suppliers", get(ops::suppliers)),
         (
             Method::Put,

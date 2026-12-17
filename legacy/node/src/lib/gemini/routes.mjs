@@ -90,7 +90,14 @@ import {
   normalizeGeminiOAuthImport,
 } from './oauth-import.mjs'
 import { attachSupplierFields, parseSupplierTagInput } from '../afo/supplier-tags.mjs'
-import { createGeminiMockPanelHandler, GeminiMockStore, pickAutoGeminiProxyId } from '../afo/gemini-mock.mjs'
+import { applySupplierDefaultScheduleLevel } from '../afo/supplier-priority.mjs'
+import { resolveAfoBuyerResourceScope } from '../afo/key-meta.mjs'
+import {
+  createGeminiMockPanelHandler,
+  createGeminiMockPublicHandler,
+  GeminiMockStore,
+  pickAutoGeminiProxyId,
+} from '../afo/gemini-mock.mjs'
 import { normalizeGeminiOutboundPrompt, previewGeminiWafSanitizer } from './prompt-normalizer.mjs'
 import { confirmSanitizerPrefix } from '../protocol/sanitizer-prefix-cache.mjs'
 import { isGeminiProtocolAllowed, normalizeGeminiRouting } from './routing-config.mjs'
@@ -5732,6 +5739,13 @@ export function createGeminiPanelHandler({
             })
           } catch {}
         }
+        applySupplierDefaultScheduleLevel({
+          slotPrefs,
+          envId: created.id,
+          nextTag: savedSupplier,
+          nextOwner: ownerUserId,
+          body,
+        })
         if (method === 'oauth' && cragSubscription?.ensureEnvironmentSeat) {
           const seat = await cragSubscription
             .ensureEnvironmentSeat(created.id, { env: created })
@@ -6002,6 +6016,15 @@ export function createGeminiPanelHandler({
             if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
             else geminiOwnersRepo?.remove?.(id)
           }
+          applySupplierDefaultScheduleLevel({
+            slotPrefs,
+            envId: id,
+            previousTag,
+            previousOwner,
+            nextTag: supplierTagStore?.get?.('gemini', id) || null,
+            nextOwner,
+            body,
+          })
           if (syncedNetwork && syncComputerDir) {
             try {
               syncIdentityNetworkFn({
@@ -6120,6 +6143,8 @@ export function createGeminiPanelHandler({
             return fail(404, 'user_not_found', 'user not found')
           }
         }
+        const previousOwner = envOwnerOf(id)
+        const previousTag = supplierTagStore?.get?.('gemini', id) || null
         let savedTag = null
         if (supplierTagStore?.applyFromBody) {
           try {
@@ -6136,6 +6161,15 @@ export function createGeminiPanelHandler({
           if (nextOwner) geminiOwnersRepo?.setOwner?.(id, nextOwner)
           else geminiOwnersRepo?.remove?.(id)
         }
+        applySupplierDefaultScheduleLevel({
+          slotPrefs,
+          envId: id,
+          previousTag,
+          previousOwner,
+          nextTag: savedTag,
+          nextOwner,
+          body,
+        })
         const view = toEnvView(existingEnv, { id, ownerUserId: nextOwner, supplierTag: savedTag })
         return ok({
           id,
@@ -8419,13 +8453,43 @@ export function createGeminiPublicHandler({
   preDispatch = null,
   poolsRepo = null,
   geminiOwnerMap = null,
+  afoBackendModeStore = null,
+  supplierTagStore = null,
+  afoKeyMetaStore = null,
+  geminiMockStore = null,
+  geminiOwnersRepo = null,
   slotRegistry = null,
   lifecycleTracker = null,
 }) {
+  const effectiveMockStore = geminiMockStore || new GeminiMockStore()
+  const handleGeminiMockPublic = createGeminiMockPublicHandler({
+    mockStore: effectiveMockStore,
+    geminiOwnersRepo,
+    requestLog,
+    groupsRepo,
+    apiKeyStore,
+    json,
+    readBody,
+  })
   const resolveRuntime = () =>
     (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : schedulerRuntime) || null
   const geminiScopeFromReq = (req) => {
     const rec = req?.apiKeyRecord || null
+    if (req.apiKeyKind === 'managed' && rec?.id && afoBackendModeStore?.getConfig?.().enabled && afoKeyMetaStore) {
+      const keyMeta = afoKeyMetaStore.get(rec.id)
+      if (keyMeta?.role === 'buyer') {
+        const buyerScope = resolveAfoBuyerResourceScope({
+          keyRecord: rec,
+          keyMeta,
+          backendModeStore: afoBackendModeStore,
+          supplierTagStore,
+          geminiEnvs: afoBackendModeStore.getConfig().gemini_mock ? effectiveMockStore.list() : null,
+        })
+        if (buyerScope) {
+          return { ownerScope: buyerScope.geminiOwnerScope, allowedEnvIds: buyerScope.allowedGeminiEnvs }
+        }
+      }
+    }
     const policy = req.apiKeyKind === 'managed' ? keyTierPolicyFromRecord(rec) : null
     // In production `apiKeyStore.users` resolves whether `user_id` is an admin or tenant.
     // When invoked standalone without a users repo, a `gemini`-group key without an explicit
@@ -8526,6 +8590,14 @@ export function createGeminiPublicHandler({
       })
     }
     const baseGeminiScope = geminiScopeFromReq(req)
+    if (afoBackendModeStore?.getConfig?.().gemini_mock) {
+      return handleGeminiMockPublic(req, res, {
+        ownerScope: baseGeminiScope.ownerScope,
+        allowedEnvIds: baseGeminiScope.allowedEnvIds,
+        logBag: externalLogBag,
+        logCtx: externalLogCtx,
+      })
+    }
     const pinnedGeminiEnvId = parseMasterPinnedGeminiEnvId(req)
     const panelDiagnostics = Boolean(pinnedGeminiEnvId)
     const url = new URL(req.url || PUBLIC_PATH, 'http://127.0.0.1')

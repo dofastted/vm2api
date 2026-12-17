@@ -6907,7 +6907,20 @@ impl FailoverRunner {
 
         let explicit_pool = ctx.api_key.resolve_requested_pool_id(requested_pool_hdr);
         let has_virtual_api_pool = self.engine().has_pool("__virtual_api__");
-        let key_cat = ctx.api_key.effective_category();
+        let afo_snap = self.fleet_store().afo_runtime();
+        let afo_buyer_scope = if panel_diagnostics {
+            None
+        } else {
+            afo_snap.resolve_buyer_scope(
+                &ctx.api_key,
+                &self.fleet_store().list_vms(),
+                &self.fleet_store().list_api_endpoints(),
+            )
+        };
+        let key_cat = afo_buyer_scope
+            .as_ref()
+            .map(|s| s.category)
+            .unwrap_or_else(|| ctx.api_key.effective_category());
 
         let can_probe_unrecognized_model = || -> bool {
             if panel_diagnostics
@@ -6939,7 +6952,9 @@ impl FailoverRunner {
             .is_some()
         };
 
-        let codex_mapped_model = if key_cat == "api" && has_virtual_api_pool {
+        let codex_mapped_model = if key_cat == "api"
+            && (has_virtual_api_pool || afo_buyer_scope.is_some())
+        {
             None
         } else {
             match resolve_codex_inbound_model_mapping(&facts.requested_model, &routing_snap.raw) {
@@ -6956,13 +6971,18 @@ impl FailoverRunner {
             .as_deref()
             .unwrap_or(facts.requested_model.as_str());
 
-        let (model_family, default_virtual_pool) = match classify_model_family_for_request(
-            &ctx.endpoint_kind,
-            effective_routing_model,
-            &ctx.api_key,
-            explicit_pool.as_deref(),
-            &routing_snap.raw,
-        ) {
+        let classified_family = if key_cat == "api" && afo_buyer_scope.is_some() {
+            classify_model_family_and_virtual_pool(&ctx.endpoint_kind, &facts.requested_model)
+        } else {
+            classify_model_family_for_request(
+                &ctx.endpoint_kind,
+                effective_routing_model,
+                &ctx.api_key,
+                explicit_pool.as_deref(),
+                &routing_snap.raw,
+            )
+        };
+        let (model_family, default_virtual_pool) = match classified_family {
             Some(pair) => pair,
             None => {
                 if explicit_pool.is_some() {
@@ -6992,24 +7012,34 @@ impl FailoverRunner {
 
         let prefer_virtual_api_pool = has_virtual_api_pool
             && (key_cat == "api"
-                || (key_cat == "all"
-                    && ctx.api_key.is_resource_tier()
-                    && ctx
-                        .api_key
-                        .constrained_endpoint_pins()
-                        .as_ref()
-                        .is_some_and(|eps| !eps.is_empty())
-                    && if model_family == ModelFamily::Gemini {
-                        ctx.api_key
-                            .constrained_gemini_env_pins()
+                || if let Some(ref scope) = afo_buyer_scope {
+                    key_cat == "all"
+                        && !scope.allowed_endpoints.is_empty()
+                        && if model_family == ModelFamily::Gemini {
+                            scope.allowed_gemini_envs.is_empty()
+                        } else {
+                            scope.allowed_vms.is_empty()
+                        }
+                } else {
+                    key_cat == "all"
+                        && ctx.api_key.is_resource_tier()
+                        && ctx
+                            .api_key
+                            .constrained_endpoint_pins()
                             .as_ref()
-                            .is_some_and(Vec::is_empty)
-                    } else {
-                        ctx.api_key
-                            .constrained_vm_pins()
-                            .as_ref()
-                            .is_some_and(Vec::is_empty)
-                    }));
+                            .is_some_and(|eps| !eps.is_empty())
+                        && if model_family == ModelFamily::Gemini {
+                            ctx.api_key
+                                .constrained_gemini_env_pins()
+                                .as_ref()
+                                .is_some_and(Vec::is_empty)
+                        } else {
+                            ctx.api_key
+                                .constrained_vm_pins()
+                                .as_ref()
+                                .is_some_and(Vec::is_empty)
+                        }
+                });
         let gemini_transport_override = resolve_gemini_transport_override(&ctx.path, &ctx.headers);
         let gap_client = self.google_ai_plan_client().cloned();
         let gap_config = gap_client
@@ -7142,7 +7172,6 @@ impl FailoverRunner {
                 )));
             }
         }
-
         let origin_pool_id: PoolId = explicit_pool.clone().unwrap_or_else(|| {
             if gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly) {
                 CompactString::const_new("__virtual_gemini__")
@@ -7161,6 +7190,16 @@ impl FailoverRunner {
             && !ctx
                 .enabled_platforms
                 .allows_family_or_api(model_family, ctx.enabled_platforms.api)
+        {
+            return Ok(UnifiedExecutionOutcome::FallbackToNode);
+        }
+
+        // Step 1c-afo: When AFO `gemini_mock` is explicitly enabled (dev/staging), delegate
+        // non-API Gemini requests to hosted Node's `handleGeminiMockPublic`.
+        if afo_snap.gemini_mock
+            && model_family == ModelFamily::Gemini
+            && key_cat != "api"
+            && !prefer_virtual_api_pool
         {
             return Ok(UnifiedExecutionOutcome::FallbackToNode);
         }
@@ -8427,21 +8466,30 @@ impl FailoverRunner {
          -> AcquireRequest {
             let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
                 ctx.api_key.resolve_scheduler_pool_scope(&origin_pool_id);
-            let mut allowed_node_keys: Vec<NodeKey> = if panel_diagnostics
-                || pool_binding_mode == PoolBindingMode::StrictPool
-                || !allowed_pool_ids.is_empty()
-            {
-                // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
-                Vec::new()
-            } else {
-                resolve_legacy_allowed_node_keys_for_request(
-                    &ctx.api_key,
-                    model_family,
-                    Some(inbound_proto),
-                    Some(facts.requested_model.as_str()),
-                    self.fleet_store().as_ref(),
-                )
-            };
+            let (mut allowed_node_keys, sched_owner_id, strict_tenant_only) =
+                if let Some(ref scope) = afo_buyer_scope {
+                    let (owner, strict) = scope.resolve_scheduler_owner_scope(model_family);
+                    (scope.resolve_allowed_node_keys(model_family), owner, strict)
+                } else {
+                    let allowed_node_keys: Vec<NodeKey> = if panel_diagnostics
+                        || pool_binding_mode == PoolBindingMode::StrictPool
+                        || !allowed_pool_ids.is_empty()
+                    {
+                        // Pool-bound keys authorize membership via the resolved pool; never intersect stale allowed_vms.
+                        Vec::new()
+                    } else {
+                        resolve_legacy_allowed_node_keys_for_request(
+                            &ctx.api_key,
+                            model_family,
+                            Some(inbound_proto),
+                            Some(facts.requested_model.as_str()),
+                            self.fleet_store().as_ref(),
+                        )
+                    };
+                    let (owner, strict) =
+                        ctx.api_key.resolve_scheduler_owner_scope(panel_diagnostics);
+                    (allowed_node_keys, owner, strict)
+                };
             if pinned_node_key.is_none() {
                 if let Some(ref file_nk) = active_file_pin {
                     if allowed_node_keys.is_empty() {
@@ -8455,8 +8503,6 @@ impl FailoverRunner {
                     }
                 }
             }
-            let (sched_owner_id, strict_tenant_only) =
-                ctx.api_key.resolve_scheduler_owner_scope(panel_diagnostics);
             let mut allowed_models = ctx.api_key.effective_scheduler_allowed_models(sched_model);
             if sched_model != facts.requested_model.as_str()
                 && ctx.api_key.allows_model(&facts.requested_model)

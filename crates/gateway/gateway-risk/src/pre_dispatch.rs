@@ -144,6 +144,22 @@ pub struct Upstream400Verdict {
     pub block_session: bool,
 }
 
+fn is_tool_reference_missing_msg(lower: &str) -> bool {
+    const PREFIX: &str = "tool reference '";
+    const SUFFIX: &str = "' not found in available tools";
+    let mut rest = lower;
+    while let Some(idx) = rest.find(PREFIX) {
+        let after_prefix = &rest[idx + PREFIX.len()..];
+        if let Some(quote_idx) = after_prefix.find('\'') {
+            if after_prefix[quote_idx..].starts_with(SUFFIX) {
+                return true;
+            }
+        }
+        rest = after_prefix;
+    }
+    false
+}
+
 pub fn classify_upstream_400_with_stop_details(
     http_status: u16,
     error_code: Option<&str>,
@@ -173,8 +189,8 @@ pub fn classify_upstream_400_with_stop_details(
 /// Classify an upstream HTTP 400/403/422 error or `stop_reason == "refusal"` into a Risk DB
 /// write-back action. Non-poisoning categories (`account_disabled`, `auth_credential`,
 /// `billing_credit`, `model_unavailable`, `upstream_overloaded`, `state_reference_invalid`,
-/// `gateway_local`, `context_too_long`) return `block_session: false` so caller sessions are
-/// never falsely poisoned.
+/// `gateway_local`, `context_too_long`, `tool_reference_missing`) return `block_session: false`
+/// so caller sessions are never falsely poisoned.
 pub fn classify_upstream_400_error(
     http_status: u16,
     error_code: Option<&str>,
@@ -481,6 +497,17 @@ pub fn classify_upstream_400_error(
         return Some(Upstream400Verdict {
             category: "context_too_long",
             reason: format!("{UPSTREAM_400_SESSION_REASON}:context_too_long"),
+            is_policy_refusal: false,
+            block_session: false,
+        });
+    }
+
+    // Non-blocking `tool_reference_missing` (matching claudeify refusal-guard rule):
+    // `/tool reference '[^']*' not found in available tools/i` must not 10m-ban the session.
+    if is_tool_reference_missing_msg(&combined) {
+        return Some(Upstream400Verdict {
+            category: "tool_reference_missing",
+            reason: format!("{UPSTREAM_400_SESSION_REASON}:tool_reference_missing"),
             is_policy_refusal: false,
             block_session: false,
         });
@@ -4672,6 +4699,11 @@ mod tests {
                 "previous_response_not_found",
                 "previous response not found",
                 "state_reference_invalid",
+            ),
+            (
+                "invalid_request_error",
+                "messages.4.content.0: tool reference 'mcp__search' not found in available tools",
+                "tool_reference_missing",
             ),
             ("invalid_kernel_request", "bad envelope", "gateway_local"),
             (

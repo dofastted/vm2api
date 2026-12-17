@@ -1454,6 +1454,14 @@ fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<Matche
                 projector: None,
             })
         }
+        ["afo", "usage"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
+            scopes: &["overview:read"],
+            panel_path: "/api/panel/afo/usage".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
         ["suppliers"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
             scopes: &["vms:read"],
             panel_path: "/api/panel/suppliers".to_owned(),
@@ -2766,5 +2774,20 @@ mod tests {
             panic!("POST api-keys must match");
         };
         assert!(matches!(sanitizer, Some(BodySanitizer::ApiKeyCreate)));
+    }
+
+    #[test]
+    fn afo_usage_delegates_to_the_panel_route_with_overview_read() {
+        let Some(MatchedRoute::Delegate {
+            scopes, panel_path, ..
+        }) = match_integration_route(&HttpMethod::GET, "/api/integration/v1/afo/usage")
+        else {
+            panic!("GET afo/usage must match");
+        };
+        assert_eq!(scopes, &["overview:read"]);
+        assert_eq!(panel_path, "/api/panel/afo/usage");
+        assert!(
+            match_integration_route(&HttpMethod::POST, "/api/integration/v1/afo/usage").is_none()
+        );
     }
 }
