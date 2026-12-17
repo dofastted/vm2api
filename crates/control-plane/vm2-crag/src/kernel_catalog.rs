@@ -7,8 +7,8 @@
 //!
 //! Read-only: this module never writes the cache (pull / select / install stay with the installer).
 
-use crate::package::{DigestCache, PackageEnv, VerifyOpts, verify_crag_v2_tree};
-use serde_json::{Map, Value, json};
+use crate::package::{verify_crag_v2_tree, DigestCache, PackageEnv, VerifyOpts};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
