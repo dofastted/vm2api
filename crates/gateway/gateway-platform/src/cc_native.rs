@@ -865,10 +865,10 @@ impl CcNativeBuilder {
             gateway_ir::extract_caller_cwd_from_draft(draft)
         };
         let caller_only = ctx.channel == TargetChannel::CcNativeCrag && builtin_task_kind.is_none();
-        let caller_environment = if caller_only {
+        let (caller_environment, slot_defaults) = if caller_only {
             caller_environment_reminder(draft, &mut outbound_caller_cwd)
         } else {
-            None
+            (None, Vec::new())
         };
         let local_render_cwd = (!caller_only).then(|| {
             outbound_caller_cwd
@@ -1352,6 +1352,7 @@ impl CcNativeBuilder {
             opts,
             default_ttl,
             outbound_caller_cwd.as_deref(),
+            &slot_defaults,
             first_user_prefix_arg,
             tool_telemetry.is_tool_continuation,
             &ordered_wire_headers,
@@ -2794,21 +2795,22 @@ fn stripped_directive_as_pure_control(dir: &SystemDirective) -> Option<SystemDir
 
 // Recover only client facts from stripped CC boilerplate. Keep these as caller context,
 // never as VM process variables or instructions in the native system template.
-fn caller_environment_reminder(draft: &AttemptDraft, cwd: &mut Option<String>) -> Option<String> {
+fn caller_environment_reminder(
+    draft: &AttemptDraft,
+    cwd: &mut Option<String>,
+) -> (Option<String>, Vec<&'static str>) {
     let mut lines = Vec::new();
     for dir in draft.directives() {
-        if !matches!(
+        let stripped = matches!(
             dir.origin,
             DirectiveOrigin::OfficialHarness(
                 OfficialHarnessKind::OfficialEnvBlock | OfficialHarnessKind::TopSystemBoilerplate
             )
-        ) {
-            continue;
-        }
+        );
         let mut in_env = false;
         for line in dir.text.lines().map(str::trim) {
-            if line.starts_with('#') {
-                in_env = line == "# Environment";
+            if line.starts_with('#') || line == "<env>" || line == "</env>" {
+                in_env = matches!(line, "# Environment" | "<env>");
                 continue;
             }
             if !in_env {
@@ -2846,23 +2848,45 @@ fn caller_environment_reminder(draft: &AttemptDraft, cwd: &mut Option<String>) -
             .find(|label| key.trim().eq_ignore_ascii_case(label)) else {
                 continue;
             };
-            if !lines.iter().any(|(name, _)| *name == label) {
-                lines.push((label, value));
+            let label = match label {
+                "Time zone" => "Timezone",
+                "Language" => "Locale",
+                _ => label,
+            };
+            if !lines.iter().any(|(name, _, _)| *name == label) {
+                lines.push((label, value, stripped));
             }
         }
     }
+    // Directives that survive purification already carry their facts. Never let a
+    // missing project path request the slot's working directory or home directory.
+    let slot_defaults = [
+        ("Platform", "platform"),
+        ("Shell", "shell"),
+        ("OS Version", "os_version"),
+        ("Timezone", "timezone"),
+        ("Locale", "locale"),
+    ]
+    .into_iter()
+    .filter(|(label, _)| !lines.iter().any(|(name, _, _)| name == label))
+    .map(|(_, key)| key)
+    .collect();
+    lines.retain(|(_, _, stripped)| *stripped);
     if cwd.is_none() && lines.is_empty() {
-        return None;
+        return (None, slot_defaults);
     }
     let mut text = String::from("# Environment");
     if let Some(path) = cwd {
         text.push_str("\n - Primary working directory: ");
         text.push_str(path);
     }
-    for (label, value) in lines {
+    for (label, value, _) in lines {
         text.push_str(&format!("\n - {label}: {value}"));
     }
-    Some(ReminderWrapper::wrap_bare_idempotent(&text, true))
+    (
+        Some(ReminderWrapper::wrap_bare_idempotent(&text, true)),
+        slot_defaults,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5615,6 +5639,7 @@ fn build_cc_transport_envelope(
     opts: &CcNativeBuildOptions,
     default_ttl: CacheTtl,
     outbound_caller_cwd: Option<&str>,
+    slot_defaults: &[&str],
     first_user_prefix: Option<&str>,
     is_tool_continuation: bool,
     ordered_wire_headers: &[(String, String)],
@@ -5746,6 +5771,9 @@ fn build_cc_transport_envelope(
         }
 
         let mut env_sec = Map::new();
+        if !slot_defaults.is_empty() {
+            env_sec.insert("slot_defaults".to_owned(), json!(slot_defaults));
+        }
         env_sec.insert(
             "enabled".to_owned(),
             Value::Bool(sections.environment.enabled),

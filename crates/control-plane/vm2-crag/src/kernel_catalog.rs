@@ -27,9 +27,18 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.31",
+        label: Some(
+            "6.0.31（推荐）工作目录仅取自调用方，缺失的系统环境字段由当前槽位补齐",
+        ),
+        size: 204487071,
+        manifest_sha256: "753cd438c59dbf23372f6daa32bb3ebc5774d0cc801f36d925ddaa2c4e33cd09",
+        sha256: "4d34986146fb3e9ebddfbc3032dafdf564493f1902110ff3f64a1e2aa5756bec",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.17-crag-6.0.30",
         label: Some(
-            "6.0.30（推荐）CRAG 普通请求只使用调用方提供的工作目录和环境，避免注入 VM 环境与记忆路径",
+            "6.0.30 CRAG 普通请求只使用调用方提供的工作目录和环境，避免注入 VM 环境与记忆路径",
         ),
         size: 204485881,
         manifest_sha256: "be627a14373acf4e2ce02ef3f37ede85308ba7ed8236d0860b1d5a4f5e525419",

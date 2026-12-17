@@ -26421,6 +26421,12 @@ mod tests {
             assert!(env.get("virtual_cwd").is_none(), "{label}");
             let env_spec = &env["prompt_spec"]["sections"]["environment"];
             assert_eq!(env_spec["enabled"], false, "{label}");
+            let expected = if body == &cc_no_pwd_body {
+                json!(["platform", "shell", "os_version", "timezone", "locale"])
+            } else {
+                json!(["shell", "os_version", "timezone", "locale"])
+            };
+            assert_eq!(env_spec["slot_defaults"], expected, "{label}");
             assert!(env_spec.get("cwd").is_none());
             if let Some(body_spec) = env["body"].get("crag_prompt_spec") {
                 assert_eq!(&body_spec["sections"]["environment"], env_spec);

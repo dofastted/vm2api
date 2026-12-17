@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.17-codex-kernel-0.5.20",
-  "crag_release": "payload-2026.12.17-crag-6.0.30",
+  "crag_release": "payload-2026.12.17-crag-6.0.31",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.30-crag-v2",
-      "size": 824496,
-      "sha256": "7cc1224ac38d0ed0db1210223c30dafdb4661e1d71687eed161c47b240f4b1ce"
+      "asset": "crag-v2-amd64-v6.0.31-crag-v2",
+      "size": 824512,
+      "sha256": "ff7561fdbd8d62618a0b32cae9e20f6c1e2dc5882f00ef63755abde736856cc3"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.30-crag-v2.payload.enc",
-      "size": 10070884,
-      "sha256": "1c10d3a584a5ee29403a0182ba5a279ac6087825bb97171f8372d22e1af08efc"
+      "asset": "crag-v2-amd64-v6.0.31-crag-v2.payload.enc",
+      "size": 10072084,
+      "sha256": "6a14a6fb9ae77a4ec27ec1e5205eb69fe697f979ad970e55b34bbddd2e346cce"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.30-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.31-manifest.json",
       "size": 3481,
-      "sha256": "be627a14373acf4e2ce02ef3f37ede85308ba7ed8236d0860b1d5a4f5e525419"
+      "sha256": "753cd438c59dbf23372f6daa32bb3ebc5774d0cc801f36d925ddaa2c4e33cd09"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204485881,
-      "sha256": "1ae6955087a866f24299d0b70465c23546aecdc2430dd82ef0f42963d1fd4985"
+      "size": 204487071,
+      "sha256": "4d34986146fb3e9ebddfbc3032dafdf564493f1902110ff3f64a1e2aa5756bec"
     }
   ]
 }
