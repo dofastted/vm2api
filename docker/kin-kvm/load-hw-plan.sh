@@ -7,9 +7,11 @@ load_hw_plan() {
   local plan_json
   plan_json=$(mktemp)
   KIN_KVM_ACCEL="${KIN_KVM_ACCEL:-}" \
+  KIN_VM_ID="${KIN_VM_ID:-}" \
   KIN_KVM_HOST_CPU_VENDOR="${KIN_KVM_HOST_CPU_VENDOR:-}" \
   KIN_HOST_CPU_VENDOR="${KIN_HOST_CPU_VENDOR:-}" \
   python3 - "$hardware_json" "$plan_json" <<'PY'
+import hashlib
 import json
 import os
 import re
@@ -161,14 +163,58 @@ else:
     elif host_vendor == "GenuineIntel":
         cpu_parts.append("-vmx")
 
+    AMD_FALLBACK_CPUS = (
+        "AMD Ryzen 5 5600X 6-Core Processor",
+        "AMD Ryzen 7 5700X 8-Core Processor",
+        "AMD Ryzen 7 5800X 8-Core Processor",
+        "AMD Ryzen 7 5800X3D 8-Core Processor",
+        "AMD Ryzen 9 5900X 12-Core Processor",
+        "AMD Ryzen 9 5950X 16-Core Processor",
+        "AMD Ryzen 5 7600 6-Core Processor",
+        "AMD Ryzen 5 7600X 6-Core Processor",
+        "AMD Ryzen 7 7700 8-Core Processor",
+        "AMD Ryzen 7 7700X 8-Core Processor",
+        "AMD Ryzen 7 7800X3D 8-Core Processor",
+        "AMD Ryzen 9 7900 12-Core Processor",
+        "AMD Ryzen 9 7900X 12-Core Processor",
+        "AMD Ryzen 9 7950X 16-Core Processor",
+        "AMD Ryzen 5 9600X 6-Core Processor",
+        "AMD Ryzen 7 9700X 8-Core Processor",
+    )
+    INTEL_FALLBACK_CPUS = (
+        "12th Gen Intel(R) Core(TM) i5-12400",
+        "12th Gen Intel(R) Core(TM) i5-12600K",
+        "12th Gen Intel(R) Core(TM) i7-12700",
+        "12th Gen Intel(R) Core(TM) i7-12700K",
+        "12th Gen Intel(R) Core(TM) i9-12900K",
+        "13th Gen Intel(R) Core(TM) i5-13400",
+        "13th Gen Intel(R) Core(TM) i5-13600K",
+        "13th Gen Intel(R) Core(TM) i7-13700",
+        "13th Gen Intel(R) Core(TM) i7-13700K",
+        "13th Gen Intel(R) Core(TM) i9-13900K",
+        "14th Gen Intel(R) Core(TM) i5-14400",
+        "14th Gen Intel(R) Core(TM) i5-14600K",
+        "14th Gen Intel(R) Core(TM) i7-14700",
+        "14th Gen Intel(R) Core(TM) i7-14700K",
+        "14th Gen Intel(R) Core(TM) i9-14900K",
+        "Intel(R) Core(TM) Ultra 7 265K",
+    )
+
     if host_vendor and profile_vendor and profile_vendor != host_vendor:
         not_applied.append("cross_vendor_cpu")
-        fallback_model = (
-            "AMD Ryzen 7 5800X 8-Core Processor"
-            if host_vendor == "AuthenticAMD"
-            else "12th Gen Intel(R) Core(TM) i7-12700"
+        seed_material = (
+            os.environ.get("KIN_VM_ID", "").strip()
+            or str(hardware.get("hardware_uuid") or "").strip()
+            or str(hardware.get("serial_number_12") or "").strip()
+            or str(identity.get("hostname") or "").strip()
+            or str(source.resolve())
         )
-        cpu_parts.append(f"model-id={fallback_model}")
+        pool = AMD_FALLBACK_CPUS if host_vendor == "AuthenticAMD" else INTEL_FALLBACK_CPUS
+        idx = int.from_bytes(
+            hashlib.sha256(f"kin-kvm-fallback-cpu:{host_vendor}:{seed_material}".encode("utf-8")).digest()[:4],
+            "big",
+        ) % len(pool)
+        cpu_parts.append(f"model-id={sanitize_model_id(pool[idx])}")
     else:
         if has_cpuid_tuple:
             cpu_parts.extend([f"family={int(family)}", f"model={int(model)}", f"stepping={int(stepping)}"])

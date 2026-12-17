@@ -98,8 +98,16 @@ fi
 
 KIN_VM_NAME=${KIN_VM_NAME:-$KIN_VM_ID}
 KIN_VM_OS=${KIN_VM_OS:-ubuntu-24.04}
-TZ=${TZ:-UTC}
-LANG=${LANG:-C.UTF-8}
+if [ -z "${TZ:-}" ] && [ -f "$KIN_KVM_SYSTEM_ETC_DIR/timezone" ] && [ ! -L "$KIN_KVM_SYSTEM_ETC_DIR/timezone" ]; then
+  TZ=$(tr -d '\r\n' < "$KIN_KVM_SYSTEM_ETC_DIR/timezone" 2>/dev/null || true)
+fi
+if [ -z "${TZ:-}" ] && [ "$KIN_KVM_MODE" != custom-erofs ]; then
+  TZ=UTC
+fi
+LANG=${LANG:-en_US.UTF-8}
+LC_ALL=${LC_ALL:-$LANG}
+TERM=${TERM:-xterm-256color}
+SHELL=${SHELL:-/bin/bash}
 KIN_KVM_SHARES=${KIN_KVM_SHARES:-home,run}
 
 case "$KIN_KVM_ACCEL" in
@@ -142,14 +150,16 @@ fi
 
 HOST_MAX_MEMORY_MB=$KIN_KVM_MEMORY_MB
 HOST_MAX_VCPUS=$KIN_KVM_VCPUS
+HW_PLAN_RAM_CLAMPED=0
 not_applied=""
 if [ -f "$KIN_KVM_HW_PLAN_FILE" ] && [ "${KIN_KVM_APPLY_HW_PLAN:-1}" != 0 ]; then
   load_hw_plan "$KIN_KVM_HW_PLAN_FILE"
   if printf '%s' "$HOST_MAX_MEMORY_MB" | grep -Eq '^[0-9]+$' \
      && printf '%s' "$KIN_KVM_MEMORY_MB" | grep -Eq '^[0-9]+$' \
      && [ "$KIN_KVM_MEMORY_MB" -gt "$HOST_MAX_MEMORY_MB" ]; then
-    log "clamping hardware plan memory ${KIN_KVM_MEMORY_MB}M -> slot ceiling ${HOST_MAX_MEMORY_MB}M (SMBIOS Type 17 preserved)"
+    log "clamping hardware plan memory ${KIN_KVM_MEMORY_MB}M -> slot ceiling ${HOST_MAX_MEMORY_MB}M (pruning mismatched SMBIOS Type 17)"
     KIN_KVM_MEMORY_MB=$HOST_MAX_MEMORY_MB
+    HW_PLAN_RAM_CLAMPED=1
   fi
   if printf '%s' "$HOST_MAX_VCPUS" | grep -Eq '^[0-9]+$' \
      && printf '%s' "$KIN_KVM_VCPUS" | grep -Eq '^[0-9]+$' \
@@ -160,27 +170,25 @@ if [ -f "$KIN_KVM_HW_PLAN_FILE" ] && [ "${KIN_KVM_APPLY_HW_PLAN:-1}" != 0 ]; the
   log "qemu resources from hardware plan ($KIN_KVM_HW_PLAN_FILE); not applied: ${not_applied:-}"
 fi
 
-if [ "$KIN_KVM_MODE" = custom-erofs ]; then
-  # Ensure custom-erofs never exposes the hypervisor bit even when hardware.json is absent.
-  case ",${CPU_MODEL}," in
-    *,-hypervisor,*) ;;
-    *)
-      if [ "$KIN_KVM_ACCEL" = tcg ]; then
-        CPU_MODEL="${CPU_MODEL},-hypervisor"
-      else
-        _host_vendor="${KIN_KVM_HOST_CPU_VENDOR:-${KIN_HOST_CPU_VENDOR:-}}"
-        if [ -z "$_host_vendor" ] && [ -r /proc/cpuinfo ]; then
-          _host_vendor=$(awk -F': *' '/^vendor_id/{print $2; exit}' /proc/cpuinfo 2>/dev/null || true)
-        fi
-        case "$(printf '%s' "$_host_vendor" | tr 'A-Z' 'a-z')" in
-          amd|authenticamd) CPU_MODEL="${CPU_MODEL},kvm=off,-hypervisor,-svm" ;;
-          intel|genuineintel) CPU_MODEL="${CPU_MODEL},kvm=off,-hypervisor,-vmx" ;;
-          *) CPU_MODEL="${CPU_MODEL},kvm=off,-hypervisor" ;;
-        esac
+# Ensure BOTH legacy 9p and custom-erofs KVM hide the hypervisor bit even when hardware.json is absent.
+case ",${CPU_MODEL}," in
+  *,-hypervisor,*) ;;
+  *)
+    if [ "$KIN_KVM_ACCEL" = tcg ]; then
+      CPU_MODEL="${CPU_MODEL},-hypervisor"
+    else
+      _host_vendor="${KIN_KVM_HOST_CPU_VENDOR:-${KIN_HOST_CPU_VENDOR:-}}"
+      if [ -z "$_host_vendor" ] && [ -r /proc/cpuinfo ]; then
+        _host_vendor=$(awk -F': *' '/^vendor_id/{print $2; exit}' /proc/cpuinfo 2>/dev/null || true)
       fi
-      ;;
-  esac
-fi
+      case "$(printf '%s' "$_host_vendor" | tr 'A-Z' 'a-z')" in
+        amd|authenticamd) CPU_MODEL="${CPU_MODEL},kvm=off,-hypervisor,-svm" ;;
+        intel|genuineintel) CPU_MODEL="${CPU_MODEL},kvm=off,-hypervisor,-vmx" ;;
+        *) CPU_MODEL="${CPU_MODEL},kvm=off,-hypervisor" ;;
+      esac
+    fi
+    ;;
+esac
 
 find_ovmf() {
   local code vars
@@ -214,6 +222,29 @@ resolve_smbios_args() {
   if [ -f "$KIN_KVM_SMBIOS_ARGS_FILE" ]; then
     if ! load_smbios_args "$KIN_KVM_SMBIOS_ARGS_FILE"; then
       die "invalid or unsafe qemu-smbios.args: $KIN_KVM_SMBIOS_ARGS_FILE"
+    fi
+    # When slot memory is clamped below the OEM hardware plan (e.g. 512M-2G vs 16-64G DIMMs),
+    # prune OEM type=17 DIMM entries so QEMU synthesizes Type 17 matching actual `-m` RAM.
+    if [ "${HW_PLAN_RAM_CLAMPED:-0}" = 1 ] \
+       || (printf '%s' "${KIN_KVM_MEMORY_MB:-0}" | grep -Eq '^[0-9]+$' && [ "${KIN_KVM_MEMORY_MB:-0}" -le 4096 ]); then
+      local pruned=()
+      local idx=0
+      local total=${#FP_SMBIOS[@]}
+      while [ "$idx" -lt "$total" ]; do
+        local flg=${FP_SMBIOS[$idx]}
+        local val=${FP_SMBIOS[$((idx + 1))]}
+        if [ "$flg" = "-smbios" ]; then
+          case ",${val}," in
+            *,type=17,*)
+              idx=$((idx + 2))
+              continue
+              ;;
+          esac
+        fi
+        pruned+=("$flg" "$val")
+        idx=$((idx + 2))
+      done
+      FP_SMBIOS=("${pruned[@]}")
     fi
     log "loaded full SMBIOS args from $KIN_KVM_SMBIOS_ARGS_FILE (${#FP_SMBIOS[@]} tokens)"
     return 0
@@ -303,6 +334,7 @@ EOF
 KIN_VM_ID=$KIN_VM_ID
 KIN_VM_NAME=$KIN_VM_NAME
 KIN_VM_OS=$KIN_VM_OS
+KIN_SLOT_USER=$KIN_SLOT_USER
 KIN_KVM_UID=$KIN_KVM_UID
 KIN_KVM_GID=$KIN_KVM_GID
 KIN_KVM_HOSTNAME=$KIN_KVM_HOSTNAME
@@ -310,7 +342,23 @@ KIN_KVM_MACHINE_ID=$KIN_KVM_MACHINE_ID
 KIN_KVM_SHARES=$KIN_KVM_SHARES
 TZ=$TZ
 LANG=$LANG
+LC_ALL=$LC_ALL
+TERM=$TERM
+SHELL=$SHELL
 EOF
+  if [ -d "$KIN_KVM_SYSTEM_ETC_DIR" ]; then
+    for _etc_f in os-release timezone localtime; do
+      if [ -f "$KIN_KVM_SYSTEM_ETC_DIR/$_etc_f" ] && [ ! -L "$KIN_KVM_SYSTEM_ETC_DIR/$_etc_f" ]; then
+        mkdir -p "$seed_dir/etc-override"
+        cp -L "$KIN_KVM_SYSTEM_ETC_DIR/$_etc_f" "$seed_dir/etc-override/$_etc_f"
+      fi
+    done
+    _preset_src="$KIN_KVM_SYSTEM_ETC_DIR/claude-code/managed-settings.d/10-slot-preset.json"
+    if [ -f "$_preset_src" ] && [ ! -L "$_preset_src" ]; then
+      mkdir -p "$seed_dir/managed-settings.d"
+      cp -L "$_preset_src" "$seed_dir/managed-settings.d/10-slot-preset.json"
+    fi
+  fi
   if [ "${KIN_KVM_KERNEL_CPU_LIMIT:-}" = 1 ]; then
     cpu_ceiling=$(/bin/sh /opt/kin-kvm/guest/kin-kernel-cpu --count)
     printf 'KIN_KERNEL_CPU_CEILING=%s\n' "$cpu_ceiling" >> "$seed_dir/guest.env"
@@ -1147,11 +1195,19 @@ has_share() {
   echo ",${KIN_KVM_SHARES}," | grep -q ",$1,"
 }
 
+LEGACY_MACHINE_ARG="q35,smm=on,mem-merge=off,vmport=off"
+if [ -n "${KIN_KVM_ACPI_OEM_ID:-}" ] && ! printf '%s' "$KIN_KVM_ACPI_OEM_ID" | grep -Eq '[,="\\]'; then
+  LEGACY_MACHINE_ARG+=",x-oem-id=${KIN_KVM_ACPI_OEM_ID}"
+fi
+if [ -n "${KIN_KVM_ACPI_OEM_TABLE_ID:-}" ] && ! printf '%s' "$KIN_KVM_ACPI_OEM_TABLE_ID" | grep -Eq '[,="\\]'; then
+  LEGACY_MACHINE_ARG+=",x-oem-table-id=${KIN_KVM_ACPI_OEM_TABLE_ID}"
+fi
+
 QEMU=(
   qemu-system-x86_64
   -nodefaults
   -name "kin-$KIN_VM_ID"
-  -machine q35,smm=on
+  -machine "$LEGACY_MACHINE_ARG"
   -accel "$ACCEL_ARG"
   -cpu "$CPU_MODEL"
   -m "$KIN_KVM_MEMORY_MB"

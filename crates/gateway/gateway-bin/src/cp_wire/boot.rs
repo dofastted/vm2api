@@ -1522,10 +1522,17 @@ impl LocalSlots {
                         })
                         .collect();
                 }
+                custom.os_assets.sort();
                 let kvm_dir = self.project_root.join("vms").join(&id).join("kvm");
-                if let Ok(tok) = vm2_slot::slot_agent::ensure_slot_agent_token(&kvm_dir) {
-                    custom.agent_token = tok;
-                }
+                custom.agent_token = match vm2_slot::slot_agent::ensure_slot_agent_token(&kvm_dir) {
+                    Ok(tok) => tok,
+                    Err(e) => return fail("agent_token_error", e.to_string()),
+                };
+                custom.vsock_cid = match allocate_custom_vsock_cid(&self.root(), &id, &host, &accel)
+                {
+                    Ok(cid) => cid,
+                    Err((code, msg)) => return fail(&code, msg),
+                };
             }
         }
         let slot = vm2_slot::spec::SlotFacts {
@@ -1685,6 +1692,40 @@ impl ModeCompat for std::fs::DirBuilder {
         use std::os::unix::fs::DirBuilderExt as _;
         self.mode(mode)
     }
+}
+
+/// `allocateCid(vm.id)` for a custom-EROFS KVM slot when vhost-vsock is usable.
+fn allocate_custom_vsock_cid(
+    root_str: &str,
+    id: &str,
+    host: &HostFacts,
+    accel: &str,
+) -> Result<Option<u32>, (String, String)> {
+    if accel != "kvm" || !host.vhost_vsock_usable {
+        return Ok(None);
+    }
+    let lease_file = vm2_slot::vsock_cid::default_vsock_lease_file(Path::new(root_str));
+    let leases = vm2_slot::vsock_cid::CidLeases::new(
+        lease_file,
+        &vm2_slot::util::SystemClock,
+        &vm2_slot::vsock_cid::default_is_pid_alive,
+    );
+    let outcome = leases
+        .allocate(id, None)
+        .map_err(|e| ("vsock_cid_error".to_owned(), e.to_string()))?;
+    if !outcome.ok() {
+        let code = outcome.code().unwrap_or("vsock_cid_error").to_owned();
+        let err = outcome
+            .0
+            .get("error")
+            .map(JsValue::to_js_string)
+            .unwrap_or_else(|| "failed to allocate vsock CID".to_owned());
+        return Err((code, err));
+    }
+    Ok(outcome
+        .cid()
+        .and_then(|c| u32::try_from(c).ok())
+        .filter(|c| *c >= 1000))
 }
 
 #[cfg(test)]
@@ -3395,5 +3436,40 @@ mod tests {
             extract_docker_container_id_from_mountinfo("1 2 0:1 / / rw - tmpfs tmpfs rw\n"),
             None
         );
+    }
+
+    #[test]
+    fn allocate_custom_vsock_cid_leases_a_cid_only_when_vhost_vsock_is_usable() {
+        let tmp = uniq_temp_dir("custom-vsock-cid");
+        let root_str = tmp.to_string_lossy().to_string();
+        let mut host = HostFacts {
+            project_root: root_str.clone(),
+            cwd: "/".into(),
+            host_map: Vec::new(),
+            running_as_root: false,
+            gid: 1000,
+            seccomp_dir: String::new(),
+            linux: true,
+            apparmor_enabled: false,
+            userns_restricted: false,
+            vhost_vsock_usable: true,
+            vsock_device: true,
+            lxcfs_files: false,
+            worker_bin: false,
+            kernel_bin: false,
+            oauth_helper: false,
+        };
+        let cid = allocate_custom_vsock_cid(&root_str, "vm-custom-1", &host, "kvm").unwrap();
+        assert!(cid.is_some_and(|c| c >= 1000));
+        assert_eq!(
+            allocate_custom_vsock_cid(&root_str, "vm-custom-2", &host, "tcg").unwrap(),
+            None
+        );
+        host.vhost_vsock_usable = false;
+        assert_eq!(
+            allocate_custom_vsock_cid(&root_str, "vm-custom-3", &host, "kvm").unwrap(),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
