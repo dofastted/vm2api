@@ -1005,6 +1005,25 @@ impl CragGeminiClient {
                         }
                         return Err(blocked("gemini_maintenance_draining"));
                     }
+                    // The host admission check reported draining: wait out the same window.
+                    if matches!(&err, GatewayError::Blocked { code, .. }
+                        if code == "gemini_maintenance_draining")
+                    {
+                        saw_maintenance = true;
+                        self.note_maintenance_observed(maintenance_window);
+                        if let Some(wait) = self.next_maintenance_wait(
+                            maintenance_window,
+                            first_byte_timeout,
+                            &mut maintenance_deadline,
+                            &mut maintenance_attempts,
+                        ) {
+                            if !wait.is_zero() {
+                                tokio::time::sleep(wait).await;
+                            }
+                            bypass_cache = true;
+                            continue;
+                        }
+                    }
                     return Err(err);
                 }
             }
@@ -1173,12 +1192,12 @@ impl CragGeminiClient {
         if plan.from_host_daemon || vm.is_some_and(|v| v.node_key.starts_with("gemini_env:")) {
             let id = extract_target_env_id(vm, &plan.endpoint_path, extra_headers)
                 .or_else(|| plan.account_id.clone());
-            if !self.host_admits(id.as_deref()).await {
+            if let Err(code) = self.host_admission(id.as_deref()).await {
                 self.invalidate_target_cache(id.as_deref());
                 if let Some((submission, _)) = target {
                     submission.rejected();
                 }
-                return Err((blocked("gemini_environment_conflict"), false));
+                return Err((blocked(code), false));
             }
         }
         let send_fut = sender.send_request(http_req);
@@ -1539,55 +1558,92 @@ impl CragGeminiClient {
         }
     }
 
-    async fn host_admits(&self, id: Option<&str>) -> bool {
+    /// Asks the Gemini host whether `id` may start a turn; `Err` is the blocked code. Only the
+    /// host's own refusal is `gemini_environment_conflict`. A draining or busy host keeps its
+    /// code, and a host with no usable answer within the budget is `gemini_admission_unavailable`:
+    /// neither is a verdict on the account.
+    async fn host_admission(&self, id: Option<&str>) -> Result<(), &'static str> {
+        const DENIED: &str = "gemini_environment_conflict";
+        const UNAVAILABLE: &str = "gemini_admission_unavailable";
         let Some(id) = id.filter(|id| !id.is_empty()) else {
-            return false;
+            return Err(DENIED);
         };
         let (socket, _) = resolve_gemini_host_socket_path(
             self.host_socket_override.as_deref(),
             std::env::var("KIN_GEMINI_HOST_SOCKET").ok().as_deref(),
         );
+        let host_failure = |status: StatusCode, reply: &Value| {
+            match (status, reply.get("code").and_then(Value::as_str)) {
+                (StatusCode::SERVICE_UNAVAILABLE, Some("gemini_maintenance_draining")) => {
+                    "gemini_maintenance_draining"
+                }
+                (StatusCode::CONFLICT, Some("gemini_operation_busy")) => "gemini_operation_busy",
+                // Unknown or unauthorized environment.
+                (StatusCode::CONFLICT | StatusCode::NOT_FOUND, _) => DENIED,
+                _ => UNAVAILABLE,
+            }
+        };
         let check = async {
-            let data = Bytes::from(serde_json::to_vec(&serde_json::json!({"id": id})).ok()?);
+            let data = Bytes::from(
+                serde_json::to_vec(&serde_json::json!({"id": id})).map_err(|_| UNAVAILABLE)?,
+            );
             let read = |path| Self::admission_read(&socket, path, data.clone());
-            let (status, reply) = read("/infer-admit").await?;
+            let (status, reply) = read("/infer-admit").await.ok_or(UNAVAILABLE)?;
             match status {
-                StatusCode::OK => return reply.get("allowed")?.as_bool(),
+                StatusCode::OK => {
+                    return match reply.get("allowed").and_then(Value::as_bool) {
+                        Some(true) => Ok(()),
+                        Some(false) => Err(DENIED),
+                        None => Err(UNAVAILABLE),
+                    };
+                }
                 // Only the legacy control socket's unknown-operation reply permits fallback.
-                StatusCode::NOT_FOUND if reply.as_object()?.is_empty() => {}
-                _ => return None,
+                StatusCode::NOT_FOUND if reply.as_object().is_some_and(|o| o.is_empty()) => {}
+                _ => return Err(host_failure(status, &reply)),
             }
 
-            let (StatusCode::OK, env) = read("/get").await? else {
-                return None;
-            };
-            if env.get("id")?.as_str()? != id || env.get("auth_state")? != "authorized" {
-                return None;
+            let (status, env) = read("/get").await.ok_or(UNAVAILABLE)?;
+            if status != StatusCode::OK {
+                return Err(host_failure(status, &env));
+            }
+            if env.get("id").and_then(Value::as_str) != Some(id)
+                || env.get("auth_state").and_then(Value::as_str) != Some("authorized")
+            {
+                return Err(DENIED);
             }
             if let Some(onboarding) = env.get("onboarding")
-                && onboarding.get("status")? != "completed"
+                && onboarding.get("status").and_then(Value::as_str) != Some("completed")
             {
-                return None;
+                return Err(DENIED);
             }
 
             // /get bypasses draining. This read-only lookup runs under the legacy host's
             // maintenance lock and checks maintenance.pending without releasing a seat.
-            let (StatusCode::OK, candidate) = read("/license-release-candidate").await? else {
-                return None;
-            };
-            let seat_required = candidate.get("seat_required")?.as_bool()?;
-            match candidate.get("permit_sha256")? {
-                Value::Null => Some(true),
-                Value::String(hash) if seat_required => {
-                    Some(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            let (status, candidate) = read("/license-release-candidate")
+                .await
+                .ok_or(UNAVAILABLE)?;
+            if status != StatusCode::OK {
+                return Err(host_failure(status, &candidate));
+            }
+            let seat_required = candidate
+                .get("seat_required")
+                .and_then(Value::as_bool)
+                .ok_or(UNAVAILABLE)?;
+            match candidate.get("permit_sha256") {
+                Some(Value::Null) => Ok(()),
+                Some(Value::String(hash))
+                    if seat_required
+                        && hash.len() == 64
+                        && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    Ok(())
                 }
-                _ => None,
+                _ => Err(DENIED),
             }
         };
-        matches!(
-            tokio::time::timeout(self.connect_timeout.min(Duration::from_secs(5)), check).await,
-            Ok(Some(true))
-        )
+        tokio::time::timeout(self.connect_timeout.min(Duration::from_secs(5)), check)
+            .await
+            .unwrap_or(Err(UNAVAILABLE))
     }
 
     async fn admission_read(
@@ -3370,6 +3426,144 @@ mod tests {
         let body = resp.body.collect_bounded(4096).await.unwrap();
         assert!(std::str::from_utf8(&body).unwrap().contains("recovered"));
         assert_eq!(host_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(worker_cap.lock().len(), 1);
+
+        host_srv.abort();
+        worker_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn craggemini_client_host_admission_failures_keep_their_cause() {
+        let tmp = TestTempDir::new("cg-admit");
+        let host_sock = tmp.path.join("control.sock");
+        let worker_sock = tmp.path.join("worker.sock");
+        let (worker_cap, worker_srv) = spawn_mock_craggemini_uds(
+            &worker_sock,
+            StatusCode::OK,
+            b"data: {\"candidates\":[]}\n\n",
+        )
+        .await;
+
+        // Mock `gemini-host.py` control socket: `mode` is the `/infer-admit` reply. 404 `{}` is
+        // the legacy host's unknown-operation answer; its `/get` fallback never answers here.
+        let mode = Arc::new(Mutex::new((StatusCode::OK, r#"{"allowed":true}"#)));
+        let mode_srv = Arc::clone(&mode);
+        let admits = Arc::new(AtomicUsize::new(0));
+        let admits_srv = Arc::clone(&admits);
+        let host_listener = tokio::net::UnixListener::bind(&host_sock).unwrap();
+        let host_srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = host_listener.accept().await {
+                let mode = Arc::clone(&mode_srv);
+                let admits = Arc::clone(&admits_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let (status, body) = *mode.lock();
+                        if req.uri().path() == "/infer-admit" {
+                            admits.fetch_add(1, Ordering::SeqCst);
+                        }
+                        async move {
+                            if req.uri().path() != "/infer-admit" {
+                                std::future::pending::<()>().await;
+                            }
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from_static(body.as_bytes())))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut client = CragGeminiClient::new(
+            tmp.path.clone(),
+            Arc::new(DummyFleet),
+            Arc::new(ApiDirectClient::default()),
+        )
+        .with_host_socket(host_sock)
+        .with_craggemini_socket(worker_sock)
+        .with_maintenance_retry_window(Duration::from_millis(100))
+        .with_maintenance_retry_delays_ms(vec![20]);
+        // The admission budget is `min(connect_timeout, 5s)`; keep the stalled-host case short.
+        client.connect_timeout = Duration::from_millis(300);
+        let vm = VmRuntimeRecord {
+            vm_id: CompactString::const_new("env-admit"),
+            node_key: CompactString::const_new("gemini_env:env-admit"),
+            account_id: Some(CompactString::const_new("env-admit")),
+            ..Default::default()
+        };
+        let outbound = sample_gemini_outbound("/internal/v1/accounts/env-admit/messages");
+
+        // Only the host's own refusal is `gemini_environment_conflict`; a draining, failing or
+        // stalled host is not a verdict on the account.
+        let cases = [
+            (
+                StatusCode::CONFLICT,
+                r#"{"code":"gemini_environment_conflict"}"#,
+                "gemini_environment_conflict",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"code":"gemini_maintenance_draining"}"#,
+                "gemini_maintenance_draining",
+            ),
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "{}",
+                "gemini_admission_unavailable",
+            ),
+            (StatusCode::NOT_FOUND, "{}", "gemini_admission_unavailable"),
+        ];
+        for (status, body, expected) in cases {
+            *mode.lock() = (status, body);
+            admits.store(0, Ordering::SeqCst);
+            let err = client
+                .dispatch_gemini(
+                    Some(&vm),
+                    &outbound,
+                    Duration::from_secs(3),
+                    Duration::from_secs(3),
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{status} {body} must not admit the turn"));
+            assert!(
+                matches!(
+                    &err,
+                    GatewayError::Blocked { http_status: 503, code, .. } if code == expected
+                ),
+                "{status} {body}: expected {expected}, got {err:?}"
+            );
+            // A draining host is waited out like any other maintenance answer; the rest fail fast.
+            let draining = expected == "gemini_maintenance_draining";
+            assert_eq!(
+                admits.load(Ordering::SeqCst) > 1,
+                draining,
+                "{status} {body}: {} admission checks",
+                admits.load(Ordering::SeqCst)
+            );
+        }
+        assert!(
+            worker_cap.lock().is_empty(),
+            "a turn the host did not admit must not reach the worker"
+        );
+
+        *mode.lock() = (StatusCode::OK, r#"{"allowed":true}"#);
+        client
+            .dispatch_gemini(
+                Some(&vm),
+                &outbound,
+                Duration::from_secs(3),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("an admitted turn dispatches");
         assert_eq!(worker_cap.lock().len(), 1);
 
         host_srv.abort();
