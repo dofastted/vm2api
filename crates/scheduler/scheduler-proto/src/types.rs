@@ -208,6 +208,13 @@ pub enum RestrictReason {
     KernelBusy,
     #[serde(rename = "rate_limited_429", alias = "rate_limited429")]
     RateLimited429,
+    /// The upstream provider reported overload (529 / "no capacity" 503) and the node is
+    /// in its resulting cooldown. Kept distinct from `RateLimited429`: a per-account rate
+    /// limit is an account-level fact, upstream overload is provider-level and usually
+    /// fleet-wide, and conflating the two makes the panel read "429 限流" while the real
+    /// signal is the provider being overloaded.
+    #[serde(rename = "upstream_overloaded")]
+    UpstreamOverloaded,
     QuotaGateReached,
     NewSessionsBlocked,
     ActiveHoursRest,
@@ -222,6 +229,7 @@ impl RestrictReason {
             Self::RpmFull => "rpm_full",
             Self::KernelBusy => "kernel_busy",
             Self::RateLimited429 => "rate_limited_429",
+            Self::UpstreamOverloaded => "upstream_overloaded",
             Self::QuotaGateReached => "quota_gate_reached",
             Self::NewSessionsBlocked => "new_sessions_blocked",
             Self::ActiveHoursRest => "active_hours_rest",

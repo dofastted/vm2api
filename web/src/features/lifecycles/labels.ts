@@ -116,6 +116,7 @@ export const LIFECYCLE_END_REASON_ZH: Record<string, string> = {
   authorized: '已授权',
   active: '正常可用',
   rate_limited_429: '429 限流',
+  upstream_overloaded: '上游过载',
   quota_gate_reached: '额度触线',
   seats_full: '会话占位已满',
   concurrency_full: '同时请求数已满',

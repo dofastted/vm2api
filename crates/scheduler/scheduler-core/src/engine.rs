@@ -3808,14 +3808,17 @@ impl SchedulerEngine {
                         if let Some(cand) =
                             admitted.iter().find(|c| c.node_key == stick.pinned_node)
                         {
-                            let migrate_off_429_sink = cand
-                                .restrict_reasons
-                                .contains(&scheduler_proto::RestrictReason::RateLimited429)
-                                && admitted.iter().any(|p| {
-                                    p.node_key != cand.node_key
-                                        && p.restricted_band == 0
-                                        && p.metrics.has_free_slot()
-                                });
+                            let migrate_off_429_sink = cand.restrict_reasons.iter().any(|r| {
+                                matches!(
+                                    r,
+                                    scheduler_proto::RestrictReason::RateLimited429
+                                        | scheduler_proto::RestrictReason::UpstreamOverloaded
+                                )
+                            }) && admitted.iter().any(|p| {
+                                p.node_key != cand.node_key
+                                    && p.restricted_band == 0
+                                    && p.metrics.has_free_slot()
+                            });
                             let migrate_off_standby = cand.member_role == MemberRole::Standby
                                 && !req.is_tool_continuation
                                 && admitted.iter().any(|p| {

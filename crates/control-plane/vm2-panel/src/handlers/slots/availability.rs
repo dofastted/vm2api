@@ -1161,6 +1161,7 @@ pub fn map_restrict_reason_code(raw: Option<&Value>, scope: Option<&str>) -> Opt
             | "rpm_full"
             | "kernel_busy"
             | "rate_limited_429"
+            | "upstream_overloaded"
             | "quota_gate_reached"
             | "new_sessions_blocked"
             | "active_hours_rest"
@@ -1178,6 +1179,9 @@ pub fn map_restrict_reason_code(raw: Option<&Value>, scope: Option<&str>) -> Opt
     }
     if RESTRICT_QUOTA.is_match(&code) {
         return Some("quota_gate_reached".into());
+    }
+    if code.contains("overloaded") || code.contains("529") {
+        return Some("upstream_overloaded".into());
     }
     Some("rate_limited_429".into())
 }
