@@ -1579,6 +1579,9 @@ pub fn enrich_vm_with(
     };
     let live_node = i.live_nodes.get(&node_key).or(seat_row);
     let two = project_two_state_status(&triad, live_node);
+    let kernel_ready_slots = at(live_node, "kernel_ready_slots").and_then(Value::as_u64);
+    let only_new_kernel_sessions =
+        kernel_ready_slots == Some(0) && at(live_node, "kernel_busy") == Some(&Value::Bool(false));
     let eff_restriction_until = match triad.get("restriction_until") {
         Some(x) if !x.is_null() => x.clone(),
         _ => {
@@ -2258,11 +2261,13 @@ pub fn enrich_vm_with(
     ] {
         o.set(k, two.get(k).cloned().unwrap_or(Value::Null));
     }
-    let rr0 = two
+    let reasons = two
         .get("restrict_reasons")
         .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .cloned();
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let kernel_limited = reasons.iter().any(|r| r == "kernel_busy");
+    let rr0 = reasons.first().cloned();
     o.set(
         "unavailable_transient",
         two.get("unavailable_transient") == Some(&Value::Bool(true)),
@@ -2270,7 +2275,11 @@ pub fn enrich_vm_with(
     .set("unavailable_text", or_null(&[two.get("unavailable_text")]))
     .set(
         "restriction_reason",
-        or_null(&[triad.get("restriction_reason"), rr0.as_ref()]),
+        if kernel_limited {
+            or_null(&[rr0.as_ref(), triad.get("restriction_reason")])
+        } else {
+            or_null(&[triad.get("restriction_reason"), rr0.as_ref()])
+        },
     )
     .set("restriction_until", eff_restriction_until)
     .set(
@@ -2298,26 +2307,19 @@ pub fn enrich_vm_with(
         },
     )
     .set(
-        // Scope must follow the merged reasons, not the stale triad: any slot-level
-        // hard cause in `two.restrict_reasons` (concurrency_full / kernel_busy /
-        // rpm_full) blocks ALL requests, not just new sessions — reporting
-        // `new_session` there would understate the impact.
+        // `kernel_busy` covers both hard busy and a kernel with no free processes.
+        // A resident session can still reuse its own process in the latter case.
         "restriction_scope",
         {
-            let any_slot_scope = two
-                .get("restrict_reasons")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter().any(|r| {
-                        matches!(
-                            r.as_str().unwrap_or(""),
-                            "concurrency_full" | "kernel_busy" | "rpm_full"
-                        )
-                    })
-                })
-                .unwrap_or(false);
-            if any_slot_scope {
+            if reasons
+                .iter()
+                .any(|r| r == "concurrency_full" || r == "rpm_full")
+                || (kernel_limited && !only_new_kernel_sessions)
+                || triad.get("restriction_scope").and_then(Value::as_str) == Some("slot")
+            {
                 json!("slot")
+            } else if kernel_limited {
+                json!("new_session")
             } else {
                 triad
                     .get("restriction_scope")
@@ -2328,10 +2330,14 @@ pub fn enrich_vm_with(
     )
     .set(
         "restriction_soft",
-        triad
-            .get("restriction_soft")
-            .cloned()
-            .unwrap_or(Value::Null),
+        if kernel_limited {
+            Value::Bool(false)
+        } else {
+            triad
+                .get("restriction_soft")
+                .cloned()
+                .unwrap_or(Value::Null)
+        },
     )
     .set(
         "unschedulable_reason",
@@ -2382,6 +2388,7 @@ pub fn enrich_vm_with(
     )
     .set("seats_used", num(seats_used))
     .set("seats_max", num(seats_max))
+    .set("kernel_ready_slots", json!(kernel_ready_slots))
     .set(
         "seat_sessions",
         match at(seat_row, "sessions") {

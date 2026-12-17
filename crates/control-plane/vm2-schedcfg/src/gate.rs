@@ -106,6 +106,33 @@ pub fn kernel_reachable(h: Js<'_>) -> bool {
         && vm2_sched_helpers::slotjobs::health::cli_ready(h)
 }
 
+/// `ready_slots` of the wrap kernel as a whole number, when it reports one. `None` for
+/// anything but a non-negative integer: a missing field, a string, or a negative number all
+/// mean "not reported", which leaves admission to the seat estimate.
+pub fn extract_kernel_ready_slots(h: Js<'_>) -> Option<u32> {
+    let Value::Number(n) = prop(h, "ready_slots")? else {
+        return None;
+    };
+    let n = n.as_f64()?;
+    // Reject integers beyond `u32::MAX` (a saturating `as u32` cast would turn them into
+    // misleading values) and keep the "not reported" fallback for them.
+    (n.fract() == 0.0 && (0.0..=u32::MAX as f64).contains(&n)).then_some(n as u32)
+}
+
+/// The health gate still treats a live, full CLI as reachable. Only the scheduler's
+/// all-request busy bit needs to exclude pure process-slot exhaustion.
+pub fn kernel_admission_busy(h: Js<'_>) -> bool {
+    kernel_busy(h)
+        && (extract_kernel_ready_slots(h) != Some(0)
+            || prop(h, "recovering") == Some(&Value::Bool(true))
+            || prop(h, "ready") == Some(&Value::Bool(false))
+            || num(prop(h, "closed_slots")) > 0.0
+            || vm2_sched_helpers::slotjobs::health::crag_v2_active(h)
+            || prop(h, "cli_pid")
+                .and_then(Value::as_f64)
+                .is_none_or(|pid| pid <= 0.0))
+}
+
 /// `extractKernelMaxConcurrency(health)` (pool-scheduler.mjs:131).
 pub fn extract_kernel_max_concurrency(h: Js<'_>) -> Option<u32> {
     let Some(Value::Object(_)) = h else {
@@ -678,6 +705,11 @@ pub fn effective_max_concurrency(vm: &Value, account: Option<&Value>, cfg: &Pool
     parse_concurrency(path(v, &["policy", "maxConcurrency"]), fallback)
 }
 
+/// Health samples remain usable across six probe intervals, including short misses.
+pub fn worker_health_window_ms(ttl_ms: f64) -> f64 {
+    ttl_ms.max(5_000.0) * 6.0
+}
+
 /// `#claudeNodeGateReason(vm, resolved, ctx, now)` (scheduler-runtime.mjs:3909).
 pub fn gate_reason(
     raw: &Value,
@@ -687,14 +719,14 @@ pub fn gate_reason(
     pool: &PoolCfg,
     now: f64,
 ) -> Option<String> {
-    let ttl = pool.gate_ttl_ms();
+    let window = worker_health_window_ms(pool.gate_ttl_ms());
     let health = live
         .health
         .as_ref()
-        .filter(|c| now - c.at_ms <= ttl * 6.0)
+        .filter(|c| now - c.at_ms <= window)
         .map(|c| &c.value);
     let unreachable_at = live.unreachable_at_ms.unwrap_or(0.0);
-    let unreachable = unreachable_at > 0.0 && now - unreachable_at <= ttl * 6.0;
+    let unreachable = unreachable_at > 0.0 && now - unreachable_at <= window;
     let max_concurrency = Some(effective_max_concurrency(raw, account, pool));
     claude_node_gate(&GateInput {
         vm: raw,
@@ -900,4 +932,48 @@ pub fn read_worker_files(project_root: &str, vm_id: &str, run_root: &str) -> (Wo
     };
     let egress = js_trim(&s_or(doc.get("egress_mode"))).to_owned();
     (proxy, egress)
+}
+
+#[cfg(test)]
+mod kernel_ready_slots_tests {
+    use super::extract_kernel_ready_slots;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_a_whole_number_and_rejects_everything_else() {
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": 12}))),
+            Some(12)
+        );
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": 0}))),
+            Some(0)
+        );
+        // Not reported: missing, null, string, fractional, negative.
+        assert_eq!(extract_kernel_ready_slots(Some(&json!({}))), None);
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": null}))),
+            None
+        );
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": "12"}))),
+            None
+        );
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": 1.5}))),
+            None
+        );
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": -1}))),
+            None
+        );
+        // Beyond `u32::MAX` must stay "not reported" (a saturating cast would lie).
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({
+                "ready_slots": u32::MAX as i64 + 1
+            }))),
+            None
+        );
+        assert_eq!(extract_kernel_ready_slots(None), None);
+    }
 }

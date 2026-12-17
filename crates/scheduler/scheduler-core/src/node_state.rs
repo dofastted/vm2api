@@ -32,6 +32,9 @@ pub const FLAG_COLD_INSPECT: u16 = 1 << 9;
 /// Set when `sink_seq > 0` was caused by HTTP 429 rate-limiting (global `restricted_band = 1`).
 pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
 
+// Six default worker health intervals. PoolHealth supplies the configured window.
+const DEFAULT_KERNEL_HEALTH_WINDOW_MS: u64 = 6 * 5_000;
+
 /// Effective `sink_seq` at `now_ms`.
 ///
 /// A non-429 sink carries `sink_expires_at_ms != 0` and
@@ -118,6 +121,8 @@ pub struct AtomicNodeFast {
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
     pub soonest_reset_at_ms: AtomicU64,
+    /// One atomic keeps the zero-capacity signal and its expiry inseparable for ranking.
+    pub kernel_full_until_ms: AtomicU64,
 }
 
 impl Default for AtomicNodeFast {
@@ -143,6 +148,7 @@ impl Default for AtomicNodeFast {
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
             soonest_reset_at_ms: AtomicU64::new(0),
+            kernel_full_until_ms: AtomicU64::new(0),
         }
     }
 }
@@ -266,6 +272,7 @@ impl AtomicNodeFast {
                 now_ms,
             ),
             kernel_busy: (flags & FLAG_KERNEL_BUSY) != 0,
+            kernel_slots_full: now_ms < self.kernel_full_until_ms.load(Ordering::Acquire),
         }
     }
 }
@@ -319,6 +326,10 @@ pub struct NodeMutable {
     pub cached_cfg_max_concurrency: Option<u32>,
     pub kernel_busy: bool,
     pub dataplane_reported_kernel_busy: bool,
+    /// Free process slots of the wrap kernel when it reports a number (`ready_slots`);
+    /// `None` = no numeric report, admission falls back to the seat estimate.
+    pub kernel_ready_slots: Option<u32>,
+    pub kernel_ready_slots_until_ms: u64,
 
     // Live capacity / concurrency state
     pub in_flight: u32,
@@ -441,6 +452,8 @@ impl Default for NodeMutable {
             cached_cfg_max_concurrency: None,
             kernel_busy: false,
             dataplane_reported_kernel_busy: false,
+            kernel_ready_slots: None,
+            kernel_ready_slots_until_ms: 0,
             in_flight: 0,
             live_leases: HashSet::new(),
             committed_leases: HashSet::new(),
@@ -685,6 +698,8 @@ impl NodeMutable {
             .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
         fast.daily_sessions_used
             .store(self.daily_sessions_used, Ordering::Release);
+        fast.kernel_full_until_ms
+            .store(self.kernel_full_until_ms(), Ordering::Release);
         let max_recent = self
             .recent_sessions
             .iter()
@@ -785,6 +800,16 @@ impl NodeMutable {
         upd: &NodeTelemetryUpdate,
         control_plane_only: bool,
         source: TelemetrySource,
+    ) -> bool {
+        self.apply_telemetry_scoped_at(upd, control_plane_only, source, crate::now_ms())
+    }
+
+    fn apply_telemetry_scoped_at(
+        &mut self,
+        upd: &NodeTelemetryUpdate,
+        control_plane_only: bool,
+        source: TelemetrySource,
+        now_ms: u64,
     ) -> bool {
         let mut became_freer = false;
         let prev_eff_sched = self.effective_schedulable();
@@ -1050,6 +1075,18 @@ impl NodeMutable {
                 self.kernel_busy = v;
             }
         }
+        if !control_plane_only && let Some(slots) = upd.kernel_ready_slots {
+            // A partial telemetry batch must never extend a previous zero reading.
+            let was_full = self.kernel_ready_slots_at(now_ms) == Some(0);
+            self.kernel_ready_slots = slots;
+            self.kernel_ready_slots_until_ms = slots.map_or(0, |_| {
+                now_ms.saturating_add(
+                    upd.kernel_ready_slots_ttl_ms
+                        .unwrap_or(DEFAULT_KERNEL_HEALTH_WINDOW_MS),
+                )
+            });
+            became_freer |= was_full && self.kernel_ready_slots_at(now_ms) != Some(0);
+        }
         if (!prev_eff_sched && self.effective_schedulable())
             || (!prev_eff_lic && self.effective_crag_license_ok())
         {
@@ -1297,6 +1334,19 @@ impl NodeMutable {
         effective_sink_seq_at(self.sink_seq, self.sink_expires_at_ms, now_ms)
     }
 
+    pub(crate) fn kernel_ready_slots_at(&self, now_ms: u64) -> Option<u32> {
+        self.kernel_ready_slots
+            .filter(|_| now_ms < self.kernel_ready_slots_until_ms)
+    }
+
+    pub(crate) fn kernel_full_until_ms(&self) -> u64 {
+        if self.kernel_ready_slots == Some(0) {
+            self.kernel_ready_slots_until_ms
+        } else {
+            0
+        }
+    }
+
     pub fn snapshot_metrics_at(
         &self,
         cap: &NodeCapacityConfig,
@@ -1318,6 +1368,7 @@ impl NodeMutable {
             soonest_reset_at_ms: self.compute_soonest_reset_at(now_ms),
             sink_seq: self.effective_sink_seq(now_ms),
             kernel_busy: self.kernel_busy,
+            kernel_slots_full: now_ms < self.kernel_full_until_ms(),
         }
     }
 
@@ -1339,6 +1390,7 @@ impl NodeMutable {
             soonest_reset_at_ms: self.compute_soonest_reset_unfiltered(),
             sink_seq: self.sink_seq,
             kernel_busy: self.kernel_busy,
+            kernel_slots_full: crate::now_ms() < self.kernel_full_until_ms(),
         }
     }
 }
@@ -1375,8 +1427,18 @@ impl NodeRuntimeState {
         control_plane_only: bool,
         source: TelemetrySource,
     ) -> bool {
+        self.apply_telemetry_scoped_synced_at(upd, control_plane_only, source, crate::now_ms())
+    }
+
+    pub(crate) fn apply_telemetry_scoped_synced_at(
+        &self,
+        upd: &NodeTelemetryUpdate,
+        control_plane_only: bool,
+        source: TelemetrySource,
+        now_ms: u64,
+    ) -> bool {
         let mut st = self.inner.lock();
-        let freer = st.apply_telemetry_scoped(upd, control_plane_only, source);
+        let freer = st.apply_telemetry_scoped_at(upd, control_plane_only, source, now_ms);
         st.sync_fast(&self.fast);
         freer
     }
@@ -1440,6 +1502,8 @@ pub struct NodeMetricsSnapshot {
     pub soonest_reset_at_ms: Option<u64>,
     pub sink_seq: u64,
     pub kernel_busy: bool,
+    /// Separate from kernel-wide busy because an own session can reuse its process.
+    pub kernel_slots_full: bool,
 }
 
 impl NodeMetricsSnapshot {
@@ -1451,6 +1515,7 @@ impl NodeMetricsSnapshot {
     #[inline]
     pub fn has_free_slot(&self) -> bool {
         !self.kernel_busy
+            && !self.kernel_slots_full
             && self.max_concurrency > 0
             && self.in_flight < self.max_concurrency
             && (self.max_sessions == 0 || self.active_sessions < self.max_sessions)
@@ -1460,7 +1525,7 @@ impl NodeMetricsSnapshot {
     }
 
     /// Per-condition saturation breakdown of `!has_free_slot()`: reports the exact
-    /// cause(s) so the panel can say WHY a node is saturated. Mirrors the five
+    /// cause(s) so the panel can say WHY a node is saturated. Mirrors the
     /// conjuncts of `has_free_slot()` one by one; a zero/unlimited cap means the
     /// condition cannot saturate and is skipped. `max_concurrency == 0` means
     /// "unconfigured" and saturates like `has_free_slot()` does (mirrored here)
@@ -1470,7 +1535,7 @@ impl NodeMetricsSnapshot {
     /// all matching conditions are reported, same as the classifier would have
     /// collapsed them into the single legacy `SeatsFull`.
     pub fn saturation_reasons(&self, out: &mut SmallVec<[RestrictReason; 4]>) {
-        if self.kernel_busy {
+        if self.kernel_busy || self.kernel_slots_full {
             out.push(RestrictReason::KernelBusy);
         }
         if self.max_concurrency == 0 || self.in_flight >= self.max_concurrency {
@@ -1649,6 +1714,7 @@ mod saturation_split_tests {
                 soonest_reset_at_ms: None,
                 sink_seq: 0,
                 kernel_busy: self.kernel_busy,
+                kernel_slots_full: false,
             }
         }
     }
