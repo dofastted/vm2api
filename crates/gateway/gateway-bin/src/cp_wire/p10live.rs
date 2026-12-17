@@ -513,6 +513,11 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     let mut s = Map::new();
     s.insert("seats_used".into(), n(used));
     s.insert("seats_max".into(), n(live_max));
+    // The seat stream also backs the VM view when the full live node is absent.
+    if let Some(slots) = node.get("kernel_ready_slots") {
+        s.insert("kernel_ready_slots".into(), slots.clone());
+        s.insert("kernel_busy".into(), node["kernel_busy"].clone());
+    }
     s.insert("queue_depth".into(), n(rank.map_or(0.0, |r| r.depth)));
     s.insert("inflight".into(), n(in_flight));
     s.insert("sessions".into(), Value::Array(sessions));

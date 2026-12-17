@@ -122,6 +122,7 @@ pub trait TargetResolver: Send + Sync {
 /// committed login.
 #[async_trait]
 pub trait LoginComplete: Send + Sync {
+    async fn on_login_start(&self, _id: &str) {}
     async fn on_login_complete(&self, id: &str, committed: Option<Value>) -> Option<Value>;
 }
 
@@ -477,7 +478,13 @@ impl TerminalBridge {
             if !st.active {
                 // A request in flight settles first (the host may be registering the session).
                 if matches!(pending, Pending::Start(_) | Pending::Io(_)) {
-                    let _ = pending.wait().await;
+                    let done = pending.wait().await;
+                    if let Err(e) = self
+                        .advance(done, ws, &mut stage, &session, (cols, rows), login, &mut st)
+                        .await
+                    {
+                        error = Some(e);
+                    }
                 }
                 break;
             }
@@ -544,6 +551,13 @@ impl TerminalBridge {
                     return Err(invalid());
                 }
                 *stage = "io";
+                if login {
+                    let hook = self.login_hook.lock().clone();
+                    if let Some(hook) = hook {
+                        hook.on_login_start(session["id"].as_str().unwrap_or_default())
+                            .await;
+                    }
+                }
                 if !st.active {
                     return Ok(None);
                 }

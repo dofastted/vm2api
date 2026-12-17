@@ -3104,16 +3104,6 @@ impl PendingAttemptFailure {
     /// revoked/unverified/unlicensed account, account quota or rate limit) describe the pool's
     /// accounts, not the request, so the client gets a generic pool error; the upstream text stays
     /// in usage logs and failure reports.
-    fn client_canonical_for(
-        &self,
-        is_pinned_diagnostic: bool,
-    ) -> std::borrow::Cow<'_, CanonicalStreamError> {
-        if is_pinned_diagnostic {
-            return std::borrow::Cow::Borrowed(&self.canonical);
-        }
-        self.client_canonical()
-    }
-
     fn client_canonical(&self) -> std::borrow::Cow<'_, CanonicalStreamError> {
         let c = &self.canonical;
         if is_explicit_policy_refusal(c) {
@@ -3831,7 +3821,10 @@ fn is_capacity_exhaustion_failure(pending: &PendingAttemptFailure) -> bool {
         pending.error_class,
         ErrorClass::RateLimit429 | ErrorClass::QuotaExhausted | ErrorClass::Overloaded529
     ) || matches!(pending.canonical.status, 429 | 529)
-        || pending.canonical.code.as_str() == "pool_capacity_exhausted"
+        || matches!(
+            pending.canonical.code.as_str(),
+            "pool_capacity_exhausted" | "kernel_no_capacity"
+        )
 }
 
 fn desensitized_capacity_exhausted_response(
@@ -4033,34 +4026,45 @@ async fn resolve_unified_pre_commit_failure_inner(
     if is_home_node && !break_home_lock {
         if !pending.canonical.retryable {
             release_active_lease_with_failure(active_lease, pending, exit_id);
-            return UnifiedAttemptFailureAction::ReturnImmediate(write_error_as(
+            // Rendered like any other last failure: a capacity exhaustion the upstream marked
+            // `x-should-failover: false` must not leak the kernel's own wording.
+            return UnifiedAttemptFailureAction::ReturnImmediate(render_pending_terminal_response(
                 inbound_proto,
-                &pending.client_canonical_for(is_pinned_diagnostic),
+                pending,
+                panel_diagnostics,
+                is_pinned_diagnostic,
             ));
         }
         if is_zero_execution_slot_busy(pending.error_class, Some(pending.canonical.code.as_str())) {
             let max_wait = eff_cfg.home_slot_busy_max_wait_ms;
             let waited_out = max_wait > 0 && started_at.elapsed().as_millis() as u64 >= max_wait;
-            if !allow_queue || waited_out || now >= deadline {
-                release_active_lease_with_failure(active_lease, pending, exit_id);
-                let (status, headers, body) = build_session_home_slot_busy_payload(attempt_count);
-                return UnifiedAttemptFailureAction::ReturnImmediate(RenderedClientResponse {
-                    status,
-                    headers,
-                    body,
-                });
+            if allow_queue && !waited_out && now < deadline {
+                let mut sleep_ms = eff_cfg
+                    .home_slot_busy_retry_ms
+                    .min(deadline.saturating_duration_since(now).as_millis() as u64);
+                if max_wait > 0 {
+                    let left_wait =
+                        max_wait.saturating_sub(started_at.elapsed().as_millis() as u64);
+                    sleep_ms = sleep_ms.min(left_wait);
+                }
+                if sleep_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                }
+                // The wait may have used up the whole budget (the default
+                // `home_slot_busy_max_wait_ms` is 0: wait until the deadline). Dispatching again
+                // with under a millisecond left could only time out, which would charge the home
+                // node a timeout failure for a slot that is merely busy.
+                if deadline.saturating_duration_since(Instant::now()) >= Duration::from_millis(1) {
+                    return UnifiedAttemptFailureAction::RetrySameSlot;
+                }
             }
-            let mut sleep_ms = eff_cfg
-                .home_slot_busy_retry_ms
-                .min(deadline.saturating_duration_since(now).as_millis() as u64);
-            if max_wait > 0 {
-                let left_wait = max_wait.saturating_sub(started_at.elapsed().as_millis() as u64);
-                sleep_ms = sleep_ms.min(left_wait);
-            }
-            if sleep_ms > 0 {
-                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
-            }
-            return UnifiedAttemptFailureAction::RetrySameSlot;
+            release_active_lease_with_failure(active_lease, pending, exit_id);
+            let (status, headers, body) = build_session_home_slot_busy_payload(attempt_count);
+            return UnifiedAttemptFailureAction::ReturnImmediate(RenderedClientResponse {
+                status,
+                headers,
+                body,
+            });
         }
         let can_same_account = pending.retry_same_account
             && *home_same_account_retries < eff_cfg.max_same_account_retries
@@ -14538,7 +14542,7 @@ impl FailoverRunner {
                     fallback_session_seed,
                     resolved_cache_ttl,
                 );
-                let resolved_sections = if prompt_policy.source == PromptPolicySource::Pool
+                let mut resolved_sections = if prompt_policy.source == PromptPolicySource::Pool
                     && prompt_policy.mode == SystemPromptMode::Official
                 {
                     CcPromptSectionsConfig::default_for_preset(effective_preset_for_sections)
@@ -14548,6 +14552,23 @@ impl FailoverRunner {
                         effective_preset_for_sections,
                     )
                 };
+                if slot_ctx.channel == TargetChannel::CcNativeCrag {
+                    let env = &mut resolved_sections.environment;
+                    let compat = &routing_raw["compatibility"];
+                    let enabled = |key: &str| {
+                        compat[key][effective_preset_for_sections]
+                            .as_bool()
+                            .unwrap_or(true)
+                    };
+                    // The panel's two switches select slot facts even for a pool preset.
+                    let master = enabled("persona_env_presets");
+                    env.timezone = master && enabled("persona_timezone_presets");
+                    env.locale = master && enabled("persona_locale_presets");
+                    if let Some(vm) = vm_rec {
+                        env.timezone_value = vm.slot_timezone.clone();
+                        env.locale_value = vm.slot_locale.clone();
+                    }
+                }
                 let supports_ct_prompt_spec =
                     vm_rec.is_some_and(|v| vm_supports_count_tokens_prompt_spec(self.engine(), v));
                 let build_opts = CcNativeBuildOptions {
@@ -21450,6 +21471,11 @@ mod tests {
 
         let home_hits = Arc::new(AtomicUsize::new(0));
         let other_hits = Arc::new(AtomicUsize::new(0));
+        // What `anth-home` answers next: 200, a plain 500, `runtime_queue_full` (503), the wrap
+        // kernel's own no-capacity envelope (503), or that envelope marked
+        // `x-should-failover: false` (503; any mode value but the ones named here).
+        const KERNEL_NO_CAPACITY_MODE: u16 = 1;
+        const KERNEL_NO_FAILOVER_MODE: u16 = 2;
         let home_status_mode = Arc::new(AtomicU16::new(503));
 
         let hh = Arc::clone(&home_hits);
@@ -21472,6 +21498,18 @@ mod tests {
                         .header("content-type", "application/json")
                         .body(http_body_util::Full::new(Bytes::from(
                             r#"{"error":{"type":"api_error","message":"home boom"}}"#,
+                        )))
+                        .unwrap()
+                } else if mode == KERNEL_NO_CAPACITY_MODE || mode == KERNEL_NO_FAILOVER_MODE {
+                    let mut builder = http::Response::builder()
+                        .status(503)
+                        .header("content-type", "application/json");
+                    if mode == KERNEL_NO_FAILOVER_MODE {
+                        builder = builder.header("x-should-failover", "false");
+                    }
+                    builder
+                        .body(http_body_util::Full::new(Bytes::from(
+                            r#"{"ok":false,"error":{"type":"worker_error","code":"no_capacity","message":"no compatible capacity is currently available","status":503}}"#,
                         )))
                         .unwrap()
                 } else {
@@ -21668,7 +21706,127 @@ mod tests {
             "keep_session_home must NEVER switch to backup node"
         );
 
-        // B) Continuing turn with non-slot-busy `500` retries `anth-home` once (`max_same_account_retries = 1`)
+        // B) The wrap kernel's own no-capacity envelope is `KernelBusy` too, so it follows the same
+        //    home policy as `runtime_queue_full`: waits on `anth-home`, never touches `anth-other`,
+        //    and ends with the home-busy 529 instead of the kernel's body. (Before C: a 5xx bans
+        //    `anth-home` for 30s, which would send the next turn to `anth-other`.)
+        home_hits.store(0, Ordering::SeqCst);
+        home_status_mode.store(KERNEL_NO_CAPACITY_MODE, Ordering::SeqCst);
+        let out_kernel = runner.execute_unified(mk_ctx("req-kernel")).await.unwrap();
+        match out_kernel {
+            UnifiedExecutionOutcome::Immediate(resp) => {
+                assert_eq!(resp.status.as_u16(), 529);
+                assert_eq!(
+                    resp.headers
+                        .get(http::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("1")
+                );
+                let body = String::from_utf8_lossy(&resp.body);
+                assert!(!body.contains("no compatible capacity"), "{body}");
+                let v: Value = serde_json::from_slice(&resp.body).unwrap();
+                assert_eq!(v["error"]["code"], "pool_overloaded");
+                assert_eq!(v["error"]["details"]["reason"], "session_home_slot_busy");
+            }
+            other => panic!("expected Immediate 529, got {other:?}"),
+        }
+        assert!(
+            home_hits.load(Ordering::SeqCst) >= 2,
+            "expected kernel no-capacity waits/retries on home node"
+        );
+        assert_eq!(
+            other_hits.load(Ordering::SeqCst),
+            0,
+            "keep_session_home must NEVER switch to backup node"
+        );
+
+        // B2) The same envelope marked `x-should-failover: false` is not retried, and the client
+        //     still gets the generic pool 503 with a Retry-After, never the kernel's body.
+        home_hits.store(0, Ordering::SeqCst);
+        home_status_mode.store(KERNEL_NO_FAILOVER_MODE, Ordering::SeqCst);
+        let out_no_failover = runner
+            .execute_unified(mk_ctx("req-kernel-no-failover"))
+            .await
+            .unwrap();
+        match out_no_failover {
+            UnifiedExecutionOutcome::Immediate(resp) => {
+                assert_eq!(resp.status.as_u16(), 503);
+                assert_eq!(
+                    resp.headers
+                        .get(http::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("5")
+                );
+                let body = String::from_utf8_lossy(&resp.body);
+                assert!(!body.contains("no compatible capacity"), "{body}");
+                assert!(!body.contains("worker_error"), "{body}");
+                let v: Value = serde_json::from_slice(&resp.body).unwrap();
+                assert_eq!(v["error"]["code"], "pool_capacity_exhausted");
+            }
+            other => panic!("expected Immediate 503, got {other:?}"),
+        }
+        assert_eq!(home_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+        // B3) With the default wait (`home_slot_busy_max_wait_ms = 0`: wait until the deadline), a
+        //     wait that uses up the whole budget ends as the home-busy 529. It must not dispatch
+        //     once more into an expired deadline: that times out and charges the home node a
+        //     timeout failure for a slot that is merely busy.
+        let fleet_short = Arc::new(QaTestFleetStore {
+            routing: json!({
+                "failover": {
+                    "keep_session_home": true,
+                    "total_retry_deadline_ms": 400,
+                    "max_account_switches": 3
+                }
+            }),
+            endpoints: vec![
+                make_qa_endpoint("anth-home", &home_url, "anthropic", true),
+                make_qa_endpoint("anth-other", &other_url, "anthropic", true),
+            ],
+        });
+        let runner_short = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet_short.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet_short,
+                Arc::new(QaStubLicense2),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        home_hits.store(0, Ordering::SeqCst);
+        home_status_mode.store(KERNEL_NO_CAPACITY_MODE, Ordering::SeqCst);
+        let out_deadline = runner_short
+            .execute_unified(mk_ctx("req-kernel-deadline"))
+            .await
+            .unwrap();
+        match out_deadline {
+            UnifiedExecutionOutcome::Immediate(resp) => {
+                assert_eq!(resp.status.as_u16(), 529);
+                let v: Value = serde_json::from_slice(&resp.body).unwrap();
+                assert_eq!(v["error"]["details"]["reason"], "session_home_slot_busy");
+            }
+            other => panic!("expected Immediate 529, got {other:?}"),
+        }
+        assert_eq!(
+            home_hits.load(Ordering::SeqCst),
+            1,
+            "no dispatch into an expired deadline"
+        );
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+        let (home_ban_until_ms, _, _) = engine.transient_ban_snapshot("api_endpoint:anth-home");
+        assert!(
+            home_ban_until_ms <= engine.now_ms(),
+            "a busy home slot must not be banned by the wait"
+        );
+
+        // C) Continuing turn with non-slot-busy `500` retries `anth-home` once (`max_same_account_retries = 1`)
         //    and stops with home node's error without touching `anth-other`.
         home_hits.store(0, Ordering::SeqCst);
         home_status_mode.store(500, Ordering::SeqCst);
@@ -21679,6 +21837,306 @@ mod tests {
         }
         assert_eq!(home_hits.load(Ordering::SeqCst), 2);
         assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+        home_srv.abort();
+        other_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_unified_kernel_no_capacity_switches_without_ban_and_ends_desensitized() {
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+            PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+        };
+        use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+        // The wrap kernel's refusal when every process slot of the slot is taken, as captured from
+        // a production slot.
+        const KERNEL_BODY: &str = r#"{"ok":false,"error":{"type":"worker_error","code":"no_capacity","message":"no compatible capacity is currently available","status":503}}"#;
+        // What a node answers next: 200, the kernel envelope (503), or a plain upstream 500.
+        const KERNEL: u16 = 503;
+        const PLAIN_500: u16 = 500;
+
+        let spawn = |mode: Arc<AtomicU16>, hits: Arc<AtomicUsize>| async move {
+            spawn_qa_mock_server(move |_req| {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let mode = mode.load(Ordering::SeqCst);
+                async move {
+                    let (status, body) = if mode == KERNEL {
+                        (503, KERNEL_BODY)
+                    } else if mode == PLAIN_500 {
+                        (
+                            500,
+                            r#"{"type":"error","error":{"type":"api_error","message":"upstream boom"}}"#,
+                        )
+                    } else {
+                        (
+                            200,
+                            r#"{"id":"msg_ok","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#,
+                        )
+                    };
+                    http::Response::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(body)))
+                        .unwrap()
+                }
+            })
+            .await
+        };
+
+        let home_hits = Arc::new(AtomicUsize::new(0));
+        let other_hits = Arc::new(AtomicUsize::new(0));
+        let home_mode = Arc::new(AtomicU16::new(200));
+        let other_mode = Arc::new(AtomicU16::new(200));
+        let (home_url, home_srv) = spawn(Arc::clone(&home_mode), Arc::clone(&home_hits)).await;
+        let (other_url, other_srv) = spawn(Arc::clone(&other_mode), Arc::clone(&other_hits)).await;
+
+        struct QaStubLicense3;
+        impl gateway_risk::CragLicenseVerifier for QaStubLicense3 {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-kernel-cap"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: ["anth-home", "anth-other"]
+                    .into_iter()
+                    .map(|id| BackendNodeConfig {
+                        node_key: NodeKey::from(format!("api_endpoint:{id}")),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::from(id),
+                        provider: Provider::Anthropic,
+                        protocol: Some(CompactString::const_new("anthropic")),
+                        owner_id: None,
+                        plan_tier: None,
+                        weight_tier_mode: WeightTierMode::Manual,
+                        weight_tier: 1,
+                        auto_weight_tier: None,
+                        sub_weight: 10,
+                        supported_models: vec![],
+                        capacity: NodeCapacityConfig {
+                            max_concurrency: 2,
+                            ..Default::default()
+                        },
+                        enabled: true,
+                        temp_unschedulable_until_ms: None,
+                        temp_unschedulable_reason: None,
+                        quota_override: None,
+                        model_allowlist: vec![],
+                        active_hours_window: None,
+                        account_session_key: None,
+                        has_spendable_credits: None,
+                        codex_credits_expires_at_ms: None,
+                        codex_credits_balance: None,
+                    })
+                    .collect(),
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: ["anth-home", "anth-other"]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, id)| PoolMemberConfig {
+                            node_key: NodeKey::from(format!("api_endpoint:{id}")),
+                            node_type: NodeType::ApiEndpoint,
+                            node_id: CompactString::from(id),
+                            enabled: true,
+                            member_role: MemberRole::Active,
+                            weight_tier_override: None,
+                            sub_weight_override: None,
+                            prompt_mask_override: None,
+                            member_order: (i + 1) as i32,
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        // `keep_session_home` stays off: the ordinary path for a busy slot.
+        let fleet = Arc::new(QaTestFleetStore {
+            routing: json!({
+                "failover": {
+                    "max_account_switches": 3,
+                    "max_same_account_retries": 3,
+                    "same_account_retry_delay_ms": 1
+                }
+            }),
+            endpoints: vec![
+                make_qa_endpoint("anth-home", &home_url, "anthropic", true),
+                make_qa_endpoint("anth-other", &other_url, "anthropic", true),
+            ],
+        });
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(QaStubLicense3),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        let mk_ctx = |req_id: &str| UnifiedRequestContext {
+            request_id: CompactString::from(req_id),
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                r#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"Inspect kernel capacity."},{"role":"assistant","content":"Inspecting."},{"role":"user","content":"Continue."}],"metadata":{"user_id":"sess-kernel-cap-1"}}"#,
+            ),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak-kernel"),
+                status: CompactString::const_new("active"),
+                tier_policy: Some(json!({ "category": "api" })),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let banned = |id: &str| {
+            let (until_ms, _, _) = engine.transient_ban_snapshot(&format!("api_endpoint:{id}"));
+            until_ms > engine.now_ms()
+        };
+
+        // 1) First turn commits on `anth-home`.
+        let prime = runner
+            .execute_unified(mk_ctx("req-kc-prime"))
+            .await
+            .unwrap();
+        match prime {
+            UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 200),
+            other => panic!("expected 200 prime, got {other:?}"),
+        }
+        assert_eq!(home_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+        // 2) The kernel's own no-capacity 503 on `anth-home`: no same-account retry on a slot that
+        //    has no room, no ban, straight to `anth-other`.
+        home_mode.store(KERNEL, Ordering::SeqCst);
+        let switched = runner
+            .execute_unified(mk_ctx("req-kc-switch"))
+            .await
+            .unwrap();
+        match switched {
+            UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 200),
+            other => panic!("expected Immediate 200 from the other node, got {other:?}"),
+        }
+        assert_eq!(
+            home_hits.load(Ordering::SeqCst),
+            2,
+            "a full slot must not burn same-account retries"
+        );
+        assert_eq!(other_hits.load(Ordering::SeqCst), 1);
+        assert!(
+            !banned("anth-home"),
+            "kernel no-capacity must not ban the node"
+        );
+        assert_eq!(
+            engine.node_health_snapshot("api_endpoint:anth-home").3,
+            0,
+            "kernel no-capacity must not count as a node failure"
+        );
+
+        // 3) No other node has room either: the client gets the generic pool 503 with a
+        //    Retry-After, never the kernel's body, and still no ban.
+        other_mode.store(KERNEL, Ordering::SeqCst);
+        let exhausted = runner
+            .execute_unified(mk_ctx("req-kc-exhausted"))
+            .await
+            .unwrap();
+        match exhausted {
+            UnifiedExecutionOutcome::Immediate(resp) => {
+                assert_eq!(resp.status.as_u16(), 503);
+                assert_eq!(
+                    resp.headers
+                        .get(http::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("5")
+                );
+                let body = String::from_utf8_lossy(&resp.body);
+                assert!(!body.contains("no compatible capacity"), "{body}");
+                assert!(!body.contains("worker_error"), "{body}");
+                let v: Value = serde_json::from_slice(&resp.body).unwrap();
+                assert_eq!(v["error"]["code"], "pool_capacity_exhausted");
+            }
+            other => panic!("expected Immediate 503, got {other:?}"),
+        }
+        assert!(!banned("anth-home"));
+        assert!(!banned("anth-other"));
+
+        // 4) Contrast: a plain upstream 500 does count as a node failure and bans the node it hit.
+        //    A runner that may not switch, so the request fails on one node only (a request that
+        //    fails with the same 5xx on two nodes is rolled back as poisoned, bans included).
+        let fleet_no_switch = Arc::new(QaTestFleetStore {
+            routing: json!({ "failover": { "max_account_switches": 0 } }),
+            endpoints: vec![
+                make_qa_endpoint("anth-home", &home_url, "anthropic", true),
+                make_qa_endpoint("anth-other", &other_url, "anthropic", true),
+            ],
+        });
+        let runner_no_switch = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(QaTestAuthStore),
+            fleet_no_switch.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet_no_switch,
+                Arc::new(QaStubLicense3),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        );
+        home_mode.store(PLAIN_500, Ordering::SeqCst);
+        other_mode.store(PLAIN_500, Ordering::SeqCst);
+        let home_before = home_hits.load(Ordering::SeqCst);
+        let other_before = other_hits.load(Ordering::SeqCst);
+        let plain = runner_no_switch
+            .execute_unified(mk_ctx("req-kc-plain500"))
+            .await
+            .unwrap();
+        match plain {
+            UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 500),
+            other => panic!("expected Immediate 500, got {other:?}"),
+        }
+        let home_hit = home_hits.load(Ordering::SeqCst) > home_before;
+        let other_hit = other_hits.load(Ordering::SeqCst) > other_before;
+        assert!(home_hit ^ other_hit, "expected exactly one attempt");
+        assert_eq!(
+            banned("anth-home"),
+            home_hit,
+            "an upstream 5xx bans the node it hit"
+        );
+        assert_eq!(
+            banned("anth-other"),
+            other_hit,
+            "an upstream 5xx bans the node it hit"
+        );
 
         home_srv.abort();
         other_srv.abort();
@@ -23369,6 +23827,78 @@ mod tests {
         );
 
         srv_handle.abort();
+    }
+
+    #[test]
+    fn kernel_no_capacity_terminal_is_desensitized() {
+        // What the plain-HTTP path builds for the wrap kernel's local capacity refusal.
+        let pending = |code: &str| PendingAttemptFailure {
+            canonical: CanonicalStreamError {
+                code: CompactString::from(code),
+                message: "no compatible capacity is currently available".to_owned(),
+                status: 503,
+                retryable: true,
+                is_context_length_exceeded: false,
+            },
+            error_class: ErrorClass::KernelBusy,
+            retry_after_sec: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            retry_same_account: false,
+            wording_only_ban: false,
+            upstream_reason: None,
+            action_url: None,
+            html_or_edge_403: false,
+            quota_exhausted_confirmed: None,
+            auth_dead: false,
+            auth_dead_reason: None,
+        };
+        let code_of = |rendered: &RenderedClientResponse| {
+            let body: Value = serde_json::from_slice(&rendered.body).expect("json body");
+            body["error"]["code"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        };
+
+        // Every candidate answered with the kernel's local capacity refusal: the client gets the
+        // pool wording and a Retry-After, not the kernel's text.
+        let rendered = render_pending_terminal_response(
+            WireProtocol::Anthropic,
+            &pending("kernel_no_capacity"),
+            false,
+            false,
+        );
+        assert_eq!(rendered.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(code_of(&rendered), "pool_capacity_exhausted");
+        assert_eq!(
+            rendered
+                .headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("5")
+        );
+        assert!(!String::from_utf8_lossy(&rendered.body).contains("no compatible capacity"));
+
+        // Panel diagnostics keep the kernel's own wording.
+        let diagnostics = render_pending_terminal_response(
+            WireProtocol::Anthropic,
+            &pending("kernel_no_capacity"),
+            true,
+            false,
+        );
+        assert_eq!(code_of(&diagnostics), "kernel_no_capacity");
+        assert!(diagnostics.headers.get(http::header::RETRY_AFTER).is_none());
+
+        // The sibling runtime-queue reason is untouched.
+        let queue = render_pending_terminal_response(
+            WireProtocol::Anthropic,
+            &pending("runtime_queue_full"),
+            false,
+            false,
+        );
+        assert_eq!(code_of(&queue), "runtime_queue_full");
+        assert!(queue.headers.get(http::header::RETRY_AFTER).is_none());
     }
 
     #[test]
@@ -26421,6 +26951,12 @@ mod tests {
             assert!(env.get("virtual_cwd").is_none(), "{label}");
             let env_spec = &env["prompt_spec"]["sections"]["environment"];
             assert_eq!(env_spec["enabled"], false, "{label}");
+            let expected = if body == &cc_no_pwd_body {
+                json!(["platform", "shell", "os_version", "timezone", "locale"])
+            } else {
+                json!(["shell", "os_version", "timezone", "locale"])
+            };
+            assert_eq!(env_spec["slot_defaults"], expected, "{label}");
             assert!(env_spec.get("cwd").is_none());
             if let Some(body_spec) = env["body"].get("crag_prompt_spec") {
                 assert_eq!(&body_spec["sections"]["environment"], env_spec);
@@ -28344,6 +28880,11 @@ mod tests {
                                 .map(|c| c.to_bytes())
                                 .unwrap_or_default();
                             let body_bytes = raw.len();
+                            if path == "/infer-admit" {
+                                return Ok(http::Response::new(http_body_util::Full::new(
+                                    Bytes::from_static(br#"{"allowed":true}"#),
+                                )));
+                            }
                             if path.ends_with("/messages") {
                                 bodies_ref.lock().unwrap().push(raw);
                             }
@@ -28541,6 +29082,7 @@ mod tests {
             ));
             let gemini_client = Arc::new(
                 CragGeminiClient::new(tmp_dir.clone(), Arc::clone(&fleet), Arc::clone(&api_direct))
+                    .with_host_socket(sock_path.clone())
                     .with_craggemini_socket(sock_path.clone()),
             );
             let usage = Arc::new(Mutex::new(Vec::new()));
@@ -31703,6 +32245,8 @@ mod tests {
             virtual_cwd: None,
             slot_os_family: Some(CompactString::const_new("linux")),
             slot_work_root: Some("/home/kvmdev/work".to_owned()),
+            slot_timezone: Some("Asia/Tokyo".into()),
+            slot_locale: Some("ja-JP".into()),
             persona_preset: Some("official_full".to_owned()),
             kernel_socket: Some(uds_path.clone()),
             worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
@@ -31757,7 +32301,7 @@ mod tests {
                 "stream": false,
                 "max_tokens": 512,
                 "system": [
-                    { "type": "text", "text": "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32" }
+                    { "type": "text", "text": "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32\n - Timezone: Europe/Berlin\n - Language: de-DE" }
                 ],
                 "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
                 "messages": [{ "role": "user", "content": r"Read C:\Users\bob\win-repo\src\lib.rs" }]
@@ -31797,6 +32341,14 @@ mod tests {
             let env: Value = serde_json::from_slice(&log[0].1).unwrap();
             let raw_env_str = String::from_utf8_lossy(&log[0].1);
             assert!(!raw_env_str.contains("/home/kvmdev/work"));
+            assert!(!raw_env_str.contains("Europe/Berlin"));
+            assert!(!raw_env_str.contains("de-DE"));
+            assert!(raw_env_str.contains("Timezone: Asia/Tokyo"));
+            assert!(raw_env_str.contains("Language: ja-JP"));
+            assert_eq!(
+                env["prompt_spec"]["sections"]["environment"]["slot_defaults"],
+                json!(["shell", "os_version"])
+            );
             assert_eq!(env["caller_cwd"], r"C:\Users\bob\win-repo");
             assert!(env.get("virtual_cwd").is_none());
             assert_eq!(

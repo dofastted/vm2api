@@ -256,6 +256,7 @@ jobs:
           VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
         run: |
           python3 legacy/node/test/unit/gemini-host-license-align.py
+          python3 legacy/node/test/unit/gemini-host-onboarding.py
           # egress.test.mjs spawns the real helper from bin/kin-egress.
           if [ "$FULL" = true ] || jq -e 'index("legacy/node/test/unit/egress.test.mjs") != null' <<< "$CHANGED_TESTS" >/dev/null; then
             (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)

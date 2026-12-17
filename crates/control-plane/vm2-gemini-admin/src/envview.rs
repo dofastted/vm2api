@@ -208,6 +208,8 @@ pub fn resolve_effective_max_concurrency(value: &Value, live_node: &Value) -> Op
 ///
 /// Gemini environments have no seat book: concurrency saturation is reported as
 /// `concurrency_full`, replacing any kernel `seats_full` so the two never appear side by side.
+/// Post-split snapshots already carry `concurrency_full` from the scheduler, so the
+/// append below is skipped to keep the list idempotent (never two identical codes).
 pub fn attribute_gemini_saturation(
     reasons: Option<&Value>,
     inflight: Option<i64>,
@@ -221,6 +223,10 @@ pub fn attribute_gemini_saturation(
         return list;
     };
     if now < 0 || cap <= 0 || now < cap {
+        return list;
+    }
+    if list.iter().any(|r| r == "concurrency_full") {
+        // Already named by the split-aware scheduler; nothing to rewrite or append.
         return list;
     }
     if let Some(pos) = list.iter().position(|r| r == "seats_full") {

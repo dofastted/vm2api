@@ -3452,7 +3452,12 @@ async fn live_snapshot_reflects_inflight_sessions_cooldowns_queue_depth_and_read
         PoolAvailabilityState::Available
     );
     assert!(vm1_rank.restricted);
-    assert_eq!(vm1_rank.restrict_reasons, vec![RestrictReason::SeatsFull]);
+    // vm1 has 1 in-flight against max_concurrency=1 while its session book is 1/2:
+    // the saturation split names the real cause instead of the legacy collapsed seats_full.
+    assert_eq!(
+        vm1_rank.restrict_reasons,
+        vec![RestrictReason::ConcurrencyFull]
+    );
     assert_eq!(vm1_rank.rank, Some(0));
     assert_eq!(vm1_rank.exclude_reason, None);
 
@@ -4447,6 +4452,347 @@ async fn runtime_max_concurrency_and_kernel_busy_telemetry_guard_preserve_sessio
     assert_eq!(resumed.selected_node.node_key, "claude_vm:vm1");
     assert_eq!(resumed.explain.affinity.why, Some(AffinityWhy::SessionHit));
     release_ok(&eng, &resumed.lease_id);
+}
+
+#[tokio::test]
+async fn kernel_ready_slots_zero_blocks_new_sessions_but_keeps_own_sticky_session() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("pool_ready_slots"),
+            session_overflow_policy: SessionOverflowPolicy::Strict,
+            session_busy_wait_ms: 0,
+            queue_wait_ms: 0,
+            unbound_idle_first_window_seconds: 0,
+            members: vec![member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0)],
+            ..Default::default()
+        }],
+        nodes: vec![node_cfg(
+            "claude_vm:vm1",
+            NodeType::ClaudeVm,
+            "vm1",
+            Provider::Anthropic,
+            9,
+            4,
+            4,
+        )],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    // Seed a committed session pin on vm1 (the session whose process is resident in the kernel).
+    let seed = eng
+        .acquire(base_req(
+            "seed_pin",
+            "pool_ready_slots",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_pin",
+            None,
+        ))
+        .await
+        .unwrap();
+    eng.commit(CommitRequest {
+        lease_id: seed.lease_id.clone(),
+    });
+    release_ok(&eng, &seed.lease_id);
+
+    // The wrap kernel reports every process slot taken (`ready_slots == 0`).
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            kernel_ready_slots: Some(Some(0)),
+            ..Default::default()
+        }],
+    });
+    let live = eng.live_snapshot();
+    let node = &live.nodes[0];
+    assert!(node.schedulable, "a full kernel must not flip schedulable");
+    assert_eq!(node.kernel_ready_slots, Some(0));
+    // A full kernel and a full primary-session book are distinct causes (#4380).
+    let pool = &live.pools[0];
+    let entry = pool
+        .ranked_nodes
+        .iter()
+        .find(|e| e.node_key == "claude_vm:vm1")
+        .expect("vm1 must stay in the ranked pool view");
+    assert!(
+        entry.restricted,
+        "kernel-ready-slots=0 must mark the node restricted in the rank view"
+    );
+    assert_eq!(entry.restrict_reasons, [RestrictReason::KernelBusy]);
+    assert_eq!(node.restrict_reasons, entry.restrict_reasons);
+    assert!(!node.kernel_busy);
+
+    // A NEW session is refused admission for this node (nothing else in the pool).
+    let mut req_new = base_req(
+        "new_session",
+        "pool_ready_slots",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_new",
+        None,
+    );
+    req_new.no_queue = true;
+    let err_new = eng.acquire(req_new).await.unwrap_err();
+    assert_eq!(err_new.code(), ErrorCode::PoolExhausted);
+
+    let mut admin = base_req(
+        "diagnostic",
+        "pool_ready_slots",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_admin",
+        None,
+    );
+    admin.is_admin_diagnostic = true;
+    admin.pin_node_key = Some(CompactString::const_new("claude_vm:vm1"));
+    let diagnostic = eng.acquire(admin).await.unwrap();
+    release_ok(&eng, &diagnostic.lease_id);
+
+    // The session already resident on the kernel keeps being served by its own process.
+    let resumed = eng
+        .acquire(base_req(
+            "pin_resumed",
+            "pool_ready_slots",
+            "claude-sonnet-4",
+            ModelFamily::Claude,
+            "s_pin",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resumed.selected_node.node_key, "claude_vm:vm1");
+    assert_eq!(resumed.explain.affinity.why, Some(AffinityWhy::SessionHit));
+    release_ok(&eng, &resumed.lease_id);
+
+    // A freed slot re-admits new sessions again.
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            kernel_ready_slots: Some(Some(2)),
+            ..Default::default()
+        }],
+    });
+    let mut req_new2 = base_req(
+        "new_session2",
+        "pool_ready_slots",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_new2",
+        None,
+    );
+    req_new2.no_queue = true;
+    let admitted = eng.acquire(req_new2).await.unwrap();
+    assert_eq!(admitted.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &admitted.lease_id);
+    let live2 = eng.live_snapshot();
+    let entry2 = live2.pools[0]
+        .ranked_nodes
+        .iter()
+        .find(|e| e.node_key == "claude_vm:vm1")
+        .expect("vm1 must stay in the ranked pool view");
+    assert!(
+        !entry2.restricted,
+        "a freed kernel must clear the rank-view restriction"
+    );
+}
+
+#[tokio::test]
+async fn kernel_ready_slots_not_reported_leaves_admission_to_the_seat_estimate() {
+    let eng = SchedulerEngine::new(EngineOptions::default());
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("pool_ready_none"),
+            session_overflow_policy: SessionOverflowPolicy::Strict,
+            session_busy_wait_ms: 0,
+            queue_wait_ms: 0,
+            unbound_idle_first_window_seconds: 0,
+            members: vec![member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0)],
+            ..Default::default()
+        }],
+        nodes: vec![node_cfg(
+            "claude_vm:vm1",
+            NodeType::ClaudeVm,
+            "vm1",
+            Provider::Anthropic,
+            9,
+            4,
+            4,
+        )],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    // No kernel report at all (a native or not-yet-probed slot): admission is unchanged.
+    let mut req = base_req(
+        "plain",
+        "pool_ready_none",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_x",
+        None,
+    );
+    req.no_queue = true;
+    let got = eng.acquire(req).await.unwrap();
+    assert_eq!(got.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &got.lease_id);
+    let live = eng.live_snapshot();
+    assert_eq!(live.nodes[0].kernel_ready_slots, None);
+    // No numeric report must NOT look like a seat-saturated kernel in the rank view.
+    let entry = live.pools[0]
+        .ranked_nodes
+        .iter()
+        .find(|e| e.node_key == "claude_vm:vm1")
+        .expect("vm1 must stay in the ranked pool view");
+    assert!(
+        !entry.restricted,
+        "a node without a kernel report must not be restricted by this feature"
+    );
+
+    // An explicit withdrawal (`Some(None)`) after a numeric zero report clears the
+    // capacity gate and wakes waiters (kernel switched to one that no longer reports).
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            kernel_ready_slots: Some(Some(0)),
+            ..Default::default()
+        }],
+    });
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            kernel_ready_slots: Some(None),
+            ..Default::default()
+        }],
+    });
+    let live2 = eng.live_snapshot();
+    assert_eq!(live2.nodes[0].kernel_ready_slots, None);
+    let mut req2 = base_req(
+        "after_withdrawal",
+        "pool_ready_none",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_w",
+        None,
+    );
+    req2.no_queue = true;
+    let got2 = eng.acquire(req2).await.unwrap();
+    assert_eq!(got2.selected_node.node_key, "claude_vm:vm1");
+    release_ok(&eng, &got2.lease_id);
+}
+
+#[tokio::test]
+async fn kernel_ready_slots_expire_despite_partial_updates_and_control_plane_replays() {
+    let clock = Arc::new(scheduler_core::ManualClock::new(100_000));
+    let eng = SchedulerEngine::with_clock(EngineOptions::default(), clock.clone());
+    eng.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("pool_ready_prod"),
+            session_overflow_policy: SessionOverflowPolicy::Strict,
+            session_busy_wait_ms: 0,
+            queue_wait_ms: 0,
+            unbound_idle_first_window_seconds: 0,
+            members: vec![member_cfg("claude_vm:vm1", NodeType::ClaudeVm, "vm1", 0)],
+            ..Default::default()
+        }],
+        nodes: vec![node_cfg(
+            "claude_vm:vm1",
+            NodeType::ClaudeVm,
+            "vm1",
+            Provider::Anthropic,
+            9,
+            4,
+            4,
+        )],
+        ..Default::default()
+    };
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        daily_session_creations: vec![],
+        ..Default::default()
+    });
+
+    let key = CompactString::const_new("claude_vm:vm1");
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: key.clone(),
+            kernel_ready_slots: Some(Some(0)),
+            kernel_ready_slots_ttl_ms: Some(42_000),
+            ..Default::default()
+        }],
+    });
+    clock.advance_ms(41_999);
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::ControlPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: key.clone(),
+            kernel_ready_slots: Some(Some(2)),
+            ..Default::default()
+        }],
+    });
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::DataPlane,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: key,
+            external_in_flight: Some(0),
+            ..Default::default()
+        }],
+    });
+    assert_eq!(eng.live_snapshot().nodes[0].kernel_ready_slots, Some(0));
+    clock.advance_ms(1);
+    let expired = eng.live_snapshot();
+    assert_eq!(expired.nodes[0].kernel_ready_slots, None);
+    assert!(!expired.pools[0].ranked_nodes[0].restricted);
+    let mut req = base_req(
+        "expired",
+        "pool_ready_prod",
+        "claude-sonnet-4",
+        ModelFamily::Claude,
+        "s_after_expiry",
+        None,
+    );
+    req.no_queue = true;
+    let lease = eng.acquire(req).await.unwrap();
+    release_ok(&eng, &lease.lease_id);
 }
 
 #[tokio::test]

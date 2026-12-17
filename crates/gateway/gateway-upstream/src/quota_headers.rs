@@ -1247,6 +1247,30 @@ fn is_runtime_queue_full_text(text_lower: &str) -> bool {
     text_lower.contains("runtime_queue_full") || text_lower.contains("runtime queue is full")
 }
 
+/// The wrap kernel's own 503 when every process slot of the slot is taken (a finished session
+/// stays resident for `session_idle_ttl_seconds`): a local capacity limit of this slot, not an
+/// upstream overload. It arrives as a plain HTTP 503 with the kernel's `worker_error` kind and
+/// `no_capacity` code, for streaming and non-streaming requests alike. This classifier is not
+/// wrap-specific, so the wording alone is not enough: the body must be the kernel's JSON
+/// envelope, kind and code included. Without this the refusal sorts as `upstream_5xx`, which bans
+/// the node for 30s and burns same-account retries on a slot that has no room anyway.
+fn is_local_slot_capacity_body(raw: &str) -> bool {
+    const WORDING: &str = "no compatible capacity is currently available";
+    serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| {
+            let error = v.get("error")?;
+            let kind = error.get("type")?.as_str()?;
+            let code = error.get("code")?.as_str()?;
+            let message = error.get("message")?.as_str()?;
+            (kind == "worker_error"
+                && code == "no_capacity"
+                && message.to_ascii_lowercase().contains(WORDING))
+            .then_some(())
+        })
+        .is_some()
+}
+
 fn has_short_window_zero(headers: &HeaderMap) -> bool {
     const SHORT_WINDOW_HEADERS: &[&str] = &[
         "anthropic-ratelimit-requests-remaining",
@@ -1588,6 +1612,18 @@ pub fn classify_upstream_http_response(
             retry_after_sec: signals.retry_after_sec,
             ..Default::default()
         },
+        503 if body_snippet.is_some_and(is_local_slot_capacity_body) => {
+            UpstreamHttpClassification {
+                error_class: ErrorClass::KernelBusy,
+                retryable: true,
+                retry_same_account: false,
+                auth_dead: false,
+                refusal: false,
+                reason: CompactString::const_new("kernel_no_capacity"),
+                retry_after_sec: signals.retry_after_sec,
+                ..Default::default()
+            }
+        }
         500..=599 => {
             if text_lower.contains("acp_models_uninitialized") {
                 // CRAGGemini >= 0.6.18 already performs an in-process session/new retry plus a
@@ -2711,6 +2747,61 @@ mod tests {
         assert_eq!(sse.error_class, ErrorClass::RateLimit429);
         assert!(sse.retryable);
         assert_eq!(sse.retry_after_sec, Some(9));
+    }
+
+    #[test]
+    fn classifies_wrap_kernel_slot_capacity_503_as_kernel_busy() {
+        let headers = HeaderMap::new();
+        // The wrap kernel's refusal when every process slot of the slot is taken, as captured from
+        // a production slot: a plain 503 with this body, for streaming and non-streaming requests.
+        const KERNEL_BODY: &str = r#"{"ok":false,"error":{"type":"worker_error","code":"no_capacity","message":"no compatible capacity is currently available","status":503}}"#;
+        let classify = |status: StatusCode, body: Option<&str>| {
+            classify_upstream_http_response(status, &headers, body, 0)
+        };
+        let local = classify(StatusCode::SERVICE_UNAVAILABLE, Some(KERNEL_BODY));
+        assert_eq!(local.error_class, ErrorClass::KernelBusy);
+        assert!(local.retryable);
+        assert!(!local.retry_same_account);
+        assert_eq!(local.reason.as_str(), "kernel_no_capacity");
+
+        // The same wording from anything but the kernel's envelope is not this condition.
+        for body in [
+            r#"{"type":"error","error":{"type":"api_error","message":"no compatible capacity is currently available"}}"#,
+            r#"{"ok":false,"error":{"type":"worker_error","code":"internal","message":"worker exited"}}"#,
+            r#"{"ok":false,"error":{"type":"worker_error","message":"no compatible capacity is currently available"}}"#,
+            r#"{"ok":false,"error":{"type":"worker_error","code":"internal","message":"no compatible capacity is currently available"}}"#,
+            r#"{"ok":false,"error":{"type":"api_error","code":"no_capacity","message":"no compatible capacity is currently available","status":503}}"#,
+            r#"{"ok":false,"error":{"type":"worker_error","code":"no_capacity","message":"worker exited","status":503}}"#,
+            "no compatible capacity is currently available",
+        ] {
+            let other = classify(StatusCode::SERVICE_UNAVAILABLE, Some(body));
+            assert_eq!(other.error_class, ErrorClass::Server5xx, "{body}");
+            assert_eq!(other.reason.as_str(), "upstream_5xx", "{body}");
+            assert!(other.retry_same_account, "{body}");
+        }
+        // An upstream overload with that wording stays a provider overload.
+        let overloaded = classify(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"no compatible capacity is currently available"}}"#,
+            ),
+        );
+        assert_eq!(overloaded.error_class, ErrorClass::Overloaded529);
+        assert_eq!(overloaded.reason.as_str(), "provider_overloaded");
+
+        // Only on 503, and only with a body.
+        let on_500 = classify(StatusCode::INTERNAL_SERVER_ERROR, Some(KERNEL_BODY));
+        assert_eq!(on_500.error_class, ErrorClass::Server5xx);
+        let no_body = classify(StatusCode::SERVICE_UNAVAILABLE, None);
+        assert_eq!(no_body.error_class, ErrorClass::Server5xx);
+
+        // The runtime queue wording keeps its own reason.
+        let queue = classify(
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(r#"{"error":{"code":"runtime_queue_full"}}"#),
+        );
+        assert_eq!(queue.error_class, ErrorClass::KernelBusy);
+        assert_eq!(queue.reason.as_str(), "runtime_queue_full");
     }
 
     #[test]

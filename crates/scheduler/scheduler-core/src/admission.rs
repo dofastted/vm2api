@@ -1118,7 +1118,7 @@ pub fn classify_node_with_state(
         transient_ban: st_opt.and_then(|st| transient_ban_explain(st, now_ms)),
     };
 
-    let metrics = match st_opt {
+    let mut metrics = match st_opt {
         Some(st) => st.snapshot_metrics_at(&node.capacity, now_ms),
         None => NodeMetricsSnapshot {
             in_flight: 0,
@@ -1136,8 +1136,10 @@ pub fn classify_node_with_state(
             soonest_reset_at_ms: None,
             sink_seq: 0,
             kernel_busy: false,
+            kernel_slots_full: false,
         },
     };
+    metrics.kernel_slots_full &= !continuing_own_session;
 
     // --- 1. Hard Unavailable checks ---
     if !member.enabled {
@@ -1629,12 +1631,25 @@ pub fn classify_node_with_state(
         cls.restricted_band = cls.restricted_band.max(1);
     }
 
-    // 2h. Seats / concurrency / sessions / primary sessions / RPM / kernel_busy saturation
+    // 2h. Seats / concurrency / sessions / primary sessions / RPM / kernel_busy saturation.
+    // Report each saturated condition with its own reason code instead of collapsing
+    // them into one `seats_full` (a node with 1/20 seats and full concurrency is NOT
+    // "seats full"). `seats_full` now means exactly the primary-session book is full
+    // (`active_primary_sessions >= max_primary_sessions`, cap > 0) — 会话占位 in
+    // panel wording; the physical sticky seat book keeps its own bookkeeping.
     if !metrics.has_free_slot() {
-        cls.push_restrict(RestrictReason::SeatsFull);
+        let mut saturation = SmallVec::new();
+        metrics.saturation_reasons(&mut saturation);
+        debug_assert!(
+            !saturation.is_empty(),
+            "!has_free_slot() must yield at least one saturation reason"
+        );
+        for reason in saturation {
+            cls.push_restrict(reason);
+        }
         cls.restricted_band = cls.restricted_band.max(2);
         if cls.dispatchable_now {
-            // Only seat-saturated (not blocked by quota/cooldown/active_hours/new_sessions):
+            // Only capacity-saturated (not blocked by quota/cooldown/active_hours/new_sessions):
             // stays admitted for PoolAdmissionQueue waiting!
             cls.waitable_seats = true;
         }
@@ -1698,7 +1713,8 @@ pub fn classify_node(
                 && cd_until <= now_ms
                 && (earliest_held_exp == 0 || earliest_held_exp > now_ms)
             {
-                let metrics = rt.fast.snapshot_metrics_fast(&node.capacity, now_ms);
+                let mut metrics = rt.fast.snapshot_metrics_fast(&node.capacity, now_ms);
+                metrics.kernel_slots_full &= !continuing_own_session;
                 let rpm_needs_prune = metrics.max_rpm > 0 && metrics.recent_rpm >= metrics.max_rpm;
                 let has_policy = has_explicit_quota_policy(snap, node);
                 if !rpm_needs_prune
@@ -1736,7 +1752,13 @@ pub fn classify_node(
                         cls.restricted_band = cls.restricted_band.max(1);
                     }
                     if !metrics.has_free_slot() {
-                        cls.push_restrict(RestrictReason::SeatsFull);
+                        // Same per-condition breakdown as the cold path (2h): one reason
+                        // per saturated conjunct, not a collapsed `seats_full`.
+                        let mut saturation = SmallVec::new();
+                        metrics.saturation_reasons(&mut saturation);
+                        for reason in saturation {
+                            cls.push_restrict(reason);
+                        }
                         cls.restricted_band = cls.restricted_band.max(2);
                         cls.waitable_seats = true;
                     }
