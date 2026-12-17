@@ -7675,6 +7675,7 @@ fn classify_anthropic_error(raw_type: &str) -> (u16, bool) {
     match raw_type.trim() {
         "rate_limit_error" => (429, true),
         "overloaded_error" => (529, true),
+        "timeout_error" => (504, true),
         "api_error" | "internal_server_error" => (500, true),
         "authentication_error" => (401, false),
         "permission_error" => (403, false),

@@ -2941,6 +2941,7 @@ fn is_account_side_failure_class(class: ErrorClass) -> bool {
 struct PendingAttemptFailure {
     canonical: CanonicalStreamError,
     error_class: ErrorClass,
+    scheduler_signature: Option<&'static str>,
     retry_after_sec: Option<u64>,
     quota_headers: Option<QuotaHeaders>,
     cooldown_scope: Option<CompactString>,
@@ -3037,6 +3038,7 @@ impl PendingAttemptFailure {
         Self {
             canonical,
             error_class,
+            scheduler_signature: None,
             retry_after_sec: None,
             quota_headers,
             cooldown_scope,
@@ -3086,6 +3088,7 @@ impl PendingAttemptFailure {
         Self {
             canonical,
             error_class: class.error_class,
+            scheduler_signature: None,
             retry_after_sec: class.retry_after_sec,
             quota_headers,
             cooldown_scope: None,
@@ -3138,11 +3141,29 @@ impl PendingAttemptFailure {
         })
     }
 
+    fn with_sse_timeout_signature(mut self, channel: TargetChannel, upstream_is_sse: bool) -> Self {
+        // CRAG emits this exact error when its first-output timer expires before any output.
+        // Preserve the wire error and use the scheduler's existing no-cooldown signature.
+        if upstream_is_sse
+            && channel == TargetChannel::CcNativeCrag
+            && self.error_class == ErrorClass::Timeout
+            && self.canonical.code == "timeout_error"
+            && self.canonical.message == "request timed out: first_output"
+        {
+            self.scheduler_signature = Some(scheduler_core::health::FIRST_BYTE_TIMEOUT_SIGNATURE);
+        }
+        self
+    }
+
     fn to_failure_report(&self, exit_id: Option<String>) -> FailureReport {
         FailureReport {
             http_status: self.canonical.status,
             error_class: self.error_class,
-            error_signature: Some(self.canonical.code.to_string()),
+            error_signature: Some(
+                self.scheduler_signature
+                    .unwrap_or(self.canonical.code.as_str())
+                    .to_owned(),
+            ),
             error_message: Some(self.canonical.message.clone()),
             retry_after_sec: self.retry_after_sec,
             quota_headers: self.quota_headers.clone(),
@@ -3979,6 +4000,7 @@ fn pending_from_pre_commit_sse_error(
             is_context_length_exceeded: false,
         },
         error_class: sse_err.error_class,
+        scheduler_signature: None,
         retry_after_sec: None,
         quota_headers,
         cooldown_scope,
@@ -9325,6 +9347,7 @@ impl FailoverRunner {
                         );
                         if picked.is_none() {
                             let pending = PendingAttemptFailure {
+                                scheduler_signature: None,
                                 canonical: CanonicalStreamError {
                                     code: CompactString::const_new(
                                         "api_endpoint_no_ready_sub_keys",
@@ -9857,6 +9880,7 @@ impl FailoverRunner {
                                 )
                             {
                                 let pending = PendingAttemptFailure {
+                                    scheduler_signature: None,
                                     canonical: CanonicalStreamError {
                                         code: code.clone(),
                                         message: message.clone(),
@@ -10136,6 +10160,7 @@ impl FailoverRunner {
                                 )
                             };
                             let pending = PendingAttemptFailure {
+                                scheduler_signature: None,
                                 canonical: CanonicalStreamError {
                                     code,
                                     message: err_msg,
@@ -11061,6 +11086,7 @@ impl FailoverRunner {
                             class.error_class
                         };
                     let pending = PendingAttemptFailure {
+                        scheduler_signature: None,
                         canonical: canonical.clone(),
                         error_class: failure_error_class,
                         retry_after_sec: class.retry_after_sec,
@@ -11572,7 +11598,8 @@ impl FailoverRunner {
                                     err,
                                     quota_hdrs.clone(),
                                     true,
-                                );
+                                )
+                                .with_sse_timeout_signature(target_channel, upstream_is_sse);
                                 push_pre_commit_auth_dead_telemetry(
                                     self.engine(),
                                     &node.node_key,
@@ -12101,6 +12128,7 @@ impl FailoverRunner {
                                 )
                             } else {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
+                                    .with_sse_timeout_signature(target_channel, upstream_is_sse)
                             };
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
@@ -12529,7 +12557,8 @@ impl FailoverRunner {
 
                         if let Some(sse_err) = pre_commit_sse_err {
                             let pending =
-                                pending_from_pre_commit_sse_error(sse_err, quota_hdrs.clone());
+                                pending_from_pre_commit_sse_error(sse_err, quota_hdrs.clone())
+                                    .with_sse_timeout_signature(target_channel, true);
                             push_pre_commit_auth_dead_telemetry(
                                 self.engine(),
                                 &node.node_key,
@@ -12606,6 +12635,7 @@ impl FailoverRunner {
                                 is_context_length_exceeded: false,
                             };
                             let pending = PendingAttemptFailure {
+                                scheduler_signature: None,
                                 canonical,
                                 error_class: stream_err.kind.as_error_class(),
                                 retry_after_sec: None,
@@ -13329,6 +13359,7 @@ impl FailoverRunner {
                                         quota_hdrs.clone(),
                                         true,
                                     )
+                                    .with_sse_timeout_signature(target_channel, upstream_is_sse)
                                 };
                                 if uncertain_gemini_turn {
                                     pending.retry_same_account = false;
@@ -19622,6 +19653,7 @@ mod tests {
 
         // Pre-commit switch failure also emits a structured request_attempts row.
         let pending = PendingAttemptFailure {
+            scheduler_signature: None,
             canonical: CanonicalStreamError {
                 code: CompactString::const_new("upstream_529"),
                 message: "overloaded".to_owned(),
@@ -23837,6 +23869,7 @@ mod tests {
     fn kernel_no_capacity_terminal_is_desensitized() {
         // What the plain-HTTP path builds for the wrap kernel's local capacity refusal.
         let pending = |code: &str| PendingAttemptFailure {
+            scheduler_signature: None,
             canonical: CanonicalStreamError {
                 code: CompactString::from(code),
                 message: "no compatible capacity is currently available".to_owned(),
@@ -24108,6 +24141,114 @@ mod tests {
             home_action(bad_request, &cfg).await,
             UnifiedAttemptFailureAction::ReturnImmediate(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn native_anthropic_pre_commit_sse_classifies_timeout_and_unknown_error() {
+        use scheduler_core::health::{FIRST_BYTE_TIMEOUT_SIGNATURE, is_first_byte_timeout};
+
+        let first_output = "request timed out: first_output";
+        for (code, message, status, retryable, scheduler_signature) in [
+            (
+                "timeout_error",
+                first_output,
+                504,
+                true,
+                FIRST_BYTE_TIMEOUT_SIGNATURE,
+            ),
+            (
+                "timeout_error",
+                "request timed out: idle",
+                504,
+                true,
+                "timeout_error",
+            ),
+            (
+                "timeout_error",
+                "request timed out: first_output ",
+                504,
+                true,
+                "timeout_error",
+            ),
+            (
+                "unrecognized_error",
+                first_output,
+                502,
+                false,
+                "unrecognized_error",
+            ),
+        ] {
+            let payload = json!({"type":"error","error":{"type":code,"message":message}});
+            let sse = Bytes::from(format!("event: error\ndata: {payload}\n\n"));
+            let mut stream = UnifiedRawStream::ApiDirect(
+                crate::api_direct::ApiDirectBodyStream::from_bytes(sse.clone()),
+            );
+            let mut decoder = AnyUpstreamDecoder::Anthropic(ClaudeUpstreamEventDecoder::new());
+            let err = hold_until_first_stream_commit(
+                &mut AttemptDiagnostics::default(),
+                &mut stream,
+                &mut decoder,
+                true,
+                "claude-sonnet-4-6",
+                Instant::now() + Duration::from_secs(1),
+            )
+            .await
+            .expect_err("native error frame must fail before commit");
+            assert_eq!((err.status, err.retryable), (status, retryable), "{code}");
+            assert_eq!(err.code.as_str(), code);
+            assert_eq!(err.message, message);
+
+            let pending = PendingAttemptFailure::from_canonical(err, None, true);
+            for (channel, is_sse) in [
+                (TargetChannel::CcNativeCrag, false),
+                (TargetChannel::ApiDirect(WireProtocol::Anthropic), true),
+            ] {
+                let report = pending
+                    .clone()
+                    .with_sse_timeout_signature(channel, is_sse)
+                    .to_failure_report(None);
+                assert_eq!(report.error_signature.as_deref(), Some(code));
+            }
+            let check_report = |pending: PendingAttemptFailure| {
+                let pending = pending.with_sse_timeout_signature(TargetChannel::CcNativeCrag, true);
+                let report = pending.to_failure_report(None);
+                assert_eq!(report.error_signature.as_deref(), Some(scheduler_signature));
+                assert_eq!(
+                    is_first_byte_timeout(&report),
+                    scheduler_signature == FIRST_BYTE_TIMEOUT_SIGNATURE
+                );
+                let response = render_pending_terminal_response(
+                    WireProtocol::Anthropic,
+                    &pending,
+                    false,
+                    false,
+                );
+                let body: Value = serde_json::from_slice(&response.body).unwrap();
+                assert_eq!(response.status.as_u16(), status);
+                assert_eq!(body["error"]["code"], code);
+                assert_eq!(body["error"]["message"], message);
+            };
+            check_report(pending);
+
+            if code == "timeout_error" {
+                let (tx, _rx) = mpsc::channel(8);
+                let mut proc = SseStreamProcessor::with_config(
+                    SseMode::Realtime,
+                    SseTransformPlan::RawFastPath,
+                    SseProcessorConfig {
+                        defer_pre_commit_frames: true,
+                        ..Default::default()
+                    },
+                    tx,
+                );
+                proc.push_chunk(&sse).await.unwrap();
+                let error = proc
+                    .take_pre_commit_error()
+                    .expect("raw SSE error before commit");
+                assert_eq!(error.status, status);
+                check_report(pending_from_pre_commit_sse_error(error, None));
+            }
+        }
     }
 
     #[test]
