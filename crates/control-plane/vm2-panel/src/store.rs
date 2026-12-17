@@ -175,14 +175,26 @@ pub trait UserStore: Send + Sync {
         now_iso: &str,
     ) -> Result<Option<PanelUserRecord>, StoreError>;
 
-    /// Replace one account's password hash; `Ok(false)` when no live row matched.
+    /// Compare-and-set one admin account's password hash; `Ok(false)` when nothing matched.
     ///
     /// Only the host-side factory-password recovery calls this
     /// ([`crate::auth::rotate_public_default_admin_password`], #4436); panel password changes keep
     /// going through the users handler so they stay audited and validated.
-    async fn set_password_hash(
+    ///
+    /// Every condition the caller checked on the row it read is re-verified inside the write, so
+    /// a row that changed in between is left alone instead of being overwritten:
+    /// - `expected_password_hash` is the exact hash the caller read. A concurrent session that
+    ///   set a custom password (or another startup that already rotated) moves the hash, and the
+    ///   update then matches nothing.
+    /// - `role = 'admin'` keeps a same-named non-admin account out of a recovery meant for the
+    ///   administrator, even if `VM2API_ADMIN_USER` happens to name one.
+    ///
+    /// `status` is deliberately *not* a condition: a disabled admin must still be recoverable,
+    /// and the rotation leaves the flag as it is.
+    async fn compare_and_set_password_hash(
         &self,
         id: &str,
+        expected_password_hash: &str,
         password_hash: &str,
         now_iso: &str,
     ) -> Result<bool, StoreError>;
@@ -267,14 +279,20 @@ impl UserStore for MemoryUsers {
         Ok(Some(rec))
     }
 
-    async fn set_password_hash(
+    async fn compare_and_set_password_hash(
         &self,
         id: &str,
+        expected_password_hash: &str,
         password_hash: &str,
         _now_iso: &str,
     ) -> Result<bool, StoreError> {
+        // Same predicate as the PG statement, so the in-memory store cannot pass a case the
+        // real one would refuse.
         let mut rows = self.rows.lock();
-        match rows.iter_mut().find(|r| r.id == id) {
+        match rows
+            .iter_mut()
+            .find(|r| r.id == id && r.password_hash == expected_password_hash && r.role == "admin")
+        {
             Some(rec) => {
                 rec.password_hash = password_hash.to_owned();
                 Ok(true)
@@ -372,18 +390,22 @@ impl UserStore for PgUsers {
         }
     }
 
-    async fn set_password_hash(
+    async fn compare_and_set_password_hash(
         &self,
         id: &str,
+        expected_password_hash: &str,
         password_hash: &str,
         now_iso: &str,
     ) -> Result<bool, StoreError> {
         let client = pg_client(&self.pool).await?;
+        // One statement, so the check and the write cannot be split by a concurrent password
+        // change: the row must still be the live admin row whose hash the caller read.
         let n = client
             .execute(
                 "UPDATE users SET password_hash = $1, updated_at = $2 \
-                 WHERE id = $3 AND deleted_at IS NULL",
-                &[&password_hash, &now_iso, &id],
+                 WHERE id = $3 AND password_hash = $4 AND role = 'admin' \
+                 AND deleted_at IS NULL",
+                &[&password_hash, &now_iso, &id, &expected_password_hash],
             )
             .await
             .map_err(pg_err)?;

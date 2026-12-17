@@ -807,4 +807,100 @@ mod tests {
         let fx = fixture(CUSTOM, Vec::new());
         assert!(!rotate_public_default_admin_password(&fx.state).await);
     }
+
+    /// `VM2API_ADMIN_USER` names a username, not a role. An ordinary account that happens to
+    /// carry that name must not have its password rewritten by the administrator's recovery.
+    #[tokio::test]
+    async fn recovery_never_rewrites_a_same_named_non_admin_account() {
+        let mut rec = db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD);
+        rec.role = "user".to_owned();
+        let fx = fixture(CUSTOM, vec![rec]);
+
+        assert!(
+            !rotate_public_default_admin_password(&fx.state).await,
+            "a non-admin row is not the account this recovery is for"
+        );
+        let after = fx.users.get_by_username_sync("admin").expect("row");
+        assert!(
+            verify_password(PUBLIC_DEFAULT_ADMIN_PASSWORD, Some(&after.password_hash)),
+            "the ordinary account's password must be left exactly as it was"
+        );
+        assert_eq!(after.role, "user", "and its role must not change either");
+    }
+
+    /// The read and the write are separate awaits. If another session sets a real password in
+    /// between, that password wins: the stale rotation must not overwrite it.
+    #[tokio::test]
+    async fn a_password_set_between_the_read_and_the_write_is_not_clobbered() {
+        let fx = fixture(CUSTOM, vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
+        let rec = fx.users.get_by_username_sync("admin").expect("row");
+
+        // Another session (panel "change password") lands first.
+        let mut changed = rec.clone();
+        changed.password_hash = hash_password("chosen-by-the-operator");
+        fx.users.upsert(changed);
+
+        // The in-flight rotation now carries the hash it read before that change.
+        let wrote = fx
+            .state
+            .users
+            .compare_and_set_password_hash(
+                &rec.id,
+                &rec.password_hash,
+                &hash_password(CUSTOM),
+                "2026-01-01T00:00:00Z",
+            )
+            .await
+            .expect("store call");
+
+        assert!(!wrote, "a stale compare-and-set must not write");
+        let after = fx.users.get_by_username_sync("admin").expect("row");
+        assert!(
+            verify_password("chosen-by-the-operator", Some(&after.password_hash)),
+            "the password the operator just chose must survive"
+        );
+    }
+
+    /// The role guard also lives in the write itself, not only in the caller, so a row whose
+    /// role changed after it was read still cannot be rewritten.
+    #[tokio::test]
+    async fn compare_and_set_refuses_a_non_admin_row_on_its_own() {
+        let mut rec = db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD);
+        rec.role = "user".to_owned();
+        let fx = fixture(CUSTOM, vec![rec.clone()]);
+
+        let wrote = fx
+            .state
+            .users
+            .compare_and_set_password_hash(
+                &rec.id,
+                &rec.password_hash,
+                &hash_password(CUSTOM),
+                "2026-01-01T00:00:00Z",
+            )
+            .await
+            .expect("store call");
+        assert!(!wrote, "the write itself must refuse a non-admin row");
+    }
+
+    /// The ordinary path still has to work: same row, unchanged hash, admin role.
+    #[tokio::test]
+    async fn compare_and_set_writes_when_the_row_is_unchanged() {
+        let fx = fixture(CUSTOM, vec![db_admin(PUBLIC_DEFAULT_ADMIN_PASSWORD)]);
+        let rec = fx.users.get_by_username_sync("admin").expect("row");
+        assert!(
+            fx.state
+                .users
+                .compare_and_set_password_hash(
+                    &rec.id,
+                    &rec.password_hash,
+                    &hash_password(CUSTOM),
+                    "2026-01-01T00:00:00Z",
+                )
+                .await
+                .expect("store call")
+        );
+        let (status, _) = login(&fx.state, "admin", CUSTOM).await;
+        assert_eq!(status, StatusCode::OK);
+    }
 }
