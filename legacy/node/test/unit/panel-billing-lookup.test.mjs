@@ -6,6 +6,8 @@ import path from 'node:path'
 import { buildUsage, buildVmList, indexBillingAccounts, lookupBilling } from '../../src/lib/admin/panel-api.mjs'
 import { RequestLogStore } from '../../src/lib/admin/request-log.mjs'
 import { UsageLogsRepo } from '../../src/lib/db/repos/usage-logs-repo.mjs'
+import { resolveRetentionUsageCutoff, runRetentionCleanupAsync } from '../../src/lib/db/pg/pg-log-writer.mjs'
+import { resolveFullBackfillStartMs, runDashboardAggregation } from '../../src/lib/db/pg/dashboard-aggregator.mjs'
 import { openTestDatabase } from '../lib/pg-test-db.mjs'
 import {
   HTTP_HEADERS_TIMEOUT_MS,
@@ -128,10 +130,26 @@ test('Codex lifetime billing prefers the current lifecycle and falls back to the
   )
   for (const [lifecycle, expected] of [
     [{ requests: 0 }, { cost: 20.5, tokens: 1000 }],
-    [{ requests: 3 }, { cost: 0, tokens: 0, requests: 3 }],
+    [{ requests: 3 }, { cost: 20.5, tokens: 1000 }],
+    [
+      { requests: 10, total_cost: 0, total_tokens: 500 },
+      { cost: 20.5, tokens: 1000 },
+    ],
+    [
+      { requests: 108, total_cost: 8.49, total_tokens: 500, load_source: 'backfill' },
+      { cost: 20.5, tokens: 1000 },
+    ],
+    [
+      { requests: 108, total_cost: 8.49, total_tokens: 500, load_source: 'traffic_auto_open' },
+      { cost: 20.5, tokens: 1000 },
+    ],
     [
       { requests: 5, total_cost: 2.5, total_tokens: 180 },
       { cost: 2.5, tokens: 180, requests: 5 },
+    ],
+    [
+      { requests: 20, total_cost: 30, total_tokens: 1500, load_source: 'backfill' },
+      { cost: 30, tokens: 1500, requests: 20 },
     ],
   ]) {
     const listed = await buildVmList({
@@ -458,4 +476,242 @@ test('UsageLogsRepo.billingStatsAsync schedules detached singleflight backfillMi
   releaseBackfill()
   assert.equal(await p1, 0)
   assert.equal(repo._billingBackfillInflight, null)
+})
+
+test('zero-cost lifecycle is preserved when the account has no archived spend', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-zero-cost-lc-'))
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }))
+  fs.mkdirSync(path.join(root, 'vms'))
+  fs.writeFileSync(
+    path.join(root, 'vms', 'vm-fresh.json'),
+    JSON.stringify({ id: 'vm-fresh', claude: { has_access: true, account_uuid: 'fresh-acct' } }),
+  )
+  const listed = await buildVmList({
+    cfg: { paths: { project: root } },
+    accountQuota: { config: {}, snapshot: () => ({ accounts: [] }) },
+    lifecycleTracker: {
+      prefetchSlotLifecycleSummariesAsync: async () => new Map([['vm-fresh', { requests: 4, total_cost: 0 }]]),
+    },
+    requestLog: { billingStats: () => ({ lifetime_accounts: [] }) },
+  })
+  assert.deepEqual(listed.data.items[0].lifetime_usage, { cost: 0, tokens: 0, requests: 4 })
+})
+
+test('billing rollup preserves pre-prune usage_dashboard_hourly_accounts without double-counting archive', () => {
+  const repo = Object.create(UsageLogsRepo.prototype)
+  const now = Date.parse('2026-12-17T15:00:00.000Z')
+  const sealedHourMs = Date.parse('2026-12-17T14:00:00.000Z')
+  const prunedThroughMs = Date.parse('2026-12-09T06:53:09.416Z')
+  const q = repo._billingRollupFromAccountAggQuery({
+    accountWindows: null,
+    todayStart: '2026-12-16T16:00:00.000Z',
+    fiveHStart: '2026-12-17T10:00:00.000Z',
+    sevenDStart: '2026-12-10T15:00:00.000Z',
+    now,
+    sealedHourMs,
+    prunedThroughMs,
+  })
+  assert.ok(q, 'rollup query must stay active when prunedThroughMs is set')
+  const rollupWhere = q.sql.split('FROM usage_dashboard_hourly_accounts r')[1]?.split('UNION ALL')[0] || ''
+  assert.ok(!rollupWhere.includes('r.bucket_start >='), `WHERE must not drop pre-prune buckets:\n${rollupWhere}`)
+  assert.match(q.sql, /AS in_lifetime/)
+  assert.match(q.sql, /FALSE AS in_all[\s\S]*TRUE AS in_lifetime/)
+  // Even when pruned_through >= sealedHour, rollup still serves pre-prune history.
+  assert.ok(
+    repo._billingRollupFromAccountAggQuery({
+      accountWindows: null,
+      todayStart: '2026-12-16T16:00:00.000Z',
+      fiveHStart: '2026-12-17T10:00:00.000Z',
+      sevenDStart: '2026-12-10T15:00:00.000Z',
+      now,
+      sealedHourMs,
+      prunedThroughMs: sealedHourMs + 60_000,
+    }),
+  )
+
+  const unpacked = repo._unpackBillingRollupRows(
+    [
+      {
+        account_id: 'acct-1',
+        vm_id: 'vm-1',
+        lifetime_account_id: 'life-1',
+        all_requests: 10,
+        all_total_cost: 187.5,
+        all_input_tokens: 1000,
+        all_output_tokens: 200,
+        all_cache_read_tokens: 0,
+        all_cache_creation_tokens: 0,
+        lifetime_requests: 2,
+        lifetime_total_cost: 17.5,
+        lifetime_total_tokens: 200,
+      },
+    ],
+    { aligned: false, wantFable: false },
+  )
+  const assembled = repo._assembleBillingStats({
+    accountWindows: null,
+    now,
+    todayStart: '2026-12-16T16:00:00.000Z',
+    fiveHStart: '2026-12-17T10:00:00.000Z',
+    sevenDStart: '2026-12-10T15:00:00.000Z',
+    lifetimeRows: [{ account_id: 'life-1', total_cost: 170, total_tokens: 1000 }],
+    ...unpacked,
+    events: null,
+    health: new Map(),
+    coverage: null,
+  })
+  assert.equal(assembled.total.total_cost, 187.5)
+  assert.equal(assembled.accounts[0].total_cost, 187.5)
+  assert.deepEqual(assembled.lifetime_accounts, [{ account_id: 'life-1', total_cost: 187.5, total_tokens: 1200 }])
+})
+
+test('retention cleanup checks aggregation watermark and clamps cutoff before deleting usage_logs', async () => {
+  const cutoff = '2026-12-10T00:00:00.000Z'
+  assert.deepEqual(
+    resolveRetentionUsageCutoff(cutoff, { lastAggregatedAt: '', v2Watermark: '"2026-12-15T00:00:00.000Z"' }),
+    {
+      ok: false,
+      cutoff: null,
+      clamped: false,
+      reason: 'aggregation_watermark_empty',
+    },
+  )
+  assert.deepEqual(
+    resolveRetentionUsageCutoff(cutoff, { lastAggregatedAt: '2026-12-15T00:00:00.000Z', v2Watermark: null }),
+    {
+      ok: false,
+      cutoff: null,
+      clamped: false,
+      reason: 'v2_watermark_empty',
+    },
+  )
+  assert.equal(
+    resolveRetentionUsageCutoff(cutoff, {
+      lastAggregatedAt: '2026-12-08T12:30:00.000Z',
+      v2Watermark: '"2026-12-15T00:00:00.000Z"',
+    }).cutoff,
+    '2026-12-08T12:30:00.000Z',
+  )
+  assert.equal(
+    resolveRetentionUsageCutoff(cutoff, {
+      lastAggregatedAt: '2026-12-15T00:00:00.000Z',
+      v2Watermark: '"2026-12-07T06:00:00.000Z"',
+    }).cutoff,
+    '2026-12-07T06:00:00.000Z',
+  )
+
+  // Empty watermark: runRetentionCleanupAsync must skip DELETE FROM usage_logs.
+  const seenEmpty = []
+  const emptyPool = {
+    async query(sql, params = []) {
+      const text = String(sql)
+      seenEmpty.push({ sql: text, params })
+      if (/usage_dashboard_aggregation_watermark/i.test(text)) {
+        return { rows: [{ last_aggregated_at: '', v2_watermark: null }] }
+      }
+      return { rows: [{ deleted_count: 0 }], rowCount: 0 }
+    },
+  }
+  const skippedRes = await runRetentionCleanupAsync(emptyPool, {
+    retainDays: 7,
+    nowMs: Date.parse('2026-12-17T00:00:00.000Z'),
+    advisoryLock: false,
+  })
+  assert.equal(skippedRes.usage_logs, 0)
+  assert.equal(skippedRes.usage_prune_skipped, true)
+  assert.equal(skippedRes.usage_prune_skip_reason, 'aggregation_watermark_empty')
+  assert.equal(
+    seenEmpty.some((q) => /DELETE FROM usage_logs/i.test(q.sql)),
+    false,
+    'must not delete usage_logs when watermark is empty',
+  )
+
+  // Lagging v2 watermark: cutoff & pruned_through must clamp to min(cutoff, wm, v2_wm).
+  const seenClamped = []
+  const clampedPool = {
+    async query(sql, params = []) {
+      const text = String(sql)
+      seenClamped.push({ sql: text, params })
+      if (/usage_dashboard_aggregation_watermark/i.test(text)) {
+        return {
+          rows: [{ last_aggregated_at: '2026-12-15T00:00:00.000Z', v2_watermark: '"2026-12-08T03:00:00.000Z"' }],
+        }
+      }
+      if (/DELETE FROM usage_logs/i.test(text)) {
+        return { rows: [{ deleted_count: 5 }], rowCount: 1 }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+  }
+  const clampedRes = await runRetentionCleanupAsync(clampedPool, {
+    retainDays: 7,
+    nowMs: Date.parse('2026-12-17T00:00:00.000Z'),
+    advisoryLock: false,
+  })
+  assert.equal(clampedRes.usage_logs, 5)
+  assert.equal(clampedRes.usage_cutoff_clamped, true)
+  assert.equal(clampedRes.effective_usage_cutoff, '2026-12-08T03:00:00.000Z')
+  const delCall = seenClamped.find((q) => /DELETE FROM usage_logs/i.test(q.sql))
+  assert.equal(delCall.params[0], '2026-12-08T03:00:00.000Z')
+  const prunedCall = seenClamped.find((q) => /INSERT INTO settings/i.test(q.sql))
+  assert.equal(prunedCall.params[1], JSON.stringify('2026-12-08T03:00:00.000Z'))
+})
+
+test('dashboard aggregator full backfill never deletes pre-pruned usage_dashboard_hourly_accounts buckets', async () => {
+  const minMs = Date.parse('2026-12-09T06:53:10.000Z')
+  const latestMs = Date.parse('2026-12-17T15:00:00.000Z')
+  const prunedThroughMs = Date.parse('2026-12-09T06:53:09.416Z')
+  assert.equal(
+    new Date(resolveFullBackfillStartMs({ minMs, latestMs, prunedThroughMs, schemaVersion: 2 })).toISOString(),
+    '2026-12-09T07:00:00.000Z',
+  )
+  assert.equal(
+    new Date(resolveFullBackfillStartMs({ minMs, latestMs, prunedThroughMs, schemaVersion: 1 })).toISOString(),
+    '2026-12-09T06:00:00.000Z',
+  )
+
+  const seen = []
+  let chunkCalls = 0
+  const mockClient = {
+    async query(sql, params = []) {
+      const text = String(sql)
+      seen.push({ sql: text, params })
+      if (/pg_try_advisory_lock/i.test(text)) return { rows: [{ locked: true }] }
+      if (/FROM usage_dashboard_aggregation_watermark/i.test(text)) {
+        return { rows: [{ last_aggregated_at: '', last_aggregated_id: '' }] }
+      }
+      if (/FROM settings WHERE key IN/i.test(text)) {
+        return {
+          rows: [
+            { key: 'dashboard_rollup_schema_version', value: '2' },
+            { key: 'usage_logs_pruned_through', value: JSON.stringify('2026-12-09T06:53:09.416Z') },
+          ],
+        }
+      }
+      if (/ORDER BY created_at DESC, id DESC LIMIT 1/i.test(text)) {
+        return { rows: [{ created_at: '2026-12-11T10:00:00.000Z', id: 'last-1' }] }
+      }
+      if (/ORDER BY created_at ASC LIMIT 1/i.test(text) && !/WHERE created_at >=/i.test(text)) {
+        return { rows: [{ created_at: '2026-12-09T06:53:10.000Z' }] }
+      }
+      if (/WHERE created_at >= \$1 AND created_at < \$2 ORDER BY created_at ASC LIMIT 1/i.test(text)) {
+        chunkCalls += 1
+        if (chunkCalls === 1) return { rows: [{ created_at: '2026-12-09T07:05:00.000Z' }] }
+        return { rows: [] }
+      }
+      return { rows: [], rowCount: 1 }
+    },
+    release() {},
+  }
+  await runDashboardAggregation({ connect: async () => mockClient }, { fullBackfill: true })
+  const deletes = seen.filter((q) => /DELETE FROM usage_dashboard_hourly_accounts/i.test(q.sql))
+  assert.ok(deletes.length > 0, 'chunked backfill must refresh active window')
+  for (const d of deletes) {
+    assert.ok(!/WHERE bucket_start < \$1/i.test(d.sql), `must never delete buckets before min_day:\n${d.sql}`)
+    assert.match(d.sql, /WHERE bucket_start >= \$1/i, `delete must stay bounded at/after active range:\n${d.sql}`)
+    assert.ok(
+      String(d.params[0]) >= '2026-12-09T07:00:00.000Z',
+      `delete lower bound ${d.params[0]} must preserve pre-pruned hours`,
+    )
+  }
 })

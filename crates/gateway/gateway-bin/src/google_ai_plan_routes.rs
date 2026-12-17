@@ -45,8 +45,8 @@ use gateway_store::{ApiKeyAuthRecord, BillingDelta, NO_ELIGIBLE_NODE_SENTINEL, U
 use gateway_upstream::{
     GeminiTransportOverride, GoogleAiPlanClient, GoogleAiPlanOAuthError, LeaseGuard,
     PricingChannelContext, StandaloneGoogleAiPlanEnv, UnifiedPricingInput, api_key_kind_for_log,
-    format_utc_rfc3339_ms, group_id_for_log, resolve_gemini_transport_override,
-    should_force_sync_flush, summarize_schedule_error,
+    emit_sideband_observability, format_utc_rfc3339_ms, group_id_for_log,
+    resolve_gemini_transport_override, should_force_sync_flush, summarize_schedule_error,
 };
 use scheduler_core::snapshot::IndexedSnapshot;
 use scheduler_proto::{
@@ -1600,6 +1600,10 @@ fn enqueue_and_stage_native_interactions_usage(
             .calculate_cost(model, &pricing_in, api_key.rate_multiplier, now_ms as i64);
     let logged_vm = gateway_store::canonical_gemini_vm_id(env_id);
     let logged_acct = gateway_store::canonical_gemini_usage_account_id(env_id, env_id);
+    let vm_owner_user_id = dp
+        .engine
+        .resolve_vm_owner_user_id(Some(logged_vm.as_str()))
+        .or_else(|| dp.engine.resolve_vm_owner_user_id(Some(env_id)));
     let row = UsageLogRow {
         id: uuid::Uuid::new_v4().to_string(),
         request_id: request_id.to_owned(),
@@ -1618,14 +1622,23 @@ fn enqueue_and_stage_native_interactions_usage(
         input_tokens: input_tokens as i64,
         output_tokens: output_tokens as i64,
         cache_read_tokens: cache_read_tokens as i64,
+        input_cost: cost.known.then_some(cost.input_cost),
+        output_cost: cost.known.then_some(cost.output_cost),
+        cache_read_cost: cost.known.then_some(cost.cache_read_cost),
+        cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
+        web_search_requests: cost.web_search_requests as i32,
+        web_search_cost: cost.known.then_some(cost.web_search_cost),
         total_cost: cost.known.then_some(cost.total_cost),
         actual_cost: cost.known.then_some(cost.actual_cost),
         pricing_model: Some(cost.db_pricing_model().to_owned()),
         price_source: cost.known.then_some(cost.price_source).flatten(),
         price_version: cost.known.then_some(cost.price_version).flatten(),
-        rate_multiplier: Some(api_key.rate_multiplier),
+        rate_multiplier: Some(cost.effective_rate_multiplier),
+        speed: Some(cost.speed.clone()),
+        long_context: Some(i32::from(cost.long_context)),
         api_key_id: Some(api_key.id.to_string()),
         user_id: api_key.owner_id.as_ref().map(ToString::to_string),
+        vm_owner_user_id,
         api_key_kind: Some(api_key_kind_for_log(api_key).to_owned()),
         group_id: group_id_for_log(api_key),
         vm_id: Some(logged_vm),
@@ -1638,9 +1651,19 @@ fn enqueue_and_stage_native_interactions_usage(
         final_state: Some(final_state.to_owned()),
         ..UsageLogRow::default()
     };
+    let has_billable_or_ok = status < 400
+        || input_tokens > 0
+        || output_tokens > 0
+        || cache_read_tokens > 0
+        || cost.actual_cost > 0.0;
+    if let Some(obs) = dp.observability.as_ref() {
+        if has_billable_or_ok {
+            emit_sideband_observability(obs, &row, now_ms, None);
+        }
+    }
     dp.log_sink.enqueue_usage(row);
 
-    if status < 400 || input_tokens > 0 || output_tokens > 0 {
+    if has_billable_or_ok {
         let delta = BillingDelta {
             api_key_id: api_key.id.clone(),
             requests: 1,
@@ -2663,5 +2686,223 @@ mod first_byte_window_tests {
         let (fb, deadline) = streaming_first_byte_window(false, 180_000, req_deadline, later);
         assert_eq!(fb, Duration::from_millis(20_000));
         assert_eq!(deadline, req_deadline);
+    }
+
+    #[test]
+    fn native_interactions_usage_populates_cost_breakdown_owner_and_observability() {
+        use super::*;
+        use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+        use gateway_store::{
+            ApiEndpointRecord, AuthStore, ConcurrencyPermit, CredentialLifecycleDelta, DrainStats,
+            EvidenceCaptureInput, FleetSnapshotStore, InflightMeta, LogSink, RequestAttemptRow,
+            RequestDebugRow, RoutingSnapshot, SidebandObservabilitySink, StoreError,
+            VmRuntimeRecord,
+        };
+        use gateway_upstream::{
+            AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CragUdsClient,
+            FailoverRunner, PriceCatalog,
+        };
+        use scheduler_core::{EngineOptions, SchedulerEngine};
+        use scheduler_proto::{
+            BootstrapRequest, ConfigSnapshot, NodeCapacityConfig, Provider, Role, WeightTierMode,
+        };
+        use std::sync::Mutex;
+
+        struct StubFleet;
+        impl FleetSnapshotStore for StubFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                vec![]
+            }
+            fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
+                Err(StoreError::NotFound("none".into()))
+            }
+        }
+
+        struct AllowLicense;
+        impl CragLicenseVerifier for AllowLicense {
+            fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+                CragLicenseVerdict::Allowed
+            }
+        }
+
+        struct StubAuth;
+        #[async_trait::async_trait]
+        impl AuthStore for StubAuth {
+            async fn authenticate_api_key(
+                &self,
+                _: &str,
+            ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+                Ok(None)
+            }
+            async fn acquire_concurrency(
+                &self,
+                key_id: &str,
+                _: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                Ok(ConcurrencyPermit::new(key_id, "slot", None))
+            }
+            async fn record_billing_delta(&self, _: BillingDelta) -> Result<(), StoreError> {
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct CaptureSink {
+            rows: Mutex<Vec<UsageLogRow>>,
+        }
+        #[async_trait::async_trait]
+        impl LogSink for CaptureSink {
+            fn enqueue_usage(&self, row: UsageLogRow) {
+                self.rows.lock().unwrap().push(row);
+            }
+            fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+            fn enqueue_debug(&self, _: RequestDebugRow) {}
+            fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+            fn clear_inflight(&self, _: &str) {}
+            async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+                Ok(DrainStats::default())
+            }
+        }
+
+        #[derive(Default)]
+        struct CaptureObs {
+            deltas: Mutex<Vec<CredentialLifecycleDelta>>,
+        }
+        #[async_trait::async_trait]
+        impl SidebandObservabilitySink for CaptureObs {
+            fn record_lifecycle_delta(&self, delta: CredentialLifecycleDelta) {
+                self.deltas.lock().unwrap().push(delta);
+            }
+            fn record_evidence_capture(&self, _: EvidenceCaptureInput) {}
+            async fn flush(&self) -> Result<usize, StoreError> {
+                Ok(0)
+            }
+        }
+
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-gap-test"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("gemini_env:env-test-1"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("env-test-1"),
+                    provider: Provider::Google,
+                    protocol: Some(CompactString::const_new("gemini")),
+                    owner_id: Some(CompactString::const_new("tenant-owner-9")),
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 5,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig::default(),
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let auth: Arc<dyn AuthStore> = Arc::new(StubAuth);
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(StubFleet);
+        let sink = Arc::new(CaptureSink::default());
+        let sink_dyn: Arc<dyn LogSink> = sink.clone();
+        let obs = Arc::new(CaptureObs::default());
+        let obs_dyn: Arc<dyn SidebandObservabilitySink> = obs.clone();
+        let crag = Arc::new(CragUdsClient::new(
+            std::env::temp_dir(),
+            fleet.clone(),
+            Arc::new(AllowLicense),
+        ));
+        let failover = Arc::new(FailoverRunner::new(
+            engine.clone(),
+            auth.clone(),
+            fleet.clone(),
+            sink_dyn.clone(),
+            Arc::new(NoopPreDispatchGate),
+            crag.clone(),
+            Arc::new(ApiDirectClient::default()),
+        ));
+        let dp = GatewayDataPlane {
+            engine,
+            auth_store: auth,
+            fleet_store: fleet,
+            pre_dispatch: Arc::new(NoopPreDispatchGate),
+            failover,
+            log_sink: sink_dyn,
+            agent_sessions: Arc::new(AgentSessionClient::new(crag)),
+            price_catalog: Arc::new(PriceCatalog::new()),
+            direct_dialer: Arc::new(ClusterDirectDialer::default()),
+            observability: Some(obs_dyn),
+        };
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("key-gap-1"),
+            owner_id: Some(CompactString::const_new("user-gap-1")),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        };
+
+        let handoff = enqueue_and_stage_native_interactions_usage(
+            &dp,
+            &api_key,
+            "req-gap-1",
+            "/v1beta/interactions:createPerUserQuota",
+            "env-test-1",
+            "gemini-2.5-pro",
+            false,
+            200,
+            "verified",
+            Instant::now(),
+            (10_000, 2_000, 4_000),
+            Some("127.0.0.1"),
+            None,
+        );
+        assert!(handoff.is_some());
+
+        let rows = sink.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert!(row.input_cost.unwrap_or(0.0) > 0.0);
+        assert!(row.output_cost.unwrap_or(0.0) > 0.0);
+        assert!(row.cache_read_cost.unwrap_or(0.0) > 0.0);
+        assert_eq!(row.cache_creation_cost, Some(0.0));
+        assert_eq!(row.web_search_cost, Some(0.0));
+        assert_eq!(row.long_context, Some(0));
+        assert_eq!(row.speed.as_deref(), Some("standard"));
+        assert_eq!(row.vm_owner_user_id.as_deref(), Some("tenant-owner-9"));
+
+        let lc_deltas = obs.deltas.lock().unwrap();
+        assert_eq!(lc_deltas.len(), 1);
+        assert_eq!(lc_deltas[0].slot_id, "gemini:env-test-1");
+        assert_eq!(
+            lc_deltas[0].owner_user_id.as_deref(),
+            Some("tenant-owner-9")
+        );
+        assert!(lc_deltas[0].total_cost > 0.0);
     }
 }

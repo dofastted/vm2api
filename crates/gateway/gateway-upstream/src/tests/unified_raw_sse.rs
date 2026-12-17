@@ -360,7 +360,7 @@ async fn raw_sse_malformed_first_frame_is_upstream_502() {
 }
 
 #[tokio::test]
-async fn raw_sse_finish_disconnect_does_not_log_or_bill_success() {
+async fn raw_sse_finish_disconnect_logs_cancelled_and_bills_only_observed_usage() {
     let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
     let (runner, engine, auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
     let mut response = raw_response(&runner, "raw-finish-disconnect").await;
@@ -394,12 +394,19 @@ async fn raw_sse_finish_disconnect_does_not_log_or_bill_success() {
     assert_eq!(attempt.upstream_status, Some(200));
     assert_eq!(attempt.ttft_ms, usage[0].first_byte_ms);
     assert!(attempt.usage_json.is_none());
-    assert!(auth.deltas.lock().unwrap().is_empty());
+    // #4497: a client disconnect is logged as cancelled (never success) and bills only the
+    // usage the upstream already reported (message_start input_tokens=100); nothing is invented.
+    assert_eq!(usage[0].input_tokens, 100);
+    assert_eq!(usage[0].output_tokens, 0);
+    let deltas = auth.deltas.lock().unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].tokens_in, 100);
+    assert_eq!(deltas[0].tokens_out, 0);
     server.abort();
 }
 
 #[tokio::test]
-async fn raw_sse_finish_malformed_tail_penalizes_upstream_without_success() {
+async fn raw_sse_finish_malformed_tail_penalizes_upstream_and_logs_incomplete() {
     let (url, chunks, server) = gated_endpoint(Bytes::from_static(MESSAGE_START)).await;
     let (runner, engine, auth, logs) = raw_sse_runner(url, SseMode::Realtime, false);
     let mut response = raw_response(&runner, "raw-finish-malformed").await;
@@ -415,8 +422,21 @@ async fn raw_sse_finish_malformed_tail_penalizes_upstream_without_success() {
 
     assert_eq!(engine.health().active_leases, 0);
     assert_eq!(engine.node_health_snapshot("api_endpoint:ep1").3, 1);
-    assert!(logs.usage.lock().unwrap().is_empty());
-    assert!(auth.deltas.lock().unwrap().is_empty());
+    // #4497: a malformed tail is an incomplete stream (never verified success); only the usage
+    // the upstream already reported is retained and billed.
+    let usage = logs.usage.lock().unwrap();
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0].final_state.as_deref(), Some("incomplete"));
+    assert_eq!(
+        usage[0].error_code.as_deref(),
+        Some("upstream_stream_error")
+    );
+    assert_eq!(usage[0].input_tokens, 100);
+    assert_eq!(usage[0].output_tokens, 0);
+    let deltas = auth.deltas.lock().unwrap();
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].tokens_in, 100);
+    assert_eq!(deltas[0].tokens_out, 0);
     server.abort();
 }
 

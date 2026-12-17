@@ -3562,12 +3562,16 @@ struct RawAttemptTelemetry {
     frame: Vec<u8>,
     oversized: bool,
     line_has_data: bool,
+    observed_usage: FlatUsage,
+    observed_extra_billing: ExtraBillingUsage,
+    observed_service_tier: Option<String>,
+    observed_stop_reason: Option<String>,
 }
 
 impl RawAttemptTelemetry {
     fn observe(&mut self, chunk: &[u8], diagnostics: &mut AttemptDiagnostics) {
         for part in chunk.split_inclusive(|b| *b == b'\n') {
-            self.oversized |= self.frame.len() + part.len() > 16 * 1024;
+            self.oversized |= self.frame.len() + part.len() > 64 * 1024;
             if !self.oversized {
                 self.frame.extend_from_slice(part);
             }
@@ -3575,15 +3579,113 @@ impl RawAttemptTelemetry {
             if !part.ends_with(b"\n") || std::mem::take(&mut self.line_has_data) {
                 continue;
             }
-            if !self.oversized
-                && self.frame.starts_with(b"event:")
-                && let Some((name, data)) = parse_sse_frame_event(&self.frame)
-            {
-                diagnostics.observe_frame(name.as_deref(), &data);
-            }
+            self.process_buffered_frame(diagnostics);
             self.frame.clear();
             self.oversized = false;
         }
+    }
+
+    fn finish(&mut self, diagnostics: &mut AttemptDiagnostics) {
+        if !self.frame.is_empty() {
+            self.process_buffered_frame(diagnostics);
+            self.frame.clear();
+            self.oversized = false;
+            self.line_has_data = false;
+        }
+    }
+
+    fn process_buffered_frame(&mut self, diagnostics: &mut AttemptDiagnostics) {
+        if self.oversized {
+            return;
+        }
+        let has_event_prefix = self.frame.starts_with(b"event:");
+        let has_data_prefix = self.frame.starts_with(b"data:");
+        if !has_event_prefix && !has_data_prefix {
+            return;
+        }
+        let Some((name, data)) = parse_sse_frame_event(&self.frame) else {
+            return;
+        };
+        if has_event_prefix {
+            diagnostics.observe_frame(name.as_deref(), &data);
+        }
+        let should_parse_billing =
+            matches!(name.as_deref(), Some("message_start" | "message_delta"))
+                || data.contains("\"usage\"")
+                || data.contains("web_search_requests")
+                || data.contains("iterations")
+                || data.contains("image_gen")
+                || data.contains("stop_details");
+        if should_parse_billing {
+            if let Ok(val) = serde_json::from_str::<Value>(&data) {
+                self.merge_observed_event_json(&val);
+            }
+        }
+    }
+
+    fn merge_observed_event_json(&mut self, val: &Value) {
+        fn merge_u64(slot: &mut Option<u64>, incoming: u64) {
+            if incoming > 0 || slot.unwrap_or(0) == 0 {
+                *slot = Some(incoming);
+            }
+        }
+        if let Some(sr) = val
+            .get("delta")
+            .and_then(|d| d.get("stop_reason"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.observed_stop_reason = Some(sr.to_owned());
+        }
+        let usage_obj = val
+            .get("usage")
+            .or_else(|| val.get("message").and_then(|m| m.get("usage")))
+            .or_else(|| val.get("response").and_then(|r| r.get("usage")));
+        if let Some(u) = usage_obj {
+            if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
+                merge_u64(&mut self.observed_usage.input_tokens, v);
+            }
+            if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
+                merge_u64(&mut self.observed_usage.output_tokens, v);
+            }
+            if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+                merge_u64(&mut self.observed_usage.cache_read_input_tokens, v);
+            }
+            if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+                merge_u64(&mut self.observed_usage.cache_creation_input_tokens, v);
+            }
+            if let Some(cc) = u.get("cache_creation").and_then(Value::as_object) {
+                if let Some(v) = cc.get("ephemeral_5m_input_tokens").and_then(Value::as_u64) {
+                    if v > 0 || self.observed_usage.cache_creation_5m_tokens.is_none() {
+                        self.observed_usage.cache_creation_5m_tokens = Some(v);
+                    }
+                }
+                if let Some(v) = cc.get("ephemeral_1h_input_tokens").and_then(Value::as_u64) {
+                    if v > 0 || self.observed_usage.cache_creation_1h_tokens.is_none() {
+                        self.observed_usage.cache_creation_1h_tokens = Some(v);
+                    }
+                }
+            }
+            if let Some(st) = u
+                .get("service_tier")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.observed_service_tier = Some(st.to_owned());
+            }
+        }
+        if let Some(st) = val
+            .get("response")
+            .and_then(|r| r.get("service_tier"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.observed_service_tier = Some(st.to_owned());
+        }
+        self.observed_extra_billing.merge_from_json(val);
     }
 }
 
@@ -6289,7 +6391,7 @@ impl Drop for ClientCancelDropGuard {
         if !self.armed || !self.state.dispatched {
             return;
         }
-        enqueue_client_cancelled_usage_log(
+        let _ = enqueue_client_cancelled_usage_log(
             Some(self.engine.as_ref()),
             &self.log_sink,
             self.observability.as_ref(),
@@ -6313,6 +6415,7 @@ impl Drop for ClientCancelDropGuard {
             self.state.reasoning_effort.clone(),
             self.state.inbound_device_id.clone(),
             self.state.attempt_has_tools,
+            None,
         );
     }
 }
@@ -6323,6 +6426,20 @@ struct CommittedCancelAttempt<'a> {
     diagnostics: &'a AttemptDiagnostics,
     queue_wait_ms: Option<i64>,
     scheduling_ms: Option<i64>,
+}
+
+struct CancelledUsageBilling<'a> {
+    auth_store: &'a Arc<dyn gateway_store::AuthStore>,
+    price_catalog: &'a Arc<PriceCatalog>,
+    inbound_json: Option<&'a Value>,
+    target_channel: TargetChannel,
+    observed_usage: Option<&'a FlatUsage>,
+    extra_billing: Option<&'a ExtraBillingUsage>,
+    persona_hide: Option<&'a PersonaHideConfig>,
+    cache_ttl: Option<ProtoCacheTtl>,
+    fast_mode: bool,
+    service_tier: Option<&'a str>,
+    upstream_service_tier: Option<&'a str>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6350,25 +6467,141 @@ fn enqueue_client_cancelled_usage_log(
     reasoning_effort: Option<String>,
     inbound_device_id: Option<String>,
     has_tools: bool,
-) {
-    if log_cfg.is_off() {
-        return;
-    }
+    billing: Option<CancelledUsageBilling<'_>>,
+) -> Option<(BillingDelta, bool)> {
     let now_ms = engine.map(SchedulerEngine::now_ms).unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
     });
+    let up_model_str = upstream_model.unwrap_or_default();
+
+    // (input, output, cache_read, cache_total, cost, extra, image_model, service_tier)
+    type BilledSnapshot = (
+        u64,
+        u64,
+        u64,
+        u64,
+        crate::pricing::UnifiedCostBreakdown,
+        ExtraBillingUsage,
+        Option<String>,
+        Option<String>,
+    );
+    let mut billed_snapshot: Option<BilledSnapshot> = None;
+    let mut billing_pending: Option<(BillingDelta, bool)> = None;
+
+    if let Some(b) = billing {
+        let mut usage = b.observed_usage.copied().unwrap_or_default();
+        if let Some(hide_cfg) = b.persona_hide {
+            apply_persona_hide_to_flat_usage(&mut usage, hide_cfg);
+        }
+        let extra = b.extra_billing.cloned().unwrap_or_default();
+        let in_tok = usage.input_tokens.unwrap_or(0);
+        let out_tok = usage.output_tokens.unwrap_or(0);
+        let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+        let cache_5m = usage.cache_creation_5m_tokens.unwrap_or(0);
+        let cache_1h = usage.cache_creation_1h_tokens.unwrap_or(0);
+        let cache_total = usage
+            .cache_creation_input_tokens
+            .unwrap_or(cache_5m + cache_1h);
+        let has_observed_usage =
+            in_tok > 0 || out_tok > 0 || cache_read > 0 || cache_total > 0 || extra.has_billable();
+
+        if has_observed_usage {
+            let resolved_image_model = extra.image.as_ref().and_then(|img| {
+                img.model
+                    .clone()
+                    .or_else(|| extract_image_tool_model_from_inbound(b.inbound_json))
+            });
+            let pricing_image = extra.image.as_ref().map(|img| {
+                let mut cloned = img.clone();
+                if cloned.model.is_none() {
+                    cloned.model = resolved_image_model.clone();
+                }
+                cloned
+            });
+            let channel_via = target_channel_via(b.target_channel);
+            let pricing_in = UnifiedPricingInput {
+                input_tokens: in_tok,
+                output_tokens: out_tok,
+                cache_read_tokens: cache_read,
+                cache_creation_tokens: cache_total,
+                cache_creation_5m_tokens: cache_5m,
+                cache_creation_1h_tokens: cache_1h,
+                cache_ttl: b.cache_ttl,
+                web_search_requests: extra.web_search_requests,
+                speed: b.fast_mode.then(|| "fast".to_owned()),
+                service_tier: b.service_tier.map(str::to_owned),
+                advisor_usage: extra.advisor_usage.clone(),
+                image: pricing_image,
+                channel: PricingChannelContext {
+                    via: Some(channel_via.to_owned()),
+                    auth_method: target_channel_auth_method(b.target_channel).map(str::to_owned),
+                },
+            };
+            let mut cost = b.price_catalog.calculate_cost(
+                up_model_str,
+                &pricing_in,
+                ctx.api_key.rate_multiplier,
+                now_ms as i64,
+            );
+            if !cost.known && !requested_model.is_empty() && requested_model != up_model_str {
+                let fallback_cost = b.price_catalog.calculate_cost(
+                    requested_model,
+                    &pricing_in,
+                    ctx.api_key.rate_multiplier,
+                    now_ms as i64,
+                );
+                if fallback_cost.known {
+                    cost = fallback_cost;
+                }
+            }
+            let force_sync =
+                should_force_sync_flush_for_request(&ctx.api_key, cost.actual_cost, 1, now_ms);
+            let delta = BillingDelta {
+                api_key_id: ctx.api_key.id.clone(),
+                requests: 1,
+                tokens_in: in_tok,
+                tokens_out: out_tok,
+                cache_read,
+                cache_write: cache_total,
+                cost_usd: cost.actual_cost,
+                now_ms,
+                force_sync_flush: force_sync,
+            };
+            let staged = b.auth_store.stage_billing_overlay(&delta);
+            billing_pending = Some((delta, staged));
+            let upstream_service_tier_opt = b
+                .upstream_service_tier
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            billed_snapshot = Some((
+                in_tok,
+                out_tok,
+                cache_read,
+                cache_total,
+                cost,
+                extra,
+                resolved_image_model,
+                upstream_service_tier_opt,
+            ));
+        }
+    }
+
+    if log_cfg.is_off() {
+        return billing_pending;
+    }
+
     let user_agent = ctx
         .headers
         .get(http::header::USER_AGENT)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let up_model_str = upstream_model.unwrap_or_default();
     let model_mismatch = compute_model_mismatch(requested_model, up_model_str);
     let upstream_model_opt = (!up_model_str.is_empty()).then(|| up_model_str.to_owned());
-    let row = UsageLogRow {
+    let mut row = UsageLogRow {
         id: uuid::Uuid::new_v4().to_string(),
         request_id: ctx.request_id.to_string(),
         created_at: crate::error::format_utc_rfc3339_ms(now_ms),
@@ -6410,6 +6643,55 @@ fn enqueue_client_cancelled_usage_log(
         user_agent,
         ..UsageLogRow::default()
     };
+    if let Some((
+        in_tok,
+        out_tok,
+        cache_read,
+        cache_total,
+        cost,
+        extra,
+        resolved_image_model,
+        upstream_service_tier_opt,
+    )) = billed_snapshot
+    {
+        row.input_tokens = in_tok as i64;
+        row.output_tokens = out_tok as i64;
+        row.cache_read_tokens = cache_read as i64;
+        row.cache_creation_tokens = Some(cache_total as i64);
+        row.cache_creation_5m_tokens = cost.cache_creation_5m_tokens as i64;
+        row.cache_creation_1h_tokens = cost.cache_creation_1h_tokens as i64;
+        row.web_search_requests = cost.web_search_requests as i32;
+        row.input_cost = cost.known.then_some(cost.input_cost);
+        row.output_cost = cost.known.then_some(cost.output_cost);
+        row.cache_read_cost = cost.known.then_some(cost.cache_read_cost);
+        row.cache_creation_cost = cost.known.then_some(cost.cache_creation_cost);
+        row.web_search_cost = cost.known.then_some(cost.web_search_cost);
+        row.image_model = resolved_image_model;
+        row.image_input_tokens = extra
+            .image
+            .as_ref()
+            .map(|img| img.input_tokens as i64)
+            .unwrap_or(0);
+        row.image_output_tokens = extra
+            .image
+            .as_ref()
+            .map(|img| img.output_tokens as i64)
+            .unwrap_or(0);
+        row.image_cost = cost.known.then_some(cost.image_cost).flatten();
+        row.image_usage = extra.image_usage_json;
+        row.advisor_cost = cost.known.then_some(cost.advisor_cost).flatten();
+        row.advisor_usage = extra.advisor_usage_json;
+        row.total_cost = cost.known.then_some(cost.total_cost);
+        row.actual_cost = cost.known.then_some(cost.actual_cost);
+        row.pricing_model = Some(cost.db_pricing_model().to_owned());
+        row.price_source = cost.known.then_some(cost.price_source).flatten();
+        row.price_version = cost.known.then_some(cost.price_version).flatten();
+        row.rate_multiplier = Some(cost.effective_rate_multiplier);
+        row.service_tier = cost.service_tier;
+        row.upstream_service_tier = upstream_service_tier_opt;
+        row.speed = Some(cost.speed);
+        row.long_context = Some(i32::from(cost.long_context));
+    }
     if let Some(obs) = observability {
         emit_sideband_observability(obs, &row, now_ms, None);
     }
@@ -6443,6 +6725,7 @@ fn enqueue_client_cancelled_usage_log(
         });
     }
     log_sink.enqueue_usage(row);
+    billing_pending
 }
 
 struct Gemini429StopLossLogCtx<'a> {
@@ -11777,6 +12060,10 @@ impl FailoverRunner {
                                         generation_ms: None,
                                         final_state: "verified",
                                         error_code: None,
+                                        upstream_service_tier: native
+                                            .service_tier
+                                            .as_deref()
+                                            .map(str::to_owned),
                                         log_cfg,
                                         outbound_capture: attempt_outbound_capture,
                                         response_capture,
@@ -12174,6 +12461,9 @@ impl FailoverRunner {
                                             generation_ms: None,
                                             final_state: "verified",
                                             error_code: None,
+                                            upstream_service_tier: up_service_tier
+                                                .as_deref()
+                                                .map(str::to_owned),
                                             log_cfg,
                                             outbound_capture: attempt_outbound_capture,
                                             response_capture,
@@ -12603,39 +12893,79 @@ impl FailoverRunner {
                                                         "client_disconnected".into(),
                                                     ));
                                                 }
-                                                enqueue_client_cancelled_usage_log(
-                                                    Some(self.engine().as_ref()),
-                                                    self.log_sink(),
-                                                    self.observability(),
-                                                    &ctx,
-                                                    &facts.requested_model,
-                                                    Some(upstream_model.as_str()),
-                                                    facts.stream,
-                                                    log_cfg,
-                                                    started_at,
-                                                    Some(logged_vm_id.as_str()),
-                                                    Some(slot_ctx.account_id.as_str()),
-                                                    Some(logged_usage_account_id.as_str()),
-                                                    Some(target_channel_via(target_channel)),
-                                                    attempt_idx as i32,
-                                                    None,
-                                                    None,
-                                                    None,
-                                                    session_id_for_log(
-                                                        facts.session_key.as_deref(),
-                                                    ),
-                                                    session_id_for_log(
-                                                        effective_pre_session_id.as_deref(),
-                                                    ),
-                                                    session_id_for_log(
-                                                        attempt_outbound_session_id.as_deref(),
-                                                    ),
-                                                    attempt_reasoning_effort.clone(),
-                                                    session_id_for_log(
-                                                        effective_device_id.as_deref(),
-                                                    ),
-                                                    attempt_has_tools,
-                                                );
+                                                telemetry.finish(&mut diagnostics);
+                                                let pre_req_tier =
+                                                    get_raw_body_json().and_then(|v| {
+                                                        v.get("service_tier")
+                                                            .and_then(Value::as_str)
+                                                            .map(str::to_owned)
+                                                    });
+                                                let pre_eff_tier = telemetry
+                                                    .observed_service_tier
+                                                    .clone()
+                                                    .or(pre_req_tier);
+                                                if let Some((delta, staged)) =
+                                                    enqueue_client_cancelled_usage_log(
+                                                        Some(self.engine().as_ref()),
+                                                        self.log_sink(),
+                                                        self.observability(),
+                                                        &ctx,
+                                                        &facts.requested_model,
+                                                        Some(upstream_model.as_str()),
+                                                        facts.stream,
+                                                        log_cfg,
+                                                        started_at,
+                                                        Some(logged_vm_id.as_str()),
+                                                        Some(slot_ctx.account_id.as_str()),
+                                                        Some(logged_usage_account_id.as_str()),
+                                                        Some(target_channel_via(target_channel)),
+                                                        attempt_idx as i32,
+                                                        None,
+                                                        None,
+                                                        None,
+                                                        session_id_for_log(
+                                                            facts.session_key.as_deref(),
+                                                        ),
+                                                        session_id_for_log(
+                                                            effective_pre_session_id.as_deref(),
+                                                        ),
+                                                        session_id_for_log(
+                                                            attempt_outbound_session_id.as_deref(),
+                                                        ),
+                                                        attempt_reasoning_effort.clone(),
+                                                        session_id_for_log(
+                                                            effective_device_id.as_deref(),
+                                                        ),
+                                                        attempt_has_tools,
+                                                        Some(CancelledUsageBilling {
+                                                            auth_store: self.auth_store(),
+                                                            price_catalog: self.price_catalog(),
+                                                            inbound_json: parsed_inbound.raw_json(),
+                                                            target_channel,
+                                                            observed_usage: Some(
+                                                                &telemetry.observed_usage,
+                                                            ),
+                                                            extra_billing: Some(
+                                                                &telemetry.observed_extra_billing,
+                                                            ),
+                                                            persona_hide: attempt_persona_hide
+                                                                .as_ref(),
+                                                            cache_ttl: effective_cache_ttl,
+                                                            fast_mode: effective_fast_mode,
+                                                            service_tier: pre_eff_tier.as_deref(),
+                                                            upstream_service_tier: telemetry
+                                                                .observed_service_tier
+                                                                .as_deref(),
+                                                        }),
+                                                    )
+                                                {
+                                                    let _ = self
+                                                        .auth_store()
+                                                        .record_billing_delta_with_stage(
+                                                            delta, staged,
+                                                        )
+                                                        .await;
+                                                }
                                                 return Err(GatewayError::Proto(proto_err));
                                             }
                                             let message = proto_err.to_string();
@@ -12721,31 +13051,65 @@ impl FailoverRunner {
                                         let _ = guard
                                             .release_aborted(Some("client_disconnected".into()));
                                     }
-                                    enqueue_client_cancelled_usage_log(
-                                        Some(self.engine().as_ref()),
-                                        self.log_sink(),
-                                        self.observability(),
-                                        &ctx,
-                                        &facts.requested_model,
-                                        Some(upstream_model.as_str()),
-                                        facts.stream,
-                                        log_cfg,
-                                        started_at,
-                                        Some(logged_vm_id.as_str()),
-                                        Some(slot_ctx.account_id.as_str()),
-                                        Some(logged_usage_account_id.as_str()),
-                                        Some(target_channel_via(target_channel)),
-                                        attempt_idx as i32,
-                                        None,
-                                        None,
-                                        None,
-                                        session_id_for_log(facts.session_key.as_deref()),
-                                        session_id_for_log(effective_pre_session_id.as_deref()),
-                                        session_id_for_log(attempt_outbound_session_id.as_deref()),
-                                        attempt_reasoning_effort.clone(),
-                                        session_id_for_log(effective_device_id.as_deref()),
-                                        attempt_has_tools,
-                                    );
+                                    telemetry.finish(&mut diagnostics);
+                                    let pre_req_tier = get_raw_body_json().and_then(|v| {
+                                        v.get("service_tier")
+                                            .and_then(Value::as_str)
+                                            .map(str::to_owned)
+                                    });
+                                    let pre_eff_tier =
+                                        telemetry.observed_service_tier.clone().or(pre_req_tier);
+                                    if let Some((delta, staged)) =
+                                        enqueue_client_cancelled_usage_log(
+                                            Some(self.engine().as_ref()),
+                                            self.log_sink(),
+                                            self.observability(),
+                                            &ctx,
+                                            &facts.requested_model,
+                                            Some(upstream_model.as_str()),
+                                            facts.stream,
+                                            log_cfg,
+                                            started_at,
+                                            Some(logged_vm_id.as_str()),
+                                            Some(slot_ctx.account_id.as_str()),
+                                            Some(logged_usage_account_id.as_str()),
+                                            Some(target_channel_via(target_channel)),
+                                            attempt_idx as i32,
+                                            None,
+                                            None,
+                                            None,
+                                            session_id_for_log(facts.session_key.as_deref()),
+                                            session_id_for_log(effective_pre_session_id.as_deref()),
+                                            session_id_for_log(
+                                                attempt_outbound_session_id.as_deref(),
+                                            ),
+                                            attempt_reasoning_effort.clone(),
+                                            session_id_for_log(effective_device_id.as_deref()),
+                                            attempt_has_tools,
+                                            Some(CancelledUsageBilling {
+                                                auth_store: self.auth_store(),
+                                                price_catalog: self.price_catalog(),
+                                                inbound_json: parsed_inbound.raw_json(),
+                                                target_channel,
+                                                observed_usage: Some(&telemetry.observed_usage),
+                                                extra_billing: Some(
+                                                    &telemetry.observed_extra_billing,
+                                                ),
+                                                persona_hide: attempt_persona_hide.as_ref(),
+                                                cache_ttl: effective_cache_ttl,
+                                                fast_mode: effective_fast_mode,
+                                                service_tier: pre_eff_tier.as_deref(),
+                                                upstream_service_tier: telemetry
+                                                    .observed_service_tier
+                                                    .as_deref(),
+                                            }),
+                                        )
+                                    {
+                                        let _ = self
+                                            .auth_store()
+                                            .record_billing_delta_with_stage(delta, staged)
+                                            .await;
+                                    }
                                     return Err(GatewayError::Proto(
                                         gateway_proto::ProtoError::DownstreamClosed,
                                     ));
@@ -13038,7 +13402,10 @@ impl FailoverRunner {
                         tokio::spawn(async move {
                             let _stream_inflight = stream_inflight;
                             let mut inflight_guard = inflight_guard;
-                            let emit_raw_cancelled = |stream_diagnostics: &AttemptDiagnostics| {
+                            let emit_raw_cancelled = |stream_diagnostics: &AttemptDiagnostics,
+                                                      billing: Option<
+                                CancelledUsageBilling<'_>,
+                            >| {
                                 enqueue_client_cancelled_usage_log(
                                     Some(log_engine.as_ref()),
                                     &log_sink,
@@ -13069,8 +13436,10 @@ impl FailoverRunner {
                                     reasoning_effort_clone.clone(),
                                     session_id_for_log(device_id_clone.as_deref()),
                                     attempt_has_tools,
-                                );
+                                    billing,
+                                )
                             };
+                            let mut raw_finish_error_message: Option<String> = None;
                             let (outcome, truncated_resp_cap) = if let Some(done_outcome) =
                                 pre_commit_verified_outcome
                             {
@@ -13119,10 +13488,42 @@ impl FailoverRunner {
                                         match chunk {
                                             Err(()) => {
                                                 drop(up_stream);
+                                                telemetry.finish(&mut stream_diagnostics);
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
-                                                emit_raw_cancelled(&stream_diagnostics);
+                                                let cancel_eff_tier = telemetry
+                                                    .observed_service_tier
+                                                    .as_deref()
+                                                    .or(req_service_tier_clone.as_deref());
+                                                if let Some((delta, staged)) = emit_raw_cancelled(
+                                                    &stream_diagnostics,
+                                                    Some(CancelledUsageBilling {
+                                                        auth_store: &auth_store,
+                                                        price_catalog: &price_catalog,
+                                                        inbound_json: inbound_clone.raw_json(),
+                                                        target_channel,
+                                                        observed_usage: Some(
+                                                            &telemetry.observed_usage,
+                                                        ),
+                                                        extra_billing: Some(
+                                                            &telemetry.observed_extra_billing,
+                                                        ),
+                                                        persona_hide: raw_persona_hide.as_ref(),
+                                                        cache_ttl: effective_cache_ttl,
+                                                        fast_mode: effective_fast_mode,
+                                                        service_tier: cancel_eff_tier,
+                                                        upstream_service_tier: telemetry
+                                                            .observed_service_tier
+                                                            .as_deref(),
+                                                    }),
+                                                ) {
+                                                    let _ = auth_store
+                                                        .record_billing_delta_with_stage(
+                                                            delta, staged,
+                                                        )
+                                                        .await;
+                                                }
                                                 return;
                                             }
                                             Ok(Some(Ok(chunk))) => {
@@ -13144,13 +13545,48 @@ impl FailoverRunner {
                                 }
 
                                 if truncated {
+                                    telemetry.finish(&mut stream_diagnostics);
+                                    (None, processor.take_captured_response())
+                                } else if let Some(error) = protocol_error {
+                                    telemetry.finish(&mut stream_diagnostics);
+                                    if matches!(error, gateway_proto::ProtoError::DownstreamClosed)
+                                    {
+                                        let _ = lease_guard
+                                            .release_aborted(Some("client_disconnected".into()));
+                                        let cancel_eff_tier = telemetry
+                                            .observed_service_tier
+                                            .as_deref()
+                                            .or(req_service_tier_clone.as_deref());
+                                        if let Some((delta, staged)) = emit_raw_cancelled(
+                                            &stream_diagnostics,
+                                            Some(CancelledUsageBilling {
+                                                auth_store: &auth_store,
+                                                price_catalog: &price_catalog,
+                                                inbound_json: inbound_clone.raw_json(),
+                                                target_channel,
+                                                observed_usage: Some(&telemetry.observed_usage),
+                                                extra_billing: Some(
+                                                    &telemetry.observed_extra_billing,
+                                                ),
+                                                persona_hide: raw_persona_hide.as_ref(),
+                                                cache_ttl: effective_cache_ttl,
+                                                fast_mode: effective_fast_mode,
+                                                service_tier: cancel_eff_tier,
+                                                upstream_service_tier: telemetry
+                                                    .observed_service_tier
+                                                    .as_deref(),
+                                            }),
+                                        ) {
+                                            let _ = auth_store
+                                                .record_billing_delta_with_stage(delta, staged)
+                                                .await;
+                                        }
+                                        return;
+                                    }
+                                    raw_finish_error_message = Some(error.to_string());
                                     (None, processor.take_captured_response())
                                 } else {
-                                    let finish_result = match protocol_error {
-                                        Some(error) => Err(error),
-                                        None => processor.finish().await,
-                                    };
-                                    match finish_result {
+                                    match processor.finish().await {
                                         Ok(outcome)
                                             if delivery_mode == SseMode::Verified
                                                 && (!outcome.terminal_verified
@@ -13165,7 +13601,10 @@ impl FailoverRunner {
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
-                                                emit_raw_cancelled(&stream_diagnostics);
+                                                let _ = emit_raw_cancelled(
+                                                    &stream_diagnostics,
+                                                    None,
+                                                );
                                                 return;
                                             }
                                             let exit_id = lease_guard.exit_id().map(str::to_owned);
@@ -13189,56 +13628,94 @@ impl FailoverRunner {
                                         }
                                         Ok(outcome) => (Some(outcome), None),
                                         Err(gateway_proto::ProtoError::DownstreamClosed) => {
+                                            telemetry.finish(&mut stream_diagnostics);
                                             let _ = lease_guard.release_aborted(Some(
                                                 "client_disconnected".into(),
                                             ));
-                                            emit_raw_cancelled(&stream_diagnostics);
+                                            let cancel_eff_tier = telemetry
+                                                .observed_service_tier
+                                                .as_deref()
+                                                .or(req_service_tier_clone.as_deref());
+                                            if let Some((delta, staged)) = emit_raw_cancelled(
+                                                &stream_diagnostics,
+                                                Some(CancelledUsageBilling {
+                                                    auth_store: &auth_store,
+                                                    price_catalog: &price_catalog,
+                                                    inbound_json: inbound_clone.raw_json(),
+                                                    target_channel,
+                                                    observed_usage: Some(&telemetry.observed_usage),
+                                                    extra_billing: Some(
+                                                        &telemetry.observed_extra_billing,
+                                                    ),
+                                                    persona_hide: raw_persona_hide.as_ref(),
+                                                    cache_ttl: effective_cache_ttl,
+                                                    fast_mode: effective_fast_mode,
+                                                    service_tier: cancel_eff_tier,
+                                                    upstream_service_tier: telemetry
+                                                        .observed_service_tier
+                                                        .as_deref(),
+                                                }),
+                                            ) {
+                                                let _ = auth_store
+                                                    .record_billing_delta_with_stage(delta, staged)
+                                                    .await;
+                                            }
                                             return;
                                         }
                                         Err(error) => {
-                                            let exit_id = lease_guard.exit_id().map(str::to_owned);
-                                            let _ = lease_guard.release_failure(
-                                                ReleaseOutcome::Error,
-                                                FailureReport {
-                                                    http_status: 502,
-                                                    error_class: ErrorClass::Server5xx,
-                                                    error_message: Some(error.to_string()),
-                                                    quota_headers: quota_hdrs,
-                                                    exit_id,
-                                                    ..FailureReport::default()
-                                                },
-                                                None,
-                                            );
-                                            return;
+                                            telemetry.finish(&mut stream_diagnostics);
+                                            raw_finish_error_message = Some(error.to_string());
+                                            (None, None)
                                         }
                                     }
                                 }
                             };
                             let truncated = outcome.is_none();
 
-                            let mut usage = FlatUsage::default();
-                            let mut saw_refusal = false;
-                            let mut raw_stop_details_category: Option<CompactString> = None;
-                            let mut stream_err_class = None;
-                            let mut observed_service_tier: Option<String> = None;
-                            if let Some(ref out) = outcome {
-                                usage.input_tokens = Some(out.usage.input_tokens);
-                                usage.output_tokens = Some(out.usage.output_tokens);
-                                usage.cache_read_input_tokens =
-                                    Some(out.usage.cache_read_input_tokens);
-                                usage.cache_creation_input_tokens =
-                                    Some(out.usage.cache_creation_input_tokens);
-                                usage.cache_creation_5m_tokens = out.cache_creation_5m_tokens;
-                                usage.cache_creation_1h_tokens = out.cache_creation_1h_tokens;
-                                observed_service_tier =
-                                    out.service_tier.as_deref().map(str::to_owned);
-                                saw_refusal = out
-                                    .stop_reason
-                                    .as_deref()
-                                    .is_some_and(|s| s.eq_ignore_ascii_case("refusal"));
-                                raw_stop_details_category = out.stop_details_category.clone();
-                                stream_err_class = out.error_class;
-                            }
+                            let (
+                                mut usage,
+                                saw_refusal,
+                                raw_stop_details_category,
+                                stream_err_class,
+                                observed_service_tier,
+                            ) = if let Some(ref out) = outcome {
+                                (
+                                    FlatUsage {
+                                        input_tokens: Some(out.usage.input_tokens),
+                                        output_tokens: Some(out.usage.output_tokens),
+                                        cache_read_input_tokens: Some(
+                                            out.usage.cache_read_input_tokens,
+                                        ),
+                                        cache_creation_input_tokens: Some(
+                                            out.usage.cache_creation_input_tokens,
+                                        ),
+                                        cache_creation_5m_tokens: out.cache_creation_5m_tokens,
+                                        cache_creation_1h_tokens: out.cache_creation_1h_tokens,
+                                        ..FlatUsage::default()
+                                    },
+                                    out.stop_reason
+                                        .as_deref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case("refusal")),
+                                    out.stop_details_category.clone(),
+                                    out.error_class,
+                                    out.service_tier.as_deref().map(str::to_owned),
+                                )
+                            } else {
+                                (
+                                    telemetry.observed_usage,
+                                    telemetry
+                                        .observed_stop_reason
+                                        .as_deref()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case("refusal")),
+                                    telemetry
+                                        .observed_extra_billing
+                                        .stop_details_category
+                                        .as_deref()
+                                        .map(CompactString::from),
+                                    None,
+                                    telemetry.observed_service_tier.clone(),
+                                )
+                            };
                             if !truncated
                                 && stream_err_class.is_none()
                                 && let Some(read) = pending_read
@@ -13309,6 +13786,7 @@ impl FailoverRunner {
                                         http_status: 502,
                                         error_class: stream_err_class
                                             .unwrap_or(ErrorClass::Server5xx),
+                                        error_message: raw_finish_error_message,
                                         quota_headers: quota_hdrs,
                                         exit_id,
                                         ..FailureReport::default()
@@ -13336,27 +13814,42 @@ impl FailoverRunner {
                                 );
                             }
 
-                            let mut extra_billing = ExtraBillingUsage::default();
-                            if let Some(ref out) = outcome {
+                            let extra_billing = if let Some(ref out) = outcome {
+                                let mut eb = ExtraBillingUsage {
+                                    image: telemetry.observed_extra_billing.image.clone(),
+                                    image_usage_json: telemetry
+                                        .observed_extra_billing
+                                        .image_usage_json
+                                        .clone(),
+                                    stop_details_category: telemetry
+                                        .observed_extra_billing
+                                        .stop_details_category
+                                        .clone(),
+                                    ..ExtraBillingUsage::default()
+                                };
                                 if out.web_search_requests > 0 {
-                                    extra_billing.web_search_requests = out.web_search_requests;
+                                    eb.web_search_requests = out.web_search_requests;
                                 }
                                 if let Some(ref iters) = out.usage_iterations {
                                     let synth_usage = json!({ "iterations": iters });
                                     let adv = advisor_usage_from_iterations_json(&synth_usage);
                                     if !adv.is_empty() {
-                                        extra_billing.advisor_usage_json =
-                                            serde_json::to_string(&adv).ok();
-                                        extra_billing.advisor_usage = adv;
+                                        eb.advisor_usage_json = serde_json::to_string(&adv).ok();
+                                        eb.advisor_usage = adv;
                                     }
                                 }
-                            }
+                                eb
+                            } else {
+                                telemetry.observed_extra_billing.clone()
+                            };
+                            let raw_upstream_service_tier = observed_service_tier.clone();
                             let eff_service_tier = observed_service_tier.or(req_service_tier_clone);
                             let total_ms = started_at.elapsed().as_millis() as i64;
                             let stop_reason = outcome
                                 .as_ref()
                                 .and_then(|o| o.stop_reason.as_deref())
-                                .map(str::to_owned);
+                                .map(str::to_owned)
+                                .or(telemetry.observed_stop_reason);
                             let final_state = if truncated || stream_err_class.is_some() {
                                 "incomplete"
                             } else {
@@ -13426,6 +13919,7 @@ impl FailoverRunner {
                                     generation_ms: Some(total_ms.saturating_sub(raw_first_byte_ms)),
                                     final_state,
                                     error_code,
+                                    upstream_service_tier: raw_upstream_service_tier,
                                     log_cfg,
                                     outbound_capture: raw_outbound_capture,
                                     response_capture,
@@ -13792,16 +14286,13 @@ impl FailoverRunner {
                     let attempt_started_ms_val = hop_started_ms;
                     let queue_wait_ms_val = attempt_queue_wait_ms;
                     let scheduling_ms_val = attempt_scheduling_ms;
-                    let initial_service_tier = decoder
-                        .upstream_service_tier()
-                        .map(|s| s.to_string())
-                        .or_else(|| {
-                            get_raw_body_json().and_then(|v| {
-                                v.get("service_tier")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned)
-                            })
-                        });
+                    let initial_upstream_service_tier =
+                        decoder.upstream_service_tier().map(|s| s.to_string());
+                    let req_service_tier_conv = get_raw_body_json().and_then(|v| {
+                        v.get("service_tier")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
                     let selected_node_key = node.node_key.clone();
                     let resp_headers_for_debug = resp_headers.clone();
                     let stream_outbound_capture = attempt_outbound_capture;
@@ -13837,7 +14328,13 @@ impl FailoverRunner {
                         let mut up_stream = Some(up_stream);
                         let mut inflight_guard = inflight_guard;
                         let emit_conv_cancelled =
-                            |stream_diagnostics: &AttemptDiagnostics, ft_ms: Option<i64>| {
+                            |stream_diagnostics: &AttemptDiagnostics,
+                             ft_ms: Option<i64>,
+                             observed_usage: &FlatUsage,
+                             observed_extra: &ExtraBillingUsage,
+                             persona_hide: Option<&PersonaHideConfig>,
+                             eff_tier: Option<&str>,
+                             up_tier: Option<&str>| {
                                 enqueue_client_cancelled_usage_log(
                                     Some(log_engine.as_ref()),
                                     &log_sink,
@@ -13868,7 +14365,20 @@ impl FailoverRunner {
                                     reasoning_effort_clone.clone(),
                                     session_id_for_log(device_id_clone.as_deref()),
                                     attempt_has_tools,
-                                );
+                                    Some(CancelledUsageBilling {
+                                        auth_store: &auth_store,
+                                        price_catalog: &price_catalog,
+                                        inbound_json: inbound_clone.raw_json(),
+                                        target_channel,
+                                        observed_usage: Some(observed_usage),
+                                        extra_billing: Some(observed_extra),
+                                        persona_hide,
+                                        cache_ttl: effective_cache_ttl,
+                                        fast_mode: effective_fast_mode,
+                                        service_tier: eff_tier,
+                                        upstream_service_tier: up_tier,
+                                    }),
+                                )
                             };
                         let mut debug_resp_tap = log_cfg.is_debug().then(|| {
                             DebugResponseCapture::new(
@@ -13962,7 +14472,26 @@ impl FailoverRunner {
                                 }
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
-                                emit_conv_cancelled(&stream_diagnostics, first_token_ms);
+                                let cancel_up_tier = decoder
+                                    .upstream_service_tier()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| initial_upstream_service_tier.clone());
+                                let cancel_eff_tier = cancel_up_tier
+                                    .as_deref()
+                                    .or(req_service_tier_conv.as_deref());
+                                if let Some((delta, staged)) = emit_conv_cancelled(
+                                    &stream_diagnostics,
+                                    first_token_ms,
+                                    &mask_state.raw_usage,
+                                    &extra_billing,
+                                    mask_state.hide_cfg.as_ref(),
+                                    cancel_eff_tier,
+                                    cancel_up_tier.as_deref(),
+                                ) {
+                                    let _ = auth_store
+                                        .record_billing_delta_with_stage(delta, staged)
+                                        .await;
+                                }
                                 return;
                             }
                         }
@@ -14015,7 +14544,26 @@ impl FailoverRunner {
                                     }
                                     let _ = lease_guard
                                         .release_aborted(Some("client_disconnected".into()));
-                                    emit_conv_cancelled(&stream_diagnostics, first_token_ms);
+                                    let cancel_up_tier = decoder
+                                        .upstream_service_tier()
+                                        .map(|s| s.to_string())
+                                        .or_else(|| initial_upstream_service_tier.clone());
+                                    let cancel_eff_tier = cancel_up_tier
+                                        .as_deref()
+                                        .or(req_service_tier_conv.as_deref());
+                                    if let Some((delta, staged)) = emit_conv_cancelled(
+                                        &stream_diagnostics,
+                                        first_token_ms,
+                                        &mask_state.raw_usage,
+                                        &extra_billing,
+                                        mask_state.hide_cfg.as_ref(),
+                                        cancel_eff_tier,
+                                        cancel_up_tier.as_deref(),
+                                    ) {
+                                        let _ = auth_store
+                                            .record_billing_delta_with_stage(delta, staged)
+                                            .await;
+                                    }
                                     return;
                                 };
                                 match chunk_opt {
@@ -14116,10 +14664,37 @@ impl FailoverRunner {
                                                 let _ = lease_guard.release_aborted(Some(
                                                     "client_disconnected".into(),
                                                 ));
-                                                emit_conv_cancelled(
+                                                let mut cancel_usage = mask_state.raw_usage;
+                                                if limiter_triggered
+                                                    && usage.output_tokens.is_some()
+                                                {
+                                                    cancel_usage.output_tokens =
+                                                        usage.output_tokens;
+                                                }
+                                                let cancel_up_tier = decoder
+                                                    .upstream_service_tier()
+                                                    .map(|s| s.to_string())
+                                                    .or_else(|| {
+                                                        initial_upstream_service_tier.clone()
+                                                    });
+                                                let cancel_eff_tier = cancel_up_tier
+                                                    .as_deref()
+                                                    .or(req_service_tier_conv.as_deref());
+                                                if let Some((delta, staged)) = emit_conv_cancelled(
                                                     &stream_diagnostics,
                                                     first_token_ms,
-                                                );
+                                                    &cancel_usage,
+                                                    &extra_billing,
+                                                    mask_state.hide_cfg.as_ref(),
+                                                    cancel_eff_tier,
+                                                    cancel_up_tier.as_deref(),
+                                                ) {
+                                                    let _ = auth_store
+                                                        .record_billing_delta_with_stage(
+                                                            delta, staged,
+                                                        )
+                                                        .await;
+                                                }
                                                 return;
                                             }
                                             keepalive.reset();
@@ -14162,7 +14737,30 @@ impl FailoverRunner {
                             {
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
-                                emit_conv_cancelled(&stream_diagnostics, first_token_ms);
+                                let mut cancel_usage = mask_state.raw_usage;
+                                if usage.output_tokens.is_some() {
+                                    cancel_usage.output_tokens = usage.output_tokens;
+                                }
+                                let cancel_up_tier = decoder
+                                    .upstream_service_tier()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| initial_upstream_service_tier.clone());
+                                let cancel_eff_tier = cancel_up_tier
+                                    .as_deref()
+                                    .or(req_service_tier_conv.as_deref());
+                                if let Some((delta, staged)) = emit_conv_cancelled(
+                                    &stream_diagnostics,
+                                    first_token_ms,
+                                    &cancel_usage,
+                                    &extra_billing,
+                                    mask_state.hide_cfg.as_ref(),
+                                    cancel_eff_tier,
+                                    cancel_up_tier.as_deref(),
+                                ) {
+                                    let _ = auth_store
+                                        .record_billing_delta_with_stage(delta, staged)
+                                        .await;
+                                }
                                 return;
                             }
                         } else if !truncated {
@@ -14222,7 +14820,26 @@ impl FailoverRunner {
                             {
                                 let _ =
                                     lease_guard.release_aborted(Some("client_disconnected".into()));
-                                emit_conv_cancelled(&stream_diagnostics, first_token_ms);
+                                let cancel_up_tier = decoder
+                                    .upstream_service_tier()
+                                    .map(|s| s.to_string())
+                                    .or_else(|| initial_upstream_service_tier.clone());
+                                let cancel_eff_tier = cancel_up_tier
+                                    .as_deref()
+                                    .or(req_service_tier_conv.as_deref());
+                                if let Some((delta, staged)) = emit_conv_cancelled(
+                                    &stream_diagnostics,
+                                    first_token_ms,
+                                    &mask_state.raw_usage,
+                                    &extra_billing,
+                                    mask_state.hide_cfg.as_ref(),
+                                    cancel_eff_tier,
+                                    cancel_up_tier.as_deref(),
+                                ) {
+                                    let _ = auth_store
+                                        .record_billing_delta_with_stage(delta, staged)
+                                        .await;
+                                }
                                 return;
                             }
                         }
@@ -14348,10 +14965,13 @@ impl FailoverRunner {
                             let _ = lease_guard.release_ok(release_ttft_ms(), None, quota_hdrs);
                         }
 
-                        let final_service_tier = decoder
+                        let final_upstream_service_tier = decoder
                             .upstream_service_tier()
                             .map(|s| s.to_string())
-                            .or(initial_service_tier);
+                            .or(initial_upstream_service_tier);
+                        let final_service_tier = final_upstream_service_tier
+                            .clone()
+                            .or(req_service_tier_conv);
                         let total_ms = started_at.elapsed().as_millis() as i64;
                         let (final_state, error_code) = committed_stream_log_outcome(
                             truncated || saw_error_event,
@@ -14455,6 +15075,7 @@ impl FailoverRunner {
                                         ),
                                         final_state,
                                         error_code,
+                                        upstream_service_tier: final_upstream_service_tier,
                                         log_cfg,
                                         outbound_capture: stream_outbound_capture,
                                         response_capture: debug_resp_tap,
@@ -16923,6 +17544,10 @@ struct ExtraBillingUsage {
 }
 
 impl ExtraBillingUsage {
+    fn has_billable(&self) -> bool {
+        self.web_search_requests > 0 || !self.advisor_usage.is_empty() || self.image.is_some()
+    }
+
     fn maybe_merge_raw_str(&mut self, data: &str) {
         if !data.contains("web_search_requests")
             && !data.contains("iterations")
@@ -16975,11 +17600,43 @@ impl ExtraBillingUsage {
                 self.advisor_usage = adv;
             }
         }
-        if let Some(ig) = val.get("tool_usage").and_then(|t| t.get("image_gen")) {
+        let ig = val
+            .get("tool_usage")
+            .and_then(|t| t.get("image_gen"))
+            .or_else(|| {
+                val.get("response")
+                    .and_then(|r| r.get("tool_usage"))
+                    .and_then(|t| t.get("image_gen"))
+            });
+        if let Some(ig) = ig {
+            let ig_model = ig
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             self.image_usage_json = serde_json::to_string(ig).ok();
-            self.image = Some(ImageUsageInput::from_usage_json(ig, None, false));
+            self.image = Some(ImageUsageInput::from_usage_json(ig, ig_model, false));
         }
     }
+}
+
+fn extract_image_tool_model_from_inbound(inbound_json: Option<&Value>) -> Option<String> {
+    let tools = inbound_json?.get("tools")?.as_array()?;
+    for tool in tools {
+        let ty = tool.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "image_generation" || ty == "image_gen" {
+            if let Some(model) = tool
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(model.to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Returns `true` when an SSE frame carries substantive provider generation progress
@@ -17512,6 +18169,7 @@ struct UnifiedUsageLogMeta {
     generation_ms: Option<i64>,
     final_state: &'static str,
     error_code: Option<String>,
+    upstream_service_tier: Option<String>,
     log_cfg: ResolvedRequestLog,
     outbound_capture: Option<DebugOutboundCapture>,
     response_capture: Option<DebugResponseCapture>,
@@ -17657,6 +18315,18 @@ async fn record_usage_and_billing_impl(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let via_str = target_channel_via(target_channel);
+    let resolved_image_model = extra_billing.image.as_ref().and_then(|img| {
+        img.model
+            .clone()
+            .or_else(|| extract_image_tool_model_from_inbound(inbound_json))
+    });
+    let pricing_image = extra_billing.image.as_ref().map(|img| {
+        let mut cloned = img.clone();
+        if cloned.model.is_none() {
+            cloned.model = resolved_image_model.clone();
+        }
+        cloned
+    });
     let pricing_in = UnifiedPricingInput {
         input_tokens: in_tok,
         output_tokens: out_tok,
@@ -17669,7 +18339,7 @@ async fn record_usage_and_billing_impl(
         speed: fast_mode.then(|| "fast".to_owned()),
         service_tier: service_tier.map(str::to_owned),
         advisor_usage: extra_billing.advisor_usage.clone(),
-        image: extra_billing.image.clone(),
+        image: pricing_image,
         channel: PricingChannelContext {
             via: Some(via_str.to_owned()),
             auth_method: target_channel_auth_method(target_channel).map(str::to_owned),
@@ -17839,6 +18509,17 @@ async fn record_usage_and_billing_impl(
                 cache_read_cost: cost.known.then_some(cost.cache_read_cost),
                 cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
                 web_search_cost: cost.known.then_some(cost.web_search_cost),
+                image_model: resolved_image_model,
+                image_input_tokens: extra_billing
+                    .image
+                    .as_ref()
+                    .map(|img| img.input_tokens as i64)
+                    .unwrap_or(0),
+                image_output_tokens: extra_billing
+                    .image
+                    .as_ref()
+                    .map(|img| img.output_tokens as i64)
+                    .unwrap_or(0),
                 image_cost: cost.known.then_some(cost.image_cost).flatten(),
                 image_usage: extra_billing.image_usage_json.clone(),
                 advisor_cost: cost.known.then_some(cost.advisor_cost).flatten(),
@@ -17850,6 +18531,12 @@ async fn record_usage_and_billing_impl(
                 price_version: cost.known.then_some(cost.price_version).flatten(),
                 rate_multiplier: Some(cost.effective_rate_multiplier),
                 service_tier: cost.service_tier.clone(),
+                upstream_service_tier: meta
+                    .upstream_service_tier
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
                 speed: Some(cost.speed.clone()),
                 long_context: Some(i32::from(cost.long_context)),
                 session_id: session_id_for_log(meta.client_session_id.as_deref()),
@@ -34092,5 +34779,400 @@ mod tests {
         let err = resolve_codex_inbound_model_mapping("bad-alias", &invalid).unwrap_err();
         assert_eq!(err.status, 400);
         assert_eq!(err.code.as_str(), "codex_model_mapping_invalid");
+    }
+
+    struct CaptureBillingAuthStore {
+        deltas: std::sync::Mutex<Vec<BillingDelta>>,
+    }
+
+    impl CaptureBillingAuthStore {
+        fn new() -> Self {
+            Self {
+                deltas: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_deltas(&self) -> Vec<BillingDelta> {
+            std::mem::take(&mut *self.deltas.lock().unwrap())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl gateway_store::AuthStore for CaptureBillingAuthStore {
+        async fn authenticate_api_key(
+            &self,
+            _raw_key: &str,
+        ) -> Result<Option<gateway_store::ApiKeyAuthRecord>, gateway_store::StoreError> {
+            Ok(None)
+        }
+
+        async fn acquire_concurrency(
+            &self,
+            _key_id: &str,
+            _max: u32,
+        ) -> Result<gateway_store::ConcurrencyPermit, gateway_store::StoreError> {
+            Ok(gateway_store::ConcurrencyPermit::new("test", "slot", None))
+        }
+
+        async fn record_billing_delta(
+            &self,
+            delta: BillingDelta,
+        ) -> Result<(), gateway_store::StoreError> {
+            self.deltas.lock().unwrap().push(delta);
+            Ok(())
+        }
+    }
+
+    struct CaptureObservabilitySink {
+        deltas: std::sync::Mutex<Vec<gateway_store::CredentialLifecycleDelta>>,
+    }
+
+    impl CaptureObservabilitySink {
+        fn new() -> Self {
+            Self {
+                deltas: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn take_deltas(&self) -> Vec<gateway_store::CredentialLifecycleDelta> {
+            std::mem::take(&mut *self.deltas.lock().unwrap())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SidebandObservabilitySink for CaptureObservabilitySink {
+        fn record_lifecycle_delta(&self, delta: gateway_store::CredentialLifecycleDelta) {
+            self.deltas.lock().unwrap().push(delta);
+        }
+
+        fn record_evidence_capture(&self, _input: gateway_store::EvidenceCaptureInput) {}
+
+        async fn flush(&self) -> Result<usize, gateway_store::StoreError> {
+            Ok(0)
+        }
+    }
+
+    #[tokio::test]
+    async fn client_cancelled_499_retains_observed_usage_applies_persona_hide_and_bills() {
+        let log_sink = Arc::new(CaptureLogSink::new());
+        let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
+        let auth_store = Arc::new(CaptureBillingAuthStore::new());
+        let auth_store_dyn: Arc<dyn gateway_store::AuthStore> = auth_store.clone();
+        let obs = Arc::new(CaptureObservabilitySink::new());
+        let obs_dyn: Arc<dyn SidebandObservabilitySink> = obs.clone();
+        let price_catalog = Arc::new(crate::pricing::PriceCatalog::new());
+
+        let ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("req-499-observed"),
+            api_key: gateway_store::ApiKeyAuthRecord {
+                id: CompactString::const_new("key-499-1"),
+                owner_id: Some(CompactString::const_new("user-499")),
+                rate_multiplier: 1.5,
+                ..Default::default()
+            },
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from_static(b"{}"),
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+
+        // 1. Disconnected AFTER observing real non-zero usage + persona hide deduction.
+        let observed = FlatUsage {
+            input_tokens: Some(1_050),
+            output_tokens: Some(200),
+            cache_read_input_tokens: Some(500),
+            cache_creation_input_tokens: Some(300),
+            cache_creation_5m_tokens: Some(100),
+            cache_creation_1h_tokens: Some(200),
+            ..Default::default()
+        };
+        let hide_cfg = PersonaHideConfig {
+            input_hide: 50,
+            cache_hide: 100,
+            min_input_tokens: 1,
+            cache_ttl: "1h".to_owned(),
+            ..Default::default()
+        };
+        let pending = enqueue_client_cancelled_usage_log(
+            None,
+            &log_sink_dyn,
+            Some(&obs_dyn),
+            &ctx,
+            "claude-sonnet-4-6",
+            Some("claude-sonnet-4-6"),
+            true,
+            ResolvedRequestLog::default(),
+            Instant::now(),
+            Some("vm-cancel-1"),
+            Some("acct-cancel-1"),
+            Some("claude:acct-cancel-1"),
+            Some("crag-uds"),
+            1,
+            None,
+            Some(120),
+            Some(250),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(CancelledUsageBilling {
+                auth_store: &auth_store_dyn,
+                price_catalog: &price_catalog,
+                inbound_json: None,
+                target_channel: TargetChannel::CcNativeCrag,
+                observed_usage: Some(&observed),
+                extra_billing: None,
+                persona_hide: Some(&hide_cfg),
+                cache_ttl: Some(ProtoCacheTtl::OneHour),
+                fast_mode: false,
+                service_tier: Some("standard"),
+                upstream_service_tier: Some("standard"),
+            }),
+        );
+        let (delta, staged) = pending.expect("499 with observed usage must emit billing delta");
+        auth_store_dyn
+            .record_billing_delta_with_stage(delta, staged)
+            .await
+            .unwrap();
+
+        let rows = log_sink.take_usage_rows();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.status, Some(499));
+        assert_eq!(row.final_state.as_deref(), Some("cancelled"));
+        assert_eq!(row.error_code.as_deref(), Some("client_cancelled"));
+        // Persona hide deducted 50 input and 100 cache_read.
+        assert_eq!(row.input_tokens, 1_000);
+        assert_eq!(row.output_tokens, 200);
+        assert_eq!(row.cache_read_tokens, 400);
+        assert_eq!(row.cache_creation_tokens, Some(300));
+        assert_eq!(row.cache_creation_5m_tokens, 100);
+        assert_eq!(row.cache_creation_1h_tokens, 200);
+        assert!(row.total_cost.unwrap_or(0.0) > 0.0);
+        assert!(row.actual_cost.unwrap_or(0.0) > row.total_cost.unwrap_or(0.0));
+        assert_eq!(row.upstream_service_tier.as_deref(), Some("standard"));
+
+        let billed = auth_store.take_deltas();
+        assert_eq!(billed.len(), 1);
+        assert_eq!(billed[0].tokens_in, 1_000);
+        assert_eq!(billed[0].tokens_out, 200);
+        assert_eq!(billed[0].cache_read, 400);
+        assert_eq!(billed[0].cache_write, 300);
+        assert!((billed[0].cost_usd - row.actual_cost.unwrap()).abs() < 1e-12);
+
+        let lc_deltas = obs.take_deltas();
+        assert_eq!(lc_deltas.len(), 1);
+        assert_eq!(lc_deltas[0].slot_id, "vm-cancel-1");
+        assert_eq!(lc_deltas[0].http_status, 499);
+        assert!(!lc_deltas[0].is_success);
+        assert_eq!(lc_deltas[0].input_tokens, 1_000);
+        assert!((lc_deltas[0].total_cost - row.total_cost.unwrap()).abs() < 1e-12);
+
+        // 2. Disconnected BEFORE any upstream usage was observed -> 0/NULL, no billing delta.
+        let empty_usage = FlatUsage::default();
+        let pending_empty = enqueue_client_cancelled_usage_log(
+            None,
+            &log_sink_dyn,
+            Some(&obs_dyn),
+            &ctx,
+            "claude-sonnet-4-6",
+            Some("claude-sonnet-4-6"),
+            true,
+            ResolvedRequestLog::default(),
+            Instant::now(),
+            Some("vm-cancel-1"),
+            Some("acct-cancel-1"),
+            Some("claude:acct-cancel-1"),
+            Some("crag-uds"),
+            1,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+            Some(CancelledUsageBilling {
+                auth_store: &auth_store_dyn,
+                price_catalog: &price_catalog,
+                inbound_json: None,
+                target_channel: TargetChannel::CcNativeCrag,
+                observed_usage: Some(&empty_usage),
+                extra_billing: None,
+                persona_hide: Some(&hide_cfg),
+                cache_ttl: None,
+                fast_mode: false,
+                service_tier: None,
+                upstream_service_tier: None,
+            }),
+        );
+        assert!(
+            pending_empty.is_none(),
+            "499 with zero observed usage must not fabricate tokens or bill"
+        );
+        let rows_empty = log_sink.take_usage_rows();
+        assert_eq!(rows_empty.len(), 1);
+        assert_eq!(rows_empty[0].status, Some(499));
+        assert_eq!(rows_empty[0].input_tokens, 0);
+        assert_eq!(rows_empty[0].output_tokens, 0);
+        assert_eq!(rows_empty[0].total_cost, None);
+        assert_eq!(rows_empty[0].actual_cost, None);
+        assert!(auth_store.take_deltas().is_empty());
+    }
+
+    #[test]
+    fn raw_attempt_telemetry_preserves_observed_usage_and_extra_billing_on_truncation() {
+        let mut telemetry = RawAttemptTelemetry::default();
+        let mut diagnostics = AttemptDiagnostics::default();
+        // Simulate a Raw SSE stream that emits message_start + message_delta (with 0 input_tokens
+        // overwrite attempt) + partial content_block_delta and then truncates without message_stop.
+        let truncated_stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_t1\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":4200,\"output_tokens\":2,\"cache_read_input_tokens\":18000,\"cache_creation_input_tokens\":1500,\"cache_creation\":{\"ephemeral_5m_input_tokens\":500,\"ephemeral_1h_input_tokens\":1000},\"service_tier\":\"standard\"}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":0,\"output_tokens\":310,\"server_tool_use\":{\"web_search_requests\":3},\"iterations\":[{\"type\":\"advisor_message\",\"model\":\"claude-opus-4-6\",\"input_tokens\":120,\"output_tokens\":30}]}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"text\":\"cut-mid-frame"
+        );
+        // Feed in small arbitrary chunks to verify cross-chunk boundary framing.
+        for chunk in truncated_stream.as_bytes().chunks(37) {
+            telemetry.observe(chunk, &mut diagnostics);
+        }
+        telemetry.finish(&mut diagnostics);
+
+        assert_eq!(telemetry.observed_usage.input_tokens, Some(4_200));
+        assert_eq!(telemetry.observed_usage.output_tokens, Some(310));
+        assert_eq!(
+            telemetry.observed_usage.cache_read_input_tokens,
+            Some(18_000)
+        );
+        assert_eq!(
+            telemetry.observed_usage.cache_creation_input_tokens,
+            Some(1_500)
+        );
+        assert_eq!(telemetry.observed_usage.cache_creation_5m_tokens, Some(500));
+        assert_eq!(
+            telemetry.observed_usage.cache_creation_1h_tokens,
+            Some(1_000)
+        );
+        assert_eq!(telemetry.observed_service_tier.as_deref(), Some("standard"));
+        assert_eq!(telemetry.observed_stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(telemetry.observed_extra_billing.web_search_requests, 3);
+        assert_eq!(telemetry.observed_extra_billing.advisor_usage.len(), 1);
+
+        // Stream with zero usage frames must never fabricate tokens.
+        let mut no_usage_tel = RawAttemptTelemetry::default();
+        let mut no_usage_diag = AttemptDiagnostics::default();
+        no_usage_tel.observe(
+            b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"hello\"}}\n\n",
+            &mut no_usage_diag,
+        );
+        no_usage_tel.finish(&mut no_usage_diag);
+        assert_eq!(no_usage_tel.observed_usage, FlatUsage::default());
+    }
+
+    #[tokio::test]
+    async fn record_usage_and_billing_writes_image_columns_and_upstream_service_tier() {
+        let log_sink = Arc::new(CaptureLogSink::new());
+        let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
+        let auth_store: Arc<dyn gateway_store::AuthStore> = Arc::new(NoopAuthStore);
+        let price_catalog = Arc::new(crate::pricing::PriceCatalog::new());
+
+        let inbound = json!({
+            "model": "gpt-5.4",
+            "service_tier": "priority",
+            "tools": [
+                { "type": "image_generation", "model": "gpt-image-2.6-flare" }
+            ]
+        });
+        let ctx = UnifiedRequestContext {
+            request_id: CompactString::const_new("req-img-tier-1"),
+            api_key: gateway_store::ApiKeyAuthRecord {
+                id: CompactString::const_new("key-img-1"),
+                owner_id: Some(CompactString::const_new("user-img")),
+                rate_multiplier: 1.0,
+                ..Default::default()
+            },
+            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+            method: "POST".to_owned(),
+            path: "/v1/responses".to_owned(),
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(serde_json::to_vec(&inbound).unwrap()),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        };
+        let mut extra = ExtraBillingUsage::default();
+        extra.merge_from_json(&json!({
+            "type": "response.completed",
+            "response": {
+                "service_tier": "priority",
+                "tool_usage": {
+                    "image_gen": {
+                        "input_tokens": 120,
+                        "output_tokens": 4160,
+                        "total_tokens": 4280,
+                        "input_tokens_details": {
+                            "text_tokens": 120,
+                            "image_tokens": 0,
+                            "cached_tokens": 0
+                        }
+                    }
+                }
+            }
+        }));
+        let usage = FlatUsage {
+            input_tokens: Some(1_000),
+            output_tokens: Some(250),
+            ..Default::default()
+        };
+        record_usage_and_billing_standalone(
+            None,
+            &auth_store,
+            &log_sink_dyn,
+            &price_catalog,
+            None,
+            &ctx,
+            Some(&inbound),
+            "gpt-5.4",
+            "gpt-5.4",
+            "vm-codex-1",
+            "acct-codex-1",
+            TargetChannel::CodexOAuth,
+            &usage,
+            &extra,
+            true,
+            None,
+            false,
+            Some("priority"),
+            800,
+            None,
+            UnifiedUsageLogMeta {
+                upstream_service_tier: Some("priority".to_owned()),
+                ..UnifiedUsageLogMeta::default()
+            },
+        )
+        .await;
+
+        let rows = log_sink.take_usage_rows();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.image_model.as_deref(), Some("gpt-image-2.6-flare"));
+        assert_eq!(row.image_input_tokens, 120);
+        assert_eq!(row.image_output_tokens, 4_160);
+        assert!(row.image_usage.is_some());
+        assert!(row.image_cost.unwrap_or(0.0) > 0.0);
+        assert_eq!(row.service_tier.as_deref(), Some("fast"));
+        assert_eq!(row.upstream_service_tier.as_deref(), Some("priority"));
     }
 }

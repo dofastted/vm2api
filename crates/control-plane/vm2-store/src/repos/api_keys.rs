@@ -165,10 +165,58 @@ const WRITE_COLUMNS: &[&str] = &[
     "device_id_trust",
 ];
 
+/// Billing accumulator columns mutated exclusively by atomic usage increments or explicit
+/// `reset_quota` — never overwritten by metadata PATCH, status toggle, or key rotation.
+const METADATA_UPDATE_COLUMNS: &[&str] = &[
+    "name",
+    "key",
+    "status",
+    "max_concurrency",
+    "quota_requests",
+    "rpm",
+    "expires_at",
+    "created_at",
+    "updated_at",
+    "key_hash",
+    "key_prefix",
+    "key_suffix",
+    "category",
+    "api_endpoint_id",
+    "group_type",
+    "allowed_vms",
+    "vm_pool_id",
+    "allowed_models",
+    "permission_tier",
+    "owner_id",
+    "allowed_endpoints",
+    "allowed_gemini_envs",
+    "key_secret",
+    "user_id",
+    "group_id",
+    "quota",
+    "rate_limit_5h",
+    "rate_limit_1d",
+    "rate_limit_7d",
+    "ip_whitelist",
+    "ip_blacklist",
+    "deleted_at",
+    "device_id_trust",
+];
+
+const RESET_QUOTA_EXTRA_COLUMNS: &[&str] = &["quota_requests_used", "quota_used"];
+
+const KEY_MATERIAL_COLUMNS: &[&str] = &[
+    "key",
+    "key_hash",
+    "key_prefix",
+    "key_suffix",
+    "key_secret",
+    "updated_at",
+];
+
 type Param = Box<dyn ToSql + Sync + Send>;
 
-/// `toValue(rec, column)` with Node's defaults for missing values.
-fn to_params(r: &ApiKeyRecord) -> Vec<Param> {
+fn column_param(r: &ApiKeyRecord, col: &str) -> Param {
     fn s(v: &Option<String>) -> Param {
         Box::new(v.clone())
     }
@@ -181,56 +229,62 @@ fn to_params(r: &ApiKeyRecord) -> Vec<Param> {
     fn f64z(v: Option<f64>) -> Param {
         Box::new(v.unwrap_or(0.0))
     }
-    vec![
-        Box::new(r.id.clone()),
-        s(&r.name),
-        Box::new(r.key.clone()),
-        s(&r.status),
-        Box::new(r.max_concurrency),
-        i64z(r.quota_requests),
-        i64z(r.quota_requests_used),
-        Box::new(r.rpm),
-        s(&r.expires_at),
-        s(&r.created_at),
-        s(&r.updated_at),
-        s(&r.last_used_at),
-        i64z(r.requests),
-        i64z(r.tokens_in),
-        i64z(r.tokens_out),
-        Box::new(r.cache_read_tokens),
-        Box::new(r.cache_creation_tokens),
-        s(&r.key_hash),
-        s(&r.key_prefix),
-        s(&r.key_suffix),
-        s_or(&r.category, "oauth"),
-        s(&r.api_endpoint_id),
-        s_or(&r.group_type, "all"),
-        s_or(&r.allowed_vms, "[]"),
-        s(&r.vm_pool_id),
-        s_or(&r.allowed_models, "[]"),
-        s_or(&r.permission_tier, "platform"),
-        s(&r.owner_id),
-        s_or(&r.allowed_endpoints, "[]"),
-        s_or(&r.allowed_gemini_envs, "[]"),
-        s(&r.key_secret),
-        s(&r.user_id),
-        Box::new(r.group_id),
-        f64z(r.quota),
-        f64z(r.quota_used),
-        f64z(r.rate_limit_5h),
-        f64z(r.rate_limit_1d),
-        f64z(r.rate_limit_7d),
-        f64z(r.usage_5h),
-        f64z(r.usage_1d),
-        f64z(r.usage_7d),
-        s(&r.window_5h_start),
-        s(&r.window_1d_start),
-        s(&r.window_7d_start),
-        s(&r.ip_whitelist),
-        s(&r.ip_blacklist),
-        s(&r.deleted_at),
-        s_or(&r.device_id_trust, "trusted"),
-    ]
+    match col {
+        "id" => Box::new(r.id.clone()),
+        "name" => s(&r.name),
+        "key" => Box::new(r.key.clone()),
+        "status" => s(&r.status),
+        "max_concurrency" => Box::new(r.max_concurrency),
+        "quota_requests" => i64z(r.quota_requests),
+        "quota_requests_used" => i64z(r.quota_requests_used),
+        "rpm" => Box::new(r.rpm),
+        "expires_at" => s(&r.expires_at),
+        "created_at" => s(&r.created_at),
+        "updated_at" => s(&r.updated_at),
+        "last_used_at" => s(&r.last_used_at),
+        "requests" => i64z(r.requests),
+        "tokens_in" => i64z(r.tokens_in),
+        "tokens_out" => i64z(r.tokens_out),
+        "cache_read_tokens" => Box::new(r.cache_read_tokens),
+        "cache_creation_tokens" => Box::new(r.cache_creation_tokens),
+        "key_hash" => s(&r.key_hash),
+        "key_prefix" => s(&r.key_prefix),
+        "key_suffix" => s(&r.key_suffix),
+        "category" => s_or(&r.category, "oauth"),
+        "api_endpoint_id" => s(&r.api_endpoint_id),
+        "group_type" => s_or(&r.group_type, "all"),
+        "allowed_vms" => s_or(&r.allowed_vms, "[]"),
+        "vm_pool_id" => s(&r.vm_pool_id),
+        "allowed_models" => s_or(&r.allowed_models, "[]"),
+        "permission_tier" => s_or(&r.permission_tier, "platform"),
+        "owner_id" => s(&r.owner_id),
+        "allowed_endpoints" => s_or(&r.allowed_endpoints, "[]"),
+        "allowed_gemini_envs" => s_or(&r.allowed_gemini_envs, "[]"),
+        "key_secret" => s(&r.key_secret),
+        "user_id" => s(&r.user_id),
+        "group_id" => Box::new(r.group_id),
+        "quota" => f64z(r.quota),
+        "quota_used" => f64z(r.quota_used),
+        "rate_limit_5h" => f64z(r.rate_limit_5h),
+        "rate_limit_1d" => f64z(r.rate_limit_1d),
+        "rate_limit_7d" => f64z(r.rate_limit_7d),
+        "usage_5h" => f64z(r.usage_5h),
+        "usage_1d" => f64z(r.usage_1d),
+        "usage_7d" => f64z(r.usage_7d),
+        "window_5h_start" => s(&r.window_5h_start),
+        "window_1d_start" => s(&r.window_1d_start),
+        "window_7d_start" => s(&r.window_7d_start),
+        "ip_whitelist" => s(&r.ip_whitelist),
+        "ip_blacklist" => s(&r.ip_blacklist),
+        "deleted_at" => s(&r.deleted_at),
+        "device_id_trust" => s_or(&r.device_id_trust, "trusted"),
+        _ => unreachable!("unknown api_keys column: {col}"),
+    }
+}
+
+/// `toValue(rec, column)` with Node's defaults for missing values.
+fn to_params(r: &ApiKeyRecord) -> Vec<Param> {
+    WRITE_COLUMNS.iter().map(|c| column_param(r, c)).collect()
 }
 
 fn insert_sql() -> String {
@@ -242,8 +296,8 @@ fn insert_sql() -> String {
     )
 }
 
-fn update_sql() -> String {
-    let sets: Vec<String> = WRITE_COLUMNS[1..]
+fn update_columns_sql(cols: &[&str]) -> String {
+    let sets: Vec<String> = cols
         .iter()
         .enumerate()
         .map(|(i, c)| format!("{c} = ${}", i + 1))
@@ -251,7 +305,36 @@ fn update_sql() -> String {
     format!(
         "UPDATE api_keys SET {} WHERE id = ${} RETURNING *",
         sets.join(", "),
-        WRITE_COLUMNS.len()
+        cols.len() + 1
+    )
+}
+
+fn update_sql() -> String {
+    update_columns_sql(&WRITE_COLUMNS[1..])
+}
+
+fn metadata_update_sql(reset_quota: bool) -> String {
+    if reset_quota {
+        let mut cols =
+            Vec::with_capacity(METADATA_UPDATE_COLUMNS.len() + RESET_QUOTA_EXTRA_COLUMNS.len());
+        cols.extend_from_slice(METADATA_UPDATE_COLUMNS);
+        cols.extend_from_slice(RESET_QUOTA_EXTRA_COLUMNS);
+        update_columns_sql(&cols)
+    } else {
+        update_columns_sql(METADATA_UPDATE_COLUMNS)
+    }
+}
+
+fn key_material_update_sql() -> String {
+    let sets: Vec<String> = KEY_MATERIAL_COLUMNS
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{c} = ${}", i + 1))
+        .collect();
+    format!(
+        "UPDATE api_keys SET {} WHERE id = ${} AND deleted_at IS NULL RETURNING *",
+        sets.join(", "),
+        KEY_MATERIAL_COLUMNS.len() + 1
     )
 }
 
@@ -639,6 +722,47 @@ impl ApiKeysRepo {
             .await
     }
 
+    /// `updateMetadataAsync`: update non-usage metadata/config columns without clobbering
+    /// concurrent billing increments (`quota_used`, `requests`, `tokens_*`, `usage_*`,
+    /// `window_*_start`, `last_used_at`). Only zeroes `quota_used` and `quota_requests_used`
+    /// when `reset_quota` is true.
+    pub async fn update_metadata(
+        &self,
+        rec: &ApiKeyRecord,
+        reset_quota: bool,
+    ) -> Result<Option<ApiKeyRecord>> {
+        let mut params: Vec<Param> = METADATA_UPDATE_COLUMNS
+            .iter()
+            .map(|c| column_param(rec, c))
+            .collect();
+        if reset_quota {
+            params.push(Box::new(0_i64));
+            params.push(Box::new(0.0_f64));
+        }
+        params.push(Box::new(rec.id.clone()));
+        self.write_with_pool_check(rec, &metadata_update_sql(reset_quota), params, true)
+            .await
+    }
+
+    /// `updateKeyMaterialAsync`: rotate/migrate secret & hash columns only without touching
+    /// billing accumulator columns or status.
+    pub async fn update_key_material(&self, rec: &ApiKeyRecord) -> Result<Option<ApiKeyRecord>> {
+        let mut params: Vec<Param> = KEY_MATERIAL_COLUMNS
+            .iter()
+            .map(|c| column_param(rec, c))
+            .collect();
+        params.push(Box::new(rec.id.clone()));
+        let refs: Vec<&(dyn ToSql + Sync)> = params
+            .iter()
+            .map(|p| p.as_ref() as &(dyn ToSql + Sync))
+            .collect();
+        let c = self.store.db().write().await?;
+        let row = c.query_opt(&key_material_update_sql(), &refs).await?;
+        drop(c);
+        self.structural_change();
+        row.as_ref().map(ApiKeyRecord::from_row).transpose()
+    }
+
     /// Hard delete.
     pub async fn remove(&self, id: &str) -> Result<bool> {
         let c = self.store.db().write().await?;
@@ -918,3 +1042,82 @@ impl KeyUsageAccumulator {
 /// Node `DEFAULT_USAGE_FLUSH_BATCH_SIZE` / `DEFAULT_USAGE_FLUSH_INTERVAL_MS`.
 pub const USAGE_FLUSH_BATCH_SIZE: usize = 200;
 pub const USAGE_FLUSH_INTERVAL_MS: u64 = 1_500;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const USAGE_COLS: &[&str] = &[
+        "quota_used",
+        "requests",
+        "quota_requests_used",
+        "tokens_in",
+        "tokens_out",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+        "usage_5h",
+        "usage_1d",
+        "usage_7d",
+        "window_5h_start",
+        "window_1d_start",
+        "window_7d_start",
+        "last_used_at",
+    ];
+
+    fn set_columns(sql: &str) -> Vec<&str> {
+        let body = sql
+            .split("SET ")
+            .nth(1)
+            .and_then(|s| s.split(" WHERE ").next())
+            .unwrap_or("");
+        body.split(',')
+            .filter_map(|assign| assign.split('=').next().map(str::trim))
+            .collect()
+    }
+
+    #[test]
+    fn metadata_and_key_material_updates_never_overwrite_usage_columns() {
+        let meta_sql = metadata_update_sql(false);
+        let meta_cols = set_columns(&meta_sql);
+        for col in USAGE_COLS {
+            assert!(
+                !meta_cols.contains(col),
+                "metadata_update_sql(false) must not update usage column {col}: {meta_sql}"
+            );
+        }
+        assert_eq!(
+            meta_cols.len() + USAGE_COLS.len() + 1,
+            WRITE_COLUMNS.len(),
+            "metadata + usage + id must partition WRITE_COLUMNS"
+        );
+        assert!(meta_sql.contains(&format!(
+            "WHERE id = ${}",
+            METADATA_UPDATE_COLUMNS.len() + 1
+        )));
+
+        let reset_sql = metadata_update_sql(true);
+        let reset_cols = set_columns(&reset_sql);
+        assert!(reset_cols.contains(&"quota_used"));
+        assert!(reset_cols.contains(&"quota_requests_used"));
+        for col in USAGE_COLS {
+            if *col == "quota_used" || *col == "quota_requests_used" {
+                continue;
+            }
+            assert!(
+                !reset_cols.contains(col),
+                "metadata_update_sql(true) must not overwrite {col}: {reset_sql}"
+            );
+        }
+
+        let rot_sql = key_material_update_sql();
+        let rot_cols = set_columns(&rot_sql);
+        assert_eq!(rot_cols, KEY_MATERIAL_COLUMNS);
+        for col in USAGE_COLS {
+            assert!(
+                !rot_cols.contains(col),
+                "key_material_update_sql must not update usage column {col}: {rot_sql}"
+            );
+        }
+        assert!(rot_sql.contains(&format!("WHERE id = ${}", KEY_MATERIAL_COLUMNS.len() + 1)));
+    }
+}

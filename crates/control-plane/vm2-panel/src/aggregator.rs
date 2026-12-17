@@ -313,13 +313,22 @@ async fn aggregate_range<C: GenericClient>(
         .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
         .collect();
 
-    c.execute(
-        &text_params(&format!(
-            "DELETE FROM usage_dashboard_hourly_accounts {acct_del_where}"
-        )),
-        &hp_refs,
-    )
-    .await?;
+    // Never execute an unbounded DELETE: preserve pre-pruned historical buckets.
+    if acct_del_where.is_empty() {
+        c.execute(
+            "DELETE FROM usage_dashboard_hourly_accounts WHERE bucket_start >= (SELECT date_trunc('hour', MIN(created_at::timestamptz)) FROM usage_logs)",
+            &[],
+        )
+        .await?;
+    } else {
+        c.execute(
+            &text_params(&format!(
+                "DELETE FROM usage_dashboard_hourly_accounts {acct_del_where}"
+            )),
+            &hp_refs,
+        )
+        .await?;
+    }
     let ign = ignored_codes_sql();
     let agg_error = format!(
         "(u.status >= 400 OR (u.error_code IS NOT NULL AND u.error_code <> '' AND u.error_code NOT IN ({ign})))"
@@ -639,6 +648,24 @@ struct Backfill {
     complete: bool,
 }
 
+fn resolve_full_backfill_start_ms(
+    min_ms: Option<i64>,
+    latest_ms: Option<i64>,
+    pruned_through_ms: Option<i64>,
+    schema_version: i64,
+) -> Option<i64> {
+    let min_hour = min_ms?.div_euclid(HOUR_MS) * HOUR_MS;
+    if schema_version >= SCHEMA_VERSION
+        && let Some(pruned) = pruned_through_ms
+    {
+        let unpruned_hour = (pruned + HOUR_MS - 1).div_euclid(HOUR_MS) * HOUR_MS;
+        if latest_ms.is_none_or(|latest| unpruned_hour <= latest) {
+            return Some(min_hour.max(unpruned_hour));
+        }
+    }
+    Some(min_hour)
+}
+
 /// `runChunkedBackfill(client, { startMs, endMs, maxChunks, saveCursor })`.
 async fn chunked_backfill(
     c: &mut deadpool_postgres::Object,
@@ -671,10 +698,15 @@ async fn chunked_backfill(
             break;
         };
         let chunk_start = cursor.max(next_ms.div_euclid(DAY_MS) * DAY_MS);
-        let chunk_end = end_ms.min(chunk_start + DAY_MS);
-        let (cs, ce) = (iso_from_ms(chunk_start), iso_from_ms(chunk_end));
+        let chunk_day_start = chunk_start.div_euclid(DAY_MS) * DAY_MS;
+        let chunk_end = end_ms.min(chunk_day_start + DAY_MS);
+        let (cs, ce, ds) = (
+            iso_from_ms(chunk_start),
+            iso_from_ms(chunk_end),
+            iso_from_ms(chunk_day_start),
+        );
         let tx = c.transaction().await?;
-        let (h, d) = aggregate_range(&tx, &cs, &ce, &cs, &ce).await?;
+        let (h, d) = aggregate_range(&tx, &cs, &ce, &ds, &ce).await?;
         out.hourly += h;
         out.daily += d;
         if save_cursor && chunk_end < end_ms {
@@ -796,13 +828,19 @@ async fn run_locked(
     };
     let meta = c
         .query(
-            "SELECT key, value FROM settings WHERE key IN ($1, $2, $3)",
-            &[&SCHEMA_VERSION_KEY, &BACKFILL_CURSOR_KEY, &V2_WATERMARK_KEY],
+            "SELECT key, value FROM settings WHERE key IN ($1, $2, $3, $4)",
+            &[
+                &SCHEMA_VERSION_KEY,
+                &BACKFILL_CURSOR_KEY,
+                &V2_WATERMARK_KEY,
+                &PRUNED_THROUGH_KEY,
+            ],
         )
         .await?;
     let mut schema_version = 0;
     let mut cursor_iso = String::new();
     let mut v2_iso = String::new();
+    let mut pruned_iso = String::new();
     for r in &meta {
         let k: String = r.try_get(0).unwrap_or_default();
         let v: Option<String> = r.try_get(1).ok().flatten();
@@ -810,6 +848,7 @@ async fn run_locked(
             SCHEMA_VERSION_KEY => schema_version = parse_schema_version(v.as_deref()),
             BACKFILL_CURSOR_KEY => cursor_iso = setting_str(v.as_deref()),
             V2_WATERMARK_KEY => v2_iso = setting_str(v.as_deref()),
+            PRUNED_THROUGH_KEY => pruned_iso = setting_str(v.as_deref()),
             _ => {}
         }
     }
@@ -822,6 +861,11 @@ async fn run_locked(
         None
     } else {
         parse_date_ms(&v2_iso)
+    };
+    let pruned_ms = if pruned_iso.is_empty() {
+        None
+    } else {
+        parse_date_ms(&pruned_iso)
     };
     let mut needs_backfill = schema_version < SCHEMA_VERSION;
     if !needs_backfill && prev_ms.is_some() && v2_ms.is_none() {
@@ -909,20 +953,17 @@ async fn run_locked(
         .await?;
         let min_ms = min_at.as_deref().and_then(parse_date_ms);
         let latest_ms = parse_date_ms(&latest_at);
-        let min_day = min_ms.map(|m| m.div_euclid(DAY_MS) * DAY_MS);
+        let backfill_start =
+            resolve_full_backfill_start_ms(min_ms, latest_ms, pruned_ms, schema_version);
+        let min_day = backfill_start.map(|m| m.div_euclid(DAY_MS) * DAY_MS);
         let end_day = latest_ms.map(|m| m.div_euclid(DAY_MS) * DAY_MS + DAY_MS);
-        match (min_day, end_day) {
-            (Some(s), Some(e)) if e - s > DAY_MS => {
-                let bf = chunked_backfill(c, s, e, i64::MAX, false, now_iso).await?;
+        match (backfill_start, min_day, end_day) {
+            (Some(start), Some(s_day), Some(e)) if e - s_day > DAY_MS => {
+                let bf = chunked_backfill(c, start, e, i64::MAX, false, now_iso).await?;
                 hourly += bf.hourly;
                 daily += bf.daily;
                 chunks += bf.chunks;
                 let tx = c.transaction().await?;
-                tx.execute(
-                    "DELETE FROM usage_dashboard_hourly_accounts WHERE bucket_start < $1::text::timestamptz",
-                    &[&iso_from_ms(s)],
-                )
-                .await?;
                 let n = tx
                     .execute(
                         ADVANCE_CAS,
@@ -940,7 +981,11 @@ async fn run_locked(
             }
             _ => {
                 let tx = c.transaction().await?;
-                let (h, dd) = aggregate_range(&tx, "", "", "", "").await?;
+                let (hs, ds) = match (backfill_start, min_day) {
+                    (Some(start), Some(day)) => (iso_from_ms(start), iso_from_ms(day)),
+                    _ => (String::new(), String::new()),
+                };
+                let (h, dd) = aggregate_range(&tx, &hs, "", &ds, "").await?;
                 hourly += h;
                 daily += dd;
                 let n = tx
@@ -1281,4 +1326,35 @@ pub async fn totals_from_rollup(d: &UsageDeps) -> Result<Option<Value>, String> 
     Ok(Some(crate::handlers::request_logs::totals_row(
         &crate::pgrow::row_json(&row),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_backfill_start_preserves_pre_pruned_hours() {
+        let min_ms = parse_date_ms("2026-12-09T06:53:10.000Z");
+        let latest_ms = parse_date_ms("2026-12-17T15:00:00.000Z");
+        let pruned_ms = parse_date_ms("2026-12-09T06:53:09.416Z");
+
+        // On v2 with pruned_through mid-hour, start at ceil(pruned_through) = 07:00Z so
+        // the already-aggregated 06:00Z bucket and all older pre-pruned buckets stay intact.
+        assert_eq!(
+            resolve_full_backfill_start_ms(min_ms, latest_ms, pruned_ms, SCHEMA_VERSION)
+                .map(iso_from_ms),
+            Some("2026-12-09T07:00:00.000Z".to_owned())
+        );
+        // On v1->v2 first backfill, start at floorHour(min_created_at) = 06:00Z (never wiping < 06:00Z).
+        assert_eq!(
+            resolve_full_backfill_start_ms(min_ms, latest_ms, pruned_ms, 1).map(iso_from_ms),
+            Some("2026-12-09T06:00:00.000Z".to_owned())
+        );
+        // Without pruning, start at floorHour(min_created_at).
+        assert_eq!(
+            resolve_full_backfill_start_ms(min_ms, latest_ms, None, SCHEMA_VERSION)
+                .map(iso_from_ms),
+            Some("2026-12-09T06:00:00.000Z".to_owned())
+        );
+    }
 }

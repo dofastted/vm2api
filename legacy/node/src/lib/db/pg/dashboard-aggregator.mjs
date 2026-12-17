@@ -181,7 +181,14 @@ async function aggregateRangeInTx(
 
   // Remove stale account-dimension tuples within the re-aggregated hour window so deleted
   // or reassigned rows never leave ghost balances in `usage_dashboard_hourly_accounts`.
-  await client.query(`DELETE FROM usage_dashboard_hourly_accounts ${acctDelWhere}`, hourlyParams)
+  // Never execute an unbounded table-wide DELETE: preserve pre-pruned historical buckets.
+  if (acctDelWhere) {
+    await client.query(`DELETE FROM usage_dashboard_hourly_accounts ${acctDelWhere}`, hourlyParams)
+  } else {
+    await client.query(
+      "DELETE FROM usage_dashboard_hourly_accounts WHERE bucket_start >= (SELECT date_trunc('hour', MIN(created_at::timestamptz)) FROM usage_logs)",
+    )
+  }
 
   // 1 + 3 + 5. Single-pass materialized CTE over `usage_logs` writing hourly users,
   // hourly model breakdown, hourly account breakdown, and hourly totals together.
@@ -484,6 +491,18 @@ async function aggregateRangeInTx(
   }
 }
 
+export function resolveFullBackfillStartMs({ minMs, latestMs, prunedThroughMs, schemaVersion }) {
+  if (!Number.isFinite(minMs)) return NaN
+  const minHourMs = Math.floor(minMs / HOUR_MS) * HOUR_MS
+  if (schemaVersion >= DASHBOARD_ROLLUP_SCHEMA_VERSION && Number.isFinite(prunedThroughMs)) {
+    const unprunedHourMs = Math.ceil(prunedThroughMs / HOUR_MS) * HOUR_MS
+    if (!Number.isFinite(latestMs) || unprunedHourMs <= latestMs) {
+      return Math.max(minHourMs, unprunedHourMs)
+    }
+  }
+  return minHourMs
+}
+
 async function runChunkedBackfill(
   client,
   { startMs, endMs, maxChunks = DEFAULT_BACKFILL_DAYS_PER_TICK, saveCursor = true },
@@ -507,16 +526,18 @@ async function runChunkedBackfill(
     const nextMs = Date.parse(String(nextAt))
     if (!Number.isFinite(nextMs)) break
     const chunkStartMs = Math.max(cursorMs, Math.floor(nextMs / DAY_MS) * DAY_MS)
-    const chunkEndMs = Math.min(endMs, chunkStartMs + DAY_MS)
+    const chunkDayStartMs = Math.floor(chunkStartMs / DAY_MS) * DAY_MS
+    const chunkEndMs = Math.min(endMs, chunkDayStartMs + DAY_MS)
     const chunkStartIso = new Date(chunkStartMs).toISOString()
     const chunkEndIso = new Date(chunkEndMs).toISOString()
+    const chunkDailySinceIso = new Date(chunkDayStartMs).toISOString()
 
     await client.query('BEGIN')
     try {
       const part = await aggregateRangeInTx(client, {
         hourlySinceIso: chunkStartIso,
         hourlyUntilIso: chunkEndIso,
-        dailySinceIso: chunkStartIso,
+        dailySinceIso: chunkDailySinceIso,
         dailyUntilIso: chunkEndIso,
       })
       hourlyBuckets += part.hourlyBuckets
@@ -718,14 +739,16 @@ export async function runDashboardAggregation(
       const rawPrevId = String(wmRes.rows?.[0]?.last_aggregated_id || '')
       const prevAt = fullBackfill ? '' : rawPrevAt
 
-      const metaRes = await client.query('SELECT key, value FROM settings WHERE key IN ($1, $2, $3)', [
+      const metaRes = await client.query('SELECT key, value FROM settings WHERE key IN ($1, $2, $3, $4)', [
         DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY,
         DASHBOARD_ROLLUP_BACKFILL_CURSOR_KEY,
         DASHBOARD_ROLLUP_V2_WATERMARK_KEY,
+        PRUNED_THROUGH_KEY,
       ])
       let schemaVersion = 0
       let backfillCursorIso = ''
       let v2WatermarkIso = ''
+      let prunedThroughIso = ''
       for (const row of metaRes.rows || []) {
         if (row.key === DASHBOARD_ROLLUP_SCHEMA_VERSION_KEY) {
           schemaVersion = parseSchemaVersion(row.value)
@@ -735,10 +758,14 @@ export async function runDashboardAggregation(
         } else if (row.key === DASHBOARD_ROLLUP_V2_WATERMARK_KEY) {
           const parsed = parseSettingValue(row.value)
           if (typeof parsed === 'string') v2WatermarkIso = parsed.trim()
+        } else if (row.key === PRUNED_THROUGH_KEY) {
+          const parsed = parseSettingValue(row.value)
+          if (typeof parsed === 'string') prunedThroughIso = parsed.trim()
         }
       }
       const prevAtMs = prevAt ? Date.parse(prevAt) : NaN
       const v2WatermarkMs = v2WatermarkIso ? Date.parse(v2WatermarkIso) : NaN
+      const prunedThroughMs = prunedThroughIso ? Date.parse(prunedThroughIso) : NaN
       let needsBackfill = schemaVersion < DASHBOARD_ROLLUP_SCHEMA_VERSION
       // F02 blue-green rollback+re-upgrade guard:
       // - If v2 was already ready (`schemaVersion >= 2`) and `v2_watermark` is missing while `prevAt` exists,
@@ -837,15 +864,23 @@ export async function runDashboardAggregation(
         if (!hourlySinceIso) {
           // Full backfill (explicit fullBackfill, fresh DB, cleared watermark, or invalid watermark).
           // Multi-day histories are processed in 1-UTC-day transactions to stay blue-green safe.
+          // Preserve all pre-pruned historical buckets in `usage_dashboard_hourly_accounts`
+          // earlier than the surviving `usage_logs` range.
           const minRes = await client.query('SELECT created_at FROM usage_logs ORDER BY created_at ASC LIMIT 1')
           const minMs = minRes.rows?.[0]?.created_at ? Date.parse(String(minRes.rows[0].created_at)) : NaN
           const latestMs = Date.parse(String(latestRow.created_at))
-          const minDayMs = Number.isFinite(minMs) ? Math.floor(minMs / DAY_MS) * DAY_MS : NaN
+          const backfillStartMs = resolveFullBackfillStartMs({
+            minMs,
+            latestMs,
+            prunedThroughMs,
+            schemaVersion,
+          })
+          const minDayMs = Number.isFinite(backfillStartMs) ? Math.floor(backfillStartMs / DAY_MS) * DAY_MS : NaN
           const endDayMs = Number.isFinite(latestMs) ? Math.floor(latestMs / DAY_MS) * DAY_MS + DAY_MS : NaN
 
-          if (Number.isFinite(minDayMs) && Number.isFinite(endDayMs) && endDayMs - minDayMs > DAY_MS) {
+          if (Number.isFinite(backfillStartMs) && Number.isFinite(endDayMs) && endDayMs - minDayMs > DAY_MS) {
             const bf = await runChunkedBackfill(client, {
-              startMs: minDayMs,
+              startMs: backfillStartMs,
               endMs: endDayMs,
               maxChunks: Infinity,
               saveCursor: false,
@@ -855,9 +890,6 @@ export async function runDashboardAggregation(
             backfillChunks += bf.chunksRun
             await client.query('BEGIN')
             try {
-              await client.query('DELETE FROM usage_dashboard_hourly_accounts WHERE bucket_start < $1::timestamptz', [
-                new Date(minDayMs).toISOString(),
-              ])
               const wmUpdate = await advanceWatermarkCas()
               if (bf.complete && (wmUpdate.rowCount ?? 1) > 0) {
                 await markRollupSchemaReady(client, String(latestRow.created_at))
@@ -876,7 +908,13 @@ export async function runDashboardAggregation(
           } else {
             await client.query('BEGIN')
             try {
-              const part = await aggregateRangeInTx(client, {})
+              const rangeOpts = Number.isFinite(backfillStartMs)
+                ? {
+                    hourlySinceIso: new Date(backfillStartMs).toISOString(),
+                    dailySinceIso: new Date(minDayMs).toISOString(),
+                  }
+                : {}
+              const part = await aggregateRangeInTx(client, rangeOpts)
               hourlyBuckets += part.hourlyBuckets
               dailyBuckets += part.dailyBuckets
               const wmUpdate = await advanceWatermarkCas()
