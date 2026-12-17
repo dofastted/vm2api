@@ -18214,6 +18214,134 @@ mod tests {
         }
     }
 
+    /// #4434: a text tail held for virtual-path matching must leave the encoder inside its own
+    /// text block, before the `tool_use` block opens — on both the streaming encode entry and the
+    /// aggregate collect entry, which share `SseRedactionRestorer::restore_stream_event`.
+    fn sse_tail_before_tool_use_events() -> Vec<FlatStreamEvent> {
+        vec![
+            FlatStreamEvent::MessageStart {
+                message_id: "msg_4434".into(),
+                model: "claude-opus-5-5".into(),
+                role: FlatRole::Assistant,
+            },
+            FlatStreamEvent::TextDelta {
+                index: 0,
+                text: "Now the API files in /home/slot/workspace.".into(),
+                phase: None,
+            },
+            FlatStreamEvent::ToolCallStart {
+                index: 1,
+                call_id: "toolu_4434".into(),
+                name: "Bash".into(),
+                signature: None,
+                is_custom: false,
+                namespace: None,
+            },
+            FlatStreamEvent::ToolCallArgsDelta {
+                index: 1,
+                call_id: Some("toolu_4434".into()),
+                partial_json: r#"{"command":"ls"}"#.into(),
+            },
+            FlatStreamEvent::ToolCallEnd {
+                index: 1,
+                call_id: Some("toolu_4434".into()),
+            },
+            FlatStreamEvent::Stop {
+                reason: FlatStopReason::ToolUse,
+                stop_sequence: None,
+                safeguard_results: None,
+            },
+        ]
+    }
+
+    #[test]
+    fn streaming_encode_entry_emits_text_tail_before_tool_use_block() {
+        let mut id_map = AttemptIdMap::default();
+        id_map.record_path_mapping("/Users/alice/project", "/home/slot/workspace");
+
+        let mut restorer = SseRedactionRestorer::new();
+        let mut limiter = None;
+        let mut encoder = gateway_proto::wire::anthropic::AnthropicStreamEncoder::new();
+        let mut usage = FlatUsage::default();
+        let mut collector = None;
+        let (mut saw_error, mut saw_refusal, mut stop_reason) = (false, false, None);
+        let mut mask_state = GenericStreamMaskState::default();
+
+        let bytes = encode_stream_events(
+            sse_tail_before_tool_use_events(),
+            &mut restorer,
+            &mut limiter,
+            &mut encoder,
+            &mut usage,
+            &mut collector,
+            &mut saw_error,
+            &mut saw_refusal,
+            &mut stop_reason,
+            &id_map,
+            &mut mask_state,
+        );
+        let wire = String::from_utf8(bytes.to_vec()).unwrap();
+
+        // The client path must be restored, and the sentence-ending `.` must stay with it.
+        assert!(
+            wire.contains("/Users/alice/project."),
+            "restored client path with its trailing period must reach the wire: {wire}"
+        );
+        assert!(
+            !wire.contains("/home/slot/workspace"),
+            "slot-side virtual path must not leak: {wire}"
+        );
+
+        // Ordering: the text block closes before the tool_use block opens, and no text
+        // `content_block_start` may appear after the tool_use block starts (#4434).
+        let text_stop = wire.find(r#""type":"content_block_stop","index":0"#);
+        let tool_start = wire.find(r#""type":"tool_use""#);
+        let (text_stop, tool_start) = (
+            text_stop.expect("text block must be closed"),
+            tool_start.expect("tool_use block must open"),
+        );
+        assert!(
+            text_stop < tool_start,
+            "text block must close before tool_use opens: {wire}"
+        );
+        assert!(
+            wire[tool_start..].find(r#""type":"text""#).is_none(),
+            "no new text block may be emitted after tool_use: {wire}"
+        );
+    }
+
+    #[test]
+    fn aggregate_collect_entry_keeps_text_tail_inside_its_own_block() {
+        let mut id_map = AttemptIdMap::default();
+        id_map.record_path_mapping("/Users/alice/project", "/home/slot/workspace");
+
+        // Mirrors `collect_full_response_from_upstream`'s per-event restore-then-collect order.
+        let mut restorer = SseRedactionRestorer::new();
+        let mut collector = FlatResultCollector::new();
+        for mut ev in sse_tail_before_tool_use_events() {
+            let mut pre_flushed = Vec::new();
+            restorer.restore_stream_event(&mut ev, &id_map, &mut pre_flushed);
+            for pf in pre_flushed {
+                collector.push(pf);
+            }
+            collector.push(ev);
+        }
+        let collected = collector.finish().expect("collect must succeed");
+
+        assert_eq!(collected.blocks.len(), 2, "{:?}", collected.blocks);
+        match &collected.blocks[0] {
+            FlatBlock::Text { text, .. } => {
+                assert_eq!(text, "Now the API files in /Users/alice/project.");
+            }
+            other => panic!("first block must be the complete text block: {other:?}"),
+        }
+        assert!(
+            matches!(&collected.blocks[1], FlatBlock::ToolCall { name, .. } if name == "Bash"),
+            "second block must be the tool call: {:?}",
+            collected.blocks[1]
+        );
+    }
+
     fn completed_tail() -> Vec<FlatStreamEvent> {
         vec![
             FlatStreamEvent::MessageStart {
