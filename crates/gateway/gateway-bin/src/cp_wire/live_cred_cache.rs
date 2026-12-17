@@ -30,7 +30,15 @@ pub const LIVE_CREDENTIAL_CACHE_MS: f64 = 3000.0;
 /// `MAX_PER_VM_CACHE_ENTRIES`.
 pub const MAX_PER_VM_CACHE_ENTRIES: usize = 2048;
 /// `collectLivePanelCredentials` default `concurrency`.
-pub const DEFAULT_CONCURRENCY: usize = 10;
+///
+/// PANELPERF: raised from Node's 10. The admin `/vms` build probes every slot on each cold
+/// build; with 41 slots the old cap split them into 5 serial waves whose per-wave slowest
+/// probe (a cluster slot's socket round-trip, ~0.2-0.3 s over the cluster bridge) stacked
+/// into a p50 of ~1 s for the `live_creds` phase alone — the dominant cost of the panel's
+/// 1.1-1.4 s list endpoint. One wave that fits every slot cuts the phase to the latency of
+/// its single slowest probe. Probes are independent unix-socket reads; a higher cap adds no
+/// load beyond the sockets themselves.
+pub const DEFAULT_CONCURRENCY: usize = 32;
 
 /// One slot's raw probe: kernel health and credential file identity.
 pub type Probe = (Value, Option<Value>);

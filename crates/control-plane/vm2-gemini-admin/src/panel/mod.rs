@@ -286,7 +286,7 @@ pub struct GeminiPanel {
     /// `resolvedUsageProbeMonitor` (set by [`GeminiPanel::attach_usage_probe`]).
     pub(crate) usage_probe: Mutex<Option<Arc<crate::usage_probe::UsageProbeMonitor>>>,
     /// Post-login onboarding drivers in flight (one per environment).
-    pub(crate) onboarding: crate::onboarding::OnboardingRuns,
+    pub(crate) onboarding: Arc<crate::onboarding::OnboardingRuns>,
 }
 
 impl GeminiPanel {
@@ -301,7 +301,7 @@ impl GeminiPanel {
             pending_seats: Mutex::new(HashMap::new()),
             auto_reservations: Mutex::new((Vec::new(), Vec::new())),
             test_runs: Arc::new(crate::testchat::TestRuns::new(clock)),
-            onboarding: crate::onboarding::OnboardingRuns::default(),
+            onboarding: Arc::default(),
         }
     }
 

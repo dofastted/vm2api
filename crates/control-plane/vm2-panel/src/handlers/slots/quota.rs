@@ -1170,39 +1170,52 @@ pub fn quota_from_account(acc: Option<&Value>, quota_config: Option<&Value>, now
     };
     let fable = super::js::or_null(&[at(u, "fable")]);
     let extra = super::js::or_null(&[at(u, "extra_usage")]);
-    let o5 = or(&[path(u, &["official", "5h"]), at(u, "5h")])
-        .filter(|v| truthy(Some(v)))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let o7 = or(&[path(u, &["official", "7d"]), at(u, "7d")])
-        .filter(|v| truthy(Some(v)))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let o5l = is_official_window_limited(Some(&o5), now);
-    let o7l = is_official_window_limited(Some(&o7), now);
-    let eff = |limited: bool, listed_u: &Value, o: &Value| {
+    // Keep the reset, status and ratio from one window. Expired headers from
+    // the previous cycle must not hide a fresh official reading or vice versa.
+    let select = |key: &str| {
+        let official = or(&[path(u, &["official", key]), at(u, key)]).unwrap_or(&Value::Null);
+        let header = &listed[key];
+        let expired = |w: &Value| w["stale"] == true || parse_reset_ms(w.get("reset")) <= now;
+        let has_header = present(header.get("utilization")) && !expired(header);
+        let observed = |source: &str| {
+            parse_reset_ms(coalesce(&[
+                u_owned[source][key].get("sampled_at"),
+                u_owned["quota_observed_at"][source].get(key),
+            ]))
+        };
+        let header_at = observed("headers");
+        let official_at = observed("official");
+        let limited = !expired(official)
+            && is_official_window_limited(Some(official), now)
+            && (!has_header
+                || !header_at.is_finite()
+                || !official_at.is_finite()
+                || header_at < official_at);
         if limited {
-            json!(1)
-        } else if !listed_u.is_null() {
-            listed_u.clone()
-        } else if present(o.get("utilization")) {
-            num(number(o.get("utilization")))
-        } else {
-            Value::Null
+            return (json!(1), json!("rejected"), official["reset"].clone());
         }
+        // Older gateways wrote the newer probe only to official. Preserve a
+        // conservative higher counter until a calibration actually replaces it.
+        let advanced = official_at > header_at
+            && util_ratio_qw(official.get("utilization"))
+                > util_ratio_qw(header.get("utilization"));
+        let sample =
+            if (!has_header || advanced) && !expired(official) && window_has_data(Some(official)) {
+                official
+            } else {
+                header
+            };
+        let used = util_ratio_qw(sample.get("utilization"))
+            .map(num)
+            .unwrap_or(Value::Null);
+        (
+            used,
+            sample["status"].clone(),
+            super::js::or_null(&[sample.get("reset"), sample.get("resets_at")]),
+        )
     };
-    let u5 = eff(o5l, &listed["utilization_5h"], &o5);
-    let u7 = eff(o7l, &listed["utilization_7d"], &o7);
-    let st5 = if o5l {
-        json!("rejected")
-    } else {
-        super::js::or_null(&[listed.get("status_5h"), o5.get("status")])
-    };
-    let st7 = if o7l {
-        json!("rejected")
-    } else {
-        super::js::or_null(&[listed.get("status_7d"), o7.get("status")])
-    };
+    let (u5, st5, reset5) = select("5h");
+    let (u7, st7, reset7) = select("7d");
     let n_or_null = |v: Option<&Value>| {
         if present(v) {
             num(number(v))
@@ -1226,14 +1239,8 @@ pub fn quota_from_account(acc: Option<&Value>, quota_config: Option<&Value>, now
             n_or_null(sonnet.get("utilization")),
         )
         .set("utilization_7d_oi", u_oi.clone())
-        .set(
-            "reset_5h",
-            super::js::or_null(&[listed.get("reset_5h"), o5.get("reset")]),
-        )
-        .set(
-            "reset_7d",
-            super::js::or_null(&[listed.get("reset_7d"), o7.get("reset")]),
-        )
+        .set("reset_5h", reset5)
+        .set("reset_7d", reset7)
         .set(
             "reset_7d_sonnet",
             super::js::or_null(&[sonnet.get("reset")]),

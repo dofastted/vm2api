@@ -907,100 +907,36 @@ fn build_extra_and_usage(rate_limit: &Value, now_ms: i64) -> (Map<String, Value>
     let updated_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
     extra.insert("codex_usage_updated_at".into(), json!(updated_iso));
 
-    let mut windows = Vec::new();
-    let mut u5h: Option<QuotaWindowTuple> = None;
-    let mut u7d: Option<QuotaWindowTuple> = None;
-
-    if let Some((used, after, mins, reset_at)) = primary.clone() {
-        extra.insert("codex_primary_used_percent".into(), json!(used));
-        extra.insert("codex_primary_reset_after_seconds".into(), json!(after));
-        extra.insert("codex_primary_window_minutes".into(), json!(mins));
-        extra.insert("codex_primary_reset_at".into(), json!(reset_at));
-        let label = match mins {
-            Some(m) if m <= 360 => {
-                u5h = Some((used, after, mins, reset_at.clone()));
-                "5h"
-            }
-            Some(m) if m >= 7200 => {
-                u7d = Some((used, after, mins, reset_at.clone()));
-                "7d"
-            }
-            _ => {
-                u7d = Some((used, after, mins, reset_at.clone()));
-                "primary"
-            }
-        };
-        windows.push(json!({
-            "role": "primary",
-            "label": label,
-            "used_percent": used,
-            "reset_after_seconds": after,
-            "window_minutes": mins,
-            "reset_at": reset_at,
-        }));
+    // Resolve roles only once. A custom duration (e.g. 24h) must not be
+    // persisted as a weekly snapshot or reappear under the other role.
+    for (role, raw) in [("primary", primary), ("secondary", secondary)] {
+        let (used, after, minutes, reset) = raw.unwrap_or_default();
+        extra.insert(format!("codex_{role}_used_percent"), json!(used));
+        extra.insert(format!("codex_{role}_reset_after_seconds"), json!(after));
+        extra.insert(format!("codex_{role}_window_minutes"), json!(minutes));
+        extra.insert(format!("codex_{role}_reset_at"), json!(reset));
     }
-    if let Some((used, after, mins, reset_at)) = secondary.clone() {
-        extra.insert("codex_secondary_used_percent".into(), json!(used));
-        extra.insert("codex_secondary_reset_after_seconds".into(), json!(after));
-        extra.insert("codex_secondary_window_minutes".into(), json!(mins));
-        extra.insert("codex_secondary_reset_at".into(), json!(reset_at));
-        let label = match mins {
-            Some(m) if m <= 360 => {
-                if u5h.is_none() {
-                    u5h = Some((used, after, mins, reset_at.clone()));
-                }
-                "5h"
-            }
-            Some(m) if m >= 7200 => {
-                if u7d.is_none() {
-                    u7d = Some((used, after, mins, reset_at.clone()));
-                }
-                "7d"
-            }
-            _ => {
-                if u5h.is_none() {
-                    u5h = Some((used, after, mins, reset_at.clone()));
-                }
-                "secondary"
-            }
-        };
-        windows.push(json!({
-            "role": "secondary",
-            "label": label,
-            "used_percent": used,
-            "reset_after_seconds": after,
-            "window_minutes": mins,
-            "reset_at": reset_at,
-        }));
-    }
-
-    let (u5_pct, u5_after, u5_mins, u5_at) = u5h.unwrap_or((None, None, None, None));
-    let (u7_pct, u7_after, u7_mins, u7_at) = u7d.unwrap_or((None, None, None, None));
-    extra.insert("codex_5h_used_percent".into(), json!(u5_pct));
-    extra.insert("codex_7d_used_percent".into(), json!(u7_pct));
-    extra.insert("codex_5h_reset_after_seconds".into(), json!(u5_after));
-    extra.insert("codex_7d_reset_after_seconds".into(), json!(u7_after));
-    extra.insert("codex_5h_window_minutes".into(), json!(u5_mins));
-    extra.insert("codex_7d_window_minutes".into(), json!(u7_mins));
-    extra.insert("codex_5h_reset_at".into(), json!(u5_at));
-    extra.insert("codex_7d_reset_at".into(), json!(u7_at));
-
-    let extra_val = Value::Object(extra.clone());
-    let mut usage = vm2_schedcfg::codex::build_codex_usage_view(Some(&extra_val), now_ms as f64);
-    if let Some(obj) = usage.as_object_mut() {
-        obj.insert("updated_at".into(), json!(updated_iso));
-        if let Some(q) = obj.get_mut("quota").and_then(Value::as_object_mut) {
-            q.insert("used_5h_percent".into(), json!(u5_pct));
-            q.insert("used_7d_percent".into(), json!(u7_pct));
-            q.insert("reset_5h_seconds".into(), json!(u5_after));
-            q.insert("reset_7d_seconds".into(), json!(u7_after));
-            q.insert("window_5h_minutes".into(), json!(u5_mins));
-            q.insert("window_7d_minutes".into(), json!(u7_mins));
-            q.insert("reset_5h_at".into(), json!(u5_at));
-            q.insert("reset_7d_at".into(), json!(u7_at));
-            q.insert("updated_at".into(), json!(updated_iso));
+    let mut usage = vm2_schedcfg::codex::build_codex_usage_view(
+        Some(&Value::Object(extra.clone())),
+        now_ms as f64,
+    );
+    let limits = &usage["limits"];
+    for key in ["5h", "7d"] {
+        for (suffix, field) in [
+            ("used_percent", format!("used_{key}_percent")),
+            ("reset_after_seconds", format!("reset_{key}_seconds")),
+            ("window_minutes", format!("window_{key}_minutes")),
+            ("reset_at", format!("reset_{key}_at")),
+        ] {
+            extra.insert(format!("codex_{key}_{suffix}"), limits[field].clone());
         }
     }
+    let limits = limits.as_object().cloned().unwrap_or_default();
+    if let Some(quota) = usage["quota"].as_object_mut() {
+        quota.extend(limits);
+        quota.insert("updated_at".into(), json!(updated_iso));
+    }
+    usage["updated_at"] = json!(updated_iso);
     (extra, usage)
 }
 
@@ -2950,6 +2886,31 @@ async fn codex_kernel_post(Extension(cp): Extension<Arc<CpRoutesState>>, body: B
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_refresh_and_runtime_use_the_same_window_ids() {
+        for (seconds, key) in [(86400, "24h"), (18000, "5h"), (604800, "7d")] {
+            let (extra, usage) = build_extra_and_usage(
+                &json!({
+                    "primary_window":{"used_percent":1, "limit_window_seconds":seconds, "reset_after_seconds":60}
+                }),
+                1_800_000_000_000,
+            );
+            let view = vm2_schedcfg::codex::build_codex_usage_view(
+                Some(&Value::Object(extra)),
+                1_800_000_000_001.0,
+            );
+            assert_eq!(view["windows"], usage["windows"]);
+            for period in ["5h", "7d"] {
+                let pct = &usage["quota"][format!("used_{period}_percent")];
+                assert_eq!(pct.as_f64(), (period == key).then_some(1.0));
+                assert_eq!(
+                    view["quota"][format!("utilization_{period}")].as_f64(),
+                    (period == key).then_some(0.01)
+                );
+            }
+        }
+    }
 
     #[test]
     fn default_codex_user_agent_matches_0_180_0() {

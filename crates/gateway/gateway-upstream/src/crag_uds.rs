@@ -136,6 +136,8 @@ impl Default for CragPromptIdentitySpec {
 /// `# Environment` block only), while `enabled: false` cleanly suppresses wire injection.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CragEnvironmentSectionSpec {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slot_defaults: Vec<String>,
     pub enabled: bool,
     pub instructions: bool,
     pub timezone: bool,
@@ -158,9 +160,13 @@ fn clean_short_spec_str(val: Option<&str>, max_len: usize) -> Option<String> {
 impl CragEnvironmentSectionSpec {
     pub fn sanitized(&self) -> Self {
         if !self.enabled {
-            return Self::default();
+            return Self {
+                slot_defaults: self.slot_defaults.clone(),
+                ..Self::default()
+            };
         }
         Self {
+            slot_defaults: Vec::new(),
             enabled: true,
             instructions: self.instructions,
             timezone: self.timezone,
@@ -1721,6 +1727,7 @@ mod tests {
     fn crag_605_environment_master_switch_stays_independent_of_sub_switches() {
         // Master `enabled: true` with ALL sub-switches `false` MUST stay `enabled: true` (no collapsing).
         let env_base_only = CragEnvironmentSectionSpec {
+            slot_defaults: Vec::new(),
             enabled: true,
             instructions: false,
             timezone: false,
@@ -1741,6 +1748,7 @@ mod tests {
 
         // Master `enabled: false` suppresses all wire sub-switches cleanly.
         let env_disabled = CragEnvironmentSectionSpec {
+            slot_defaults: Vec::new(),
             enabled: false,
             instructions: true,
             timezone: true,
@@ -1780,6 +1788,7 @@ mod tests {
                 core_prompt: true,
                 behavior_guidance: true,
                 environment: CragEnvironmentSectionSpec {
+                    slot_defaults: Vec::new(),
                     enabled: true,
                     instructions: false,
                     timezone: true,
@@ -2151,6 +2160,7 @@ mod tests {
                 core_prompt: true,
                 behavior_guidance: true,
                 environment: CragEnvironmentSectionSpec {
+                    slot_defaults: Vec::new(),
                     enabled: true,
                     instructions: false,
                     timezone: true,

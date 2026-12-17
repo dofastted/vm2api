@@ -209,6 +209,28 @@ pub fn parse_sse_frame_event(frame: &[u8]) -> Option<SseEventData> {
     Some((meta.event_name.map(str::to_owned), data))
 }
 
+/// A `kin-codex-kernel` defect can emit a multiline JSON payload with the `data:`
+/// prefix only on the first line (#4355): the spec-conformant aggregation then
+/// hands the decoder `{` and the real event (e.g. a `response.failed` carrying
+/// the upstream error) turns into a 502 decode failure. Recognize exactly that
+/// shape — bare continuation lines inside an otherwise well-formed frame — and
+/// reassemble them in order. Compliant frames never contain bare payload lines,
+/// so this cannot alter any spec-conformant stream.
+fn looks_like_prefixed_multiline_json(data: &str, bare_lines: &[&str]) -> Option<String> {
+    if bare_lines.is_empty() || !data.trim_start().starts_with('{') {
+        return None;
+    }
+    let mut candidate =
+        String::with_capacity(data.len() + bare_lines.iter().map(|l| l.len() + 1).sum::<usize>());
+    candidate.push_str(data);
+    for line in bare_lines {
+        candidate.push('\n');
+        candidate.push_str(line);
+    }
+    serde_json::from_str::<serde_json::Value>(&candidate).ok()?;
+    Some(candidate)
+}
+
 /// Locate the byte offset immediately after the first SSE blank-line delimiter (`\n\n` or `\r\n\r\n`).
 /// Because `0x0A` and `0x0D` never appear in UTF-8 multi-byte continuation bytes (`0x80..=0xBF`),
 /// scanning raw bytes is 100% UTF-8 safe.
@@ -236,6 +258,7 @@ struct ParsedFrameMeta<'a> {
 fn inspect_frame_text(frame_str: &str) -> ParsedFrameMeta<'_> {
     let mut event_name: Option<&str> = None;
     let mut data_lines: Vec<&str> = Vec::new();
+    let mut bare_lines: Vec<&str> = Vec::new();
     let mut non_empty_non_comment = false;
 
     for raw_line in frame_str.split('\n') {
@@ -252,6 +275,10 @@ fn inspect_frame_text(frame_str: &str) -> ParsedFrameMeta<'_> {
         } else if let Some(rest) = line.strip_prefix("data:") {
             let payload = rest.strip_prefix(' ').unwrap_or(rest);
             data_lines.push(payload);
+        } else {
+            // Spec-conformant frames only carry event/data/comment lines; a bare
+            // payload line is the kernel's missing-prefix defect (#4355).
+            bare_lines.push(line);
         }
     }
 
@@ -262,6 +289,9 @@ fn inspect_frame_text(frame_str: &str) -> ParsedFrameMeta<'_> {
     } else {
         Some(data_lines.join("\n"))
     };
+    // Repair the kernel's prefix-less multiline shape before returning.
+    let data_payload = data_payload
+        .and_then(|data| looks_like_prefixed_multiline_json(&data, &bare_lines).or(Some(data)));
 
     ParsedFrameMeta {
         event_name,

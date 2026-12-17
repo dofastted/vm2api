@@ -1999,14 +1999,17 @@ impl GoogleInteractionsUpstreamEventDecoder {
                     "completed" => out.push(FlatStreamEvent::Stop {
                         reason: FlatStopReason::EndTurn,
                         stop_sequence: None,
+                        safeguard_results: None,
                     }),
                     "requires_action" => out.push(FlatStreamEvent::Stop {
                         reason: FlatStopReason::ToolUse,
                         stop_sequence: None,
+                        safeguard_results: None,
                     }),
                     "incomplete" => out.push(FlatStreamEvent::Stop {
                         reason: FlatStopReason::MaxTokens,
                         stop_sequence: None,
+                        safeguard_results: None,
                     }),
                     other => {
                         self.terminal_error = true;

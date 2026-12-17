@@ -19,9 +19,8 @@ use crate::cp_wire::host::HostPlane;
 use crate::cp_wire::p6r::P6Runtime;
 use crate::cp_wire::slots::{ResyncCallback, SlotPlane};
 use vm2_panel::handlers::slots::quota::{
-    GATE_OPEN, apply_vm_quota_policy, effective_rate_window, gate_zone, is_official_window_limited,
-    list_quota_from_headers, official_window, quota_from_account, quota_gate_of,
-    resolve_tier_policy, vm_quota_override_of,
+    GATE_OPEN, apply_vm_quota_policy, effective_rate_window, gate_zone, list_quota_from_headers,
+    official_window, quota_from_account, quota_gate_of, resolve_tier_policy, vm_quota_override_of,
 };
 use vm2_slotjobs::host_memory::HostMemoryPressure;
 use vm2_store::jscompat_local::{number_value, to_js_string, to_number, truthy};
@@ -147,6 +146,19 @@ fn apply_effective_windows(unified: &Value, now: f64, last_used: &Value) -> Map<
         .map(to_js_string);
     let lu = (!last_used.is_null()).then_some(last_used);
     for (k, w, dur) in [("5h", p5, WINDOW_5H_MS), ("7d", p7, WINDOW_7D_MS)] {
+        // A seeded account carries an active zero placeholder until the first observation.
+        if !unified["official"][k].is_object()
+            && !unified["headers"][k].is_object()
+            && w["utilization"] == 0
+            && w["reset"].is_null()
+            && w["status"] == "active"
+            && !unified["source"].as_str().is_some_and(|s| {
+                matches!(s, "vm-oauth-usage" | "official-cc-usage") && unified[k].is_object()
+            })
+        {
+            out.remove(k);
+            continue;
+        }
         let eff = effective_rate_window(&w, now, lu, src.as_deref(), dur);
         let mut m = w.as_object().cloned().unwrap_or_default();
         if let Value::Object(e) = eff {
@@ -306,30 +318,9 @@ pub fn is_near_limit(acc: &Value, policy: &Value, now: f64) -> bool {
             .unwrap_or(&json!(0.8)),
     );
     let gate = quota_gate_of(Some(policy));
-    let empty = json!({});
-    let u = acc.get("unified").filter(|u| truthy(u)).unwrap_or(&empty);
-    let listed = list_quota_from_headers(Some(u), now);
-    let pick = |k: &str| {
-        u.pointer(&format!("/official/{k}"))
-            .filter(|v| truthy(v))
-            .or_else(|| u.get(k).filter(|v| truthy(v)))
-            .cloned()
-            .unwrap_or_else(|| json!({}))
-    };
-    let (o5, o7) = (pick("5h"), pick("7d"));
-    let util = |o: &Value, k: &str| -> Value {
-        if is_official_window_limited(Some(o), now) {
-            json!(1)
-        } else if let Some(l) = nn(listed.get(format!("utilization_{k}"))) {
-            l.clone()
-        } else {
-            o.get("utilization").cloned().unwrap_or(Value::Null)
-        }
-    };
-    let u5 = util(&o5, "5h");
-    let u7 = util(&o7, "7d");
-    gate_zone(util_ratio(Some(&u5)), limit5, gate) != GATE_OPEN
-        || gate_zone(util_ratio(Some(&u7)), limit7, gate) != GATE_OPEN
+    let quota = quota_from_account(Some(acc), None, now);
+    gate_zone(util_ratio(quota.get("utilization_5h")), limit5, gate) != GATE_OPEN
+        || gate_zone(util_ratio(quota.get("utilization_7d")), limit7, gate) != GATE_OPEN
 }
 
 #[async_trait]
@@ -337,7 +328,18 @@ impl vm2_panel::p10::AccountQuota for ProcessAccountQuota {
     async fn snapshot(&self) -> Value {
         let routing = (self.routing)();
         let engine = self.rt.engine.clone();
-        let rows = self.rows().await;
+        let mut rows = self.rows().await;
+        let now = now_ms();
+        for row in &mut rows {
+            let (Some(vm), Some(account)) = (
+                row.get("vm_id").and_then(Value::as_str),
+                row.get("account_id").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let samples = engine.node_quota_samples(&format!("claude_vm:{vm}"), account);
+            super::p6r::merge_passive_windows(row, samples, now);
+        }
         let quota = self.rt.accounts.quota.clone();
         format_snapshot(
             routing.get("tiers"),
@@ -354,7 +356,7 @@ impl vm2_panel::p10::AccountQuota for ProcessAccountQuota {
                     })
                     .unwrap_or(0.0)
             },
-            now_ms(),
+            now,
         )
     }
 
@@ -513,6 +515,11 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
     let mut s = Map::new();
     s.insert("seats_used".into(), n(used));
     s.insert("seats_max".into(), n(live_max));
+    // The seat stream also backs the VM view when the full live node is absent.
+    if let Some(slots) = node.get("kernel_ready_slots") {
+        s.insert("kernel_ready_slots".into(), slots.clone());
+        s.insert("kernel_busy".into(), node["kernel_busy"].clone());
+    }
     s.insert("queue_depth".into(), n(rank.map_or(0.0, |r| r.depth)));
     s.insert("inflight".into(), n(in_flight));
     s.insert("sessions".into(), Value::Array(sessions));
@@ -1019,7 +1026,6 @@ pub struct ProcessDashboardFacts {
     pub cluster_nodes: Arc<dyn vm2_panel::handlers::proxies::NodeList>,
     pub started: std::time::Instant,
     pub slot_data: Arc<dyn vm2_panel::handlers::slots::SlotDataSource>,
-    pub live_inputs: Arc<LiveListInputs>,
     pub host_memory: Option<Arc<HostMemoryPressure>>,
 }
 
@@ -1072,15 +1078,6 @@ pub async fn live_credentials(
 }
 
 impl LiveListInputs {
-    pub async fn fill(&self, records: &[Value], i: &mut vm2_panel::handlers::slots::ListInputs) {
-        self.fill_with(
-            records,
-            i,
-            crate::cp_wire::live_cred_cache::LIVE_CREDENTIAL_CACHE_MS,
-        )
-        .await;
-    }
-
     pub async fn fill_with(
         &self,
         records: &[Value],
@@ -1094,7 +1091,41 @@ impl LiveListInputs {
             t = std::time::Instant::now();
         };
         if i.account_snapshot.is_none() {
-            let snap = self.accounts.snapshot().await;
+            let mut snap = self.accounts.snapshot().await;
+            // The first inference may precede the asynchronous account insert.
+            if let Some(rows) = snap["accounts"].as_array_mut() {
+                let known: HashSet<String> = rows
+                    .iter()
+                    .filter_map(|a| a["account_id"].as_str().map(str::to_owned))
+                    .collect();
+                let now = now_ms();
+                for vm in records {
+                    let Some(id) = vm["id"].as_str() else {
+                        continue;
+                    };
+                    let account = vm2_schedcfg::claude::resolve_account_session_key(vm);
+                    if known.contains(&account) || vm2_schedcfg::codex::is_codex_vm(vm) {
+                        continue;
+                    }
+                    let node = format!("claude_vm:{id}");
+                    let samples = self.engine.node_quota_samples(&node, &account);
+                    if samples.iter().all(Option::is_none) {
+                        continue;
+                    }
+                    let mut row = Map::new();
+                    row.insert("account_id".into(), json!(account));
+                    row.insert("vm_id".into(), json!(id));
+                    super::p6r::merge_passive_windows(&mut row, samples, now);
+                    if row.contains_key("unified") {
+                        rows.push(format_account(
+                            &row,
+                            None,
+                            f64::from(self.engine.node_inflight(&node)),
+                            now,
+                        ));
+                    }
+                }
+            }
             if i.tiers.is_none() {
                 i.tiers = snap.get("tiers").cloned();
             }
@@ -1340,8 +1371,7 @@ impl vm2_panel::p10::dashboard::DashboardFacts for ProcessDashboardFacts {
         bypass: bool,
     ) -> Vec<Value> {
         let records = self.slot_data.records().await;
-        let mut inputs = self.slot_data.inputs(&records, bypass).await;
-        self.live_inputs.fill(&records, &mut inputs).await;
+        let inputs = self.slot_data.inputs(&records, bypass).await;
         let now = now_ms();
         let by_id: HashMap<String, &Value> = records
             .iter()

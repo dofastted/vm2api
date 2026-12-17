@@ -1051,6 +1051,10 @@ static RESTRICTED_SLOT: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| 
         ),
         (re(r"^node_offline$"), "节点离线"),
         (re(r"^kernel_faulted$"), "内核故障"),
+        // Scheduler saturation split: each `!has_free_slot()` conjunct reports its own
+        // code; name them here so the panel says why instead of a generic restriction.
+        (re(r"^kernel_busy$"), "内核会话槽已满"),
+        (re(r"^rpm_full$"), "每分钟请求数已满"),
         (re(r"^license_crag_host_over_quota$"), "宿主订阅满额"),
         (re(r"^worker_unhealthy$"), "槽服务异常"),
         (re(r"^maintenance$"), "维护中"),
@@ -1153,15 +1157,15 @@ pub fn map_restrict_reason_code(raw: Option<&Value>, scope: Option<&str>) -> Opt
         code.as_str(),
         "seats_full"
             | "concurrency_full"
+            | "sessions_full"
+            | "rpm_full"
+            | "kernel_busy"
             | "rate_limited_429"
             | "quota_gate_reached"
             | "new_sessions_blocked"
             | "active_hours_rest"
     ) {
         return Some(code);
-    }
-    if code == "sessions_full" {
-        return Some("seats_full".into());
     }
     if code == "rest_period" || code.contains("active_hours") {
         return Some("active_hours_rest".into());
@@ -1586,4 +1590,13 @@ pub fn project_two_state_status(triad: &Value, live: Option<&Value>) -> Value {
         "unavailable_reasons": [],
         "schedule_state": "on",
     })
+}
+
+/// Live reason code → display text for the merged two-state view. Split-aware
+/// (post-saturation-split) codes included; unknown codes pass through as-is.
+pub fn restriction_text_for(code: &str) -> String {
+    match state_of_reason(Some(&Value::String(code.to_owned()))) {
+        Some((_, _, _, t)) if !t.is_empty() => t,
+        _ => code.to_owned(),
+    }
 }

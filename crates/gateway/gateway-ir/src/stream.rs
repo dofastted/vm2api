@@ -189,6 +189,11 @@ pub enum FlatStreamEvent {
         reason: FlatStopReason,
         #[serde(skip_serializing_if = "Option::is_none")]
         stop_sequence: Option<String>,
+        /// Anthropic Auto-mode `message_delta.delta.safeguard_results` carried
+        /// through the flat-IR path losslessly (#4423). None keeps prior
+        /// on-wire behavior.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        safeguard_results: Option<Value>,
     },
     // 16
     Error(CanonicalStreamError),
@@ -298,6 +303,9 @@ pub struct CollectedFlatResponse {
     pub usage: FlatUsage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_iterations: Option<Vec<Value>>,
+    /// Anthropic Auto-mode `message_delta.delta.safeguard_results` (#4423).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safeguard_results: Option<Value>,
     /// Anthropic `text.citations[]` keyed by position in `blocks`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub text_citations: BTreeMap<usize, Vec<Value>>,
@@ -352,6 +360,7 @@ pub struct FlatResultCollector {
     usage_iterations: Option<Vec<Value>>,
     stop_reason: Option<FlatStopReason>,
     stop_sequence: Option<String>,
+    safeguard_results: Option<Value>,
     terminal_error: Option<CanonicalStreamError>,
 }
 
@@ -558,10 +567,14 @@ impl FlatResultCollector {
             FlatStreamEvent::Stop {
                 reason,
                 stop_sequence,
+                safeguard_results,
             } => {
                 self.stop_reason = Some(reason);
                 if stop_sequence.is_some() {
                     self.stop_sequence = stop_sequence;
+                }
+                if safeguard_results.is_some() {
+                    self.safeguard_results = safeguard_results;
                 }
             }
             FlatStreamEvent::Error(err) => {
@@ -690,6 +703,7 @@ impl FlatResultCollector {
             stop_sequence: self.stop_sequence,
             usage: self.usage,
             usage_iterations: self.usage_iterations,
+            safeguard_results: self.safeguard_results,
             text_citations,
             custom_tool_blocks,
             tool_namespaces,

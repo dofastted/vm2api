@@ -790,6 +790,8 @@ export type Vm = {
     quota?: {
       utilization_5h?: number | null
       utilization_7d?: number | null
+      reset_5h?: string | null
+      reset_7d?: string | null
     }
   } | null
   /** Raw OpenAI `plan_type` from wham/usage (GPT slots only). */
@@ -929,7 +931,7 @@ export type Vm = {
   availability_state?: PoolAvailabilityState
   /** 是否处于受限态（unavailable 时恒为 false）。 */
   restricted?: boolean
-  /** 受限原因列表（seats_full / rate_limited_429 / quota_gate_reached / new_sessions_blocked / active_hours_rest）。 */
+  /** 受限原因列表（seats_full / concurrency_full / sessions_full / rpm_full / kernel_busy / rate_limited_429 / quota_gate_reached / new_sessions_blocked / active_hours_rest）。 */
   restrict_reasons?: string[]
   /** 不可用原因列表（disabled / permanent_ban / ban_suspected / auth_dead / offline / proxy_not_ready / license_invalid / hard_fault_cooldown）。 */
   unavailable_reasons?: string[]

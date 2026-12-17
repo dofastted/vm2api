@@ -434,6 +434,71 @@ fn sse_decoder_preserves_frames_at_every_chunk_boundary() {
 }
 
 #[test]
+fn sse_decoder_repairs_kernel_multiline_frame_with_missing_data_prefixes() {
+    // #4355: kin-codex-kernel writes a multiline JSON payload with the `data:`
+    // prefix only on the first line. The spec aggregation would hand the
+    // decoder `{`; the repair reassembles the bare continuation lines in order
+    // so the real event (e.g. response.failed carrying the upstream error)
+    // survives instead of surfacing a 502 decode failure.
+    let input = concat!(
+        "event: response\n",
+        "data: {\n",
+        "  \"type\": \"response.failed\",\n",
+        "  \"response\": {\n",
+        "    \"id\": \"resp_mock\",\n",
+        "    \"status\": \"failed\",\n",
+        "    \"error\": {\"type\": \"invalid_request_error\", \"code\": \"invalid_value\", \"message\": \"mock video error\"}\n",
+        "  }\n",
+        "}\n",
+        "\n"
+    )
+    .as_bytes();
+    let expected_payload = concat!(
+        "{\n",
+        "  \"type\": \"response.failed\",\n",
+        "  \"response\": {\n",
+        "    \"id\": \"resp_mock\",\n",
+        "    \"status\": \"failed\",\n",
+        "    \"error\": {\"type\": \"invalid_request_error\", \"code\": \"invalid_value\", \"message\": \"mock video error\"}\n",
+        "  }\n",
+        "}"
+    );
+    for split in 0..=input.len() {
+        let mut decoder = Utf8SseFrameDecoder::new(1024);
+        let mut events = decoder.push_events(&input[..split]).unwrap();
+        events.extend(decoder.push_events(&input[split..]).unwrap());
+        assert_eq!(
+            events,
+            vec![(Some("response".to_owned()), expected_payload.to_owned())],
+            "split at {split}"
+        );
+    }
+}
+
+#[test]
+fn sse_decoder_multiline_repair_requires_parseable_json_and_leaves_compliant_frames_alone() {
+    // Bare lines that do not reassemble into JSON stay untouched (the payload
+    // keeps its spec aggregation), and compliant multi-line data frames never
+    // contain bare payload lines, so they are unaffected.
+    let mut decoder = Utf8SseFrameDecoder::new(1024);
+    let events = decoder
+        .push_events(b"event: response\ndata: {\"type\":\"ok\"\nbare not json at all\n\n")
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![(Some("response".to_owned()), "{\"type\":\"ok\"".to_owned())]
+    );
+    let mut compliant = Utf8SseFrameDecoder::new(1024);
+    let events = compliant
+        .push_events(b"data: l1\ndata: l2\n\ndata: single\n\n")
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![(None, "l1\nl2".to_owned()), (None, "single".to_owned())]
+    );
+}
+
+#[test]
 fn sse_decoder_push_events_matches_line_framer_at_every_byte_split() {
     // CRLF + LF delimiters, comments, multi-line data, a data-less frame, a 3-byte UTF-8 char,
     // and an unterminated trailing event flushed at EOF.
@@ -3906,7 +3971,7 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
     assert_eq!(baseline["claude_version"], "2.1.337");
-    assert_eq!(baseline["crag_version"], "6.0.30");
+    assert_eq!(baseline["crag_version"], "6.0.32");
     let tools = &baseline["outbound_messages"]["tools"];
     assert_eq!(tools["mcp_ext_bridge"], true);
     assert_eq!(tools["zero_tool_array"], true);

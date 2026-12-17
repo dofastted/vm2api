@@ -26,7 +26,6 @@ import {
   vmCost,
   weeklySplitInfo,
 } from '@/lib/fable-status'
-import { usedPctOf } from '@/lib/format'
 import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
 import {
   accountStatus,
@@ -407,13 +406,6 @@ export function VmDetailBody({
   // 本地代理固定第一。已绑到本槽的留在下拉里，否则正在用它时列表里没有。
   const free = proxiesForVmBind(pool, id, 5, vm.node_id ?? null)
   const bindTarget = pickBindTarget(bindId, free)
-  const quotaSrc = {
-    utilization_5h: acc.utilization_5h ?? vm.utilization_5h,
-    utilization_7d: acc.utilization_7d ?? vm.utilization_7d,
-    codex_usage: (acc.codex_usage as Vm['codex_usage']) || vm.codex_usage,
-  }
-  const u5 = usedPctOf(quotaSrc, '5h')
-  const u7 = usedPctOf(quotaSrc, '7d')
   const tierKey = claudeTier(vm).key
   const now = useNow()
   const cost = vmCost(vm)
@@ -601,8 +593,6 @@ export function VmDetailBody({
             acc={acc}
             proxy={proxy}
             dash={EMPTY_DASH}
-            u5={u5}
-            u7={u7}
             now={now}
             cost={cost}
             split={split}
@@ -619,8 +609,6 @@ export function VmDetailBody({
             dash={EMPTY_DASH}
             credType={credType}
             officialCc={officialCc}
-            u5={u5}
-            u7={u7}
             tierKey={tierKey}
             todayReadCache={todayReadCache}
             todayWriteCache={todayWriteCache}

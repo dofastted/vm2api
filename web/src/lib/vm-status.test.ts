@@ -1396,3 +1396,85 @@ describe('credential-health unified verdict projection', () => {
     expect(poolStatus(noTokenVm).key).toBe('none')
   })
 })
+
+describe('saturation-split restrict reasons each get their own badge', () => {
+  // 调度器饱和拆分后每个原因各报各的码，面板徽标必须逐一如实显示，
+  // 不许再落进「额度限制」兜底（vm-24 假「会话占位已满」教训）。
+  const restrictedWith = (restrict_reasons: string[]) =>
+    liveVm({
+      main_pool: 'anthropic',
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons,
+      schedule_state: 'on',
+    })
+
+  it('kernel_busy shows 内核会话槽已满, not 会话占位已满', () => {
+    expect(restrictionCopy(restrictedWith(['kernel_busy']))).toBe(
+      '内核会话槽已满'
+    )
+  })
+
+  it('rpm_full shows 每分钟请求数已满', () => {
+    expect(restrictionCopy(restrictedWith(['rpm_full']))).toBe(
+      '每分钟请求数已满'
+    )
+  })
+
+  it('sessions_full shows 对话窗口满', () => {
+    expect(restrictionCopy(restrictedWith(['sessions_full']))).toBe(
+      '对话窗口满'
+    )
+  })
+
+  it('concurrency_full still shows 同时请求数已满', () => {
+    expect(restrictionCopy(restrictedWith(['concurrency_full']))).toBe(
+      '同时请求数已满'
+    )
+  })
+
+  it('seats_full keeps its 会话占位已满 label', () => {
+    expect(restrictionCopy(restrictedWith(['seats_full']))).toBe(
+      '会话占位已满'
+    )
+  })
+})
+
+describe('saturation-split multi-reason badge priority: slot-level causes win', () => {
+  // codex review 实锤：kernel_busy 与 seats_full 同报时，旧顺序会显示假
+  // 「会话占位已满」。槽级硬阻塞（并发/内核/RPM）必须优先于 new-session 限制。
+  const restrictedWith = (restrict_reasons: string[]) =>
+    liveVm({
+      main_pool: 'anthropic',
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons,
+      schedule_state: 'on',
+    })
+
+  it('kernel_busy + seats_full shows 内核会话槽已满, not 会话占位已满', () => {
+    expect(restrictionCopy(restrictedWith(['kernel_busy', 'seats_full']))).toBe(
+      '内核会话槽已满'
+    )
+  })
+
+  it('concurrency_full + sessions_full shows 同时请求数已满', () => {
+    expect(
+      restrictionCopy(restrictedWith(['concurrency_full', 'sessions_full']))
+    ).toBe('同时请求数已满')
+  })
+
+  it('rpm_full outranks seats_full', () => {
+    expect(restrictionCopy(restrictedWith(['rpm_full', 'seats_full']))).toBe(
+      '每分钟请求数已满'
+    )
+  })
+
+  it('seats_full alone still shows 会话占位已满 (no slot-level cause)', () => {
+    expect(restrictionCopy(restrictedWith(['seats_full']))).toBe('会话占位已满')
+  })
+
+  it('sessions_full alone still shows 对话窗口满', () => {
+    expect(restrictionCopy(restrictedWith(['sessions_full']))).toBe('对话窗口满')
+  })
+})

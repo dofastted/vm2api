@@ -154,9 +154,13 @@ type CardMetrics = {
   displayName: string
 }
 
-function buildCardMetrics(vm: Vm, accounts?: UsageAccountRow[]): CardMetrics {
+function buildCardMetrics(
+  vm: Vm,
+  now: number,
+  accounts?: UsageAccountRow[]
+): CardMetrics {
   const win: CardMetrics['win'] = {}
-  for (const w of vmWindows(vm)) win[w.key] = w
+  for (const w of vmWindows(vm, now)) win[w.key] = w
   const h = healthSummary(vm.health_24h)
   const email = slotRawEmail(vm)
   const customName = slotCustomName(vm)
@@ -227,7 +231,7 @@ export function HeatQuotaTile({
   showLabel?: boolean
   compact?: boolean
 }) {
-  const lb = WINDOW_SHORT[windowKey]
+  const lb = WINDOW_SHORT[windowKey] ?? w?.label
   const heightCls = compact ? 'h-[20px]' : 'h-[22px]'
 
   if (!w) {
@@ -674,15 +678,16 @@ function HeatCard({
         {isGemini ? (
           <GeminiHeatQuotaRow vm={vm} now={now} />
         ) : (
-          <div className='grid grid-cols-3 gap-1'>
-            <HeatQuotaTile vm={vm} windowKey='5h' w={m.win['5h']} now={now} />
-            <HeatQuotaTile vm={vm} windowKey='7d' w={m.win['7d']} now={now} />
-            <HeatQuotaTile
-              vm={vm}
-              windowKey='fable'
-              w={m.win.fable}
-              now={now}
-            />
+          <div className='grid auto-cols-fr grid-flow-col gap-1'>
+            {Object.keys(m.win).map((key) => (
+              <HeatQuotaTile
+                key={key}
+                vm={vm}
+                windowKey={key}
+                w={m.win[key]}
+                now={now}
+              />
+            ))}
           </div>
         )}
       </div>
@@ -889,7 +894,7 @@ export function VmHeatmapMatrix({
   }
 
   const cards = useMemo(() => {
-    const list = vms.map((vm) => buildCardMetrics(vm, accounts))
+    const list = vms.map((vm) => buildCardMetrics(vm, now, accounts))
     if (!sort) return list
     const { key, dir } = sort
     return list
@@ -927,7 +932,7 @@ export function VmHeatmapMatrix({
         return dir * (x - y) || a.idx - b.idx
       })
       .map((x) => x.item)
-  }, [vms, accounts, sort])
+  }, [vms, accounts, sort, now])
 
   const sections = useMemo(() => {
     if (!grouped) {

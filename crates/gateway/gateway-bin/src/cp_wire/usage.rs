@@ -352,6 +352,16 @@ pub struct ProbeHostImpl {
 }
 
 impl ProbeHostImpl {
+    fn with_account_activity(&self, id: &str, opts: OauthIngestOpts) -> OauthIngestOpts {
+        let account = self.rt.accounts.quota.account(id);
+        let vm_id = account
+            .as_ref()
+            .and_then(|a| a.get("vm_id"))
+            .and_then(Value::as_str)
+            .unwrap_or(id);
+        opts.with_activity(&self.rt.engine, vm_id, id)
+    }
+
     fn record(&self, id: &str) -> Option<Value> {
         self.rt.slots.vm_store.read(id).ok().flatten().map(|o| {
             vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(o))
@@ -399,7 +409,15 @@ impl ProbeHost for ProbeHostImpl {
     }
 
     fn account(&self, id: &str) -> Option<Value> {
-        self.rt.accounts.get(id).map(Value::Object)
+        let mut acc = self.rt.accounts.get(id)?;
+        if let Some(vm) = acc.get("vm_id").and_then(Value::as_str) {
+            let samples = self
+                .rt
+                .engine
+                .node_quota_samples(&format!("claude_vm:{vm}"), id);
+            super::p6r::merge_passive_windows(&mut acc, samples, now_ms() as f64);
+        }
+        Some(Value::Object(acc))
     }
 
     fn ensure_account(
@@ -428,13 +446,13 @@ impl ProbeHost for ProbeHostImpl {
         let opts = OauthIngestOpts {
             started_at: meta.and_then(|m| m.started_at).map(|s| json!(s)),
             reset_generations: meta.and_then(|m| m.reset_generations.clone()),
-            inflight: f64::from(self.rt.engine.node_inflight(&format!("claude_vm:{id}"))),
             ..Default::default()
         };
         if self.rt.accounts.quota.account(id).is_none() {
             let row = self.rt.accounts.ensure(id, None, None);
             self.rt.accounts.quota.load(row);
         }
+        let opts = self.with_account_activity(id, opts);
         let _ = self
             .rt
             .accounts
@@ -463,6 +481,7 @@ impl ProbeHost for ProbeHostImpl {
             let row = self.rt.accounts.ensure(id, None, None);
             self.rt.accounts.quota.load(row);
         }
+        let opts = self.with_account_activity(id, opts);
         self.rt
             .accounts
             .quota

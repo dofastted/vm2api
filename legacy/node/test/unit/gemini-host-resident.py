@@ -349,6 +349,7 @@ with tempfile.TemporaryDirectory(prefix="gemini-resident-") as temporary:
                             "login": True,
                             "proxy_id": "px-1",
                             "proxy_url": auth_secret_proxy,
+                            "proxy_sha256": hashlib.sha256(auth_secret_proxy.encode()).hexdigest(),
                         },
                     )
                 except impl.Failure as err:

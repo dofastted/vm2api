@@ -9,6 +9,7 @@ import { setSession } from '@/lib/session'
 import {
   GeminiOnboardingNotice,
   GeminiOnboardingPanel,
+  fetchGeminiOnboarding,
   type GeminiOnboarding,
   onboardingNotice,
   retryGeminiOnboarding,
@@ -156,6 +157,46 @@ test('unsafe verification and appeal links are never rendered', () => {
   expect(text(html)).not.toContain('提交申诉')
 })
 
+test('redacts host text and rejects encoded action parameters', () => {
+  for (const field of ['code', 'id_token', 'access_token', 'refresh_token']) {
+    const html = render(
+      <GeminiOnboardingPanel
+        onboarding={onboarding(
+          { status: 'failed', current_step: 'smoke_chat' },
+          {
+            init: {
+              status: 'completed',
+              email: 'socks5://user:SENTINEL@example.test',
+              plan: 'eyJabc.SENTINEL.sig',
+            },
+            smoke_chat: {
+              status: 'failed',
+              error_message: JSON.stringify({ [field]: 'SENTINEL' }),
+              validation_url:
+                'https://accounts.google.com/check?%2563ode=SENTINEL',
+              appeal_url: 'https://support.google.com/help?continue=SENTINEL',
+            },
+          }
+        )}
+      />
+    )
+    expect(html).not.toContain('SENTINEL')
+    expect(html).not.toContain('href=')
+  }
+})
+
+test('orphan pending has a resume action and progress fetch failures are visible', () => {
+  const html = render(
+    <GeminiOnboardingPanel
+      onboarding={onboarding({ status: 'pending' })}
+      resumable
+      retryError='进度读取失败'
+    />
+  )
+  expect(text(html)).toContain('继续接入验证')
+  expect(text(html)).toContain('进度读取失败')
+})
+
 test('retry posts from_failed to the onboarding retry route', async () => {
   const fetchMock = vi.fn(
     async () =>
@@ -186,6 +227,10 @@ test('retry posts from_failed to the onboarding retry route', async () => {
   expect(url).toBe('/api/panel/gemini/environments/g-1/onboarding/retry')
   expect(init.method).toBe('POST')
   expect(JSON.parse(String(init.body))).toEqual({ from_failed: true })
+  const controller = new AbortController()
+  await fetchGeminiOnboarding('g-1', controller.signal)
+  const [, get] = fetchMock.mock.calls[1] as unknown as [string, RequestInit]
+  expect(get.signal).toBe(controller.signal)
 })
 
 test('legacy environments without onboarding are not gated', () => {

@@ -324,6 +324,7 @@ pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Opti
         }
     };
     consider(st.node_cooldown_until_ms);
+    consider(st.kernel_full_until_ms());
     // Expiry of the fixed transient ban window: wake RecoveryWait tickets and resolve it.
     consider(st.transient_ban_until_ms);
     if let Some(tu) = st.temp_unschedulable_until_ms {

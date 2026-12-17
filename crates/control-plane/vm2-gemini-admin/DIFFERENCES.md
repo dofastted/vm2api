@@ -121,9 +121,12 @@ location, Node behaviour, Rust behaviour, why.
     loopback, so it does not depend on the scheduler admitting the gated node.
 34. **Routes.** `GET /:id/onboarding` (view + sanitized onboarding) and
     `POST /:id/onboarding/retry` `{ from_failed = true }` (409 `gemini_oauth_required` without a
-    usable credential, 409 `gemini_operation_busy` while a driver runs). Every onboarding host call
-    carries `proxy_id` + `proxy_url` + `proxy_sha256` of the bound proxy; the host requires the
-    digest (fail-closed).
+    usable credential, 409 `gemini_operation_busy` while a driver runs). Read-only `get`,
+    `onboarding-get` and the final Worker admission check `infer-admit` use only the environment
+    id. Login `terminal-start`, `onboarding-reset` and `onboarding-step` require `proxy_id`,
+    `proxy_url` and `proxy_sha256` of the bound proxy. The host checks the digest in constant
+    time and rejects missing or mismatched values. A public `run_id` derived from the private
+    attempt lets clients discard stale progress after login or reset.
 
 ## Identity and geo (ports)
 

@@ -1765,7 +1765,8 @@ export async function evaluateProtocolIntercept({
         intercept: gateVerdict({ kind: 'block', by: 'refusal', keyword: match.kind }),
         deviceId: match.deviceId,
         fingerprint: match.fingerprint,
-        banDevice: match.kind !== 'device' && !isThirdPartyClientMessage(match.row?.error_message),
+        // A similarity hit blocks this request but is too weak to count as a device strike.
+        banDevice: match.kind === 'exact' && !isThirdPartyClientMessage(match.row?.error_message),
         reason:
           match.kind === 'device' ? 'refusal_device' : match.kind === 'similar' ? 'refusal_similar' : 'refusal_guard',
       })
