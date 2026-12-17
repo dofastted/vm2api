@@ -86,6 +86,7 @@ export type GeminiOAuthImportPayload =
       oauth_client_id?: string
       is_gcp_tos?: boolean
       tos_accepted?: boolean
+      unified?: boolean
       principal_email?: string
       firebase_id_token?: string
       project_id?: string
@@ -99,6 +100,7 @@ export type GeminiOAuthImportPayload =
       oauth_client_id?: string
       is_gcp_tos?: boolean
       tos_accepted?: boolean
+      unified?: boolean
       principal_email?: string
       firebase_id_token?: string
       project_id?: string
@@ -333,6 +335,7 @@ type OptionalAuthMeta = {
   oauth_client_id?: string
   is_gcp_tos?: boolean
   tos_accepted?: boolean
+  unified?: boolean
   principal_email?: string
   firebase_id_token?: string
   project_id?: string
@@ -366,6 +369,7 @@ function extractOptionalAuthMeta(
   let oauthClientId: string | undefined
   let isGcpTos: boolean | undefined
   let tosAccepted: boolean | undefined
+  let unified: boolean | undefined
   let principalEmail: string | undefined
   let firebaseIdToken: string | undefined
   let projectId: string | undefined
@@ -421,6 +425,14 @@ function extractOptionalAuthMeta(
         tosAccepted = raw
       }
     }
+    // AGY >= 1.5.2x unified consumer marker (#4392); only an explicit boolean counts, so a
+    // missing key stays missing instead of being inferred downstream.
+    if (unified === undefined) {
+      const raw = src.unified !== undefined ? src.unified : src.isUnified
+      if (typeof raw === 'boolean') {
+        unified = raw
+      }
+    }
     if (!principalEmail) {
       const raw =
         src.principal_email ??
@@ -465,6 +477,7 @@ function extractOptionalAuthMeta(
     ...(oauthClientId ? { oauth_client_id: oauthClientId } : {}),
     ...(typeof isGcpTos === 'boolean' ? { is_gcp_tos: isGcpTos } : {}),
     ...(typeof tosAccepted === 'boolean' ? { tos_accepted: tosAccepted } : {}),
+    ...(typeof unified === 'boolean' ? { unified } : {}),
     ...(principalEmail ? { principal_email: principalEmail } : {}),
     ...(firebaseIdToken ? { firebase_id_token: firebaseIdToken } : {}),
     ...(projectId ? { project_id: projectId } : {}),
