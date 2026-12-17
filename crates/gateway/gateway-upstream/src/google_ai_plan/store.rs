@@ -34,7 +34,9 @@ use hyper_util::rt::TokioIo;
 use parking_lot::{Mutex as SyncMutex, RwLock};
 use ring::rand::{SecureRandom, SystemRandom};
 use scheduler_core::{ExistingNodeAugment, SchedulerEngine};
-use scheduler_proto::{BackendNodeConfig, NodeCapacityConfig, NodeType, Provider, WeightTierMode};
+use scheduler_proto::{
+    BackendNodeConfig, NodeCapacityConfig, NodeType, Provider, ProviderScope, WeightTierMode,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::Sha256;
@@ -1020,12 +1022,32 @@ impl GoogleAiPlanStore {
             })
             .collect();
 
-        engine.sync_external_nodes_with_augments(
-            "google_ai_plan",
-            nodes,
-            augments,
-            &["__virtual_gemini__", "__virtual_all__"],
-        );
+        // Custom (non-virtual) pools with Gemini members get the standalone accounts as
+        // members too: a `strict_pool` key whose default pool is a custom Gemini group must
+        // be able to schedule onto the standalone accounts (#4162). The overlay injector
+        // only adds members to pools that already exist in the config, so enumerating the
+        // current custom Gemini pools here is sufficient and self-healing across pool
+        // edits (a pool_ids change re-runs the overlay merge).
+        let mut pool_ids: Vec<CompactString> = vec![
+            CompactString::const_new("__virtual_gemini__"),
+            CompactString::const_new("__virtual_all__"),
+        ];
+        for pool in engine.config_snapshot().raw.pools.iter() {
+            let id = pool.id.as_str();
+            if id.starts_with("__virtual") {
+                continue;
+            }
+            let has_gemini = pool.provider_scope == ProviderScope::Google
+                || pool
+                    .members
+                    .iter()
+                    .any(|m| m.node_type == NodeType::GeminiEnv);
+            if has_gemini && !pool_ids.iter().any(|p| p.as_str() == id) {
+                pool_ids.push(pool.id.clone());
+            }
+        }
+        let pool_id_refs: Vec<&str> = pool_ids.iter().map(|p| p.as_str()).collect();
+        engine.sync_external_nodes_with_augments("google_ai_plan", nodes, augments, &pool_id_refs);
     }
 
     async fn resolve_proxy_id_fail_closed(

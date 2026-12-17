@@ -5480,3 +5480,103 @@ async fn audio_transcriptions_route_through_gemini_with_auth_scope_billing_and_g
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #4162: standalone Google AI Plan accounts must join CUSTOM Gemini group pools, not only
+/// the built-in virtual pools — a `strict_pool` key whose default pool is a custom Gemini
+/// group would otherwise never schedule onto them (503 pool_exhausted).
+#[tokio::test]
+async fn standalone_accounts_join_custom_gemini_pools() {
+    use gateway_upstream::StandaloneGoogleAiPlanEnv;
+    let engine = bootstrap_gemini_engine(&["env-a"]);
+    // Add a custom Gemini group pool with one CRAGGemini member.
+    {
+        let mut snap = engine.config_snapshot().raw.clone();
+        snap.config_version += 1;
+        snap.pools.push(PoolConfig {
+            id: CompactString::const_new("team-gemini"),
+            members: vec![PoolMemberConfig {
+                node_key: CompactString::const_new("gemini_env:env-a"),
+                node_type: NodeType::GeminiEnv,
+                node_id: CompactString::const_new("env-a"),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: 1,
+            }],
+            ..Default::default()
+        });
+        let resp = engine.sync_config(scheduler_proto::ConfigSyncRequest {
+            config_version: snap.config_version,
+            config_snapshot: snap,
+        });
+        assert!(resp.ok && resp.applied, "custom pool must be synced");
+    }
+
+    let dir = temp_test_dir("custom-pool-join");
+    let gap_store = GoogleAiPlanStore::new(dir.clone(), None).unwrap();
+    gap_store
+        .upsert_standalone_env(StandaloneGoogleAiPlanEnv {
+            id: "gap-standalone-1".to_owned(),
+            name: "standalone-1".to_owned(),
+            proxy_id: None,
+            proxy_url: None,
+            schedulable: true,
+            schedule_level: 5,
+            weight: 10,
+            created_at_ms: current_time_ms(),
+            updated_at_ms: current_time_ms(),
+        })
+        .await
+        .unwrap();
+    let cred = StoredGoogleAiPlanCredential {
+        access_token: "tok-standalone".to_owned(),
+        refresh_token: "rt-standalone".to_owned(),
+        expires_at_ms: current_time_ms() + 3_600_000,
+        dpop_key: generate_dpop_key().unwrap(),
+        dpop_nonce: None,
+        granted_scopes: vec!["openid".to_owned()],
+        email: Some("standalone@ultra.dev".to_owned()),
+        sub: Some("sub-standalone".to_owned()),
+        reauth_required: false,
+        last_error: None,
+        updated_at_ms: current_time_ms(),
+    };
+    gap_store
+        .save_credential("gap-standalone-1", cred)
+        .await
+        .unwrap();
+
+    gap_store.sync_standalone_envs_to_scheduler(&engine);
+
+    let snap = engine.config_snapshot();
+    let custom = snap
+        .raw
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "team-gemini")
+        .expect("custom pool present");
+    assert!(
+        custom
+            .members
+            .iter()
+            .any(|m| m.node_key.as_str() == "gemini_env:gap-standalone-1"),
+        "standalone account must join the custom Gemini group pool: {:?}",
+        custom.members
+    );
+    // The built-in virtual pools keep it as well.
+    let virtual_gemini = snap
+        .raw
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "__virtual_gemini__")
+        .unwrap();
+    assert!(
+        virtual_gemini
+            .members
+            .iter()
+            .any(|m| m.node_key.as_str() == "gemini_env:gap-standalone-1"),
+        "standalone account must stay in __virtual_gemini__"
+    );
+}
