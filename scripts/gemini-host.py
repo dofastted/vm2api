@@ -2356,7 +2356,12 @@ def _safe_error_action_url(value):
     if not re.fullmatch(r"/[A-Za-z0-9._~/-]+", parts.path) or _SAFE_ERROR_SECRET_RE.search(candidate):
         return None
     if parts.query and not all(
-        re.fullmatch(r"(?:plt|sarp|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+", item)
+        re.fullmatch(
+            r"(?:(?:plt|sarp|scc|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+"
+            r"|authuser"
+            r"|continue=https://developers\.google\.com/gemini-code-assist/auth/[A-Za-z0-9._~/-]+)",
+            item,
+        )
         for item in parts.query.split("&")
     ):
         return None
@@ -9570,6 +9575,57 @@ class Host:
         self._schedule_warm_locked(identifier, force=True)
         return True
 
+    def _extract_validation_url_from_cli_logs(self, env):
+        if not isinstance(env, dict):
+            return None
+        env_id = env.get("id")
+        profile_name = env.get("profile")
+        if not isinstance(env_id, str) or not env_id or not isinstance(profile_name, str) or not profile_name:
+            return None
+        log_dir = self.directory / env_id / profile_name / "home" / ".gemini" / "antigravity-cli" / "log"
+        try:
+            dir_stat = log_dir.lstat()
+            if not stat.S_ISDIR(dir_stat.st_mode):
+                return None
+            candidates = []
+            for entry in log_dir.iterdir():
+                if not entry.name.startswith("cli-") or not entry.name.endswith(".log"):
+                    continue
+                try:
+                    info = entry.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    candidates.append((info.st_mtime_ns, entry))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for _, log_path in candidates[:2]:
+                fd = None
+                try:
+                    fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW)
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    size = info.st_size
+                    if size <= 0:
+                        continue
+                    tail_bytes = min(size, 65536)
+                    if size > tail_bytes:
+                        os.lseek(fd, size - tail_bytes, os.SEEK_SET)
+                    raw = os.read(fd, tail_bytes).decode("utf-8", "replace")
+                except OSError:
+                    continue
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                matches = re.findall(r'"validation_url"\s*:\s*"([^"\\]+)"', raw)
+                for candidate in reversed(matches):
+                    safe = _safe_error_action_url(candidate)
+                    if safe:
+                        return safe
+        except OSError:
+            return None
+        return None
+
     def _clear_eligibility_verified_on_failure_locked(
         self,
         identifier,
@@ -9603,6 +9659,8 @@ class Host:
         if error_code == "gemini_account_suspended" and not safe_reason:
             safe_reason = "ACCOUNT_SUSPENDED"
         safe_url = _safe_error_action_url(validation_url)
+        if safe_url is None and error_code == "gemini_account_verification_required":
+            safe_url = self._extract_validation_url_from_cli_logs(env)
         account.pop("eligibility_verified_at", None)
         account["eligibility"] = mapped
         account["error_code"] = error_code
@@ -11574,20 +11632,23 @@ class Host:
         except native_module().NativeFailure as err:
             timed_out = time.monotonic() >= deadline
             code = "gemini_inference_timeout" if timed_out else err.code
+            resolved_validation_url = _safe_error_action_url(err.validation_url)
+            if resolved_validation_url is None and code == "gemini_account_verification_required":
+                resolved_validation_url = self._extract_validation_url_from_cli_logs(env)
             self.finish_inference(
                 evidence,
                 "failed",
                 code,
                 detail=err.message,
                 upstream_reason=err.upstream_reason,
-                validation_url=err.validation_url,
+                validation_url=resolved_validation_url,
             )
             return {
                 "ok": False,
                 "error_code": code if code in ONBOARDING_ERROR_CODES else "gemini_inference_failed",
                 "error_message": err.message,
                 "upstream_reason": err.upstream_reason,
-                "validation_url": err.validation_url,
+                "validation_url": resolved_validation_url,
                 "model": model,
                 "_evidence": (evidence, proxy_digest),
             }
@@ -15870,7 +15931,9 @@ class Host:
             else:
                 safe_msg = None
             upstream_reason = None if diagnostic is not None else getattr(error, "upstream_reason", None)
-            validation_url = None if diagnostic is not None else getattr(error, "validation_url", None)
+            validation_url = None if diagnostic is not None else _safe_error_action_url(getattr(error, "validation_url", None))
+            if validation_url is None and code == "gemini_account_verification_required":
+                validation_url = self._extract_validation_url_from_cli_logs(ctx.get("env"))
             limit = None if diagnostic is not None else getattr(error, "limit", None)
             actual = None if diagnostic is not None else getattr(error, "actual", None)
             if code in (
