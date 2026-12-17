@@ -1270,8 +1270,11 @@ pub fn shanghai_day_start_iso(now: i64) -> String {
 
 // --------------------------------------------------------------------------- unpack / assemble
 
+/// One unpacked rollup row: raw row, optional (5h, 7d, fable) utilisation, assembled object.
+type UnpackedRow = (Value, Option<(f64, f64, f64)>, Obj);
+
 struct Unpacked {
-    all_rows: Vec<(Value, Option<(f64, f64, f64)>, Obj)>,
+    all_rows: Vec<UnpackedRow>,
     today: Vec<Obj>,
     five: indexmap::IndexMap<String, Obj>,
     seven: indexmap::IndexMap<String, Obj>,

@@ -6477,7 +6477,8 @@ fn enqueue_client_cancelled_usage_log(
     });
     let up_model_str = upstream_model.unwrap_or_default();
 
-    let mut billed_snapshot: Option<(
+    // (input, output, cache_read, cache_total, cost, extra, image_model, service_tier)
+    type BilledSnapshot = (
         u64,
         u64,
         u64,
@@ -6486,7 +6487,8 @@ fn enqueue_client_cancelled_usage_log(
         ExtraBillingUsage,
         Option<String>,
         Option<String>,
-    )> = None;
+    );
+    let mut billed_snapshot: Option<BilledSnapshot> = None;
     let mut billing_pending: Option<(BillingDelta, bool)> = None;
 
     if let Some(b) = billing {
