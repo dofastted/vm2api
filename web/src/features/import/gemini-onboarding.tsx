@@ -347,12 +347,13 @@ export function GeminiOnboardingProgress({
   const onboarding = current?.onboarding ?? attempt ?? null
   const environment = current?.environment
   // Legacy hosts omit run_id and reuse started_at across retries.
+  const runId = attempt?.run_id || current?.onboarding?.run_id
   const confirmed =
-    attempt?.run_id &&
+    runId &&
     current?.onboarding?.status === 'completed' &&
-    current.onboarding.run_id === attempt.run_id &&
+    current.onboarding.run_id === runId &&
     environment?.onboarding?.status === 'completed' &&
-    environment.onboarding.run_id === attempt.run_id
+    environment.onboarding.run_id === runId
       ? environment
       : undefined
 
