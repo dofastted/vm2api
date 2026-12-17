@@ -7610,6 +7610,13 @@ impl SchedulerEngine {
         }
     }
 
+    /// Whether `node_key` is present in the current config snapshot. Telemetry for an
+    /// unknown node is dropped by the scheduler anyway; the check lets callers bail out
+    /// before pushing a fact onto a node the account no longer backs.
+    pub fn node_configured(&self, node_key: &str) -> bool {
+        self.config.load().get_node(node_key).is_some()
+    }
+
     /// Actual 5h / 7d observations for the current credential, in window order.
     pub fn node_quota_samples(
         &self,

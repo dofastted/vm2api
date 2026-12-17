@@ -36,21 +36,39 @@ use vm2_sched_helpers::dataplane::uds::{KernelClient, TransportError, token_head
 /// [`vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission`].
 pub fn push_official_quota_admission(
     engine: &SchedulerEngine,
-    vm_id: &str,
-    unified: Option<&Value>,
+    account: Option<&Map<String, Value>>,
 ) {
-    let now_ms = now_ms() as u64;
-    let Some(facts) =
-        vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission(unified, now_ms)
+    let Some(acc) = account else { return };
+    // The node key is the slot (`claude_vm:<vm_id>`), not the account UUID the row is
+    // usually keyed by. The binding, not the ingest id, owns the node.
+    let Some(vm_id) = acc
+        .get("vm_id")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
     else {
         return;
     };
+    // The node must be configured in the current snapshot: an unregistered key would be
+    // silently dropped by the scheduler anyway, and checking here keeps a rebind race
+    // from pushing the fact onto a node the account no longer backs.
+    let node_key = CompactString::from(format!("claude_vm:{vm_id}"));
+    if !engine.node_configured(&node_key) {
+        return;
+    }
+    let now_ms = now_ms() as u64;
+    let Some(facts) = vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission(
+        acc.get("unified"),
+        now_ms,
+    ) else {
+        return;
+    };
     let update = NodeTelemetryUpdate {
-        node_key: CompactString::from(format!("claude_vm:{vm_id}")),
+        node_key,
         quota_util_5h_pct: facts.util_5h_pct,
         quota_util_7d_pct: facts.util_7d_pct,
         quota_reset_5h_at_ms: facts.reset_5h_at_ms.map(Some),
         quota_reset_7d_at_ms: facts.reset_7d_at_ms.map(Some),
+        quota_official_probe: Some(true),
         ..Default::default()
     };
     let source = TelemetrySource::DataPlane;
@@ -61,19 +79,6 @@ pub fn push_official_quota_admission(
             nodes: vec![update],
         },
     );
-}
-
-/// Slot id of a persisted account row: its `vm_id` binding, else the id it was ingested
-/// under (accounts that were never rebound are keyed by the slot id itself).
-fn official_admission_vm_id<'a>(
-    account: &'a serde_json::Map<String, Value>,
-    ingest_id: &'a str,
-) -> &'a str {
-    account
-        .get("vm_id")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(ingest_id)
 }
 
 fn now_ms() -> i64 {
@@ -511,17 +516,10 @@ impl ProbeHost for ProbeHostImpl {
             .quota
             .ingest_oauth_usage(id, result, &opts, now_ms() as f64)
             .map(|(saved, _)| saved);
-        if let Some(acc) = &saved {
-            // The probe's official windows are now persisted: surface a hard rejected/100%
-            // reading to the scheduler so the quota gate stops dispatching until the reset.
-            // `id` here is the account id (`claude.account_uuid` when known), while the
-            // scheduler keys nodes by slot: resolve the bound vm like `with_account_activity`.
-            push_official_quota_admission(
-                &self.rt.engine,
-                official_admission_vm_id(acc, id),
-                acc.get("unified"),
-            );
-        }
+        // The probe's official windows are now persisted: surface a hard rejected/100%
+        // reading to the scheduler so the quota gate stops dispatching until the reset.
+        // Fail-closed: no push for healthy readings (the gate releases at the reset).
+        push_official_quota_admission(&self.rt.engine, saved.as_ref());
     }
 
     fn ingest_active(
@@ -550,7 +548,10 @@ impl ProbeHost for ProbeHostImpl {
             .accounts
             .quota
             .ingest_oauth_usage(id, result, &opts, now_ms() as f64)
-            .map(|(_, o)| o.calibration)
+            .map(|(saved, o)| {
+                push_official_quota_admission(&self.rt.engine, Some(&saved));
+                o.calibration
+            })
             .filter(|c| !c.is_null())
     }
 
@@ -1029,36 +1030,125 @@ impl vm2_oauth::reset_redeem::ResetHost for ResetPorts {
 mod official_admission_push_tests {
     use super::*;
 
+    fn boot_engine_with_node(node_key: &str, account: &str) -> SchedulerEngine {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-official-push-test"),
+            role: scheduler_proto::Role::Leader,
+            config_version: Some(1),
+            config_snapshot: scheduler_proto::ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![scheduler_proto::BackendNodeConfig {
+                    node_key: CompactString::from(node_key),
+                    node_type: scheduler_proto::NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-test"),
+                    provider: scheduler_proto::Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: scheduler_proto::WeightTierMode::Manual,
+                    weight_tier: 8,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: scheduler_proto::NodeCapacityConfig {
+                        max_concurrency: 2,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: Some(CompactString::from(account)),
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![scheduler_proto::PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![scheduler_proto::PoolMemberConfig {
+                        node_key: CompactString::from(node_key),
+                        node_type: scheduler_proto::NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-test"),
+                        enabled: true,
+                        member_role: scheduler_proto::MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            active_sticky_bindings: vec![],
+            active_penalties: vec![],
+            initial_telemetry: vec![],
+            sticky_reset_watermarks: vec![],
+            ..Default::default()
+        });
+        engine
+    }
+
     /// The ingest-side bridge is real glue: a persisted rejected probe row must reach the
-    /// engine as a `DataPlane` batch and install the 100% reading on the node.
+    /// engine as a `DataPlane` batch, install the 100% reading on the node keyed by the
+    /// row's `vm_id` binding (not the account UUID), and stay out of the passive sample
+    /// cache (a probe sample would merge back into `unified.headers` and suppress the
+    /// probe itself on every later round).
     #[test]
     fn push_official_quota_admission_installs_blocked_reading() {
-        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let node_key = "claude_vm:vm-test";
+        let engine = boot_engine_with_node(node_key, "acct-push");
         let future_reset_ms = engine.now_ms() + 3_600_000;
         let reset_iso = vm2_sched_helpers::dataplane::window::iso(future_reset_ms as f64);
         let unified = json!({
             "official": { "5h": { "utilization": 1.0, "reset": reset_iso, "status": "rejected" } },
             "quota_observed_at": { "official": { "5h": reset_iso } },
         });
-        push_official_quota_admission(&engine, "vm-test", Some(&unified));
-        // No node registered under this key: the batch is a no-op but must not panic.
+        // Row keyed by the account UUID, carrying the slot binding: production shape.
+        let account = json!({
+            "id": "acc-uuid-1",
+            "vm_id": "vm-test",
+            "unified": unified,
+        });
+        let account = account.as_object().cloned().unwrap();
+        push_official_quota_admission(&engine, Some(&account));
         let live = engine.live_snapshot();
+        let node = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == node_key)
+            .expect("node present");
+        assert_eq!(
+            node.quota_util_5h_pct, 100.0,
+            "blocked official probe must install the 100% reading"
+        );
         assert!(
-            live.nodes
+            engine
+                .node_quota_samples(node_key, "acct-push")
                 .iter()
-                .all(|n| n.node_key.as_str() != "claude_vm:vm-test")
+                .all(Option::is_none),
+            "official probe must not enter the passive quota sample cache"
         );
     }
 
-    /// The probe ingests under `claude.account_uuid`; the scheduler node is keyed by slot.
+    /// An account whose bound VM is not configured yields no telemetry and must not panic.
     #[test]
-    fn official_admission_targets_the_bound_slot_not_the_account_uuid() {
-        let obj = |v: Value| v.as_object().cloned().unwrap_or_default();
-        let bound = obj(json!({ "id": "acc-uuid-1", "vm_id": "vm-7" }));
-        assert_eq!(official_admission_vm_id(&bound, "acc-uuid-1"), "vm-7");
-        let unbound = obj(json!({ "id": "vm-7" }));
-        assert_eq!(official_admission_vm_id(&unbound, "vm-7"), "vm-7");
-        let empty = obj(json!({ "id": "vm-7", "vm_id": "" }));
-        assert_eq!(official_admission_vm_id(&empty, "vm-7"), "vm-7");
+    fn push_official_quota_admission_skips_unconfigured_node() {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let future_reset_ms = engine.now_ms() + 3_600_000;
+        let reset_iso = vm2_sched_helpers::dataplane::window::iso(future_reset_ms as f64);
+        let account = json!({
+            "vm_id": "vm-ghost",
+            "unified": {
+                "official": { "5h": { "utilization": 1.0, "reset": reset_iso, "status": "rejected" } },
+                "quota_observed_at": { "official": { "5h": reset_iso } },
+            },
+        });
+        let account = account.as_object().cloned().unwrap();
+        push_official_quota_admission(&engine, Some(&account));
+        assert!(engine.live_snapshot().nodes.is_empty());
     }
 }

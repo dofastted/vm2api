@@ -135,6 +135,13 @@ pub struct NodeTelemetryUpdate {
         with = "crate::serde_patch::double_option"
     )]
     pub quota_reset_7d_at_ms: Option<Option<u64>>,
+    /// True when the quota fields of this update come from the official `/usage` probe
+    /// (an admission fact), not from a passive response-header observation. The node
+    /// state keeps such readings out of the passive `quota_samples` cache: a probe
+    /// sample merged back into `unified.headers` would look newer than the probe itself
+    /// and suppress every later probe for that window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_official_probe: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to
