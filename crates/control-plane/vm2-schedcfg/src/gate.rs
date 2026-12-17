@@ -106,6 +106,17 @@ pub fn kernel_reachable(h: Js<'_>) -> bool {
         && vm2_sched_helpers::slotjobs::health::cli_ready(h)
 }
 
+/// `ready_slots` of the wrap kernel as a whole number, when it reports one. `None` for
+/// anything but a non-negative integer: a missing field, a string, or a negative number all
+/// mean "not reported", which leaves admission to the seat estimate.
+pub fn extract_kernel_ready_slots(h: Js<'_>) -> Option<u32> {
+    let Value::Number(n) = prop(h, "ready_slots")? else {
+        return None;
+    };
+    let n = n.as_f64()?;
+    (n.fract() == 0.0 && n >= 0.0).then_some(n as u32)
+}
+
 /// `extractKernelMaxConcurrency(health)` (pool-scheduler.mjs:131).
 pub fn extract_kernel_max_concurrency(h: Js<'_>) -> Option<u32> {
     let Some(Value::Object(_)) = h else {

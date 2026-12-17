@@ -5048,7 +5048,14 @@ impl SchedulerEngine {
             // Concurrency & kernel-saturation limit (SSOT: `node.capacity` already resolves
             // inherited tier defaults vs. per-slot overrides, matching `admission` / `live_snapshot`).
             let eff_max_concurrency = st.effective_max_concurrency(cap);
+            // A wrap kernel that reports `ready_slots == 0` has every resident process slot
+            // taken: a NEW session would be refused by the kernel itself with its local
+            // no-capacity 503. A session already resident on it (own sticky session continuing)
+            // still gets served by its own live process.
+            let kernel_slots_full =
+                !is_admin_pin && !continuing_own_session && st.kernel_ready_slots == Some(0);
             if (!is_admin_pin && st.kernel_busy)
+                || kernel_slots_full
                 || eff_max_concurrency == 0
                 || st.effective_in_flight() >= eff_max_concurrency
             {
@@ -7323,6 +7330,7 @@ impl SchedulerEngine {
                         max_concurrency: cap.max_concurrency,
                         effective_max_concurrency: st.effective_max_concurrency(cap),
                         kernel_busy: st.kernel_busy,
+                        kernel_ready_slots: st.kernel_ready_slots,
                         active_sessions: occupied_sessions_count,
                         max_sessions: cap.max_sessions,
                         active_primary_sessions: occupied_primary_count,
@@ -7381,6 +7389,7 @@ impl SchedulerEngine {
                         max_concurrency: cap.max_concurrency,
                         effective_max_concurrency: cap.max_concurrency,
                         kernel_busy: false,
+                        kernel_ready_slots: None,
                         active_sessions: 0,
                         max_sessions: cap.max_sessions,
                         active_primary_sessions: 0,

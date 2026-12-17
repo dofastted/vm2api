@@ -163,6 +163,12 @@ pub struct NodeTelemetryUpdate {
     /// without flipping `schedulable` or evicting sticky pins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel_busy: Option<bool>,
+    /// Free process slots of the wrap kernel (`ready_slots` from `/internal/health`),
+    /// when it reports a number. `Some(0)` means every resident `cli-node` process
+    /// slot is taken, so a NEW session would be refused by the kernel itself;
+    /// `None` (no numeric report) leaves admission to the seat estimate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_ready_slots: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_capabilities: Option<BTreeMap<String, bool>>,
     #[serde(
@@ -844,6 +850,8 @@ pub struct LiveNodeSnapshot {
     pub effective_max_concurrency: u32,
     #[serde(default)]
     pub kernel_busy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_ready_slots: Option<u32>,
     pub active_sessions: u32,
     pub max_sessions: u32,
     pub active_primary_sessions: u32,

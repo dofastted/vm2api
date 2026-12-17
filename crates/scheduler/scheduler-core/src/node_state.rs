@@ -30,6 +30,9 @@ pub const FLAG_PROBE_IN_FLIGHT: u16 = 1 << 8;
 pub const FLAG_COLD_INSPECT: u16 = 1 << 9;
 /// Set when `sink_seq > 0` was caused by HTTP 429 rate-limiting (global `restricted_band = 1`).
 pub const FLAG_SINK_RATE_LIMIT: u16 = 1 << 10;
+/// Set when the kernel reported a numeric `ready_slots == 0`: every resident process slot of
+/// the wrap kernel is taken, so a NEW session would be refused by the kernel itself.
+pub const FLAG_KERNEL_SLOTS_FULL: u16 = 1 << 11;
 
 /// Effective `sink_seq` at `now_ms`.
 ///
@@ -117,6 +120,8 @@ pub struct AtomicNodeFast {
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
     pub soonest_reset_at_ms: AtomicU64,
+    /// `ready_slots` of the wrap kernel, when it reports a number (`u32::MAX` = not reported).
+    pub kernel_ready_slots: AtomicU32,
 }
 
 impl Default for AtomicNodeFast {
@@ -142,6 +147,7 @@ impl Default for AtomicNodeFast {
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
             soonest_reset_at_ms: AtomicU64::new(0),
+            kernel_ready_slots: AtomicU32::new(u32::MAX),
         }
     }
 }
@@ -265,6 +271,7 @@ impl AtomicNodeFast {
                 now_ms,
             ),
             kernel_busy: (flags & FLAG_KERNEL_BUSY) != 0,
+            kernel_ready_slots: self.kernel_ready_slots.load(Ordering::Acquire),
         }
     }
 }
@@ -318,6 +325,9 @@ pub struct NodeMutable {
     pub cached_cfg_max_concurrency: Option<u32>,
     pub kernel_busy: bool,
     pub dataplane_reported_kernel_busy: bool,
+    /// Free process slots of the wrap kernel when it reports a number (`ready_slots`);
+    /// `None` = no numeric report, admission falls back to the seat estimate.
+    pub kernel_ready_slots: Option<u32>,
 
     // Live capacity / concurrency state
     pub in_flight: u32,
@@ -440,6 +450,7 @@ impl Default for NodeMutable {
             cached_cfg_max_concurrency: None,
             kernel_busy: false,
             dataplane_reported_kernel_busy: false,
+            kernel_ready_slots: None,
             in_flight: 0,
             live_leases: HashSet::new(),
             committed_leases: HashSet::new(),
@@ -583,6 +594,9 @@ impl NodeMutable {
         if self.kernel_busy {
             f |= FLAG_KERNEL_BUSY;
         }
+        if self.kernel_ready_slots == Some(0) {
+            f |= FLAG_KERNEL_SLOTS_FULL;
+        }
         if !self.effective_schedulable() {
             f |= FLAG_UNSCHEDULABLE;
         }
@@ -684,6 +698,10 @@ impl NodeMutable {
             .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
         fast.daily_sessions_used
             .store(self.daily_sessions_used, Ordering::Release);
+        fast.kernel_ready_slots.store(
+            self.kernel_ready_slots.unwrap_or(u32::MAX),
+            Ordering::Release,
+        );
         let max_recent = self
             .recent_sessions
             .iter()
@@ -1049,6 +1067,14 @@ impl NodeMutable {
                 self.kernel_busy = v;
             }
         }
+        if let Some(v) = upd.kernel_ready_slots {
+            if !control_plane_only {
+                if self.kernel_ready_slots == Some(0) && v > 0 {
+                    became_freer = true;
+                }
+                self.kernel_ready_slots = Some(v);
+            }
+        }
         if (!prev_eff_sched && self.effective_schedulable())
             || (!prev_eff_lic && self.effective_crag_license_ok())
         {
@@ -1317,6 +1343,7 @@ impl NodeMutable {
             soonest_reset_at_ms: self.compute_soonest_reset_at(now_ms),
             sink_seq: self.effective_sink_seq(now_ms),
             kernel_busy: self.kernel_busy,
+            kernel_ready_slots: self.kernel_ready_slots.unwrap_or(u32::MAX),
         }
     }
 
@@ -1338,6 +1365,7 @@ impl NodeMutable {
             soonest_reset_at_ms: self.compute_soonest_reset_unfiltered(),
             sink_seq: self.sink_seq,
             kernel_busy: self.kernel_busy,
+            kernel_ready_slots: self.kernel_ready_slots.unwrap_or(u32::MAX),
         }
     }
 }
@@ -1439,6 +1467,8 @@ pub struct NodeMetricsSnapshot {
     pub soonest_reset_at_ms: Option<u64>,
     pub sink_seq: u64,
     pub kernel_busy: bool,
+    /// Free process slots of the wrap kernel (`u32::MAX` = not reported).
+    pub kernel_ready_slots: u32,
 }
 
 impl NodeMetricsSnapshot {
@@ -1450,6 +1480,7 @@ impl NodeMetricsSnapshot {
     #[inline]
     pub fn has_free_slot(&self) -> bool {
         !self.kernel_busy
+            && self.kernel_ready_slots > 0
             && self.max_concurrency > 0
             && self.in_flight < self.max_concurrency
             && (self.max_sessions == 0 || self.active_sessions < self.max_sessions)

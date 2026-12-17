@@ -366,6 +366,7 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
                     "schedulable": ok,
                     "unschedulable_reason": if ok { Value::Null } else { Value::from("worker_unhealthy") },
                     "kernel_busy": busy,
+                    "kernel_ready_slots": vm2_schedcfg::gate::extract_kernel_ready_slots(Some(&kept)),
                     "runtime_max_concurrency": vm2_schedcfg::gate::extract_kernel_max_concurrency(Some(&kept)),
                 })
             };

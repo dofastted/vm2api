@@ -1136,6 +1136,7 @@ pub fn classify_node_with_state(
             soonest_reset_at_ms: None,
             sink_seq: 0,
             kernel_busy: false,
+            kernel_ready_slots: u32::MAX,
         },
     };
 
