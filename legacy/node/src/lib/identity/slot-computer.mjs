@@ -431,8 +431,12 @@ export function ensureDockerSlotPasswdFiles(projectRoot, vm, { uid, gid, basePas
   if (process.platform !== 'win32') fs.chmodSync(dir, 0o755)
   const passwdPath = path.join(dir, 'passwd')
   const groupPath = path.join(dir, 'group')
-  writeFileAtomicMode644(passwdPath, passwd)
-  writeFileAtomicMode644(groupPath, group)
+  // Docker bind-mounts these paths as /etc/passwd and /etc/group. If an
+  // interrupted or concurrent creator left a directory at either path,
+  // replace it before writing the file instead of letting renameSync fail
+  // with EISDIR and leaving the slot permanently offline.
+  overwriteRegularFileInPlaceOrCreate(passwdPath, passwd)
+  overwriteRegularFileInPlaceOrCreate(groupPath, group)
   return { dir, passwdPath, groupPath, username, uid: Number(uid), gid: Number(gid), homeDir }
 }
 
