@@ -28,9 +28,7 @@ pub struct PinnedRelease {
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
         tag: "payload-2026.12.17-crag-6.0.31",
-        label: Some(
-            "6.0.31（推荐）工作目录仅取自调用方，缺失的系统环境字段由当前槽位补齐",
-        ),
+        label: Some("6.0.31（推荐）工作目录仅取自调用方，缺失的系统环境字段由当前槽位补齐"),
         size: 204487071,
         manifest_sha256: "753cd438c59dbf23372f6daa32bb3ebc5774d0cc801f36d925ddaa2c4e33cd09",
         sha256: "4d34986146fb3e9ebddfbc3032dafdf564493f1902110ff3f64a1e2aa5756bec",
