@@ -249,12 +249,16 @@ unixTest(
     assert.match(joined, /user,id=net0,hostfwd=tcp:127\.0\.0\.1:2222-:22\b/)
     assert.match(joined, /vhost-vsock-pci,id=vsock0,guest-cid=1042/)
     assert.match(joined, new RegExp(`-uuid ${SAMPLE_UUID}`))
-    for (const ty of ['type=0,', 'type=1,', 'type=2,', 'type=3,', 'type=4,', 'type=17,']) {
+    for (const ty of ['type=0,', 'type=1,', 'type=2,', 'type=3,', 'type=4,']) {
       assert.ok(
         plan.qemu.some((arg) => arg.startsWith(ty)),
         `missing SMBIOS ${ty}`,
       )
     }
+    assert.ok(
+      !plan.qemu.some((arg) => arg.startsWith('type=17,')),
+      'a 1024M slot drops the OEM SMBIOS Type 17 so QEMU derives it from -m',
+    )
     assert.doesNotMatch(joined, /virtio-9p-pci/)
     assert.doesNotMatch(joined, /seed\.iso/)
     assert.ok(plan.virtiofsd.includes('--readonly'))
@@ -262,7 +266,7 @@ unixTest(
     assert.match(plan.socat_kernel.join(' '), /VSOCK-CONNECT:1042:7070/)
     assert.match(plan.socat_agent.join(' '), /VSOCK-CONNECT:1042:7071/)
 
-    // Hardware profile with 16 GiB RAM / 12 vCPU must be clamped to host slot ceiling while keeping SMBIOS Type 17.
+    // Hardware profile with 16 GiB RAM / 12 vCPU must be clamped to host slot ceiling, dropping its 16 GiB SMBIOS Type 17.
     const bigHw = path.join(tmp, 'big-hardware.json')
     fs.writeFileSync(
       bigHw,
@@ -290,8 +294,8 @@ unixTest(
     assert.match(clampedJoined, /-m 1536 -smp 2\b/)
     assert.match(clampedJoined, /memory-backend-memfd,id=mem0,size=1536M,share=on/)
     assert.ok(
-      clamped.qemu.some((arg) => arg.startsWith('type=17,')),
-      'SMBIOS Type 17 must remain intact when RAM is clamped',
+      !clamped.qemu.some((arg) => arg.startsWith('type=17,')),
+      'a clamped slot must drop the mismatched OEM SMBIOS Type 17',
     )
   },
 )
@@ -336,6 +340,8 @@ unixTest('kin-kvm-entry legacy mode stays 100% backward compatible while support
   const plan = runEntryDryRun(tmp, {
     KIN_KVM_MODE: 'legacy',
     KIN_KVM_APPLY_HW_PLAN: '0',
+    // Above the 4096M pruning line the OEM Type 17 DIMMs pass through unchanged.
+    KIN_KVM_MEMORY_MB: '8192',
   })
 
   assert.equal(plan.mode, 'legacy')
@@ -731,12 +737,23 @@ unixTest('macOS slot computer: persona tools reach the state disk 0755 and the C
   fs.mkdirSync(hwDir)
   fs.writeFileSync(
     path.join(hwDir, 'hardware.json'),
-    JSON.stringify({ cpu_brand: '11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz', cpu_family: 6, cpu_model: 140, cpu_stepping: 1 }),
+    JSON.stringify({
+      cpu_brand: '11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz',
+      cpu_family: 6,
+      cpu_model: 140,
+      cpu_stepping: 1,
+    }),
   )
   fs.writeFileSync(path.join(hwDir, 'macos_persona.json'), '{"macos_product_version":"14.5"}')
   const planOut = execFileSync(
     '/bin/bash',
-    ['-ceu', '. "$1"; load_hw_plan "$2/hardware.json"; printf "%s|%s" "$CPU_MODEL" "${not_applied:-}"', '--', LOAD_HW_PLAN, hwDir],
+    [
+      '-ceu',
+      '. "$1"; load_hw_plan "$2/hardware.json"; printf "%s|%s" "$CPU_MODEL" "${not_applied:-}"',
+      '--',
+      LOAD_HW_PLAN,
+      hwDir,
+    ],
     { encoding: 'utf8', env: { ...process.env, KIN_KVM_ACCEL: 'kvm', KIN_KVM_HOST_CPU_VENDOR: 'amd' } },
   )
   const [cpu, skipped] = planOut.split('|')
@@ -771,7 +788,13 @@ unixTest('macOS slot computer: persona tools reach the state disk 0755 and the C
   // A persona that is not a JSON object fails the boot closed.
   fs.writeFileSync(path.join(fp, 'macos_persona.json'), '[]')
   assert.throws(
-    () => runEntryDryRun(tmp, { KIN_KVM_MODE: 'custom-erofs', KIN_KVM_STORE_MODE: 'auto', KIN_KVM_VSOCK_CID: '1044', KIN_KVM_DRY_RUN_VSOCK: '1' }),
+    () =>
+      runEntryDryRun(tmp, {
+        KIN_KVM_MODE: 'custom-erofs',
+        KIN_KVM_STORE_MODE: 'auto',
+        KIN_KVM_VSOCK_CID: '1044',
+        KIN_KVM_DRY_RUN_VSOCK: '1',
+      }),
     /macos_persona\.json is not a JSON object/,
   )
 

@@ -506,7 +506,7 @@ ensure_state_ext4() {
 KIN_VM_ID=$KIN_VM_ID
 KIN_VM_NAME=$KIN_VM_NAME
 KIN_VM_OS=$KIN_VM_OS
-TZ=$TZ
+TZ=${TZ:-}
 LANG=$LANG
 EOF
   chmod 0644 "$stage/slot.env"
@@ -699,7 +699,7 @@ sync_state_ext4_boot_files() {
     "$EFFECTIVE_TRANSPORT" \
     "$KIN_KVM_VSOCK_PORT" \
     "$KIN_KVM_AGENT_VSOCK_PORT" \
-    "$TZ" \
+    "${TZ:-}" \
     "$LANG" \
     "$KIN_SLOT_USER" \
     "$KIN_SLOT_UID" \
