@@ -1118,7 +1118,7 @@ pub fn classify_node_with_state(
         transient_ban: st_opt.and_then(|st| transient_ban_explain(st, now_ms)),
     };
 
-    let metrics = match st_opt {
+    let mut metrics = match st_opt {
         Some(st) => st.snapshot_metrics_at(&node.capacity, now_ms),
         None => NodeMetricsSnapshot {
             in_flight: 0,
@@ -1136,8 +1136,10 @@ pub fn classify_node_with_state(
             soonest_reset_at_ms: None,
             sink_seq: 0,
             kernel_busy: false,
+            kernel_slots_full: false,
         },
     };
+    metrics.kernel_slots_full &= !continuing_own_session;
 
     // --- 1. Hard Unavailable checks ---
     if !member.enabled {
@@ -1711,7 +1713,8 @@ pub fn classify_node(
                 && cd_until <= now_ms
                 && (earliest_held_exp == 0 || earliest_held_exp > now_ms)
             {
-                let metrics = rt.fast.snapshot_metrics_fast(&node.capacity, now_ms);
+                let mut metrics = rt.fast.snapshot_metrics_fast(&node.capacity, now_ms);
+                metrics.kernel_slots_full &= !continuing_own_session;
                 let rpm_needs_prune = metrics.max_rpm > 0 && metrics.recent_rpm >= metrics.max_rpm;
                 let has_policy = has_explicit_quota_policy(snap, node);
                 if !rpm_needs_prune

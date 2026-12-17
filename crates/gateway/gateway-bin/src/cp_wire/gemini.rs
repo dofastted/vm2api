@@ -2214,6 +2214,7 @@ mod tests {
             max_concurrency: 20,
             effective_max_concurrency: 8,
             kernel_busy: false,
+            kernel_ready_slots: None,
             active_sessions: 0,
             max_sessions: 20,
             active_primary_sessions: 0,
