@@ -346,19 +346,23 @@ export function GeminiOnboardingProgress({
   const current = fresh && !stale ? query.data : undefined
   const onboarding = current?.onboarding ?? attempt ?? null
   const environment = current?.environment
+  // Legacy hosts omit run_id and reuse started_at across retries.
+  const confirmed =
+    attempt?.run_id &&
+    current?.onboarding?.status === 'completed' &&
+    current.onboarding.run_id === attempt.run_id &&
+    environment?.onboarding?.status === 'completed' &&
+    environment.onboarding.run_id === attempt.run_id
+      ? environment
+      : undefined
 
   useEffect(() => {
-    if (
-      current?.onboarding?.status === 'completed' &&
-      environment?.onboarding?.status === 'completed' &&
-      environment.onboarding.run_id === current.onboarding.run_id &&
-      !doneRef.current
-    ) {
+    if (confirmed && !doneRef.current) {
       doneRef.current = true
       void client.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })
-      onDone?.(environment)
+      onDone?.(confirmed)
     }
-  }, [current, environment, onDone, client])
+  }, [confirmed, onDone, client])
 
   const retry = async () => {
     setRetrying(true)
@@ -372,6 +376,14 @@ export function GeminiOnboardingProgress({
     } finally {
       setRetrying(false)
     }
+  }
+
+  if (onboarding?.status === 'completed' && !confirmed) {
+    return (
+      <p role='status' className='text-sm'>
+        无法确认本次授权的验证结果，请重新打开账号详情核对。
+      </p>
+    )
   }
 
   return (

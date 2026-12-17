@@ -1540,40 +1540,95 @@ impl CragGeminiClient {
     }
 
     async fn host_admits(&self, id: Option<&str>) -> bool {
-        let Some(id) = id else { return false };
+        let Some(id) = id.filter(|id| !id.is_empty()) else {
+            return false;
+        };
         let (socket, _) = resolve_gemini_host_socket_path(
             self.host_socket_override.as_deref(),
             std::env::var("KIN_GEMINI_HOST_SOCKET").ok().as_deref(),
         );
         let check = async {
-            let stream = UnixStream::connect(socket).await.ok()?;
-            let (mut sender, conn) = http1::Builder::new()
-                .handshake(TokioIo::new(stream))
-                .await
-                .ok()?;
-            tokio::spawn(async move {
-                let _ = conn.await;
-            });
-            let data = serde_json::json!({"id": id}).to_string();
-            let request = Request::post("/infer-admit")
-                .header(HOST, "localhost")
-                .header(CONTENT_TYPE, "application/json")
-                .header(CONTENT_LENGTH, data.len())
-                .header(CONNECTION, "close")
-                .body(Full::new(Bytes::from(data)))
-                .ok()?;
-            let response = sender.send_request(request).await.ok()?;
-            if response.status() != StatusCode::OK {
+            let data = Bytes::from(serde_json::to_vec(&serde_json::json!({"id": id})).ok()?);
+            let read = |path| Self::admission_read(&socket, path, data.clone());
+            let (status, reply) = read("/infer-admit").await?;
+            match status {
+                StatusCode::OK => return reply.get("allowed")?.as_bool(),
+                // Only the legacy control socket's unknown-operation reply permits fallback.
+                StatusCode::NOT_FOUND if reply.as_object()?.is_empty() => {}
+                _ => return None,
+            }
+
+            let (StatusCode::OK, env) = read("/get").await? else {
+                return None;
+            };
+            if env.get("id")?.as_str()? != id || env.get("auth_state")? != "authorized" {
                 return None;
             }
-            let bytes = response.into_body().collect().await.ok()?.to_bytes();
-            let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-            value.get("allowed")?.as_bool()
+            if let Some(onboarding) = env.get("onboarding")
+                && onboarding.get("status")? != "completed"
+            {
+                return None;
+            }
+
+            // /get bypasses draining. This read-only lookup runs under the legacy host's
+            // maintenance lock and checks maintenance.pending without releasing a seat.
+            let (StatusCode::OK, candidate) = read("/license-release-candidate").await? else {
+                return None;
+            };
+            let seat_required = candidate.get("seat_required")?.as_bool()?;
+            match candidate.get("permit_sha256")? {
+                Value::Null => Some(true),
+                Value::String(hash) if seat_required => {
+                    Some(hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                }
+                _ => None,
+            }
         };
         matches!(
             tokio::time::timeout(self.connect_timeout.min(Duration::from_secs(5)), check).await,
             Ok(Some(true))
         )
+    }
+
+    async fn admission_read(
+        socket: &Path,
+        path: &'static str,
+        data: Bytes,
+    ) -> Option<(StatusCode, Value)> {
+        let stream = UnixStream::connect(socket).await.ok()?;
+        let (mut sender, connection) = http1::Builder::new()
+            .handshake(TokioIo::new(stream))
+            .await
+            .ok()?;
+        let request = Request::post(path)
+            .header(HOST, "localhost")
+            .header(CONTENT_TYPE, "application/json")
+            .header(CONTENT_LENGTH, data.len())
+            .header(CONNECTION, "close")
+            .body(Full::new(data))
+            .ok()?;
+        let read = async move {
+            let response = sender.send_request(request).await.ok()?;
+            let status = response.status();
+            let mut body = CodexBodyStream::Uds {
+                incoming: response.into_body(),
+                idle_timeout: Duration::ZERO,
+                finished: false,
+            };
+            let bytes = body
+                .collect_bounded(MAX_INFER_TARGET_RESPONSE_BYTES + 1)
+                .await
+                .ok()?;
+            if bytes.len() > MAX_INFER_TARGET_RESPONSE_BYTES {
+                return None;
+            }
+            Some((status, serde_json::from_slice(&bytes).ok()?))
+        };
+        tokio::pin!(read);
+        tokio::select! {
+            _ = connection => read.await,
+            reply = &mut read => reply,
+        }
     }
 
     async fn request_infer_target_via_host_socket(
