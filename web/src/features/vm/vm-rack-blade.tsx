@@ -21,6 +21,7 @@ import {
 } from '@/lib/gemini-account-status'
 import { tierVisual } from '@/lib/tier-visual'
 import { cn } from '@/lib/utils'
+import { isCodexVm } from '@/lib/vm-kind'
 import {
   claudeTier,
   credentialStatus,
@@ -43,6 +44,7 @@ import {
   GeminiInlineQuotaPanel,
   GeminiProjectChip,
 } from '@/features/vm/gemini-account-quota'
+import { CodexQuotaRetry } from '@/features/vm/openai-quota-actions'
 import {
   SchedulableSwitch,
   vmSchedulableProps,
@@ -566,12 +568,16 @@ export function BladeCallout({
       title='额度未探测'
       action={
         canCred ? (
-          <CalloutAction
-            icon={<RefreshCw />}
-            onClick={() => actions.refreshToken(vm)}
-          >
-            刷新并探测
-          </CalloutAction>
+          isCodexVm(vm) ? (
+            <CodexQuotaRetry vm={vm} />
+          ) : (
+            <CalloutAction
+              icon={<RefreshCw />}
+              onClick={() => actions.refreshToken(vm)}
+            >
+              刷新并探测
+            </CalloutAction>
+          )
         ) : null
       }
     >

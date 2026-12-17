@@ -11,7 +11,8 @@ import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import type { CommitResult } from '@/features/vm/credential-panel'
-import { vmQueryOptions } from '@/features/vm/queries'
+import type { OpenaiQuotaPayload } from '@/features/vm/openai-credits'
+import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 
 type CodexImportMode = 'oauth' | 'access_token' | 'refresh_token' | 'json'
 
@@ -121,11 +122,30 @@ export function CodexCredentialPanel({
     setPickedFile(null)
   }, [vm.id, mode])
 
-  const invalidate = () =>
-    Promise.all([
+  // A saved login remains valid even when the separate quota lookup fails.
+  const refreshAfterLogin = async () => {
+    let measured = false
+    try {
+      const result = await api<OpenaiQuotaPayload>(
+        `/api/panel/vms/${encodeURIComponent(vm.id)}/openai-quota/refresh`,
+        { method: 'POST', signal: AbortSignal.timeout(15000) }
+      )
+      measured = Boolean(
+        result?.windows?.some((w) => Number.isFinite(w.used_percent)) ||
+        Number.isFinite(result?.quota?.utilization_5h) ||
+        Number.isFinite(result?.quota?.utilization_7d)
+      )
+    } catch {
+      // Do not retry an OAuth exchange or echo an upstream response.
+    }
+    if (!measured)
+      toast.warning('GPT 已登录，暂未获取额度。请稍后点击“刷新额度”。')
+    await Promise.all([
+      qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
       qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
       qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
     ])
+  }
 
   const importCred = useMutation({
     mutationFn: () =>
@@ -142,9 +162,9 @@ export function CodexCredentialPanel({
       setText('')
       setFileError('')
       setPickedFile(null)
-      await invalidate()
-      toast.success('已导入 GPT OAuth')
-      onCommitted?.(data, vm.id, '已导入 GPT OAuth')
+      await refreshAfterLogin()
+      if (onCommitted) onCommitted(data, vm.id, '已导入 GPT OAuth')
+      else toast.success('已导入 GPT OAuth')
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -192,9 +212,9 @@ export function CodexCredentialPanel({
     onSuccess: async (data) => {
       setCode('')
       setLink(EMPTY_LINK)
-      await invalidate()
-      toast.success('已完成 Codex OAuth')
-      onCommitted?.(data, vm.id, '已完成 Codex OAuth')
+      await refreshAfterLogin()
+      if (onCommitted) onCommitted(data, vm.id, '已完成 Codex OAuth')
+      else toast.success('已完成 Codex OAuth')
     },
     onError: (error: Error) => toast.error(error.message),
   })
