@@ -2509,7 +2509,7 @@ pub fn verify_billing_header(
     base
 }
 
-fn find_security_monitor_system_block(system: Option<&Value>) -> bool {
+pub fn find_security_monitor_system_block(system: Option<&Value>) -> bool {
     for text in extract_system_block_texts(system) {
         if text.chars().count() < CLAUDE_CODE_SECURITY_MONITOR_MIN_LEN {
             continue;

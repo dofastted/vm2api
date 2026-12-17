@@ -37,6 +37,7 @@ use vm2_review::jev::config::{
     public_jev_config, questions_for, questions_value, read_jev_config, resolved_policy_model,
 };
 use vm2_review::jev::health::{JudgeHealth, JudgeTarget, TargetSnapshot};
+use vm2_review::jev::http::{LONG_CONTEXT_HEADER, is_typesafe_systemone, read_http_error};
 use vm2_review::jev::verdict::{hits_of, policy_scores};
 use vm2_store::repos::jev_usage::JevUsageEvent;
 
@@ -392,6 +393,11 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
         body.get("timeout_ms").and_then(Value::as_f64),
         cfg.timeout_ms,
     );
+    let long_context = body
+        .get("typesafe_long_context")
+        .and_then(Value::as_bool)
+        .unwrap_or(cfg.typesafe_long_context)
+        && is_typesafe_systemone(&decision);
     let wait = Duration::from_millis(wait_ms);
     let keys: Vec<String> = if picked_keys.is_empty() {
         vec![String::new()]
@@ -494,12 +500,16 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                 if !model_c.is_empty() {
                     payload["model"] = json!(model_c);
                 }
+                let deadline = tokio::time::Instant::now() + wait;
                 let mut req = cp_ref
                     .http_direct
                     .post(&url)
                     .header("content-type", "application/json")
                     .timeout(wait)
                     .json(&payload);
+                if long_context {
+                    req = req.header(LONG_CONTEXT_HEADER, "true");
+                }
                 if !key_c.is_empty() {
                     req = req.header("authorization", format!("Bearer {key_c}"));
                 }
@@ -527,6 +537,7 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                             .jev_health
                             .mark_retired(&tgt, st, CpRoutesState::now_ms());
                     }
+                    let outcome = read_http_error(resp, deadline).await;
                     note_probe_event(
                         &cp_ref,
                         prov,
@@ -534,7 +545,7 @@ async fn jev_probe(Extension(cp): Extension<Arc<CpRoutesState>>, body: Body) -> 
                         &key_c,
                         started,
                         Some(st),
-                        "http_error",
+                        outcome,
                         None,
                     )
                     .await;
@@ -973,4 +984,271 @@ async fn jev_resume(
         StatusCode::OK,
         &panel_ok(json!({ "resumed": resumed, "keys": raw_keys })),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::{Method as HttpMethod, Request};
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    use vm2_panel::p5::{NoModelLister, NoScopeVms, P5Deps};
+    use vm2_panel::store::{PgSessions, PgSettings, PgUsers};
+    use vm2_panel::{Env as PanelEnv, PanelConfig, PanelStateBuilder};
+
+    fn test_pg_url() -> Option<String> {
+        ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+    }
+
+    #[tokio::test]
+    async fn jev_usage_returns_keys_for_empty_and_configured_keys() {
+        let Some(base_url) = test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!(
+            "jev_usage_500_{}_{}",
+            std::process::id(),
+            CpRoutesState::now_ms() % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        let store_cfg = gateway_store::StoreConfig {
+            database_url: Some(url.clone()),
+            ..Default::default()
+        };
+        let opts = vm2_store::migrations::MigrateOptions {
+            source: vm2_store::migrations::MigrationSource::Embedded,
+            lock_scope: vm2_store::migrations::LockScope::Schema,
+            ..Default::default()
+        };
+        vm2_store::migrations::apply_migrations(&store_cfg, &opts)
+            .await
+            .expect("migrate test schema");
+
+        let pool = gateway_store::build_pg_pool(&url, 4).expect("schema pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+
+        let health = Arc::new(JudgeHealth::new());
+        let jev_runtime: Arc<dyn JevRuntime> =
+            Arc::new(GatewayJevRuntime::new(Arc::clone(&health)));
+        let builtins = Arc::new(vm2_review::jev::builtins::JevBuiltins::fallback_graceful());
+        let risk_store = gateway_store::vm2_risk_repo::Vm2RiskStore::new(
+            gateway_store::StoreDatabase::Postgres(pool.clone()),
+            Arc::new(gateway_store::GatewayCache::new(
+                gateway_store::GatewayCacheConfig::default(),
+            )),
+        );
+        let risk = Arc::new(vm2_risk::writer::RiskWriter::start(
+            risk_store,
+            Arc::new(vm2_risk::index::RiskIndex::new()),
+        ));
+        let p5 = Arc::new(P5Deps {
+            store: store.clone(),
+            risk,
+            jev_builtins: Arc::clone(&builtins),
+            jev: Some(Arc::clone(&jev_runtime)),
+            jev_models: Arc::new(NoModelLister),
+            scope_vms: Arc::new(NoScopeVms),
+            refusal_env_flag: None,
+            config_root: std::env::temp_dir(),
+            backup: None,
+            routing: None,
+            notify: None,
+            distill_factory: None,
+            evidence: None,
+        });
+
+        let env = PanelEnv::from_pairs([
+            ("KIN_ADMIN_USER", "admin"),
+            ("KIN_ADMIN_PASSWORD", "testpass"),
+            ("KIN_API_KEY", "sk-test-admin"),
+        ]);
+        let state = PanelStateBuilder::new(
+            PanelConfig::from_env(env),
+            Arc::new(PgSettings::new(pool.clone())),
+            Arc::new(PgUsers::new(pool.clone())),
+            Arc::new(PgSessions::new(pool.clone())),
+        )
+        .p5(p5)
+        .build();
+        let app = vm2_panel::app::panel_app(state);
+
+        let get_jev_usage = |app: &axum::Router| {
+            let app = app.clone();
+            async move {
+                let req = Request::builder()
+                    .method(HttpMethod::GET)
+                    .uri("/api/panel/jev-usage?limit=50")
+                    .header("authorization", "Bearer sk-test-admin")
+                    .body(Body::empty())
+                    .unwrap();
+                let resp = app.oneshot(req).await.unwrap();
+                let status = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let json: Value = serde_json::from_slice(&bytes).unwrap();
+                (status, json)
+            }
+        };
+
+        // 1) Empty config: `data.keys` must exist and be `[]` (otherwise JevUsagePanel crashes with 500).
+        let (st_empty, body_empty) = get_jev_usage(&app).await;
+
+        // 2) Configured keys + usage events + retired target.
+        let key_ok = "demo-ok-key-1234";
+        let key_402 = "demo-402-key-5678";
+        let key_429 = "demo-429-key-9012";
+        let fp_ok = jev_key_fingerprint(key_ok);
+        let fp_402 = jev_key_fingerprint(key_402);
+        let fp_429 = jev_key_fingerprint(key_429);
+
+        store
+            .settings()
+            .set(
+                JEV_SETTING,
+                &json!({
+                    "enabled": true,
+                    "base_url": "https://api.typesafe.ai",
+                    "api_keys": [
+                        key_ok,
+                        key_402,
+                        format!("https://judge-2.example {key_429}"),
+                        "https://keyless.example"
+                    ]
+                }),
+            )
+            .await
+            .expect("save jev_intercept setting");
+
+        let stored_raw = store
+            .settings()
+            .get(JEV_SETTING)
+            .await
+            .unwrap()
+            .map(|v| to_js(&v));
+        let normalized_js = read_jev_config(&builtins, stored_raw.as_ref());
+        let cfg = JevConfig::from_normalized(&normalized_js);
+        jev_runtime.configure(&cfg, true);
+        let retired_target = JudgeTarget {
+            url: "https://judge-2.example/v1/systemone".into(),
+            api_key: key_429.into(),
+        };
+        health.mark_retired(&retired_target, 429, CpRoutesState::now_ms());
+
+        let ev_ok = JevUsageEvent {
+            id: Uuid::new_v4().to_string(),
+            created_at: "2026-12-17T10:00:00.000Z".into(),
+            request_id: "req-ok".into(),
+            provider: "jev".into(),
+            model: "jev-latest".into(),
+            key_fingerprint: fp_ok.clone(),
+            phase: "primary".into(),
+            http_status: Some(200),
+            outcome: "success".into(),
+            duration_ms: 12,
+            input_tokens: Some(100),
+            output_tokens: Some(20),
+            estimated_cost_nano_usd: Some(42_000),
+            input_nano_usd_per_token: Some(100),
+            output_nano_usd_per_token: Some(200),
+            pricing_basis: "builtin".into(),
+        };
+        let ev_402 = JevUsageEvent {
+            id: Uuid::new_v4().to_string(),
+            created_at: "2026-12-17T10:05:00.000Z".into(),
+            request_id: "req-402".into(),
+            provider: "jev".into(),
+            model: "jev-latest".into(),
+            key_fingerprint: fp_402.clone(),
+            phase: "primary".into(),
+            http_status: Some(402),
+            outcome: "http_error".into(),
+            duration_ms: 9,
+            input_tokens: None,
+            output_tokens: None,
+            estimated_cost_nano_usd: None,
+            input_nano_usd_per_token: None,
+            output_nano_usd_per_token: None,
+            pricing_basis: "unknown".into(),
+        };
+        store.jev_usage().record(&ev_ok).await.expect("record ok");
+        store.jev_usage().record(&ev_402).await.expect("record 402");
+
+        let (st_cfg, body_cfg) = get_jev_usage(&app).await;
+
+        // Clean up test schema before assertions so failed runs don't leak schemas.
+        let _ = admin
+            .get()
+            .await
+            .unwrap()
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+
+        assert_eq!(st_empty, StatusCode::OK, "empty body: {body_empty}");
+        assert_eq!(
+            body_empty["data"]["keys"],
+            json!([]),
+            "GET /api/panel/jev-usage must return data.keys=[] when no keys configured, got: {body_empty}"
+        );
+
+        assert_eq!(st_cfg, StatusCode::OK, "cfg body: {body_cfg}");
+        let keys = body_cfg["data"]["keys"]
+            .as_array()
+            .expect("data.keys must be an array");
+        assert_eq!(keys.len(), 3, "bare keyless URL must be omitted: {keys:?}");
+
+        assert_eq!(keys[0]["number"], 1);
+        assert_eq!(keys[0]["masked_key"], "demo********1234");
+        assert_eq!(keys[0]["key_fingerprint"], fp_ok);
+        assert_eq!(keys[0]["retired"], false);
+        assert_eq!(keys[0]["paused_reason"], Value::Null);
+        assert_eq!(keys[0]["requests"], 1);
+        assert_eq!(keys[0]["successful"], 1);
+        assert_eq!(keys[0]["estimated_cost_nano_usd"], 42_000);
+        assert_eq!(keys[0]["unknown_cost_requests"], 0);
+        assert_eq!(keys[0]["status"], "normal");
+        assert_eq!(keys[0]["last_request_at"], "2026-12-17T10:00:00.000Z");
+        assert_eq!(keys[0]["last_http_status"], 200);
+
+        assert_eq!(keys[1]["number"], 2);
+        assert_eq!(keys[1]["masked_key"], "demo********5678");
+        assert_eq!(keys[1]["key_fingerprint"], fp_402);
+        assert_eq!(keys[1]["requests"], 1);
+        assert_eq!(keys[1]["successful"], 0);
+        assert_eq!(keys[1]["unknown_cost_requests"], 1);
+        assert_eq!(keys[1]["status"], "insufficient_balance");
+        assert_eq!(keys[1]["last_http_status"], 402);
+
+        assert_eq!(keys[2]["number"], 3);
+        assert_eq!(keys[2]["masked_key"], "demo********9012");
+        assert_eq!(keys[2]["key_fingerprint"], fp_429);
+        assert_eq!(keys[2]["retired"], true);
+        assert_eq!(keys[2]["paused_reason"], "rate_limited");
+        assert_eq!(keys[2]["status"], "cooling");
+        assert_eq!(keys[2]["requests"], 0);
+        assert_eq!(keys[2]["last_request_at"], Value::Null);
+        assert_eq!(keys[2]["last_http_status"], Value::Null);
+    }
 }

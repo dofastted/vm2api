@@ -209,6 +209,7 @@ pub fn normalize_jev_usage(value: &AttemptUsage, id: String, now_ms: i64) -> Jev
         outcome: if [
             "success",
             "http_error",
+            super::http::MAX_TOKENS_EXCEEDED,
             "network_error",
             "invalid_response",
             "aborted",

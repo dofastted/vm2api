@@ -8,6 +8,7 @@
 //!   (`Mutex`), `DailySessionLedger` (`Mutex`), and `SwrrRound` (`Mutex`) are NEVER nested
 //!   simultaneously and NEVER held across `.await`.
 
+use crate::account_cap::AccountConcurrency;
 use crate::admission::{self, AdmittedCandidate};
 use crate::affinity::{self, MachineStick, SessionStick};
 use crate::clock::{Clock, SystemClock};
@@ -127,16 +128,37 @@ impl SelectionProbeBudget {
     }
 }
 
-/// RAII rollback guard ensuring an `AtomicNodeFast` CAS `in_flight` increment is
-/// always rolled back if any subsequent cold check returns early.
+/// RAII rollback guard ensuring an `AtomicNodeFast` CAS `in_flight` increment (and the
+/// account-level reservation taken right after it) is always rolled back if any subsequent
+/// cold check returns early.
 struct InflightCasGuard<'a> {
     rt: &'a NodeRuntimeState,
+    accounts: Option<&'a AccountConcurrency>,
+    account_key: Option<CompactString>,
     armed: bool,
 }
 
 impl<'a> InflightCasGuard<'a> {
     fn new(rt: &'a NodeRuntimeState) -> Self {
-        Self { rt, armed: true }
+        Self {
+            rt,
+            accounts: None,
+            account_key: None,
+            armed: true,
+        }
+    }
+
+    /// Attach an account-level reservation already taken on `key`; it is released with the
+    /// node reservation on every early return, exactly like `in_flight`.
+    fn with_account(mut self, accounts: &'a AccountConcurrency, key: CompactString) -> Self {
+        self.accounts = Some(accounts);
+        self.account_key = Some(key);
+        self
+    }
+
+    #[inline]
+    fn account_key(&self) -> Option<&CompactString> {
+        self.account_key.as_ref()
     }
 
     #[inline]
@@ -149,6 +171,9 @@ impl Drop for InflightCasGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.rt.fast.dec_inflight();
+            if let (Some(accounts), Some(key)) = (self.accounts, self.account_key.as_ref()) {
+                accounts.release(key);
+            }
         }
     }
 }
@@ -434,6 +459,8 @@ pub struct SchedulerEngine {
     /// R7 (#4280): per-session escape cooldown deadlines (`cooldown_until_ms`), Leader-only memory.
     session_escape_cooldowns: DashMap<ScopedSessionKey, u64>,
     daily_ledger: DailySessionLedger,
+    /// Live per-account in-flight counters behind `codex.quota.account_max_concurrency`.
+    account_caps: AccountConcurrency,
     health_tracker: CredentialHealthTracker,
     delta_ring: Arc<DirtyDeltaRing>,
     persistence_wake: Arc<Notify>,
@@ -485,6 +512,7 @@ impl SchedulerEngine {
             quality: QualityStats::new(),
             session_escape_cooldowns: DashMap::new(),
             daily_ledger: DailySessionLedger::new(),
+            account_caps: AccountConcurrency::default(),
             health_tracker: CredentialHealthTracker::new(),
             delta_ring: Arc::new(DirtyDeltaRing::new()),
             persistence_wake: Arc::new(Notify::new()),
@@ -494,6 +522,12 @@ impl SchedulerEngine {
             dataplane_owned_node_types: AtomicU8::new(0),
             expired_leases_total: AtomicU64::new(0),
         }
+    }
+
+    /// Live in-flight lease count across every node sharing the upstream account `key`
+    /// (`codex.quota.account_max_concurrency`). Read-only; `0` when nothing is reserved.
+    pub fn account_concurrency_in_flight(&self, key: &str) -> u32 {
+        self.account_caps.in_flight(key)
     }
 
     #[inline]
@@ -749,7 +783,9 @@ impl SchedulerEngine {
             .credential_health
             .mode_for_node_type(lease.node_type);
         let eff_class = health::infer_error_class(failure);
-        if mode == CredentialHealthMode::Off || health::is_request_scoped_failure(failure) {
+        if mode == CredentialHealthMode::Off
+            || health::is_request_scoped_failure(lease.node_type, failure)
+        {
             return health::apply_failure(
                 lease,
                 failure,
@@ -2793,7 +2829,7 @@ impl SchedulerEngine {
 
         // 4-in-1 atomic sticky unbind (L1 session + held_seats + L2 machine) + watermark bump on node faults.
         let eff_class = health::infer_error_class(&req.failure);
-        let node_fault = !health::is_request_scoped_failure(&req.failure);
+        let node_fault = !health::is_request_scoped_failure(old_lease.node_type, &req.failure);
         if node_fault {
             // R7: the failed attempt counts against the old node's quality EWMA.
             self.record_quality(&old_lease.node_key, false, None);
@@ -3442,6 +3478,7 @@ impl SchedulerEngine {
             false,
             true,
             dry_run,
+            Some(&mut explain),
             now,
         ) {
             explain.set_affinity(AffinityWhy::PinnedDiagnostic, &slot.node_key);
@@ -3623,6 +3660,7 @@ impl SchedulerEngine {
                     self.pool_last_probe_ts(&cur_pool.id),
                     eff_recovery_wait_ms,
                     true,
+                    Some(&self.account_caps),
                 );
             // Exempt the request's own (or parent's) already-held idle seat from its per-request
             // `occupied_seats` view so a session family never treats its own seat as foreign-full.
@@ -3904,6 +3942,7 @@ impl SchedulerEngine {
                                             self.pool_last_probe_ts(&cur_pool.id),
                                             eff_recovery_wait_ms,
                                             false,
+                                            Some(&self.account_caps),
                                         )
                                         .0
                                     } else {
@@ -4596,13 +4635,11 @@ impl SchedulerEngine {
                 // A running request can finish before any excluded peer's reset.
                 // Remember this across fallback pools without changing queue eligibility.
                 waiting_on_in_flight |= admitted.iter().any(|c| {
-                    let mut idle = c.metrics;
-                    idle.in_flight = 0;
                     c.waitable_seats
                         && !c.is_probe_one
                         && !c.is_ban_probe
-                        && c.metrics.in_flight >= c.metrics.max_concurrency
-                        && idle.has_free_slot()
+                        && c.metrics.concurrency_saturated()
+                        && c.metrics.idle_copy().has_free_slot()
                 });
 
                 // Record dual-mode (`SeatWaitable` + `RecoveryWaitable`) queue eligibility for Pass 2
@@ -4668,6 +4705,7 @@ impl SchedulerEngine {
                             self.pool_last_probe_ts(&cur_pool.id),
                             cur_pool.recovery_wait_ms,
                             false,
+                            Some(&self.account_caps),
                         );
                     if re_adm
                         .iter()
@@ -4807,8 +4845,6 @@ impl SchedulerEngine {
                 && explain.excluded.is_empty()
                 && !admitted.is_empty()
                 && admitted.iter().all(|candidate| {
-                    let mut without_in_flight = candidate.metrics;
-                    without_in_flight.in_flight = 0;
                     // Saturation split: pure concurrency saturation now reports
                     // `ConcurrencyFull` (was the collapsed `SeatsFull` before the split),
                     // so accept exactly that single reason.
@@ -4816,8 +4852,8 @@ impl SchedulerEngine {
                         && !candidate.is_ban_probe
                         && candidate.restrict_reasons.as_slice()
                             == [scheduler_proto::RestrictReason::ConcurrencyFull]
-                        && candidate.metrics.in_flight >= candidate.metrics.max_concurrency
-                        && without_in_flight.has_free_slot()
+                        && candidate.metrics.concurrency_saturated()
+                        && candidate.metrics.idle_copy().has_free_slot()
                 });
             explain.decide_us = t_total.elapsed().as_micros() as u64;
             let retry_after_sec = compute_dynamic_retry_after(
@@ -4888,6 +4924,7 @@ impl SchedulerEngine {
             cand.is_probe_one,
             allow_lru_evict,
             dry_run,
+            Some(&mut *explain),
             now,
         )
     }
@@ -4912,6 +4949,7 @@ impl SchedulerEngine {
         is_probe_one: bool,
         allow_lru_evict: bool,
         dry_run: bool,
+        explain: Option<&mut DecisionExplain>,
         now: u64,
     ) -> Option<ReservedSlot> {
         let is_admin_pin =
@@ -4926,7 +4964,36 @@ impl SchedulerEngine {
             {
                 return None;
             }
-            Some(InflightCasGuard::new(rt))
+            let mut guard = InflightCasGuard::new(rt);
+            // 1b. Optional account-level cap: one atomic check-and-increment on the shared
+            // account counter, taken BEFORE `NodeMutable` (never nested). A node that loses this
+            // race is refused exactly like a node that raced full on its own CAS: the guard
+            // drops the node reservation on the way out. Admin pins bypass it like they bypass
+            // the per-node cap.
+            if !is_admin_pin {
+                let account_cap = snap.raw.codex_quota.account_max_concurrency;
+                if let Some(key) = AccountConcurrency::shared_key(node).filter(|_| account_cap > 0)
+                {
+                    if !self.account_caps.try_acquire(&key, account_cap) {
+                        if let Some(ex) = explain {
+                            ex.excluded.push(ExcludedEntry {
+                                pool_id: pool.id.clone(),
+                                node: node.node_key.clone(),
+                                reason: ExcludeReason::CapacityFull,
+                                detail: format!(
+                                    "account_concurrency={}/{}",
+                                    self.account_caps.in_flight(&key),
+                                    account_cap
+                                ),
+                                transient_ban: None,
+                            });
+                        }
+                        return None;
+                    }
+                    guard = guard.with_account(&self.account_caps, key);
+                }
+            }
+            Some(guard)
         } else {
             None
         };
@@ -5034,6 +5101,7 @@ impl SchedulerEngine {
                         continuing_known_session,
                         continuing_own_session,
                         None, // Daily ledger verified right after releasing `st` lock (no nesting!)
+                        Some(&self.account_caps),
                         now,
                     );
                     if !cls.dispatchable_now {
@@ -5197,6 +5265,12 @@ impl SchedulerEngine {
 
         // Disarm the raw CAS guard now that `st` and `rt.fast` are in lockstep;
         // if daily ledger fails below, we roll back BOTH `st` and `rt.fast` cleanly.
+        // The account-level reservation moves onto the slot, so every later rollback path
+        // releases it together with the node slot.
+        let reserved_account_key = cas_guard
+            .as_ref()
+            .and_then(InflightCasGuard::account_key)
+            .cloned();
         if let Some(mut g) = cas_guard.take() {
             g.disarm();
         }
@@ -5258,6 +5332,7 @@ impl SchedulerEngine {
                         parent_key.as_ref(),
                         req.is_ephemeral_probe,
                         is_probe_one,
+                        reserved_account_key.as_ref(),
                     );
                     Self::undo_ban_probe_claim(rt, &lease_id);
                 }
@@ -5285,10 +5360,17 @@ impl SchedulerEngine {
             session_key: session_key.clone(),
             parent_session_key: parent_key,
             daily_account_key: reserved_daily_account,
+            account_key: reserved_account_key,
             reserved_at_ms: now,
         })
     }
 
+    /// Releases the node slot of `lease_id`. `account_key` is the shared upstream account whose
+    /// `AccountConcurrency` slot was reserved with it; it is released here, and only here,
+    /// under the same `live_leases.remove` idempotency guard as the node counters, so no
+    /// release path can double-decrement or miss it. The account counter is touched only after
+    /// `NodeMutable` is dropped (lock order: account shard locks are never held under it).
+    #[allow(clippy::too_many_arguments)]
     fn rollback_node_slot_raw(
         &self,
         rt: &NodeRuntimeState,
@@ -5297,9 +5379,11 @@ impl SchedulerEngine {
         parent_session_key: Option<&ScopedSessionKey>,
         is_ephemeral_probe: bool,
         is_probe_one: bool,
+        account_key: Option<&CompactString>,
     ) {
         let mut st = rt.inner.lock();
-        if st.live_leases.remove(lease_id) {
+        let released = st.live_leases.remove(lease_id);
+        if released {
             st.in_flight = st.in_flight.saturating_sub(1);
             rt.fast.dec_inflight();
         }
@@ -5333,6 +5417,12 @@ impl SchedulerEngine {
             }
         }
         st.sync_fast(&rt.fast);
+        drop(st);
+        if released {
+            if let Some(key) = account_key {
+                self.account_caps.release(key);
+            }
+        }
     }
 
     /// A reservation that never became a dispatched lease must not consume the half-open probe
@@ -5357,8 +5447,13 @@ impl SchedulerEngine {
                 slot.parent_session_key.as_ref(),
                 slot.is_ephemeral_probe,
                 slot.is_probe_one,
+                slot.account_key.as_ref(),
             );
             Self::undo_ban_probe_claim(&rt, &slot.lease_id);
+        } else if let Some(key) = slot.account_key.as_ref() {
+            // Defensive: the node slot could not be rolled back without its runtime state, but
+            // the account reservation is engine-global and must never be left behind.
+            self.account_caps.release(key);
         }
         self.try_handoff_for_node(&slot.node_key);
     }
@@ -5724,6 +5819,7 @@ impl SchedulerEngine {
                 false,
                 false,
                 Some(&self.daily_ledger),
+                Some(&self.account_caps),
                 now,
             );
             if cls.availability_state == PoolAvailabilityState::Unavailable {
@@ -5895,6 +5991,7 @@ impl SchedulerEngine {
                 false,
                 true,
                 false,
+                None,
                 now,
             ) {
                 if !ticket.try_claim() {
@@ -5909,6 +6006,7 @@ impl SchedulerEngine {
                         slot.parent_session_key.as_ref(),
                         slot.is_ephemeral_probe,
                         slot.is_probe_one,
+                        slot.account_key.as_ref(),
                     );
                     Self::undo_ban_probe_claim(rt, &slot.lease_id);
                     continue;
@@ -5931,6 +6029,7 @@ impl SchedulerEngine {
                             unclaimed_slot.parent_session_key.as_ref(),
                             unclaimed_slot.is_ephemeral_probe,
                             unclaimed_slot.is_probe_one,
+                            unclaimed_slot.account_key.as_ref(),
                         );
                         Self::undo_ban_probe_claim(rt, &unclaimed_slot.lease_id);
                     }
@@ -6265,6 +6364,7 @@ impl SchedulerEngine {
             parent_session_key: slot.parent_session_key,
             machine_id: req.machine_id.clone(),
             daily_account_key: slot.daily_account_key,
+            account_key: slot.account_key,
             is_ephemeral_probe: req.is_ephemeral_probe,
             is_probe_one: slot.is_probe_one,
             stood_in: slot.stood_in,
@@ -6819,7 +6919,7 @@ impl SchedulerEngine {
             }
         } else {
             let node_fault = outcome == ReleaseOutcome::Error
-                && failure.is_some_and(|f| !health::is_request_scoped_failure(f));
+                && failure.is_some_and(|f| !health::is_request_scoped_failure(lease.node_type, f));
             if node_fault
                 && !lease.committed
                 && !lease.strict_session_overflow
@@ -6840,12 +6940,18 @@ impl SchedulerEngine {
                     // R7: only failures attributed to the node count against its quality
                     // (request faults and cross-node poison requests do not).
                     if matches!(verdict, FailureVerdict::Recorded)
-                        && !health::is_request_scoped_failure(f)
+                        && !health::is_request_scoped_failure(lease.node_type, f)
                     {
                         self.record_quality(&lease.node_key, false, ttft_ms);
                     }
                     self.schedule_node_wakeup_if_needed(&lease.node_key, now);
-                    if self.is_node_hard_unavailable(
+                    // Only a permanent/auth/credential-unavailable node drops its L1 session pins.
+                    // A transient ban (30s on 5xx) is a slot switch for *this* request — the node
+                    // comes back by itself, and unbinding every sticky session on the slot throws
+                    // away their prompt caches and scatters traffic across accounts. Health
+                    // re-admits the node after the ban window; sessions pinned to it keep their
+                    // affinity (they simply queue on the pool gate while it is banned).
+                    if self.is_node_hard_exclude_unavailable(
                         &lease.node_key,
                         Some(failure_snap.as_ref()),
                         now,
@@ -6917,7 +7023,12 @@ impl SchedulerEngine {
                 lease.parent_session_key.as_ref(),
                 lease.is_ephemeral_probe,
                 lease.is_probe_one,
+                lease.account_key.as_ref(),
             );
+        } else if let Some(key) = lease.account_key.as_ref() {
+            // Defensive: node runtime state gone, so the node slot cannot be rolled back, but
+            // the account reservation is engine-global and is released exactly once per lease.
+            self.account_caps.release(key);
         }
     }
 
@@ -7280,6 +7391,7 @@ impl SchedulerEngine {
                         false,
                         false,
                         Some(&self.daily_ledger),
+                        Some(&self.account_caps),
                         now,
                     );
                     let mut sessions: Vec<LiveSessionEntry> = st
@@ -7403,6 +7515,7 @@ impl SchedulerEngine {
                         false,
                         false,
                         Some(&self.daily_ledger),
+                        Some(&self.account_caps),
                         now,
                     );
                     LiveNodeSnapshot {
@@ -7481,6 +7594,7 @@ impl SchedulerEngine {
                     member,
                     &self.nodes,
                     &self.daily_ledger,
+                    Some(&self.account_caps),
                     now,
                 ) {
                     admission::LiveMemberState::Available(cand) => available.push(cand),
@@ -7693,6 +7807,26 @@ impl SchedulerEngine {
                 )
             })
             .unwrap_or((0, 0, false, 0))
+    }
+
+    /// Helper for tests: consecutive anti-avalanche soft sinks of a node (429/529 downgraded to
+    /// sink-only because the node was the last dispatchable one in its pool).
+    pub fn anti_avalanche_soft_sinks(&self, node_key: &str) -> u32 {
+        self.nodes
+            .get(node_key)
+            .map(|rt| rt.inner.lock().anti_avalanche_soft_sinks)
+            .unwrap_or(0)
+    }
+
+    /// Helper for tests: `until_ms` of a node/model cooldown entry (`0` = no entry).
+    pub fn model_cooldown_until_ms(&self, node_key: &str, model: &str) -> u64 {
+        self.nodes
+            .get(node_key)
+            .and_then(|rt| {
+                let st = rt.inner.lock();
+                st.model_cooldowns.get(model).map(|mc| mc.until_ms)
+            })
+            .unwrap_or(0)
     }
 
     /// Helper for tests: `(transient_ban_until_ms, cause, hold)` of a node (R1/R2).

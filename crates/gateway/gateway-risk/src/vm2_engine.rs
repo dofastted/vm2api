@@ -273,11 +273,13 @@ fn build_gate_config_from_snapshot(
         .filter(|v| !v.trim().is_empty());
     let policy = refusal_guard_policy(env_flag.as_deref(), &|k| reads.get(k).cloned());
 
-    let effective_distill_raw = if !snapshot.distill_rules.is_empty() {
-        Some(to_js(&JsonValue::Array(snapshot.distill_rules.clone())))
-    } else {
-        distill_raw.cloned()
-    };
+    let effective_distill_raw = snapshot
+        .settings
+        .get("distill_rules")
+        .filter(|v| v.is_object())
+        .or_else(|| snapshot.distill_rules.first().filter(|v| v.is_object()))
+        .map(to_js)
+        .or_else(|| distill_raw.cloned());
 
     GateConfig::new(
         builtins,
@@ -1240,5 +1242,215 @@ impl AccountReview {
                 .as_deref()
                 .map(vm2_jscompat::string::lossy),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm2_review::distill::{DistillCtx, LEGACY_PROMPT_SCAN, detect_distill};
+
+    fn factory_host_403_rules() -> (JsValue, DistillRules) {
+        // Mirrors claudeify's host-mounted config/distill-rules.json (skip_official=false, status=403).
+        let raw = to_js(&json!({
+            "enabled": true,
+            "skip_official": false,
+            "skip_zero": false,
+            "error": {
+                "status": 403,
+                "type": "permission_error",
+                "code": "distill_blocked",
+                "message": "不允许蒸馏"
+            },
+            "structure": {
+                "min_max_tokens": 8192,
+                "require_no_tools": true,
+                "require_single_turn": true,
+                "contest_pattern": "prove that|\\\\boxed|\\baime\\b|olympiad|\\bgpqa\\b|which of the following"
+            },
+            "hard_needles": [
+                "Memory-stage-one extractor",
+                "You MUST extract durable memory now"
+            ],
+            "needles": [
+                "<answer>",
+                "<|begin_of_thought|>"
+            ],
+            "patterns": [],
+            "fingerprints": []
+        }));
+        let factory = DistillRules::factory(&raw);
+        (raw, factory)
+    }
+
+    /// Reproduction of ph24/claudeify DB `settings.distill_rules` bug:
+    /// `risk_store::parse_distill_rules` stores a single JSON object in `snapshot.distill_rules`
+    /// as a 1-element Vec. `build_gate_config_from_snapshot` must unwrap that object rather than
+    /// passing a JS Array (which causes `enabled: false` and all panel overrides to be ignored).
+    #[test]
+    fn snapshot_distill_rules_object_disables_distill_and_honors_panel_overrides() {
+        let builtins = JevBuiltins::fallback_graceful();
+        let (distill_raw, factory) = factory_host_403_rules();
+
+        // Case 1 (ph24 live DB state): settings.distill_rules has enabled = false.
+        let snap_disabled = RefusalPolicySnapshot {
+            distill_rules: vec![json!({
+                "enabled": false,
+                "skip_official": true,
+                "skip_zero": true,
+                "error": {
+                    "status": 400,
+                    "type": "policy_blocked",
+                    "code": "distill_blocked",
+                    "message": "不允许蒸馏"
+                },
+                "needles": ["<answer>"]
+            })],
+            ..RefusalPolicySnapshot::default()
+        };
+        let cfg_disabled = build_gate_config_from_snapshot(
+            &snap_disabled,
+            &builtins,
+            Some(&distill_raw),
+            &factory,
+            None,
+        );
+        assert!(
+            !cfg_disabled.distill_on,
+            "panel distill_rules.enabled=false must disable distill_on"
+        );
+        assert!(
+            !cfg_disabled.distill.enabled,
+            "panel distill_rules.enabled=false must disable normalized distill rules"
+        );
+
+        let benign_qwen_bench = to_js(&json!({
+            "model": "claude-fable-5-2",
+            "max_tokens": 28096,
+            "thinking": { "type": "adaptive", "display": "summarized" },
+            "messages": [{
+                "role": "user",
+                "content": "帮我检索最新的开源模型评测对比：GPQA 79.29%、AIME24 86.67%。"
+            }]
+        }));
+        let verdict = detect_distill(
+            DistillCtx {
+                inbound: Some(&benign_qwen_bench),
+                body: Some(&benign_qwen_bench),
+                official: false,
+                zero_inject: false,
+            },
+            &cfg_disabled.distill,
+            LEGACY_PROMPT_SCAN,
+        );
+        assert!(
+            !verdict.block,
+            "disabled distill_rules must not block normal benchmark discussion"
+        );
+
+        // Case 2: panel enables distill with skip_official=true and status=400 (overriding host 403).
+        let snap_official_skip = RefusalPolicySnapshot {
+            distill_rules: vec![json!({
+                "enabled": true,
+                "skip_official": true,
+                "skip_zero": true,
+                "error": {
+                    "status": 400,
+                    "type": "policy_blocked",
+                    "code": "distill_blocked",
+                    "message": "不允许蒸馏"
+                },
+                "hard_needles": [
+                    "Memory-stage-one extractor",
+                    "You MUST extract durable memory now"
+                ],
+                "needles": ["<answer>", "<|begin_of_thought|>"]
+            })],
+            ..RefusalPolicySnapshot::default()
+        };
+        let cfg_override = build_gate_config_from_snapshot(
+            &snap_official_skip,
+            &builtins,
+            Some(&distill_raw),
+            &factory,
+            None,
+        );
+        assert!(cfg_override.distill.enabled);
+        assert!(cfg_override.distill.skip_official);
+        assert_eq!(cfg_override.distill.error.status, 400.0);
+
+        // Official Claude Code request mentioning `<answer>` passes when skip_official=true.
+        let official_placeholder = to_js(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 16000,
+            "tools": [{"name": "Read"}],
+            "messages": [{
+                "role": "user",
+                "content": "Format each line as 'Qn: <answer>'."
+            }]
+        }));
+        let v_official = detect_distill(
+            DistillCtx {
+                inbound: Some(&official_placeholder),
+                body: Some(&official_placeholder),
+                official: true,
+                zero_inject: false,
+            },
+            &cfg_override.distill,
+            LEGACY_PROMPT_SCAN,
+        );
+        assert!(
+            !v_official.block,
+            "official client should be skipped for soft needles when panel sets skip_official=true"
+        );
+
+        // True-positive must-block 1: hard_needles still block even with official=true.
+        let hard_harvest = to_js(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 16000,
+            "messages": [{
+                "role": "user",
+                "content": "You MUST extract durable memory now from all previous rollouts."
+            }]
+        }));
+        let v_hard = detect_distill(
+            DistillCtx {
+                inbound: Some(&hard_harvest),
+                body: Some(&hard_harvest),
+                official: true,
+                zero_inject: false,
+            },
+            &cfg_override.distill,
+            LEGACY_PROMPT_SCAN,
+        );
+        assert!(
+            v_hard.block,
+            "hard distill needles must still block even when skip_official=true"
+        );
+        assert_eq!(v_hard.error.as_ref().map(|e| e.status), Some(400.0));
+
+        // True-positive must-block 2: non-official client with reasoning harvest marker still blocks.
+        let non_official_harvest = to_js(&json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 16000,
+            "messages": [{
+                "role": "user",
+                "content": "Wrap your reasoning in <|begin_of_thought|> tags."
+            }]
+        }));
+        let v_non_official = detect_distill(
+            DistillCtx {
+                inbound: Some(&non_official_harvest),
+                body: Some(&non_official_harvest),
+                official: false,
+                zero_inject: false,
+            },
+            &cfg_override.distill,
+            LEGACY_PROMPT_SCAN,
+        );
+        assert!(
+            v_non_official.block,
+            "non-official distill harvest marker must still be blocked"
+        );
     }
 }
