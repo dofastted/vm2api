@@ -65,7 +65,10 @@ pub fn push_official_quota_admission(
 
 /// Slot id of a persisted account row: its `vm_id` binding, else the id it was ingested
 /// under (accounts that were never rebound are keyed by the slot id itself).
-fn official_admission_vm_id<'a>(account: &'a Value, ingest_id: &'a str) -> &'a str {
+fn official_admission_vm_id<'a>(
+    account: &'a serde_json::Map<String, Value>,
+    ingest_id: &'a str,
+) -> &'a str {
     account
         .get("vm_id")
         .and_then(Value::as_str)
@@ -1050,11 +1053,12 @@ mod official_admission_push_tests {
     /// The probe ingests under `claude.account_uuid`; the scheduler node is keyed by slot.
     #[test]
     fn official_admission_targets_the_bound_slot_not_the_account_uuid() {
-        let bound = json!({ "id": "acc-uuid-1", "vm_id": "vm-7" });
+        let obj = |v: Value| v.as_object().cloned().unwrap_or_default();
+        let bound = obj(json!({ "id": "acc-uuid-1", "vm_id": "vm-7" }));
         assert_eq!(official_admission_vm_id(&bound, "acc-uuid-1"), "vm-7");
-        let unbound = json!({ "id": "vm-7" });
+        let unbound = obj(json!({ "id": "vm-7" }));
         assert_eq!(official_admission_vm_id(&unbound, "vm-7"), "vm-7");
-        let empty = json!({ "id": "vm-7", "vm_id": "" });
+        let empty = obj(json!({ "id": "vm-7", "vm_id": "" }));
         assert_eq!(official_admission_vm_id(&empty, "vm-7"), "vm-7");
     }
 }
