@@ -90,7 +90,7 @@ CRAG 历史密钥不匹配且无法安全迁移时，在停槽前拒绝安装。
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash
 ```
 
-脚本只下载 `docker-compose.yml` / `.env.example` / `VERSION`（不 clone 仓库），补全 `.env`（`chmod 600`），然后 `docker compose pull && up -d`。`.env` 缺失或 `VM2API_ADMIN_PASSWORD` 为空时写入默认管理台 **`admin` / `123456`**（已有密码不覆盖）。空的 `VM2API_API_KEY` / `VM2API_DB_SECRET` 会生成随机值。登录：`http://<ip>:8787/cc#/login`。以后：
+脚本只下载 `docker-compose.yml` / `.env.example` / `VERSION`（不 clone 仓库），补全 `.env`（`chmod 600`），然后 `docker compose pull && up -d`。`VM2API_ADMIN_PASSWORD` 为空时**生成一个随机密码**写回 `.env`（已有密码不覆盖，不打印到终端或日志），用户名默认 `admin`；取回密码：`grep '^VM2API_ADMIN_PASSWORD=' /opt/vm2api/.env`。空的 `VM2API_API_KEY` / `VM2API_DB_SECRET` 同样生成随机值。登录：`http://<ip>:8787/cc#/login`。以后：
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/dofastted/vm2api/main/deploy/install.sh | sudo bash -s -- upgrade
@@ -113,7 +113,10 @@ mkdir -p /opt/vm2api && cd /opt/vm2api
 curl -sSLO https://raw.githubusercontent.com/dofastted/vm2api/main/docker-compose.yml
 curl -sSL -o .env https://raw.githubusercontent.com/dofastted/vm2api/main/.env.example
 chmod 600 .env
-# 空密码默认 admin / 123456；API key / DB secret 为空时入口会生成
+# 手动 compose 时宿主机 .env 不会挂进容器，容器入口无法把生成的密码写回来：
+# 必须自己在 .env 里填 VM2API_ADMIN_PASSWORD（留空会拒绝启动并提示），例如
+#   sed -i "s|^VM2API_ADMIN_PASSWORD=.*|VM2API_ADMIN_PASSWORD=$(openssl rand -hex 16)|" .env
+# API key / DB secret 为空时入口会在进程内生成
 
 docker compose pull
 docker compose up -d
@@ -217,7 +220,7 @@ docker exec kin-<槽> curl -sS -o /dev/null -w '%{http_code}\n' --max-time 10 ht
 
 ## 上线后
 
-1. 打开 `/cc` 是欢迎页，右上角「登录」进入登录页 `/cc#/login`（未配置时为 `admin` / `123456`）。首次登录回到欢迎页，下方首配清单按真实状态列出改密码、出口、槽位账号、可调度、密钥、首个请求，每步可跳面板或文档；点「跳过引导」后再登录直接进总览，用户菜单「欢迎与引导」可重新打开。
+1. 打开 `/cc` 是欢迎页，右上角「登录」进入登录页 `/cc#/login`（用户名默认 `admin`，密码取 `grep '^VM2API_ADMIN_PASSWORD=' /opt/vm2api/.env`）。首次登录回到欢迎页，下方首配清单按真实状态列出改密码、出口、槽位账号、可调度、密钥、首个请求，每步可跳面板或文档；点「跳过引导」后再登录直接进总览，用户菜单「欢迎与引导」可重新打开。
 2. 代理池：添加本地出口，或导入 SOCKS5。
 3. 建槽、绑出口、启动。没出口会停在 `stopped`。
 4. 在槽里导入凭证，再用 `sk-vm-…` 或 master key 打 `POST /v1/messages`。
@@ -297,7 +300,19 @@ docker compose up -d --build
 
 **2. 管理台「Missing credentials」/「鉴权失效，请重新登录」**
 
-打开登录页 `http://<ip>:8787/cc#/login`。未配置时账密是 `admin` / `123456`。已有密码：`grep '^VM2API_ADMIN_PASSWORD=' /opt/vm2api/.env`。
+打开登录页 `http://<ip>:8787/cc#/login`。用户名默认 `admin`，密码：`grep '^VM2API_ADMIN_PASSWORD=' /opt/vm2api/.env`。
+
+**旧版出厂口令 `123456` 已被禁用**（#4436）：它曾公开写在 README 与 `.env.example` 里，所以面板不再接受它登录，DB 里存的旧 hash 与 `.env` 里填的 `123456` 都不行。若这台存量部署正卡在这个口令上，在**宿主机**上恢复（只有能写 `.env` 并重启的人能做到，旧口令本身不构成凭证）：
+
+```bash
+cd /opt/vm2api
+sed -i "s|^VM2API_ADMIN_PASSWORD=.*|VM2API_ADMIN_PASSWORD=$(openssl rand -hex 16)|" .env
+chmod 600 .env
+docker compose restart vm2api
+grep '^VM2API_ADMIN_PASSWORD=' .env     # 用这个密码登录
+```
+
+启动时面板会把管理员账号上那份旧出厂口令的 hash 轮换成 `.env` 里的新值；自定义密码、角色与禁用状态一律不动，重复重启幂等。
 
 ```bash
 # 安装
