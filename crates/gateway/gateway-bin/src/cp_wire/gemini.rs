@@ -2220,6 +2220,7 @@ mod tests {
             active_primary_sessions: 0,
             max_primary_sessions: 0,
             sessions: Vec::new(),
+            session_queue_depth: 0,
             weight_tier: 5,
             sub_weight: 0,
             quota_util_5h_pct: 0.0,
