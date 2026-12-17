@@ -1168,6 +1168,19 @@ impl CragGeminiClient {
                 })
                 .map_err(|err| (err, false))?;
         }
+        // Discovery and cached sockets identify a worker, never an authorization. Check
+        // after dialing (including retries) so a stale scheduler snapshot cannot admit it.
+        if plan.from_host_daemon || vm.is_some_and(|v| v.node_key.starts_with("gemini_env:")) {
+            let id = extract_target_env_id(vm, &plan.endpoint_path, extra_headers)
+                .or_else(|| plan.account_id.clone());
+            if !self.host_admits(id.as_deref()).await {
+                self.invalidate_target_cache(id.as_deref());
+                if let Some((submission, _)) = target {
+                    submission.rejected();
+                }
+                return Err((blocked("gemini_environment_conflict"), false));
+            }
+        }
         let send_fut = sender.send_request(http_req);
         let resp = if first_byte_timeout.is_zero() {
             send_fut.await.map_err(|e| {
@@ -1524,6 +1537,43 @@ impl CragGeminiClient {
             single_env_cold: false,
             caps: None,
         }
+    }
+
+    async fn host_admits(&self, id: Option<&str>) -> bool {
+        let Some(id) = id else { return false };
+        let (socket, _) = resolve_gemini_host_socket_path(
+            self.host_socket_override.as_deref(),
+            std::env::var("KIN_GEMINI_HOST_SOCKET").ok().as_deref(),
+        );
+        let check = async {
+            let stream = UnixStream::connect(socket).await.ok()?;
+            let (mut sender, conn) = http1::Builder::new()
+                .handshake(TokioIo::new(stream))
+                .await
+                .ok()?;
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let data = serde_json::json!({"id": id}).to_string();
+            let request = Request::post("/infer-admit")
+                .header(HOST, "localhost")
+                .header(CONTENT_TYPE, "application/json")
+                .header(CONTENT_LENGTH, data.len())
+                .header(CONNECTION, "close")
+                .body(Full::new(Bytes::from(data)))
+                .ok()?;
+            let response = sender.send_request(request).await.ok()?;
+            if response.status() != StatusCode::OK {
+                return None;
+            }
+            let bytes = response.into_body().collect().await.ok()?.to_bytes();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+            value.get("allowed")?.as_bool()
+        };
+        matches!(
+            tokio::time::timeout(self.connect_timeout.min(Duration::from_secs(5)), check).await,
+            Ok(Some(true))
+        )
     }
 
     async fn request_infer_target_via_host_socket(
@@ -2681,6 +2731,8 @@ mod tests {
      {
         let tmp = TestTempDir::new("cg-slot");
         let host_sock = tmp.path.join("control.sock");
+        let (_, _host) =
+            spawn_mock_craggemini_uds(&host_sock, StatusCode::OK, br#"{"allowed":true}"#).await;
         let slot0_dir = tmp.path.join("d").join("s0-4e9838cee584");
         let slot1_dir = tmp.path.join("d").join("s1-b56ef7ab8f6c");
         std::fs::create_dir_all(&slot0_dir).unwrap();
@@ -2795,6 +2847,8 @@ mod tests {
     async fn craggemini_client_resolves_sharded_daemon_and_recovers_on_401_token_rotation() {
         let tmp = TestTempDir::new("cg-shard");
         let host_sock = tmp.path.join("control.sock");
+        let (_, _host) =
+            spawn_mock_craggemini_uds(&host_sock, StatusCode::OK, br#"{"allowed":true}"#).await;
         let shard_old = tmp.path.join("d").join("sh-shard-0-111111111111");
         std::fs::create_dir_all(&shard_old).unwrap();
 
@@ -2916,16 +2970,25 @@ mod tests {
         let ctrl_listener = tokio::net::UnixListener::bind(&host_sock).unwrap();
         let ctrl_hits = Arc::new(AtomicUsize::new(0));
         let ctrl_hits_srv = Arc::clone(&ctrl_hits);
+        let admissions = Arc::new(AtomicUsize::new(0));
         let worker_sock_str = worker_sock.to_string_lossy().into_owned();
         let ctrl_srv = tokio::spawn(async move {
             while let Ok((stream, _)) = ctrl_listener.accept().await {
+                let checks = admissions.clone();
                 let hits = Arc::clone(&ctrl_hits_srv);
                 let sock_str = worker_sock_str.clone();
                 tokio::spawn(async move {
                     let svc = service_fn(move |req: Request<Incoming>| {
                         let hits_req = Arc::clone(&hits);
                         let sock_req = sock_str.clone();
+                        let checks = checks.clone();
                         async move {
+                            if req.uri().path() == "/infer-admit" {
+                                let allowed = checks.fetch_add(1, Ordering::SeqCst) < 2;
+                                return Ok(Response::new(Full::new(Bytes::from(
+                                    serde_json::json!({"allowed": allowed}).to_string(),
+                                ))));
+                            }
                             assert_eq!(req.uri().path(), "/infer-target");
                             let raw = req.into_body().collect().await.unwrap().to_bytes();
                             let body: serde_json::Value = serde_json::from_slice(&raw).unwrap();
@@ -3008,7 +3071,7 @@ mod tests {
         assert_eq!(hits[0].token.as_deref(), Some(worker_tok));
 
         // Second call hits cache (no second `/infer-target` call).
-        let _ = client
+        let mut cached = client
             .dispatch_gemini(
                 Some(&vm),
                 &outbound,
@@ -3017,7 +3080,28 @@ mod tests {
             )
             .await
             .expect("cached infer-target dispatch should succeed");
+        cached.body.collect_bounded(4096).await.unwrap();
         assert_eq!(ctrl_hits.load(Ordering::SeqCst), 1);
+        // Reauthorization after a cache hit denies the next turn even with a live socket.
+        assert!(
+            client
+                .dispatch_gemini(
+                    Some(&vm),
+                    &outbound,
+                    Duration::from_secs(3),
+                    Duration::from_secs(3)
+                )
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            worker_cap
+                .lock()
+                .iter()
+                .filter(|hit| hit.path.ends_with("/responses/compact"))
+                .count(),
+            2
+        );
 
         ctrl_srv.abort();
         worker_srv.abort();
@@ -3066,12 +3150,15 @@ mod tests {
         assert!(cap_legacy.lock().is_empty());
 
         // 2. Explicit existing `vm.kernel_socket` wins when present on disk.
+        let host_sock = tmp.path.join("control.sock");
+        let (_, _host) =
+            spawn_mock_craggemini_uds(&host_sock, StatusCode::OK, br#"{"allowed":true}"#).await;
         let client_vm = CragGeminiClient::new(
             tmp.path.clone(),
             Arc::new(DummyFleet),
             Arc::new(ApiDirectClient::default()),
         )
-        .with_host_socket(tmp.path.join("missing-control.sock"));
+        .with_host_socket(host_sock);
         let vm_existing = VmRuntimeRecord {
             vm_id: CompactString::const_new("genv1"),
             node_key: CompactString::const_new("gemini_env:genv1"),
@@ -3152,10 +3239,15 @@ mod tests {
                 let calls = Arc::clone(&host_calls_srv);
                 let sock = worker_sock_str.clone();
                 tokio::spawn(async move {
-                    let svc = service_fn(move |_req: Request<Incoming>| {
+                    let svc = service_fn(move |req: Request<Incoming>| {
                         let calls = Arc::clone(&calls);
                         let sock = sock.clone();
                         async move {
+                            if req.uri().path() == "/infer-admit" {
+                                return Ok(Response::new(Full::new(Bytes::from_static(
+                                    br#"{"allowed":true}"#,
+                                ))));
+                            }
                             let n = calls.fetch_add(1, Ordering::SeqCst);
                             if n < 2 {
                                 return Ok::<_, Infallible>(
@@ -3340,10 +3432,15 @@ mod tests {
                 let calls = Arc::clone(&host_calls_srv);
                 let sock = worker_sock_str.clone();
                 tokio::spawn(async move {
-                    let svc = service_fn(move |_req: Request<Incoming>| {
+                    let svc = service_fn(move |req: Request<Incoming>| {
                         let calls = Arc::clone(&calls);
                         let sock = sock.clone();
                         async move {
+                            if req.uri().path() == "/infer-admit" {
+                                return Ok(Response::new(Full::new(Bytes::from_static(
+                                    br#"{"allowed":true}"#,
+                                ))));
+                            }
                             let n = calls.fetch_add(1, Ordering::SeqCst);
                             if n == 0 {
                                 return Ok::<_, Infallible>(

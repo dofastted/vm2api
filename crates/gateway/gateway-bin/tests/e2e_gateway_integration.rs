@@ -8356,6 +8356,10 @@ async fn p2_codex_and_gemini_actions_respect_max_account_switches_zero() {
     let gem_srv =
         tokio::spawn(async move {
             let app = Router::new().route(
+                "/infer-admit",
+                post(|| async { axum::Json(json!({"allowed":true})) }),
+            );
+            let app = app.route(
             "/internal/v1/accounts/{acct}/images/{op}",
             post(move |axum::extract::Path((acct, _op)): axum::extract::Path<(String, String)>| {
                 let s1 = Arc::clone(&gs1);
@@ -8647,6 +8651,7 @@ async fn p2_codex_and_gemini_actions_respect_max_account_switches_zero() {
             Arc::clone(&fleet),
             Arc::clone(&api_direct),
         )
+        .with_host_socket(gem_sock.clone())
         .with_craggemini_socket(gem_sock),
     );
     let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
@@ -8908,6 +8913,10 @@ async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_dripping_body_dea
     let gem_listener = UnixListener::bind(&gem_sock).unwrap();
     let gem_srv = tokio::spawn(async move {
         let app = Router::new().route(
+            "/infer-admit",
+            post(|| async { axum::Json(json!({"allowed":true})) }),
+        );
+        let app = app.route(
             "/internal/v1/accounts/{acct}/images/{op}",
             post(move || {
                 let h = Arc::clone(&gh);
@@ -9138,6 +9147,7 @@ async fn p2_codex_and_gemini_actions_enforce_inner_timeout_and_dripping_body_dea
             Arc::clone(&fleet),
             Arc::clone(&api_direct),
         )
+        .with_host_socket(gem_sock.clone())
         .with_craggemini_socket(gem_sock),
     );
     let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
@@ -14124,6 +14134,9 @@ async fn e2e_gemini_images_failoverable_404_switches_account_and_non_failoverabl
             let visited_srv = Arc::clone(&visited_srv);
             async move {
                 let path = req.uri().path().to_owned();
+                if path == "/infer-admit" {
+                    return axum::response::Response::new(Body::from(r#"{"allowed":true}"#));
+                }
                 let acct = req
                     .headers()
                     .get("x-account-id")
@@ -14334,6 +14347,7 @@ async fn e2e_gemini_images_failoverable_404_switches_account_and_non_failoverabl
             Arc::clone(&fleet),
             Arc::clone(&api_direct),
         )
+        .with_host_socket(gem_sock.clone())
         .with_craggemini_socket(gem_sock),
     );
     let log_sink: Arc<dyn LogSink> = Arc::new(DummySink);
