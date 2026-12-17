@@ -4801,10 +4801,13 @@ impl SchedulerEngine {
                 && admitted.iter().all(|candidate| {
                     let mut without_in_flight = candidate.metrics;
                     without_in_flight.in_flight = 0;
+                    // Saturation split: pure concurrency saturation now reports
+                    // `ConcurrencyFull` (was the collapsed `SeatsFull` before the split),
+                    // so accept exactly that single reason.
                     !candidate.is_probe_one
                         && !candidate.is_ban_probe
                         && candidate.restrict_reasons.as_slice()
-                            == [scheduler_proto::RestrictReason::SeatsFull]
+                            == [scheduler_proto::RestrictReason::ConcurrencyFull]
                         && candidate.metrics.in_flight >= candidate.metrics.max_concurrency
                         && without_in_flight.has_free_slot()
                 });

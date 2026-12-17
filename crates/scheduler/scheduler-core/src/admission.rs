@@ -1629,12 +1629,25 @@ pub fn classify_node_with_state(
         cls.restricted_band = cls.restricted_band.max(1);
     }
 
-    // 2h. Seats / concurrency / sessions / primary sessions / RPM / kernel_busy saturation
+    // 2h. Seats / concurrency / sessions / primary sessions / RPM / kernel_busy saturation.
+    // Report each saturated condition with its own reason code instead of collapsing
+    // them into one `seats_full` (a node with 1/20 seats and full concurrency is NOT
+    // "seats full"). `seats_full` now means exactly the primary-session book is full
+    // (`active_primary_sessions >= max_primary_sessions`, cap > 0) — 会话占位 in
+    // panel wording; the physical sticky seat book keeps its own bookkeeping.
     if !metrics.has_free_slot() {
-        cls.push_restrict(RestrictReason::SeatsFull);
+        let mut saturation = SmallVec::new();
+        metrics.saturation_reasons(&mut saturation);
+        debug_assert!(
+            !saturation.is_empty(),
+            "!has_free_slot() must yield at least one saturation reason"
+        );
+        for reason in saturation {
+            cls.push_restrict(reason);
+        }
         cls.restricted_band = cls.restricted_band.max(2);
         if cls.dispatchable_now {
-            // Only seat-saturated (not blocked by quota/cooldown/active_hours/new_sessions):
+            // Only capacity-saturated (not blocked by quota/cooldown/active_hours/new_sessions):
             // stays admitted for PoolAdmissionQueue waiting!
             cls.waitable_seats = true;
         }
@@ -1736,7 +1749,13 @@ pub fn classify_node(
                         cls.restricted_band = cls.restricted_band.max(1);
                     }
                     if !metrics.has_free_slot() {
-                        cls.push_restrict(RestrictReason::SeatsFull);
+                        // Same per-condition breakdown as the cold path (2h): one reason
+                        // per saturated conjunct, not a collapsed `seats_full`.
+                        let mut saturation = SmallVec::new();
+                        metrics.saturation_reasons(&mut saturation);
+                        for reason in saturation {
+                            cls.push_restrict(reason);
+                        }
                         cls.restricted_band = cls.restricted_band.max(2);
                         cls.waitable_seats = true;
                     }
