@@ -24,6 +24,16 @@ pub const POLICY_NOUL_BAND: f64 = 0.08;
 pub const TIMEOUT_MIN: i64 = 200;
 pub const TIMEOUT_MAX: i64 = 8000;
 pub const TIMEOUT_DEFAULT: i64 = 4000;
+
+/// Local limits are UTF-16 units and milliseconds. The provider's 262k token
+/// window also includes the questions and cannot be inferred from string length.
+pub const fn state_limit(long_context: bool) -> usize {
+    if long_context { 1_048_576 } else { 64_000 }
+}
+
+pub const fn timeout_limit(long_context: bool) -> i64 {
+    if long_context { 30_000 } else { TIMEOUT_MAX }
+}
 const PATTERN_MAX: usize = 50;
 const PATTERN_LEN: usize = 400;
 const RULE_MAX: usize = 60;
@@ -337,6 +347,7 @@ pub fn default_jev_config(b: &JevBuiltins) -> Value {
     o.set("block_if_below", Value::Bool(true));
     o.set("fail_open", Value::Bool(true));
     o.set("dedup_sec", Value::Number(60.0));
+    o.set("typesafe_long_context", Value::Bool(false));
     o.set("max_state_chars", Value::Number(16000.0));
     o.set("expand_base64", Value::Bool(true));
     o.set("strip_reminders", Value::Bool(true));
@@ -356,6 +367,8 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
         Some(v @ Value::Object(_)) => v,
         _ => return normalize_jev_config(b, Some(&default_jev_config(b))),
     };
+    let long_context =
+        provider_of(get(raw, "provider")).0 == "jev" && is_true(get(raw, "typesafe_long_context"));
     let timeout = number(get(raw, "timeout_ms"));
     let account_types = scope_list(get(raw, "account_types"));
     let account_plan_types = scope_list(get(raw, "account_plan_types"));
@@ -437,11 +450,17 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
     );
     o.set(
         "timeout_ms",
-        Value::Number(if int_in(timeout, TIMEOUT_MIN as f64, TIMEOUT_MAX as f64) {
-            timeout
-        } else {
-            TIMEOUT_DEFAULT as f64
-        }),
+        Value::Number(
+            if int_in(
+                timeout,
+                TIMEOUT_MIN as f64,
+                timeout_limit(long_context) as f64,
+            ) {
+                timeout
+            } else {
+                TIMEOUT_DEFAULT as f64
+            },
+        ),
     );
     o.set(
         "safety_instruction",
@@ -475,13 +494,16 @@ pub fn normalize_jev_config(b: &JevBuiltins, raw: Option<&Value>) -> Value {
             60.0
         }),
     );
+    o.set("typesafe_long_context", Value::Bool(long_context));
     o.set(
         "max_state_chars",
-        Value::Number(if int_in(max_state, 256.0, 64000.0) {
-            max_state
-        } else {
-            16000.0
-        }),
+        Value::Number(
+            if int_in(max_state, 256.0, state_limit(long_context) as f64) {
+                max_state
+            } else {
+                16000.0
+            },
+        ),
     );
     o.set(
         "expand_base64",
@@ -530,6 +552,7 @@ pub struct JevConfig {
     pub block_if_below: bool,
     pub fail_open: bool,
     pub dedup_sec: i64,
+    pub typesafe_long_context: bool,
     pub max_state_chars: i64,
     pub expand_base64: bool,
     pub strip_reminders: bool,
@@ -608,6 +631,7 @@ impl JevConfig {
             block_if_below: not_false(v.get("block_if_below")),
             fail_open: not_false(v.get("fail_open")),
             dedup_sec: num_of(v, "dedup_sec") as i64,
+            typesafe_long_context: is_true(v.get("typesafe_long_context")),
             max_state_chars: num_of(v, "max_state_chars") as i64,
             expand_base64: not_false(v.get("expand_base64")),
             strip_reminders: not_false(v.get("strip_reminders")),
@@ -805,6 +829,7 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
         "account_platform_plans",
         "account_ids",
         "provider",
+        "typesafe_long_context",
     ] {
         o.set(key, clone_field(&c, key));
     }
@@ -871,6 +896,7 @@ pub fn public_jev_config(b: &JevBuiltins, cfg: Option<&Value>) -> Value {
     defaults.set("block_if_below", Value::Bool(true));
     defaults.set("fail_open", Value::Bool(true));
     defaults.set("dedup_sec", Value::Number(60.0));
+    defaults.set("typesafe_long_context", Value::Bool(false));
     defaults.set("max_state_chars", Value::Number(16000.0));
     defaults.set("expand_base64", Value::Bool(true));
     defaults.set("strip_reminders", Value::Bool(true));
@@ -944,6 +970,10 @@ fn url_ok(text: &[u16]) -> bool {
 
 /// `validateJevPatch(body)`: the problems, in Node's order and wording (empty = valid).
 pub fn validate_jev_patch(b: &JevBuiltins, body: &Value) -> Vec<JsString> {
+    validate_patch(b, body, None)
+}
+
+fn validate_patch(b: &JevBuiltins, body: &Value, current: Option<&Value>) -> Vec<JsString> {
     let Value::Object(o) = body else {
         return vec![w("body 必须是对象")];
     };
@@ -978,11 +1008,17 @@ pub fn validate_jev_patch(b: &JevBuiltins, body: &Value) -> Vec<JsString> {
     if has(o, "api_key") && !matches!(o.get("api_key"), Some(Value::Null | Value::String(_))) {
         problems.push(w("api_key 必须是字符串"));
     }
+    // A partial update inherits the stored provider and opt-in.
+    let effective = |key: &str| o.get(key).or_else(|| current.and_then(|c| c.get(key)));
+    let long_context = provider_of(effective("provider")).0 == "jev"
+        && is_true(effective("typesafe_long_context"));
+    let max_timeout = timeout_limit(long_context);
+    let max_chars = state_limit(long_context);
     if has(o, "timeout_ms") {
         let t = number(o.get("timeout_ms"));
-        if !int_in(t, TIMEOUT_MIN as f64, TIMEOUT_MAX as f64) {
+        if !int_in(t, TIMEOUT_MIN as f64, max_timeout as f64) {
             problems.push(fmt(format!(
-                "timeout_ms 必须是 {TIMEOUT_MIN}–{TIMEOUT_MAX} 的整数"
+                "timeout_ms 必须是 {TIMEOUT_MIN}–{max_timeout} 的整数"
             )));
         }
     }
@@ -1020,12 +1056,17 @@ pub fn validate_jev_patch(b: &JevBuiltins, body: &Value) -> Vec<JsString> {
     if has(o, "dedup_sec") && !int_in(number(o.get("dedup_sec")), 0.0, 3600.0) {
         problems.push(w("dedup_sec 必须是 0–3600 的整数"));
     }
-    if has(o, "max_state_chars") && !int_in(number(o.get("max_state_chars")), 256.0, 64000.0) {
-        problems.push(w("max_state_chars 必须是 256–64000 的整数"));
+    if has(o, "max_state_chars")
+        && !int_in(number(o.get("max_state_chars")), 256.0, max_chars as f64)
+    {
+        problems.push(fmt(format!(
+            "max_state_chars 必须是 256–{max_chars} 的整数"
+        )));
     }
     for key in [
         "block_if_below",
         "fail_open",
+        "typesafe_long_context",
         "expand_base64",
         "strip_reminders",
         "openai_platform_enabled",
@@ -1138,7 +1179,7 @@ pub fn apply_jev_patch(
     current_stored: Option<&Value>,
     body: &Value,
 ) -> PatchOutcome {
-    let problems = validate_jev_patch(b, body);
+    let problems = validate_patch(b, body, current_stored);
     if !problems.is_empty() {
         return PatchOutcome::Invalid(problems);
     }

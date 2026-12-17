@@ -7,7 +7,7 @@
 //!   — sent here too, so the judge sees the same request;
 //! - the timeout covers connect, headers **and** reading the body (`AbortSignal.timeout` aborts
 //!   `response.json()` as well), so the deadline is passed in and applied to the whole exchange;
-//! - a non-2xx answer: status only, body discarded (`response.body.cancel()`);
+//! - non-2xx: keep the status and only a recognized, bounded TypeSafe error code;
 //! - HTTP/1.1 only and no proxy from the environment (undici's `fetch` uses neither);
 //! - no redirects followed (undici follows; the judge never redirects — see DIFFERENCES D7);
 //! - `accept-encoding` is not sent: reqwest here has no decompression, and advertising gzip
@@ -20,6 +20,56 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+pub const LONG_CONTEXT_HEADER: &str = "typesafe-danger-zone-long-context";
+pub const MAX_TOKENS_EXCEEDED: &str = "max_tokens_exceeded";
+const ERROR_BODY_LIMIT: usize = 8192;
+
+/// Resolve this per attempt: a single key pool may also contain other judges.
+pub fn is_typesafe_systemone(url: &str) -> bool {
+    let Ok(url) = url::Url::parse(url) else {
+        return false;
+    };
+    matches!(
+        url.origin().ascii_serialization().as_str(),
+        "https://api.typesafe.ai" | "https://api.us.typesafe.ai"
+    ) && url.path() == "/v1/systemone"
+}
+
+/// Error messages may echo the submitted document. Only persist a fixed code.
+pub fn http_error_outcome(status: u16, body: &[u8]) -> &'static str {
+    if status != 400 || body.len() > ERROR_BODY_LIMIT {
+        return "http_error";
+    }
+    let Ok(error) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return "http_error";
+    };
+    for field in [&error, &error["detail"], &error["error"]] {
+        if [field, &field["code"], &field["type"], &field["error"]]
+            .iter()
+            .any(|value| value.as_str() == Some(MAX_TOKENS_EXCEEDED))
+        {
+            return MAX_TOKENS_EXCEEDED;
+        }
+    }
+    "http_error"
+}
+
+pub async fn read_http_error(mut response: reqwest::Response, deadline: Instant) -> &'static str {
+    if response.status().as_u16() != 400 || !is_typesafe_systemone(response.url().as_str()) {
+        return "http_error";
+    }
+    let mut body = Vec::new();
+    loop {
+        match tokio::time::timeout_at(deadline, response.chunk()).await {
+            Ok(Ok(Some(chunk))) if body.len() + chunk.len() <= ERROR_BODY_LIMIT => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(Ok(None)) => return http_error_outcome(400, &body),
+            _ => return "http_error",
+        }
+    }
+}
+
 /// One request to the judge.
 #[derive(Clone, Debug)]
 pub struct JudgeRequest {
@@ -28,6 +78,7 @@ pub struct JudgeRequest {
     pub api_key: String,
     /// `JSON.stringify(payload)` as UTF-8 (shared by every attempt of a call).
     pub body: bytes::Bytes,
+    pub typesafe_long_context: bool,
     /// Absolute deadline (`AbortSignal.timeout(timeout_ms)` from the attempt start).
     pub deadline: Instant,
 }
@@ -37,8 +88,8 @@ pub struct JudgeRequest {
 pub enum JudgeReply {
     /// 2xx and the whole body read before the deadline.
     Ok { status: u16, body: Vec<u8> },
-    /// Non-2xx (body not read).
-    Status(u16),
+    /// Non-2xx. Never propagate response text to a log or the requesting client.
+    Status { status: u16, outcome: &'static str },
     /// 2xx headers arrived, then reading the body failed (deadline or connection lost): Node has
     /// already recorded the status when `response.json()` throws.
     BodyFailed { status: u16, failure: JudgeFailure },
@@ -100,6 +151,9 @@ impl JudgeTransport for ReqwestTransport {
             if !req.api_key.is_empty() {
                 rb = rb.header("authorization", format!("Bearer {}", req.api_key));
             }
+            if req.typesafe_long_context && is_typesafe_systemone(&req.url) {
+                rb = rb.header(LONG_CONTEXT_HEADER, "true");
+            }
             rb = rb
                 .header("accept", "*/*")
                 .header("accept-language", "*")
@@ -113,8 +167,8 @@ impl JudgeTransport for ReqwestTransport {
             };
             let status = resp.status().as_u16();
             if !resp.status().is_success() {
-                // Dropping the response cancels the body (`response.body.cancel()`).
-                return Ok(JudgeReply::Status(status));
+                let outcome = read_http_error(resp, req.deadline).await;
+                return Ok(JudgeReply::Status { status, outcome });
             }
             match tokio::time::timeout_at(req.deadline, resp.bytes()).await {
                 Ok(Ok(body)) => Ok(JudgeReply::Ok {

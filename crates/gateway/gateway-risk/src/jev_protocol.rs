@@ -18,6 +18,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use vm2_review::jev::config::timeout_limit;
+use vm2_review::jev::http::{
+    LONG_CONTEXT_HEADER, MAX_TOKENS_EXCEEDED, http_error_outcome, is_typesafe_systemone,
+};
 
 /// Convenience alias aligning with architecture docs (`JevResult` == [`JevClassification`]).
 pub type JevResult = JevClassification;
@@ -29,7 +33,7 @@ pub const POLICY_NOUL_DEFAULT: f64 = 0.5;
 /// threshold is treated as classifier noise rather than a hard block.
 pub const POLICY_NOUL_BAND: f64 = 0.08;
 
-/// Default `/v1/systemone` HTTP timeout (`4000ms`), clamped to `200ms..=8000ms`.
+/// Default System One timeout. Opted-in TypeSafe reviews allow up to 30 seconds.
 pub const JEV_TIMEOUT_DEFAULT_MS: u64 = 4_000;
 pub const JEV_TIMEOUT_MIN_MS: u64 = 200;
 pub const JEV_TIMEOUT_MAX_MS: u64 = 8_000;
@@ -354,6 +358,7 @@ struct NormalizedJevRuntimeConfig {
     safety_threshold: f64,
     block_if_below: bool,
     timeout_ms: u64,
+    typesafe_long_context: bool,
     dedup_sec: u64,
     questions: BTreeMap<String, JevNoulQuestion>,
     asked_order: Vec<String>,
@@ -619,6 +624,9 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
             }
 
             let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+            if cfg.typesafe_long_context && is_typesafe_systemone(&target.url) {
+                headers.push((LONG_CONTEXT_HEADER.to_owned(), "true".to_owned()));
+            }
             if !target.api_key.is_empty() {
                 headers.push((
                     "authorization".to_owned(),
@@ -646,9 +654,22 @@ impl<T: JevHttpTransport> JevClassifier for RemoteHttpJevClassifier<T> {
                             continue;
                         }
                         skipped_urls.insert(target.url.clone());
-                        if first_http_err.is_none() {
-                            first_http_err = Some(format!("上游 {}", resp.status));
+                        let exceeded = is_typesafe_systemone(&target.url)
+                            && http_error_outcome(resp.status, &resp.body) == MAX_TOKENS_EXCEEDED;
+                        if exceeded {
+                            tracing::warn!(
+                                status = 400,
+                                code = MAX_TOKENS_EXCEEDED,
+                                "JEV context limit"
+                            );
                         }
+                        first_http_err.get_or_insert_with(|| {
+                            if exceeded {
+                                "上游 400 (max_tokens_exceeded)".to_owned()
+                            } else {
+                                format!("上游 {}", resp.status)
+                            }
+                        });
                         continue;
                     }
 
@@ -742,6 +763,11 @@ fn default_model_for_provider(provider: &str) -> Option<String> {
     }
 }
 
+pub(crate) fn typesafe_long_context(cfg: &Value) -> bool {
+    cfg.get("typesafe_long_context").and_then(Value::as_bool) == Some(true)
+        && cfg.get("provider").and_then(Value::as_str).unwrap_or("jev") == "jev"
+}
+
 fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
     let provider = cfg
         .get("provider")
@@ -792,10 +818,12 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         .get("block_if_below")
         .and_then(Value::as_bool)
         .unwrap_or(true);
+    let typesafe_long_context = typesafe_long_context(cfg);
+    let max_timeout = timeout_limit(typesafe_long_context) as u64;
     let timeout_ms = cfg
         .get("timeout_ms")
         .and_then(Value::as_u64)
-        .filter(|t| (JEV_TIMEOUT_MIN_MS..=JEV_TIMEOUT_MAX_MS).contains(t))
+        .filter(|t| (JEV_TIMEOUT_MIN_MS..=max_timeout).contains(t))
         .unwrap_or(JEV_TIMEOUT_DEFAULT_MS);
     let dedup_sec = cfg
         .get("dedup_sec")
@@ -910,6 +938,7 @@ fn parse_runtime_config(cfg: &Value) -> NormalizedJevRuntimeConfig {
         safety_threshold,
         block_if_below,
         timeout_ms,
+        typesafe_long_context,
         dedup_sec,
         questions,
         asked_order,
@@ -1122,6 +1151,9 @@ fn parse_prescreen_verdict(payload: &Value, threshold: f64) -> Option<JevClassif
 
 fn compute_systemone_cache_key(url: &str, cfg: &NormalizedJevRuntimeConfig, state: &str) -> String {
     let mut hasher = Sha256::new();
+    if cfg.typesafe_long_context {
+        hasher.update(b"typesafe-long-context\0");
+    }
     hasher.update(url.as_bytes());
     hasher.update(b"\0");
     hasher.update(cfg.model.as_deref().unwrap_or("").as_bytes());
@@ -1200,6 +1232,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn systemone_long_context_is_opt_in_and_scoped_to_each_destination() {
+        let transport = Arc::new(MockTransport::new(vec![
+            Ok(JevHttpResponse {
+                status: 400,
+                body: br#"{"detail":{"code":"max_tokens_exceeded","message":"private text"}}"#
+                    .to_vec(),
+            }),
+            Ok(JevHttpResponse {
+                status: 400,
+                body: vec![],
+            }),
+        ]));
+        let classifier = RemoteHttpJevClassifier::new(Arc::clone(&transport));
+        let cfg = json!({
+            "base_url": "https://api.typesafe.ai",
+            "api_keys": ["test-a", "https://backup.example.org test-b"],
+            "typesafe_long_context": true,
+            "timeout_ms": 15000,
+            "model": "jev-1.16.0"
+        });
+        let verdict = classifier.classify("example", &cfg, "r1").await.unwrap();
+        assert!(verdict.unavailable);
+        assert_eq!(
+            verdict.detail.as_deref(),
+            Some("上游 400 (max_tokens_exceeded)")
+        );
+        let calls = transport.recorded_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].timeout, Duration::from_secs(15));
+        assert!(
+            calls[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name == LONG_CONTEXT_HEADER && value == "true")
+        );
+        assert!(
+            calls[1]
+                .headers
+                .iter()
+                .all(|(name, _)| name != LONG_CONTEXT_HEADER)
+        );
+    }
+
+    #[tokio::test]
     async fn systemone_rotates_on_429_respects_lone_near_miss_band_and_caches_verdict() {
         let transport = Arc::new(MockTransport::new(vec![
             // Key 1 rate-limited -> rotates immediately to Key 2
@@ -1248,6 +1324,11 @@ mod tests {
 
         let calls = transport.recorded_calls();
         assert_eq!(calls.len(), 2);
+        assert!(calls.iter().all(|call| {
+            call.headers
+                .iter()
+                .all(|(name, _)| name != LONG_CONTEXT_HEADER)
+        }));
         assert_eq!(calls[0].url, "https://api.typesafe.ai/v1/systemone");
         let sent_payload: JevSystemOneRequest = serde_json::from_slice(&calls[0].body).unwrap();
         assert_eq!(sent_payload.model.as_deref(), Some("jev-latest"));

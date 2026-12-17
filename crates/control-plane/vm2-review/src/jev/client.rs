@@ -34,8 +34,8 @@ use super::usage::{
 use super::verdict::{Verdict, hits_of, policy_scores, scores_value};
 use super::verdict_cache_key;
 use crate::document::{
-    ACTIVE_REVIEW_MAX_CHARS, ToolIndex, bounded_active_review, bounded_policy_document,
-    read_policy_document,
+    ACTIVE_REVIEW_MAX_CHARS, ToolIndex, bounded_policy_document, read_policy_document,
+    select_active_review,
 };
 use crate::js::is_true;
 use crate::prepare::{PrepareOptions, PreparedText, prepare_intercept_text};
@@ -306,6 +306,7 @@ struct Plan {
     body: bytes::Bytes,
     timeout: Duration,
     provider: &'static str,
+    typesafe_long_context: bool,
     model: JsString,
     request_id: Option<Value>,
     ids: Vec<JsString>,
@@ -491,7 +492,7 @@ impl JevClient {
         };
         let max_state = config.max_state_chars.max(0) as usize;
         let state_budget = if opts.bounded_review {
-            ACTIVE_REVIEW_MAX_CHARS
+            ACTIVE_REVIEW_MAX_CHARS.max(max_state)
         } else if opts.require_complete_document {
             max_state.max(ACTIVE_REVIEW_MAX_CHARS.min(prepared.len()))
         } else {
@@ -517,7 +518,7 @@ impl JevClient {
         };
         let selection = opts
             .bounded_review
-            .then(|| bounded_active_review(&prepared, &required, Some(state_budget as f64)));
+            .then(|| select_active_review(&prepared, &required, state_budget));
         let document = match &selection {
             Some(s) => s.document.clone(),
             None => bounded_policy_document(&prepared, state_budget),
@@ -565,6 +566,9 @@ impl JevClient {
             let mut cfg_hash = Object::new();
             cfg_hash.set("provider", Value::str(config.provider));
             cfg_hash.set("model", Value::String(model.clone()));
+            if config.typesafe_long_context {
+                cfg_hash.set("typesafe_long_context", Value::Bool(true));
+            }
             cfg_hash.set("threshold", Value::Number(config.safety_threshold));
             cfg_hash.set("block_if_below", Value::Bool(config.block_if_below));
             cfg_hash.set("questions", questions.clone());
@@ -691,6 +695,9 @@ impl JevClient {
         // as stringifying the whole object) — without copying `prepared` into a value first.
         let mut rest = Object::new();
         rest.set("scope", Value::str(scope));
+        if config.typesafe_long_context {
+            rest.set("typesafe_long_context", Value::Bool(true));
+        }
         if opts.shadow_fragment {
             if let Some(h) = &opts.full_source_hash {
                 rest.set("full_source_hash", h.clone());
@@ -774,6 +781,7 @@ impl JevClient {
             body: bytes::Bytes::from(utf8(&json::stringify(&Value::Object(payload)))),
             timeout: Duration::from_millis(config.timeout_ms.max(0) as u64),
             provider: config.provider,
+            typesafe_long_context: config.typesafe_long_context,
             model: model.clone(),
             request_id: opts.request_id.clone(),
             ids: asked.iter().map(|(id, _)| id.clone()).collect(),
@@ -897,6 +905,7 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
             url: url_text,
             api_key: lossy(&target.api_key),
             body: plan.body.clone(),
+            typesafe_long_context: plan.typesafe_long_context,
             deadline: started + plan.timeout,
         };
         let sent = match &plan.signal {
@@ -927,14 +936,13 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
             Some(Ok(reply)) => {
                 let status = match &reply {
                     super::http::JudgeReply::Ok { status, .. }
-                    | super::http::JudgeReply::BodyFailed { status, .. } => *status,
-                    super::http::JudgeReply::Status(s) => *s,
+                    | super::http::JudgeReply::BodyFailed { status, .. }
+                    | super::http::JudgeReply::Status { status, .. } => *status,
                 };
                 usage.http_status = (status != 0).then_some(f64::from(status));
-                usage.outcome = if matches!(reply, super::http::JudgeReply::Status(_)) {
-                    "http_error"
-                } else {
-                    "invalid_response"
+                usage.outcome = match &reply {
+                    super::http::JudgeReply::Status { outcome, .. } => *outcome,
+                    _ => "invalid_response",
                 };
                 if aborted() {
                     result = Some(unavailable(Vec::new()));
@@ -949,7 +957,7 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                                 super::http::JudgeFailure::Network => ErrorClass::Network,
                             }));
                         }
-                        super::http::JudgeReply::Status(status) => {
+                        super::http::JudgeReply::Status { status, outcome } => {
                             health = Some(Err(ErrorClass::Http(status)));
                             if matches!(status, 401 | 429 | 529) {
                                 if !target.api_key.is_empty() && !plan.observation_only {
@@ -958,14 +966,13 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                             } else {
                                 skip_url.push(target.url.clone());
                                 if http.is_empty() {
-                                    http = w(&format!(
-                                        "上游 {}",
-                                        if status == 0 {
-                                            "失败".to_string()
-                                        } else {
-                                            status.to_string()
+                                    http = match status {
+                                        0 => w("上游 失败"),
+                                        400 if outcome == super::http::MAX_TOKENS_EXCEEDED => {
+                                            w("上游 400 (max_tokens_exceeded)")
                                         }
-                                    ));
+                                        _ => w(&format!("上游 {status}")),
+                                    };
                                 }
                             }
                         }

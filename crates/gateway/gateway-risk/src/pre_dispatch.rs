@@ -3314,12 +3314,14 @@ impl UnifiedPreDispatchGate {
             .get("expand_base64")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let long_context = crate::jev_protocol::typesafe_long_context(&snapshot.jev_config);
+        let max_chars = vm2_review::jev::config::state_limit(long_context);
         let max_state_chars = snapshot
             .jev_config
             .get("max_state_chars")
             .and_then(|v| v.as_u64())
-            .map(|n| n as usize)
-            .filter(|&n| (256..=64_000).contains(&n))
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| (256..=max_chars).contains(&n))
             .unwrap_or(DEFAULT_MAX_STATE_CHARS);
         let prepared = prepare_intercept_text(
             &input.messages_tail_text,

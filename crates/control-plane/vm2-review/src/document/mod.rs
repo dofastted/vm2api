@@ -6,6 +6,7 @@ mod read;
 mod v1;
 mod v2;
 
+pub(crate) use active::select_active_review;
 pub use active::{ACTIVE_REVIEW_MAX_CHARS, ActiveReview, ToolIndex, bounded_active_review};
 pub use bounded::{bounded_policy_document, clip, slice_jev_state};
 pub use read::{map_policy_document, read_policy_document};

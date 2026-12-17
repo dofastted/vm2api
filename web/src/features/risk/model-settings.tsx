@@ -49,6 +49,7 @@ const OWNED = [
   'block_if_below',
   'fail_open',
   'dedup_sec',
+  'typesafe_long_context',
   'max_state_chars',
   'prescreen',
 ] as const
@@ -130,7 +131,12 @@ function decisionKey(base: string) {
 
 function isTypeSafe(base: string) {
   try {
-    return new URL(base.trim()).hostname === 'api.typesafe.ai'
+    const url = new URL(decisionKey(base))
+    return (
+      ['https://api.typesafe.ai', 'https://api.us.typesafe.ai'].includes(
+        url.origin
+      ) && url.pathname === '/v1/systemone'
+    )
   } catch {
     return false
   }
@@ -273,9 +279,13 @@ export function ModelSettings({
     mutationFn: () => {
       if (!draft || !forms) throw new Error('没有可保存的配置')
       const filled = forms.filter((form) => form.base_url.trim())
+      const longContext =
+        draft.typesafe_long_context === true &&
+        filled.some((form) => isTypeSafe(form.base_url))
       const body: Record<string, unknown> = {
         enabled: draft.enabled,
         model: draft.model,
+        typesafe_long_context: longContext,
         timeout_ms: Number(draft.timeout_ms),
         safety_instruction: draft.safety_instruction || '',
         safety_threshold: Number(draft.safety_threshold ?? 0.5),
@@ -307,11 +317,13 @@ export function ModelSettings({
         body.provider = 'jev'
       } else {
         body.base_url = filled[0].base_url.trim()
-        body.provider = providerFor(
-          filled[0].base_url,
-          draft.model,
-          draft.provider || 'jev'
-        )
+        body.provider = longContext
+          ? 'jev'
+          : providerFor(
+              filled[0].base_url,
+              draft.model,
+              draft.provider || 'jev'
+            )
         body.endpoints = filled.map((form) => {
           const typed = form.keys.map((key) => key.trim()).filter(Boolean)
           const row: Record<string, unknown> = {
@@ -364,6 +376,9 @@ export function ModelSettings({
           base_url: base,
           api_keys: typed,
           model: draft.model,
+          ...(kind === 'probe' && {
+            typesafe_long_context: draft.typesafe_long_context === true,
+          }),
           timeout_ms: Number(draft.timeout_ms) || 4000,
         }),
       })
@@ -563,6 +578,11 @@ export function ModelSettings({
   const savedPrescreenPrompt = q.data?.prescreen?.system_prompt ?? ''
   const defaultPrescreenPrompt =
     q.data?.defaults?.prescreen?.system_prompt ?? ''
+  const hasTypeSafe = forms.some((form) => isTypeSafe(form.base_url))
+  const longContext = hasTypeSafe && draft.typesafe_long_context === true
+  const models = hasTypeSafe
+    ? [...new Set(['jev-latest', 'jev-1.16.0', ...listed])]
+    : listed
   const modelPlaceholder = isTypeSafe(forms[0]?.base_url || '')
     ? 'jev-latest'
     : '留空则由上游路由'
@@ -1081,7 +1101,7 @@ export function ModelSettings({
               id='jev-timeout'
               type='number'
               min={200}
-              max={8000}
+              max={longContext ? 30000 : 8000}
               className='tabular-nums'
               value={draft.timeout_ms}
               onChange={(e) =>
@@ -1090,9 +1110,9 @@ export function ModelSettings({
             />
           </div>
         </div>
-        {listed.length ? (
+        {models.length ? (
           <div className='flex flex-wrap gap-1.5'>
-            {listed.map((id) => (
+            {models.map((id) => (
               <button
                 key={id}
                 type='button'
@@ -1109,6 +1129,31 @@ export function ModelSettings({
             ))}
           </div>
         ) : null}
+        {hasTypeSafe && (
+          <ToggleList>
+            <ToggleItem
+              label='TypeSafe 长上下文'
+              desc='仅向 TypeSafe 官方接口发送长上下文请求头。单题与整次请求上限均为 262K Token，含审核问题。送模字符上限和超时需单独设置。'
+            >
+              <Switch
+                aria-label='TypeSafe 长上下文'
+                checked={longContext}
+                onCheckedChange={(enabled) =>
+                  setDraft({
+                    ...draft,
+                    typesafe_long_context: enabled,
+                    max_state_chars: enabled
+                      ? draft.max_state_chars
+                      : Math.min(draft.max_state_chars, 64000),
+                    timeout_ms: enabled
+                      ? draft.timeout_ms
+                      : Math.min(draft.timeout_ms, 8000),
+                  })
+                }
+              />
+            </ToggleItem>
+          </ToggleList>
+        )}
       </Group>
 
       <Group
@@ -1155,12 +1200,12 @@ export function ModelSettings({
             />
           </div>
           <div className='space-y-1.5'>
-            <Label htmlFor='jev-state'>送模上限（字）</Label>
+            <Label htmlFor='jev-state'>送模上限（字符）</Label>
             <Input
               id='jev-state'
               type='number'
               min={256}
-              max={64000}
+              max={longContext ? 1048576 : 64000}
               className='tabular-nums'
               value={draft.max_state_chars ?? 16000}
               onChange={(e) =>
