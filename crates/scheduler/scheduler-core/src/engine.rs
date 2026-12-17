@@ -3808,14 +3808,17 @@ impl SchedulerEngine {
                         if let Some(cand) =
                             admitted.iter().find(|c| c.node_key == stick.pinned_node)
                         {
-                            let migrate_off_429_sink = cand
-                                .restrict_reasons
-                                .contains(&scheduler_proto::RestrictReason::RateLimited429)
-                                && admitted.iter().any(|p| {
-                                    p.node_key != cand.node_key
-                                        && p.restricted_band == 0
-                                        && p.metrics.has_free_slot()
-                                });
+                            let migrate_off_429_sink = cand.restrict_reasons.iter().any(|r| {
+                                matches!(
+                                    r,
+                                    scheduler_proto::RestrictReason::RateLimited429
+                                        | scheduler_proto::RestrictReason::UpstreamOverloaded
+                                )
+                            }) && admitted.iter().any(|p| {
+                                p.node_key != cand.node_key
+                                    && p.restricted_band == 0
+                                    && p.metrics.has_free_slot()
+                            });
                             let migrate_off_standby = cand.member_role == MemberRole::Standby
                                 && !req.is_tool_continuation
                                 && admitted.iter().any(|p| {
@@ -7222,6 +7225,20 @@ impl SchedulerEngine {
         let snap = self.config.load();
         let dummy_pool = PoolConfig::default();
 
+        // Per-node session-gate waiter attribution: a busy gate pins its queue on the node
+        // its session is sticky to (the panel used to project the pool-level depth onto
+        // every member, so ten idle nodes all read "排队 10" while one node carried it).
+        let node_gate_waiters: DashMap<NodeKey, u32> = DashMap::new();
+        for (gate_key, busy, waiters) in self.session_gates.busy_gate_waiters() {
+            if !busy || waiters == 0 {
+                continue;
+            }
+            if let Some(stick) = self.session_sticks.get(&gate_key) {
+                *node_gate_waiters
+                    .entry(stick.pinned_node.clone())
+                    .or_insert(0) += waiters as u32;
+            }
+        }
         let mut nodes: Vec<LiveNodeSnapshot> = snap
             .raw
             .nodes
@@ -7344,6 +7361,10 @@ impl SchedulerEngine {
                         active_primary_sessions: occupied_primary_count,
                         max_primary_sessions: max_primary,
                         sessions,
+                        session_queue_depth: node_gate_waiters
+                            .get(&cfg.node_key)
+                            .map(|v| *v)
+                            .unwrap_or(0),
                         weight_tier,
                         sub_weight,
                         quota_util_5h_pct: st.effective_quota_5h_pct(now),
@@ -7403,6 +7424,7 @@ impl SchedulerEngine {
                         active_primary_sessions: 0,
                         max_primary_sessions: max_primary,
                         sessions: Vec::new(),
+                        session_queue_depth: 0,
                         weight_tier,
                         sub_weight,
                         quota_util_5h_pct: 0.0,

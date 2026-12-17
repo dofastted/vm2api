@@ -648,6 +648,13 @@ pub async fn bootstrap_env_admin(
 /// Nothing else is touched: a custom password, a disabled account, the role and every other
 /// column stay as they are, and an account that is not on the factory password is left alone.
 /// Returns `true` when a rotation happened.
+///
+/// `VM2API_ADMIN_USER` only names a username, so the row it resolves to is not necessarily the
+/// administrator: an ordinary account can carry that name. The rotation therefore applies only to
+/// a row whose role is `admin`, and the write re-checks both that role and the exact hash this
+/// function read ([`crate::store::UserStore::compare_and_set_password_hash`]). A password set by
+/// another session between the read and the write wins — recovery is skipped rather than
+/// clobbering it.
 pub async fn rotate_public_default_admin_password(state: &PanelState) -> bool {
     let admin = &state.config.admin;
     if admin.password.is_empty() || is_public_default_password(&admin.password) {
@@ -656,13 +663,21 @@ pub async fn rotate_public_default_admin_password(state: &PanelState) -> bool {
     let Ok(Some(rec)) = state.users.get_by_username(&admin.username).await else {
         return false;
     };
+    if rec.role != "admin" {
+        tracing::warn!(
+            user = %crate::jscompat_local::js_slice_utf16(&admin.username, 64),
+            "VM2API_ADMIN_USER names a non-admin account (#4436); leaving it untouched"
+        );
+        return false;
+    }
     if !verify_password(PUBLIC_DEFAULT_ADMIN_PASSWORD, Some(&rec.password_hash)) {
         return false;
     }
     match state
         .users
-        .set_password_hash(
+        .compare_and_set_password_hash(
             &rec.id,
+            &rec.password_hash,
             &hash_password(&admin.password),
             &iso_from_ms(state.now()),
         )

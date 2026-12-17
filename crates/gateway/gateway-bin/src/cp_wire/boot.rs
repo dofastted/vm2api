@@ -969,6 +969,28 @@ impl LocalSlots {
             accel: accel.clone(),
             ..Default::default()
         };
+        // `dockerSlotUserArgs` (vm-runtime.mjs:1559): a custom-username Docker slot bind-mounts
+        // `runtime-etc/{passwd,group}` as `/etc/passwd` / `/etc/group`, so they must exist as
+        // regular files before `docker run`; otherwise the daemon creates directories there and
+        // runc refuses to mount a directory onto a file (`runtime_start_failed`).
+        if !kvm
+            && !node
+            && vm2_slot::kind::slot_user(&js, &vm2_slot::kind::ModeOpts::default(), &self.env)
+                != vm2_slot::kind::DEFAULT_SLOT_USER
+        {
+            let owner = vm2_slot::owner::slot_runtime_owner(&js, &self.env);
+            if let Err(e) = vm2_slot::identity::projection::ensure_docker_slot_passwd_files(
+                &self.root(),
+                &js,
+                &JsValue::from(owner.uid),
+                &JsValue::from(owner.gid),
+                "",
+                "",
+                &self.env,
+            ) {
+                return refuse(e);
+            }
+        }
         let spec = match vm2_slot::spec::build_spec(&vm2_slot::spec::SpecInput {
             vm: &js,
             routing: &rjs,

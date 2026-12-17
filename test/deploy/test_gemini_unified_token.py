@@ -635,5 +635,92 @@ class AuthMethodPreservationTests(unittest.TestCase):
         self.assertIn("wif_provider", merged, "WIF plumbing must stay intact")
 
 
+class ImportCredentialUnifiedTests(unittest.TestCase):
+    """The panel JSON import path must carry `unified` down to the stored token (#4392).
+
+    `gemini-host.py` rebuilds a fresh credential dict from the validated `oauth_account`
+    fields before calling the account module, so a key it does not copy is lost even
+    though both ends already understand it.
+    """
+
+    @staticmethod
+    def _host_import_keys(line_hint):
+        """Keys the host copies into the credential it hands to the account module."""
+        source = (ROOT / "scripts/gemini-host.py").read_text(encoding="utf-8")
+        start = source.index(line_hint)
+        return source[start : start + 1400]
+
+    def test_authorize_rt_branch_forwards_unified(self):
+        segment = self._host_import_keys('refresh_credential = {\n            "refresh_token": refresh,')
+        self.assertIn(
+            '"unified": unified',
+            segment,
+            "re-authorization must forward the unified marker to the account module",
+        )
+
+    def test_create_branch_forwards_unified(self):
+        segment = self._host_import_keys('refresh_credential = {\n                        "refresh_token": refresh,')
+        self.assertIn(
+            '"unified": unified',
+            segment,
+            "environment creation must forward the unified marker too",
+        )
+
+    def test_unified_marker_survives_import_and_cloud_client_refresh(self):
+        """Full synthetic chain: a unified consumer import refreshed by the cloud client."""
+        calls = []
+
+        def fake_refresh(*_a, **_k):
+            # The *cloud* client is the one that accepts this refresh and tags itself `gcp`.
+            return {
+                "state": "ok",
+                "token_doc": {
+                    "token": {"access_token": "ya29.synthetic-rotated", "refresh_token": FAKE_REFRESH},
+                    "auth_method": "gcp",
+                    "oauth_client_id": CLOUD_ID,
+                    "oauth_client_key": "cloud",
+                },
+            }
+
+        def fake_probe(_proxy, doc, **_k):
+            calls.append(doc)
+            return {"state": "ok", "checked_at": 0, "models": ["gemini-3-pro"]}
+
+        original = (account.refresh_oauth_token, account.probe_oauth_token)
+        account.refresh_oauth_token, account.probe_oauth_token = fake_refresh, fake_probe
+        try:
+            out = account.probe_oauth_refresh_import(
+                None, {"refresh_token": FAKE_REFRESH, "auth_method": "consumer", "unified": True}
+            )
+        finally:
+            account.refresh_oauth_token, account.probe_oauth_token = original
+        stored = out["token_doc"]
+        self.assertEqual(stored["auth_method"], "consumer")
+        self.assertTrue(stored["unified"], "the stored token must stay marked unified")
+        self.assertEqual(stored["oauth_client_id"], CLOUD_ID, "client identity is still recorded")
+
+    def test_bare_refresh_token_import_infers_nothing(self):
+        def fake_refresh(*_a, **_k):
+            return {
+                "state": "ok",
+                "token_doc": {
+                    "token": {"access_token": "ya29.synthetic-rotated"},
+                    "auth_method": "gcp",
+                },
+            }
+
+        original = (account.refresh_oauth_token, account.probe_oauth_token)
+        account.refresh_oauth_token = fake_refresh
+        account.probe_oauth_token = lambda *_a, **_k: {"state": "ok", "checked_at": 0}
+        try:
+            out = account.probe_oauth_refresh_import(None, {"refresh_token": FAKE_REFRESH})
+        finally:
+            account.refresh_oauth_token, account.probe_oauth_token = original
+        stored = out["token_doc"]
+        self.assertNotIn(
+            "unified", stored, "a bare refresh token must not gain an invented unified marker"
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

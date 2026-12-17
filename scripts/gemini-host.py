@@ -13923,6 +13923,7 @@ class Host:
         oauth_client_id = imported.get("oauth_client_id")
         is_gcp_tos = imported.get("is_gcp_tos")
         tos_accepted = imported.get("tos_accepted")
+        unified = imported.get("unified")
         imported_project_id = imported.get("project_id")
         imported_email = imported.get("email")
         imported_principal_email = imported.get("principal_email")
@@ -13949,6 +13950,8 @@ class Host:
         if is_gcp_tos is not None and type(is_gcp_tos) is not bool:
             raise Failure(400, "gemini_oauth_import_invalid")
         if tos_accepted is not None and type(tos_accepted) is not bool:
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if unified is not None and type(unified) is not bool:
             raise Failure(400, "gemini_oauth_import_invalid")
         if imported_project_id is not None and (
             not isinstance(imported_project_id, str)
@@ -13980,6 +13983,7 @@ class Host:
             **({"oauth_client_id": oauth_client_id.strip()} if oauth_client_id else {}),
             **({"is_gcp_tos": is_gcp_tos} if is_gcp_tos is not None else {}),
             **({"tos_accepted": tos_accepted} if tos_accepted is not None else {}),
+            **({"unified": unified} if unified is not None else {}),
             **({"project_id": imported_project_id.strip()} if imported_project_id else {}),
             **(
                 {"principal_email": (imported_principal_email or imported_email).strip()}
@@ -14496,6 +14500,7 @@ class Host:
                 oauth_client_id = imported.get("oauth_client_id")
                 is_gcp_tos = imported.get("is_gcp_tos")
                 tos_accepted = imported.get("tos_accepted")
+                unified = imported.get("unified")
                 imported_project_id = imported.get("project_id")
                 imported_email = imported.get("email")
                 imported_principal_email = imported.get("principal_email")
@@ -14523,6 +14528,8 @@ class Host:
                 if is_gcp_tos is not None and type(is_gcp_tos) is not bool:
                     raise Failure(400, "gemini_oauth_import_invalid")
                 if tos_accepted is not None and type(tos_accepted) is not bool:
+                    raise Failure(400, "gemini_oauth_import_invalid")
+                if unified is not None and type(unified) is not bool:
                     raise Failure(400, "gemini_oauth_import_invalid")
                 if imported_project_id is not None and (
                     not isinstance(imported_project_id, str)
@@ -14567,6 +14574,7 @@ class Host:
                         **({"oauth_client_id": oauth_client_id.strip()} if oauth_client_id else {}),
                         **({"is_gcp_tos": is_gcp_tos} if is_gcp_tos is not None else {}),
                         **({"tos_accepted": tos_accepted} if tos_accepted is not None else {}),
+                        **({"unified": unified} if unified is not None else {}),
                         **({"project_id": imported_project_id.strip()} if imported_project_id else {}),
                         **({"email": imported_email.strip()} if imported_email else {}),
                         **({"principal_email": imported_principal_email.strip()} if imported_principal_email else {}),

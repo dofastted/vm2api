@@ -679,6 +679,81 @@ async fn move_round_compensates_swrr_for_sticky_hits_and_clamps_overflow() {
 }
 
 #[tokio::test]
+async fn live_snapshot_attributes_session_queue_to_the_sticky_node_only() {
+    // Two identical nodes; session s_sticky pins to `a` after one committed turn.
+    let pool = PoolConfig {
+        id: CompactString::const_new("p_q_attr"),
+        members: vec![
+            member("claude_vm:a", "a", MemberRole::Active, 1),
+            member("claude_vm:b", "b", MemberRole::Active, 2),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![
+            node_cfg("claude_vm:a", "a", 5, 10, 4, 4),
+            node_cfg("claude_vm:b", "b", 5, 10, 4, 4),
+        ],
+        vec![],
+    );
+
+    // Establish the sticky pin on `a`.
+    let r0 = eng
+        .acquire(req("r0", "p_q_attr", "m", "s_sticky"))
+        .await
+        .unwrap();
+    let pinned = r0.selected_node.node_key.clone();
+    eng.commit(CommitRequest {
+        lease_id: r0.lease_id.clone(),
+    });
+    release_ok(&eng, &r0.lease_id);
+    let r1 = eng
+        .acquire(req("r1", "p_q_attr", "m", "s_sticky"))
+        .await
+        .unwrap();
+    assert_eq!(
+        r1.selected_node.node_key, pinned,
+        "session must stay pinned"
+    );
+
+    // A second turn of the same session now queues behind the in-flight holder.
+    let r2 = tokio::spawn({
+        let eng = eng.clone();
+        async move { eng.acquire(req("r2", "p_q_attr", "m", "s_sticky")).await }
+    });
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let live = eng.live_snapshot();
+    let depth_of = |key: &str| {
+        live.nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == key)
+            .map(|n| n.session_queue_depth)
+            .unwrap_or(u32::MAX)
+    };
+    assert_eq!(
+        depth_of(pinned.as_str()),
+        1,
+        "the sticky node must carry the session-gate waiter"
+    );
+    let other = if pinned.as_str() == "claude_vm:a" {
+        "claude_vm:b"
+    } else {
+        "claude_vm:a"
+    };
+    assert_eq!(
+        depth_of(other),
+        0,
+        "an idle sibling must NOT inherit the queue (pool-level projection bug)"
+    );
+
+    drop(r2);
+    release_ok(&eng, &r1.lease_id);
+}
+
+#[tokio::test]
 async fn fill_ordered_and_balanced_intra_tier_strategies() {
     // 1. Fill: prefers loaded node that still has free capacity
     let pool_fill = PoolConfig {
