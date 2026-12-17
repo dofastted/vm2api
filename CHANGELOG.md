@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.0.218 — 2026-12-17
+
+- **修复 Codex 共享内核 409 身份不一致**（hotfix）：自 `2.0.216` 起，网关会为缺少 `fingerprint_machine_id` 的 Codex 槽位按槽位 ID 推算 `installation_id`，与共享内核登记的 `device_id` 不一致，请求被拒并返回 `409 request installation_id differs from the registered account`。现在已登记的槽位 `device_id` 优先，网关推算值不再覆盖它。
+- **升级说明**：仅更换 `kin-gateway`，无数据库迁移，载荷钉选与 `2.0.217` 相同。
+
 ## 2.0.217 — 2026-12-17
 
 - **对齐 Codex CLI `0.177.4` 的 Responses Lite**（#4409）：保留原生指令顺序、工具增量和预热请求，避免请求头与请求体不一致。Codex 共享内核随仓库钉选升级至 `0.5.20`。
