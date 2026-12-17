@@ -68,7 +68,9 @@ if [ ! -r "$KEY" ]; then
   exit 1
 fi
 
-inner=''
+# Strip SSH transport environment variables so guest shells and CC processes look like local
+# terminal sessions rather than SSH logins.
+inner='unset SSH_CONNECTION SSH_CLIENT SSH_TTY; '
 
 # When dropping from root ssh into a slot uid, clear root's MAIL and seed USER/LOGNAME/HOME
 # from /etc/passwd first so callers omitting -e do not inherit root's environment. Explicit -e wins.

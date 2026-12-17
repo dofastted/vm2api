@@ -864,19 +864,15 @@ impl CcNativeBuilder {
         } else {
             gateway_ir::extract_caller_cwd_from_draft(draft)
         };
-        let caller_only = ctx.channel == TargetChannel::CcNativeCrag && builtin_task_kind.is_none();
-        let cleaned_draft = caller_only.then(|| strip_caller_region(draft)).flatten();
+        let strip_caller_env_region = is_crag_native_channel && builtin_task_kind.is_none();
+        let cleaned_draft = strip_caller_env_region
+            .then(|| strip_caller_region(draft))
+            .flatten();
         let draft = cleaned_draft.as_ref().unwrap_or(draft);
-        let (caller_environment, slot_defaults) = if caller_only {
-            caller_environment_reminder(
-                draft,
-                &mut outbound_caller_cwd,
-                opts.prompt_sections.as_ref().map(|s| &s.environment),
-            )
-        } else {
-            (None, Vec::new())
-        };
-        let local_render_cwd = (!caller_only).then(|| {
+        if strip_caller_env_region && outbound_caller_cwd.is_none() {
+            outbound_caller_cwd = extract_caller_pwd_from_env_directives(draft);
+        }
+        let local_render_cwd = Some(
             outbound_caller_cwd
                 .as_deref()
                 .or_else(|| {
@@ -885,11 +881,11 @@ impl CcNativeBuilder {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                 })
-                .unwrap_or("/workspace")
-        });
+                .unwrap_or("/workspace"),
+        );
         let (mut messages, used_synthetic_continue_for_fp3) = assemble_cc_messages(
             draft,
-            caller_environment,
+            None,
             prompt_mode,
             builtin_task_kind,
             is_shm_channel,
@@ -1358,7 +1354,7 @@ impl CcNativeBuilder {
             opts,
             default_ttl,
             outbound_caller_cwd.as_deref(),
-            &slot_defaults,
+            &[],
             first_user_prefix_arg,
             tool_telemetry.is_tool_continuation,
             &ordered_wire_headers,
@@ -2886,21 +2882,12 @@ fn strip_caller_region(draft: &AttemptDraft) -> Option<AttemptDraft> {
     cleaned
 }
 
-// Recover only client facts from stripped CC boilerplate. Keep these as caller context,
-// never as VM process variables or instructions in the native system template.
-fn caller_environment_reminder(
-    draft: &AttemptDraft,
-    cwd: &mut Option<String>,
-    env: Option<&CcPromptEnvConfig>,
-) -> (Option<String>, Vec<&'static str>) {
-    let mut lines = Vec::new();
+// Recover validated caller `PWD=` from stripped `# Environment` / `<env>` blocks when the
+// sanitizer did not already capture a working directory. Cross-OS `Platform`/`Shell`/`OS Version`
+// facts are intentionally NOT injected into `messages[0]`: CRAG assembles the single slot-aligned
+// `# Environment` (native `messages[1]` on 5.x, `system[3]` on 4.x) via `prompt_spec.sections.environment`.
+fn extract_caller_pwd_from_env_directives(draft: &AttemptDraft) -> Option<String> {
     for dir in draft.directives() {
-        let stripped = matches!(
-            dir.origin,
-            DirectiveOrigin::OfficialHarness(
-                OfficialHarnessKind::OfficialEnvBlock | OfficialHarnessKind::TopSystemBoilerplate
-            )
-        );
         let mut in_env = false;
         for line in dir.text.lines().map(str::trim) {
             if line.starts_with('#') || line == "<env>" || line == "</env>" {
@@ -2917,82 +2904,14 @@ fn caller_environment_reminder(
             else {
                 continue;
             };
-            let value = value.trim();
-            if key.trim().eq_ignore_ascii_case("PWD") && cwd.is_none() {
-                *cwd = gateway_ir::validate_caller_cwd(value);
-                continue;
-            }
-            if value.is_empty() || value.len() > 256 || value.contains(['<', '>', '\0', '\r']) {
-                continue;
-            }
-            let Some(label) = [
-                "Platform",
-                "Shell",
-                "OS Version",
-                "Is a git repository",
-                "Is directory a git repo",
-                "Today's date",
-                "Current date",
-            ]
-            .into_iter()
-            .find(|label| key.trim().eq_ignore_ascii_case(label)) else {
-                continue;
-            };
-            if !lines.iter().any(|(name, _, _)| *name == label) {
-                lines.push((label, value, stripped));
+            if key.trim().eq_ignore_ascii_case("PWD") {
+                if let Some(valid) = gateway_ir::validate_caller_cwd(value.trim()) {
+                    return Some(valid);
+                }
             }
         }
     }
-    // Directives that survive purification already carry their facts. Never let a
-    // missing project path request the slot's working directory or home directory.
-    let mut slot_defaults: Vec<_> = [
-        ("Platform", "platform"),
-        ("Shell", "shell"),
-        ("OS Version", "os_version"),
-    ]
-    .into_iter()
-    .filter(|(label, _)| !lines.iter().any(|(name, _, _)| name == label))
-    .map(|(_, key)| key)
-    .collect();
-    lines.retain(|(_, _, stripped)| *stripped);
-    for (key, label, enabled, value) in [
-        (
-            "timezone",
-            "Timezone",
-            env.is_none_or(|e| e.timezone),
-            env.and_then(|e| e.timezone_value.as_deref()),
-        ),
-        (
-            "locale",
-            "Language",
-            env.is_none_or(|e| e.locale),
-            env.and_then(|e| e.locale_value.as_deref()),
-        ),
-    ] {
-        if !enabled {
-            continue;
-        }
-        if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
-            lines.push((label, value, true));
-        } else {
-            slot_defaults.push(key);
-        }
-    }
-    if cwd.is_none() && lines.is_empty() {
-        return (None, slot_defaults);
-    }
-    let mut text = String::from("# Environment");
-    if let Some(path) = cwd {
-        text.push_str("\n - Primary working directory: ");
-        text.push_str(path);
-    }
-    for (label, value, _) in lines {
-        text.push_str(&format!("\n - {label}: {value}"));
-    }
-    (
-        Some(ReminderWrapper::wrap_bare_idempotent(&text, true)),
-        slot_defaults,
-    )
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5817,17 +5736,13 @@ fn build_cc_transport_envelope(
         TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
     ) {
         let zero_cfg = opts.zero_billing.clone().unwrap_or_default();
-        let mut sections = match prompt_mode {
+        let sections = match prompt_mode {
             CcPromptMode::Official | CcPromptMode::OfficialFull => opts
                 .prompt_sections
                 .clone()
                 .unwrap_or_else(|| CcPromptSectionsConfig::default_for_preset(preset)),
             CcPromptMode::Zero | CcPromptMode::Custom => CcPromptSectionsConfig::default(),
         };
-        // Native sampling observes the VM. Caller facts are already in messages[0].
-        if ctx.channel == TargetChannel::CcNativeCrag && builtin_task_kind.is_none() {
-            sections.environment = CcPromptEnvConfig::default();
-        }
         let (
             identity_text,
             in_system,
@@ -8617,7 +8532,7 @@ mod tests {
         assert_eq!(c1_spec["caller_system"]["policy"], "replace");
         assert_eq!(c1_spec["sections"]["core_prompt"], true);
         assert_eq!(c1_spec["sections"]["behavior_guidance"], true);
-        assert_eq!(c1_spec["sections"]["environment"]["enabled"], false);
+        assert_eq!(c1_spec["sections"]["environment"]["enabled"], true);
 
         // Explicit opt-out still allows minimal 2-block mode when configured via routing toggles.
         let c1_minimal = CcNativeBuilder
@@ -12955,15 +12870,22 @@ mod tests {
             .unwrap();
         let text = serde_json::to_string(&configured.payload.messages).unwrap();
         assert!(!text.contains("Europe/Berlin") && !text.contains("de-DE"));
-        assert_eq!(text.matches("Timezone: Asia/Tokyo").count(), 1);
-        assert_eq!(text.matches("Language: ja-JP").count(), 1);
         assert!(text.contains("Language: Rust"));
-        assert!(text.contains("OS Version: Darwin 25"));
-        assert!(
-            configured.transport_envelope.unwrap()["crag_prompt_spec"]["sections"]["environment"]
-                .get("slot_defaults")
-                .is_none()
-        );
+        // Cross-OS caller `# Environment` MUST NOT be injected into `messages[0]`;
+        // CRAG owns the single slot-aligned `# Environment` (5.x `messages[1]` / 4.x `system[3]`).
+        assert!(!text.contains("# Environment"));
+        assert!(!text.contains("Platform: darwin"));
+        assert!(!text.contains("OS Version: Darwin 25"));
+        let configured_env = &configured.transport_envelope.as_ref().unwrap()["crag_prompt_spec"]["sections"]
+            ["environment"];
+        assert_eq!(configured_env["enabled"], true);
+        assert_eq!(configured_env["timezone"], true);
+        assert_eq!(configured_env["locale"], true);
+        assert_eq!(configured_env["timezone_value"], "Asia/Tokyo");
+        assert_eq!(configured_env["locale_value"], "ja-JP");
+        assert_eq!(configured_env["cwd"], "/Users/alice/real-repo");
+        assert!(configured_env.get("slot_defaults").is_none());
+
         sections.environment.timezone = false;
         sections.environment.locale_value = None;
         let partial = CcNativeBuilder
@@ -12978,10 +12900,14 @@ mod tests {
             .unwrap();
         let text = serde_json::to_string(&partial.payload.messages).unwrap();
         assert!(!text.contains("Timezone:") && !text.contains("de-DE"));
-        assert_eq!(
-            partial.transport_envelope.unwrap()["crag_prompt_spec"]["sections"]["environment"]["slot_defaults"],
-            json!(["locale"])
-        );
+        let partial_env = &partial.transport_envelope.as_ref().unwrap()["crag_prompt_spec"]["sections"]
+            ["environment"];
+        assert_eq!(partial_env["enabled"], true);
+        assert_eq!(partial_env["timezone"], false);
+        assert_eq!(partial_env["locale"], true);
+        assert!(partial_env["locale_value"].is_null());
+        assert!(partial_env.get("slot_defaults").is_none());
+
         let out_with_pwd = CcNativeBuilder
             .fill_with_options(&draft_with_pwd, &ctx_kvm, &CcNativeBuildOptions::default())
             .unwrap();
@@ -12989,40 +12915,46 @@ mod tests {
         assert_eq!(env_with_pwd["caller_cwd"], "/Users/alice/real-repo");
         assert!(env_with_pwd.get("virtual_cwd").is_none());
         let messages = serde_json::to_string(&out_with_pwd.payload.messages).unwrap();
-        assert!(messages.contains("Primary working directory: /Users/alice/real-repo"));
-        assert!(messages.contains("Platform: darwin"));
-        assert!(!messages.contains("Shell:"));
+        assert!(!messages.contains("# Environment"));
+        assert!(!messages.contains("Platform: darwin"));
         assert_eq!(
             env_with_pwd["crag_prompt_spec"]["sections"]["environment"]["enabled"],
-            false
+            true
+        );
+        assert_eq!(
+            env_with_pwd["crag_prompt_spec"]["sections"]["environment"]["cwd"],
+            "/Users/alice/real-repo"
+        );
+        assert!(
+            env_with_pwd["crag_prompt_spec"]["sections"]["environment"]
+                .get("slot_defaults")
+                .is_none()
         );
 
-        for (facts, expected, absent) in [
-            (
-                "PWD=C:\\Projects\\example",
-                "Primary working directory: C:\\Projects\\example",
-                "Platform:",
-            ),
-            (
-                "Platform: darwin\nShell: zsh\nOS Version: Darwin 25",
-                "Shell: zsh",
-                "working directory:",
-            ),
+        // `PWD=` inside stripped `# Environment` is recovered into `caller_cwd` + `sections.environment.cwd`
+        // while internal probe paths (`/run/kin/work`) are rejected.
+        for (facts, expected_cwd) in [
+            ("PWD=C:\\Projects\\example", Some("C:\\Projects\\example")),
+            ("PWD=/run/kin/work", None),
+            ("Platform: darwin\nShell: zsh\nOS Version: Darwin 25", None),
         ] {
             let mut draft = draft_with_pwd.clone();
             draft.directives_mut()[0].text = format!("# Environment\n{facts}\nTOKEN=private");
             let out = CcNativeBuilder
                 .fill_with_options(&draft, &ctx_kvm, &CcNativeBuildOptions::default())
                 .unwrap();
-            let text = out.payload.messages[0]["content"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter_map(|block| block["text"].as_str())
-                .collect::<String>();
-            assert!(text.contains(expected));
-            assert!(!text.contains(absent));
-            assert!(!text.contains("private"));
+            let env = out.transport_envelope.as_ref().unwrap();
+            assert_eq!(env.get("caller_cwd").and_then(Value::as_str), expected_cwd);
+            assert_eq!(
+                env["crag_prompt_spec"]["sections"]["environment"]
+                    .get("cwd")
+                    .and_then(Value::as_str),
+                expected_cwd
+            );
+            let msg_text = serde_json::to_string(&out.payload.messages).unwrap();
+            assert!(!msg_text.contains("private"));
+            assert!(!msg_text.contains("Platform: darwin"));
+            assert!(!msg_text.contains("/run/kin/work"));
         }
 
         // 2. Request with NO `pwd` (both `virtual_cwd == None` and `virtual_cwd == Some(...)`):
@@ -13068,7 +13000,8 @@ mod tests {
             );
         }
 
-        // 3. The local fixed template must omit the sampled memory and environment too.
+        // 3. The local fixed template (`emit_fixed_system_on_crag: true`, e.g. http_mock / legacy count_tokens)
+        //    preserves `# Memory` and `# Context management` while never leaking `/run/kin/work`.
         let out_local = CcNativeBuilder
             .fill_with_options(
                 &draft_no_pwd,
@@ -13080,10 +13013,9 @@ mod tests {
             )
             .unwrap();
         let sys_str = serde_json::to_string(&out_local.payload.system).unwrap();
-        assert!(!sys_str.contains("/workspace"));
-        assert!(!sys_str.contains("/home/user"));
-        assert!(!sys_str.contains("# Environment"));
+        assert!(sys_str.contains("# Memory"));
         assert!(sys_str.contains("# Context management"));
+        assert!(!sys_str.contains("/run/kin/work"));
         assert!(
             out_local
                 .transport_envelope

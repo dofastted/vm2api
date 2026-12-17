@@ -2626,6 +2626,7 @@ fn headers_data_driven_allowlist_wire_order_and_spoofed_1p_stripping() {
         "anthropic-ratelimit-tokens-remaining",
         HeaderValue::from_static("1000"),
     );
+    upstream_resp.insert("x-cc-tender-quilt", HeaderValue::from_static("1"));
     upstream_resp.insert("x-kin-spec-stripped", HeaderValue::from_static("spoofed"));
     upstream_resp.insert("set-cookie", HeaderValue::from_static("a=b"));
     let resp_ordered = extract_ordered_official_response_headers(&upstream_resp, &spec);
@@ -2633,6 +2634,10 @@ fn headers_data_driven_allowlist_wire_order_and_spoofed_1p_stripping() {
     assert_eq!(
         resp_map.get("request-id").map(String::as_str),
         Some("req_abc")
+    );
+    assert_eq!(
+        resp_map.get("x-cc-tender-quilt").map(String::as_str),
+        Some("1")
     );
     assert_eq!(
         resp_map

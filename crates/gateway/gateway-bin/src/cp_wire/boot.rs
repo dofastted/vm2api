@@ -944,6 +944,28 @@ impl LocalSlots {
                 .await
                 .is_some_and(|v| v == "1")
         };
+        let active_crag_caps = vm2_slot::kernel_config::active_crag_manifest_for_slot(
+            &self.root(),
+            &js,
+            "",
+            &self.env,
+            self.host.process_arch(),
+        )
+        .and_then(|m| m.get("capabilities").cloned());
+        let custom = match build_local_custom_facts(
+            &self.project_root,
+            &self.root(),
+            &id,
+            &js,
+            &self.env,
+            &host,
+            &computer.dir,
+            kvm,
+            &accel,
+        ) {
+            Ok(c) => c,
+            Err((code, msg)) => return fail(&code, msg),
+        };
         let slot = vm2_slot::spec::SlotFacts {
             computer_mac: computer.mac.clone(),
             computer_hostname: computer.hostname.clone(),
@@ -957,7 +979,7 @@ impl LocalSlots {
                 })
                 .map(|f| (*f).to_owned())
                 .collect(),
-            active_crag_caps: None,
+            active_crag_caps,
             smbios_args: std::fs::read_to_string(
                 self.project_root
                     .join("vms")
@@ -967,7 +989,7 @@ impl LocalSlots {
             .ok(),
             fallback_uuid: vm2_slot::lifecycle::power::uuid_v4(),
             accel: accel.clone(),
-            ..Default::default()
+            custom,
         };
         // `dockerSlotUserArgs` (vm-runtime.mjs:1559): a custom-username Docker slot bind-mounts
         // `runtime-etc/{passwd,group}` as `/etc/passwd` / `/etc/group`, so they must exist as
@@ -1094,5 +1116,152 @@ impl ModeCompat for std::fs::DirBuilder {
     fn mode_compat(&mut self, mode: u32) -> &mut Self {
         use std::os::unix::fs::DirBuilderExt as _;
         self.mode(mode)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_local_custom_facts(
+    project_root: &Path,
+    root_str: &str,
+    id: &str,
+    js: &JsValue,
+    env: &SlotEnv,
+    host: &HostFacts,
+    computer_dir: &str,
+    kvm: bool,
+    accel: &str,
+) -> Result<vm2_slot::spec::CustomFacts, (String, String)> {
+    let mode = vm2_slot::kind::ModeOpts::default();
+    let custom_kvm = kvm && vm2_slot::kind::is_custom_kvm_mode(js, &mode, env);
+    let store_dir = Path::new(&vm2_slot::spec::shared_store_dir(host, env)).is_dir();
+    let managed_settings = Path::new(computer_dir)
+        .join("system")
+        .join("etc")
+        .join("claude-code")
+        .join("managed-settings.d")
+        .is_dir();
+    let mut os_assets = Vec::new();
+    if custom_kvm {
+        let assets_dir = vm2_slot::spec::crag_debian13_os_dir(host, env);
+        if let Ok(entries) = std::fs::read_dir(&assets_dir) {
+            for entry in entries.flatten() {
+                if let Some(name) = entry.file_name().to_str() {
+                    os_assets.push(name.to_owned());
+                }
+            }
+            os_assets.sort();
+        }
+    }
+    let agent_token = if custom_kvm {
+        let kvm_dir = project_root.join("vms").join(id).join("kvm");
+        vm2_slot::slot_agent::ensure_slot_agent_token(&kvm_dir)
+            .map_err(|e| ("agent_token_error".to_owned(), e.to_string()))?
+    } else {
+        String::new()
+    };
+    let vsock_cid = if custom_kvm && accel == "kvm" && host.vhost_vsock_usable {
+        let lease_file = vm2_slot::vsock_cid::default_vsock_lease_file(Path::new(root_str));
+        let leases = vm2_slot::vsock_cid::CidLeases::new(
+            lease_file,
+            &vm2_slot::util::SystemClock,
+            &vm2_slot::vsock_cid::default_is_pid_alive,
+        );
+        let outcome = leases
+            .allocate(id, None)
+            .map_err(|e| ("vsock_cid_error".to_owned(), e.to_string()))?;
+        if !outcome.ok() {
+            let code = outcome.code().unwrap_or("vsock_cid_error").to_owned();
+            let err = outcome
+                .0
+                .get("error")
+                .map(JsValue::to_js_string)
+                .unwrap_or_else(|| "failed to allocate vsock CID".to_owned());
+            return Err((code, err));
+        }
+        outcome
+            .cid()
+            .and_then(|c| u32::try_from(c).ok())
+            .filter(|c| *c >= 1000)
+    } else {
+        None
+    };
+    Ok(vm2_slot::spec::CustomFacts {
+        store_dir,
+        os_assets,
+        managed_settings,
+        agent_token,
+        vsock_cid,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_local_custom_facts_populates_store_managed_settings_assets_and_vsock_cid() {
+        let tmp =
+            std::env::temp_dir().join(format!("kin-boot-custom-facts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root_str = tmp.to_string_lossy().to_string();
+        let vm_id = "vm-custom-1";
+        let comp_dir = tmp.join("vms").join(vm_id).join("kvm").join("fingerprint");
+        std::fs::create_dir_all(comp_dir.join("system/etc/claude-code/managed-settings.d"))
+            .unwrap();
+        let store_dir = tmp.join("store");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let assets_dir = tmp.join("share/os/crag-debian13");
+        std::fs::create_dir_all(&assets_dir).unwrap();
+        std::fs::write(assets_dir.join("kin-kvm-debian-13.erofs"), b"erofs").unwrap();
+        std::fs::write(assets_dir.join("vmlinuz"), b"vmlinuz").unwrap();
+
+        let env = SlotEnv::default();
+        let host = HostFacts {
+            project_root: root_str.clone(),
+            cwd: "/".into(),
+            host_map: Vec::new(),
+            running_as_root: false,
+            gid: 1000,
+            seccomp_dir: String::new(),
+            linux: true,
+            apparmor_enabled: false,
+            userns_restricted: false,
+            vhost_vsock_usable: true,
+            vsock_device: true,
+            lxcfs_files: false,
+            worker_bin: false,
+            kernel_bin: false,
+            oauth_helper: false,
+        };
+        let vm = from_serde(&json!({
+            "id": vm_id,
+            "runtime": "kvm",
+            "kernel": "crag-debian13",
+            "kvm_mode": "custom-erofs",
+        }));
+        let custom = build_local_custom_facts(
+            &tmp,
+            &root_str,
+            vm_id,
+            &vm,
+            &env,
+            &host,
+            &comp_dir.to_string_lossy(),
+            true,
+            "kvm",
+        )
+        .unwrap();
+        assert!(custom.store_dir);
+        assert!(custom.managed_settings);
+        assert!(!custom.agent_token.is_empty());
+        assert!(custom.vsock_cid.is_some_and(|c| c >= 1000));
+        assert!(
+            custom
+                .os_assets
+                .iter()
+                .any(|a| a == "kin-kvm-debian-13.erofs")
+        );
+        assert!(custom.os_assets.iter().any(|a| a == "vmlinuz"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
