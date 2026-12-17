@@ -27,8 +27,15 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.18-crag-6.0.33",
+        label: Some("6.0.33（推荐）保留记忆与槽位一致的环境信息，加强 Claude Code 环境隔离，支持不缓存请求"),
+        size: 204534772,
+        manifest_sha256: "c7b59918717498d10ca7b107b0c37fd223133e068f308a163d9b8b9b4db07ba9",
+        sha256: "82469721640508cfd05b06bc4fbe4a4df376efdc22bd0f9d3f6ec5a42c788249",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.17-crag-6.0.32",
-        label: Some("6.0.32（推荐）提示词时区和语言优先使用当前 VM 配置"),
+        label: Some("6.0.32 提示词时区和语言优先使用当前 VM 配置"),
         size: 204488799,
         manifest_sha256: "f2dfe07ffa2f6b5a587fec9659ee009c0b46f0047d07dfdc97715d22367b0029",
         sha256: "cd5ad217fb2d00029e1e6bfa80b6bf7d23cbd0b78c9b95ea5ccce6d962e652c5",
