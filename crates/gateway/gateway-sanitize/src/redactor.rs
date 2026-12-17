@@ -1142,37 +1142,8 @@ impl SseRedactionRestorer {
                 // Auto-mode approvals carry upstream-encrypted `tool_use_ids`;
                 // restore them to client ids before the terminal event reaches
                 // the client encoder (#4423).
-                if let Some(sg) = safeguard_results.as_mut() {
-                    if let Some(arr) = sg
-                        .get_mut("safeguard_results")
-                        .and_then(Value::as_array_mut)
-                    {
-                        for entry in arr.iter_mut() {
-                            if let Some(ids) =
-                                entry.get_mut("tool_use_ids").and_then(Value::as_array_mut)
-                            {
-                                for id in ids.iter_mut() {
-                                    if let Some(raw) = id.as_str().map(str::to_owned) {
-                                        *id =
-                                            Value::String(restore_tool_id_for_client(id_map, &raw));
-                                    }
-                                }
-                            }
-                        }
-                    } else if let Some(arr) = sg.as_array_mut() {
-                        for entry in arr.iter_mut() {
-                            if let Some(ids) =
-                                entry.get_mut("tool_use_ids").and_then(Value::as_array_mut)
-                            {
-                                for id in ids.iter_mut() {
-                                    if let Some(raw) = id.as_str().map(str::to_owned) {
-                                        *id =
-                                            Value::String(restore_tool_id_for_client(id_map, &raw));
-                                    }
-                                }
-                            }
-                        }
-                    }
+                if let Some(arr) = safeguard_results.as_mut().and_then(Value::as_array_mut) {
+                    restore_safeguard_results_for_client(arr, id_map);
                 }
                 self.flush_remaining(id_map, flushed_before_terminal);
             }
@@ -1336,6 +1307,34 @@ impl SseRedactionRestorer {
             id_map.restore_virtual_paths_in_text(&unmasked)
         };
         id_map.restore_git_shas_in_text(&unmasked)
+    }
+}
+
+/// Client-side mirror of `tool_id::rewrite_safeguard_results_in_place(.., false)` for the
+/// flat-IR path: both `tool_use_ids[]` and the `status.tool_uses` keys carry upstream ids.
+fn restore_safeguard_results_for_client(results: &mut [Value], id_map: &AttemptIdMap) {
+    for entry in results.iter_mut() {
+        let Some(obj) = entry.as_object_mut() else {
+            continue;
+        };
+        if let Some(ids) = obj.get_mut("tool_use_ids").and_then(Value::as_array_mut) {
+            for id in ids.iter_mut() {
+                if let Some(raw) = id.as_str() {
+                    *id = Value::String(restore_tool_id_for_client(id_map, raw));
+                }
+            }
+        }
+        if let Some(tool_uses) = obj
+            .get_mut("status")
+            .and_then(Value::as_object_mut)
+            .and_then(|st| st.get_mut("tool_uses"))
+            .and_then(Value::as_object_mut)
+        {
+            let old = std::mem::take(tool_uses);
+            for (k, v) in old {
+                tool_uses.insert(restore_tool_id_for_client(id_map, &k), v);
+            }
+        }
     }
 }
 
@@ -1797,7 +1796,10 @@ mod tests {
             reason: gateway_ir::FlatStopReason::ToolUse,
             stop_sequence: None,
             safeguard_results: Some(serde_json::json!([
-                { "tool_use_ids": ["toolu_UPSTREAM_1"], "verdict": "approved" }
+                {
+                    "tool_use_ids": ["toolu_UPSTREAM_1"],
+                    "status": { "tool_uses": { "toolu_UPSTREAM_1": { "verdict": "approved" } } }
+                }
             ])),
         };
         restorer.restore_stream_event(&mut ev, &id_map, &mut flushed);
@@ -1807,6 +1809,12 @@ mod tests {
                 ..
             } => {
                 assert_eq!(sg[0]["tool_use_ids"][0], "toolu_CLIENT_1");
+                assert!(sg[0]["status"]["tool_uses"]["toolu_CLIENT_1"].is_object());
+                assert!(
+                    sg[0]["status"]["tool_uses"]
+                        .get("toolu_UPSTREAM_1")
+                        .is_none()
+                );
             }
             other => panic!("unexpected event: {other:?}"),
         }

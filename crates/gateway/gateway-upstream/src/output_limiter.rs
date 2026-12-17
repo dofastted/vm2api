@@ -215,7 +215,7 @@ impl ClientOutputLimiter {
             FlatStreamEvent::Stop {
                 reason,
                 stop_sequence,
-                ..
+                safeguard_results,
             } => {
                 self.flush_pending_text(out);
                 if self.triggered {
@@ -224,7 +224,7 @@ impl ClientOutputLimiter {
                 out.push(FlatStreamEvent::Stop {
                     reason,
                     stop_sequence,
-                    safeguard_results: None,
+                    safeguard_results,
                 });
             }
             FlatStreamEvent::Error(err) => {
@@ -603,19 +603,20 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
-                safeguard_results: None,
+                safeguard_results: Some(serde_json::json!([{ "tool_use_ids": ["toolu_A"] }])),
             },
             &mut out,
         );
         assert!(!limiter.is_triggered());
         assert_eq!(collect_text(&out), "Hello START");
+        // #4423: an untriggered limiter must pass Auto-mode approvals through.
         assert!(matches!(
             out.last(),
             Some(FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
-                safeguard_results: None,
-            })
+                safeguard_results: Some(sg),
+            }) if sg[0]["tool_use_ids"][0] == "toolu_A"
         ));
     }
 
