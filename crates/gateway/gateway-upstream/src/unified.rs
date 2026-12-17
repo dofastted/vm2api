@@ -5689,8 +5689,37 @@ fn apply_pool_prompt_policy_to_draft(
 fn proto_to_ir_cache_ttl(ttl: ProtoCacheTtl) -> gateway_ir::CacheTtl {
     match ttl {
         ProtoCacheTtl::FiveMin => gateway_ir::CacheTtl::FiveMin,
-        ProtoCacheTtl::OneHour => gateway_ir::CacheTtl::OneHour,
+        // `None` is never pinned/resolved as a requested TTL (`ProtoCacheTtl::parse` cannot
+        // yield it); breakpoint suppression travels via `CcNativeBuildOptions::cache_breakpoints_none`.
+        ProtoCacheTtl::OneHour | ProtoCacheTtl::None => gateway_ir::CacheTtl::OneHour,
     }
+}
+
+/// dofastted/vm2api#4129: true when a request carries zero prompt-cache signals and is not
+/// official Claude Code traffic, i.e. a third-party Anthropic `/v1/messages` call with no
+/// `x-kin-cache-ttl` header and no caller `cache_control` marker anywhere (tools, system,
+/// messages, content blocks or top-level automatic caching). `compatibility.cache_ttl` is
+/// TTL-only and does not count as a signal. Such requests may be sent to CRAG with
+/// `cache_ttl: "none"` when the slot advertises `request_cache_ttl_none`.
+fn third_party_request_has_zero_cache_signals(
+    draft: &AttemptDraft,
+    headers: &HeaderMap,
+    inbound_body: Option<&Value>,
+) -> bool {
+    let facts = draft.facts();
+    if facts.inbound_proto != WireProtocol::Anthropic
+        || draft.semantics().is_count_tokens
+        || facts.client_origin.is_verified_official_cc()
+    {
+        return false;
+    }
+    let has_ttl_header = headers
+        .get("x-kin-cache-ttl")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    !has_ttl_header
+        && !draft.semantics().has_client_cache_marks
+        && !inbound_body.is_some_and(gateway_proto::body_has_cache_control)
 }
 
 fn resolve_proto_cache_ttl(draft: &AttemptDraft, routing_raw: &Value) -> ProtoCacheTtl {
@@ -14660,6 +14689,12 @@ impl FailoverRunner {
                     fallback_session_seed,
                     resolved_cache_ttl,
                 );
+                // #4129: zero-signal third-party `/v1/messages` -> `cache_ttl: "none"`, gated on
+                // the real CRAG slot advertising `request_cache_ttl_none` (older kernels 400 on it).
+                let cache_breakpoints_none = slot_ctx.channel == TargetChannel::CcNativeCrag
+                    && http_mock.is_none()
+                    && vm_rec.is_some_and(|v| vm_supports_request_cache_ttl_none(self.engine(), v))
+                    && third_party_request_has_zero_cache_signals(draft, &ctx.headers, inbound_val);
                 let mut resolved_sections = if prompt_policy.source == PromptPolicySource::Pool
                     && prompt_policy.mode == SystemPromptMode::Official
                 {
@@ -14712,6 +14747,7 @@ impl FailoverRunner {
                         && !slot_ctx.session_purified,
                     client_discriminator: Some(client_discriminator),
                     cache_ttl: Some(proto_to_ir_cache_ttl(effective_requested_ttl)),
+                    cache_breakpoints_none,
                     ..CcNativeBuildOptions::default()
                 };
                 let outbound = CcNativeBuilder::new()
@@ -14721,13 +14757,17 @@ impl FailoverRunner {
                             e.to_string(),
                         ))
                     })?;
-                let sent_cache_ttl = outbound
-                    .transport_envelope
-                    .as_ref()
-                    .and_then(|env| env.get("cache_ttl"))
-                    .and_then(Value::as_str)
-                    .map(|s| ProtoCacheTtl::parse(s, effective_requested_ttl))
-                    .unwrap_or(effective_requested_ttl);
+                let sent_cache_ttl = if cache_breakpoints_none {
+                    ProtoCacheTtl::None
+                } else {
+                    outbound
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|env| env.get("cache_ttl"))
+                        .and_then(Value::as_str)
+                        .map(|s| ProtoCacheTtl::parse(s, effective_requested_ttl))
+                        .unwrap_or(effective_requested_ttl)
+                };
                 let upstream_model = outbound.payload.model.clone();
                 let outbound_session_id = extract_session_id_from_metadata(
                     outbound.payload.metadata.as_ref(),
@@ -16435,6 +16475,24 @@ pub(crate) fn vm_accepts_caller_cwd(
     match snap.get_node_rt(vm.node_key.as_str()) {
         Some(rt) => vm.accepts_caller_cwd_with_runtime(&rt.inner.lock().runtime_capabilities),
         None => vm.accepts_caller_cwd(),
+    }
+}
+
+/// True when this slot is a CRAG kernel advertising `request_cache_ttl_none` in record or live
+/// scheduler runtime capabilities (safe to dispatch `cache_ttl: "none"`; #4129).
+pub(crate) fn vm_supports_request_cache_ttl_none(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return false;
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => {
+            vm.supports_request_cache_ttl_none_with_runtime(&rt.inner.lock().runtime_capabilities)
+        }
+        None => vm.supports_request_cache_ttl_none_with_runtime(&BTreeMap::new()),
     }
 }
 
@@ -23268,6 +23326,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn third_party_zero_cache_signal_gate_4129() {
+        let draft_for = |ep: InboundEndpointKind, body: Value| {
+            let parsed = parse_inbound_normalized(
+                &ep,
+                &serde_json::to_vec(&body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap();
+            AttemptDraft::from_shared(Arc::new(parsed))
+        };
+        let plain = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "system": "Answer in a single word.",
+            "messages": [{"role": "user", "content": "Reply with OK."}]
+        });
+        let d = draft_for(InboundEndpointKind::AnthropicMessages, plain.clone());
+        assert!(third_party_request_has_zero_cache_signals(
+            &d,
+            &HeaderMap::new(),
+            Some(&plain)
+        ));
+
+        // Explicit `x-kin-cache-ttl` header is a cache signal.
+        let mut hdr = HeaderMap::new();
+        hdr.insert("x-kin-cache-ttl", HeaderValue::from_static("1h"));
+        assert!(!third_party_request_has_zero_cache_signals(
+            &d,
+            &hdr,
+            Some(&plain)
+        ));
+
+        // Any caller `cache_control` marker (with or without ttl, any position) is a signal.
+        for marked in [
+            json!({"model": "claude-sonnet-4-6", "max_tokens": 64,
+                   "cache_control": {"type": "ephemeral"},
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "claude-sonnet-4-6", "max_tokens": 64,
+                   "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "claude-sonnet-4-6", "max_tokens": 64,
+                   "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "5m"}}]}]}),
+        ] {
+            let d = draft_for(InboundEndpointKind::AnthropicMessages, marked.clone());
+            assert!(
+                !third_party_request_has_zero_cache_signals(&d, &HeaderMap::new(), Some(&marked)),
+                "{marked}"
+            );
+        }
+
+        // Official Claude Code traffic is never switched to `none` (1:1 client behavior).
+        let parsed = parse_inbound_normalized(
+            &InboundEndpointKind::AnthropicMessages,
+            &serde_json::to_vec(&plain).unwrap(),
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        let mut official = parsed;
+        official.facts.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialAuxiliary,
+            version: None,
+        };
+        let d_official = AttemptDraft::from_shared(Arc::new(official));
+        assert!(!third_party_request_has_zero_cache_signals(
+            &d_official,
+            &HeaderMap::new(),
+            Some(&plain)
+        ));
+
+        // count_tokens and non-Anthropic inbound protocols are out of scope.
+        let d_ct = draft_for(InboundEndpointKind::AnthropicCountTokens, plain.clone());
+        assert!(!third_party_request_has_zero_cache_signals(
+            &d_ct,
+            &HeaderMap::new(),
+            Some(&plain)
+        ));
+        let chat =
+            json!({"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]});
+        let d_chat = draft_for(InboundEndpointKind::OpenAiChatCompletions, chat.clone());
+        assert!(!third_party_request_has_zero_cache_signals(
+            &d_chat,
+            &HeaderMap::new(),
+            Some(&chat)
+        ));
+    }
+
     #[tokio::test]
     async fn execute_unified_cross_account_switch_and_turn_n_plus_1_purify_anthropic_and_gemini() {
         use http_body_util::BodyExt;
@@ -27506,6 +27651,131 @@ mod tests {
                 assert!(messages.contains("Platform: darwin"));
             } else if body == &cc_no_pwd_body {
                 assert!(!messages.contains("# Environment"));
+            }
+        }
+
+        // 7. dofastted/vm2api#4129: third-party `/v1/messages` with zero cache signals sends
+        //    `cache_ttl: "none"` only to CRAG slots advertising `request_cache_ttl_none`;
+        //    caller markers / `x-kin-cache-ttl` and older slots keep the existing TTL.
+        fn count_cc(v: &Value) -> usize {
+            match v {
+                Value::Object(m) => {
+                    usize::from(m.get("cache_control").is_some_and(Value::is_object))
+                        + m.values().map(count_cc).sum::<usize>()
+                }
+                Value::Array(a) => a.iter().map(count_cc).sum(),
+                _ => 0,
+            }
+        }
+        let zero_signal_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 4096,
+                "stream": false,
+                "system": "Answer in a single word.",
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+            }))
+            .unwrap(),
+        );
+        let marked_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 4096,
+                "stream": false,
+                "system": "Answer in a single word.",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "Reply with OK, marked.", "cache_control": {"type": "ephemeral", "ttl": "5m"}}]}],
+            }))
+            .unwrap(),
+        );
+        let caps_none: &[&str] = &[
+            "headless_claude_bridge_v1",
+            "prompt_spec_v1",
+            "request_cache_ttl",
+            gateway_store::CAP_REQUEST_CACHE_TTL_NONE,
+        ];
+        let caps_legacy: &[&str] = &[
+            "headless_claude_bridge_v1",
+            "prompt_spec_v1",
+            "request_cache_ttl",
+        ];
+        let mut ttl_hdr = HeaderMap::new();
+        ttl_hdr.insert("x-kin-cache-ttl", HeaderValue::from_static("5m"));
+        let ttl_cases: [(&str, &[&str], &Bytes, HeaderMap, bool); 4] = [
+            (
+                "zero-signal-capable",
+                caps_none,
+                &zero_signal_body,
+                HeaderMap::new(),
+                true,
+            ),
+            (
+                "zero-signal-legacy",
+                caps_legacy,
+                &zero_signal_body,
+                HeaderMap::new(),
+                false,
+            ),
+            (
+                "caller-marker",
+                caps_none,
+                &marked_body,
+                HeaderMap::new(),
+                false,
+            ),
+            ("ttl-header", caps_none, &zero_signal_body, ttl_hdr, false),
+        ];
+        for (label, caps, body, headers, expect_none) in ttl_cases {
+            {
+                let mut vms = fleet.vms.lock().unwrap();
+                vms[0].dataplane = CompactString::const_new("crag");
+                vms[0].proxy_url = None;
+                vms[0].persona_preset = Some("official_full".to_owned());
+                vms[0].kernel_capabilities = caps.iter().map(|c| CompactString::from(*c)).collect();
+            }
+            let before = captured_uds.lock().unwrap().len();
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req-4129-{label}")),
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers,
+                    raw_body: body.clone(),
+                    api_key: api_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
+                "{label}: execute_unified must succeed"
+            );
+            let log = captured_uds.lock().unwrap();
+            assert_eq!(log.len(), before + 1, "{label}: must hit the slot UDS");
+            let env: Value = serde_json::from_slice(&log[before].1).unwrap();
+            assert_eq!(env["preserve_cache_breakpoints"], true, "{label}");
+            if expect_none {
+                assert_eq!(env["cache_ttl"], "none", "{label}");
+                assert_eq!(
+                    count_cc(&env["body"]),
+                    0,
+                    "{label}: gateway must add no breakpoints: {}",
+                    env["body"]
+                );
+            } else {
+                let ttl = env["cache_ttl"].as_str().unwrap_or_default();
+                assert!(
+                    ttl == "5m" || ttl == "1h",
+                    "{label}: must keep 5m/1h, got {ttl:?}"
+                );
+            }
+            if label == "caller-marker" {
+                assert!(
+                    count_cc(&env["body"]) > 0,
+                    "{label}: caller marker must be preserved"
+                );
             }
         }
         uds_handle.abort();
@@ -33124,6 +33394,31 @@ mod tests {
         assert!(
             vm_supports_count_tokens_prompt_spec(&engine, &vm),
             "live runtime_capabilities must enable crag_count_tokens_prompt_spec_v1"
+        );
+
+        // 6. #4129 `vm_supports_request_cache_ttl_none` gate (legacy OFF vs record cap ON vs
+        //    non-CRAG OFF vs live runtime_capabilities ON).
+        assert!(
+            !vm_supports_request_cache_ttl_none(&engine, &vm),
+            "CRAG slot without request_cache_ttl_none must never receive cache_ttl none"
+        );
+        let mut vm_none = vm.clone();
+        vm_none.kernel_capabilities.push(CompactString::const_new(
+            gateway_store::CAP_REQUEST_CACHE_TTL_NONE,
+        ));
+        assert!(vm_supports_request_cache_ttl_none(&engine, &vm_none));
+        let mut vm_none_shm = vm_none.clone();
+        vm_none_shm.dataplane = CompactString::const_new("shm");
+        assert!(!vm_supports_request_cache_ttl_none(&engine, &vm_none_shm));
+        if let Some(rt) = engine.config_snapshot().get_node_rt(vm.node_key.as_str()) {
+            rt.inner
+                .lock()
+                .runtime_capabilities
+                .insert(gateway_store::CAP_REQUEST_CACHE_TTL_NONE.to_owned(), true);
+        }
+        assert!(
+            vm_supports_request_cache_ttl_none(&engine, &vm),
+            "live runtime_capabilities must enable request_cache_ttl_none"
         );
 
         uds_handle.abort();
