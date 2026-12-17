@@ -1202,13 +1202,45 @@ fn docker_slot_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
     a.push(RunArg::Env(format!("USER={user}")));
     a.push(RunArg::Env(format!("LOGNAME={user}")));
     a.push(RunArg::Env(format!("CLAUDE_CONFIG_DIR={claude_dir}")));
-    let locale = str_or_empty(vm.get("locale"));
-    a.push(RunArg::Env(format!(
-        "TZ={}",
-        if i.zone.is_empty() { "UTC" } else { i.zone }
-    )));
+    let locale = {
+        let fp = vm.get("fingerprint");
+        let mp = vm.get("machine_profile");
+        [
+            vm.get("locale"),
+            fp.and_then(|f| f.get("locale")),
+            mp.and_then(|p| p.get("locale")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| v.truthy())
+        .map(JsValue::to_js_string)
+        .filter(|s| !js_trim(s).is_empty())
+        .unwrap_or_else(|| STANDARD_LOCALE.into())
+    };
+    let tz = {
+        let fp = vm.get("fingerprint");
+        let mp = vm.get("machine_profile");
+        let from_vm = [
+            vm.get("timezone"),
+            fp.and_then(|f| f.get("timezone")),
+            mp.and_then(|p| p.get("timezone")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| v.truthy())
+        .map(JsValue::to_js_string)
+        .filter(|s| !js_trim(s).is_empty());
+        if !js_trim(i.zone).is_empty() {
+            i.zone.to_owned()
+        } else {
+            from_vm.unwrap_or_else(|| "UTC".into())
+        }
+    };
+    a.push(RunArg::Env(format!("TZ={tz}")));
     a.push(RunArg::Env(format!("LANG={locale}")));
     a.push(RunArg::Env(format!("LC_ALL={locale}")));
+    a.push(RunArg::Env("TERM=xterm-256color".into()));
+    a.push(RunArg::Env("SHELL=/bin/bash".into()));
     a.push(RunArg::Env(format!("KIN_VM_ID={id}")));
     a.push(RunArg::Env(format!("KIN_VM_NAME={}", display_name(&id))));
     a.push(RunArg::Env(format!("KIN_VM_OS={kernel}")));
@@ -1495,7 +1527,8 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         .flatten()
         .find(|v| v.truthy())
         .map(JsValue::to_js_string)
-        .unwrap_or_else(|| "UTC".into())
+        .filter(|s| !js_trim(s).is_empty())
+        .or_else(|| (!js_trim(i.zone).is_empty()).then(|| i.zone.to_owned()))
     };
     let lang = {
         let mp = vm.get("machine_profile");
@@ -1508,14 +1541,22 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         .flatten()
         .find(|v| v.truthy())
         .map(JsValue::to_js_string)
+        .filter(|s| !js_trim(s).is_empty())
         .unwrap_or_else(|| STANDARD_LOCALE.into())
     };
     let mut envs = vec![
         format!("KIN_VM_ID={id}"),
         format!("KIN_VM_NAME={}", display_name(&id)),
         format!("KIN_VM_OS={kernel}"),
-        format!("TZ={tz}"),
+    ];
+    if let Some(tz_val) = tz {
+        envs.push(format!("TZ={tz_val}"));
+    }
+    envs.extend([
         format!("LANG={lang}"),
+        format!("LC_ALL={lang}"),
+        "TERM=xterm-256color".into(),
+        "SHELL=/bin/bash".into(),
         format!("KIN_KVM_UID={uid}"),
         format!("KIN_KVM_GID={gid}"),
         format!("KIN_KVM_MEMORY_MB={}", js_number_to_string(mem_mb)),
@@ -1536,8 +1577,11 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         format!("KIN_KVM_HOSTNAME={}", s.computer_hostname),
         format!("KIN_KVM_MACHINE_ID={machine_id}"),
         format!("KIN_KVM_ACCEL={}", s.accel),
+        format!("KIN_SLOT_USER={}", slot_user(vm, &mode, env)),
+        "KIN_KVM_SMBIOS_ARGS_FILE=/slot/kvm/fingerprint/qemu-smbios.args".into(),
+        "KIN_KVM_HW_PLAN_FILE=/slot/kvm/fingerprint/hardware.json".into(),
         "KIN_KVM_SHARES=home,run".to_string(),
-    ];
+    ]);
     if uses_kernel_cpu_limit(vm, routing) {
         envs.push("KIN_KVM_KERNEL_CPU_LIMIT=1".into());
     }
@@ -1554,7 +1598,6 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
             ("vmlinuz", "initrd.img")
         };
         envs.push("KIN_KVM_MODE=custom-erofs".into());
-        envs.push(format!("KIN_SLOT_USER={}", slot_user(vm, &mode, env)));
         envs.push(format!("KIN_SLOT_UID={guest_uid}"));
         envs.push(format!("KIN_SLOT_GID={guest_gid}"));
         envs.push(format!("KIN_KVM_KERNEL_TRACK={track}"));
@@ -1565,8 +1608,6 @@ fn kvm_runner_spec(i: &SpecInput) -> Result<ContainerSpec, SpecError> {
         // `storeMode` defaults to 'auto' in buildKvmRunArgs, so KIN_KVM_STORE_MODE never applies here.
         envs.push(format!("KIN_KVM_STORE_MODE={DEFAULT_KVM_STORE_MODE}"));
         envs.push(format!("KIN_KVM_STORE_DIR={CUSTOM_OS_STORE_GUEST_DIR}"));
-        envs.push("KIN_KVM_SMBIOS_ARGS_FILE=/slot/kvm/fingerprint/qemu-smbios.args".into());
-        envs.push("KIN_KVM_HW_PLAN_FILE=/slot/kvm/fingerprint/hardware.json".into());
         envs.push("KIN_KVM_AGENT_SOCK=/slot/kvm/agent.sock".into());
         envs.push("KIN_KVM_KERNEL_SOCK=/slot/run/kernel.sock".into());
         if let (true, Some(c)) = (vsock_active, cid) {

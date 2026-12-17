@@ -603,7 +603,19 @@ impl BodyFactory<'_> {
         vm.set("policy", policy);
         vm.set("claude", JsObject::new());
         if !codex_create {
-            vm.set("machine_profile_opt_in", true);
+            let explicit_3os = body
+                .get("machine_profile_mode")
+                .and_then(JsValue::as_str)
+                .is_some_and(|m| js_trim(m).eq_ignore_ascii_case("3os"))
+                || body.get("enable_3os") == Some(&JsValue::Bool(true))
+                || body.get("enable3Os") == Some(&JsValue::Bool(true))
+                || body.get("machine_profile_opt_in") == Some(&JsValue::Bool(true));
+            if explicit_3os {
+                vm.set("machine_profile_opt_in", true);
+                vm.set("machine_profile_mode", "3os");
+            } else {
+                vm.set("machine_profile_mode", "linux");
+            }
         }
         if let Some(ref g) = generated {
             vm.set(

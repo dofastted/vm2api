@@ -164,6 +164,17 @@ pub trait NodeBootEnv: Send + Sync {
             .join("fingerprint");
         files::local_computer_files(&fp)
     }
+    /// Local KVM `fingerprint/` assets (`hardware.json`, `qemu-smbios.args`, `system/etc/*`,
+    /// `10-slot-preset.json`) to upload before booting a remote KVM slot.
+    fn kvm_fingerprint_files(&self, vm: &JsValue) -> Vec<(String, Vec<u8>)> {
+        let fp = self
+            .project_root()
+            .join("vms")
+            .join(js_s(vm, "id"))
+            .join("kvm")
+            .join("fingerprint");
+        files::local_kvm_fingerprint_files(&fp)
+    }
     /// Persist `vm.machine` (MAC / disk serial backfilled from an existing KVM container).
     fn persist_machine(&self, vm_id: &str, machine: &JsValue) {
         let _ = (vm_id, machine);
@@ -1237,6 +1248,18 @@ async fn start_inner(
         )
         .await
         .map_err(fail)?;
+        let kvm_fp = env.kvm_fingerprint_files(vm);
+        if !kvm_fp.is_empty() {
+            files::push_cluster_kvm_fingerprint(
+                bs.s(),
+                bs.rng,
+                kvm_fp,
+                &remote_dir,
+                owner_for(bs.host(), vm, env_ref),
+            )
+            .await
+            .map_err(fail)?;
+        }
     }
     reconcile_slot_credentials(bs, st, env, vm)
         .await

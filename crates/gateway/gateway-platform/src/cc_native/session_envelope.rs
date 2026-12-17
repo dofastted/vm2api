@@ -2,9 +2,7 @@
 
 use super::headers::resolve_validated_compaction_trigger;
 use super::protocol::first_real_user_text_from_draft;
-use super::{
-    CC_CLI_IDENTITY, CcNativeBuildOptions, CcPromptEnvConfig, CcPromptMode, CcPromptSectionsConfig,
-};
+use super::{CC_CLI_IDENTITY, CcNativeBuildOptions, CcPromptMode, CcPromptSectionsConfig};
 use gateway_ir::{AttemptDraft, CacheTtl, SlotContext, TargetChannel, ToolChoice};
 use gateway_proto::uuid_from_seed;
 use serde_json::{Map, Value, json};
@@ -269,17 +267,13 @@ pub(super) fn build_cc_transport_envelope(
         TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
     ) {
         let zero_cfg = opts.zero_billing.clone().unwrap_or_default();
-        let mut sections = match prompt_mode {
+        let sections = match prompt_mode {
             CcPromptMode::Official | CcPromptMode::OfficialFull => opts
                 .prompt_sections
                 .clone()
                 .unwrap_or_else(|| CcPromptSectionsConfig::default_for_preset(preset)),
             CcPromptMode::Zero | CcPromptMode::Custom => CcPromptSectionsConfig::default(),
         };
-        // Native sampling observes the VM. Caller facts are already in messages[0].
-        if ctx.channel == TargetChannel::CcNativeCrag && builtin_task_kind.is_none() {
-            sections.environment = CcPromptEnvConfig::default();
-        }
         let (
             identity_text,
             in_system,

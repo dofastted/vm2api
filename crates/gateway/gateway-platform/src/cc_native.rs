@@ -70,8 +70,8 @@ use headers::{
     inbound_has_anthropic_beta, resolve_cc_subagent_telemetry, wire_headers_to_headermap,
 };
 use messages::{
-    assemble_cc_messages, caller_environment_reminder, ends_with_non_directive_assistant,
-    strip_caller_region,
+    assemble_cc_messages, ends_with_non_directive_assistant,
+    extract_caller_pwd_from_env_directives, strip_caller_region,
 };
 use protocol::{
     build_cc_thinking_value, build_cc_tools_array, build_top_level_output_config,
@@ -784,19 +784,15 @@ impl CcNativeBuilder {
         } else {
             gateway_ir::extract_caller_cwd_from_draft(draft)
         };
-        let caller_only = ctx.channel == TargetChannel::CcNativeCrag && builtin_task_kind.is_none();
-        let cleaned_draft = caller_only.then(|| strip_caller_region(draft)).flatten();
+        let strip_caller_env_region = is_crag_native_channel && builtin_task_kind.is_none();
+        let cleaned_draft = strip_caller_env_region
+            .then(|| strip_caller_region(draft))
+            .flatten();
         let draft = cleaned_draft.as_ref().unwrap_or(draft);
-        let (caller_environment, slot_defaults) = if caller_only {
-            caller_environment_reminder(
-                draft,
-                &mut outbound_caller_cwd,
-                opts.prompt_sections.as_ref().map(|s| &s.environment),
-            )
-        } else {
-            (None, Vec::new())
-        };
-        let local_render_cwd = (!caller_only).then(|| {
+        if strip_caller_env_region && outbound_caller_cwd.is_none() {
+            outbound_caller_cwd = extract_caller_pwd_from_env_directives(draft);
+        }
+        let local_render_cwd = Some(
             outbound_caller_cwd
                 .as_deref()
                 .or_else(|| {
@@ -805,11 +801,11 @@ impl CcNativeBuilder {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                 })
-                .unwrap_or("/workspace")
-        });
+                .unwrap_or("/workspace"),
+        );
         let (mut messages, used_synthetic_continue_for_fp3) = assemble_cc_messages(
             draft,
-            caller_environment,
+            None,
             prompt_mode,
             builtin_task_kind,
             is_shm_channel,
@@ -1287,7 +1283,7 @@ impl CcNativeBuilder {
             opts,
             default_ttl,
             outbound_caller_cwd.as_deref(),
-            &slot_defaults,
+            &[],
             first_user_prefix_arg,
             tool_telemetry.is_tool_continuation,
             &ordered_wire_headers,

@@ -1130,9 +1130,12 @@ pub fn assign_computer_fingerprint(
     }
     if is_valid_slot_username(&JsValue::from(computer.username.as_str())) {
         out.set("username", computer.username.as_str());
-        if is_kvm_runtime(vm) && is_custom_kvm_mode(vm, &ModeOpts::default(), ce.env) {
-            out.set("guest_uid", 1000.0);
-            out.set("guest_gid", 1000.0);
+        if is_kvm_runtime(vm) {
+            out.set("kvm_custom_user", true);
+            if is_custom_kvm_mode(vm, &ModeOpts::default(), ce.env) {
+                out.set("guest_uid", 1000.0);
+                out.set("guest_gid", 1000.0);
+            }
         }
     }
     Ok((out, computer, argv))

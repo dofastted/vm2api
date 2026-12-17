@@ -852,15 +852,22 @@ pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_
         .unwrap();
     let text = serde_json::to_string(&configured.payload.messages).unwrap();
     assert!(!text.contains("Europe/Berlin") && !text.contains("de-DE"));
-    assert_eq!(text.matches("Timezone: Asia/Tokyo").count(), 1);
-    assert_eq!(text.matches("Language: ja-JP").count(), 1);
     assert!(text.contains("Language: Rust"));
-    assert!(text.contains("OS Version: Darwin 25"));
-    assert!(
-        configured.transport_envelope.unwrap()["crag_prompt_spec"]["sections"]["environment"]
-            .get("slot_defaults")
-            .is_none()
-    );
+    // Cross-OS caller `# Environment` MUST NOT be injected into `messages[0]`;
+    // CRAG owns the single slot-aligned `# Environment` (5.x `messages[1]` / 4.x `system[3]`).
+    assert!(!text.contains("# Environment"));
+    assert!(!text.contains("Platform: darwin"));
+    assert!(!text.contains("OS Version: Darwin 25"));
+    let configured_env = &configured.transport_envelope.as_ref().unwrap()["crag_prompt_spec"]["sections"]
+        ["environment"];
+    assert_eq!(configured_env["enabled"], true);
+    assert_eq!(configured_env["timezone"], true);
+    assert_eq!(configured_env["locale"], true);
+    assert_eq!(configured_env["timezone_value"], "Asia/Tokyo");
+    assert_eq!(configured_env["locale_value"], "ja-JP");
+    assert_eq!(configured_env["cwd"], "/Users/alice/real-repo");
+    assert!(configured_env.get("slot_defaults").is_none());
+
     sections.environment.timezone = false;
     sections.environment.locale_value = None;
     let partial = CcNativeBuilder
@@ -875,10 +882,14 @@ pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_
         .unwrap();
     let text = serde_json::to_string(&partial.payload.messages).unwrap();
     assert!(!text.contains("Timezone:") && !text.contains("de-DE"));
-    assert_eq!(
-        partial.transport_envelope.unwrap()["crag_prompt_spec"]["sections"]["environment"]["slot_defaults"],
-        json!(["locale"])
-    );
+    let partial_env = &partial.transport_envelope.as_ref().unwrap()["crag_prompt_spec"]["sections"]
+        ["environment"];
+    assert_eq!(partial_env["enabled"], true);
+    assert_eq!(partial_env["timezone"], false);
+    assert_eq!(partial_env["locale"], true);
+    assert!(partial_env["locale_value"].is_null());
+    assert!(partial_env.get("slot_defaults").is_none());
+
     let out_with_pwd = CcNativeBuilder
         .fill_with_options(&draft_with_pwd, &ctx_kvm, &CcNativeBuildOptions::default())
         .unwrap();
@@ -886,40 +897,46 @@ pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_
     assert_eq!(env_with_pwd["caller_cwd"], "/Users/alice/real-repo");
     assert!(env_with_pwd.get("virtual_cwd").is_none());
     let messages = serde_json::to_string(&out_with_pwd.payload.messages).unwrap();
-    assert!(messages.contains("Primary working directory: /Users/alice/real-repo"));
-    assert!(messages.contains("Platform: darwin"));
-    assert!(!messages.contains("Shell:"));
+    assert!(!messages.contains("# Environment"));
+    assert!(!messages.contains("Platform: darwin"));
     assert_eq!(
         env_with_pwd["crag_prompt_spec"]["sections"]["environment"]["enabled"],
-        false
+        true
+    );
+    assert_eq!(
+        env_with_pwd["crag_prompt_spec"]["sections"]["environment"]["cwd"],
+        "/Users/alice/real-repo"
+    );
+    assert!(
+        env_with_pwd["crag_prompt_spec"]["sections"]["environment"]
+            .get("slot_defaults")
+            .is_none()
     );
 
-    for (facts, expected, absent) in [
-        (
-            "PWD=C:\\Projects\\example",
-            "Primary working directory: C:\\Projects\\example",
-            "Platform:",
-        ),
-        (
-            "Platform: darwin\nShell: zsh\nOS Version: Darwin 25",
-            "Shell: zsh",
-            "working directory:",
-        ),
+    // `PWD=` inside stripped `# Environment` is recovered into `caller_cwd` + `sections.environment.cwd`
+    // while internal probe paths (`/run/kin/work`) are rejected.
+    for (facts, expected_cwd) in [
+        ("PWD=C:\\Projects\\example", Some("C:\\Projects\\example")),
+        ("PWD=/run/kin/work", None),
+        ("Platform: darwin\nShell: zsh\nOS Version: Darwin 25", None),
     ] {
         let mut draft = draft_with_pwd.clone();
         draft.directives_mut()[0].text = format!("# Environment\n{facts}\nTOKEN=private");
         let out = CcNativeBuilder
             .fill_with_options(&draft, &ctx_kvm, &CcNativeBuildOptions::default())
             .unwrap();
-        let text = out.payload.messages[0]["content"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|block| block["text"].as_str())
-            .collect::<String>();
-        assert!(text.contains(expected));
-        assert!(!text.contains(absent));
-        assert!(!text.contains("private"));
+        let env = out.transport_envelope.as_ref().unwrap();
+        assert_eq!(env.get("caller_cwd").and_then(Value::as_str), expected_cwd);
+        assert_eq!(
+            env["crag_prompt_spec"]["sections"]["environment"]
+                .get("cwd")
+                .and_then(Value::as_str),
+            expected_cwd
+        );
+        let msg_text = serde_json::to_string(&out.payload.messages).unwrap();
+        assert!(!msg_text.contains("private"));
+        assert!(!msg_text.contains("Platform: darwin"));
+        assert!(!msg_text.contains("/run/kin/work"));
     }
 
     // 2. Request with NO `pwd` (both `virtual_cwd == None` and `virtual_cwd == Some(...)`):
@@ -965,7 +982,8 @@ pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_
         );
     }
 
-    // 3. The local fixed template must omit the sampled memory and environment too.
+    // 3. The local fixed template (`emit_fixed_system_on_crag: true`, e.g. http_mock / legacy count_tokens)
+    //    preserves `# Memory` and `# Context management` while never leaking `/run/kin/work`.
     let out_local = CcNativeBuilder
         .fill_with_options(
             &draft_no_pwd,
@@ -977,10 +995,9 @@ pub(super) fn cc_native_transport_envelope_propagates_real_caller_cwd_and_never_
         )
         .unwrap();
     let sys_str = serde_json::to_string(&out_local.payload.system).unwrap();
-    assert!(!sys_str.contains("/workspace"));
-    assert!(!sys_str.contains("/home/user"));
-    assert!(!sys_str.contains("# Environment"));
+    assert!(sys_str.contains("# Memory"));
     assert!(sys_str.contains("# Context management"));
+    assert!(!sys_str.contains("/run/kin/work"));
     assert!(
         out_local
             .transport_envelope

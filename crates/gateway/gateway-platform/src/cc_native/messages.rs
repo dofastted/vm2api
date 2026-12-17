@@ -1,10 +1,10 @@
 //! Outbound `messages[]` staging, C3 placement rules, caller environment reminders, and block serialization.
 
+use super::CcPromptMode;
 use super::cache::{attach_carried_breakpoint_to_out_messages, is_pure_control_wire_msg};
 use super::headers::{BETA_ADVISOR_TOOL, BETA_TOOL_PROVENANCE, is_advisor_history_payload};
 use super::protocol::{sanitize_turn_output_config, serialize_inline_tool_op};
 use super::system_prompt::CONTINUE_FALLBACK_TEXT;
-use super::{CcPromptEnvConfig, CcPromptMode};
 use gateway_ir::{
     AttemptDraft, CacheControlMark, CacheTtl, DirectiveOrigin, DirectivePos, FlatBlock, FlatMedia,
     FlatRole, InlineToolOp, MediaKind, MediaSource, OfficialHarnessKind, ReminderWrapper,
@@ -294,21 +294,12 @@ pub(super) fn strip_caller_region(draft: &AttemptDraft) -> Option<AttemptDraft> 
     cleaned
 }
 
-// Recover only client facts from stripped CC boilerplate. Keep these as caller context,
-// never as VM process variables or instructions in the native system template.
-pub(super) fn caller_environment_reminder(
-    draft: &AttemptDraft,
-    cwd: &mut Option<String>,
-    env: Option<&CcPromptEnvConfig>,
-) -> (Option<String>, Vec<&'static str>) {
-    let mut lines = Vec::new();
+// Recover validated caller `PWD=` from stripped `# Environment` / `<env>` blocks when the
+// sanitizer did not already capture a working directory. Cross-OS `Platform`/`Shell`/`OS Version`
+// facts are intentionally NOT injected into `messages[0]`: CRAG assembles the single slot-aligned
+// `# Environment` (native `messages[1]` on 5.x, `system[3]` on 4.x) via `prompt_spec.sections.environment`.
+pub(super) fn extract_caller_pwd_from_env_directives(draft: &AttemptDraft) -> Option<String> {
     for dir in draft.directives() {
-        let stripped = matches!(
-            dir.origin,
-            DirectiveOrigin::OfficialHarness(
-                OfficialHarnessKind::OfficialEnvBlock | OfficialHarnessKind::TopSystemBoilerplate
-            )
-        );
         let mut in_env = false;
         for line in dir.text.lines().map(str::trim) {
             if line.starts_with('#') || line == "<env>" || line == "</env>" {
@@ -325,82 +316,14 @@ pub(super) fn caller_environment_reminder(
             else {
                 continue;
             };
-            let value = value.trim();
-            if key.trim().eq_ignore_ascii_case("PWD") && cwd.is_none() {
-                *cwd = gateway_ir::validate_caller_cwd(value);
-                continue;
-            }
-            if value.is_empty() || value.len() > 256 || value.contains(['<', '>', '\0', '\r']) {
-                continue;
-            }
-            let Some(label) = [
-                "Platform",
-                "Shell",
-                "OS Version",
-                "Is a git repository",
-                "Is directory a git repo",
-                "Today's date",
-                "Current date",
-            ]
-            .into_iter()
-            .find(|label| key.trim().eq_ignore_ascii_case(label)) else {
-                continue;
-            };
-            if !lines.iter().any(|(name, _, _)| *name == label) {
-                lines.push((label, value, stripped));
+            if key.trim().eq_ignore_ascii_case("PWD") {
+                if let Some(valid) = gateway_ir::validate_caller_cwd(value.trim()) {
+                    return Some(valid);
+                }
             }
         }
     }
-    // Directives that survive purification already carry their facts. Never let a
-    // missing project path request the slot's working directory or home directory.
-    let mut slot_defaults: Vec<_> = [
-        ("Platform", "platform"),
-        ("Shell", "shell"),
-        ("OS Version", "os_version"),
-    ]
-    .into_iter()
-    .filter(|(label, _)| !lines.iter().any(|(name, _, _)| name == label))
-    .map(|(_, key)| key)
-    .collect();
-    lines.retain(|(_, _, stripped)| *stripped);
-    for (key, label, enabled, value) in [
-        (
-            "timezone",
-            "Timezone",
-            env.is_none_or(|e| e.timezone),
-            env.and_then(|e| e.timezone_value.as_deref()),
-        ),
-        (
-            "locale",
-            "Language",
-            env.is_none_or(|e| e.locale),
-            env.and_then(|e| e.locale_value.as_deref()),
-        ),
-    ] {
-        if !enabled {
-            continue;
-        }
-        if let Some(value) = value.map(str::trim).filter(|v| !v.is_empty()) {
-            lines.push((label, value, true));
-        } else {
-            slot_defaults.push(key);
-        }
-    }
-    if cwd.is_none() && lines.is_empty() {
-        return (None, slot_defaults);
-    }
-    let mut text = String::from("# Environment");
-    if let Some(path) = cwd {
-        text.push_str("\n - Primary working directory: ");
-        text.push_str(path);
-    }
-    for (label, value, _) in lines {
-        text.push_str(&format!("\n - {label}: {value}"));
-    }
-    (
-        Some(ReminderWrapper::wrap_bare_idempotent(&text, true)),
-        slot_defaults,
-    )
+    None
 }
 
 #[allow(clippy::too_many_arguments)]

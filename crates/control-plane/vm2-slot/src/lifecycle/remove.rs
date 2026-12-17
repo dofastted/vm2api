@@ -136,6 +136,9 @@ pub fn apply_generated_fingerprint(prev: &JsObject, generated: &JsObject) -> JsO
             next.set("username", u.clone());
         }
     }
+    if generated.get("kvm_custom_user") == Some(&JsValue::Bool(true)) {
+        next.set("kvm_custom_user", true);
+    }
     for k in ["guest_uid", "guest_gid"] {
         if let Some(JsValue::Number(n)) = generated.get(k) {
             if n.fract() == 0.0 && *n > 0.0 {

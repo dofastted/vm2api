@@ -407,9 +407,18 @@ pub fn is_valid_slot_username(name: &JsValue) -> bool {
 }
 
 /// `slotUser(vm, mode)`.
+///
+/// Legacy 9p KVM slots created before persona-user support omit `fingerprint.kvm_custom_user`
+/// and stay on `kincli` so existing guest overlays keep mounting `/home/kincli`; newly created
+/// Legacy 9p KVM slots carry `fingerprint.kvm_custom_user = true` and adopt their `kin-computer`
+/// persona username.
 pub fn slot_user(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> String {
     if is_kvm_runtime(vm) && !is_custom_kvm_mode(vm, opts, env) {
-        return DEFAULT_SLOT_USER.into();
+        let legacy_custom_user = vm.get("fingerprint").and_then(|f| f.get("kvm_custom_user"))
+            == Some(&JsValue::Bool(true));
+        if !legacy_custom_user {
+            return DEFAULT_SLOT_USER.into();
+        }
     }
     match vm.get("fingerprint").and_then(|f| f.get("username")) {
         Some(raw) if is_valid_slot_username(raw) => {
@@ -456,5 +465,50 @@ pub fn slot_guest_uid_gid(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> (u32,
         (999, 987)
     } else {
         (1000, 1000)
+    }
+}
+
+#[cfg(test)]
+mod slot_user_tests {
+    use super::*;
+
+    #[test]
+    fn slot_user_preserves_legacy_kincli_and_enables_new_kvm_custom_user() {
+        let env = SlotEnv::default();
+        let opts = ModeOpts::default();
+
+        // Existing legacy 9p KVM slot (no kvm_custom_user flag): must stay `kincli`!
+        let old_legacy = JsValue::Object(
+            JsObject::new()
+                .with(
+                    "runtime",
+                    JsValue::Object(JsObject::new().with("type", "kvm")),
+                )
+                .with("kernel", "ubuntu-24.04")
+                .with(
+                    "fingerprint",
+                    JsValue::Object(JsObject::new().with("username", "alexchen")),
+                ),
+        );
+        assert_eq!(slot_user(&old_legacy, &opts, &env), "kincli");
+
+        // Newly created legacy 9p KVM slot (`kvm_custom_user: true`): uses persona username!
+        let new_legacy = JsValue::Object(
+            JsObject::new()
+                .with(
+                    "runtime",
+                    JsValue::Object(JsObject::new().with("type", "kvm")),
+                )
+                .with("kernel", "ubuntu-24.04")
+                .with(
+                    "fingerprint",
+                    JsValue::Object(
+                        JsObject::new()
+                            .with("username", "alexchen")
+                            .with("kvm_custom_user", true),
+                    ),
+                ),
+        );
+        assert_eq!(slot_user(&new_legacy, &opts, &env), "alexchen");
     }
 }

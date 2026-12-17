@@ -584,7 +584,7 @@ pub(super) fn config1_vs_config2_section_flags_shm_dedup_zero_billing_and_entryp
     assert_eq!(c1_spec["caller_system"]["policy"], "replace");
     assert_eq!(c1_spec["sections"]["core_prompt"], true);
     assert_eq!(c1_spec["sections"]["behavior_guidance"], true);
-    assert_eq!(c1_spec["sections"]["environment"]["enabled"], false);
+    assert_eq!(c1_spec["sections"]["environment"]["enabled"], true);
 
     // Explicit opt-out still allows minimal 2-block mode when configured via routing toggles.
     let c1_minimal = CcNativeBuilder

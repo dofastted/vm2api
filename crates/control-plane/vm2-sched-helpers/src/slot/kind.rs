@@ -356,7 +356,11 @@ pub fn is_valid_slot_username(name: &JsValue) -> bool {
 /// `slotUser(vm, mode)`.
 pub fn slot_user(vm: &JsValue, opts: &ModeOpts, env: &SlotEnv) -> String {
     if is_kvm_runtime(vm) && !is_custom_kvm_mode(vm, opts, env) {
-        return DEFAULT_SLOT_USER.into();
+        let legacy_custom_user = vm.get("fingerprint").and_then(|f| f.get("kvm_custom_user"))
+            == Some(&JsValue::Bool(true));
+        if !legacy_custom_user {
+            return DEFAULT_SLOT_USER.into();
+        }
     }
     match vm.get("fingerprint").and_then(|f| f.get("username")) {
         Some(raw) if is_valid_slot_username(raw) => {
