@@ -370,6 +370,9 @@ pub struct NodeMutable {
     pub node_cooldown_reason: Option<CompactString>,
     pub node_cooldown_step: u32,
     pub consecutive_failures: u32,
+    /// Consecutive 429/529 failures the pool-wide anti-avalanche guard downgraded to a soft sink
+    /// because this node was the last dispatchable one in its pool. Reset on healthy recovery.
+    pub anti_avalanche_soft_sinks: u32,
     pub model_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
@@ -486,6 +489,7 @@ impl Default for NodeMutable {
             node_cooldown_reason: None,
             node_cooldown_step: 0,
             consecutive_failures: 0,
+            anti_avalanche_soft_sinks: 0,
             model_cooldowns: HashMap::new(),
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
