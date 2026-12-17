@@ -622,13 +622,41 @@ pub fn apply_failure(
                 let apply_cooldown =
                     wants_cooldown && (!is_last_dispatchable_in_pool || deterministic_rate_limit);
 
-                // Sink on 429 (global restricted_band = 1) EXCEPT when an ApiEndpoint enters a
-                // timed cooldown — otherwise `sink_seq > 0` leaves it permanently stuck in
-                // `restricted_band = 1` behind healthy peers even after `Retry-After` expires.
+                // Sink on 429 (global restricted_band = 1) EXCEPT:
+                // - when an ApiEndpoint enters a timed cooldown — otherwise `sink_seq > 0`
+                //   leaves it permanently stuck in `restricted_band = 1` behind healthy
+                //   peers even after `Retry-After` expires;
+                // - when the failure explicitly names its own scope (an explicit
+                //   `cooldown_scope`, the `fable_rate_limited` signature, or a Gemini quota
+                //   group) — e.g. Fable's `group:fable` window. The sink is node-wide:
+                //   sinking on an explicitly scoped limit drags every other model on the
+                //   slot into the soft band (Opus reading "principal rate limit" after a
+                //   Fable 429, #4166/#4347). The scoped `model_cooldowns` entry already
+                //   covers exactly the affected requests, so the sink adds cross-model
+                //   contagion and nothing else. Note the DEFAULT model-scoped 429 (no
+                //   explicit signal) still sinks: that is the historical anti-flap shape.
+                //   The anti-avalanche guard also keeps its sink: when this is the last
+                //   dispatchable node, the soft band is the pool's only deadlock escape.
+                let explicitly_scoped = failure
+                    .cooldown_scope
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                    || failure
+                        .error_signature
+                        .as_deref()
+                        .is_some_and(|sig| sig.trim().eq_ignore_ascii_case("fable_rate_limited"))
+                    || (lease.node_type == NodeType::GeminiEnv
+                        && lease
+                            .quota_group
+                            .as_deref()
+                            .is_some_and(|g| format_quota_group_scope(g).is_some()));
                 if api_endpoint_timed_cooldown {
                     st.sink_seq = 0;
                     st.sink_is_rate_limit = false;
                     st.sink_expires_at_ms = 0;
+                } else if explicitly_scoped && !is_last_dispatchable_in_pool {
+                    // Explicitly scoped limit: leave the sink untouched (neither arm nor clear).
                 } else {
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     st.sink_seq = seq;

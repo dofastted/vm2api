@@ -528,6 +528,106 @@ async fn fail_pinned(
     });
 }
 
+/// #4166/#4347: a 429 that explicitly names its own scope (the `fable_rate_limited`
+/// signature) must cool only that scope. The node-wide 429 sink would drag every other
+/// model on the slot into the soft band — Opus reading "principal rate limit" for ten
+/// minutes after a Fable window 429. A default (unscoped) 429 keeps the sink.
+#[tokio::test]
+async fn explicitly_scoped_429_cools_its_scope_without_sinking_the_node() {
+    let pool = PoolConfig {
+        id: CompactString::const_new("p1"),
+        members: vec![
+            member("claude_vm:a", "a", MemberRole::Active, 1),
+            member("claude_vm:b", "b", MemberRole::Active, 2),
+        ],
+        ..Default::default()
+    };
+    let eng = boot_pool(
+        EngineOptions::default(),
+        pool,
+        vec![
+            node_cfg("claude_vm:a", "a", 5, 10, 4, 4),
+            node_cfg("claude_vm:b", "b", 5, 10, 4, 4),
+        ],
+        vec![],
+    );
+
+    // Fable request on `a` fails with the explicit fable signature.
+    let mut fr = req("f1", "p1", "claude-fable-5-2", "s_fable");
+    fr.is_admin_diagnostic = true;
+    fr.pin_node_key = Some(CompactString::const_new("claude_vm:a"));
+    let lease = eng.acquire(fr).await.unwrap();
+    eng.release(ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: ReleaseOutcome::Error,
+        http_status: Some(429),
+        error_class: Some(ErrorClass::RateLimit429),
+        error_signature: Some("fable_rate_limited".to_owned()),
+        error_message: Some("seven_day_overage_included".to_owned()),
+        retry_after_sec: Some(600),
+        ttft_ms: None,
+        tokens_used: None,
+        quota_headers: None,
+        cooldown_scope: None,
+        exit_id: None,
+        ..Default::default()
+    });
+
+    // The node did NOT sink: a healthy peer exists, so the explicitly scoped limit must
+    // not arm the node-wide soft band.
+    let live = eng.live_snapshot();
+    let a = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key.as_str() == "claude_vm:a")
+        .unwrap();
+    assert_eq!(
+        a.sink_seq, 0,
+        "explicitly scoped 429 must not sink the node"
+    );
+    assert!(
+        a.model_cooldowns
+            .iter()
+            .any(|e| e.model_scope.as_str() == "group:fable" && e.cooldown_until_ms > 0),
+        "the fable scope must carry the cooldown instead: {:?}",
+        a.model_cooldowns
+    );
+
+    // An Opus turn on the same node is NOT restricted by the Fable window: `a` stays in
+    // the unrestricted band and remains dispatchable for non-fable models.
+    let or = eng
+        .acquire(req("o1", "p1", "claude-opus-5-5", "s_opus"))
+        .await
+        .unwrap();
+    assert!(
+        or.selected_node.node_key == "claude_vm:a" || or.selected_node.node_key == "claude_vm:b",
+        "opus must dispatch normally"
+    );
+    release_ok(&eng, &or.lease_id);
+
+    // A fable request, by contrast, must still see the cooldown (dispatch falls to the
+    // other node).
+    let fr2 = eng
+        .acquire(req("f2", "p1", "claude-fable-5-2", "s_fable2"))
+        .await
+        .unwrap();
+    assert_eq!(
+        fr2.selected_node.node_key, "claude_vm:b",
+        "fable model must avoid the cooled node while opus does not"
+    );
+    release_ok(&eng, &fr2.lease_id);
+
+    // Control: a DEFAULT (unscoped) 429 on `b` still sinks it — the historical shape.
+    fail_pinned(&eng, "b", 429, ErrorClass::RateLimit429, Some(1)).await;
+    let live = eng.live_snapshot();
+    let b = live
+        .nodes
+        .iter()
+        .find(|n| n.node_key.as_str() == "claude_vm:b")
+        .unwrap();
+    assert!(b.sink_seq > 0, "default 429 must keep the node sink");
+}
+
 /// `(sub_bucket, sunk)` of `claude_vm:<node>` in the ranking of one fresh request.
 async fn rank_of(eng: &SchedulerEngine, tag: &str, node: &str) -> (u8, bool) {
     let r = eng.acquire(req(tag, "p1", "m", tag)).await.unwrap();
