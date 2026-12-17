@@ -471,27 +471,37 @@ pub fn macos_persona_summary(c: &Computer) -> Option<JsObject> {
         return None;
     };
     let mut out = JsObject::new();
-    for k in [
-        "macos_product_version",
-        "macos_build_version",
-        "darwin_kernel_release",
-        "model_identifier",
-        "marketing_name",
-        "cpu_brand",
-        "physical_cores",
-        "ram_gb",
-        "disk_model",
-        "serial_number_12",
-        "hardware_uuid",
-        "board_id",
-        "boot_rom_version",
-        "en0_mac",
-        "terminal",
+    // Summary key ← persona keys, current `kin-computer` names first (`chip_brand`,
+    // `cores_total`, `ssd_model`, `serial_number`), then the older ones.
+    for (k, from) in [
+        ("macos_product_version", &["macos_product_version"][..]),
+        ("macos_build_version", &["macos_build_version"][..]),
+        ("darwin_kernel_release", &["darwin_kernel_release"][..]),
+        ("model_identifier", &["model_identifier"][..]),
+        ("marketing_name", &["marketing_name"][..]),
+        (
+            "cpu_brand",
+            &["chip_brand", "cpu_brand_string", "cpu_brand"][..],
+        ),
+        ("physical_cores", &["cores_total", "physical_cores"][..]),
+        ("ram_gb", &["ram_gb"][..]),
+        ("disk_model", &["ssd_model", "disk_model"][..]),
+        ("serial_number", &["serial_number", "serial_number_12"][..]),
+        ("mlb", &["mlb"][..]),
+        ("smc_version", &["smc_version"][..]),
+        ("hardware_uuid", &["hardware_uuid"][..]),
+        ("board_id", &["board_id"][..]),
+        ("boot_rom_version", &["boot_rom_version"][..]),
+        ("en0_mac", &["en0_mac"][..]),
+        ("terminal", &["terminal"][..]),
     ] {
-        match p.get(k) {
-            Some(v @ JsValue::String(s)) if !js_trim(s).is_empty() => out.set(k, v.clone()),
-            Some(v @ JsValue::Number(n)) if n.is_finite() => out.set(k, v.clone()),
-            _ => {}
+        let v = from.iter().find_map(|f| match p.get(f) {
+            Some(v @ JsValue::String(s)) if !js_trim(s).is_empty() => Some(v.clone()),
+            Some(v @ JsValue::Number(n)) if n.is_finite() => Some(v.clone()),
+            _ => None,
+        });
+        if let Some(v) = v {
+            out.set(k, v);
         }
     }
     let arch = match (c.arch.as_str(), p.get("arch").and_then(JsValue::as_str)) {
@@ -623,9 +633,34 @@ pub fn ensure_container_computer_source_file(dir: &str, os: &str) -> std::io::Re
 /// `normalizeFingerprintModes(dir)`: directories 0755, regular files 0644,
 /// symlinks untouched. Files under a `bin/` or `sbin/` directory of the macOS
 /// persona tree (`persona/usr/local/bin/sw_vers`, …) are the tools the slot
-/// runs: they stay executable (0755).
+/// runs: a tool the local `kin-computer` wrote executable stays executable (0755).
+/// The exec bit is never granted here: a file that arrived without it (a
+/// package import writes every file 0644) stays 0644 and never runs in the slot.
 pub fn normalize_fingerprint_modes(path: &str) {
     normalize_modes_in(path, false, false);
+}
+
+/// [`normalize_fingerprint_modes`] for computer files from outside this host (a
+/// package import): every regular file 0644, persona tools included, so nothing an
+/// archive carries becomes an executable on the slot's PATH.
+pub fn normalize_untrusted_fingerprint_modes(path: &str) {
+    normalize_modes_in(path, false, false);
+    strip_exec_bits(path);
+}
+
+fn strip_exec_bits(path: &str) {
+    let Ok(st) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if st.is_dir() && !st.file_type().is_symlink() {
+        if let Ok(rd) = fs::read_dir(path) {
+            for e in rd.flatten() {
+                strip_exec_bits(&jspath::join(&[path, &e.file_name().to_string_lossy()]));
+            }
+        }
+    } else if st.is_file() && st.permissions().mode() & 0o777 != 0o644 {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+    }
 }
 
 /// `in_persona`: `path` is below a `persona/` directory; `in_exec_dir`: the
@@ -655,7 +690,8 @@ fn normalize_modes_in(path: &str, in_persona: bool, in_exec_dir: bool) {
         }
         return;
     }
-    let want = if in_exec_dir { 0o755 } else { 0o644 };
+    let trusted_tool = in_exec_dir && st.permissions().mode() & 0o111 != 0;
+    let want = if trusted_tool { 0o755 } else { 0o644 };
     if st.is_file() && st.permissions().mode() & 0o777 != want {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(want));
     }
@@ -1721,6 +1757,34 @@ mod tests {
         );
         assert_eq!(mode(&jspath::join(&[&dir, "macos_persona.json"])), 0o644);
         assert_eq!(mode(&jspath::join(&[&dir, "system/etc/hostname"])), 0o644);
+
+        // Reuse (next start): the trusted tool stays 0755; a tool that is not executable
+        // (an imported file) is never promoted.
+        let foreign = jspath::join(&[&dir, "persona/usr/local/bin/ioreg"]);
+        write(&foreign, "#!/bin/sh\n", 0o644);
+        let vm = JsObject::new()
+            .with("id", "vm-07")
+            .with("target_computer_os", "macos");
+        let env = SlotEnv::empty();
+        let ce = ComputerEnv {
+            tool: &tool,
+            random: &SystemRandom,
+            env: &env,
+            cpuinfo_path: "/nonexistent/cpuinfo",
+        };
+        let (again, argv) = ensure_slot_computer(
+            &root,
+            &JsValue::Object(vm),
+            &SlotComputerOpts::default(),
+            &ce,
+        )
+        .unwrap();
+        assert!(argv.is_empty() && !again.created);
+        assert_eq!(
+            mode(&jspath::join(&[&dir, "persona/usr/local/bin/sw_vers"])),
+            0o755
+        );
+        assert_eq!(mode(&foreign), 0o644);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1848,5 +1912,298 @@ mod tests {
         let mut again = legacy.clone();
         assert_eq!(s(&ensure_profile(&mut again), "os_family"), first);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The kernel.json plan of a slot record (cli-node on a plain host, no capabilities).
+    fn first_kernel_json(vm: &JsObject) -> JsObject {
+        let env = SlotEnv::default();
+        let ctx = crate::kernel_config::KernelCtx {
+            project_root: "/nonexistent-vm2-first-boot",
+            env: &env,
+            routing_file: None,
+            model_policy_models: None,
+            process_arch: "x64",
+            dev_kvm: false,
+            vhost_vsock_usable: false,
+            crag_claude_version: "",
+            host: crate::kernel_config::HostShape::default(),
+            privilege: crate::runfiles::Privilege {
+                root: false,
+                gid: 0,
+            },
+        };
+        let opts = crate::kernel_config::KernelOpts {
+            routing: Some(JsValue::Object(JsObject::new())),
+            ..Default::default()
+        };
+        let v = JsValue::Object(vm.clone());
+        crate::kernel_config::plan_kernel_config(&ctx, &v, &v, &JsObject::new(), "tok", &opts)
+            .config
+    }
+
+    /// P1-1: a Claude slot created with (or defaulted to) a computer system carries its
+    /// machine profile from the create route on — nothing is pre-seeded — so the first
+    /// kernel.json has `machine_profile` and `telemetry.identity` of that system; a slot
+    /// from before the choice stays a legacy slot.
+    #[tokio::test]
+    async fn new_slot_first_kernel_json_carries_the_computer_system_profile() {
+        use crate::lifecycle::create::{BodyFactory, Caller, CreateDefaults, RecordFactory};
+        use crate::util::FixedClock;
+        use std::sync::Arc;
+
+        struct NoHost;
+        impl crate::lifecycle::create::CreateEnv for NoHost {
+            fn probe_kvm<'a>(&'a self) -> crate::lifecycle::BoxFut<'a, Result<(), String>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn local_crag_supported(&self) -> bool {
+                false
+            }
+            fn preflight_kernels(&self, _vm: &JsObject) -> Result<(), String> {
+                Ok(())
+            }
+            fn computer_pack(
+                &self,
+                _probe: &JsObject,
+                _live: &[JsObject],
+            ) -> Result<JsObject, (String, String)> {
+                unreachable!("the identity half builds the computer")
+            }
+            fn ensure_slot(&self, _: &str, _: Option<&str>, _: &str) -> Option<(String, f64)> {
+                None
+            }
+            fn picked_proxy_state(&self, _: &str, _: Option<&str>, _: &str) -> Option<bool> {
+                Some(true)
+            }
+            fn random(&self) -> &dyn MachineRandom {
+                &SystemRandom
+            }
+        }
+
+        let root = scratch("first-boot");
+        let identity = Arc::new(super::super::source::SlotIdentity::new(
+            root.clone(),
+            Arc::new(FakeTool::new(&[], false)),
+            Arc::new(SystemRandom),
+            SlotEnv::empty().with("KIN_KVM_HOST_CPU_VENDOR", "amd"),
+            Arc::new(super::super::source::FixedPepper("pepper".into())),
+            Arc::new(FixedClock(1_700_000_000_000)),
+        ));
+        let env = super::super::source::IdentityCreateEnv {
+            identity,
+            host: Arc::new(NoHost),
+        };
+        let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
+        let telemetry_platform = |c: &JsObject| {
+            c.get("telemetry")
+                .and_then(|t| t.get("identity"))
+                .and_then(|i| i.get("platform_raw"))
+                .and_then(JsValue::as_str)
+                .map(str::to_owned)
+        };
+        let mut idx = 0;
+        let mut create = |body: JsObject| {
+            idx += 1;
+            let id = format!("vm-a-{idx:02}");
+            let f = BodyFactory {
+                body,
+                routing: JsValue::Object(JsObject::new()),
+                caller: Caller {
+                    role: "admin".into(),
+                    ..Default::default()
+                },
+                env: &env,
+                now_ms: 1_700_000_000_000,
+                defaults: CreateDefaults::default(),
+            };
+            async move { f.build(&id, idx as u64, &[]).await.unwrap().record }
+        };
+
+        for (body_os, family) in [
+            (None, "darwin"),
+            (Some("windows"), "win32"),
+            (Some("linux"), "linux"),
+        ] {
+            let mut body = JsObject::new().with("runtime_type", "docker");
+            if let Some(os) = body_os {
+                body.set("computer_os", os);
+            }
+            let rec = create(body).await;
+            let mp = rec
+                .get("machine_profile")
+                .and_then(JsValue::as_object)
+                .unwrap_or_else(|| panic!("{body_os:?}: create left no machine_profile"));
+            assert_eq!(s(mp, "os_family").as_deref(), Some(family), "{body_os:?}");
+            assert_eq!(
+                rec.get("machine_profile_opt_in"),
+                Some(&JsValue::Bool(true))
+            );
+            // Never a legacy slot, even with a computer fingerprint and no opt-in mode.
+            assert!(
+                !super::super::profile::is_legacy_slot_without_machine_profile(&JsValue::Object(
+                    rec.clone()
+                ))
+            );
+            let cfg = first_kernel_json(&rec);
+            let kmp = cfg
+                .get("machine_profile")
+                .unwrap_or_else(|| panic!("{body_os:?}: first kernel.json has no profile"));
+            assert_eq!(kmp.get("os_family").and_then(JsValue::as_str), Some(family));
+            assert_eq!(telemetry_platform(&cfg).as_deref(), Some(family));
+        }
+
+        // The macOS computer's persona shapes the darwin profile (default create).
+        let mac = create(JsObject::new().with("runtime_type", "docker")).await;
+        let mp = mac
+            .get("machine_profile")
+            .and_then(JsValue::as_object)
+            .unwrap();
+        assert_eq!(s(mp, "kernel_release").as_deref(), Some("23.5.0"));
+        assert_eq!(s(mp, "hostname").as_deref(), Some("mbp-a1"));
+
+        // `auto` resolves to the concrete system its 3-OS draw picked.
+        let auto = create(
+            JsObject::new()
+                .with("runtime_type", "docker")
+                .with("computer_os", "auto"),
+        )
+        .await;
+        let target = s(&auto, "target_computer_os").unwrap();
+        let want = crate::machine_spec::computer_os_family(&target);
+        let cfg = first_kernel_json(&auto);
+        assert_eq!(
+            cfg.get("machine_profile")
+                .and_then(|m| m.get("os_family"))
+                .and_then(JsValue::as_str),
+            Some(want)
+        );
+
+        // A slot from before the choice (fingerprint, no computer system) stays legacy.
+        let mut legacy = JsObject::new()
+            .with("id", "vm-a-99")
+            .with("machine_profile_mode", "linux")
+            .with(
+                "fingerprint",
+                JsObject::new()
+                    .with("hostname", "pc-a1")
+                    .with("device_id", "d".repeat(64)),
+            );
+        assert!(
+            super::super::profile::is_legacy_slot_without_machine_profile(&JsValue::Object(
+                legacy.clone()
+            ))
+        );
+        assert!(
+            super::super::profile::ensure_new_slot_machine_profile(
+                &mut legacy,
+                "pepper",
+                &SlotEnv::empty()
+            )
+            .is_none()
+        );
+        let ensured = super::super::profile::ensure_vm_slot_machine_profile(
+            &mut legacy,
+            &JsValue::Object(JsObject::new()),
+            &JsValue::Object(JsObject::new()),
+            "pepper",
+            &SlotEnv::empty(),
+        );
+        assert!(ensured.legacy_preserved);
+        assert!(legacy.get("machine_profile").is_none());
+        assert!(first_kernel_json(&legacy).get("machine_profile").is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `macos_persona.json` exactly as `kin-computer` (macOS computer, schema 2) writes it.
+    const PERSONA_ARM64: &str = r#"{"schema_version":2,"target_guest_os":"macos","os_family":"darwin","arch":"arm64","cpu_arch_uname":"arm64","stainless_os":"MacOS","stainless_arch":"arm64","model_identifier":"Mac15,3","model_name":"MacBook Pro","marketing_name":"MacBook Pro (14-inch, M3, Nov 2023)","chip_brand":"Apple M3","cpu_brand_string":"Apple M3","cores_total":8,"cores_perf":4,"cores_eff":4,"cpu_threads":8,"ram_gb":16,"ram_bytes":17179869184,"memory_type":"LPDDR5","board_id":"J504AP","boot_rom_version":"20457.41.3","os_loader_version":"11881.140.96","smc_version":"20457.41.3","serial_number":"W46W3ZD9TM","mlb":"FVF347VD0R2K4FN60","hardware_uuid":"501725B8-5020-445C-B5A1-7ABC85CA2107","provisioning_udid":"00008122-557E3F894C178EB8","rom_hex":"3C22FB26AAD4","en0_mac":"3c:22:fb:26:aa:d4","en0_interface":"Wi-Fi","apfs_container_bytes":494384795648,"apfs_used_bytes":264992669696,"apfs_free_bytes":229392125952,"apfs_container":"disk3","root_device":"disk3s1s1","data_device":"disk3s5","ssd_model":"APPLE SSD AP0512Z","ssd_revision":"2914.80.","ssd_serial":"e7e3f081976294bd","ssd_capacity_bytes":500277792768,"macos_product_name":"macOS","macos_product_version":"15.8.2","macos_build_version":"24H232","macos_marketing_name":"Sequoia","ios_support_version":"18.8","darwin_kernel_release":"24.6.0","darwin_kernel_version":"Darwin Kernel Version 24.6.0: Sun Oct 11 23:36:58 PDT 2026; root:xnu-11417.140.69.713.47~2/RELEASE_ARM64_T8122","username":"calebhaynes","full_name":"Caleb Haynes","hostname":"Caleb-Hayness-MacBook-Pro.local","computer_name":"Caleb Haynes’s MacBook Pro","local_hostname":"Caleb-Hayness-MacBook-Pro.local","home_dir":"/Users/calebhaynes","work_root":"/Users/calebhaynes/Projects","shell":"/bin/zsh","terminal":"iTerm.app","package_managers":"homebrew,npm","runtimes":"node,python3","timezone":"America/Los_Angeles","locale":"en_US.UTF-8","theme":"dark"}"#;
+    const PERSONA_X64: &str = r#"{"schema_version":2,"target_guest_os":"macos","os_family":"darwin","arch":"x64","cpu_arch_uname":"x86_64","stainless_os":"MacOS","stainless_arch":"x64","model_identifier":"iMac20,1","model_name":"iMac","marketing_name":"iMac (Retina 5K, 27-inch, 2020)","chip_brand":"Intel(R) Core(TM) i5-10500 CPU @ 3.10GHz","cpu_brand_string":"Intel(R) Core(TM) i5-10500 CPU @ 3.10GHz","cores_total":6,"cores_perf":6,"cores_eff":0,"cpu_threads":12,"ram_gb":16,"ram_bytes":17179869184,"memory_type":"DDR4","board_id":"Mac-CFF7D910A743CAAF","boot_rom_version":"2103.160.2.0.0 (iBridge: 23.16.16068.0.0,0)","os_loader_version":"583~900","smc_version":"23.16.16068.0.0,0","serial_number":"F5KJ7ZGQPN5T","mlb":"F5K233QEKNW6EMM0A","hardware_uuid":"1AEC66E7-60D8-415D-A40E-8F17B315249D","provisioning_udid":"1AEC66E7-60D8-415D-A40E-8F17B315249D","rom_hex":"3C22FB8DF37D","en0_mac":"3c:22:fb:8d:f3:7d","en0_interface":"Ethernet","apfs_container_bytes":250685595648,"apfs_used_bytes":86281162752,"apfs_free_bytes":164404432896,"apfs_container":"disk3","root_device":"disk3s1s1","data_device":"disk3s5","ssd_model":"APPLE SSD AP0256N","ssd_revision":"1381.140.1","ssd_serial":"C02339VMK4F3EF3U","ssd_capacity_bytes":251000193024,"macos_product_name":"macOS","macos_product_version":"15.8.2","macos_build_version":"24H232","macos_marketing_name":"Sequoia","ios_support_version":"18.8","darwin_kernel_release":"24.6.0","darwin_kernel_version":"Darwin Kernel Version 24.6.0: Sun Oct 11 23:36:58 PDT 2026; root:xnu-11417.140.69.713.47~2/RELEASE_X86_64","username":"jerrysutton","full_name":"Jerry Sutton","hostname":"Jerry-Suttons-iMac.local","computer_name":"Jerry Sutton’s iMac","local_hostname":"Jerry-Suttons-iMac.local","home_dir":"/Users/jerrysutton","work_root":"/Users/jerrysutton/Projects","shell":"/bin/zsh","terminal":"Apple_Terminal","package_managers":"homebrew,npm","runtimes":"node,python3","timezone":"America/Los_Angeles","locale":"en_US.UTF-8","theme":"dark"}"#;
+
+    /// P2-6: the summary and the darwin machine profile read the current `kin-computer`
+    /// persona keys (`chip_brand`, `cores_total`, `ssd_model`, `serial_number`, `mlb`,
+    /// `smc_version`) for both Apple silicon and Intel Macs; older key names still work.
+    #[test]
+    fn macos_summary_and_profile_read_the_kin_computer_persona() {
+        let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
+        for (fixture, arch, user, host) in [
+            (
+                PERSONA_ARM64,
+                "arm64",
+                "calebhaynes",
+                "caleb-hayness-macbook-pro",
+            ),
+            (PERSONA_X64, "x64", "jerrysutton", "jerry-suttons-imac"),
+        ] {
+            let JsValue::Object(persona) = jsjson::parse(fixture).unwrap() else {
+                panic!("fixture is an object");
+            };
+            let c = Computer {
+                hostname: host.into(),
+                username: user.into(),
+                macos_persona: Some(JsValue::Object(persona.clone())),
+                ..Computer::default()
+            };
+            let sum = macos_persona_summary(&c).unwrap();
+            for (k, from) in [
+                ("cpu_brand", "chip_brand"),
+                ("disk_model", "ssd_model"),
+                ("serial_number", "serial_number"),
+                ("mlb", "mlb"),
+                ("smc_version", "smc_version"),
+                ("model_identifier", "model_identifier"),
+                ("darwin_kernel_release", "darwin_kernel_release"),
+            ] {
+                assert_eq!(s(&sum, k), s(&persona, from), "{arch}: summary {k}");
+                assert!(
+                    s(&sum, k).is_some_and(|v| !v.is_empty()),
+                    "{arch}: {k} empty"
+                );
+            }
+            assert_eq!(sum.get("physical_cores"), persona.get("cores_total"));
+            assert_eq!(s(&sum, "arch").as_deref(), Some(arch));
+            assert_eq!(s(&sum, "computer_username").as_deref(), Some(user));
+
+            let mut profile = crate::machine_profile::derive_slot_machine_profile(
+                &crate::machine_profile::ProfileInput {
+                    fallback_seed: "vm-a-01".into(),
+                    os_family: "darwin".into(),
+                    ..Default::default()
+                },
+            );
+            assert!(super::super::profile::merge_macos_persona_into_profile(
+                &mut profile,
+                &sum
+            ));
+            let hw = profile
+                .get("hardware")
+                .and_then(JsValue::as_object)
+                .unwrap();
+            assert_eq!(s(hw, "cpu_model"), s(&persona, "chip_brand"), "{arch}");
+            assert_eq!(s(hw, "root_disk"), s(&persona, "ssd_model"), "{arch}");
+            assert_eq!(s(hw, "serial"), s(&persona, "serial_number"), "{arch}");
+            assert_eq!(s(hw, "board_serial"), s(&persona, "mlb"), "{arch}");
+            assert_eq!(s(hw, "smc_version"), s(&persona, "smc_version"), "{arch}");
+            assert_eq!(hw.get("cpu_cores"), persona.get("cores_total"), "{arch}");
+            assert_eq!(s(&profile, "arch").as_deref(), Some(arch));
+            assert_eq!(s(&profile, "hostname").as_deref(), Some(host));
+            assert_eq!(s(&profile, "machine_home"), Some(format!("/Users/{user}")));
+            let dmi = hw.get("dmi").and_then(JsValue::as_object).unwrap();
+            assert_eq!(s(dmi, "serial"), s(&persona, "serial_number"));
+        }
+
+        // Older persona keys (`cpu_brand`, `physical_cores`, `disk_model`, `serial_number_12`).
+        let old = jsjson::parse(
+            r#"{"cpu_brand":"Apple M2","physical_cores":8,"disk_model":"APPLE SSD AP0256Z","serial_number_12":"C02XL0GHJGH5"}"#,
+        )
+        .unwrap();
+        let c = Computer {
+            hostname: "mbp-a1".into(),
+            macos_persona: Some(old),
+            ..Computer::default()
+        };
+        let sum = macos_persona_summary(&c).unwrap();
+        assert_eq!(s(&sum, "cpu_brand").as_deref(), Some("Apple M2"));
+        assert_eq!(sum.get("physical_cores"), Some(&JsValue::Number(8.0)));
+        assert_eq!(s(&sum, "disk_model").as_deref(), Some("APPLE SSD AP0256Z"));
+        assert_eq!(s(&sum, "serial_number").as_deref(), Some("C02XL0GHJGH5"));
     }
 }

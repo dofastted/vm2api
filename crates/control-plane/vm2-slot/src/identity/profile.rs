@@ -175,6 +175,13 @@ pub fn is_legacy_slot_without_machine_profile(vm: &JsValue) -> bool {
     {
         return false;
     }
+    // A slot created with a computer system choice is never a legacy slot: its profile
+    // follows that system even when the record has no profile yet.
+    if let JsValue::Object(o) = vm {
+        if !record_computer_os_family(o).is_empty() {
+            return false;
+        }
+    }
     let Some(fp) = vm.get("fingerprint").filter(|v| is_object_like(Some(v))) else {
         return false;
     };
@@ -310,7 +317,12 @@ pub fn merge_macos_persona_into_profile(profile: &mut JsObject, persona: &JsObje
             },
         );
     }
-    let cpu = text(persona, &["cpu_brand", "cpu_model"]);
+    // Current `kin-computer` keys first (`chip_brand`, `cores_total`, `ssd_model`,
+    // `serial_number`), then the older summary names.
+    let cpu = text(
+        persona,
+        &["cpu_brand", "chip_brand", "cpu_brand_string", "cpu_model"],
+    );
     let arch = match text(persona, &["arch"]).as_str() {
         a @ ("x64" | "arm64") => a.to_string(),
         _ if cpu.is_empty() => String::new(),
@@ -349,9 +361,17 @@ pub fn merge_macos_persona_into_profile(profile: &mut JsObject, persona: &JsObje
     for (hk, pk) in [
         ("model_id", &["model_identifier", "model_id"][..]),
         ("model_name", &["marketing_name", "model_name"][..]),
-        ("cpu_model", &["cpu_brand", "cpu_model"][..]),
-        ("root_disk", &["disk_model", "root_disk"][..]),
-        ("serial", &["serial_number_12", "serial"][..]),
+        (
+            "cpu_model",
+            &["cpu_brand", "chip_brand", "cpu_brand_string", "cpu_model"][..],
+        ),
+        ("root_disk", &["disk_model", "ssd_model", "root_disk"][..]),
+        (
+            "serial",
+            &["serial_number", "serial_number_12", "serial"][..],
+        ),
+        ("board_serial", &["mlb"][..]),
+        ("smc_version", &["smc_version"][..]),
         ("hardware_uuid", &["hardware_uuid"][..]),
         ("board_name", &["board_id", "board_name"][..]),
         ("bios_version", &["boot_rom_version", "bios_version"][..]),
@@ -361,8 +381,13 @@ pub fn merge_macos_persona_into_profile(profile: &mut JsObject, persona: &JsObje
             hw.set(hk, v.as_str());
         }
     }
-    let cores = persona.get("physical_cores").and_then(JsValue::as_f64);
-    if let Some(n) = cores.filter(|n| *n > 0.0) {
+    let cores = ["physical_cores", "cores_total"].iter().find_map(|k| {
+        persona
+            .get(k)
+            .and_then(JsValue::as_f64)
+            .filter(|n| *n > 0.0)
+    });
+    if let Some(n) = cores {
         hw.set("cpu_cores", n);
     }
     if let Some(gb) = persona
@@ -615,6 +640,35 @@ pub fn ensure_vm_slot_machine_profile(
         account_changed,
         legacy_preserved: false,
     }
+}
+
+/// The machine profile of a new Claude slot that chose a computer system, drawn when the
+/// slot is created (account-less, `fallbackSeed` = the slot id, the record's timezone as
+/// hint) so its first kernel.json carries the profile. Slots without a computer system
+/// choice are left alone (`None`).
+pub fn ensure_new_slot_machine_profile(
+    vm: &mut JsObject,
+    pepper: &str,
+    env: &SlotEnv,
+) -> Option<JsObject> {
+    if record_computer_os_family(vm).is_empty() {
+        return None;
+    }
+    let mut hints = JsObject::new();
+    if let Some(tz) = vm.get("timezone").filter(|v| v.truthy()).cloned() {
+        hints.set("timezoneHint", tz);
+    }
+    let ensured = ensure_vm_slot_machine_profile(
+        vm,
+        &JsValue::Object(hints),
+        &JsValue::Object(JsObject::new()),
+        pepper,
+        env,
+    );
+    if ensured.profile.is_some() {
+        vm.set("machine_profile_opt_in", true);
+    }
+    ensured.profile
 }
 
 /// `cloneSafeProfileValue(value)` (= `cloneSafeIdentityValue`): plain JSON

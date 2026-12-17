@@ -375,6 +375,14 @@ impl CreateEnv for IdentityCreateEnv {
         self.host.sync_slot_display_name(id, provider, display_name)
     }
 
+    fn ensure_profile(&self, vm: &mut JsObject) {
+        super::profile::ensure_new_slot_machine_profile(
+            vm,
+            &self.identity.pepper.pepper(),
+            &self.identity.env,
+        );
+    }
+
     fn picked_proxy_state(&self, proxy_id: &str, owner: Option<&str>, role: &str) -> Option<bool> {
         self.host.picked_proxy_state(proxy_id, owner, role)
     }

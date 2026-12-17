@@ -1559,7 +1559,10 @@ impl LocalSlots {
             fallback_uuid: vm2_slot::lifecycle::power::uuid_v4(),
             accel: accel.clone(),
             custom,
-            macos: (!kvm && computer.target_guest_os == "macos").then(|| {
+            // Local Docker slots only: a cluster node does not receive the persona, `System`
+            // or `Library` trees (`node_files` syncs the Linux computer files), so a node slot
+            // keeps the plain Linux projection instead of mounting paths its host lacks.
+            macos: (!kvm && !node && computer.target_guest_os == "macos").then(|| {
                 let dir = Path::new(&computer.dir);
                 vm2_slot::spec::MacosFacts {
                     system_rel: ["system/System", "persona/System"]

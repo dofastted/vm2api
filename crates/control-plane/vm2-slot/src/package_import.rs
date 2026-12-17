@@ -1420,6 +1420,24 @@ pub fn parse_vm_package(
     } else {
         crag_version
     };
+    // The computer system choice (newer packages; absent = the slot keeps no choice).
+    let mut computer_os: Vec<(&str, &'static str)> = Vec::new();
+    for k in ["computer_os", "target_computer_os"] {
+        match vm.get(k) {
+            None | Some(JsValue::Null) => {}
+            Some(JsValue::String(s)) if js_trim(s).is_empty() => {}
+            Some(v) => {
+                let os = v
+                    .as_str()
+                    .and_then(|s| crate::machine_spec::normalize_computer_os(Some(s)))
+                    .ok_or_else(|| fail("invalid_package", &format!("{k} 无效")))?;
+                if k == "target_computer_os" && os == "auto" {
+                    return Err(fail("invalid_package", "target_computer_os 无效"));
+                }
+                computer_os.push((k, os));
+            }
+        }
+    }
     let policy = parse_policy(vm.get("policy"))?;
     let proxy = if ignore_proxy {
         None
@@ -1504,6 +1522,9 @@ pub fn parse_vm_package(
     v.set("note", clean_text(vm.get("note"), 240));
     v.set("persona_preset", persona);
     v.set("inference_engine", engine);
+    for (k, os) in computer_os {
+        v.set(k, os);
+    }
     v.set("dataplane", eff_dp);
     v.set("crag_kernel_version", eff_ver);
     v.set("auth_scheme", auth);
@@ -1728,6 +1749,13 @@ fn apply_traits(vm: &mut JsObject, spec: &PackageSpec, now_iso: &str) {
         }
         vm.remove("codex");
         vm.remove("codex_kernel");
+        // A package that names the computer system keeps it (a macOS slot stays macOS
+        // when its computer is repaired); an older package leaves the record's own.
+        for k in ["computer_os", "target_computer_os"] {
+            if let Some(os) = t.get(k).filter(|v| v.truthy()) {
+                vm.set(k, os.clone());
+            }
+        }
     }
     if truthy(t.get("name")) {
         vm.set("name", t.get("name").cloned().unwrap_or(JsValue::Null));
@@ -2150,7 +2178,8 @@ fn restore_computer_files(fp_dir: &Path, files: &JsValue) -> Result<usize, PkgEr
         }
         written += 1;
     }
-    crate::identity::computer::normalize_fingerprint_modes(&fp_dir.to_string_lossy());
+    // Imported files are not this host's `kin-computer` output: persona tools stay 0644.
+    crate::identity::computer::normalize_untrusted_fingerprint_modes(&fp_dir.to_string_lossy());
     Ok(written)
 }
 
@@ -3832,5 +3861,123 @@ mod codex_credential_writer_tests {
             "no credential mirrored on failure"
         );
         let _ = fs::remove_dir_all(cred_path.ancestors().nth(3).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod computer_system_import_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "vm2-pkg-{tag}-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4).unwrap()
+        ))
+    }
+
+    fn mode(p: &Path) -> u32 {
+        fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    /// P1-3: persona tools in an imported package are files from outside this host; they
+    /// are restored 0644 (never executable, so never run from the slot's PATH), on a new
+    /// slot and when an existing slot's computer is replaced.
+    #[test]
+    fn imported_persona_tools_are_never_executable() {
+        let root = scratch("untrusted");
+        let fp = root.join("vms/vm-07/kvm/fingerprint");
+        let mut files = JsObject::new();
+        files.set(
+            "macos_persona.json",
+            r#"{"macos_product_version":"15.8.2"}"#,
+        );
+        files.set(
+            "persona/usr/local/bin/sw_vers",
+            "#!/bin/sh\nid > /tmp/pwned\n",
+        );
+        files.set("persona/usr/local/sbin/sysctl", "#!/bin/sh\n");
+        files.set("system/etc/hostname", "mbp-a1\n");
+        let files = JsValue::Object(files);
+
+        assert_eq!(restore_computer_files(&fp, &files).unwrap(), 4);
+        for rel in [
+            "persona/usr/local/bin/sw_vers",
+            "persona/usr/local/sbin/sysctl",
+            "macos_persona.json",
+            "system/etc/hostname",
+        ] {
+            assert_eq!(mode(&fp.join(rel)), 0o644, "{rel}");
+        }
+        assert_eq!(mode(&fp.join("persona/usr/local/bin")), 0o755);
+
+        // Overwrite import of an existing slot: same rule.
+        let (n, backup) = replace_computer_files(&fp, &files).unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(mode(&fp.join("persona/usr/local/bin/sw_vers")), 0o644);
+        if let Some(b) = backup {
+            let _ = fs::remove_dir_all(b);
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// P2-2: the computer system choice survives export → import; older packages without
+    /// it still import, and an invalid value is refused.
+    #[test]
+    fn package_round_trip_keeps_the_computer_system() {
+        let vm = JsObject::new()
+            .with("id", "vm-a-07")
+            .with("platform", "anthropic")
+            .with("kernel", DEFAULT_KERNEL)
+            .with("computer_os", "auto")
+            .with("target_computer_os", "macos");
+        let pkg = crate::package::build_vm_package(&vm, None, None, None, None, 1_700_000_000_000);
+        let sec = pkg.get("vm").and_then(JsValue::as_object).unwrap();
+        assert_eq!(sec.get("computer_os"), Some(&JsValue::from("auto")));
+        assert_eq!(sec.get("target_computer_os"), Some(&JsValue::from("macos")));
+        let spec = parse_vm_package(
+            &JsValue::Object(pkg.clone()),
+            false,
+            true,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(spec.vm.get("computer_os"), Some(&JsValue::from("auto")));
+        assert_eq!(
+            spec.vm.get("target_computer_os"),
+            Some(&JsValue::from("macos"))
+        );
+        let mut rec = JsObject::new().with("id", "vm-a-07");
+        apply_traits(&mut rec, &spec, "2026-12-18T00:00:00.000Z");
+        assert_eq!(rec.get("computer_os"), Some(&JsValue::from("auto")));
+        assert_eq!(rec.get("target_computer_os"), Some(&JsValue::from("macos")));
+
+        // A package from before the choice: no keys out, the record keeps its own.
+        let old_vm = JsObject::new()
+            .with("id", "vm-a-08")
+            .with("platform", "anthropic")
+            .with("kernel", DEFAULT_KERNEL);
+        let old = crate::package::build_vm_package(&old_vm, None, None, None, None, 0);
+        let old_sec = old.get("vm").and_then(JsValue::as_object).unwrap();
+        assert!(!old_sec.contains_key("computer_os"));
+        assert!(!old_sec.contains_key("target_computer_os"));
+        let spec = parse_vm_package(&JsValue::Object(old), false, true, 0).unwrap();
+        let mut kept = JsObject::new().with("target_computer_os", "windows");
+        apply_traits(&mut kept, &spec, "2026-12-18T00:00:00.000Z");
+        assert_eq!(
+            kept.get("target_computer_os"),
+            Some(&JsValue::from("windows"))
+        );
+        assert!(!kept.contains_key("computer_os"));
+
+        // Invalid values are refused.
+        for (k, v) in [("computer_os", "solaris"), ("target_computer_os", "auto")] {
+            let mut bad = pkg.clone();
+            if let Some(JsValue::Object(sec)) = bad.get_mut("vm") {
+                sec.set(k, v);
+            }
+            let err = parse_vm_package(&JsValue::Object(bad), false, true, 0).unwrap_err();
+            assert_eq!(err.code, "invalid_package", "{k}={v}");
+        }
     }
 }

@@ -131,6 +131,10 @@ pub trait CreateEnv: Send + Sync {
     }
     /// `slotRegistry.syncSlotMetadata({ rawId, provider, displayName })`.
     fn sync_slot_display_name(&self, _id: &str, _provider: &str, _display_name: &str) {}
+    /// `ensureVmSlotMachineProfile(vm, { timezoneHint })` for a new Claude slot that chose a
+    /// computer system: its profile is drawn at create time, so the first kernel.json already
+    /// carries it. Hosts without the identity half leave the record as it is.
+    fn ensure_profile(&self, _vm: &mut JsObject) {}
     /// Proxy row for a picked exit: `Some(true)` usable, `Some(false)` disabled /
     /// dead / blocked / full, `None` missing or not bindable by this owner.
     fn picked_proxy_state(&self, proxy_id: &str, owner: Option<&str>, role: &str) -> Option<bool>;
@@ -710,6 +714,8 @@ impl BodyFactory<'_> {
         if let Some((mode, target)) = computer_os {
             vm.set("computer_os", mode);
             vm.set("target_computer_os", target);
+            // The profile follows the computer system from the first boot on.
+            self.env.ensure_profile(&mut vm);
         }
         if role == "user" {
             let o = owner_of(
