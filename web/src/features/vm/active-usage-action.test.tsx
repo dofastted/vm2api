@@ -158,6 +158,37 @@ describe('ActiveUsageAction & conflict feedback (#1776)', () => {
     expect(toast.warning).not.toHaveBeenCalled()
   })
 
+  it.each([
+    { reconciled: true, reconciled_windows: [] },
+    { reconciled: false, retained_windows: [] },
+    {},
+  ])(
+    'does not report success without a confirmed window (%j)',
+    async (data) => {
+      rerender(makeVm())
+      await mocks.mutations[0].onSuccess?.({
+        vm_id: 'vm-01',
+        source: 'official-cc-usage',
+        ...data,
+      })
+      expect(toast.success).not.toHaveBeenCalled()
+      expect(toast.warning).toHaveBeenCalledWith(
+        '查询完成，未确认有额度窗口更新'
+      )
+    }
+  )
+
+  it('accepts a confirmed weekly-only update', () => {
+    expect(
+      describeActiveUsageOutcome({
+        vm_id: 'vm-01',
+        source: 'official-cc-usage',
+        reconciled: true,
+        reconciled_windows: ['7d'],
+      }).kind
+    ).toBe('reconciled')
+  })
+
   it('warns instead of claiming success during the 5-minute settle window and allows explicit force-reconcile', async () => {
     const vm = makeVm()
     rerender(vm)

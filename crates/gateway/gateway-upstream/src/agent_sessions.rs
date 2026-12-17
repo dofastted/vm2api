@@ -2770,7 +2770,7 @@ mod tests {
                                     ))))
                                     .await;
                                 // Stall long enough to trigger idle timeout (mode 0) or client drop (mode 1)
-                                let sleep_ms = if current_mode == 0 { 500 } else { 5_000 };
+                                let sleep_ms = if current_mode == 0 { 2_000 } else { 5_000 };
                                 tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                             });
                             let stream = futures_util::stream::unfold(body_rx, |mut rx| async {
@@ -2792,7 +2792,9 @@ mod tests {
 
         let (client, vm) = make_test_client_and_vm(&sock.0, CragLicenseVerdict::Allowed);
 
-        // Case A: Stream idle timeout (`timeout_ms = 60`) fires `/internal/v1/cancel` and emits 504 `worker_timeout`
+        // Case A: Stream idle timeout (`timeout_ms = 400`) fires `/internal/v1/cancel` and emits 504 `worker_timeout`.
+        // `timeout_ms` also bounds connect + response headers, so it must leave room for a loaded CI
+        // runner; the mock stalls 2s after the first chunk, well past the idle window.
         let mut req_timeout = sample_dispatch_req(
             "pub-timeout",
             "managed:ak_t",
@@ -2800,7 +2802,7 @@ mod tests {
             serde_json::json!({ "prompt": "long task" }),
         );
         req_timeout.request_id = CompactString::const_new("req-timeout-1");
-        req_timeout.timeout_ms = 60;
+        req_timeout.timeout_ms = 400;
         let expected_ks_timeout = req_timeout.kernel_session_id.clone();
 
         let AgentSessionDispatchResult::Streaming(mut s_timeout) =

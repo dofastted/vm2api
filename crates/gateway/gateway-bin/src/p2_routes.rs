@@ -3892,12 +3892,20 @@ pub(crate) async fn resolve_codex_env_generation(
     1
 }
 
+/// Shared `kin-codex-kernel` registers accounts by slot `vm_id`
+/// (`codex_supervisor::build_shared_account_spec`), matching `dispatch_responses`.
+/// Fall back to `account_id` only when `vm_id` is blank.
 pub(crate) fn codex_account_ref(vm: &VmRuntimeRecord) -> &str {
-    vm.account_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(vm.vm_id.as_str())
+    let vm_id = vm.vm_id.trim();
+    if !vm_id.is_empty() {
+        vm_id
+    } else {
+        vm.account_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+    }
 }
 
 fn action_failure_report(
@@ -9205,5 +9213,33 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[test]
+    fn codex_account_ref_prefers_vm_id_over_chatgpt_account_id() {
+        let account_uuid = CompactString::const_new("00000000-0000-4000-8000-000000000012");
+        let with_both = VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-12"),
+            account_id: Some(account_uuid),
+            ..Default::default()
+        };
+        assert_eq!(codex_account_ref(&with_both), "vm-12");
+
+        let with_whitespace = VmRuntimeRecord {
+            vm_id: CompactString::const_new("  vm-04  "),
+            account_id: Some(CompactString::const_new("acct-uuid")),
+            ..Default::default()
+        };
+        assert_eq!(codex_account_ref(&with_whitespace), "vm-04");
+
+        let blank_vm_id = VmRuntimeRecord {
+            vm_id: CompactString::const_new("   "),
+            account_id: Some(CompactString::const_new("  acct-fallback  ")),
+            ..Default::default()
+        };
+        assert_eq!(codex_account_ref(&blank_vm_id), "acct-fallback");
+
+        let both_empty = VmRuntimeRecord::default();
+        assert_eq!(codex_account_ref(&both_empty), "");
     }
 }

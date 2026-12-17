@@ -551,7 +551,71 @@ mod tests {
     fn official_probe_admission_gates_and_recovers() {
         use vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission;
 
-        let engine = sample_engine_with_claude_vm();
+        // A dedicated engine whose node carries an account session key: the sample-cache
+        // path (and its official-probe guard) only runs for nodes that have one, so the
+        // shared fixture (key=None) would exercise nothing. Production shape has the key.
+        let engine = {
+            let engine = SchedulerEngine::new(EngineOptions::default());
+            let snap = ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm1"),
+                    provider: Provider::Anthropic,
+                    protocol: None,
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 2,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: Some(CompactString::const_new("claude_vm:vm1")),
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: CompactString::const_new("claude_vm:vm1"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm1"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            engine.bootstrap(BootstrapRequest {
+                controller_epoch: CompactString::const_new("ep-official-e2e"),
+                role: Role::Leader,
+                config_version: Some(1),
+                config_snapshot: snap,
+                active_sticky_bindings: vec![],
+                active_penalties: vec![],
+                initial_telemetry: vec![],
+                sticky_reset_watermarks: vec![],
+                ..Default::default()
+            });
+            engine
+        };
         engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
         let future_reset_ms = engine.now_ms() + 3_600_000;
         let future_reset_iso = {
@@ -586,6 +650,7 @@ mod tests {
                     quota_util_7d_pct: facts.util_7d_pct,
                     quota_reset_5h_at_ms: facts.reset_5h_at_ms.map(Some),
                     quota_reset_7d_at_ms: facts.reset_7d_at_ms.map(Some),
+                    quota_official_probe: Some(true),
                     ..Default::default()
                 }],
             },
@@ -600,6 +665,16 @@ mod tests {
         assert!(
             (vm1.quota_util_5h_pct - 100.0).abs() < 0.01,
             "probe 100% installed"
+        );
+        // The official reading must stay out of the passive sample cache: a probe sample
+        // merged back into `unified.headers` would look newer than the probe itself and
+        // suppress every later probe for that window.
+        assert!(
+            engine
+                .node_quota_samples("claude_vm:vm1", "claude_vm:vm1")
+                .iter()
+                .all(Option::is_none),
+            "official probe must not enter the passive quota sample cache"
         );
         assert!(vm1.restricted, "quota gate must restrict the node");
         assert!(
@@ -628,6 +703,7 @@ mod tests {
                     node_key: CompactString::const_new("claude_vm:vm1"),
                     quota_util_5h_pct: facts.util_5h_pct,
                     quota_util_7d_pct: facts.util_7d_pct,
+                    quota_official_probe: Some(true),
                     ..Default::default()
                 }],
             },

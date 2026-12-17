@@ -1239,7 +1239,7 @@ fn is_license_error_text(text_lower: &str) -> bool {
         || text_lower.contains("license_unconfigured")
 }
 
-fn is_overloaded_text(text_lower: &str) -> bool {
+pub(crate) fn is_overloaded_text(text_lower: &str) -> bool {
     text_lower.contains("overloaded_error") || text_lower.contains("overloaded")
 }
 
