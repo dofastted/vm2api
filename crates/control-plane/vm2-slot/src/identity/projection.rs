@@ -23,7 +23,10 @@ use crate::machine_profile::valid_timezone;
 
 use super::computer::fingerprint_dir;
 use super::profile::{nullish, string_nullish, string_or_empty};
-use super::unified::{ZONEINFO_ROOT, sync_computer_system_timezone, write_file_atomic_mode_644};
+use super::unified::{
+    ZONEINFO_ROOT, overwrite_in_place_or_create, sync_computer_system_timezone,
+    write_file_atomic_mode_644,
+};
 use super::workstation::STANDARD_LOCALE;
 
 const FORBIDDEN_PRESET_ENV_KEYS: [&str; 13] = [
@@ -409,8 +412,12 @@ pub fn ensure_docker_slot_passwd_files(
         .map_err(|e| e.to_string())?;
     let passwd_path = jspath::join(&[&dir, "passwd"]);
     let group_path = jspath::join(&[&dir, "group"]);
-    write_file_atomic_mode_644(&passwd_path, passwd.as_bytes()).map_err(|e| e.to_string())?;
-    write_file_atomic_mode_644(&group_path, group.as_bytes()).map_err(|e| e.to_string())?;
+    // Docker bind-mounts these as `/etc/passwd` / `/etc/group`. A path that is missing at
+    // `docker run` time is created as a *directory* by the daemon, and an interrupted creator can
+    // leave one behind: replace any non-regular file instead of failing the rename, so the slot
+    // does not stay offline (`runtime_start_failed`).
+    overwrite_in_place_or_create(&passwd_path, passwd.as_bytes()).map_err(|e| e.to_string())?;
+    overwrite_in_place_or_create(&group_path, group.as_bytes()).map_err(|e| e.to_string())?;
     let mut out = JsObject::new();
     out.set("dir", dir);
     out.set("passwdPath", passwd_path);
@@ -420,4 +427,68 @@ pub fn ensure_docker_slot_passwd_files(
     out.set("gid", crate::engine::js_number(Some(gid)));
     out.set("homeDir", home);
     Ok(out)
+}
+
+#[cfg(test)]
+mod runtime_etc_tests {
+    use super::*;
+
+    /// A directory left at `runtime-etc/passwd` / `group` (Docker creates one when the bind
+    /// source is missing at `docker run`) must be replaced by the regular file, not fail the
+    /// write and keep the slot offline.
+    #[test]
+    fn passwd_files_replace_a_stale_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-runtime-etc-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4).unwrap()
+        ));
+        let root_s = root.to_string_lossy().to_string();
+        let vm = JsValue::Object(
+            JsObject::new()
+                .with("id", "vm-07")
+                .with("fingerprint", JsObject::new().with("username", "alice")),
+        );
+        let etc = jspath::join(&[&fingerprint_dir(&root_s, "vm-07"), "runtime-etc"]);
+        for name in ["passwd", "group"] {
+            let p = Path::new(&etc).join(name);
+            fs::create_dir_all(p.join("leftover")).unwrap();
+            fs::write(p.join("leftover").join("x"), b"x").unwrap();
+        }
+        let env = SlotEnv::empty();
+        let out = ensure_docker_slot_passwd_files(
+            &root_s,
+            &vm,
+            &JsValue::from(10007.0),
+            &JsValue::from(987.0),
+            "",
+            "",
+            &env,
+        )
+        .expect("stale directories must be replaced");
+        for key in ["passwdPath", "groupPath"] {
+            let p = out.get(key).map(JsValue::to_js_string).unwrap();
+            let meta = fs::symlink_metadata(&p).unwrap();
+            assert!(meta.is_file(), "{key} must be a regular file");
+        }
+        let passwd = fs::read_to_string(Path::new(&etc).join("passwd")).unwrap();
+        assert!(passwd.contains("alice:x:10007:987:"), "{passwd}");
+        // A second run keeps it a regular file (inode-preserving overwrite).
+        ensure_docker_slot_passwd_files(
+            &root_s,
+            &vm,
+            &JsValue::from(10007.0),
+            &JsValue::from(987.0),
+            "",
+            "",
+            &env,
+        )
+        .unwrap();
+        assert!(
+            fs::symlink_metadata(Path::new(&etc).join("group"))
+                .unwrap()
+                .is_file()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }
