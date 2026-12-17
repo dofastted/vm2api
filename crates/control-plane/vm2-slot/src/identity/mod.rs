@@ -64,6 +64,8 @@ pub fn rotated_machine_profile(
         reseed_nonce: reseed_nonce.to_string(),
         fallback_seed: format!("{id}:{reseed_nonce}"),
         pepper: pepper.to_string(),
+        // A slot built as a chosen computer system keeps that system across resets.
+        os_family: profile::record_computer_os_family(prev).to_string(),
         three_os: three_os_opt_in(&JsValue::Object(flags), env),
         timezone_hint: profile::string_or_empty(Some(timezone)),
         locale: profile::string_or_empty(locale),

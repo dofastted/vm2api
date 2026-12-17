@@ -40,6 +40,7 @@ KIN_KVM_SMBIOS_ARGS_FILE=${KIN_KVM_SMBIOS_ARGS_FILE:-$SLOT_KVM/fingerprint/qemu-
 KIN_KVM_HW_PLAN_FILE=${KIN_KVM_HW_PLAN_FILE:-$SLOT_KVM/fingerprint/hardware.json}
 KIN_KVM_IDENTITY_FILE=${KIN_KVM_IDENTITY_FILE:-$SLOT_KVM/fingerprint/identity.json}
 KIN_KVM_SYSTEM_ETC_DIR=${KIN_KVM_SYSTEM_ETC_DIR:-$SLOT_KVM/fingerprint/system/etc}
+KIN_KVM_FINGERPRINT_DIR=${KIN_KVM_FINGERPRINT_DIR:-$SLOT_KVM/fingerprint}
 KIN_KVM_ACPI_OEM_ID=${KIN_KVM_ACPI_OEM_ID:-}
 KIN_KVM_ACPI_OEM_TABLE_ID=${KIN_KVM_ACPI_OEM_TABLE_ID:-}
 KIN_KVM_KERNEL_TRACK=${KIN_KVM_KERNEL_TRACK:-official}
@@ -623,6 +624,57 @@ debugfs_replace_file() {
   debugfs_path_exists "$dbg_bin" "$img" "$dest" || die "debugfs post-write stat missing $dest on $img"
 }
 
+# macOS persona of the slot computer (only when it carries macos_persona.json): the persona
+# JSON and SystemVersion.plist go to /etc-override, the persona tools (python, 0755) to
+# /persona-bin, persona_volume.py to /persona-lib. kin-guest-init projects them for the slot
+# agent and crag only; the guest's own uname/mount/df/sysctl stay untouched.
+sync_state_ext4_macos_persona() {
+  local dbg_bin=$1 sync_dir=$2 persona_json plist bin_dir lib_dir f name verify
+  persona_json="$KIN_KVM_FINGERPRINT_DIR/macos_persona.json"
+  [ -f "$persona_json" ] && [ ! -L "$persona_json" ] || return 0
+  plist="$KIN_KVM_FINGERPRINT_DIR/persona/System/Library/CoreServices/SystemVersion.plist"
+  [ -f "$plist" ] || plist="$KIN_KVM_FINGERPRINT_DIR/system/System/Library/CoreServices/SystemVersion.plist"
+  bin_dir="$KIN_KVM_FINGERPRINT_DIR/persona/usr/local/bin"
+  lib_dir="$KIN_KVM_FINGERPRINT_DIR/persona/usr/local/lib"
+  python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d, dict) else 1)' "$persona_json" \
+    || die "macos_persona.json is not a JSON object: $persona_json"
+  mkdir -p "$sync_dir/persona"
+  cp -L "$persona_json" "$sync_dir/persona/macos_persona.json"
+  debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/macos_persona.json" /etc-override/macos_persona.json 0100644
+  if [ -f "$plist" ] && [ ! -L "$plist" ]; then
+    cp -L "$plist" "$sync_dir/persona/SystemVersion.plist"
+    debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/SystemVersion.plist" /etc-override/SystemVersion.plist 0100644
+  fi
+  debugfs_ensure_dir "$dbg_bin" "$STATE_IMG" /persona-bin
+  debugfs_ensure_dir "$dbg_bin" "$STATE_IMG" /persona-lib
+  if [ -d "$bin_dir" ]; then
+    for f in "$bin_dir"/*; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      name=${f##*/}
+      case "$name" in
+        *[!A-Za-z0-9._-]*|.*) die "unsafe persona tool name: $name" ;;
+      esac
+      cp -L "$f" "$sync_dir/persona/$name"
+      debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/$name" "/persona-bin/$name" 0100755
+      verify=$("$dbg_bin" -R "stat /persona-bin/$name" "$STATE_IMG" 2>&1) || true
+      printf '%s\n' "$verify" | grep -Eq 'Type: regular[[:space:]]+Mode:[[:space:]]+0755' \
+        || die "persona tool /persona-bin/$name is not 0755 on $STATE_IMG: $verify"
+    done
+  fi
+  if [ -d "$lib_dir" ]; then
+    for f in "$lib_dir"/*.py; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      name=${f##*/}
+      case "$name" in
+        *[!A-Za-z0-9._-]*|.*) die "unsafe persona library name: $name" ;;
+      esac
+      cp -L "$f" "$sync_dir/persona/$name"
+      debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/$name" "/persona-lib/$name" 0100644
+    done
+  fi
+  log "synced macOS persona into $STATE_IMG (/etc-override/macos_persona.json, /persona-bin)"
+}
+
 sync_state_ext4_boot_files() {
   [ -f "$STATE_IMG" ] || die "state disk missing before boot sync: $STATE_IMG"
   local e2fsck_bin debugfs_bin fsck_out fsck_rc=0 sync_dir verify_boot verify_stat
@@ -707,6 +759,8 @@ PY
     cp -L "$src_file" "$sync_dir/10-slot-preset.json"
     debugfs_replace_file "$debugfs_bin" "$STATE_IMG" "$sync_dir/10-slot-preset.json" /managed-settings.d/10-slot-preset.json 0100644
   fi
+
+  sync_state_ext4_macos_persona "$debugfs_bin" "$sync_dir"
 
   rm -rf "$sync_dir"
 

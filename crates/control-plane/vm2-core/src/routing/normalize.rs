@@ -852,6 +852,22 @@ fn mac_oui_ok(v: Js<'_>) -> bool {
     u8::from_str_radix(&raw[0..2], 16).is_ok_and(|first| first & 1 == 0)
 }
 
+/// Simulated computer systems a new slot can be stamped as (`routing.vm.default_computer_os`).
+pub const COMPUTER_OS_OPTIONS: [&str; 4] = ["macos", "linux", "windows", "auto"];
+/// `routing.vm.default_computer_os` when absent or invalid.
+pub const DEFAULT_COMPUTER_OS: &str = "macos";
+
+/// `macos | darwin → macos`, `linux`, `windows | win32 → windows`, `auto`; `None` otherwise.
+pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
+    match js_lower(js_trim(raw?)).as_str() {
+        "macos" | "darwin" => Some("macos"),
+        "linux" => Some("linux"),
+        "windows" | "win32" => Some("windows"),
+        "auto" => Some("auto"),
+        _ => None,
+    }
+}
+
 /// vm/machine-spec.mjs:217 `normalizeVmConfig`.
 pub fn normalize_vm_config(raw: Js<'_>) -> Value {
     let src = raw.filter(|v| plain_object(Some(v)).is_some());
@@ -901,6 +917,8 @@ pub fn normalize_vm_config(raw: Js<'_>) -> Value {
         _ => "host",
     };
     let default_runtime = one_of(as_str(g("default_runtime")), &["docker", "kvm"], "docker");
+    let default_computer_os =
+        normalize_computer_os(as_str(g("default_computer_os"))).unwrap_or(DEFAULT_COMPUTER_OS);
     let mac_oui = if mac_oui_ok(g("mac_oui")) {
         js_lower(js_trim(&to_js_string(g("mac_oui"))))
     } else {
@@ -923,6 +941,7 @@ pub fn normalize_vm_config(raw: Js<'_>) -> Value {
         "default_platform": default_platform,
         "default_dataplane": default_dataplane,
         "default_runtime": default_runtime,
+        "default_computer_os": default_computer_os,
         "default_kernel": default_kernel,
         "default_region": default_region,
         "default_locale": default_locale,
@@ -1204,6 +1223,20 @@ pub fn normalize_craggemini_system_placement(v: Js<'_>) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vm_config_default_computer_os_normalizes_aliases_and_falls_back_to_macos() {
+        let pick = |raw: Value| normalize_vm_config(Some(&raw))["default_computer_os"].clone();
+        assert_eq!(normalize_vm_config(None)["default_computer_os"], "macos");
+        assert_eq!(pick(json!({})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": "darwin"})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": " Linux "})), "linux");
+        assert_eq!(pick(json!({"default_computer_os": "win32"})), "windows");
+        assert_eq!(pick(json!({"default_computer_os": "windows"})), "windows");
+        assert_eq!(pick(json!({"default_computer_os": "auto"})), "auto");
+        assert_eq!(pick(json!({"default_computer_os": "beos"})), "macos");
+        assert_eq!(pick(json!({"default_computer_os": 3})), "macos");
+    }
 
     #[test]
     fn account_cap_matches_gateway_defaults_and_legacy_switch_budget() {

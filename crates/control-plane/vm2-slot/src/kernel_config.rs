@@ -70,6 +70,7 @@ use crate::kind::{
 use crate::machine_profile::{
     build_telemetry_identity_from_profile, to_public_slot_machine_profile,
 };
+use crate::machine_spec::normalize_computer_os;
 use crate::naming::worker_run_dir;
 use crate::owner::FileOwner;
 use crate::runfiles::{
@@ -1232,11 +1233,17 @@ pub fn plan_kernel_config(
         get(target.get("workerStatus"), "capabilities"),
     ])
     .cloned();
-    let supports_mp = supports_slot_machine_profile_kernel(
-        manifest.as_ref(),
-        caps_arg.as_ref(),
-        opts.crag_version.as_ref().filter(|v| v.truthy()),
-    );
+    // A slot created with a computer system choice runs a kernel that reads the profile
+    // (`slot_machine_profile_v1`), even before `host_ready` reports its capabilities.
+    let chose_computer_os = ["target_computer_os", "computer_os"]
+        .iter()
+        .any(|k| normalize_computer_os(target.get(k).and_then(JsValue::as_str)).is_some());
+    let supports_mp = chose_computer_os
+        || supports_slot_machine_profile_kernel(
+            manifest.as_ref(),
+            caps_arg.as_ref(),
+            opts.crag_version.as_ref().filter(|v| v.truthy()),
+        );
     let emit_mp = active_mp.is_some() && supports_mp;
     let pick = |explicit: &Option<String>, key: &str| -> String {
         let explicit = explicit
@@ -1431,9 +1438,11 @@ pub fn plan_kernel_config(
                 accept_native_setup = Some(JsValue::Object(t));
             }
         }
+        // A baked KVM node keeps the guest's own identity, except for a slot whose profile
+        // the kernel reads (the computer system it was created as must reach telemetry).
         let telemetry_identity = if telemetry.is_some()
             && slot_telemetry_enabled(&target)
-            && (!ctx.host.baked_kernel || kind != RuntimeKind::Kvm)
+            && (!ctx.host.baked_kernel || kind != RuntimeKind::Kvm || emit_mp)
         {
             match (&active_mp, emit_mp) {
                 (Some(mp), true) => {
@@ -2091,5 +2100,110 @@ mod tests {
             "/opt/kin-live/cc-node".into(),
         ));
         assert_eq!(resolve(&custom_vm, &ctx), "/opt/kin-live/cli-node");
+    }
+
+    fn darwin_profile() -> JsObject {
+        crate::machine_profile::derive_slot_machine_profile(&crate::machine_profile::ProfileInput {
+            fallback_seed: "vm-07".into(),
+            os_family: "darwin".into(),
+            ..Default::default()
+        })
+    }
+
+    fn plan_for(vm: &JsValue, baked_kernel: bool) -> JsObject {
+        let env = SlotEnv::default();
+        let ctx = KernelCtx {
+            project_root: "/nonexistent-vm2-kernel-config",
+            env: &env,
+            routing_file: None,
+            model_policy_models: None,
+            process_arch: "x64",
+            dev_kvm: false,
+            vhost_vsock_usable: false,
+            crag_claude_version: "",
+            host: HostShape {
+                baked_kernel,
+                ..HostShape::default()
+            },
+            privilege: Privilege {
+                root: false,
+                gid: 0,
+            },
+        };
+        let opts = KernelOpts {
+            routing: Some(JsValue::Object(JsObject::new())),
+            ..KernelOpts::default()
+        };
+        plan_kernel_config(&ctx, vm, vm, &JsObject::new(), "tok", &opts).config
+    }
+
+    fn slot(extra: &[(&str, JsValue)]) -> JsValue {
+        let mut o = JsObject::new()
+            .with("id", "vm-07")
+            .with("dataplane", "wrap")
+            .with("machine_profile", darwin_profile())
+            .with(
+                "seed_policy",
+                JsObject::new().with("telemetry_disabled", false),
+            );
+        for (k, v) in extra {
+            o.set(*k, v.clone());
+        }
+        JsValue::Object(o)
+    }
+
+    /// A cli-node slot created as a macOS computer gets its profile in the first
+    /// kernel.json, before `host_ready` reports `slot_machine_profile_v1`.
+    #[test]
+    fn wrap_slot_with_a_computer_system_emits_profile_before_capabilities() {
+        let c = plan_for(&slot(&[("target_computer_os", "macos".into())]), false);
+        let mp = c.get("machine_profile").expect("machine_profile");
+        assert_eq!(mp.get("os_family"), Some(&JsValue::from("darwin")));
+        let id = c
+            .get("telemetry")
+            .and_then(|t| t.get("identity"))
+            .expect("telemetry.identity");
+        assert_eq!(id.get("platform"), Some(&JsValue::from("macos")));
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
+
+        // Legacy slot (no computer system, no capability): unchanged, no profile.
+        let legacy = plan_for(&slot(&[]), false);
+        assert!(legacy.get("machine_profile").is_none());
+        assert!(
+            legacy
+                .get("telemetry")
+                .and_then(|t| t.get("identity"))
+                .is_none()
+        );
+    }
+
+    /// A baked-kernel KVM CRAG slot with a profile its kernel reads still passes the
+    /// profile identity to telemetry; without one the guest's identity is untouched.
+    #[test]
+    fn baked_kvm_crag_slot_keeps_the_profile_identity() {
+        let crag = |extra: &[(&str, JsValue)]| {
+            let mut all: Vec<(&str, JsValue)> = vec![
+                ("dataplane", "crag".into()),
+                ("crag_kernel_version", "v2".into()),
+                ("runtime", JsObject::new().with("type", "kvm").into()),
+            ];
+            all.extend(extra.iter().cloned());
+            slot(&all)
+        };
+        let c = plan_for(&crag(&[("computer_os", "macos".into())]), true);
+        let id = c
+            .get("telemetry")
+            .and_then(|t| t.get("identity"))
+            .expect("telemetry.identity");
+        assert_eq!(id.get("platform_raw"), Some(&JsValue::from("darwin")));
+        assert!(c.get("machine_profile").is_some());
+
+        let legacy = plan_for(&crag(&[]), true);
+        assert!(
+            legacy
+                .get("telemetry")
+                .and_then(|t| t.get("identity"))
+                .is_none()
+        );
     }
 }

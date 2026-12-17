@@ -1559,6 +1559,16 @@ impl LocalSlots {
             fallback_uuid: vm2_slot::lifecycle::power::uuid_v4(),
             accel: accel.clone(),
             custom,
+            macos: (!kvm && computer.target_guest_os == "macos").then(|| {
+                let dir = Path::new(&computer.dir);
+                vm2_slot::spec::MacosFacts {
+                    system_rel: ["system/System", "persona/System"]
+                        .into_iter()
+                        .find(|rel| dir.join(rel).is_dir())
+                        .map(str::to_owned),
+                    library: dir.join("system").join("Library").is_dir(),
+                }
+            }),
         };
         // `dockerSlotUserArgs` (vm-runtime.mjs:1559): a custom-username Docker slot bind-mounts
         // `runtime-etc/{passwd,group}` as `/etc/passwd` / `/etc/group`, so they must exist as

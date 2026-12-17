@@ -720,3 +720,67 @@ unixTest('state disk boot retries a marked resize without truncating and blocks 
   assert.equal(fs.existsSync(`${img}.resize-pending`), false)
   assert.ok(fs.readFileSync(path.join(tmp, 'calls'), 'utf8').endsWith('fsck\nresize\nfsck\n'))
 })
+
+unixTest('macOS slot computer: persona tools reach the state disk 0755 and the CPU stays host-vendor', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-kvm-macos-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const envPath = { ...process.env, PATH: `/usr/sbin:/sbin:${process.env.PATH || '/usr/bin:/bin'}` }
+
+  // A Mac target with an Intel MacBook persona on an AMD host keeps the AMD CPUID.
+  const hwDir = path.join(tmp, 'hw')
+  fs.mkdirSync(hwDir)
+  fs.writeFileSync(
+    path.join(hwDir, 'hardware.json'),
+    JSON.stringify({ cpu_brand: '11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz', cpu_family: 6, cpu_model: 140, cpu_stepping: 1 }),
+  )
+  fs.writeFileSync(path.join(hwDir, 'macos_persona.json'), '{"macos_product_version":"14.5"}')
+  const planOut = execFileSync(
+    '/bin/bash',
+    ['-ceu', '. "$1"; load_hw_plan "$2/hardware.json"; printf "%s|%s" "$CPU_MODEL" "${not_applied:-}"', '--', LOAD_HW_PLAN, hwDir],
+    { encoding: 'utf8', env: { ...process.env, KIN_KVM_ACCEL: 'kvm', KIN_KVM_HOST_CPU_VENDOR: 'amd' } },
+  )
+  const [cpu, skipped] = planOut.split('|')
+  assert.match(cpu, /^max,kvm=off,-hypervisor,-svm/)
+  assert.doesNotMatch(cpu, /Intel|family=6/)
+  assert.match(skipped, /macos_cpu_model/)
+
+  // kin-kvm-entry syncs the persona into slot-state.ext4: JSON + plist in /etc-override,
+  // tools 0755 in /persona-bin, persona_volume.py in /persona-lib.
+  const fp = path.join(tmp, 'slot-kvm', 'fingerprint')
+  const bin = path.join(fp, 'persona', 'usr', 'local', 'bin')
+  fs.mkdirSync(bin, { recursive: true })
+  fs.mkdirSync(path.join(fp, 'persona', 'usr', 'local', 'lib'), { recursive: true })
+  fs.mkdirSync(path.join(fp, 'persona', 'System', 'Library', 'CoreServices'), { recursive: true })
+  fs.writeFileSync(path.join(fp, 'macos_persona.json'), '{"macos_product_version":"14.5"}')
+  fs.writeFileSync(path.join(fp, 'persona', 'System', 'Library', 'CoreServices', 'SystemVersion.plist'), '<plist/>')
+  fs.writeFileSync(path.join(bin, 'sw_vers'), '#!/usr/bin/env python3\n', { mode: 0o644 })
+  fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'lib', 'persona_volume.py'), 'layout = {}\n')
+  const plan = runEntryDryRun(tmp, {
+    KIN_KVM_MODE: 'custom-erofs',
+    KIN_KVM_STORE_MODE: 'auto',
+    KIN_KVM_VSOCK_CID: '1044',
+    KIN_KVM_DRY_RUN_VSOCK: '1',
+  })
+  const stat = (p) => execFileSync('debugfs', ['-R', `stat ${p}`, plan.state_disk], { encoding: 'utf8', env: envPath })
+  const cat = (p) => execFileSync('debugfs', ['-R', `cat ${p}`, plan.state_disk], { encoding: 'utf8', env: envPath })
+  assert.match(stat('/persona-bin/sw_vers'), /Type: regular\s+Mode:\s+0755/)
+  assert.equal(cat('/etc-override/macos_persona.json'), '{"macos_product_version":"14.5"}')
+  assert.equal(cat('/etc-override/SystemVersion.plist'), '<plist/>')
+  assert.equal(cat('/persona-lib/persona_volume.py'), 'layout = {}\n')
+
+  // A persona that is not a JSON object fails the boot closed.
+  fs.writeFileSync(path.join(fp, 'macos_persona.json'), '[]')
+  assert.throws(
+    () => runEntryDryRun(tmp, { KIN_KVM_MODE: 'custom-erofs', KIN_KVM_STORE_MODE: 'auto', KIN_KVM_VSOCK_CID: '1044', KIN_KVM_DRY_RUN_VSOCK: '1' }),
+    /macos_persona\.json is not a JSON object/,
+  )
+
+  // kin-guest-init puts the persona tools on crag's PATH only.
+  const initSrc = fs.readFileSync(GUEST_INIT, 'utf8')
+  assert.match(initSrc, /\napply_slot_identity_binds\napply_macos_persona\n/)
+  const crag = initSrc.slice(initSrc.indexOf('supervise_crag_once() {'))
+  assert.match(crag, /PATH="\$\{PERSONA_PATH:\+\$PERSONA_PATH:\}\$PATH"/)
+  const agent = initSrc.slice(initSrc.indexOf('start_slot_agent() {'), initSrc.indexOf('start_kernel_relay() {'))
+  assert.doesNotMatch(agent, /PERSONA_PATH/)
+  assert.doesNotMatch(initSrc, /^PATH=.*kin-persona/m)
+})

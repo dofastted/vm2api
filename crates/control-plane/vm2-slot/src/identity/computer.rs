@@ -357,7 +357,21 @@ pub struct Computer {
     pub cpuid_vendor: String,
     pub cpu_model_id: String,
     pub acpi: Option<JsValue>,
+    /// `identity.json` `target_guest_os` (`linux` / `windows` / `macos`), else `macos`
+    /// when the directory carries a `macos_persona.json`; empty = unknown (older binary).
+    pub target_guest_os: String,
+    /// `identity.json` `arch` (`x64` / `arm64`); empty = not written.
+    pub arch: String,
+    /// `identity.json` `home_dir` (e.g. `/Users/<user>` on a macOS computer).
+    pub home_dir: String,
+    /// `identity.json` `macos_persona`, else the directory's `macos_persona.json`.
+    pub macos_persona: Option<JsValue>,
     pub created: bool,
+}
+
+/// `<dir>/macos_persona.json` (a JSON object), the persona a macOS computer was stamped with.
+pub fn read_macos_persona(dir: &str) -> Option<JsObject> {
+    read_json_object(&jspath::join(&[dir, "macos_persona.json"]))
 }
 
 impl Computer {
@@ -376,6 +390,18 @@ impl Computer {
         o.set("cpuid_vendor", self.cpuid_vendor.as_str());
         o.set("cpu_model_id", self.cpu_model_id.as_str());
         o.set("acpi", opt(&self.acpi));
+        if !self.target_guest_os.is_empty() {
+            o.set("target_guest_os", self.target_guest_os.as_str());
+        }
+        if !self.arch.is_empty() {
+            o.set("arch", self.arch.as_str());
+        }
+        if !self.home_dir.is_empty() {
+            o.set("home_dir", self.home_dir.as_str());
+        }
+        if let Some(p) = &self.macos_persona {
+            o.set("macos_persona", p.clone());
+        }
         o.set("created", self.created);
         o
     }
@@ -406,6 +432,80 @@ fn apply_extras(c: &mut Computer, data: Option<&JsObject>) {
     c.cpuid_vendor = js_trim(&js_str(d.get("cpuid_vendor"))).to_string();
     c.cpu_model_id = js_trim(&js_str(d.get("cpu_model_id"))).to_string();
     c.acpi = obj("acpi");
+    let guest = js_trim(&js_str(d.get("target_guest_os"))).to_lowercase();
+    if matches!(guest.as_str(), "linux" | "windows" | "macos") {
+        c.target_guest_os = guest;
+    }
+    let arch = js_trim(&js_str(d.get("arch"))).to_string();
+    if matches!(arch.as_str(), "x64" | "arm64") {
+        c.arch = arch;
+    }
+    let home = js_trim(&js_str(d.get("home_dir"))).to_string();
+    if home.starts_with('/') && !home.contains("..") {
+        c.home_dir = home;
+    }
+    if let Some(p) = d
+        .get("macos_persona")
+        .filter(|v| matches!(v, JsValue::Object(_)))
+    {
+        c.macos_persona = Some(p.clone());
+    }
+}
+
+/// The macOS persona of a computer directory that carries no `identity.json`
+/// `macos_persona` (older `kin-computer` builds only write `macos_persona.json`).
+fn apply_persona_file(c: &mut Computer) {
+    if c.macos_persona.is_none() {
+        c.macos_persona = read_macos_persona(&c.dir).map(JsValue::Object);
+    }
+    if c.target_guest_os.is_empty() && c.macos_persona.is_some() {
+        c.target_guest_os = "macos".into();
+    }
+}
+
+/// The Apple computer facts a slot record keeps (`fingerprint.macos_persona`) so its
+/// `darwin` machine profile can be aligned with the computer: release, kernel, model,
+/// hardware, CPU architecture, and the computer's own hostname / user.
+pub fn macos_persona_summary(c: &Computer) -> Option<JsObject> {
+    let JsValue::Object(p) = c.macos_persona.as_ref()? else {
+        return None;
+    };
+    let mut out = JsObject::new();
+    for k in [
+        "macos_product_version",
+        "macos_build_version",
+        "darwin_kernel_release",
+        "model_identifier",
+        "marketing_name",
+        "cpu_brand",
+        "physical_cores",
+        "ram_gb",
+        "disk_model",
+        "serial_number_12",
+        "hardware_uuid",
+        "board_id",
+        "boot_rom_version",
+        "en0_mac",
+        "terminal",
+    ] {
+        match p.get(k) {
+            Some(v @ JsValue::String(s)) if !js_trim(s).is_empty() => out.set(k, v.clone()),
+            Some(v @ JsValue::Number(n)) if n.is_finite() => out.set(k, v.clone()),
+            _ => {}
+        }
+    }
+    let arch = match (c.arch.as_str(), p.get("arch").and_then(JsValue::as_str)) {
+        (a @ ("x64" | "arm64"), _) | ("", Some(a @ ("x64" | "arm64"))) => a,
+        _ => "",
+    };
+    if !arch.is_empty() {
+        out.set("arch", arch);
+    }
+    out.set("computer_hostname", c.hostname.as_str());
+    if is_valid_slot_username(&JsValue::from(c.username.as_str())) {
+        out.set("computer_username", c.username.as_str());
+    }
+    Some(out)
 }
 
 /// `linuxComputer(dir)` (KVM): `identity.json` + a non-empty `qemu-smbios.args`.
@@ -434,6 +534,7 @@ pub fn linux_computer(dir: &str) -> Option<Computer> {
         ..Computer::default()
     };
     apply_extras(&mut c, Some(&data));
+    apply_persona_file(&mut c);
     Some(c)
 }
 
@@ -489,6 +590,7 @@ pub fn container_computer(dir: &str) -> Option<Computer> {
         ..Computer::default()
     };
     apply_extras(&mut c, read_computer_identity_json(dir).as_ref());
+    apply_persona_file(&mut c);
     Some(c)
 }
 
@@ -519,8 +621,16 @@ pub fn ensure_container_computer_source_file(dir: &str, os: &str) -> std::io::Re
 }
 
 /// `normalizeFingerprintModes(dir)`: directories 0755, regular files 0644,
-/// symlinks untouched.
+/// symlinks untouched. Files under a `bin/` or `sbin/` directory of the macOS
+/// persona tree (`persona/usr/local/bin/sw_vers`, …) are the tools the slot
+/// runs: they stay executable (0755).
 pub fn normalize_fingerprint_modes(path: &str) {
+    normalize_modes_in(path, false, false);
+}
+
+/// `in_persona`: `path` is below a `persona/` directory; `in_exec_dir`: the
+/// parent of `path` is a persona `bin/` / `sbin/` directory.
+fn normalize_modes_in(path: &str, in_persona: bool, in_exec_dir: bool) {
     let Ok(st) = fs::symlink_metadata(path) else {
         return;
     };
@@ -531,18 +641,23 @@ pub fn normalize_fingerprint_modes(path: &str) {
         if st.permissions().mode() & 0o777 != 0o755 {
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o755));
         }
+        let base = jspath::basename(path);
+        let is_exec_dir = in_persona && (base == "bin" || base == "sbin");
         if let Ok(rd) = fs::read_dir(path) {
             for e in rd.flatten() {
-                normalize_fingerprint_modes(&jspath::join(&[
-                    path,
-                    &e.file_name().to_string_lossy(),
-                ]));
+                let name = e.file_name().to_string_lossy().into_owned();
+                normalize_modes_in(
+                    &jspath::join(&[path, &name]),
+                    in_persona || name == "persona",
+                    is_exec_dir,
+                );
             }
         }
         return;
     }
-    if st.is_file() && st.permissions().mode() & 0o777 != 0o644 {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+    let want = if in_exec_dir { 0o755 } else { 0o644 };
+    if st.is_file() && st.permissions().mode() & 0o777 != want {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(want));
     }
 }
 
@@ -819,6 +934,8 @@ pub struct ComputerDirOpts {
     pub os_family: Option<String>,
     pub tz: String,
     pub locale: String,
+    /// `--theme` of the slot preset (empty = the binary's default).
+    pub theme: String,
     /// `None` = detect (KVM) / `any` (Docker).
     pub cpu_vendor: Option<String>,
     pub username: String,
@@ -900,84 +1017,33 @@ pub fn ensure_computer_dir(
             }
         }
     }
-    let bin = ce.tool.bin();
     if !ce.tool.exists() {
         return Err(ComputerError::new(
             Some("computer_service_missing"),
             SERVICE_MISSING_MESSAGE,
         ));
     }
-    if Path::new(&dir).exists() {
-        rm_rf(&dir);
-    }
-    fs::create_dir_all(&dir).map_err(|e| ComputerError::new(None, e.to_string()))?;
-    let mut argv: Vec<String> = vec![
-        bin,
-        "create".into(),
-        "--runtime".into(),
-        runtime.clone(),
-        format!("--vm-id={seed}"),
-        "--out".into(),
-        dir.clone(),
-    ];
-    if os != "linux" {
-        argv.push("--os".into());
-        argv.push(os.clone());
-    }
-    let vendor = match &o.cpu_vendor {
-        Some(v) if !v.is_empty() => js_trim(v).to_lowercase(),
-        _ if kvm => detect_host_cpu_vendor(ce.env, ce.cpuinfo_path).to_string(),
-        _ => "any".into(),
+    let flags = ce.tool.create_flags();
+    // A KVM macOS computer needs a binary that builds one (`--arch` marks it). Older
+    // binaries refuse `--runtime kvm --os macos`: the runner then gets a host-vendor PC
+    // (CPUID stays host compatible) and the slot keeps its macOS target on the record.
+    let kvm_macos_known_unsupported =
+        kvm && os == "macos" && flags.as_ref().is_some_and(|f| !f.contains("--arch"));
+    let first_os = if kvm_macos_known_unsupported {
+        "linux".to_string()
+    } else {
+        os.clone()
     };
-    if ["amd", "intel", "any"].contains(&vendor.as_str()) {
-        argv.push("--cpu-vendor".into());
-        argv.push(vendor);
-    }
-    let family = match &o.os_family {
-        Some(f) => js_trim(f).to_lowercase(),
-        None if os == "linux" => "debian".into(),
-        None => String::new(),
-    };
-    if family == "debian" || family == "any" {
-        argv.push("--os-family".into());
-        argv.push(family);
-    }
-    let tz = valid_timezone(&o.tz);
-    if !tz.is_empty() {
-        argv.push("--tz".into());
-        argv.push(tz);
-    }
-    let locale = js_trim(&o.locale).to_string();
-    if !locale.is_empty() {
-        argv.push("--locale".into());
-        argv.push(locale);
-    }
-    if o.telemetry {
-        argv.push("--telemetry".into());
-        argv.push("on".into());
-    }
-    let user = js_trim(&o.username).to_string();
-    if is_valid_slot_username(&JsValue::from(user.as_str())) {
-        argv.push("--username".into());
-        argv.push(user);
-    }
-    if let Some(taken) = &o.taken_usernames {
-        let list: Vec<String> = taken
-            .iter()
-            .map(|u| js_trim(u).to_lowercase())
-            .filter(|u| !u.is_empty())
-            .collect();
-        if !list.is_empty() {
-            argv.push("--exclude-usernames".into());
-            argv.push(list.join(","));
+    let timeout = if kvm { 120_000 } else { 180_000 };
+    let mut argv = run_computer_create(o, &seed, &dir, &runtime, &first_os, flags.as_ref(), ce)?;
+    let mut ran = ce.tool.run(&argv, timeout);
+    if let Err(detail) = &ran {
+        if kvm && first_os == "macos" && detail.contains(KVM_MACOS_UNSUPPORTED) {
+            argv = run_computer_create(o, &seed, &dir, &runtime, "linux", flags.as_ref(), ce)?;
+            ran = ce.tool.run(&argv, timeout);
         }
     }
-    let flags = ce.tool.create_flags();
-    let (argv, dropped) = filter_computer_create_argv(&argv, flags.as_ref());
-    if !dropped.is_empty() {
-        tracing_warn(&seed, &dropped);
-    }
-    if let Err(detail) = ce.tool.run(&argv, if kvm { 120_000 } else { 180_000 }) {
+    if let Err(detail) = ran {
         rm_rf(&dir);
         let head: String = {
             let units: Vec<u16> = detail.encode_utf16().take(240).collect();
@@ -1011,6 +1077,99 @@ pub fn ensure_computer_dir(
     Ok((c, argv))
 }
 
+/// What a `kin-computer` build without KVM macOS support prints for `--runtime kvm --os macos`.
+const KVM_MACOS_UNSUPPORTED: &str = "kvm computers are linux or windows";
+
+/// Empty the output directory and build the `kin-computer create` argv for `os`
+/// (flags the binary does not list are dropped, as Node's `filterComputerCreateArgv`).
+#[allow(clippy::too_many_arguments)]
+fn run_computer_create(
+    o: &ComputerDirOpts,
+    seed: &str,
+    dir: &str,
+    runtime: &str,
+    os: &str,
+    flags: Option<&BTreeSet<String>>,
+    ce: &ComputerEnv<'_>,
+) -> Result<Vec<String>, ComputerError> {
+    let kvm = runtime == "kvm";
+    if Path::new(dir).exists() {
+        rm_rf(dir);
+    }
+    fs::create_dir_all(dir).map_err(|e| ComputerError::new(None, e.to_string()))?;
+    let mut argv: Vec<String> = vec![
+        ce.tool.bin(),
+        "create".into(),
+        "--runtime".into(),
+        runtime.to_string(),
+        format!("--vm-id={seed}"),
+        "--out".into(),
+        dir.to_string(),
+    ];
+    if os != "linux" {
+        argv.push("--os".into());
+        argv.push(os.to_string());
+    }
+    let vendor = match &o.cpu_vendor {
+        Some(v) if !v.is_empty() => js_trim(v).to_lowercase(),
+        _ if kvm => detect_host_cpu_vendor(ce.env, ce.cpuinfo_path).to_string(),
+        _ => "any".into(),
+    };
+    if ["amd", "intel", "any"].contains(&vendor.as_str()) {
+        argv.push("--cpu-vendor".into());
+        argv.push(vendor);
+    }
+    let family = match &o.os_family {
+        Some(f) if os == "linux" => js_trim(f).to_lowercase(),
+        _ if os == "linux" => "debian".into(),
+        _ => String::new(),
+    };
+    if family == "debian" || family == "any" {
+        argv.push("--os-family".into());
+        argv.push(family);
+    }
+    let tz = valid_timezone(&o.tz);
+    if !tz.is_empty() {
+        argv.push("--tz".into());
+        argv.push(tz);
+    }
+    let locale = js_trim(&o.locale).to_string();
+    if !locale.is_empty() {
+        argv.push("--locale".into());
+        argv.push(locale);
+    }
+    let theme = js_trim(&o.theme).to_string();
+    if !theme.is_empty() {
+        argv.push("--theme".into());
+        argv.push(theme);
+    }
+    if o.telemetry {
+        argv.push("--telemetry".into());
+        argv.push("on".into());
+    }
+    let user = js_trim(&o.username).to_string();
+    if is_valid_slot_username(&JsValue::from(user.as_str())) {
+        argv.push("--username".into());
+        argv.push(user);
+    }
+    if let Some(taken) = &o.taken_usernames {
+        let list: Vec<String> = taken
+            .iter()
+            .map(|u| js_trim(u).to_lowercase())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if !list.is_empty() {
+            argv.push("--exclude-usernames".into());
+            argv.push(list.join(","));
+        }
+    }
+    let (argv, dropped) = filter_computer_create_argv(&argv, flags);
+    if !dropped.is_empty() {
+        tracing_warn(seed, &dropped);
+    }
+    Ok(argv)
+}
+
 fn tracing_warn(vm: &str, dropped: &[String]) {
     // Node: console.warn(JSON.stringify({ event: 'kin_computer_flags_unsupported', vm, dropped })).
     let mut o = JsObject::new();
@@ -1031,6 +1190,21 @@ pub struct SlotComputerOpts<'a> {
     pub cpu_vendor: Option<String>,
     pub username: Option<&'a JsValue>,
     pub taken: Option<&'a TakenKeys>,
+    /// Explicit computer system (`macos` / `linux` / `windows`); wins over the record.
+    pub os: Option<String>,
+}
+
+/// The concrete computer system a slot is built as: `opts.os` → `vm.target_computer_os`
+/// → a concrete (non-`auto`) `vm.computer_os` → `linux`. `machine_profile.os_family` is
+/// never read: slots created before the computer choice existed (including 3-OS
+/// profiles) keep the Linux computer they were built with on reset or repair.
+pub fn slot_computer_os(vm: &JsValue, explicit: Option<&str>) -> &'static str {
+    let concrete =
+        |v: Option<&str>| crate::machine_spec::normalize_computer_os(v).filter(|os| *os != "auto");
+    concrete(explicit)
+        .or_else(|| concrete(vm.get("target_computer_os").and_then(JsValue::as_str)))
+        .or_else(|| concrete(vm.get("computer_os").and_then(JsValue::as_str)))
+        .unwrap_or("linux")
 }
 
 /// `ensureSlotComputer(projectRoot, vm, opts)`.
@@ -1065,17 +1239,26 @@ pub fn ensure_slot_computer(
         .filter(|v| v.truthy())
         .and_then(|p| p.get("telemetry_disabled"))
         == Some(&JsValue::Bool(false));
+    let os = slot_computer_os(vm, opts.os.as_deref());
+    let theme = vm
+        .get("seed_policy")
+        .and_then(|p| p.get("theme"))
+        .and_then(JsValue::as_str)
+        .map(|t| js_trim(t).to_string())
+        .unwrap_or_default();
     ensure_computer_dir(
         &ComputerDirOpts {
             seed_id: id.clone(),
             out_dir: fingerprint_dir(project_root, &id),
             runtime: if kvm { "kvm" } else { "docker" }.into(),
-            os: "linux".into(),
-            os_family: Some("debian".into()),
+            os: os.into(),
+            // Only a Linux computer is pinned to a Debian-family PC profile.
+            os_family: (os == "linux").then(|| "debian".into()),
             // `validTimezone(tz)` = `String(tz || '')`.
             tz: js_str(tz),
             // `String(… ?? '').trim()`.
             locale: js_trim(&super::profile::string_nullish(locale)).to_string(),
+            theme,
             cpu_vendor: opts.cpu_vendor.clone(),
             // `String(username ?? '').trim()` then the slot-user check.
             username: super::profile::string_nullish(username),
@@ -1137,6 +1320,9 @@ pub fn assign_computer_fingerprint(
                 out.set("guest_gid", 1000.0);
             }
         }
+    }
+    if let Some(summary) = macos_persona_summary(&computer) {
+        out.set("macos_persona", summary);
     }
     Ok((out, computer, argv))
 }
@@ -1278,5 +1464,389 @@ impl RememberPatch {
         self.apply(&mut fp, disk_has_profile);
         disk.set("fingerprint", fp);
         disk.set("updated_at", now_iso);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine_spec::SystemRandom;
+
+    const OLD_FLAGS: &[&str] = &[
+        "--runtime",
+        "--vm-id",
+        "--out",
+        "--os",
+        "--tz",
+        "--locale",
+        "--theme",
+        "--telemetry",
+        "--cpu-vendor",
+        "--os-family",
+        "--username",
+        "--exclude-usernames",
+    ];
+
+    /// A `kin-computer` stand-in: records every argv and writes a minimal computer.
+    struct FakeTool {
+        flags: Option<BTreeSet<String>>,
+        /// `--runtime kvm --os macos` exits like a binary without KVM macOS support.
+        refuse_kvm_macos: bool,
+        runs: Mutex<Vec<Vec<String>>>,
+    }
+
+    impl FakeTool {
+        fn new(extra: &[&str], refuse_kvm_macos: bool) -> Self {
+            let flags = OLD_FLAGS
+                .iter()
+                .chain(extra)
+                .map(|f| f.to_string())
+                .collect();
+            Self {
+                flags: Some(flags),
+                refuse_kvm_macos,
+                runs: Mutex::new(Vec::new()),
+            }
+        }
+        fn runs(&self) -> Vec<Vec<String>> {
+            self.runs.lock().unwrap().clone()
+        }
+    }
+
+    fn arg<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+        let i = argv.iter().position(|a| a == flag)?;
+        argv.get(i + 1).map(String::as_str)
+    }
+
+    fn write(path: &str, body: &str, mode: u32) {
+        fs::create_dir_all(jspath::dirname(path)).unwrap();
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    impl ComputerTool for FakeTool {
+        fn bin(&self) -> String {
+            "/opt/kin/bin/kin-computer".into()
+        }
+        fn exists(&self) -> bool {
+            true
+        }
+        fn create_flags(&self) -> Option<BTreeSet<String>> {
+            self.flags.clone()
+        }
+        fn run(&self, argv: &[String], _timeout_ms: u64) -> Result<(), String> {
+            self.runs.lock().unwrap().push(argv.to_vec());
+            let out = arg(argv, "--out").unwrap().to_string();
+            let os = arg(argv, "--os").unwrap_or("linux");
+            let p = |rel: &[&str]| {
+                let mut parts = vec![out.as_str()];
+                parts.extend_from_slice(rel);
+                jspath::join(&parts)
+            };
+            if arg(argv, "--runtime") == Some("kvm") {
+                if os == "macos" && self.refuse_kvm_macos {
+                    return Err(format!(
+                        "usage: computer create\nerror: {KVM_MACOS_UNSUPPORTED}"
+                    ));
+                }
+                write(
+                    &p(&["identity.json"]),
+                    r#"{"hostname":"pc-a1","machine_id":"0123456789abcdef0123456789abcdef","uuid":"12345678-1234-4234-8234-123456789abc"}"#,
+                    0o600,
+                );
+                write(
+                    &p(&["qemu-smbios.args"]),
+                    "-uuid\n12345678-1234-4234-8234-123456789abc\n",
+                    0o644,
+                );
+                return Ok(());
+            }
+            write(&p(&["system", "etc", "hostname"]), "mbp-a1\n", 0o644);
+            write(
+                &p(&["system", "etc", "machine-id"]),
+                "0123456789abcdef0123456789abcdef\n",
+                0o644,
+            );
+            write(
+                &p(&["system", "hardware", "mac"]),
+                "aa:bb:cc:dd:ee:01\n",
+                0o644,
+            );
+            fs::create_dir_all(p(&["system", "dmi", "id"])).unwrap();
+            if os == "macos" {
+                write(
+                    &p(&["macos_persona.json"]),
+                    r#"{"macos_product_version":"14.5","darwin_kernel_release":"23.5.0","model_identifier":"MacBookPro16,1","hostname":"MacBookPro16,1.local"}"#,
+                    0o664,
+                );
+                write(
+                    &p(&["persona", "usr", "local", "bin", "sw_vers"]),
+                    "#!/usr/bin/env python3\n",
+                    0o775,
+                );
+                write(&p(&["persona", "etc", "macos_persona.json"]), "{}", 0o664);
+            }
+            Ok(())
+        }
+    }
+
+    fn scratch(tag: &str) -> String {
+        std::env::temp_dir()
+            .join(format!(
+                "vm2-computer-{tag}-{}-{}",
+                std::process::id(),
+                crate::util::random_hex(4).unwrap()
+            ))
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn create(root: &str, vm: JsObject, tool: &FakeTool) -> Computer {
+        let env = SlotEnv::empty().with("KIN_KVM_HOST_CPU_VENDOR", "amd");
+        let ce = ComputerEnv {
+            tool,
+            random: &SystemRandom,
+            env: &env,
+            cpuinfo_path: "/nonexistent/cpuinfo",
+        };
+        let (c, argv) = ensure_slot_computer(
+            root,
+            &JsValue::Object(vm),
+            &SlotComputerOpts::default(),
+            &ce,
+        )
+        .unwrap();
+        assert!(!argv.is_empty());
+        c
+    }
+
+    fn kvm_vm(extra: &[(&str, &str)]) -> JsObject {
+        let mut vm = JsObject::new()
+            .with("id", "vm-07")
+            .with("runtime", JsObject::new().with("type", "kvm"));
+        for (k, v) in extra {
+            vm.set(*k, *v);
+        }
+        vm
+    }
+
+    fn mode(path: &str) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn slot_computer_os_prefers_explicit_then_target_then_concrete_choice() {
+        let vm = |pairs: &[(&str, &str)]| {
+            let mut o = JsObject::new().with(
+                "machine_profile",
+                JsObject::new().with("os_family", "darwin"),
+            );
+            for (k, v) in pairs {
+                o.set(*k, *v);
+            }
+            JsValue::Object(o)
+        };
+        // Slots from before the choice (even with a darwin profile) keep their Linux computer.
+        assert_eq!(slot_computer_os(&vm(&[]), None), "linux");
+        assert_eq!(
+            slot_computer_os(&vm(&[("computer_os", "auto")]), None),
+            "linux"
+        );
+        assert_eq!(
+            slot_computer_os(&vm(&[("computer_os", "darwin")]), None),
+            "macos"
+        );
+        assert_eq!(
+            slot_computer_os(
+                &vm(&[("computer_os", "auto"), ("target_computer_os", "win32")]),
+                None
+            ),
+            "windows"
+        );
+        assert_eq!(
+            slot_computer_os(&vm(&[("target_computer_os", "macos")]), Some("linux")),
+            "linux"
+        );
+        assert_eq!(
+            slot_computer_os(&vm(&[("target_computer_os", "bogus")]), None),
+            "linux"
+        );
+    }
+
+    #[test]
+    fn legacy_slot_still_builds_a_debian_linux_computer() {
+        let root = scratch("legacy");
+        let tool = FakeTool::new(&[], false);
+        let c = create(&root, JsObject::new().with("id", "vm-07"), &tool);
+        let runs = tool.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(arg(&runs[0], "--os"), None);
+        assert_eq!(arg(&runs[0], "--os-family"), Some("debian"));
+        assert_eq!(c.target_guest_os, "");
+        assert!(c.macos_persona.is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn docker_macos_computer_keeps_persona_tools_executable() {
+        let root = scratch("docker-macos");
+        let tool = FakeTool::new(&[], false);
+        let vm = JsObject::new()
+            .with("id", "vm-07")
+            .with("computer_os", "auto")
+            .with("target_computer_os", "macos")
+            .with("seed_policy", JsObject::new().with("theme", "light"));
+        let c = create(&root, vm, &tool);
+        let runs = tool.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(arg(&runs[0], "--os"), Some("macos"));
+        assert_eq!(arg(&runs[0], "--os-family"), None);
+        assert_eq!(arg(&runs[0], "--theme"), Some("light"));
+        assert_eq!(c.target_guest_os, "macos");
+        assert_eq!(
+            c.macos_persona
+                .as_ref()
+                .and_then(|p| p.get("macos_product_version")),
+            Some(&JsValue::from("14.5"))
+        );
+        let dir = fingerprint_dir(&root, "vm-07");
+        assert_eq!(
+            mode(&jspath::join(&[&dir, "persona/usr/local/bin/sw_vers"])),
+            0o755
+        );
+        assert_eq!(mode(&jspath::join(&[&dir, "persona/usr/local/bin"])), 0o755);
+        assert_eq!(
+            mode(&jspath::join(&[&dir, "persona/etc/macos_persona.json"])),
+            0o644
+        );
+        assert_eq!(mode(&jspath::join(&[&dir, "macos_persona.json"])), 0o644);
+        assert_eq!(mode(&jspath::join(&[&dir, "system/etc/hostname"])), 0o644);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn kvm_macos_uses_a_host_vendor_pc_when_the_binary_cannot_build_one() {
+        // `create --help` without `--arch`: the macOS attempt is skipped up front.
+        let root = scratch("kvm-old");
+        let tool = FakeTool::new(&[], true);
+        let c = create(&root, kvm_vm(&[("target_computer_os", "macos")]), &tool);
+        let runs = tool.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(arg(&runs[0], "--os"), None);
+        assert_eq!(arg(&runs[0], "--cpu-vendor"), Some("amd"));
+        assert!(c.kvm);
+        let _ = fs::remove_dir_all(&root);
+
+        // Flags unknown: the binary's refusal triggers one Linux retry, not a failure.
+        let root = scratch("kvm-refuse");
+        let tool = FakeTool {
+            flags: None,
+            ..FakeTool::new(&[], true)
+        };
+        create(&root, kvm_vm(&[("computer_os", "macos")]), &tool);
+        let runs = tool.runs();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(arg(&runs[0], "--os"), Some("macos"));
+        assert_eq!(arg(&runs[1], "--os"), None);
+        let _ = fs::remove_dir_all(&root);
+
+        // A binary that lists `--arch` builds the KVM macOS computer.
+        let root = scratch("kvm-new");
+        let tool = FakeTool::new(&["--arch"], false);
+        create(&root, kvm_vm(&[("target_computer_os", "macos")]), &tool);
+        let runs = tool.runs();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(arg(&runs[0], "--os"), Some("macos"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn ensure_profile(vm: &mut JsObject) -> JsObject {
+        super::super::profile::ensure_vm_slot_machine_profile(
+            vm,
+            &JsValue::Object(JsObject::new()),
+            &JsValue::Object(JsObject::new()),
+            "pepper",
+            &SlotEnv::empty(),
+        )
+        .profile
+        .unwrap()
+    }
+
+    /// The computer system pins the machine profile (create, account binding and
+    /// reset), the Apple computer's facts land in the darwin profile, and slots from
+    /// before the choice keep the profile they drew.
+    #[test]
+    fn machine_profile_follows_the_computer_system() {
+        let root = scratch("profile");
+        let tool = FakeTool::new(&[], false);
+        let env = SlotEnv::empty();
+        let ce = ComputerEnv {
+            tool: &tool,
+            random: &SystemRandom,
+            env: &env,
+            cpuinfo_path: "/nonexistent/cpuinfo",
+        };
+        let vm = JsObject::new()
+            .with("id", "vm-07")
+            .with("computer_os", "macos")
+            .with("target_computer_os", "macos")
+            .with("machine_profile_opt_in", true);
+        let (pack, _, _) = assign_computer_fingerprint(
+            &root,
+            &JsValue::Object(vm.clone()),
+            &TakenKeys::default(),
+            "2026-12-18T00:00:00.000Z",
+            None,
+            &ce,
+        )
+        .unwrap();
+        let mut vm = vm.with(
+            "fingerprint",
+            crate::lifecycle::remove::apply_generated_fingerprint(&JsObject::new(), &pack),
+        );
+        let p = ensure_profile(&mut vm);
+        let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
+        assert_eq!(s(&p, "os_family").as_deref(), Some("darwin"));
+        assert_eq!(s(&p, "kernel_release").as_deref(), Some("23.5.0"));
+        assert_eq!(s(&p, "os_version").as_deref(), Some("Darwin 23.5.0"));
+        assert_eq!(s(&p, "os_pretty").as_deref(), Some("macOS Sonoma 14.5"));
+        assert_eq!(s(&p, "hostname").as_deref(), Some("mbp-a1"));
+        assert_eq!(s(&p, "shell").as_deref(), Some("zsh"));
+        let user = s(&p, "username").unwrap();
+        assert_eq!(s(&p, "machine_home"), Some(format!("/Users/{user}")));
+        assert_eq!(
+            p.get("hardware").and_then(|h| h.get("model_id")),
+            Some(&JsValue::from("MacBookPro16,1"))
+        );
+
+        // An existing profile of another family is redrawn for the chosen system.
+        let mut linux_profile = p.clone();
+        linux_profile.set("os_family", "linux");
+        let mut vm2 = vm.clone();
+        vm2.set("machine_profile", linux_profile);
+        assert_eq!(
+            s(&ensure_profile(&mut vm2), "os_family").as_deref(),
+            Some("darwin")
+        );
+
+        // Reset rotation keeps the chosen system.
+        let rotated = super::super::rotated_machine_profile(
+            &vm,
+            "gen-1-abc",
+            &JsValue::from("UTC"),
+            None,
+            "pepper",
+            &SlotEnv::empty(),
+        );
+        assert_eq!(s(&rotated, "os_family").as_deref(), Some("darwin"));
+
+        // A slot from before the choice keeps the family it drew.
+        let mut legacy = JsObject::new()
+            .with("id", "vm-07")
+            .with("machine_profile_opt_in", true);
+        let first = s(&ensure_profile(&mut legacy), "os_family");
+        let mut again = legacy.clone();
+        assert_eq!(s(&ensure_profile(&mut again), "os_family"), first);
+        let _ = fs::remove_dir_all(&root);
     }
 }

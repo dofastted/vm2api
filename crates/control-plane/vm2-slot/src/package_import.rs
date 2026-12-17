@@ -2150,30 +2150,8 @@ fn restore_computer_files(fp_dir: &Path, files: &JsValue) -> Result<usize, PkgEr
         }
         written += 1;
     }
-    normalize_fingerprint_modes(fp_dir);
+    crate::identity::computer::normalize_fingerprint_modes(&fp_dir.to_string_lossy());
     Ok(written)
-}
-
-/// `normalizeFingerprintModes(dir)`.
-fn normalize_fingerprint_modes(p: &Path) {
-    let Ok(st) = fs::symlink_metadata(p) else {
-        return;
-    };
-    if st.file_type().is_symlink() {
-        return;
-    }
-    if st.is_dir() {
-        if st.permissions().mode() & 0o777 != 0o755 {
-            let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
-        }
-        if let Ok(rd) = fs::read_dir(p) {
-            for e in rd.flatten() {
-                normalize_fingerprint_modes(&e.path());
-            }
-        }
-    } else if st.is_file() && st.permissions().mode() & 0o777 != 0o644 {
-        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o644));
-    }
 }
 
 /// `replaceSlotComputerFiles(fpDir, files)`: stage, keep `runtime-etc`, swap; the
