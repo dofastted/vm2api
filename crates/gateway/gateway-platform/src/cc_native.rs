@@ -6613,6 +6613,8 @@ enum ActiveAnthropicBlock {
 /// Stateful upstream Anthropic SSE event decoder producing canonical [`FlatStreamEvent`]s.
 #[derive(Debug, Default)]
 pub struct ClaudeUpstreamEventDecoder {
+    cc_identity: Option<std::sync::Arc<gateway_proto::cc_identity::CcIdentity>>,
+    cc_echo: Option<gateway_proto::cc_identity::CcMessageEcho>,
     origin_account_id: Option<CompactString>,
     last_service_tier: Option<CompactString>,
     last_usage_iterations: Option<Vec<Value>>,
@@ -6630,6 +6632,17 @@ pub struct ClaudeUpstreamEventDecoder {
 pub type CcUpstreamEventDecoder = ClaudeUpstreamEventDecoder;
 
 impl ClaudeUpstreamEventDecoder {
+    pub fn set_cc_identity(
+        &mut self,
+        identity: std::sync::Arc<gateway_proto::cc_identity::CcIdentity>,
+    ) {
+        self.cc_identity = Some(identity);
+    }
+
+    pub fn take_cc_echo(&mut self) -> Option<gateway_proto::cc_identity::CcMessageEcho> {
+        self.cc_echo.take()
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -6844,6 +6857,9 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
                             "message_start missing `message` object".to_owned(),
                         )
                     })?;
+                if let Some(identity) = &self.cc_identity {
+                    self.cc_echo = identity.project(msg);
+                }
                 let message_id = msg
                     .get("id")
                     .and_then(Value::as_str)
@@ -7158,6 +7174,9 @@ impl UpstreamEventDecoder for ClaudeUpstreamEventDecoder {
         val: &Value,
         out: &mut Vec<FlatStreamEvent>,
     ) -> Result<(), DecodeError> {
+        if let (Some(identity), Some(msg)) = (&self.cc_identity, val.as_object()) {
+            self.cc_echo = identity.project(msg);
+        }
         let id = val
             .get("id")
             .and_then(Value::as_str)

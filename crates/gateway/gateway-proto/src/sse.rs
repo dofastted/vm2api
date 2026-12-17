@@ -403,6 +403,7 @@ struct StagedPreCommitFrame {
 
 /// Single-pass streaming SSE state machine with bounded channel backpressure.
 pub struct SseStreamProcessor {
+    cc_identity: Option<std::sync::Arc<crate::cc_identity::CcIdentity>>,
     mode: SseMode,
     plan: SseTransformPlan,
     config: SseProcessorConfig,
@@ -454,6 +455,7 @@ impl SseStreamProcessor {
             config,
             tx,
             decoder: Utf8SseFrameDecoder::new(max_buf),
+            cc_identity: None,
             outcome: StreamOutcome::default(),
             handoff,
             tracker: AnthropicStreamTracker::default(),
@@ -480,6 +482,14 @@ impl SseStreamProcessor {
             captured_response_total_bytes: 0,
             captured_response_truncated: false,
         }
+    }
+
+    pub fn with_cc_identity(
+        mut self,
+        identity: Option<std::sync::Arc<crate::cc_identity::CcIdentity>>,
+    ) -> Self {
+        self.cc_identity = identity;
+        self
     }
 
     async fn send_downstream(&mut self, chunk: Bytes) -> Result<(), ProtoError> {
@@ -1164,6 +1174,10 @@ impl SseStreamProcessor {
             modified |= m;
             suppress_frame = sup;
             extra_prefix_frames = extras;
+        }
+
+        if let Some(identity) = &self.cc_identity {
+            modified |= identity.restore_event(&event_type, &mut event);
         }
 
         // 4. Update stream tracker & keepalive state.

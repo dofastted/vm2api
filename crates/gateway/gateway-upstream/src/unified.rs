@@ -94,6 +94,7 @@ use gateway_platform::google_interactions::{
     classify_google_interactions_error, is_google_ai_plan_model, resolve_google_ai_plan_model,
 };
 use gateway_platform::{AnyUpstreamDecoder, DecodeError, PlatformBuilder};
+use gateway_proto::cc_identity::{CcEchoHeaders, CcIdentity};
 use gateway_proto::health_probe::{
     HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, decide_health_probe_intercept,
     render_health_probe_http_response, render_health_probe_ws_frames,
@@ -3322,6 +3323,7 @@ fn selection_notes(acquired: &scheduler_proto::AcquireResponse, probe: bool) -> 
 
 #[derive(Clone, Debug, Default)]
 struct AttemptDiagnostics {
+    cc_echo_headers: CcEchoHeaders,
     selection_reason: String,
     selection_notes_json: Option<String>,
     hop_request_id: Option<String>,
@@ -3528,6 +3530,13 @@ impl AttemptDiagnostics {
                 self.observe_provider(&body);
             }
             if let Some(headers) = body.get("headers") {
+                if name == Some("response_headers")
+                    && let Some(map) = headers.as_object()
+                {
+                    for key in map.keys() {
+                        self.cc_echo_headers.observe(key);
+                    }
+                }
                 if let Some(id) = headers
                     .get("request-id")
                     .and_then(Value::as_str)
@@ -7919,6 +7928,8 @@ impl FailoverRunner {
         // live `UnifiedInflightGuard` (`routing` phase) + zero-slot-hold `PreDispatchGate`!
         let inbound_body_json_arc = get_raw_body_json();
         let inbound_body_json: &Value = inbound_body_json_arc.as_deref().unwrap_or(&Value::Null);
+        let caller_identity = (ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages)
+            .then(|| Arc::new(CcIdentity::capture(inbound_body_json, &ctx.headers)));
         let inbound_parent_session_id =
             extract_inbound_parent_session_id(&ctx.headers, inbound_body_json);
         let is_anthropic_count_tokens =
@@ -10349,6 +10360,17 @@ impl FailoverRunner {
                             hop_started_ms,
                         )
                     });
+                let cc_identity = caller_identity.as_ref().filter(|_| {
+                    matches!(
+                        target_channel,
+                        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                    )
+                });
+                if let (Some(identity), AnyUpstreamDecoder::Anthropic(dec)) =
+                    (cc_identity, &mut decoder)
+                {
+                    dec.set_cc_identity(Arc::clone(identity));
+                }
                 let upstream_model = attempt_meta.upstream_model;
                 let attempt_outbound_session_id = attempt_meta.outbound_session_id;
                 diagnostics.observe_headers(&up_headers);
@@ -10510,8 +10532,19 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(resp));
                         }
                     };
+                    let mut cc_error = None;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
+                        if let Some(identity) = cc_identity {
+                            let root = body.as_object().and_then(|obj| identity.project(obj));
+                            let nested = body
+                                .get("error")
+                                .and_then(Value::as_object)
+                                .and_then(|obj| identity.project(obj));
+                            if root.is_some() || nested.is_some() {
+                                cc_error = Some((root, nested));
+                            }
+                        }
                     }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
                     let _ = apply_upstream_response_telemetry(
@@ -11035,7 +11068,11 @@ impl FailoverRunner {
                     let mut canonical = CanonicalStreamError {
                         code: class.reason.clone(),
                         message: gap_classified_message.unwrap_or_else(|| {
-                            extract_readable_upstream_error(&err_text, up_status)
+                            extract_readable_upstream_error(
+                                &err_text,
+                                up_status,
+                                cc_identity.is_some(),
+                            )
                         }),
                         status: up_status.as_u16(),
                         retryable: class.retryable && !is_ctx_overflow,
@@ -11216,7 +11253,7 @@ impl FailoverRunner {
                     );
                     attempt_log.overload =
                         codex_receipt.and_then(|receipt| receipt.http_error(&err_bytes));
-                    let resp = match resolve_unified_pre_commit_failure(
+                    let mut resp = match resolve_unified_pre_commit_failure(
                         &pending,
                         is_home_node,
                         pinned_node_key.is_some(),
@@ -11277,6 +11314,26 @@ impl FailoverRunner {
                         &resp,
                         failure_snapshot(),
                     );
+                    // Even when the refusal guard replaces the wording, these
+                    // projections contain only caller values, never upstream text.
+                    if let Some(identity) = cc_identity {
+                        identity.restore_headers(
+                            &up_headers,
+                            diagnostics.cc_echo_headers,
+                            &mut resp.headers,
+                        );
+                        if let Some((root, nested)) = cc_error
+                            && let Ok(mut json) = serde_json::from_slice::<Value>(&resp.body)
+                        {
+                            if let Some(echo) = root {
+                                echo.apply(&mut json);
+                            }
+                            if let (Some(echo), Some(error)) = (nested, json.get_mut("error")) {
+                                echo.apply(error);
+                            }
+                            resp.body = Bytes::from(json.to_string());
+                        }
+                    }
                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                 }
 
@@ -11597,7 +11654,8 @@ impl FailoverRunner {
                                     .as_deref()
                                     .map(str::to_owned)
                                     .or(req_service_tier);
-                                if attempt_persona_mask.is_some()
+                                if cc_identity.is_some()
+                                    || attempt_persona_mask.is_some()
                                     || attempt_persona_hide
                                         .as_ref()
                                         .is_some_and(PersonaHideConfig::is_active)
@@ -11605,8 +11663,10 @@ impl FailoverRunner {
                                     if let Ok(mut msg_val) =
                                         serde_json::from_slice::<Value>(&native.body_bytes)
                                     {
-                                        let mut modified = false;
-                                        if let Some(ref mask_cfg) = attempt_persona_mask {
+                                        let mut modified = cc_identity.is_some_and(|identity| {
+                                            identity.restore_message(&mut msg_val)
+                                        });
+                                        if let Some(mask_cfg) = &attempt_persona_mask {
                                             modified |= mask_persona_response_message_in_place(
                                                 &mut msg_val,
                                                 mask_cfg,
@@ -11634,8 +11694,15 @@ impl FailoverRunner {
                                     }
                                 }
                                 let total_ms = started_at.elapsed().as_millis() as i64;
-                                let rendered =
+                                let mut rendered =
                                     RenderedClientResponse::json(StatusCode::OK, native.body_bytes);
+                                if let Some(identity) = cc_identity {
+                                    identity.restore_headers(
+                                        &up_headers,
+                                        diagnostics.cc_echo_headers,
+                                        &mut rendered.headers,
+                                    );
+                                }
                                 let response_capture = log_cfg.is_debug().then(|| {
                                     DebugResponseCapture::from_bytes(
                                         rendered.status.as_u16(),
@@ -11978,6 +12045,21 @@ impl FailoverRunner {
                                     e.to_string(),
                                 ))
                             })?;
+                            if let Some(identity) = cc_identity {
+                                identity.restore_headers(
+                                    &up_headers,
+                                    diagnostics.cc_echo_headers,
+                                    &mut rendered.headers,
+                                );
+                                if let AnyUpstreamDecoder::Anthropic(dec) = &mut decoder
+                                    && let Some(echo) = dec.take_cc_echo()
+                                    && let Ok(mut msg) =
+                                        serde_json::from_slice::<Value>(&rendered.body)
+                                {
+                                    echo.apply(&mut msg);
+                                    rendered.body = Bytes::from(msg.to_string());
+                                }
+                            }
                             let effective_outbound_session_id = decoder
                                 .gemini_provider_result_meta()
                                 .and_then(|m| m.conversation_id.as_deref())
@@ -12429,7 +12511,8 @@ impl FailoverRunner {
                             transform_plan,
                             sse_cfg,
                             body_tx,
-                        );
+                        )
+                        .with_cc_identity(cc_identity.cloned());
                         let mut processor_opt = Some(processor);
                         let mut telemetry = RawAttemptTelemetry::default();
 
@@ -12882,6 +12965,13 @@ impl FailoverRunner {
                         let reasoning_effort_clone = attempt_reasoning_effort.clone();
                         let attempt_count_val = attempt_idx as i32;
                         let attempt_no_val = total_hops as i32;
+                        if let Some(identity) = cc_identity {
+                            identity.restore_headers(
+                                &up_headers,
+                                diagnostics.cc_echo_headers,
+                                &mut resp_headers,
+                            );
+                        }
                         let mut stream_diagnostics = diagnostics;
                         let attempt_started_ms_val = hop_started_ms;
                         let queue_wait_ms_val = attempt_queue_wait_ms;
@@ -13578,19 +13668,29 @@ impl FailoverRunner {
                     let stream_custom_tool_names = shared_flat.effective_custom_tool_names();
                     let stream_namespaced_tools = shared_flat.effective_namespaced_tools();
                     let upstream_service_tier = decoder.upstream_service_tier();
-                    let mut encoder = build_client_stream_encoder(
-                        &ctx.endpoint_kind,
-                        ClientWireOptions {
-                            user_agent: ctx
-                                .headers
-                                .get("user-agent")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or(""),
-                            service_tier: upstream_service_tier.as_deref(),
-                            custom_tool_names: &stream_custom_tool_names,
-                            namespaced_tools: &stream_namespaced_tools,
-                        },
-                    );
+                    let opts = ClientWireOptions {
+                        user_agent: ctx
+                            .headers
+                            .get("user-agent")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or(""),
+                        service_tier: upstream_service_tier.as_deref(),
+                        custom_tool_names: &stream_custom_tool_names,
+                        namespaced_tools: &stream_namespaced_tools,
+                    };
+                    let mut encoder: Box<dyn ClientStreamEncoder> =
+                        if let AnyUpstreamDecoder::Anthropic(dec) = &mut decoder
+                            && let Some(echo) = dec.take_cc_echo()
+                        {
+                            let mut enc =
+                                gateway_proto::wire::anthropic::AnthropicStreamEncoder::new()
+                                    .with_user_agent(opts.user_agent)
+                                    .with_cc_echo(echo);
+                            enc.set_service_tier(upstream_service_tier);
+                            Box::new(enc)
+                        } else {
+                            build_client_stream_encoder(&ctx.endpoint_kind, opts)
+                        };
                     let resp_content_type = encoder.content_type();
                     let mut resp_headers = HeaderMap::new();
                     if let Ok(hv) = HeaderValue::from_str(resp_content_type) {
@@ -13657,6 +13757,13 @@ impl FailoverRunner {
                     let reasoning_effort_clone = attempt_reasoning_effort.clone();
                     let attempt_count_val = attempt_idx as i32;
                     let attempt_no_val = total_hops as i32;
+                    if let Some(identity) = cc_identity {
+                        identity.restore_headers(
+                            &up_headers,
+                            diagnostics.cc_echo_headers,
+                            &mut resp_headers,
+                        );
+                    }
                     let mut stream_diagnostics = diagnostics;
                     let attempt_started_ms_val = hop_started_ms;
                     let queue_wait_ms_val = attempt_queue_wait_ms;
@@ -17203,7 +17310,7 @@ fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
     }
 }
 
-fn extract_readable_upstream_error(raw: &str, status: StatusCode) -> String {
+fn extract_readable_upstream_error(raw: &str, status: StatusCode, managed_cc: bool) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(raw) {
         if let Some(msg) = val
             .get("error")
@@ -17215,6 +17322,11 @@ fn extract_readable_upstream_error(raw: &str, status: StatusCode) -> String {
         }
         if let Some(msg) = val.get("message").and_then(Value::as_str) {
             return msg.to_owned();
+        }
+        // Don't stringify an internal identity-bearing object into the public
+        // error message. Only the separately projected fields may cross over.
+        if managed_cc && val.is_object() {
+            return format!("Upstream returned HTTP {}", status.as_u16());
         }
     }
     let trimmed = raw.trim();

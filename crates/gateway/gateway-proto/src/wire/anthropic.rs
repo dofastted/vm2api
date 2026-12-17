@@ -4058,6 +4058,7 @@ fn is_anthropic_citation(value: &Value) -> bool {
 
 #[derive(Debug, Default)]
 pub struct AnthropicStreamEncoder {
+    cc_echo: Option<crate::cc_identity::CcMessageEcho>,
     use_noop_delta_keepalive: bool,
     message_id: String,
     model: String,
@@ -4144,6 +4145,11 @@ fn build_anthropic_usage_object(
 }
 
 impl AnthropicStreamEncoder {
+    pub fn with_cc_echo(mut self, echo: crate::cc_identity::CcMessageEcho) -> Self {
+        self.cc_echo = Some(echo);
+        self
+    }
+
     pub fn with_user_agent(mut self, user_agent: &str) -> Self {
         self.use_noop_delta_keepalive =
             crate::keepalive::should_use_claude_code_noop_delta_keepalive(user_agent);
@@ -4193,7 +4199,7 @@ impl AnthropicStreamEncoder {
         let usage_obj =
             build_anthropic_usage_object(&self.usage, self.service_tier.as_deref(), true, true);
 
-        let payload = json!({
+        let mut payload = json!({
             "type": "message_start",
             "message": {
                 "id": id,
@@ -4206,6 +4212,9 @@ impl AnthropicStreamEncoder {
                 "usage": Value::Object(usage_obj),
             }
         });
+        if let Some(echo) = self.cc_echo.take() {
+            echo.apply(&mut payload["message"]);
+        }
         write_named_sse(out, "message_start", &payload);
     }
 
