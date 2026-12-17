@@ -543,6 +543,108 @@ mod tests {
         assert!((vm1.quota_util_7d_pct - 45.0).abs() < 0.01);
     }
 
+    /// The official `/usage` probe admission bridge end to end: a persisted probe row whose
+    /// official window reads rejected/100% (the wrap-kernel path never flows passive headers)
+    /// must drive the engine's existing quota gate through a `DataPlane` telemetry batch, and
+    /// a later recovery probe must reopen the node.
+    #[test]
+    fn official_probe_admission_gates_and_recovers() {
+        use vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission;
+
+        let engine = sample_engine_with_claude_vm();
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        let future_reset_ms = engine.now_ms() + 3_600_000;
+        let future_reset_iso = {
+            let mut buf = String::new();
+            let secs = future_reset_ms / 1000;
+            // RFC 3339 via the shared helper for readability of the failure diff.
+            let _ = secs;
+            let iso = vm2_sched_helpers::dataplane::window::iso(future_reset_ms as f64);
+            iso.clone_into(&mut buf);
+            buf
+        };
+
+        // 1. Blocked: probe says rejected/100% with a future reset, header sample is older.
+        let unified = serde_json::json!({
+            "official": { "5h": { "utilization": 1.0, "reset": future_reset_iso, "status": "rejected" } },
+            "headers": { "5h": { "utilization": 0.30, "reset": future_reset_iso, "status": "allowed" } },
+            "quota_observed_at": {
+                "official": { "5h": future_reset_iso },
+                "headers": { "5h": "2020-01-01T00:00:00.000Z" },
+            },
+        });
+        let facts =
+            official_quota_admission(Some(&unified), engine.now_ms()).expect("probe must block");
+        let source = TelemetrySource::DataPlane;
+        engine.update_telemetry_from(
+            source,
+            TelemetryBatchRequest {
+                source,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    quota_util_5h_pct: facts.util_5h_pct,
+                    quota_util_7d_pct: facts.util_7d_pct,
+                    quota_reset_5h_at_ms: facts.reset_5h_at_ms.map(Some),
+                    quota_reset_7d_at_ms: facts.reset_7d_at_ms.map(Some),
+                    ..Default::default()
+                }],
+            },
+        );
+
+        let live = engine.live_snapshot();
+        let vm1 = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "claude_vm:vm1")
+            .unwrap();
+        assert!(
+            (vm1.quota_util_5h_pct - 100.0).abs() < 0.01,
+            "probe 100% installed"
+        );
+        assert!(vm1.restricted, "quota gate must restrict the node");
+        assert!(
+            vm1.restrict_reasons
+                .contains(&scheduler_proto::RestrictReason::QuotaGateReached),
+            "gate reason must be QuotaGateReached, got {:?}",
+            vm1.restrict_reasons
+        );
+
+        // 2. Recovery: a later probe reads the window healthy again at 30%.
+        let recovered = serde_json::json!({
+            "official": { "5h": { "utilization": 0.30, "reset": future_reset_iso, "status": "allowed" } },
+            "headers": { "5h": { "utilization": 0.30, "reset": future_reset_iso, "status": "allowed" } },
+            "quota_observed_at": {
+                "official": { "5h": future_reset_iso },
+                "headers": { "5h": "2020-01-01T00:00:00.000Z" },
+            },
+        });
+        let facts = official_quota_admission(Some(&recovered), engine.now_ms())
+            .expect("recovery probe must push the fresh reading");
+        engine.update_telemetry_from(
+            source,
+            TelemetryBatchRequest {
+                source,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    quota_util_5h_pct: facts.util_5h_pct,
+                    quota_util_7d_pct: facts.util_7d_pct,
+                    ..Default::default()
+                }],
+            },
+        );
+        let live = engine.live_snapshot();
+        let vm1 = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == "claude_vm:vm1")
+            .unwrap();
+        assert!(
+            (vm1.quota_util_5h_pct - 30.0).abs() < 0.01,
+            "recovery installed"
+        );
+        assert!(!vm1.restricted, "gate must reopen");
+    }
+
     #[test]
     fn passive_auth_dead_401_locks_node_against_control_plane_overwrite() {
         let engine = sample_engine_with_claude_vm();

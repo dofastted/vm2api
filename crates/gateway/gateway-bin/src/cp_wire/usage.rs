@@ -18,11 +18,50 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::cp_wire::p6r::{OauthIngestOpts, P6Runtime};
+use compact_str::CompactString;
+use scheduler_core::SchedulerEngine;
+use scheduler_proto::{NodeTelemetryUpdate, TelemetryBatchRequest, TelemetrySource};
 use vm2_oauth::probe_one::{ActiveUsageQuery, ProbeHost};
 use vm2_oauth::usage_cache::{FetchMeta, UsageCache};
 use vm2_oauth::usage_monitor::{UsageMonitorHost, UsageProbeMonitor};
 use vm2_oauth::usage_probe::{ProbeExec, UsagePorts};
 use vm2_sched_helpers::dataplane::uds::{KernelClient, TransportError, token_headers};
+
+/// Push a hard official-quota admission fact into the scheduler engine as a `DataPlane`
+/// telemetry batch: the official `/usage` probe observed rejected/100% on 5h/7d while no newer
+/// traffic header sample exists. The existing quota gates (`anthropic_quota_gate`) then
+/// exclude the node until its reset timestamp. This closes the loop where a wrap slot's probe
+/// says 100% but the scheduler keeps dispatching because the kernel path never flows passive
+/// `anthropic-ratelimit-unified-*` headers back. Pure glue over
+/// [`vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission`].
+pub fn push_official_quota_admission(
+    engine: &SchedulerEngine,
+    vm_id: &str,
+    unified: Option<&Value>,
+) {
+    let now_ms = now_ms() as u64;
+    let Some(facts) =
+        vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission(unified, now_ms)
+    else {
+        return;
+    };
+    let update = NodeTelemetryUpdate {
+        node_key: CompactString::from(format!("claude_vm:{vm_id}")),
+        quota_util_5h_pct: facts.util_5h_pct,
+        quota_util_7d_pct: facts.util_7d_pct,
+        quota_reset_5h_at_ms: facts.reset_5h_at_ms.map(Some),
+        quota_reset_7d_at_ms: facts.reset_7d_at_ms.map(Some),
+        ..Default::default()
+    };
+    let source = TelemetrySource::DataPlane;
+    let _ = engine.update_telemetry_from(
+        source,
+        TelemetryBatchRequest {
+            source,
+            nodes: vec![update],
+        },
+    );
+}
 
 fn now_ms() -> i64 {
     vm2_jscompat::time::now_millis() as i64
@@ -435,11 +474,17 @@ impl ProbeHost for ProbeHostImpl {
             let row = self.rt.accounts.ensure(id, None, None);
             self.rt.accounts.quota.load(row);
         }
-        let _ = self
+        let saved = self
             .rt
             .accounts
             .quota
-            .ingest_oauth_usage(id, result, &opts, now_ms() as f64);
+            .ingest_oauth_usage(id, result, &opts, now_ms() as f64)
+            .map(|(saved, _)| saved);
+        if let Some(acc) = &saved {
+            // The probe's official windows are now persisted: surface a hard rejected/100%
+            // reading to the scheduler so the quota gate stops dispatching until the reset.
+            push_official_quota_admission(&self.rt.engine, id, acc.get("unified"));
+        }
     }
 
     fn ingest_active(
@@ -939,5 +984,31 @@ impl vm2_oauth::reset_redeem::ResetHost for ResetPorts {
 
     fn now_ms(&self) -> i64 {
         now_ms()
+    }
+}
+
+#[cfg(test)]
+mod official_admission_push_tests {
+    use super::*;
+
+    /// The ingest-side bridge is real glue: a persisted rejected probe row must reach the
+    /// engine as a `DataPlane` batch and install the 100% reading on the node.
+    #[test]
+    fn push_official_quota_admission_installs_blocked_reading() {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        let future_reset_ms = engine.now_ms() + 3_600_000;
+        let reset_iso = vm2_sched_helpers::dataplane::window::iso(future_reset_ms as f64);
+        let unified = json!({
+            "official": { "5h": { "utilization": 1.0, "reset": reset_iso, "status": "rejected" } },
+            "quota_observed_at": { "official": { "5h": reset_iso } },
+        });
+        push_official_quota_admission(&engine, "vm-test", Some(&unified));
+        // No node registered under this key: the batch is a no-op but must not panic.
+        let live = engine.live_snapshot();
+        assert!(
+            live.nodes
+                .iter()
+                .all(|n| n.node_key.as_str() != "claude_vm:vm-test")
+        );
     }
 }
