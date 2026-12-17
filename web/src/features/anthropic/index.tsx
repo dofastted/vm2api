@@ -26,6 +26,7 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
@@ -47,6 +48,8 @@ import {
   asBodyPolicy,
   draftFromStored,
   endpointBodyPolicyRequest,
+  endpointDeleteRequest,
+  removeEndpointRow,
   endpointModelRequest,
   endpointSaveRequest,
   patchCachedApiEndpoint,
@@ -86,6 +89,7 @@ export function AnthropicConsolePage() {
     [allEndpoints, protocol]
   )
   const defaultUrl = API_DEFAULTS[protocol].baseUrl
+  const [deleteId, setDeleteId] = useState<string | null>(null)
   const [openProxy, setOpenProxy] = useState<string | null>(null)
   const [selectedModel, setModel] = useState('')
   const models = useMemo(
@@ -374,6 +378,48 @@ export function AnthropicConsolePage() {
     },
   })
 
+  const deleteTarget = endpoints.find((item) => item.id === deleteId)
+  const busy =
+    testing !== null ||
+    save.isPending ||
+    saveBodyPolicy.isPending ||
+    fetchModels.isPending
+
+  function discardRow(id: string) {
+    setEndpoints((current) => removeEndpointRow(current, id, freshEndpoint))
+    setResults((current) => {
+      const next = { ...current }
+      delete next[id]
+      return next
+    })
+  }
+
+  const remove = useMutation({
+    mutationFn: async (item: EndpointDraft) => {
+      const request = endpointDeleteRequest(item)
+      if (!request) throw new Error('未找到已保存的渠道')
+      const result = await api<{ deleted?: string }>(request.path, {
+        method: request.method,
+      })
+      if (result?.deleted !== request.storedId)
+        throw new Error('未收到渠道删除确认，请刷新后核对')
+      return request.storedId
+    },
+    onSuccess: async (storedId, item) => {
+      discardRow(item.id)
+      setDeleteId(null)
+      const queryKey = apiEndpointsQueryOptions().queryKey
+      qc.setQueryData<ApiEndpointsPayload>(queryKey, (prev) =>
+        prev
+          ? { ...prev, items: prev.items?.filter((ep) => ep.id !== storedId) }
+          : prev
+      )
+      toast.success('已删除 API 渠道')
+      await qc.invalidateQueries({ queryKey })
+    },
+    onError: (error: Error) => toast.error(error.message),
+  })
+
   return (
     <PageHeader
       title={VIEW_TITLES.api}
@@ -568,21 +614,17 @@ export function AnthropicConsolePage() {
                       <Button
                         type='button'
                         variant='ghost'
-                        disabled={endpoints.length === 1}
+                        disabled={
+                          busy ||
+                          remove.isPending ||
+                          (!item.storedId && endpoints.length === 1)
+                        }
                         onClick={() => {
-                          setEndpoints((current) =>
-                            current.filter(
-                              (endpoint) => endpoint.id !== item.id
-                            )
-                          )
-                          setResults((current) => {
-                            const next = { ...current }
-                            delete next[item.id]
-                            return next
-                          })
+                          if (item.storedId) setDeleteId(item.id)
+                          else discardRow(item.id)
                         }}
                       >
-                        删除
+                        {item.storedId ? '删除' : '移除'}
                       </Button>
                     </div>
                   </div>
@@ -768,6 +810,31 @@ export function AnthropicConsolePage() {
           </Button>
         </div>
       </div>
+      <ConfirmDialog
+        open={!!deleteTarget}
+        onOpenChange={(open) => {
+          if (!open && !remove.isPending) setDeleteId(null)
+        }}
+        title='删除 API 渠道？'
+        desc={
+          <div className='space-y-2'>
+            <p className='break-all'>{deleteTarget?.stored?.baseUrl}</p>
+            <p className='font-mono text-xs break-all'>
+              {deleteTarget?.storedId}
+            </p>
+            <p>确认后立即删除此渠道及其上游密钥和模型配置，无法撤销。</p>
+          </div>
+        }
+        destructive
+        isLoading={remove.isPending}
+        disabled={busy || !deleteTarget?.storedId}
+        cancelBtnText='取消'
+        confirmText={remove.isPending ? '删除中…' : '确认删除'}
+        handleConfirm={() => {
+          if (deleteTarget?.storedId && !busy && !remove.isPending)
+            remove.mutate(deleteTarget)
+        }}
+      />
     </PageHeader>
   )
 }
