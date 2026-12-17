@@ -95,7 +95,7 @@ export const VmUnit = memo(function VmUnit({
   const open = useOpenOnKey(vm)
   const state = bladeState(vm)
   const isOps = theme === 'ops'
-  const windows = vmWindows(vm)
+  const windows = vmWindows(vm, now)
   const ledger = vmCostLedger(vm, accounts)
   const total = ledger[ledger.length - 1]
   const geminiStatus = vm.gemini

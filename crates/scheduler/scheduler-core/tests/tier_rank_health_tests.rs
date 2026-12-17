@@ -4985,7 +4985,8 @@ async fn gemini_live_snapshot_does_not_false_flag_quota_exhausted_at_95pct_and_i
 async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserves_legacy_default() {
     // 1. Build a ClaudeVm pool with daily_session_gate enabled (limit=5) so we verify
     //    5h quota, daily_sessions_used, kernel_busy, auth_dead, and proxy_ready end-to-end.
-    let vm1 = node_cfg("claude_vm:vm1", "vm1", 1, 10, 2, 4);
+    let mut vm1 = node_cfg("claude_vm:vm1", "vm1", 1, 10, 2, 4);
+    vm1.account_session_key = Some("claude_vm:vm1".into());
     let m1 = member("claude_vm:vm1", "vm1", MemberRole::Active, 1);
     let pool = PoolConfig {
         id: CompactString::const_new("p_sw"),
@@ -5040,6 +5041,7 @@ async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserve
         .find(|n| n.node_key == "claude_vm:vm1")
         .unwrap();
     assert!((n_legacy.quota_util_5h_pct - 42.0).abs() < 0.01);
+    assert!(eng.node_quota_samples("claude_vm:vm1", "claude_vm:vm1")[0].is_none());
     assert!(n_legacy.kernel_busy);
 
     // 3. Enable dataplane ownership for `ClaudeVm`.
@@ -5091,6 +5093,10 @@ async fn single_writer_telemetry_split_blocks_control_plane_clobber_and_preserve
         .find(|n| n.node_key == "claude_vm:vm1")
         .unwrap();
     // DataPlane-owned dynamic fields MUST NOT be clobbered.
+    let [five, seven] = eng.node_quota_samples("claude_vm:vm1", "claude_vm:vm1");
+    assert_eq!(five.unwrap().used_pct, 88.0);
+    assert!(seven.is_none());
+    assert!(eng.node_quota_samples("claude_vm:vm1", "rebound")[0].is_none());
     assert!(
         n_after
             .unavailable_reasons

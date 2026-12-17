@@ -463,6 +463,77 @@ impl FileSlotData {
     }
 }
 
+fn apply_codex_samples(
+    vm: &mut Value,
+    samples: [Option<scheduler_core::node_state::QuotaSample>; 2],
+    now: f64,
+) {
+    use vm2_sched_helpers::dataplane::window;
+    if samples.iter().all(Option::is_none) {
+        return;
+    }
+    let usage = &vm["codex"]["usage"];
+    let updated = window::parse_timestamp_ms(usage.get("updated_at"))
+        .or_else(|| window::parse_timestamp_ms(usage["snapshot"].get("updated_at")))
+        .unwrap_or_default();
+    let rows = usage["windows"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    // Admission buckets lose custom durations. Keep their original named windows.
+    if rows
+        .iter()
+        .any(|w| !matches!(w["id"].as_str(), Some("5h" | "7d")))
+    {
+        return;
+    }
+    let mut snapshot = json!({"primary_used_percent":null});
+    let mut changed = false;
+    for ((key, role, minutes), sample) in [("5h", "secondary", 300), ("7d", "primary", 10080)]
+        .into_iter()
+        .zip(samples)
+    {
+        let row = rows.iter().find(|w| w["id"] == key).unwrap_or(&Value::Null);
+        let mut pct = row.get("used_percent").cloned().unwrap_or_else(|| {
+            json!(
+                usage["quota"][format!("utilization_{key}")]
+                    .as_f64()
+                    .map(|v| v * 100.0)
+            )
+        });
+        let mut reset = row
+            .get("reset_at")
+            .unwrap_or(&usage["quota"][format!("reset_{key}")])
+            .clone();
+        if let Some(s) = sample.filter(|s| {
+            s.sampled_ms as f64 > updated
+                && s.sampled_ms as f64 + window::history_window_ms(key) > now
+                && s.reset_ms.is_none_or(|ms| ms as f64 > now)
+        }) {
+            pct = json!(s.used_pct);
+            if let Some(ms) = s.reset_ms {
+                reset = json!(window::iso(ms as f64));
+            } else if window::parse_reset_ms(Some(&reset)) <= now {
+                reset = Value::Null;
+            }
+            changed = true;
+        }
+        snapshot[format!("{role}_window_minutes")] = json!(minutes);
+        snapshot[format!("{role}_used_percent")] = pct;
+        snapshot[format!("{role}_reset_at")] = reset;
+    }
+    if changed && vm["codex"].is_object() {
+        let view = vm2_schedcfg::codex::build_codex_usage_view(Some(&snapshot), now);
+        let usage = &mut vm["codex"]["usage"];
+        if !usage.is_object() {
+            *usage = json!({});
+        }
+        for key in ["quota", "limits", "windows"] {
+            usage[key] = view[key].clone();
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
     /// Scan slot records and merge live Codex slot runtime (PR #4294) into Codex slots.
@@ -483,11 +554,16 @@ impl vm2_panel::handlers::slots::SlotDataSource for FileSlotData {
                         .and_then(|rec| serde_json::to_value(rec).ok()),
                     None => None,
                 };
-                out.push(vm2_schedcfg::codex::merge_codex_runtime_into_vm(
-                    &val,
-                    rt.as_ref(),
-                    now,
-                ));
+                let mut vm =
+                    vm2_schedcfg::codex::merge_codex_runtime_into_vm(&val, rt.as_ref(), now);
+                if let Some(live) = &self.live {
+                    let account = vm2_schedcfg::codex::resolve_codex_account_session_key(&vm);
+                    let samples = live
+                        .engine
+                        .node_quota_samples(&format!("codex_vm:{id}"), &account);
+                    apply_codex_samples(&mut vm, samples, now);
+                }
+                out.push(vm);
             } else {
                 out.push(val);
             }
@@ -1162,12 +1238,11 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
             project_root: i.project_root.clone(),
             routing: i.live_routing.clone(),
             store: Some(i.store.clone()),
-            live: None,
+            live: Some(live_inputs.clone()),
             billing: None,
             tags: Some(i.host.tags.clone()),
             detail: None,
         }),
-        live_inputs: live_inputs.clone(),
         host_memory: Some(i.host_memory.clone()),
     });
     let _ = live_inputs.facts.set(Arc::downgrade(&facts));
@@ -1295,5 +1370,70 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         router,
         backup,
         shop,
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+    use scheduler_core::node_state::QuotaSample;
+    use vm2_panel::handlers::slots::{
+        ListInputs,
+        billing::account_windows_for_billing,
+        detail::{DetailFacts, build_vm_detail},
+        summary::summarize_vm,
+    };
+
+    #[test]
+    fn codex_list_detail_and_billing_use_the_same_runtime_windows() {
+        let now = 1_800_000_000_000.0;
+        let mut raw = json!({"id":"vm-02", "platform":"openai", "codex":{
+            "has_access":true, "usage":{"updated_at":now - 500.0, "windows":[
+                {"id":"5h","used_percent":87}, {"id":"7d","used_percent":31,"reset_at":"2027-01-17T00:00:00Z"}
+            ]}
+        }});
+        let sample = QuotaSample {
+            used_pct: 1.0,
+            reset_ms: Some(now as u64 + 3600000),
+            sampled_ms: now as u64,
+        };
+        apply_codex_samples(
+            &mut raw,
+            [
+                Some(sample),
+                Some(QuotaSample {
+                    sampled_ms: now as u64 - 1000,
+                    ..sample
+                }),
+            ],
+            now,
+        );
+        let listed = summarize_vm(&raw, now);
+        let accounts = [
+            json!({"account_id":"vm-02", "vm_id":"vm-02", "unified":{"headers":{"5h":{"utilization":0.75, "reset":"2027-01-18T00:00:00Z"}}}}),
+        ];
+        let windows = account_windows_for_billing(&accounts, std::slice::from_ref(&listed), now);
+        let inputs = ListInputs {
+            account_snapshot: Some(json!({"accounts":accounts})),
+            ..Default::default()
+        };
+        let detail = build_vm_detail(
+            "vm-02",
+            Some(&raw),
+            &[],
+            &inputs,
+            &DetailFacts::default(),
+            "admin",
+            None,
+            true,
+            now,
+        )
+        .unwrap();
+        for vm in [&listed, &detail["data"]["vm"], &detail["data"]["account"]] {
+            assert_eq!(vm["utilization_5h"], 0.01);
+            assert_eq!(vm["utilization_7d"], 0.31);
+            assert_eq!(vm["reset_5h"], windows[0]["reset_5h"]);
+            assert_eq!(vm["reset_7d"], windows[0]["reset_7d"]);
+        }
     }
 }

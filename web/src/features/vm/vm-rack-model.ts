@@ -1,7 +1,8 @@
 import type { PoolAvailabilityState } from '@/types/panel-pools'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { usedPctOf } from '@/lib/format'
+import { expiresAtToMs } from '@/lib/fable-status'
+import { pct } from '@/lib/format'
 import { windowProbed } from '@/lib/pool-quota'
 import { isCodexVm } from '@/lib/vm-kind'
 import {
@@ -101,62 +102,48 @@ function hasCustomCodexWindows(vm: Vm): boolean {
 }
 
 /** 5H → 7D → Fable；Codex 若含非 5h/7d 实际周期（如 24h）则按实际窗口展示；Gemini API Key 无订阅窗口。 */
-export function vmWindows(vm: Vm): WindowReadout[] {
-  if (vm.gemini) {
-    if (vm.gemini.auth_method === 'api_key') return []
-    const probed = (w: '5h' | '7d') =>
-      vm.has_token && windowProbed(vm, w) ? usedPctOf(vm, w) : null
-    return [
-      {
-        key: '5h',
-        label: '5H',
-        pct: probed('5h'),
-        note: null,
-        reset: vm.reset_5h,
-      },
-      {
-        key: '7d',
-        label: '7D',
-        pct: probed('7d'),
-        note: null,
-        reset: vm.reset_7d,
-      },
-    ]
+export function vmWindows(vm: Vm, now = 0): WindowReadout[] {
+  if (vm.gemini?.auth_method === 'api_key') return []
+  const codex = isCodexVm(vm) ? vm.codex_usage : undefined
+  const read = (w: WindowReadout): WindowReadout => {
+    const reset = expiresAtToMs(w.reset)
+    if (w.pct != null && reset > 0 && reset <= now) {
+      return { ...w, pct: null, reset: null, note: '待刷新' }
+    }
+    return w
   }
   if (hasCustomCodexWindows(vm)) {
-    return (vm.codex_usage?.windows || []).map((w) => {
+    return (codex?.windows || []).map((w) => {
       const id = String(w.id || w.label || 'window')
-      const pct = vm.has_token ? clampCodexPercent(w.used_percent) : null
-      return {
+      return read({
         key: id,
         label: String(w.label || id).toUpperCase(),
-        pct,
+        pct: vm.has_token ? clampCodexPercent(w.used_percent) : null,
         note: null,
         reset:
           w.reset_at ??
           (id === '5h' ? vm.reset_5h : id === '7d' ? vm.reset_7d : null),
         windowMinutes: w.window_minutes ?? null,
-      }
+      })
     })
   }
-  const probed = (w: '5h' | '7d') =>
-    vm.has_token && windowProbed(vm, w) ? usedPctOf(vm, w) : null
-  const windows: WindowReadout[] = [
-    {
-      key: '5h',
-      label: '5H',
-      pct: probed('5h'),
+  const windows = (['5h', '7d'] as const).map((key) => {
+    const row = codex?.windows?.find((w) => w.id === key)
+    const ratio =
+      codex?.quota?.[`utilization_${key}`] ?? vm[`utilization_${key}`]
+    const percent =
+      clampCodexPercent(row?.used_percent) ??
+      (ratio != null && Number.isFinite(ratio) ? pct(ratio) : null)
+    return read({
+      key,
+      label: key.toUpperCase(),
+      pct: vm.has_token ? percent : null,
       note: null,
-      reset: vm.reset_5h,
-    },
-    {
-      key: '7d',
-      label: '7D',
-      pct: probed('7d'),
-      note: null,
-      reset: vm.reset_7d,
-    },
-  ]
+      reset:
+        row?.reset_at ?? codex?.quota?.[`reset_${key}`] ?? vm[`reset_${key}`],
+    })
+  })
+  if (vm.gemini || codex) return windows
   const fable = fableRow(vm)
   if (fable) {
     windows.push({
@@ -185,11 +172,7 @@ export function bladeState(vm: Vm): BladeState {
       ? 'live'
       : 'unprobed'
   }
-  const anyCodex = Boolean(
-    vm.codex_usage?.windows?.some(
-      (w) => clampCodexPercent(w.used_percent) != null
-    )
-  )
+  const anyCodex = isCodexVm(vm) && vmWindows(vm).some((w) => w.pct != null)
   if (!windowProbed(vm, '5h') && !windowProbed(vm, '7d') && !anyCodex)
     return 'unprobed'
   return 'live'

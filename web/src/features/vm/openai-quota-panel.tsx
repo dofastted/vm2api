@@ -16,8 +16,9 @@ import {
   type CodexCreditsStatusKey,
   type OpenaiQuotaPayload,
 } from '@/features/vm/openai-credits'
-import { vmQueryOptions } from '@/features/vm/queries'
+import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import { vmWindows } from '@/features/vm/vm-rack-model'
 
 function creditStatusTone(statusKey: CodexCreditsStatusKey): string {
   switch (statusKey) {
@@ -34,15 +35,11 @@ function creditStatusTone(statusKey: CodexCreditsStatusKey): string {
 
 export function OpenaiQuotaPanel({
   vm,
-  u5,
-  u7,
   now,
   cost5 = 0,
   cost7 = 0,
 }: {
   vm: Vm
-  u5: number
-  u7: number
   now: number
   cost5?: number
   cost7?: number
@@ -58,6 +55,7 @@ export function OpenaiQuotaPanel({
   const refreshAll = async () => {
     await Promise.all([
       qc.invalidateQueries({ queryKey: vmQueryOptions(vm.id).queryKey }),
+      qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
       qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
     ])
   }
@@ -94,67 +92,31 @@ export function OpenaiQuotaPanel({
   })
 
   const busy = queryQuota.isPending || resetQuota.isPending
-  const rawWindows = Array.isArray(vm.codex_usage?.windows)
-    ? vm.codex_usage.windows
-    : []
-  const hasCustomWindow = rawWindows.some(
-    (w) => w?.id && w.id !== '5h' && w.id !== '7d'
-  )
-
   return (
     <div className='grid gap-3'>
-      <p className='m-0 text-xs text-muted-foreground'>Codex 额度 · 短时窗口</p>
-      {hasCustomWindow ? (
-        rawWindows.map((w) => {
-          const id = String(w.id || w.label || 'window')
-          const value =
-            w.used_percent != null && Number.isFinite(Number(w.used_percent))
-              ? Math.max(0, Math.min(100, Number(w.used_percent)))
-              : 0
-          const reset =
-            w.reset_at ??
-            (id === '5h' ? vm.reset_5h : id === '7d' ? vm.reset_7d : null)
-          const hint =
-            id === '5h'
+      <p className='m-0 text-xs text-muted-foreground'>Codex 额度</p>
+      {vmWindows(vm, now).map((w) => {
+        const hint =
+          w.pct == null
+            ? (w.note ?? '未探测')
+            : w.key === '5h'
               ? quotaHint(vm.status_5h, cost5, vm.estimate_5h)
-              : id === '7d'
+              : w.key === '7d'
                 ? quotaHint(vm.status_7d, cost7, vm.estimate_7d)
-                : w.used_percent == null
-                  ? '未探测'
-                  : undefined
-          return (
-            <div key={id} className='grid gap-1.5'>
-              <Meter
-                label={codexWindowMeterLabel(id, w.window_minutes)}
-                value={value}
-                hint={hint}
-              />
-              <div className='text-[11px] text-muted-foreground'>
-                {w.label || id} 重置 <ResetAt value={reset} now={now} />
-              </div>
+                : undefined
+        return (
+          <div key={w.key} className='grid gap-1.5'>
+            <Meter
+              label={codexWindowMeterLabel(w.key, w.windowMinutes)}
+              value={w.pct}
+              hint={hint}
+            />
+            <div className='text-[11px] text-muted-foreground'>
+              {w.key} 重置 <ResetAt value={w.reset} now={now} />
             </div>
-          )
-        })
-      ) : (
-        <>
-          <Meter
-            label='5 小时已用'
-            value={u5}
-            hint={quotaHint(vm.status_5h, cost5, vm.estimate_5h)}
-          />
-          <div className='text-[11px] text-muted-foreground'>
-            5h 重置 <ResetAt value={vm.reset_5h} now={now} />
           </div>
-          <Meter
-            label='7 天已用'
-            value={u7}
-            hint={quotaHint(vm.status_7d, cost7, vm.estimate_7d)}
-          />
-          <div className='text-[11px] text-muted-foreground'>
-            7d 重置 <ResetAt value={vm.reset_7d} now={now} />
-          </div>
-        </>
-      )}
+        )
+      })}
 
       <div className='grid gap-1.5 rounded-md border bg-muted/20 px-3 py-2 text-xs'>
         <div className='flex flex-wrap items-baseline justify-between gap-2'>

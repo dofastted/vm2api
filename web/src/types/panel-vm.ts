@@ -790,6 +790,8 @@ export type Vm = {
     quota?: {
       utilization_5h?: number | null
       utilization_7d?: number | null
+      reset_5h?: string | null
+      reset_7d?: string | null
     }
   } | null
   /** Raw OpenAI `plan_type` from wham/usage (GPT slots only). */

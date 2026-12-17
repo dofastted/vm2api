@@ -80,7 +80,7 @@ export function Meter({
   gate,
 }: {
   label: string
-  value: number
+  value: number | null
   hint?: string
   kind?: 'used' | 'remain'
   /** 闸线百分比（0–100），到这里写成受限并切号。 */
@@ -114,7 +114,7 @@ export function Meter({
       <div className='flex items-baseline justify-between gap-2'>
         <span className='text-xs text-muted-foreground'>{label}</span>
         <span className='text-sm font-semibold tabular-nums'>
-          {p.toFixed(0)}%
+          {value == null ? '—' : `${p.toFixed(0)}%`}
           {gate != null ? (
             <span className='ml-1 text-[11px] font-normal text-muted-foreground'>
               / 闸 {Math.round(gate)}%
@@ -123,7 +123,11 @@ export function Meter({
         </span>
       </div>
       <div className='relative'>
-        <Progress value={p} className='h-1.5' indicatorClassName={bar} />
+        {value == null ? (
+          <div aria-hidden className='h-1.5 rounded-full bg-muted' />
+        ) : (
+          <Progress value={p} className='h-1.5' indicatorClassName={bar} />
+        )}
         {gate != null ? (
           <span
             aria-hidden

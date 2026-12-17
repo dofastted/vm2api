@@ -30,8 +30,6 @@ type VmOverviewTabProps = {
   acc: Record<string, unknown>
   proxy: VmProxySnap
   dash: { data: Dashboard | undefined }
-  u5: number
-  u7: number
   now: number
   cost: VmCostSummary
   split: WeeklySplitSummary | null
