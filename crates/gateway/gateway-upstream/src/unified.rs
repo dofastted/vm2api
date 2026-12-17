@@ -12461,7 +12461,9 @@ impl FailoverRunner {
                                             generation_ms: None,
                                             final_state: "verified",
                                             error_code: None,
-                                            upstream_service_tier: up_service_tier
+                                            upstream_service_tier: decoder
+                                                .responses_tier()
+                                                .or(up_service_tier)
                                                 .as_deref()
                                                 .map(str::to_owned),
                                             log_cfg,
@@ -14209,6 +14211,9 @@ impl FailoverRunner {
                         } else {
                             build_client_stream_encoder(&ctx.endpoint_kind, opts)
                         };
+                    if let Some(tier) = decoder.responses_tier() {
+                        encoder.set_service_tier(Some(tier));
+                    }
                     let resp_content_type = encoder.content_type();
                     let mut resp_headers = HeaderMap::new();
                     if let Ok(hv) = HeaderValue::from_str(resp_content_type) {
@@ -14607,7 +14612,10 @@ impl FailoverRunner {
                                                 }
                                             }
                                         }
-                                        if let Some(st) = decoder.upstream_service_tier() {
+                                        if let Some(st) = decoder
+                                            .responses_tier()
+                                            .or_else(|| decoder.upstream_service_tier())
+                                        {
                                             encoder.set_service_tier(Some(st));
                                         }
                                         if let Some(iters) = decoder.usage_iterations() {
@@ -14782,7 +14790,10 @@ impl FailoverRunner {
                             if !truncated && decoder.finish(&mut tail_evs).is_err() {
                                 truncated = true;
                             }
-                            if let Some(st) = decoder.upstream_service_tier() {
+                            if let Some(st) = decoder
+                                .responses_tier()
+                                .or_else(|| decoder.upstream_service_tier())
+                            {
                                 encoder.set_service_tier(Some(st));
                             }
                             if let Some(iters) = decoder.usage_iterations() {
@@ -15075,7 +15086,10 @@ impl FailoverRunner {
                                         ),
                                         final_state,
                                         error_code,
-                                        upstream_service_tier: final_upstream_service_tier,
+                                        upstream_service_tier: decoder
+                                            .responses_tier()
+                                            .map(|s| s.to_string())
+                                            .or(final_upstream_service_tier),
                                         log_cfg,
                                         outbound_capture: stream_outbound_capture,
                                         response_capture: debug_resp_tap,
