@@ -900,7 +900,7 @@ pub fn match_and_normalize(
         let st = status_n(&row);
         let non2xx = st.is_none_or(|s| !(200.0..300.0).contains(&s));
         let fs = s_of(&row, "final_state");
-        let bad_final = !fs.is_empty() && fs != "verified";
+        let bad_final = !fs.is_empty() && !ec::is_ok_final_state(&fs);
         if !non2xx && !bad_final && !ec::is_error_row(Some(&row)) {
             return None;
         }
@@ -1459,4 +1459,43 @@ pub async fn inflight_count(d: &UsageDeps, owner: Option<&str>, now: i64) -> usi
                 && entry_belongs_to_owner(e, Some(owner), &keys)
         })
         .count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_only_filter_ignores_verified_and_legacy_short_circuits() {
+        let mut fl = Map::new();
+        fl.insert("failed_only".into(), Value::Bool(true));
+        let owner_keys = HashSet::new();
+        let now = 1_700_000_000_000i64;
+
+        for ok_state in ec::OK_FINAL_STATES {
+            let entry = json!({
+                "request_id": format!("req-{ok_state}"),
+                "status": 200,
+                "final_state": ok_state,
+                "created_at": now,
+            });
+            assert!(
+                match_and_normalize(&entry, &fl, &[], now, &owner_keys).is_none(),
+                "200 row with final_state={ok_state} must not match failed_only"
+            );
+        }
+
+        for fail_state in ["rejected", "incomplete", "exhausted"] {
+            let entry = json!({
+                "request_id": format!("req-{fail_state}"),
+                "status": 200,
+                "final_state": fail_state,
+                "created_at": now,
+            });
+            assert!(
+                match_and_normalize(&entry, &fl, &[], now, &owner_keys).is_some(),
+                "200 row with final_state={fail_state} must match failed_only"
+            );
+        }
+    }
 }

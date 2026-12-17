@@ -4619,10 +4619,7 @@ mod tests {
         )
         .await;
         assert_eq!(body["content"][0]["text"], "OK");
-        assert_eq!(
-            usage.final_state.as_deref(),
-            Some("desktop-connection-probe")
-        );
+        assert_eq!(usage.final_state.as_deref(), Some("verified"));
         assert_eq!(usage.via.as_deref(), Some("desktop-connection-probe"));
         assert_eq!(usage.error_code, None);
         assert_eq!(usage.error_message, None);

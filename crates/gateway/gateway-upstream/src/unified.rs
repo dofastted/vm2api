@@ -6558,7 +6558,7 @@ impl FailoverRunner {
             group_id: group_id_for_log(&ctx.api_key),
             via: Some(via.to_owned()),
             upstream_type: None,
-            final_state: Some(via.to_owned()),
+            final_state: Some("verified".to_owned()),
             stop_reason: Some("end_turn".to_owned()),
             attempt_count: Some(0),
             input_tokens,
@@ -7415,7 +7415,7 @@ impl FailoverRunner {
                             raw_json,
                             &rendered,
                             UsageLogRow {
-                                final_state: Some("desktop-connection-probe".to_owned()),
+                                final_state: Some("verified".to_owned()),
                                 via: Some("desktop-connection-probe".to_owned()),
                                 attempt_count: Some(0),
                                 stop_reason: Some("end_turn".to_owned()),
@@ -7504,7 +7504,7 @@ impl FailoverRunner {
                                     raw_json,
                                     &rendered,
                                     UsageLogRow {
-                                        final_state: Some("desktop-connection-probe".to_owned()),
+                                        final_state: Some("verified".to_owned()),
                                         via: Some("desktop-connection-probe".to_owned()),
                                         attempt_count: Some(0),
                                         stop_reason: Some("end_turn".to_owned()),
@@ -7611,7 +7611,7 @@ impl FailoverRunner {
                                     raw_json,
                                     &rendered,
                                     UsageLogRow {
-                                        final_state: Some("desktop-connection-probe".to_owned()),
+                                        final_state: Some("verified".to_owned()),
                                         via: Some("desktop-connection-probe".to_owned()),
                                         attempt_count: Some(0),
                                         stop_reason: Some("end_turn".to_owned()),
