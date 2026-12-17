@@ -170,19 +170,25 @@ class InstallerSeedTests(unittest.TestCase):
                 "an operator's own credential must never be rewritten",
             )
 
-    def test_existing_legacy_default_install_is_not_locked_out(self):
-        """An upgrade of a host still on 123456 keeps working (no silent lockout)."""
+    def test_existing_legacy_default_install_is_rotated_not_locked_out(self):
+        """An upgrade of a host still on 123456 rotates it in .env (the panel refuses 123456
+        and its startup recovery moves the stored hash onto the new value)."""
         with tempfile.TemporaryDirectory() as tmp:
             install_dir = Path(tmp)
             proc = run_installer_env_seed(
                 install_dir, f"VM2API_ADMIN_PASSWORD={LEAKED_DEFAULT}\n"
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
-            self.assertEqual(
-                _env_value(install_dir / ".env", "VM2API_ADMIN_PASSWORD"),
-                LEAKED_DEFAULT,
-                "upgrading must not invalidate the old credential mid-flight",
-            )
+            value = _env_value(install_dir / ".env", "VM2API_ADMIN_PASSWORD")
+            self.assertIsNotNone(value)
+            self.assertNotEqual(value, LEAKED_DEFAULT, "the public default must be rotated")
+            self.assertGreaterEqual(len(value), 16)
+            self.assertIn("SEEDED=1", proc.stdout)
+            self.assertNotIn(value, proc.stdout, "must not be printed to stdout")
+            self.assertNotIn(value, proc.stderr, "must not be printed to stderr")
+            # Idempotent: a second upgrade keeps the rotated value.
+            run_installer_env_seed(install_dir, seed_lines=(install_dir / ".env").read_text())
+            self.assertEqual(_env_value(install_dir / ".env", "VM2API_ADMIN_PASSWORD"), value)
 
     def test_restart_does_not_regenerate(self):
         with tempfile.TemporaryDirectory() as tmp:

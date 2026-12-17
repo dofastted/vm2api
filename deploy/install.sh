@@ -38,6 +38,8 @@ NO_START=0
 SYNC_WRAP=1
 FROM_SOURCE=0
 DEFAULT_ADMIN_USER="admin"
+# The old factory credential (#4436): only ever matched to rotate it away, never written.
+LEGACY_PUBLIC_PASSWORD="123456"
 WROTE_GENERATED_PASSWORD=0
 HOST_ARCH=""
 REQUESTED_ARCH=""
@@ -719,6 +721,13 @@ ensure_env() {
   if env_set_if_empty VM2API_ADMIN_PASSWORD "$(gen_secret | cut -c1-32)"; then
     WROTE_GENERATED_PASSWORD=1
     ok "已生成管理台随机密码（只填空，已有密码未改）"
+  elif [ "$(env_get VM2API_ADMIN_PASSWORD)" = "$LEGACY_PUBLIC_PASSWORD" ]; then
+    # The panel no longer accepts the public factory password (#4436). Rotate it here so a
+    # one-click upgrade does not lock the operator out: the panel's startup recovery then
+    # moves the stored admin hash onto this value. Only this exact legacy value is replaced.
+    env_set VM2API_ADMIN_PASSWORD "$(gen_secret | cut -c1-32)"
+    WROTE_GENERATED_PASSWORD=1
+    warn "管理台仍在使用公开的出厂密码，已换成随机密码（面板启动时自动同步到账号）"
   else
     info "保留已有管理台密码"
   fi
