@@ -40,12 +40,12 @@ pub fn push_official_quota_admission(
 ) {
     let Some(acc) = account else { return };
     // The node key is the slot (`claude_vm:<vm_id>`), not the account UUID the row is
-    // usually keyed by. The binding, not the ingest id, owns the node.
-    let Some(vm_id) = acc
-        .get("vm_id")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-    else {
+    // usually keyed by. The binding, not the ingest id, owns the node. Accounts without
+    // `claude.account_uuid` are keyed by the slot id itself and their row is created with
+    // `vm_id: null` (`ensure(id, None, None)`): fall back to that id; the configured-node
+    // check below still rejects anything that is not a live slot.
+    let non_empty = |k: &str| acc.get(k).and_then(Value::as_str).filter(|v| !v.is_empty());
+    let Some(vm_id) = non_empty("vm_id").or_else(|| non_empty("account_id")) else {
         return;
     };
     // The node must be configured in the current snapshot: an unregistered key would be
@@ -1132,6 +1132,33 @@ mod official_admission_push_tests {
                 .all(Option::is_none),
             "official probe must not enter the passive quota sample cache"
         );
+    }
+
+    /// An account keyed by the slot id itself (no `account_uuid`, `vm_id: null`) still
+    /// reaches its node.
+    #[test]
+    fn push_official_quota_admission_falls_back_to_slot_keyed_account_id() {
+        let node_key = "claude_vm:vm-test";
+        let engine = boot_engine_with_node(node_key, "vm-test");
+        let future_reset_ms = engine.now_ms() + 3_600_000;
+        let reset_iso = vm2_sched_helpers::dataplane::window::iso(future_reset_ms as f64);
+        let account = json!({
+            "account_id": "vm-test",
+            "vm_id": null,
+            "unified": {
+                "official": { "5h": { "utilization": 1.0, "reset": reset_iso, "status": "rejected" } },
+                "quota_observed_at": { "official": { "5h": reset_iso } },
+            },
+        });
+        let account = account.as_object().cloned().unwrap();
+        push_official_quota_admission(&engine, Some(&account));
+        let live = engine.live_snapshot();
+        let node = live
+            .nodes
+            .iter()
+            .find(|n| n.node_key.as_str() == node_key)
+            .expect("node present");
+        assert_eq!(node.quota_util_5h_pct, 100.0);
     }
 
     /// An account whose bound VM is not configured yields no telemetry and must not panic.
