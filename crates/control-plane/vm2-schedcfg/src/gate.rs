@@ -912,3 +912,40 @@ pub fn read_worker_files(project_root: &str, vm_id: &str, run_root: &str) -> (Wo
     let egress = js_trim(&s_or(doc.get("egress_mode"))).to_owned();
     (proxy, egress)
 }
+
+#[cfg(test)]
+mod kernel_ready_slots_tests {
+    use super::extract_kernel_ready_slots;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_a_whole_number_and_rejects_everything_else() {
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": 12}))),
+            Some(12)
+        );
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": 0}))),
+            Some(0)
+        );
+        // Not reported: missing, null, string, fractional, negative.
+        assert_eq!(extract_kernel_ready_slots(Some(&json!({}))), None);
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": null}))),
+            None
+        );
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": "12"}))),
+            None
+        );
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": 1.5}))),
+            None
+        );
+        assert_eq!(
+            extract_kernel_ready_slots(Some(&json!({"ready_slots": -1}))),
+            None
+        );
+        assert_eq!(extract_kernel_ready_slots(None), None);
+    }
+}
