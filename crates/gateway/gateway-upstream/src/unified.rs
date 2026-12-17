@@ -2611,6 +2611,18 @@ pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
         .unwrap_or(true)
 }
 
+fn eager_tool_streaming_enabled(routing_raw: &Value) -> bool {
+    ["failover", "compatibility"]
+        .into_iter()
+        .find_map(|section| {
+            routing_raw
+                .get(section)?
+                .get("eager_tool_streaming")?
+                .as_bool()
+        })
+        .unwrap_or(true)
+}
+
 pub(crate) fn is_upstream_model_gate_error(status: u16, reason: &str, err_text: &str) -> bool {
     let r = reason.to_ascii_lowercase();
     if matches!(
@@ -14550,10 +14562,6 @@ impl FailoverRunner {
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("official_full");
-                let explicit_eager = routing_raw
-                    .get("compatibility")
-                    .and_then(|c| c.get("eager_tool_streaming"))
-                    .and_then(Value::as_bool);
                 let outbound_session_mode = outbound_session_mode_from_routing(routing_raw);
                 let outbound_epoch = build_unified_outbound_epoch(
                     stood_in,
@@ -14614,7 +14622,7 @@ impl FailoverRunner {
                     emit_fixed_system_on_crag: http_mock.is_some()
                         || (draft.semantics().is_count_tokens && !supports_ct_prompt_spec),
                     crag_count_tokens_prompt_spec_v1: supports_ct_prompt_spec,
-                    eager_tool_streaming: explicit_eager,
+                    eager_tool_streaming: Some(eager_tool_streaming_enabled(routing_raw)),
                     prompt_sections: Some(resolved_sections),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
                     outbound_session_mode: Some(outbound_session_mode.to_owned()),
@@ -33297,6 +33305,65 @@ mod tests {
             "sess-cross-day-1",
         );
         assert!(other_key.is_empty());
+    }
+
+    #[test]
+    fn eager_tool_streaming_respects_panel_legacy_and_per_tool_settings() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"name": "Auto", "input_schema": {"type": "object"}},
+                {"name": "Off", "input_schema": {"type": "object"}, "eager_input_streaming": false},
+                {"name": "On", "input_schema": {"type": "object"}, "eager_input_streaming": true}
+            ]
+        }))
+        .unwrap();
+        let mut parsed = AnthropicWireParser.parse(&raw, &HeaderMap::new()).unwrap();
+        parsed.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(parsed));
+        let slot = SlotContext::new(TargetChannel::CcNativeCrag, "vm-test");
+        for (routing, expected) in [
+            (json!({}), true),
+            (
+                json!({"compatibility": {"eager_tool_streaming": false}}),
+                false,
+            ),
+            (json!({"failover": {"eager_tool_streaming": false}}), false),
+            (
+                json!({
+                    "failover": {"eager_tool_streaming": true},
+                    "compatibility": {"eager_tool_streaming": false}
+                }),
+                true,
+            ),
+        ] {
+            let options = CcNativeBuildOptions {
+                eager_tool_streaming: Some(eager_tool_streaming_enabled(&routing)),
+                ..CcNativeBuildOptions::default()
+            };
+            let built = CcNativeBuilder
+                .fill_with_options(&draft, &slot, &options)
+                .unwrap();
+            let body = serde_json::to_value(&built.payload).unwrap();
+            let tools = body["tools"].as_array().unwrap();
+            let eager = |name: &str| {
+                tools
+                    .iter()
+                    .find(|tool| tool["name"] == name)
+                    .unwrap()
+                    .get("eager_input_streaming")
+                    .and_then(Value::as_bool)
+            };
+            assert_eq!(eager("Auto"), expected.then_some(true), "{routing}");
+            assert_eq!(eager("Off"), None);
+            assert_eq!(eager("On"), Some(true));
+        }
     }
 
     #[test]
