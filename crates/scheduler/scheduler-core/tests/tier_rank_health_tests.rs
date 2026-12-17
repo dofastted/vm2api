@@ -7386,6 +7386,19 @@ async fn explain_reports_transient_ban_expiry_and_recovery_verdict() {
             Some("node_cooldown")
         )
     );
+    // The detail must say the node is waiting on its cooldown; `left_ms` is the cooldown wait,
+    // not a remaining 30s ban window.
+    let waiting_entry = waiting
+        .explain
+        .excluded
+        .iter()
+        .find(|e| e.node == "claude_vm:n1")
+        .unwrap();
+    assert_eq!(waiting_entry.reason, ExcludeReason::NodeCooldown);
+    assert_eq!(
+        waiting_entry.detail,
+        "transient_ban(cause=server_5xx,waiting=node_cooldown,left_ms=60000)"
+    );
     release_ok(&eng, &waiting.lease_id);
 
     // A plain (non-ban) exclusion carries no ban block, and its JSON has no `transient_ban` key.

@@ -1243,10 +1243,16 @@ pub fn classify_node_with_state(
                     } => {
                         let effective_until = until.max(st.node_cooldown_until_ms);
                         cls.note_until(effective_until, now_ms);
-                        format!(
-                            "transient_ban(cause={cause},left_ms={})",
-                            until.saturating_sub(now_ms)
-                        )
+                        let left_ms = until.saturating_sub(now_ms);
+                        match st.transient_ban_wait {
+                            // The ban window already elapsed and the expiry was extended to wait
+                            // on an external condition: `left_ms` is that wait, not a remaining
+                            // ban window, so the detail must name what the node is waiting for.
+                            Some(wait) => format!(
+                                "transient_ban(cause={cause},waiting={wait},left_ms={left_ms})"
+                            ),
+                            None => format!("transient_ban(cause={cause},left_ms={left_ms})"),
+                        }
                     }
                     TransientBanPhase::HalfOpen { .. } => {
                         if st.ban_probe_in_flight() {
