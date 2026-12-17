@@ -2,11 +2,17 @@ use super::super::*;
 #[allow(unused_imports)]
 use super::helpers::{count_cache_control, extract_top_level_json_keys};
 #[allow(unused_imports)]
+use crate::UpstreamEventDecoder;
+#[allow(unused_imports)]
 use gateway_ir::{
-    CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE, ClientOrigin, DirectiveRole, FlatItem,
-    FlatResultCollector, FlatToolDef, NormalizedFlatRequest, OfficialCcOriginTier, RoutingFacts,
-    TurnControls, WireProtocol,
+    CC_USER_INSTRUCTIONS_OVERRIDE_PREAMBLE, CacheControlMark, ClientOrigin, DirectiveOrigin,
+    DirectivePos, DirectiveRole, FlatItem, FlatMedia, FlatResultCollector, FlatRole,
+    FlatStopReason, FlatStreamEvent, FlatToolDef, MediaKind, MediaSource, NormalizedFlatRequest,
+    OfficialCcOriginTier, OfficialHarnessKind, ReminderWrapper, RoutingFacts, SystemDirective,
+    ThinkingMode, ToolChoice, TurnControls, VendorSignature, WireProtocol,
 };
+#[allow(unused_imports)]
+use http::{HeaderMap, HeaderValue};
 #[allow(unused_imports)]
 use std::sync::Arc;
 
