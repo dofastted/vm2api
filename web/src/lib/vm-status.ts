@@ -40,6 +40,7 @@ export const RESTRICT_REASON_LABELS: Readonly<Record<string, string>> = {
   rpm_full: '每分钟请求数已满',
   kernel_busy: '内核会话槽已满',
   rate_limited_429: '429 限流',
+  upstream_overloaded: '上游过载',
   quota_gate_reached: '额度触线',
   new_sessions_blocked: '只接老会话，不开新会话',
   active_hours_rest: '休息时段',
@@ -791,6 +792,14 @@ function restrictionTone(vm: Vm | undefined): StatusTone | null {
       return {
         key: 'rest',
         text: restrictionLabel(vm, '休息时段'),
+        cls: 'caution',
+      }
+    }
+    // 上游过载（529 / no capacity 503）是供应侧问题，不是账号 429：单独成态，别引人去查账号。
+    if (reasons.includes('upstream_overloaded')) {
+      return {
+        key: 'cool',
+        text: restrictionLabel(vm, '上游过载'),
         cls: 'caution',
       }
     }

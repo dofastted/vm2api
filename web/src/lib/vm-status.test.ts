@@ -651,6 +651,16 @@ describe('fleetGroup two-state model keeps 受限 inside 可用 and collapses �
     expect(fleetGroup(anthropicRestricted)).toBe('available')
     expect(isRestrictedSchedule(anthropicRestricted)).toBe(true)
     expect(restrictionCopy(anthropicRestricted)).toBe('429 限流')
+    // #4478: provider overload must not read as a per-account 429 or as a quota limit.
+    const overloaded = liveVm({
+      id: 'vm-ol',
+      main_pool: 'anthropic',
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['upstream_overloaded'],
+      schedule_state: 'on',
+    })
+    expect(restrictionCopy(overloaded)).toBe('上游过载')
     expect(fleetGroup(openaiSeatsFull)).toBe('available')
     expect(isRestrictedSchedule(openaiSeatsFull)).toBe(true)
     expect(restrictionCopy(openaiSeatsFull)).toBe('窗口已满')
