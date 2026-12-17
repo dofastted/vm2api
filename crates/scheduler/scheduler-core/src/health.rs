@@ -2085,6 +2085,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
             stood_in: false,

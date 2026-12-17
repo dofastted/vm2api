@@ -3037,6 +3037,7 @@ mod fable_7d_gate_tests {
             false,
             false,
             None,
+            None,
             1_000,
         );
         assert!(
@@ -3057,6 +3058,7 @@ mod fable_7d_gate_tests {
             false,
             false,
             false,
+            None,
             None,
             1_000,
         );
@@ -3095,6 +3097,7 @@ mod fable_7d_gate_tests {
             false,
             false,
             false,
+            None,
             None,
             1_000,
         );
