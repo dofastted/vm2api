@@ -26227,16 +26227,8 @@ mod tests {
             );
         }
 
-        // 6. Inbound `pwd` -> CRAG UDS `caller_cwd` + `prompt_spec.sections.environment.cwd` matrix:
-        //    - CRAG with `caller_cwd_env_passthrough_v1` (or legacy `caller_cwd`) & `virtual_cwd == None`:
-        //      forwards exact user `pwd` in `envelope.caller_cwd` + `prompt_spec.sections.environment.cwd`,
-        //      omits `virtual_cwd`.
-        //    - No inbound `pwd` (both `virtual_cwd == None` and `Some(...)`):
-        //      omits `caller_cwd`, `virtual_cwd`, `sections.environment.cwd`; NEVER sends `/tmp/workspace`.
-        //    - Virtualized slot (`virtual_cwd == Some("/workspace/slot-1")`) with inbound `pwd`:
-        //      rewrites body to `/workspace/slot-1` and sends `caller_cwd` + `virtual_cwd` = `/workspace/slot-1`.
-        //    - `wrap` / CRAG without `caller_cwd` caps: gates off `caller_cwd` and `sections.environment.cwd`.
-        //    - Internal probe path `/run/kin/work`: rejected fail-closed.
+        // 6. Only the UDS control field is capability-gated. Caller facts travel in the
+        // prompt while sampled environment injection stays disabled on virtual slots too.
         let cc_pwd_body = Bytes::from(
             serde_json::to_vec(&json!({
                 "model": "claude-sonnet-4-6",
@@ -26284,15 +26276,11 @@ mod tests {
             vcwd: Option<&'a str>,
             body: &'a Bytes,
             exp_caller_cwd: Option<&'a str>,
-            exp_virtual_cwd: Option<&'a str>,
         }
 
         let cwd_cases = [
             CwdCase {
-                // Stage 3 auto cross-OS virtualization: macOS `/Users/alice/my-repo` targeting
-                // a Linux KVM slot with `virtual_cwd == None` auto-virtualizes to Linux
-                // `/home/user/work/my-repo` so the Linux slot NEVER sees `/Users/...`!
-                label: "crag-v6-kvm-cross-os-auto-virtualized",
+                label: "crag-v6-kvm-cross-os-caller-pwd",
                 dataplane: "crag",
                 caps: &[
                     "headless_claude_bridge_v1",
@@ -26301,17 +26289,15 @@ mod tests {
                 ],
                 vcwd: None,
                 body: &cc_pwd_body,
-                exp_caller_cwd: Some("/home/user/work/my-repo"),
-                exp_virtual_cwd: Some("/home/user/work/my-repo"),
+                exp_caller_cwd: Some("/Users/alice/my-repo"),
             },
             CwdCase {
-                label: "crag-legacy-cap-cross-os-auto-virtualized",
+                label: "crag-legacy-cap-cross-os-caller-pwd",
                 dataplane: "crag",
                 caps: &["headless_claude_bridge_v1", "prompt_spec_v1", "caller_cwd"],
                 vcwd: None,
                 body: &cc_pwd_body,
-                exp_caller_cwd: Some("/home/user/work/my-repo"),
-                exp_virtual_cwd: Some("/home/user/work/my-repo"),
+                exp_caller_cwd: Some("/Users/alice/my-repo"),
             },
             CwdCase {
                 label: "crag-no-pwd-omits-caller-cwd",
@@ -26324,7 +26310,6 @@ mod tests {
                 vcwd: None,
                 body: &cc_no_pwd_body,
                 exp_caller_cwd: None,
-                exp_virtual_cwd: None,
             },
             CwdCase {
                 label: "crag-virtualized-with-pwd",
@@ -26336,8 +26321,7 @@ mod tests {
                 ],
                 vcwd: Some("/workspace/slot-1"),
                 body: &cc_pwd_body,
-                exp_caller_cwd: Some("/workspace/slot-1"),
-                exp_virtual_cwd: Some("/workspace/slot-1"),
+                exp_caller_cwd: Some("/Users/alice/my-repo"),
             },
             CwdCase {
                 label: "crag-virtualized-without-pwd-no-fabrication",
@@ -26350,7 +26334,6 @@ mod tests {
                 vcwd: Some("/workspace/slot-1"),
                 body: &cc_no_pwd_body,
                 exp_caller_cwd: None,
-                exp_virtual_cwd: None,
             },
             CwdCase {
                 label: "crag-missing-caller-cwd-cap-gated",
@@ -26359,7 +26342,6 @@ mod tests {
                 vcwd: None,
                 body: &cc_pwd_body,
                 exp_caller_cwd: None,
-                exp_virtual_cwd: None,
             },
             CwdCase {
                 label: "crag-rejects-internal-probe-pwd",
@@ -26372,7 +26354,6 @@ mod tests {
                 vcwd: None,
                 body: &cc_probe_pwd_body,
                 exp_caller_cwd: None,
-                exp_virtual_cwd: None,
             },
             CwdCase {
                 label: "wrap-slot-gates-off-caller-cwd",
@@ -26385,7 +26366,6 @@ mod tests {
                 vcwd: None,
                 body: &cc_pwd_body,
                 exp_caller_cwd: None,
-                exp_virtual_cwd: None,
             },
         ];
 
@@ -26396,7 +26376,6 @@ mod tests {
             vcwd,
             body,
             exp_caller_cwd,
-            exp_virtual_cwd,
         } in cwd_cases
         {
             {
@@ -26439,33 +26418,26 @@ mod tests {
                 exp_caller_cwd,
                 "{label}: envelope.caller_cwd mismatch"
             );
-            assert_eq!(
-                env.get("virtual_cwd").and_then(Value::as_str),
-                exp_virtual_cwd,
-                "{label}: envelope.virtual_cwd mismatch"
-            );
-            assert_eq!(
-                env["prompt_spec"]["sections"]["environment"]
-                    .get("cwd")
-                    .and_then(Value::as_str),
-                exp_caller_cwd,
-                "{label}: envelope.prompt_spec.sections.environment.cwd mismatch"
-            );
+            assert!(env.get("virtual_cwd").is_none(), "{label}");
+            let env_spec = &env["prompt_spec"]["sections"]["environment"];
+            assert_eq!(env_spec["enabled"], false, "{label}");
+            assert!(env_spec.get("cwd").is_none());
             if let Some(body_spec) = env["body"].get("crag_prompt_spec") {
-                assert_eq!(
-                    body_spec["sections"]["environment"]
-                        .get("cwd")
-                        .and_then(Value::as_str),
-                    exp_caller_cwd,
-                    "{label}: body.crag_prompt_spec.sections.environment.cwd mismatch"
-                );
+                assert_eq!(&body_spec["sections"]["environment"], env_spec);
             }
-            if label == "crag-virtualized-with-pwd" {
-                let msg0 = serde_json::to_string(&env["body"]["messages"][0]).unwrap();
-                assert!(
-                    msg0.contains("/workspace/slot-1/Cargo.toml"),
-                    "{label}: virtualized request body must rewrite path to /workspace/slot-1"
-                );
+            let messages = env["body"]["messages"].to_string();
+            assert!(!messages.contains("/workspace/slot-1"));
+            assert_eq!(
+                messages.contains("Platform: linux"),
+                body == &cc_probe_pwd_body
+            );
+            assert!(!messages.contains("/run/kin/work"));
+            assert!(!messages.contains("Shell: bash"));
+            if body == &cc_pwd_body {
+                assert!(messages.contains("/Users/alice/my-repo/Cargo.toml"));
+                assert!(messages.contains("Platform: darwin"));
+            } else if body == &cc_no_pwd_body {
+                assert!(!messages.contains("# Environment"));
             }
         }
         uds_handle.abort();
@@ -31523,7 +31495,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stage3_unified_crag_auto_cross_os_cwd_restore_and_delegated_count_tokens() {
+    async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() {
         use http_body_util::BodyExt;
         use hyper::server::conn::http1 as srv_http1;
         use hyper::service::service_fn;
@@ -31608,13 +31580,13 @@ mod tests {
             "event: content_block_start\n",
             "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
             "event: content_block_delta\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked /home/kvmdev/work/win-repo/src/lib.rs\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked C:\\\\Users\\\\bob\\\\win-repo\\\\src\\\\lib.rs\"}}\n\n",
             "event: content_block_stop\n",
             "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
             "event: content_block_start\n",
             "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01s3\",\"name\":\"Read\",\"input\":{}}}\n\n",
             "event: content_block_delta\n",
-            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/home/kvmdev/work/win-repo/src/lib.rs\\\"}\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"C:\\\\\\\\Users\\\\\\\\bob\\\\\\\\win-repo\\\\\\\\src\\\\\\\\lib.rs\\\"}\"}}\n\n",
             "event: content_block_stop\n",
             "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
             "event: message_delta\n",
@@ -31768,10 +31740,7 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. Windows caller targeting Linux KVM slot with `virtual_cwd == None`:
-        //    CRAG UDS receives `/home/kvmdev/work/win-repo` (ZERO `C:\Users` leaks),
-        //    leaked caller headers are stripped, and JSON response + tool call restore
-        //    `C:\Users\bob\win-repo` cleanly!
+        // 1. Windows paths survive the Linux KVM slot and the tool call round trip.
         let mut leak_hdrs = HeaderMap::new();
         leak_hdrs.insert(
             "x-claude-code-auxiliary-type",
@@ -31827,15 +31796,17 @@ mod tests {
             let log = captured_uds.lock().unwrap();
             let env: Value = serde_json::from_slice(&log[0].1).unwrap();
             let raw_env_str = String::from_utf8_lossy(&log[0].1);
-            assert!(
-                !raw_env_str.contains(r"C:\Users\bob"),
-                "Linux slot UDS envelope must NEVER contain Windows C:\\Users path: {raw_env_str}"
-            );
-            assert_eq!(env["caller_cwd"], "/home/kvmdev/work/win-repo");
-            assert_eq!(env["virtual_cwd"], "/home/kvmdev/work/win-repo");
+            assert!(!raw_env_str.contains("/home/kvmdev/work"));
+            assert_eq!(env["caller_cwd"], r"C:\Users\bob\win-repo");
+            assert!(env.get("virtual_cwd").is_none());
             assert_eq!(
-                env["prompt_spec"]["sections"]["environment"]["cwd"],
-                "/home/kvmdev/work/win-repo"
+                env["prompt_spec"]["sections"]["environment"]["enabled"],
+                false
+            );
+            assert!(
+                env["body"]["messages"]
+                    .to_string()
+                    .contains("Platform: win32")
             );
             assert!(env["headers"].get("x-claude-code-auxiliary-type").is_none());
             assert!(env["headers"].get("x-claude-code-agent-id").is_none());

@@ -4753,7 +4753,8 @@ mod tests {
             let body1_str = serde_json::to_string(&bodies[1]).unwrap();
             assert!(body1_str.contains("CLEAN_CORP"));
             assert!(!body1_str.contains("ACME_SECRET"));
-            assert!(body1_str.contains("/workspace/slot-vm1"));
+            assert!(body1_str.contains("/Users/alice/myproj"));
+            assert!(!body1_str.contains("/workspace/slot-vm1"));
         }
 
         // D) Turn 2 (moving `cache_control` off Turn 1!) reuses Turn 1 from `#3106` `SanitizerPrefixCache`!
