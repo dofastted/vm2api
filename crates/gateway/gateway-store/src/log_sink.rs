@@ -1690,9 +1690,8 @@ impl GatewayLogSink {
         // Restore highest-priority billing/usage rows first at the front (FIFO order preserved).
         for row in usage_batch.into_iter().rev() {
             if q.total_len() >= self.max_pending {
-                if q.debug.pop_back().is_some() {
-                    self.counters.dropped_debug.fetch_add(1, Ordering::Relaxed);
-                } else if q.merges.pop_back().is_some() {
+                // Merge entries are accounted as debug drops, like the other eviction paths.
+                if q.debug.pop_back().is_some() || q.merges.pop_back().is_some() {
                     self.counters.dropped_debug.fetch_add(1, Ordering::Relaxed);
                 } else if q.attempts.pop_back().is_some() {
                     self.counters
