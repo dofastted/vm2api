@@ -697,14 +697,19 @@ mod tests {
         std::fs::create_dir_all(dir.join("config")).ok();
         std::fs::write(
             dir.join("config/routing.json"),
-            r#"{"slot_capacity": {"plan": 8}}"#,
+            r#"{"slot_capacity": {"plans": {"default": 8}}}"#,
         )
         .ok();
         let env = SlotEnv::empty();
         let host = StubCodexInferenceHost {
             codex_calls: AtomicUsize::new(0),
         };
-        let vm = json!({ "id": "vm-slots-1", "platform": "anthropic" });
+        // 4g / 896 pids keep `fits` (12) above the plan so the plan is the binding term.
+        let vm = json!({
+            "id": "vm-slots-1",
+            "platform": "anthropic",
+            "machine": { "memory": "4g", "pids_limit": 896 }
+        });
         let expected = expected_slots(
             &host,
             &dir,
