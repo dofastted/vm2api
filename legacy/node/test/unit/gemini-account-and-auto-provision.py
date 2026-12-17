@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import tempfile
@@ -381,6 +382,7 @@ def test_post_oauth_auto_pulls_models_and_refreshes_expired_token():
                         "login": True,
                         "proxy_id": "px-1",
                         "proxy_url": PROXY,
+                        "proxy_sha256": hashlib.sha256(PROXY.encode()).hexdigest(),
                     },
                 )
                 done = host._request("terminal-io", {"id": env_id, "session_id": session_id})

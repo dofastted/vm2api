@@ -28880,6 +28880,11 @@ mod tests {
                                 .map(|c| c.to_bytes())
                                 .unwrap_or_default();
                             let body_bytes = raw.len();
+                            if path == "/infer-admit" {
+                                return Ok(http::Response::new(http_body_util::Full::new(
+                                    Bytes::from_static(br#"{"allowed":true}"#),
+                                )));
+                            }
                             if path.ends_with("/messages") {
                                 bodies_ref.lock().unwrap().push(raw);
                             }
@@ -29077,6 +29082,7 @@ mod tests {
             ));
             let gemini_client = Arc::new(
                 CragGeminiClient::new(tmp_dir.clone(), Arc::clone(&fleet), Arc::clone(&api_direct))
+                    .with_host_socket(sock_path.clone())
                     .with_craggemini_socket(sock_path.clone()),
             );
             let usage = Arc::new(Mutex::new(Vec::new()));

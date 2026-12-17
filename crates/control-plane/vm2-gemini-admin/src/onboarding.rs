@@ -40,7 +40,7 @@ pub fn gate(env: &Value) -> Option<&'static str> {
 
 fn str_or_null(v: Option<&Value>, max: usize) -> Value {
     match v.and_then(Value::as_str) {
-        Some(s) if !s.is_empty() => Value::from(crate::jsv::slice16(s, max)),
+        Some(s) if !s.is_empty() => Value::from(crate::jsv::slice16(&redact(s), max)),
         _ => Value::Null,
     }
 }
@@ -49,11 +49,13 @@ fn str_or_null(v: Option<&Value>, max: usize) -> Value {
 pub fn redact(text: &str) -> String {
     static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(
-            r#"(?i)(?:bearer\s+\S+|ya29\.[A-Za-z0-9._-]+|1//[A-Za-z0-9._-]{8,}|AIza[0-9A-Za-z_-]{20,}|[a-z][a-z0-9+.-]*://[^\s/@"'<>]+:[^\s/@"'<>]+@[^\s"'<>]+|(?:code|access_token|refresh_token|id_token)\s*[:=]\s*"?[^\s&",}\]]+"?)"#,
+            r#"(?i)bearer\s+\S+|(?:ya29\.|1//|4/0|AIza|eyJ[\w-]+\.)[^\s"'<>]*|postgres(?:ql)?://[^\s"'<>]+|[a-z][a-z0-9+.-]*://[^\s/"'<>]*@[^\s"'<>]*|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password)[\\"']*\s*[:=]\s*.*|(?s:.*(?:%[a-f0-9]{2}|\\u[a-f0-9]{4}).*)"#,
         )
         .expect("secret regex")
     });
-    SECRET.replace_all(text, "[redacted]").into_owned()
+    SECRET
+        .replace_all(&text.replace(r"\/", "/"), "[redacted]")
+        .into_owned()
 }
 
 fn text_or_null(v: Option<&Value>, max: usize) -> Value {
@@ -135,7 +137,9 @@ pub fn sanitized(raw: Option<&Value>) -> Option<Value> {
                 if let Some(list) = s.get("models_sample").and_then(Value::as_array) {
                     let sample: Vec<Value> = list
                         .iter()
-                        .filter_map(|v| crate::view::model_name(Some(v)).map(Value::from))
+                        .filter_map(|v| {
+                            crate::view::model_name(Some(v)).map(|s| Value::from(redact(&s)))
+                        })
                         .take(8)
                         .collect();
                     m.insert("models_sample".into(), Value::Array(sample));
@@ -143,7 +147,7 @@ pub fn sanitized(raw: Option<&Value>) -> Option<Value> {
             }
             "smoke_chat" => {
                 if let Some(model) = crate::view::model_name(s.get("model")) {
-                    m.insert("model".into(), Value::from(model));
+                    m.insert("model".into(), Value::from(redact(&model)));
                 }
                 if s.get("reply_preview").is_some() {
                     m.insert(
@@ -184,6 +188,13 @@ pub fn sanitized(raw: Option<&Value>) -> Option<Value> {
         .filter(|v| STEPS.contains(v))
         .map_or(Value::Null, Value::from);
     let mut m = Map::new();
+    if let Some(run) = raw
+        .get("run_id")
+        .and_then(Value::as_str)
+        .filter(|v| v.len() == 32 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        m.insert("run_id".into(), Value::from(run));
+    }
     m.insert("status".into(), Value::from(status));
     m.insert("current_step".into(), current);
     m.insert("started_at".into(), str_or_null(raw.get("started_at"), 40));
@@ -221,8 +232,11 @@ pub struct OnboardingRuns {
 }
 
 impl OnboardingRuns {
-    fn claim(&self, id: &str) -> bool {
-        self.running.lock().insert(id.to_owned())
+    fn claim(self: &Arc<Self>, id: &str) -> Option<Claim> {
+        self.running.lock().insert(id.to_owned()).then(|| Claim {
+            runs: Arc::clone(self),
+            id: id.to_owned(),
+        })
     }
 
     fn release(&self, id: &str) {
@@ -235,12 +249,12 @@ impl OnboardingRuns {
 }
 
 /// What `on_login_complete` / retry start in the background.
-struct Claim<'a> {
-    runs: &'a OnboardingRuns,
+struct Claim {
+    runs: Arc<OnboardingRuns>,
     id: String,
 }
 
-impl Drop for Claim<'_> {
+impl Drop for Claim {
     fn drop(&mut self) {
         self.runs.release(&self.id);
     }
@@ -279,19 +293,17 @@ impl GeminiPanel {
     /// The `onboarding-step` seat precondition of `init` in `crag_subscription` mode: an
     /// already-valid license needs nothing; otherwise a seat is bound or `init` fails with
     /// `gemini_onboarding_seat_unavailable` (the credential stays).
-    async fn init_seat(&self, id: &str) -> Option<Value> {
-        let sub = self.deps.subscription.as_ref()?;
-        let env = self.deps.host.call("get", id_payload(id)).await.ok()?;
+    async fn init_seat(&self, id: &str, env: &Value) -> Option<Value> {
         let crag = env.get("payload_mode").and_then(Value::as_str) == Some("crag_subscription")
             || env.get("crag_license").and_then(|l| l.get("seat_required"))
                 == Some(&Value::Bool(true));
         if !crag {
             return None;
         }
-        if env.get("crag_license").and_then(|l| l.get("valid")) == Some(&Value::Bool(true)) {
-            return Some(obj([("bound", Value::Bool(true))]));
-        }
-        if sub.ensure_environment_seat(id, &env).await {
+        if let Some(sub) = &self.deps.subscription
+            && (env.get("crag_license").and_then(|l| l.get("valid")) == Some(&Value::Bool(true))
+                || sub.ensure_environment_seat(id, env).await)
+        {
             return Some(obj([("bound", Value::Bool(true))]));
         }
         Some(obj([
@@ -328,13 +340,34 @@ impl GeminiPanel {
             if !matches!(status, Some("pending")) {
                 break;
             }
-            let raw = self.deps.host.call("get", id_payload(id)).await?;
-            let mut payload = self.onboarding_target(&raw, id)?;
+            let raw = self.deps.host.call("get", id_payload(id)).await;
+            // The host's read-only snapshot still identifies the bound proxy if the
+            // license read failed. Persist a failed init rather than skipping the seat.
+            let env = match &raw {
+                Ok(env) => env,
+                Err(_) if step == "init" => &last["environment"],
+                Err(e) => return Err(PanelError::host(e.code(), 503)),
+            };
+            let mut payload = self.onboarding_target(env, id)?;
+            if let Some(run) = ob.get("run_id") {
+                payload.insert("run_id".into(), run.clone());
+            }
             payload.insert("step".into(), Value::from(step));
-            if step == "init"
-                && let Some(seat) = self.init_seat(id).await
-            {
-                payload.insert("seat".into(), seat);
+            if step == "init" {
+                let seat = if raw.is_err() || env["payload_mode"].as_str().is_none() {
+                    Some(obj([
+                        ("bound", Value::Bool(false)),
+                        (
+                            "error_code",
+                            Value::from("gemini_onboarding_seat_unavailable"),
+                        ),
+                    ]))
+                } else {
+                    self.init_seat(id, env).await
+                };
+                if let Some(seat) = seat {
+                    payload.insert("seat".into(), seat);
+                }
             }
             last = self
                 .deps
@@ -366,6 +399,9 @@ impl GeminiPanel {
         let Ok(env) = self.deps.host.call("get", id_payload(id)).await else {
             return;
         };
+        if env["onboarding"]["status"] != "completed" || env["auth_state"] != "authorized" {
+            return;
+        }
         let owner = self.env_owner_of(id);
         let email = crate::view::gemini_email_of(&env);
         crate::reconcile::cancel_pending_auto_stop(
@@ -395,26 +431,28 @@ impl GeminiPanel {
     }
 
     /// Starts the driver in the background unless one already runs for `id`.
-    pub(crate) fn spawn_onboarding(self: &Arc<Self>, id: &str) -> bool {
-        if !self.onboarding.claim(id) {
-            return false;
-        }
+    fn spawn_onboarding(self: &Arc<Self>, claim: Claim) {
         let me = Arc::clone(self);
-        let id = id.to_owned();
         tokio::spawn(async move {
-            let _claim = Claim {
-                runs: &me.onboarding,
-                id: id.clone(),
-            };
+            let id = claim.id.clone();
             if let Err(e) = me.drive_onboarding(&id).await {
-                tracing::warn!(env = %id, code = %e.code(), "[gemini] onboarding stopped");
+                tracing::warn!(env = %id, code = %redact(e.code()), "[gemini] onboarding stopped");
             }
             me.invalidate_inventory_cache(Some(&id));
             let sched = me.deps.scheduler.clone();
             sched.invalidate_catalog_cache();
             sched.sync_config_now("gemini_onboarding").await;
+            drop(claim);
         });
-        true
+    }
+
+    async fn sync_gate(&self, id: &str) {
+        self.invalidate_inventory_cache(Some(id));
+        self.deps.scheduler.invalidate_catalog_cache();
+        self.deps
+            .scheduler
+            .sync_config_now("gemini_onboarding_gated")
+            .await;
     }
 
     /// `GET /environments/:id/onboarding`.
@@ -440,7 +478,7 @@ impl GeminiPanel {
         );
         m.insert(
             "running".into(),
-            Value::Bool(self.onboarding.is_running(id)),
+            Value::Bool(self.onboarding.is_running(id) || raw["running"] == true),
         );
         Ok(ok(Value::Object(m)))
     }
@@ -459,9 +497,10 @@ impl GeminiPanel {
                 return Ok(fail(400, "invalid_request", "from_failed 必须为布尔值"));
             }
         };
-        if self.onboarding.is_running(id) {
-            return Err(PanelError::host("gemini_operation_busy", 409));
-        }
+        let claim = self
+            .onboarding
+            .claim(id)
+            .ok_or_else(|| PanelError::host("gemini_operation_busy", 409))?;
         let raw = self.deps.host.call("get", id_payload(id)).await?;
         let mut payload = self.onboarding_target(&raw, id)?;
         payload.insert("from_failed".into(), Value::Bool(from_failed));
@@ -478,7 +517,9 @@ impl GeminiPanel {
             self.release_onboarded(id).await;
             false
         } else {
-            self.spawn_onboarding(id)
+            self.sync_gate(id).await;
+            self.spawn_onboarding(claim);
+            true
         };
         let env = reset.get("environment").cloned().unwrap_or(Value::Null);
         let view = self.to_env_view(
@@ -505,13 +546,21 @@ pub struct PanelLoginComplete(pub Weak<GeminiPanel>);
 
 #[async_trait]
 impl crate::terminal::LoginComplete for PanelLoginComplete {
+    async fn on_login_start(&self, id: &str) {
+        if let Some(panel) = self.0.upgrade() {
+            panel.sync_gate(id).await;
+        }
+    }
+
     async fn on_login_complete(&self, id: &str, committed: Option<Value>) -> Option<Value> {
         let panel = self.0.upgrade()?;
+        if let Some(claim) = panel.onboarding.claim(id) {
+            panel.spawn_onboarding(claim);
+        }
         let env = match committed {
             Some(e) => e,
             None => panel.deps.host.call("get", id_payload(id)).await.ok()?,
         };
-        panel.spawn_onboarding(id);
         panel.invalidate_inventory_cache(Some(id));
         let sched = panel.deps.scheduler.clone();
         sched.invalidate_catalog_cache();

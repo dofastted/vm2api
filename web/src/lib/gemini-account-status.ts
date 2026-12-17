@@ -988,8 +988,30 @@ export function geminiInferenceErrorAction(
 
 const SAFE_FORMS_PATH = /^\/[A-Za-z0-9_-]{6,64}$/
 
+export function safeGeminiDetail(value: string): string {
+  const plain = value.replace(/\\\//g, '/')
+  if (/%[a-f\d]{2}|\\u[a-f\d]{4}/i.test(plain)) return '[redacted]'
+  return plain.replace(
+    /bearer\s+\S+|(?:ya29\.|1\/\/|4\/0|AIza|eyJ[\w-]+\.)[^\s"'<>]*|postgres(?:ql)?:\/\/[^\s"'<>]+|[a-z][a-z\d+.-]*:\/\/[^\s/"'<>]*@[^\s"'<>]*|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password)[\\"']*\s*[:=]\s*.*/gi,
+    '[redacted]'
+  )
+}
+
+function passiveGoogleAction(value: string) {
+  const [path, query, ...extra] = value.trim().split('?')
+  return (
+    !extra.length &&
+    /^https:\/\/(?:accounts\.google\.com|support\.google\.com|forms\.gle)\/[a-zA-Z\d._~/-]+$/.test(path) &&
+    safeGeminiDetail(value) === value &&
+    (query === undefined || query.split('&').every((item) =>
+      /^(?:plt|sarp|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+$/.test(item)
+    ))
+  )
+}
+
 export function safeGoogleValidationUrl(value?: string | null): string | null {
   if (typeof value !== 'string' || !value || value.length > 2048) return null
+  if (!passiveGoogleAction(value)) return null
   try {
     const parsed = new URL(value.trim())
     if (
@@ -1007,6 +1029,7 @@ export function safeGoogleValidationUrl(value?: string | null): string | null {
 
 export function safeGoogleAppealUrl(value?: string | null): string | null {
   if (typeof value !== 'string' || !value || value.length > 2048) return null
+  if (!passiveGoogleAction(value)) return null
   try {
     const parsed = new URL(value.trim())
     if (parsed.username || parsed.password || parsed.hash) return null
