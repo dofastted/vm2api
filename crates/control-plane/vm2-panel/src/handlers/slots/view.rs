@@ -2351,6 +2351,12 @@ pub fn enrich_vm_with(
     .set("seats_used", num(seats_used))
     .set("seats_max", num(seats_max))
     .set(
+        "kernel_ready_slots",
+        at(live_node, "kernel_ready_slots")
+            .cloned()
+            .unwrap_or(Value::Null),
+    )
+    .set(
         "seat_sessions",
         match at(seat_row, "sessions") {
             Some(a @ Value::Array(_)) => a.clone(),
