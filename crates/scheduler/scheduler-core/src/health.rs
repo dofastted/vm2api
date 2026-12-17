@@ -1793,6 +1793,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
             stood_in: false,
@@ -1957,6 +1958,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
             stood_in: false,
@@ -2169,6 +2171,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
             stood_in: false,
@@ -2302,6 +2305,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
             stood_in: false,
@@ -2464,6 +2468,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
             stood_in: false,
@@ -2637,6 +2642,7 @@ mod tests {
             false,
             false,
             None,
+            None,
             11_000,
         );
         assert_eq!(cls_during.restricted_band, 2);
@@ -2660,6 +2666,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             None,
             12_500,
         );
@@ -2701,6 +2708,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             None,
             15_000,
         );

@@ -5,6 +5,7 @@
 //! so the console's 2-state view (`available [restricted sunk]` vs `unavailable`) never drifts
 //! from actual scheduling behavior.
 
+use crate::account_cap::AccountConcurrency;
 use crate::daily_gate::{DailySessionLedger, next_day_reset_ms, timezone_offset_minutes};
 use crate::node_state::{
     BAN_PROBE_MIN_INTERVAL_MS, COLD_INSPECT_FLAGS, FLAG_HOST_MEM_PRESSURE, FLAG_INACTIVE_HOURS,
@@ -1084,6 +1085,31 @@ pub fn transient_ban_explain(st: &NodeMutable, now_ms: u64) -> Option<TransientB
     })
 }
 
+/// Fill the shared-account concurrency view on `metrics` for Codex nodes when
+/// `codex.quota.account_max_concurrency` is configured. Unset (`0`), a non-Codex node, or a
+/// per-slot fallback key leaves both fields at `0`, so every saturation check behaves exactly
+/// as before. An account at its cap makes `has_free_slot()` false with `ConcurrencyFull`,
+/// which is the same reason/band/queueing a node at its own concurrency cap gets.
+fn apply_account_concurrency(
+    snap: &IndexedSnapshot,
+    node: &BackendNodeConfig,
+    accounts: Option<&AccountConcurrency>,
+    metrics: &mut NodeMetricsSnapshot,
+) {
+    let cap = snap.raw.codex_quota.account_max_concurrency;
+    if cap == 0 {
+        return;
+    }
+    let Some(accounts) = accounts else {
+        return;
+    };
+    let Some(key) = AccountConcurrency::shared_key(node) else {
+        return;
+    };
+    metrics.account_in_flight = accounts.in_flight(&key);
+    metrics.account_max_concurrency = cap;
+}
+
 /// Core classification helper given already-locked cold `NodeMutable` (or `None` when node has no runtime state yet).
 #[allow(clippy::too_many_arguments)]
 pub fn classify_node_with_state(
@@ -1097,6 +1123,7 @@ pub fn classify_node_with_state(
     continuing_known_session: bool,
     continuing_own_session: bool,
     daily_ledger: Option<&DailySessionLedger>,
+    accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> (NodeClassification, NodeMetricsSnapshot) {
     let mut cls = NodeClassification {
@@ -1123,6 +1150,8 @@ pub fn classify_node_with_state(
         None => NodeMetricsSnapshot {
             in_flight: 0,
             max_concurrency: node.capacity.max_concurrency,
+            account_in_flight: 0,
+            account_max_concurrency: 0,
             active_sessions: 0,
             occupied_seats: 0,
             oldest_idle_held_ms: 0,
@@ -1140,6 +1169,7 @@ pub fn classify_node_with_state(
         },
     };
     metrics.kernel_slots_full &= !continuing_own_session;
+    apply_account_concurrency(snap, node, accounts, &mut metrics);
 
     // --- 1. Hard Unavailable checks ---
     if !member.enabled {
@@ -1705,6 +1735,7 @@ pub fn classify_node(
     continuing_known_session: bool,
     continuing_own_session: bool,
     daily_ledger: Option<&DailySessionLedger>,
+    accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> (NodeClassification, NodeMetricsSnapshot) {
     // Lock-free Stage 0 hot path: skip `NodeMutable` mutex completely when no cold flags/policies apply!
@@ -1736,6 +1767,7 @@ pub fn classify_node(
             {
                 let mut metrics = rt.fast.snapshot_metrics_fast(&node.capacity, now_ms);
                 metrics.kernel_slots_full &= !continuing_own_session;
+                apply_account_concurrency(snap, node, accounts, &mut metrics);
                 let rpm_needs_prune = metrics.max_rpm > 0 && metrics.recent_rpm >= metrics.max_rpm;
                 let has_policy = has_explicit_quota_policy(snap, node);
                 if !rpm_needs_prune
@@ -1803,6 +1835,7 @@ pub fn classify_node(
                 continuing_known_session,
                 continuing_own_session,
                 daily_ledger,
+                accounts,
                 now_ms,
             )
         }
@@ -1817,6 +1850,7 @@ pub fn classify_node(
             continuing_known_session,
             continuing_own_session,
             daily_ledger,
+            accounts,
             now_ms,
         ),
     }
@@ -1886,6 +1920,7 @@ pub fn filter_members_detailed<'a>(
         pool_last_probe_at_ms,
         0,
         collect_explain,
+        None,
     )
 }
 
@@ -1918,6 +1953,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
     pool_last_probe_at_ms: Option<u64>,
     suppress_short_probe_window_ms: u64,
     collect_explain: bool,
+    accounts: Option<&AccountConcurrency>,
 ) -> (Vec<AdmittedCandidate<'a>>, Vec<ExcludedEntry>, Option<u64>) {
     let mut admitted = Vec::with_capacity(pool.members.len());
     let mut excluded = Vec::new();
@@ -2158,6 +2194,7 @@ pub fn filter_members_detailed_with_recovery_window<'a>(
             continuing_known_session,
             continuing_own_session,
             daily_ledger,
+            accounts,
             now_ms,
         );
 
@@ -2767,6 +2804,7 @@ pub(crate) fn evaluate_pool_member_live<'a>(
     member: &PoolMemberConfig,
     nodes: &DashMap<NodeKey, Arc<NodeRuntimeState>>,
     daily_ledger: &DailySessionLedger,
+    accounts: Option<&AccountConcurrency>,
     now_ms: u64,
 ) -> LiveMemberState<'a> {
     let base_tier = member.weight_tier_override.unwrap_or(5).clamp(1, 10);
@@ -2816,6 +2854,7 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         false,
         false,
         Some(daily_ledger),
+        accounts,
         now_ms,
     );
 
@@ -2947,6 +2986,7 @@ mod overload_reason_split_tests {
                 false,
                 false,
                 false,
+                None,
                 None,
                 now_ms,
             );

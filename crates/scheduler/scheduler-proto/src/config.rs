@@ -125,6 +125,11 @@ pub struct CodexQuotaPolicy {
     pub limit_5h: f64,
     #[serde(default = "default_codex_quota_limit_7d")]
     pub limit_7d: f64,
+    /// Optional cap on the sum of in-flight leases across every Codex node sharing one upstream
+    /// account (`account_session_key` with the `openai:` prefix). `0` (the default) keeps the
+    /// cap off, so per-node capacity alone governs exactly as before.
+    #[serde(default)]
+    pub account_max_concurrency: u32,
 }
 
 fn default_codex_quota_limit_5h() -> f64 {
@@ -142,6 +147,7 @@ impl Default for CodexQuotaPolicy {
             daily_session_limit: 0,
             limit_5h: default_codex_quota_limit_5h(),
             limit_7d: default_codex_quota_limit_7d(),
+            account_max_concurrency: 0,
         }
     }
 }
