@@ -7198,7 +7198,7 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         let _ = axum::serve(node_listener, mock_node).await;
     });
 
-    // 2) Mock `codex-kernel.sock` handling `acct_fail` (429 failover) & `acct_ok` (200 search / images)
+    // 2) Mock `codex-kernel.sock` handling `cvm_fail` (429 failover) & `cvm_ok` (200 search / images)
     let codex_sock = run_dir.join("codex-kernel.sock");
     let codex_captured = Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
     let codex_cap_srv = Arc::clone(&codex_captured);
@@ -7213,7 +7213,7 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                     async move {
                         let env_json: Value = serde_json::from_slice(&body).unwrap();
                         cap.lock().unwrap().push((format!("{acct}:{op}"), env_json.clone()));
-                        if acct == "acct_fail" {
+                        if acct == "cvm_fail" {
                             return (
                                 StatusCode::TOO_MANY_REQUESTS,
                                 Json(json!({ "error": { "code": "rate_limit", "message": "busy" } })),
@@ -7655,9 +7655,9 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     assert_eq!(v_sok["results"][0]["snippet"], "Found Lookup SECRET_P2_999");
     {
         let cap = codex_captured.lock().unwrap();
-        assert_eq!(cap.len(), 2, "expected failover acct_fail -> acct_ok");
-        assert_eq!(cap[0].0, "acct_fail:search");
-        assert_eq!(cap[1].0, "acct_ok:search");
+        assert_eq!(cap.len(), 2, "expected failover cvm_fail -> cvm_ok");
+        assert_eq!(cap[0].0, "cvm_fail:search");
+        assert_eq!(cap[1].0, "cvm_ok:search");
         assert!(cap[1].1["body"].get("prompt_cache_key").is_none());
         assert!(cap[1].1["body"].get("store").is_none());
         assert!(
@@ -7745,7 +7745,7 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
     assert_eq!(st_codex_png, StatusCode::OK);
     assert_eq!(
         codex_captured.lock().unwrap().last().unwrap().0,
-        "acct_ok:images_edit"
+        "cvm_ok:images_edit"
     );
 
     // D) Gemini Images: `generations` + multipart GIF `edits` routed to `craggemini.sock`
@@ -8321,9 +8321,9 @@ async fn p2_codex_and_gemini_actions_respect_max_account_switches_zero() {
                 let s1 = Arc::clone(&cs1);
                 let s2 = Arc::clone(&cs2);
                 async move {
-                    if acct == "acct_1" {
+                    if acct == "cvm-1" {
                         s1.fetch_add(1, Ordering::SeqCst);
-                    } else if acct == "acct_2" {
+                    } else if acct == "cvm-2" {
                         s2.fetch_add(1, Ordering::SeqCst);
                     }
                     (
@@ -8690,7 +8690,7 @@ async fn p2_codex_and_gemini_actions_respect_max_account_switches_zero() {
         .with_dataplane_platforms(DataplanePlatforms::all()),
     );
 
-    // 1) Codex Search with max_account_switches=0 -> hits only acct_1, NEVER acct_2
+    // 1) Codex Search with max_account_switches=0 -> hits only cvm-1, NEVER cvm-2
     let (st_search, _, _) = resp_json_and_status(
         app.clone()
             .oneshot(
@@ -14818,6 +14818,7 @@ async fn codex_files_and_realtime_abi2_security_isolation_stickiness_and_ws_rela
         node_key: CompactString::const_new("codex_vm:vm-codex-a"),
         status: CompactString::const_new("running"),
         dataplane: CompactString::const_new("crag"),
+        account_id: Some(CompactString::const_new("acct-codex-a")),
         schedulable: true,
         proxy_ready: true,
         ..Default::default()
@@ -14827,6 +14828,7 @@ async fn codex_files_and_realtime_abi2_security_isolation_stickiness_and_ws_rela
         node_key: CompactString::const_new("codex_vm:vm-codex-b"),
         status: CompactString::const_new("running"),
         dataplane: CompactString::const_new("crag"),
+        account_id: Some(CompactString::const_new("acct-codex-b")),
         schedulable: true,
         proxy_ready: true,
         ..Default::default()
