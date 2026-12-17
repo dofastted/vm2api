@@ -4,7 +4,28 @@
 //! Extracted verbatim from `execute_unified_inner` Step 1a–1e. All helpers here are strictly
 //! synchronous (zero `.await` points) and execute prior to acquiring any scheduler lease or permit.
 
-use super::*;
+use super::{
+    Arc, Bytes, CanonicalStreamError, CcIdentity, ClaudeAdmissionCheck, ClaudeAdmissionOutcome,
+    ClientCancelDropState, ClientClass, ClientOrigin, CompactString, FailoverRunner, GatewayError,
+    GeminiToolContinuationEntry, GeminiTransportOverride, GoogleAiPlanConfig, HealthProbeConfig,
+    InboundEndpointKind, InboundGateOutcome, Instant, ModelFamily, NodeKey, NodeType,
+    OfficialCcOriginTier, OfficialCcTier, ParsedInbound, PoolBindingMode, PoolId, ProviderScope,
+    RenderedClientResponse, ResolvedRequestLog, StatusCode, UnifiedExecutionOutcome,
+    UnifiedRequestContext, UsageLogRow, Value, WireProtocol, blocked_client_for,
+    build_health_probe_target, classify_model_family_and_virtual_pool,
+    classify_model_family_for_request, claude_code_only_from_routing,
+    decide_health_probe_intercept, derive_gemini_prefix_seed_from_json,
+    derive_gemini_stateless_session_id, detect_warmup_intercept,
+    estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
+    extract_device_id_from_body, extract_inbound_parent_session_id,
+    extract_trailing_tool_result_call_ids, format_warmup_sse, has_compact_header,
+    is_count_tokens_enabled, is_gemini_scope_model, is_google_ai_plan_model,
+    is_panel_diagnostics_request, is_valid_previous_response_id, json,
+    render_anthropic_count_tokens, render_gemini_count_tokens, render_openai_chat_count_tokens,
+    render_responses_input_tokens, render_wire_error_response, resolve_codex_inbound_model_mapping,
+    resolve_gemini_transport_override, resolve_request_log, resolve_unified_scheduler_identity,
+    warmup_mock_message, write_error_as,
+};
 
 pub(super) struct PreDispatchIngressState {
     pub(super) parsed_inbound: Arc<ParsedInbound>,

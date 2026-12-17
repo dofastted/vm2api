@@ -3270,10 +3270,12 @@ impl FailoverRunner {
                             upstream_is_sse,
                             &mut collection,
                             &mut diagnostics,
-                            slot_ctx.account_id.as_str(),
-                            effective_tool_id_seed.as_deref(),
-                            &tool_id_restore,
-                            &tool_name_restore,
+                            non_stream_finalize::NativeAnthropicRestoreCtx {
+                                account_id: slot_ctx.account_id.as_str(),
+                                effective_tool_id_seed: effective_tool_id_seed.as_deref(),
+                                tool_id_restore: &tool_id_restore,
+                                tool_name_restore: &tool_name_restore,
+                            },
                         )
                         .await;
 

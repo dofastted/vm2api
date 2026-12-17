@@ -1,6 +1,17 @@
 //! Pre-commit failure classification, attempt diagnostics, failover resolution, terminal error rendering, and retry helpers.
 
-use super::*;
+use super::{
+    Arc, BTreeMap, Bytes, CanonicalStreamError, CcEchoHeaders, CodexOverload, CompactString,
+    DebugOutboundCapture, Duration, ErrorClass, FailoverConfig, FailureReport,
+    GEMINI_FIRST_BYTE_TIMEOUT_CODE, HeaderMap, HeaderName, HeaderValue, Instant, LeaseGuard,
+    LogSink, NodeKey, NodeTelemetryUpdate, ParsedInbound, PreCommitSseError, QuotaHeaders,
+    ReleaseOutcome, RenderedClientResponse, RequestAttemptRow, ResolvedRequestLog, SchedulerEngine,
+    StatusCode, TargetChannel, TelemetryBatchRequest, TelemetrySource, Value, WireError,
+    WireProtocol, build_session_home_slot_busy_payload, classify_gemini_canonical_error,
+    codex_overload, fable_cooldown_scope, gemini_429_flavour_details,
+    is_context_length_exceeded_message, is_gemini_individual_quota_text,
+    is_zero_execution_slot_busy, parse_sse_frame_event, write_error_as,
+};
 
 pub(super) const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
 

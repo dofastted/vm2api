@@ -1,6 +1,15 @@
 //! Lifecycle RAII guards, lease heartbeats, keepalive, pre-commit deadlines, and client-cancel logging.
 
-use super::*;
+use super::{
+    Arc, AttemptDiagnostics, Bytes, BytesMut, CanonicalStreamError, ClientStreamEncoder,
+    ClientWireOptions, CompactString, DebugResponseCapture, Duration, FailoverConfig,
+    FlatStreamEvent, HeaderMap, HeartbeatRequest, InboundEndpointKind, InflightMeta, Instant,
+    LogSink, RequestAttemptRow, ResolvedRequestLog, SchedulerEngine, SidebandObservabilitySink,
+    SseStreamProcessor, UnifiedRequestContext, UsageLogRow, Value, api_key_kind_for_log,
+    build_client_stream_encoder, compute_model_mismatch, emit_sideband_observability,
+    extract_inbound_facts, group_id_for_log, mpsc, session_id_for_log,
+    sse_frame_is_substantive_progress,
+};
 
 /// RAII guard for unified data-plane live inflight tracking (`vm2api:live:inflight` +
 /// `vm2api:live:req:{id}`), mirroring Node `RequestLogger` + legacy `failover::InflightGuard`.

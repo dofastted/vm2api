@@ -1,6 +1,31 @@
 //! Upstream attempt dispatch (`dispatch_built_attempt`, API-direct HTTP, UDS/WS/CRAGGemini transport execution).
 
-use super::*;
+use super::{
+    AnthropicApiDirectBuilder, AnyUpstreamDecoder, ApiEndpointRecord, Arc, AttemptDraft, BTreeMap,
+    Bytes, CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig,
+    ClaudeUpstreamEventDecoder, ClientOrigin, CodexKernelEnvelopeConfig, CodexOAuthBuilder,
+    CompactString, CragDispatchRequest, CragPromptSpec, DEFAULT_CRAG_MESSAGES_PATH,
+    DebugOutboundCapture, DispatchedAttemptMeta, Duration, FailoverConfig, FailoverRunner,
+    GatewayError, GeminiApiDirectBuilder, GeminiNativeBuilder, GeminiUpstreamEventDecoder,
+    GoogleAiPlanConfig, GoogleInteractionsBuilder, GoogleInteractionsUpstreamEventDecoder,
+    HeaderMap, Instant, OfficialCcOriginTier, OpenAiApiDirectBuilder, OpenAiApiDirectPayload,
+    OpenAiChatUpstreamEventDecoder, OpenAiDirectWireMode, OutboundSessionInput, ParsedInbound,
+    PersonaHideConfig, PlatformBuilder, PromptPolicySource, ProtoCacheTtl, ResolvedPromptPolicy,
+    ResponsesUpstreamEventDecoder, SelectedSubKey, SlotContext, StatusCode, SystemPromptMode,
+    TargetChannel, UnifiedRawStream, UnifiedRequestContext, UpstreamStreamError, Value,
+    WireProtocol, build_cc_persona_mask_audit, build_unified_outbound_epoch,
+    codex_kernel_options_from_routing, correlation_id, draft_has_video,
+    eager_tool_streaming_enabled, effective_api_direct_cache_ttl, ensure_uuid_v4_installation_id,
+    extract_session_id_from_anthropic_body, extract_session_id_from_metadata,
+    flatten_headers_lowercase, normalize_reasoning_effort, outbound_session_mode_from_routing,
+    parse_gemini_endpoint_path, proto_to_ir_cache_ttl, resolve_anthropic_logged_reasoning_effort,
+    resolve_codex_logged_reasoning_effort, resolve_effective_prompt_mask_enabled,
+    resolve_gemini_default_google_search, resolve_gemini_logged_reasoning_effort,
+    resolve_outbound_session_id, resolve_proto_cache_ttl, session_context_discriminator,
+    session_id_for_log, third_party_request_has_zero_cache_signals, uuid_from_seed,
+    vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
+    vm_supports_request_cache_ttl_none,
+};
 
 impl FailoverRunner {
     #[allow(clippy::too_many_arguments, dead_code)]

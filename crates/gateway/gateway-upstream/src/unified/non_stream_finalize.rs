@@ -4,19 +4,47 @@
 //! sanitizer prefix-cache confirmation, quota-read completion, and all retry/failover error branches
 //! remain directly inside `execute_unified_inner`.
 
-use super::*;
+use super::{
+    AnyUpstreamDecoder, Arc, AttemptDiagnostics, BTreeMap, Bytes, CanonicalStreamError, CcIdentity,
+    ClientResponseRenderer, ClientWireOptions, CollectedFlatResponse, CompactString,
+    DebugOutboundCapture, DebugResponseCapture, ExtraBillingUsage, FailoverRunner, FlatBlock,
+    FlatStopReason, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry,
+    GeminiTurnLogAction, HeaderMap, HeaderName, HeaderValue, InboundEndpointKind, Instant,
+    MAX_UPSTREAM_JSON_BYTES, NormalizedFlatRequest, ParsedInbound, PersonaHideConfig,
+    PersonaResponseMaskConfig, ProtoCacheTtl, RenderedClientResponse, ResolvedRequestLog,
+    RiskPrincipal, SlotContext, SseCollectionDeadline, SseEventData, StatusCode, TargetChannel,
+    ToolContinuationRecord, UnifiedRawStream, UnifiedRequestContext, UnifiedUsageLogMeta, Value,
+    WireProtocol, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    apply_persona_hide_to_flat_usage, assemble_native_anthropic_message_from_sse,
+    build_client_response_renderer, collect_response_custom_call_ids,
+    collect_response_namespaced_tools, finalize_gemini_tool_continuation,
+    finalize_native_anthropic_json, flat_stop_reason_to_log, flatten_headers_lowercase,
+    hide_persona_usage_in_place, is_valid_gemini_conversation_id, json,
+    mask_persona_response_message_in_place, mask_persona_response_text, new_upstream_sse_framer,
+    record_session_last_message_id, resolve_risk_session_id, response_history_directives,
+    session_id_for_log,
+};
 
-#[allow(clippy::too_many_arguments)]
+pub(super) struct NativeAnthropicRestoreCtx<'a> {
+    pub(super) account_id: &'a str,
+    pub(super) effective_tool_id_seed: Option<&'a str>,
+    pub(super) tool_id_restore: &'a BTreeMap<String, String>,
+    pub(super) tool_name_restore: &'a BTreeMap<String, String>,
+}
+
 pub(super) async fn collect_native_anthropic_non_stream(
     up_stream: &mut UnifiedRawStream,
     upstream_is_sse: bool,
     collection: &mut SseCollectionDeadline,
     diagnostics: &mut AttemptDiagnostics,
-    account_id: &str,
-    effective_tool_id_seed: Option<&str>,
-    tool_id_restore: &BTreeMap<String, String>,
-    tool_name_restore: &BTreeMap<String, String>,
+    restore: NativeAnthropicRestoreCtx<'_>,
 ) -> Result<gateway_proto::wire::anthropic::NativeAnthropicMessageResult, CanonicalStreamError> {
+    let NativeAnthropicRestoreCtx {
+        account_id,
+        effective_tool_id_seed,
+        tool_id_restore,
+        tool_name_restore,
+    } = restore;
     if !upstream_is_sse {
         match tokio::time::timeout_at(
             collection.at,
