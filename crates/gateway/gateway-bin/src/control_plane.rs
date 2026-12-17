@@ -523,6 +523,34 @@ impl ControlPlaneRuntime {
         });
         let usage_plane = p6_runtime.usage_plane();
         p6_runtime.attach_official_cc_hooks();
+
+        // 7b. #4016: passive Anthropic quota windows from the Rust dataplane → account book
+        //     (+ `QuotaFlusher` → PG) → panel `event: quota` feed (attached once the panel
+        //     exists). After a restart the persisted windows re-enter the scheduler gate.
+        let quota_feed = crate::cp_wire::quota_feed::QuotaFeed::new(Arc::new(
+            crate::cp_wire::quota_feed::RuntimeQuotaSource {
+                rt: Arc::clone(&p6_runtime),
+            },
+        ));
+        let _ = p6_runtime.quota_feed.set(Arc::clone(&quota_feed));
+        {
+            let rt = Arc::clone(&p6_runtime);
+            wired.attach_anthropic_quota_sink(Arc::new(move |ev| {
+                crate::cp_wire::quota_feed::ingest_passive(&rt, &ev);
+            }));
+        }
+        if cfg.dataplane_platforms.anthropic {
+            let rows = account_quota_book.accounts();
+            let seeded = crate::cp_wire::quota_feed::seed_scheduler_from_accounts(
+                &engine,
+                rows,
+                now_ms() as f64,
+            );
+            info!(
+                seeded,
+                "[quota] persisted Claude windows seeded into the scheduler"
+            );
+        }
         let _ = routing_hooks.usage_plane.set(Arc::clone(&usage_plane));
         {
             let uc = Arc::clone(&usage_plane.cache);
@@ -736,6 +764,9 @@ impl ControlPlaneRuntime {
         }
 
         let panel_state = panel_parts.state;
+        quota_feed.attach(Arc::new(crate::cp_wire::quota_feed::PanelQuotaSink {
+            panel: panel_state.clone(),
+        }));
         panel_state
             .lifecycle
             .set_role(panel_role_from_gateway(initial_gw_role));
@@ -770,6 +801,7 @@ impl ControlPlaneRuntime {
                 gemini_plane: &gemini_plane,
                 monitors: Arc::clone(&monitors),
                 lifecycle_flusher: lifecycle_flusher.clone(),
+                quota_flusher: quota_flusher.clone(),
                 crs_mock,
             },
         );

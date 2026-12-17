@@ -10450,6 +10450,18 @@ impl FailoverRunner {
                             Some(&err_text),
                         );
                     }
+                    if matches!(
+                        target_channel,
+                        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                    ) {
+                        self.record_anthropic_quota_response(
+                            node.node_key.as_str(),
+                            node.node_id.as_str(),
+                            up_status,
+                            &up_headers,
+                            hop_started_ms,
+                        );
+                    }
 
                     // ABI 1 (`per-slot`) Codex 401 `token_expired` in-request OAuth refresh + single same-slot replay (`P0-15`).
                     // ABI 2 shared kernel targets are strictly excluded (shared kernel is the sole credential writer).
@@ -11202,6 +11214,18 @@ impl FailoverRunner {
                         up_status,
                         &up_headers,
                         None,
+                    );
+                }
+                if matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                ) {
+                    self.record_anthropic_quota_response(
+                        node.node_key.as_str(),
+                        node.node_id.as_str(),
+                        up_status,
+                        &up_headers,
+                        hop_started_ms,
                     );
                 }
                 let quota_hdrs = to_scheduler_quota_headers(&up_headers);
