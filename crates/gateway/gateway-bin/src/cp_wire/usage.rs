@@ -63,6 +63,16 @@ pub fn push_official_quota_admission(
     );
 }
 
+/// Slot id of a persisted account row: its `vm_id` binding, else the id it was ingested
+/// under (accounts that were never rebound are keyed by the slot id itself).
+fn official_admission_vm_id<'a>(account: &'a Value, ingest_id: &'a str) -> &'a str {
+    account
+        .get("vm_id")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(ingest_id)
+}
+
 fn now_ms() -> i64 {
     vm2_jscompat::time::now_millis() as i64
 }
@@ -501,7 +511,13 @@ impl ProbeHost for ProbeHostImpl {
         if let Some(acc) = &saved {
             // The probe's official windows are now persisted: surface a hard rejected/100%
             // reading to the scheduler so the quota gate stops dispatching until the reset.
-            push_official_quota_admission(&self.rt.engine, id, acc.get("unified"));
+            // `id` here is the account id (`claude.account_uuid` when known), while the
+            // scheduler keys nodes by slot: resolve the bound vm like `with_account_activity`.
+            push_official_quota_admission(
+                &self.rt.engine,
+                official_admission_vm_id(acc, id),
+                acc.get("unified"),
+            );
         }
     }
 
@@ -1029,5 +1045,16 @@ mod official_admission_push_tests {
                 .iter()
                 .all(|n| n.node_key.as_str() != "claude_vm:vm-test")
         );
+    }
+
+    /// The probe ingests under `claude.account_uuid`; the scheduler node is keyed by slot.
+    #[test]
+    fn official_admission_targets_the_bound_slot_not_the_account_uuid() {
+        let bound = json!({ "id": "acc-uuid-1", "vm_id": "vm-7" });
+        assert_eq!(official_admission_vm_id(&bound, "acc-uuid-1"), "vm-7");
+        let unbound = json!({ "id": "vm-7" });
+        assert_eq!(official_admission_vm_id(&unbound, "vm-7"), "vm-7");
+        let empty = json!({ "id": "vm-7", "vm_id": "" });
+        assert_eq!(official_admission_vm_id(&empty, "vm-7"), "vm-7");
     }
 }
