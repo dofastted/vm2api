@@ -3509,6 +3509,23 @@ impl RawAttemptTelemetry {
     }
 }
 
+/// `decide_us` includes SessionGate residence and capacity/recovery waits. Keep the
+/// logged split exclusive; `scheduling_ms` still includes capacity/recovery waiting.
+fn scheduler_attempt_timings(
+    decide_us: u64,
+    session_gate_wait_ms: u64,
+) -> (Option<i64>, Option<i64>) {
+    let total_ms = (decide_us.saturating_add(500) / 1000).min(i64::MAX as u64);
+    let queue_ms = session_gate_wait_ms.min(total_ms);
+    (Some(queue_ms as i64), Some((total_ms - queue_ms) as i64))
+}
+
+fn scheduler_wait_ms(queue_ms: Option<i64>, scheduling_ms: Option<i64>) -> Option<i64> {
+    queue_ms
+        .zip(scheduling_ms)
+        .map(|(queue, scheduling)| queue.saturating_add(scheduling))
+}
+
 struct UnifiedAttemptLogCtx<'a> {
     log_sink: &'a Arc<dyn LogSink>,
     log_enabled: bool,
@@ -3569,6 +3586,7 @@ fn emit_unified_pre_commit_attempt(
         downstream_committed: Some(0),
         terminal_state: Some(terminal_state.to_owned()),
         latency_ms: Some(hop_ms as i64),
+        wait_ms: scheduler_wait_ms(ctx.queue_wait_ms, ctx.scheduling_ms),
         queue_wait_ms: ctx.queue_wait_ms,
         scheduling_ms: ctx.scheduling_ms,
         error_code: Some(pending.canonical.code.to_string()),
@@ -6321,6 +6339,7 @@ fn enqueue_client_cancelled_usage_log(
             terminal_state: row.final_state.clone(),
             ttft_ms: first_byte_ms,
             latency_ms: Some(now_ms.saturating_sub(committed.started_ms) as i64),
+            wait_ms: scheduler_wait_ms(committed.queue_wait_ms, committed.scheduling_ms),
             queue_wait_ms: committed.queue_wait_ms,
             scheduling_ms: committed.scheduling_ms,
             error_code: row.error_code.clone(),
@@ -8902,9 +8921,10 @@ impl FailoverRunner {
                 selection_notes_json: selection_notes(&acquired, is_ephemeral_probe),
                 ..Default::default()
             };
-            let attempt_queue_wait_ms = Some(acquired.session_gate_wait_ms as i64);
-            let attempt_scheduling_ms =
-                Some((acquired.explain.decide_us.saturating_add(500) / 1000) as i64);
+            let (attempt_queue_wait_ms, attempt_scheduling_ms) = scheduler_attempt_timings(
+                acquired.explain.decide_us,
+                acquired.session_gate_wait_ms,
+            );
             let logged_vm_id = canonical_logged_vm_id(target_channel, node.node_id.as_str());
             let logged_usage_account_id = canonical_logged_usage_account_id(
                 target_channel,
@@ -9249,6 +9269,12 @@ impl FailoverRunner {
                 slot_ctx.channel = target_channel;
                 total_hops += 1;
                 hop_in_slot += 1;
+                // An acquire happens once per lease, not once per transport retry.
+                let (attempt_queue_wait_ms, attempt_scheduling_ms) = if hop_in_slot == 1 {
+                    (attempt_queue_wait_ms, attempt_scheduling_ms)
+                } else {
+                    (Some(0), Some(0))
+                };
                 let hop_started_at = Instant::now();
                 let hop_started_ms = self.engine().now_ms();
                 if hop_in_slot > 1 {
@@ -10060,6 +10086,10 @@ impl FailoverRunner {
                                     downstream_committed: Some(0),
                                     terminal_state: Some("blocked".to_owned()),
                                     latency_ms: Some(hop_started_at.elapsed().as_millis() as i64),
+                                    wait_ms: scheduler_wait_ms(
+                                        attempt_queue_wait_ms,
+                                        attempt_scheduling_ms,
+                                    ),
                                     queue_wait_ms: attempt_queue_wait_ms,
                                     scheduling_ms: attempt_scheduling_ms,
                                     error_code: Some(code.to_string()),
@@ -16176,6 +16206,7 @@ impl FailoverRunner {
                 downstream_committed: Some(0),
                 terminal_state: Some(final_state.to_owned()),
                 latency_ms: Some(log_ctx.hop_started_at.elapsed().as_millis() as i64),
+                wait_ms: scheduler_wait_ms(log_ctx.queue_wait_ms, log_ctx.scheduling_ms),
                 queue_wait_ms: log_ctx.queue_wait_ms,
                 scheduling_ms: log_ctx.scheduling_ms,
                 error_code: Some("refusal_guard".to_owned()),
@@ -17420,6 +17451,7 @@ async fn record_usage_and_billing_impl(
             terminal_state: Some(final_state.to_owned()),
             ttft_ms: meta.first_byte_ms,
             latency_ms: Some(duration_ms),
+            wait_ms: scheduler_wait_ms(meta.queue_wait_ms, meta.scheduling_ms),
             queue_wait_ms: meta.queue_wait_ms,
             scheduling_ms: meta.scheduling_ms,
             upstream_type: attempt_error_code.as_ref().map(|code| {
@@ -19671,7 +19703,16 @@ mod tests {
             &UnifiedAttemptFailureAction::SwitchToNextNode,
         );
         let fail_attempts = log_sink.take_attempt_rows();
+        assert_eq!(
+            scheduler_attempt_timings(29_644_000, 25_987),
+            (Some(25_987), Some(3_657))
+        );
+        assert_eq!(scheduler_attempt_timings(500, 1), (Some(1), Some(0)));
+        assert_eq!(scheduler_attempt_timings(400, 1), (Some(0), Some(0)));
         assert_eq!(fail_attempts.len(), 1);
+        assert_eq!(fail_attempts[0].wait_ms, Some(15));
+        assert_eq!(fail_attempts[0].queue_wait_ms, Some(12));
+        assert_eq!(fail_attempts[0].scheduling_ms, Some(3));
         assert_eq!(fail_attempts[0].request_id, "req-failover-1");
         assert_eq!(fail_attempts[0].upstream_status, Some(529));
         assert_eq!(fail_attempts[0].action.as_deref(), Some("switch"));
@@ -21634,11 +21675,12 @@ mod tests {
                 make_qa_endpoint("anth-other", &other_url, "anthropic", true),
             ],
         });
+        let timing_logs = Arc::new(CaptureLogSink::new());
         let runner = FailoverRunner::new(
             Arc::clone(&engine),
             Arc::new(QaTestAuthStore),
             fleet.clone(),
-            Arc::new(QaTestLogSink),
+            timing_logs.clone(),
             Arc::new(QaAllowAllGate),
             Arc::new(crate::crag_uds::CragUdsClient::new(
                 std::path::PathBuf::from("/virtual"),
@@ -21654,9 +21696,12 @@ mod tests {
             method: "POST".to_owned(),
             path: "/v1/messages".to_owned(),
             endpoint_kind: InboundEndpointKind::AnthropicMessages,
-            headers: HeaderMap::new(),
+            headers: HeaderMap::from_iter([(
+                http::header::HeaderName::from_static("x-session-id"),
+                http::HeaderValue::from_static("550e8400-e29b-41d4-a716-446655440999"),
+            )]),
             raw_body: Bytes::from(
-                r#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"Inspect keep_session_home affinity."},{"role":"assistant","content":"Inspecting."},{"role":"user","content":"Continue waiting on home slot."}],"metadata":{"user_id":"sess-keep-home-1"}}"#,
+                r#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"Inspect keep_session_home affinity."},{"role":"assistant","content":"Inspecting."},{"role":"user","content":"Continue waiting on home slot."}],"metadata":{"user_id":"550e8400-e29b-41d4-a716-446655440999"}}"#,
             ),
             api_key: ApiKeyAuthRecord {
                 id: CompactString::const_new("ak-home"),
@@ -21679,6 +21724,11 @@ mod tests {
         }
         assert_eq!(home_hits.load(Ordering::SeqCst), 1);
         assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+        let scheduler_session = timing_logs.take_usage_rows()[0]
+            .scheduler_session_id
+            .clone()
+            .expect("stable scheduler session");
 
         // A) Continuing turn with `runtime_queue_full` retries `anth-home`, never touches `anth-other`,
         //    and returns 529 `pool_overloaded` / `session_home_slot_busy` after `max_wait_ms`.
@@ -21834,7 +21884,33 @@ mod tests {
         //    and stops with home node's error without touching `anth-other`.
         home_hits.store(0, Ordering::SeqCst);
         home_status_mode.store(500, Ordering::SeqCst);
-        let out_500 = runner.execute_unified(mk_ctx("req-500")).await.unwrap();
+        // A genuine FIFO wait must be charged once, even when the same lease is retried.
+        let gate_key = scheduler_proto::ScopedSessionKey::for_api_key(
+            "__virtual_claude__",
+            ModelFamily::Claude,
+            "ak-home",
+            &scheduler_session,
+        );
+        let gate = engine.session_gates.try_acquire(&gate_key).unwrap();
+        let release_gate = async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            drop(gate);
+        };
+        let (out_500, _) = tokio::join!(runner.execute_unified(mk_ctx("req-500")), release_gate);
+        let out_500 = out_500.unwrap();
+        let attempts: Vec<_> = timing_logs
+            .take_attempt_rows()
+            .into_iter()
+            .filter(|row| row.request_id == "req-500")
+            .collect();
+        assert!(attempts.len() >= 2);
+        assert!(attempts[0].queue_wait_ms.unwrap_or(0) >= 20);
+        assert_eq!(
+            attempts[1].queue_wait_ms,
+            Some(0),
+            "same-lease retry must not double-count FIFO wait"
+        );
+        assert_eq!(attempts[1].scheduling_ms, Some(0));
         match out_500 {
             UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 500),
             other => panic!("expected Immediate 500, got {other:?}"),
