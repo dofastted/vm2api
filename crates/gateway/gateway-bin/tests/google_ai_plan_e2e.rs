@@ -4892,6 +4892,7 @@ async fn strict_pool_google_ai_plan_exhausted_returns_actionable_hint_with_bound
             schedulable: true,
             schedule_level: 5,
             weight: 10,
+            pool_ids: vec![],
             created_at_ms: 0,
             updated_at_ms: 0,
         })
@@ -5481,37 +5482,41 @@ async fn audio_transcriptions_route_through_gemini_with_auth_scope_billing_and_g
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #4162: standalone Google AI Plan accounts must join CUSTOM Gemini group pools, not only
-/// the built-in virtual pools — a `strict_pool` key whose default pool is a custom Gemini
-/// group would otherwise never schedule onto them (503 pool_exhausted).
+/// #4162 (option 2): standalone Google AI Plan accounts join CUSTOM Gemini group pools via
+/// the explicit `pool_ids` field, not automatically. A `strict_pool` key whose default pool
+/// is a custom Gemini group can then schedule onto them; accounts without explicit
+/// memberships stay in the virtual pools only (actionable-hint 503 boundary unchanged).
 #[tokio::test]
 async fn standalone_accounts_join_custom_gemini_pools() {
     use gateway_upstream::StandaloneGoogleAiPlanEnv;
     let engine = bootstrap_gemini_engine(&["env-a"]);
-    // Add a custom Gemini group pool with one CRAGGemini member.
+    // Add two custom Gemini group pools, each with one CRAGGemini member. Only `team-gemini`
+    // is opted into below; `other-gemini` must NOT receive the standalone account.
     {
         let mut snap = engine.config_snapshot().raw.clone();
         snap.config_version += 1;
-        snap.pools.push(PoolConfig {
-            id: CompactString::const_new("team-gemini"),
-            members: vec![PoolMemberConfig {
-                node_key: CompactString::const_new("gemini_env:env-a"),
-                node_type: NodeType::GeminiEnv,
-                node_id: CompactString::const_new("env-a"),
-                enabled: true,
-                member_role: MemberRole::Active,
-                weight_tier_override: None,
-                sub_weight_override: None,
-                prompt_mask_override: None,
-                member_order: 1,
-            }],
-            ..Default::default()
-        });
+        for (pool_id, order) in [("team-gemini", 1), ("other-gemini", 2)] {
+            snap.pools.push(PoolConfig {
+                id: CompactString::const_new(pool_id),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("gemini_env:env-a"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("env-a"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: order,
+                }],
+                ..Default::default()
+            });
+        }
         let resp = engine.sync_config(scheduler_proto::ConfigSyncRequest {
             config_version: snap.config_version,
             config_snapshot: snap,
         });
-        assert!(resp.ok && resp.applied, "custom pool must be synced");
+        assert!(resp.ok && resp.applied, "custom pools must be synced");
     }
 
     let dir = temp_test_dir("custom-pool-join");
@@ -5525,6 +5530,8 @@ async fn standalone_accounts_join_custom_gemini_pools() {
             schedulable: true,
             schedule_level: 5,
             weight: 10,
+            // Explicit membership; the bogus id exercises the skip-unknown-pool guard.
+            pool_ids: vec!["team-gemini".to_owned(), "no-such-pool".to_owned()],
             created_at_ms: current_time_ms(),
             updated_at_ms: current_time_ms(),
         })
@@ -5562,8 +5569,31 @@ async fn standalone_accounts_join_custom_gemini_pools() {
             .members
             .iter()
             .any(|m| m.node_key.as_str() == "gemini_env:gap-standalone-1"),
-        "standalone account must join the custom Gemini group pool: {:?}",
+        "standalone account must join the opted-in custom Gemini group pool: {:?}",
         custom.members
+    );
+    // Pools that were NOT opted into must not receive the account (no auto-join), and the
+    // bogus pool id must have been skipped silently.
+    let other = snap
+        .raw
+        .pools
+        .iter()
+        .find(|p| p.id.as_str() == "other-gemini")
+        .expect("other custom pool present");
+    assert!(
+        !other
+            .members
+            .iter()
+            .any(|m| m.node_key.as_str() == "gemini_env:gap-standalone-1"),
+        "standalone account must NOT auto-join pools without explicit pool_ids membership"
+    );
+    assert!(
+        !snap
+            .raw
+            .pools
+            .iter()
+            .any(|p| p.id.as_str() == "no-such-pool"),
+        "unknown pool ids must be skipped, never invented"
     );
     // The built-in virtual pools keep it as well.
     let virtual_gemini = snap
