@@ -305,7 +305,13 @@ fn expected_slots(
             }
         }
     };
-    let n = vm2_slot::capacity::effective_slot_count(&js, &JsValue::object(), &opts, env);
+    // Read the real routing file (same fallback as `kernel_config.rs` writing
+    // `kernel.json`): with an empty routing object a custom `routing.slot_capacity`
+    // would be ignored here while still shaping the written `slots_per_worker`,
+    // so `kernel_slots_differ` would keep flagging a mismatch that a reload can
+    // never fix.
+    let routing = routing_file(root, env).unwrap_or_else(JsValue::object);
+    let n = vm2_slot::capacity::effective_slot_count(&js, &routing, &opts, env);
     vm2_slot::engine::KERNEL_NATIVE_SLOT_COUNT.min(1f64.max(n))
 }
 
