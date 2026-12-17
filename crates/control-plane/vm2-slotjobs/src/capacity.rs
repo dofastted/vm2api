@@ -36,6 +36,16 @@ pub const NODE_MEMORY_STALE_MS: i64 = 120_000;
 const EVENT_REPEAT_MS: i64 = 60 * 60 * 1000;
 const MIB: f64 = 1024.0 * 1024.0;
 
+/// Rate limit of [`CapacityReconciler::emit`]: true when `key` was last emitted more than
+/// `EVENT_REPEAT_MS` ago (or never), and records this emission.
+fn event_due(last: &mut HashMap<String, i64>, key: String, now: i64) -> bool {
+    if now - last.get(&key).copied().unwrap_or(0) < EVENT_REPEAT_MS {
+        return false;
+    }
+    last.insert(key, now);
+    true
+}
+
 /// `readSlotCgroupStats(vm)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CgroupStats {
@@ -189,12 +199,9 @@ impl CapacityReconciler {
     fn emit(&self, kind: &str, id: &str, label: String, repeat_key: Option<&str>) {
         if let Some(k) = repeat_key {
             let key = format!("{kind}:{id}:{k}");
-            let now = self.now();
-            let mut m = self.last_event.lock();
-            if now - m.get(&key).copied().unwrap_or(0) < EVENT_REPEAT_MS {
+            if !event_due(&mut self.last_event.lock(), key, self.now()) {
                 return;
             }
-            m.insert(key, now);
         }
         tracing::warn!(target: "slot-capacity", "{kind} {id} {label}");
         self.d
@@ -211,6 +218,9 @@ impl CapacityReconciler {
     ) -> Value {
         let id = vm_id(vm);
         let Some(stats) = stats else {
+            // The skip used to be silent: a slot whose cgroup stats cannot be read keeps its
+            // creation-time limits and never reaches its plan target. Once per hour per slot.
+            self.emit("stats_unreadable", &id, String::new(), Some("skip"));
             return json!({ "vm_id": id, "skipped": "stats_unreadable" });
         };
         let prev = self.counters.lock().insert(id.clone(), stats);
@@ -474,4 +484,32 @@ where
     .await;
     out.extend(done.into_iter().flatten());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_due_repeats_after_one_hour_per_key() {
+        // Wall-clock milliseconds, as the production clock supplies them.
+        let t0 = 1_700_000_000_000;
+        let mut last = HashMap::new();
+        let key = "stats_unreadable:vm-1:skip".to_owned();
+        assert!(event_due(&mut last, key.clone(), t0));
+        assert!(!event_due(&mut last, key.clone(), t0 + 30_000));
+        assert!(!event_due(&mut last, key.clone(), t0 + EVENT_REPEAT_MS - 1));
+        assert!(event_due(&mut last, key, t0 + EVENT_REPEAT_MS));
+        // Another slot and another event kind keep their own clock.
+        assert!(event_due(
+            &mut last,
+            "stats_unreadable:vm-2:skip".to_owned(),
+            t0 + 30_000
+        ));
+        assert!(event_due(
+            &mut last,
+            "memory_raised:vm-1:skip".to_owned(),
+            t0 + 30_000
+        ));
+    }
 }

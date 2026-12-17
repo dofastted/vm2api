@@ -19,6 +19,7 @@ Node 基准：2.0.148.2（工作树 `src/`）。U1（12-10 用户决定）：Nod
 | S9-11 | vm-test-schedule.mjs:694-720、826 | 每槽一个 croner 任务 + 每 60 秒续窗扫描 | 1 秒任务向端口要「已到点的槽」并各自起任务；60 秒扫描同 Node | cron 计算与时区在 vm2-monitors `cron`（S9c）；这里只负责节拍与单飞 |
 | S9-12 | kernel-watchdog.mjs:388 `healBridgesOffPath` | 桥修复在后台跑，跳过上一轮还没完的 | 相同（`BridgeHealer::heal_off_path`）；探测判死的代理照样按其原绑定重启 kin-egress，不换绑 | 与 D13 一致 |
 | S9-13（SAFEFIX L1） | slot-capacity-reconciler.mjs:115-310 | 扩内存 / pids 只过滤 KVM、Codex 和状态 | Docker 槽另外跳过 PG 待删队列里的、迁移中的、看门狗 hold 中的（`auto_skip_reason`，与复活 / 看门狗 / 收尸同一条规则）；被跳过的槽仍计入本机内存预算 | 硬规矩「后台任务不碰待删、迁移中、被 hold 的槽」。线上全是 KVM 槽（本任务整个跳过 KVM），影响 0 |
+| S9-14 | slot-capacity-reconciler.mjs:150 | `stats` 为 null 时直接返回 `skipped: stats_unreadable`，不留任何日志 | 同样跳过，但每槽每小时发一条 `stats_unreadable`（target `slot-capacity` 的 warn + ActionLog，走 `emit` 既有的按 key 限频） | 读不到 cgroup 统计的槽会一直停在创建时的限额、永远到不了计划目标，而这条以前没有任何迹象，只能从「限额没涨」反推 |
 
 ## 未在本包实现（属于别的包，见 README 清单）
 
