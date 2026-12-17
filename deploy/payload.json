@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.17-codex-kernel-0.5.20",
-  "crag_release": "payload-2026.12.17-crag-6.0.29",
+  "crag_release": "payload-2026.12.17-crag-6.0.30",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.29-crag-v2",
+      "asset": "crag-v2-amd64-v6.0.30-crag-v2",
       "size": 824496,
-      "sha256": "132f2d58e7877d6b431912303ab9f7e56df60530ad413987be2b8eca0577ea6d"
+      "sha256": "7cc1224ac38d0ed0db1210223c30dafdb4661e1d71687eed161c47b240f4b1ce"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.29-crag-v2.payload.enc",
-      "size": 9894036,
-      "sha256": "53b7d2ddfc29cfdb5f7affda9435ac8f113ddde6ff219fe078ba75a66f61c803"
+      "asset": "crag-v2-amd64-v6.0.30-crag-v2.payload.enc",
+      "size": 10070884,
+      "sha256": "1c10d3a584a5ee29403a0182ba5a279ac6087825bb97171f8372d22e1af08efc"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.29-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.30-manifest.json",
       "size": 3481,
-      "sha256": "1b1bdbdffdefb4482fe121d264ecb24c7f4f4ab1a855341123b1d21a3c15e1af"
+      "sha256": "be627a14373acf4e2ce02ef3f37ede85308ba7ed8236d0860b1d5a4f5e525419"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204309855,
-      "sha256": "b1438b0b03bd2821fa06ec795b42126232f1c3477a30f5905c7a8a5a4d3960ae"
+      "size": 204485881,
+      "sha256": "1ae6955087a866f24299d0b70465c23546aecdc2430dd82ef0f42963d1fd4985"
     }
   ]
 }
