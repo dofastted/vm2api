@@ -305,7 +305,13 @@ fn expected_slots(
             }
         }
     };
-    let n = vm2_slot::capacity::effective_slot_count(&js, &JsValue::object(), &opts, env);
+    // Read the real routing file (same fallback as `kernel_config.rs` writing
+    // `kernel.json`): with an empty routing object a custom `routing.slot_capacity`
+    // would be ignored here while still shaping the written `slots_per_worker`,
+    // so `kernel_slots_differ` would keep flagging a mismatch that a reload can
+    // never fix.
+    let routing = routing_file(root, env).unwrap_or_else(JsValue::object);
+    let n = vm2_slot::capacity::effective_slot_count(&js, &routing, &opts, env);
     vm2_slot::engine::KERNEL_NATIVE_SLOT_COUNT.min(1f64.max(n))
 }
 
@@ -679,5 +685,41 @@ mod tests {
         assert_eq!(res["rust_ok"], json!(true));
         assert_eq!(res["rust"]["engine"], json!("codex"));
         assert_ne!(res["rust"]["reason"], json!("engine_not_rust"));
+    }
+
+    #[test]
+    fn expected_slots_reads_the_real_routing_file_for_slot_capacity() {
+        // A custom `routing.slot_capacity.plan` must shape `expected_slots` the same way
+        // it shapes the `slots_per_worker` written into `kernel.json` (kernel_config reads
+        // the real routing file). With the old empty-routing object the two numbers could
+        // diverge and `kernel_slots_differ` would flag a mismatch a reload cannot fix.
+        let dir = std::env::temp_dir().join(format!("kin-expected-slots-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("config")).ok();
+        std::fs::write(
+            dir.join("config/routing.json"),
+            r#"{"slot_capacity": {"plans": {"default": 8}}}"#,
+        )
+        .ok();
+        let env = SlotEnv::empty();
+        let host = StubCodexInferenceHost {
+            codex_calls: AtomicUsize::new(0),
+        };
+        // 4g / 896 pids keep `fits` (12) above the plan so the plan is the binding term.
+        let vm = json!({
+            "id": "vm-slots-1",
+            "platform": "anthropic",
+            "machine": { "memory": "4g", "pids_limit": 896 }
+        });
+        let expected = expected_slots(
+            &host,
+            &dir,
+            &env,
+            &vm,
+            Path::new("/nonexistent-home"),
+            &JsValue::object(),
+            &json!({ "ok": true }),
+        );
+        assert_eq!(expected, 8.0, "plan from the routing file must be honored");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
