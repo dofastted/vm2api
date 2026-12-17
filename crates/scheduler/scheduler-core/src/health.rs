@@ -29,6 +29,12 @@ pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
 pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
 pub const TRANSIENT_SINK_RECOVERY_WINDOW_MS: u64 = 300_000;
 const ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC: u64 = 30;
+/// Consecutive anti-avalanche soft sinks (429/529 downgraded to sink-only because the node was
+/// the last dispatchable one in its pool) after which the next one takes a bounded break.
+const ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD: u32 = 3;
+/// Upper bound for the bounded anti-avalanche break. Kept below the default pool
+/// `recovery_wait_ms` (30s) so Pass 2 waits the break out instead of returning `pool_exhausted`.
+const ANTI_AVALANCHE_BREAK_MS: u64 = 15_000;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
 const RATE_LIMIT_429_LADDER_MS: &[u64] = &[8_000, 15_000, 30_000, 60_000];
@@ -102,6 +108,16 @@ fn is_last_dispatchable_node_in_pool(
         }
     }
     true
+}
+
+/// Duration of the bounded anti-avalanche break: what the normal cooldown path would choose
+/// (Retry-After / header reset when present, else the first ladder step), capped at
+/// `ANTI_AVALANCHE_BREAK_MS`. A zero Retry-After counts as absent.
+fn anti_avalanche_break_ms(normal_dur_ms: Option<u64>, first_ladder_step_ms: u64) -> u64 {
+    normal_dur_ms
+        .filter(|&ms| ms > 0)
+        .unwrap_or(first_ladder_step_ms)
+        .min(ANTI_AVALANCHE_BREAK_MS)
 }
 
 fn resolve_cooldown_scope(
@@ -619,8 +635,22 @@ pub fn apply_failure(
                     || header_reset_ms.is_some()
                     || retry_ms.is_some_and(|ms| ms >= 2_000)
                     || quota_near_limit;
-                let apply_cooldown =
-                    wants_cooldown && (!is_last_dispatchable_in_pool || deterministic_rate_limit);
+                let bounded_break = is_last_dispatchable_in_pool
+                    && !deterministic_rate_limit
+                    && st.anti_avalanche_soft_sinks >= ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD;
+                let apply_cooldown = (wants_cooldown
+                    && (!is_last_dispatchable_in_pool || deterministic_rate_limit))
+                    || bounded_break;
+                // Bounded break: after ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD consecutive
+                // sink-only downgrades on the last dispatchable node, the next non-deterministic
+                // 429 takes one short real cooldown instead of absorbing 429s forever.
+                if is_last_dispatchable_in_pool && !deterministic_rate_limit {
+                    st.anti_avalanche_soft_sinks = if bounded_break {
+                        0
+                    } else {
+                        st.anti_avalanche_soft_sinks.saturating_add(1)
+                    };
+                }
 
                 // Sink on 429 (global restricted_band = 1) EXCEPT when an ApiEndpoint enters a
                 // timed cooldown — otherwise `sink_seq > 0` leaves it permanently stuck in
@@ -639,19 +669,23 @@ pub fn apply_failure(
 
                 if apply_cooldown {
                     if scope.as_str() == "*" {
-                        let dur_ms = match retry_ms {
-                            Some(ms) => ms,
-                            None => {
-                                let step = if lease.is_probe_one {
-                                    st.node_cooldown_step
-                                } else {
-                                    let s = st.node_cooldown_step;
-                                    st.node_cooldown_step = (st.node_cooldown_step + 1)
-                                        .min(RATE_LIMIT_429_LADDER_MS.len() as u32 - 1);
-                                    s
-                                };
-                                RATE_LIMIT_429_LADDER_MS
-                                    [(step as usize).min(RATE_LIMIT_429_LADDER_MS.len() - 1)]
+                        let dur_ms = if bounded_break {
+                            anti_avalanche_break_ms(retry_ms, RATE_LIMIT_429_LADDER_MS[0])
+                        } else {
+                            match retry_ms {
+                                Some(ms) => ms,
+                                None => {
+                                    let step = if lease.is_probe_one {
+                                        st.node_cooldown_step
+                                    } else {
+                                        let s = st.node_cooldown_step;
+                                        st.node_cooldown_step = (st.node_cooldown_step + 1)
+                                            .min(RATE_LIMIT_429_LADDER_MS.len() as u32 - 1);
+                                        s
+                                    };
+                                    RATE_LIMIT_429_LADDER_MS
+                                        [(step as usize).min(RATE_LIMIT_429_LADDER_MS.len() - 1)]
+                                }
                             }
                         };
                         if dur_ms > 0 {
@@ -692,25 +726,29 @@ pub fn apply_failure(
                         } else {
                             MODEL_COOLDOWN_LADDER_MS
                         };
-                        let dur_ms = match retry_ms {
-                            Some(ms) => ms,
-                            None => {
-                                let entry = st.model_cooldowns.entry(scope.clone()).or_insert(
-                                    ModelCooldownEntry {
-                                        until_ms: 0,
-                                        reason: CompactString::const_new("rate_limit_429"),
-                                        ladder_step: 0,
-                                    },
-                                );
-                                let step = if lease.is_probe_one {
-                                    entry.ladder_step
-                                } else {
-                                    let s = entry.ladder_step;
-                                    entry.ladder_step =
-                                        (entry.ladder_step + 1).min(ladder.len() as u32 - 1);
-                                    s
-                                };
-                                ladder[(step as usize).min(ladder.len() - 1)]
+                        let dur_ms = if bounded_break {
+                            anti_avalanche_break_ms(retry_ms, ladder[0])
+                        } else {
+                            match retry_ms {
+                                Some(ms) => ms,
+                                None => {
+                                    let entry = st.model_cooldowns.entry(scope.clone()).or_insert(
+                                        ModelCooldownEntry {
+                                            until_ms: 0,
+                                            reason: CompactString::const_new("rate_limit_429"),
+                                            ladder_step: 0,
+                                        },
+                                    );
+                                    let step = if lease.is_probe_one {
+                                        entry.ladder_step
+                                    } else {
+                                        let s = entry.ladder_step;
+                                        entry.ladder_step =
+                                            (entry.ladder_step + 1).min(ladder.len() as u32 - 1);
+                                        s
+                                    };
+                                    ladder[(step as usize).min(ladder.len() - 1)]
+                                }
                             }
                         };
                         if dur_ms > 0 {
@@ -721,7 +759,7 @@ pub fn apply_failure(
                                     ladder_step: 0,
                                 },
                             );
-                            if retry_ms.is_some() && !lease.is_probe_one {
+                            if retry_ms.is_some() && !lease.is_probe_one && !bounded_break {
                                 entry.ladder_step =
                                     (entry.ladder_step + 1).min(ladder.len() as u32 - 1);
                             }
@@ -765,26 +803,46 @@ pub fn apply_failure(
                         .retry_after_sec
                         .is_some_and(|s| s >= ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC);
                 let scope = resolve_cooldown_scope(lease, failure, true);
+                let bounded_break = is_last_dispatchable_in_pool
+                    && !deterministic_overload
+                    && st.anti_avalanche_soft_sinks >= ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD;
+                // Bounded break: after ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD consecutive
+                // sink-only downgrades on the last dispatchable node, the next non-deterministic
+                // 529 takes one short real cooldown instead of absorbing 529s forever.
                 if is_last_dispatchable_in_pool && !deterministic_overload {
+                    st.anti_avalanche_soft_sinks = if bounded_break {
+                        0
+                    } else {
+                        st.anti_avalanche_soft_sinks.saturating_add(1)
+                    };
+                }
+                if is_last_dispatchable_in_pool && !deterministic_overload && !bounded_break {
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     st.sink_seq = seq;
                     st.sink_is_rate_limit = true;
                     st.sink_expires_at_ms = 0;
                     emit_sunk = true;
                 } else if scope.as_str() == "*" {
-                    let dur_ms = match failure.retry_after_sec {
-                        Some(s) => s.saturating_mul(1000),
-                        None => {
-                            let step = if lease.is_probe_one {
-                                st.node_cooldown_step
-                            } else {
-                                let s = st.node_cooldown_step;
-                                st.node_cooldown_step = (st.node_cooldown_step + 1)
-                                    .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                                s
-                            };
-                            MODEL_COOLDOWN_LADDER_MS
-                                [(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)]
+                    let dur_ms = if bounded_break {
+                        anti_avalanche_break_ms(
+                            failure.retry_after_sec.map(|s| s.saturating_mul(1000)),
+                            MODEL_COOLDOWN_LADDER_MS[0],
+                        )
+                    } else {
+                        match failure.retry_after_sec {
+                            Some(s) => s.saturating_mul(1000),
+                            None => {
+                                let step = if lease.is_probe_one {
+                                    st.node_cooldown_step
+                                } else {
+                                    let s = st.node_cooldown_step;
+                                    st.node_cooldown_step = (st.node_cooldown_step + 1)
+                                        .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                                    s
+                                };
+                                MODEL_COOLDOWN_LADDER_MS
+                                    [(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)]
+                            }
                         }
                     };
                     let target_until = now_ms.saturating_add(dur_ms);
@@ -827,19 +885,26 @@ pub fn apply_failure(
                                 reason: CompactString::const_new("overloaded_529"),
                                 ladder_step: 0,
                             });
-                    let dur_ms = match failure.retry_after_sec {
-                        Some(s) => s.saturating_mul(1000),
-                        None => {
-                            let step = if lease.is_probe_one {
-                                entry.ladder_step
-                            } else {
-                                let s = entry.ladder_step;
-                                entry.ladder_step = (entry.ladder_step + 1)
-                                    .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                                s
-                            };
-                            MODEL_COOLDOWN_LADDER_MS
-                                [(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)]
+                    let dur_ms = if bounded_break {
+                        anti_avalanche_break_ms(
+                            failure.retry_after_sec.map(|s| s.saturating_mul(1000)),
+                            MODEL_COOLDOWN_LADDER_MS[0],
+                        )
+                    } else {
+                        match failure.retry_after_sec {
+                            Some(s) => s.saturating_mul(1000),
+                            None => {
+                                let step = if lease.is_probe_one {
+                                    entry.ladder_step
+                                } else {
+                                    let s = entry.ladder_step;
+                                    entry.ladder_step = (entry.ladder_step + 1)
+                                        .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                                    s
+                                };
+                                MODEL_COOLDOWN_LADDER_MS
+                                    [(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)]
+                            }
                         }
                     };
                     let target_until = now_ms.saturating_add(dur_ms);
@@ -1565,6 +1630,7 @@ pub fn record_healthy_recovery(
         st.sink_is_rate_limit = false;
         st.sink_expires_at_ms = 0;
         st.consecutive_failures = 0;
+        st.anti_avalanche_soft_sinks = 0;
         if !st.schedulable
             && st.unschedulable_reason.as_deref() == Some("no_ready_api_key")
             && st.temp_unschedulable_reason.as_deref() == Some("all_api_keys_cooling")
@@ -1723,6 +1789,7 @@ pub fn unrest_node(
                         }
                     }
                     st.consecutive_failures = 0;
+                    st.anti_avalanche_soft_sinks = 0;
                     st.probe_in_flight = false;
                     st.last_probe_at_ms = 0;
                     for (m, _) in st.model_cooldowns.drain() {

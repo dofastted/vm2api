@@ -7695,6 +7695,26 @@ impl SchedulerEngine {
             .unwrap_or((0, 0, false, 0))
     }
 
+    /// Helper for tests: consecutive anti-avalanche soft sinks of a node (429/529 downgraded to
+    /// sink-only because the node was the last dispatchable one in its pool).
+    pub fn anti_avalanche_soft_sinks(&self, node_key: &str) -> u32 {
+        self.nodes
+            .get(node_key)
+            .map(|rt| rt.inner.lock().anti_avalanche_soft_sinks)
+            .unwrap_or(0)
+    }
+
+    /// Helper for tests: `until_ms` of a node/model cooldown entry (`0` = no entry).
+    pub fn model_cooldown_until_ms(&self, node_key: &str, model: &str) -> u64 {
+        self.nodes
+            .get(node_key)
+            .and_then(|rt| {
+                let st = rt.inner.lock();
+                st.model_cooldowns.get(model).map(|mc| mc.until_ms)
+            })
+            .unwrap_or(0)
+    }
+
     /// Helper for tests: `(transient_ban_until_ms, cause, hold)` of a node (R1/R2).
     pub fn transient_ban_snapshot(
         &self,
