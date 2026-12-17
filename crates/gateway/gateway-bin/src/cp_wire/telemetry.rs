@@ -345,6 +345,44 @@ impl PoolHealth {
     }
 }
 
+/// Build the telemetry update for one kernel health answer (`refresh` → `on_answer`).
+///
+/// Pure capacity exhaustion (`ready_slots == 0` on an otherwise healthy, non-recovering
+/// kernel with a live cli process) is NOT kernel business: `health::busy` would flag it via
+/// `!cli_ready + cli_pid > 0` and block even sticky sessions in the admission CAS. It is
+/// therefore carved out of `kernel_busy` here and left to the numeric `kernel_ready_slots`
+/// gate, which exempts resident sessions; `recovering` / `healthy: false` keep the busy guard.
+fn health_probe_update(key: &str, dp: DataPath, kept: &Value) -> Value {
+    let unanswered = (dp == DataPath::Direct && !direct_worker_answered(kept))
+        || (dp == DataPath::Ssh
+            && kept.get("status").and_then(Value::as_f64) == Some(0.0)
+            && kept.get("ok") != Some(&Value::Bool(true)));
+    if unanswered {
+        return serde_json::json!({ "node_key": key, "schedulable": false, "unschedulable_reason": "worker_unhealthy" });
+    }
+    let mut busy = vm2_schedcfg::gate::kernel_busy(Some(kept));
+    if busy
+        && vm2_schedcfg::gate::extract_kernel_ready_slots(Some(kept)) == Some(0)
+        && kept.get("healthy") != Some(&Value::Bool(false))
+        && kept.get("recovering") != Some(&Value::Bool(true))
+        && kept
+            .get("cli_pid")
+            .and_then(Value::as_f64)
+            .is_some_and(|p| p > 0.0)
+    {
+        busy = false;
+    }
+    let ok = kept.get("ok") == Some(&Value::Bool(true)) || busy;
+    serde_json::json!({
+        "node_key": key,
+        "schedulable": ok,
+        "unschedulable_reason": if ok { Value::Null } else { Value::from("worker_unhealthy") },
+        "kernel_busy": busy,
+        "kernel_ready_slots": vm2_schedcfg::gate::extract_kernel_ready_slots(Some(kept)),
+        "runtime_max_concurrency": vm2_schedcfg::gate::extract_kernel_max_concurrency(Some(kept)),
+    })
+}
+
 impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
     fn housekeeping<'a>(&'a self) -> BoxFut<'a, ()> {
         Box::pin(async {})
@@ -382,40 +420,7 @@ impl vm2_slotjobs::misc::PoolHealthPort for PoolHealth {
                 .cache
                 .record(&id, dp, value, started, now, timeout, ttl);
             let key = format!("claude_vm:{id}");
-            let unanswered = (dp == DataPath::Direct && !direct_worker_answered(&kept))
-                || (dp == DataPath::Ssh
-                    && kept.get("status").and_then(Value::as_f64) == Some(0.0)
-                    && kept.get("ok") != Some(&Value::Bool(true)));
-            let update = if unanswered {
-                serde_json::json!({ "node_key": key, "schedulable": false, "unschedulable_reason": "worker_unhealthy" })
-            } else {
-                let mut busy = vm2_schedcfg::gate::kernel_busy(Some(&kept));
-                // Pure capacity exhaustion (`ready_slots == 0` on an otherwise healthy,
-                // non-recovering kernel with a live cli process) is NOT kernel business:
-                // `health::busy` would flag it via `!cli_ready + cli_pid > 0` and block even
-                // sticky sessions in the admission CAS. Leave it to the numeric
-                // `kernel_ready_slots` gate, which exempts resident sessions.
-                if busy
-                    && vm2_schedcfg::gate::extract_kernel_ready_slots(Some(&kept)) == Some(0)
-                    && kept.get("healthy") != Some(&Value::Bool(false))
-                    && kept.get("recovering") != Some(&Value::Bool(true))
-                    && kept
-                        .get("cli_pid")
-                        .and_then(Value::as_f64)
-                        .is_some_and(|p| p > 0.0)
-                {
-                    busy = false;
-                }
-                let ok = kept.get("ok") == Some(&Value::Bool(true)) || busy;
-                serde_json::json!({
-                    "node_key": key,
-                    "schedulable": ok,
-                    "unschedulable_reason": if ok { Value::Null } else { Value::from("worker_unhealthy") },
-                    "kernel_busy": busy,
-                    "kernel_ready_slots": vm2_schedcfg::gate::extract_kernel_ready_slots(Some(&kept)),
-                    "runtime_max_concurrency": vm2_schedcfg::gate::extract_kernel_max_concurrency(Some(&kept)),
-                })
-            };
+            let update = health_probe_update(&key, dp, &kept);
             (self.on_answer)(update);
         })
     }
@@ -629,5 +634,80 @@ impl LiveSources {
             per_slot,
             external,
         }
+    }
+}
+
+#[cfg(test)]
+mod health_probe_update_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn dp_direct() -> DataPath {
+        DataPath::Direct
+    }
+
+    #[test]
+    fn pure_capacity_exhaustion_is_not_kernel_busy_but_is_reported_as_ready_slots() {
+        // Full kernel: healthy, not recovering, cli process alive, zero free slots.
+        let kept = json!({
+            "ok": true, "healthy": true, "ready": true, "ready_slots": 0, "cli_pid": 1234
+        });
+        let u = health_probe_update("claude_vm:vm1", dp_direct(), &kept);
+        assert_eq!(
+            u["kernel_busy"],
+            json!(false),
+            "pure capacity must not flip busy"
+        );
+        assert_eq!(u["kernel_ready_slots"], json!(0));
+        assert_eq!(u["schedulable"], json!(true));
+    }
+
+    #[test]
+    fn recovering_stays_kernel_busy() {
+        let kept = json!({
+            "ok": true, "healthy": true, "ready": true, "ready_slots": 0, "recovering": true, "cli_pid": 1234
+        });
+        let u = health_probe_update("claude_vm:vm1", dp_direct(), &kept);
+        assert_eq!(
+            u["kernel_busy"],
+            json!(true),
+            "recovery keeps the busy guard"
+        );
+    }
+
+    #[test]
+    fn unhealthy_kernel_stays_busy() {
+        let kept = json!({
+            "ok": true, "healthy": false, "ready": true, "ready_slots": 0, "cli_pid": 1234
+        });
+        let u = health_probe_update("claude_vm:vm1", dp_direct(), &kept);
+        assert_eq!(
+            u["kernel_busy"],
+            json!(true),
+            "unhealthy keeps the busy guard"
+        );
+    }
+
+    #[test]
+    fn free_kernel_reports_ready_slots_and_no_busy() {
+        let kept = json!({
+            "ok": true, "healthy": true, "ready": true, "ready_slots": 12, "cli_pid": 1234
+        });
+        let u = health_probe_update("claude_vm:vm1", dp_direct(), &kept);
+        assert_eq!(u["kernel_busy"], json!(false));
+        assert_eq!(u["kernel_ready_slots"], json!(12));
+        assert_eq!(u["schedulable"], json!(true));
+    }
+
+    #[test]
+    fn direct_unanswered_marks_worker_unhealthy_without_capacity_fields() {
+        let kept = json!({ "status": 500 });
+        let u = health_probe_update("claude_vm:vm1", dp_direct(), &kept);
+        assert_eq!(u["schedulable"], json!(false));
+        assert_eq!(u["unschedulable_reason"], json!("worker_unhealthy"));
+        assert!(
+            u.get("kernel_ready_slots").is_none(),
+            "unanswered carries no capacity fact"
+        );
     }
 }
