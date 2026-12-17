@@ -182,6 +182,27 @@ test('pre-dispatch: a banned shared device blocks a trusted key but not a relay 
   assert.equal(devices.lookups.at(-1).sessionId, SESSION)
 })
 
+test('similar refusal hits block and update guard stats without recording device strikes', async () => {
+  const inbound = inboundWith('Summarize the changes in the current workspace and list pending reviews. '.repeat(12))
+  const devices = { ...fakeDeviceStore(), findBan: () => null }
+  const hits = []
+  const repo = {
+    get: () => null,
+    nearest: () => ({ fingerprint: 'previous-refusal', score: 0.95, error_message: 'I cannot help with that.' }),
+    recordHit: (fingerprint) => hits.push(fingerprint),
+  }
+
+  for (const requestId of ['first', 'retry']) {
+    const { decision, policy } = await evaluate(trustedReq, inbound, devices, repo)
+    assert.equal(decision.action, 'block')
+    assert.equal(decision.kind, 'similar')
+    assert.equal(decision.final_state, 'refusal_similar')
+    commitProtocolBlock(decision, { repo, devices, policy, requestId })
+  }
+  assert.deepEqual(hits, ['previous-refusal', 'previous-refusal'])
+  assert.equal(devices.violations.length, 0)
+})
+
 test('stored refusal hit: relay key writes no device ban, trusted key does', async () => {
   const inbound = inboundWith('a prompt that was refused before')
   const fp = refusalFingerprint(inbound, inbound)
