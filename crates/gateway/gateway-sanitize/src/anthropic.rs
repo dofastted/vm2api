@@ -3259,7 +3259,7 @@ impl AnthropicPreSanitizer {
         //    - Explicit virtualization (`ctx.virtual_cwd` non-empty) + caller supplied valid `pwd`:
         //      rewrite request paths to `trimmed_vcwd` (recording reverse mappings in `draft.id_map`)
         //      and emit `outbound_caller_cwd = Some(trimmed_vcwd)`.
-        //    - Automatic cross-OS virtualization (`ctx.virtual_cwd == None`, non-ApiDirect slot):
+        //    - Automatic cross-OS virtualization on slots with virtualized paths:
         //      whenever `detected_cwd` mismatches the target slot's effective OS family (e.g. macOS
         //      `/Users/...` or Windows `C:\...` targeting a Linux slot, or Linux `/home/...` targeting
         //      a virtual `darwin`/`win32` slot), automatically derive
@@ -3268,7 +3268,7 @@ impl AnthropicPreSanitizer {
         //    - Same-OS virtualization off (`ctx.virtual_cwd == None`) + caller supplied valid `pwd`:
         //      emit `outbound_caller_cwd = Some(detected_cwd)` verbatim.
         //    - Caller did NOT supply a valid `pwd` (regardless of `ctx.virtual_cwd`):
-        //      emit `outbound_caller_cwd = None` so CRAG uses the VM's current system path.
+        //      emit `outbound_caller_cwd = None`.
         let detected_cwd = draft
             .detected_caller_cwd
             .clone()
@@ -3288,7 +3288,10 @@ impl AnthropicPreSanitizer {
             .or_else(|| explicit_vcwd.and_then(gateway_ir::detect_cwd_os_family))
             .unwrap_or(gateway_ir::CwdOsFamily::Linux);
 
-        if let Some(trimmed_vcwd) = explicit_vcwd {
+        // CRAG forwards tool calls to the client. Project paths in both the prompt and tool
+        // history must refer to that same client, even when the VM runs a different OS.
+        let use_slot_paths = ctx.channel != TargetChannel::CcNativeCrag;
+        if let Some(trimmed_vcwd) = explicit_vcwd.filter(|_| use_slot_paths) {
             let rewrote = self.apply_virtual_cwd_rewrite(
                 draft,
                 trimmed_vcwd,
@@ -3306,7 +3309,7 @@ impl AnthropicPreSanitizer {
             } else {
                 outbound_cwd = None;
             }
-        } else if !ctx.is_exempt_api_direct() {
+        } else if use_slot_paths && !ctx.is_exempt_api_direct() {
             if let Some(ref caller_cwd) = detected_cwd {
                 if !is_protected_system_root(caller_cwd) {
                     if let Some(auto_vcwd) = gateway_ir::derive_cross_os_virtual_cwd(
@@ -5080,7 +5083,7 @@ mod tests {
         req.after_parse();
 
         let mut draft = AttemptDraft::from_shared(Arc::new(req));
-        let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-9");
+        let mut ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-9");
         ctx.account_id = CompactString::const_new("acct-9");
         ctx.slot_rewrite_required = true;
         ctx.tool_id_seed = Some(CompactString::const_new(
@@ -5949,7 +5952,7 @@ mod tests {
     }
 
     #[test]
-    fn lowercase_bash_and_dotted_tools_map_to_mcp_ext_and_foreign_paths_and_platform_scrubbed() {
+    fn crag_maps_client_tools_but_keeps_caller_paths_and_platform() {
         let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
             WireProtocol::Anthropic,
             "claude-sonnet-5-5",
@@ -6002,18 +6005,17 @@ mod tests {
         );
 
         let sys_text = &draft.directives()[0].text;
-        assert!(sys_text.contains("Platform: linux"));
-        assert!(!sys_text.contains("Platform: darwin"));
-        assert!(sys_text.contains("/home/ubuntu/.claude/CLAUDE.md"));
-        assert!(!sys_text.contains("/Users/alice"));
+        assert!(sys_text.contains("Platform: darwin"));
+        assert!(!sys_text.contains("Platform: linux"));
+        assert!(sys_text.contains("/Users/alice/.claude/CLAUDE.md"));
+        assert!(!sys_text.contains("/home/ubuntu"));
 
         match &draft.items()[0].block {
             FlatBlock::Text { text, .. } => {
-                assert!(text.contains("/home/ubuntu/repo/app.ts"));
-                assert!(text.contains("/home/ubuntu/.claude/projects/slug"));
+                assert!(text.contains(r"C:\Users\bob\repo\app.ts"));
+                assert!(text.contains("/home/other/.claude/projects/slug"));
                 assert!(text.contains("https://example.com/Users/keep"));
-                assert!(!text.contains(r"C:\Users\bob"));
-                assert!(!text.contains("/home/other/.claude"));
+                assert!(!text.contains("/home/ubuntu"));
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -6542,9 +6544,7 @@ mod tests {
             req
         };
 
-        // 1. Same-OS non-virtualized slot (`virtual_cwd == None`, Linux caller on Linux slot)
-        //    preserves caller's real `pwd` verbatim, while cross-OS macOS caller on Linux slot
-        //    auto-derives `<effective_work_root>/<project_slug>` with bidirectional restore!
+        // CRAG preserves the caller's working directory across OS families.
         let mut draft_same_os = AttemptDraft::from_shared(Arc::new(make_req(
             Some("# Environment\nPrimary working directory: /home/alice/my-repo/\nPlatform: linux"),
             "Check /home/alice/my-repo/src/main.rs",
@@ -6574,20 +6574,20 @@ mod tests {
             .sanitize(&mut draft_cross_os, &ctx_kvm)
             .unwrap();
         assert!(draft_cross_os.caller_cwd_resolved);
-        assert!(draft_cross_os.caller_cwd_virtualized);
+        assert!(!draft_cross_os.caller_cwd_virtualized);
         assert_eq!(
             draft_cross_os.detected_caller_cwd.as_deref(),
             Some("/Users/alice/my-repo")
         );
         assert_eq!(
             draft_cross_os.outbound_caller_cwd.as_deref(),
-            Some("/home/user/work/my-repo")
+            Some("/Users/alice/my-repo")
         );
         assert_eq!(
             draft_cross_os
                 .id_map
                 .restore_virtual_paths_in_text("Opened /home/user/work/my-repo/src/main.rs"),
-            "Opened /Users/alice/my-repo/src/main.rs"
+            "Opened /home/user/work/my-repo/src/main.rs"
         );
 
         // 2. Virtualized slot (`virtual_cwd == Some(...)`) rewrites paths + records reverse map
@@ -6597,7 +6597,7 @@ mod tests {
             Some("# Environment\n - Current working directory: C:\\Users\\bob\\proj\\\n"),
             "Inspect C:\\Users\\bob\\proj\\Cargo.toml and C:\\Users\\bob\\.claude\\CLAUDE.md",
         )));
-        let mut ctx_virt = SlotContext::new(TargetChannel::CcNativeCrag, "slot-docker");
+        let mut ctx_virt = SlotContext::new(TargetChannel::CcNativeShm, "slot-docker");
         ctx_virt.virtual_cwd = Some("/workspace/slot-1/".to_owned());
         AnthropicPreSanitizer
             .sanitize(&mut draft_virt, &ctx_virt)
@@ -6626,7 +6626,7 @@ mod tests {
             ),
             "Read /Users/alice/my-repo/src/main.rs and /Users/alice/.claude/CLAUDE.md",
         )));
-        let mut ctx_mac_virt = SlotContext::new(TargetChannel::CcNativeCrag, "slot-mac-virt");
+        let mut ctx_mac_virt = SlotContext::new(TargetChannel::CcNativeShm, "slot-mac-virt");
         ctx_mac_virt.virtual_cwd = Some("/home/slot/work".to_owned());
         AnthropicPreSanitizer
             .sanitize(&mut draft_mac_home, &ctx_mac_virt)
@@ -6721,7 +6721,7 @@ mod tests {
             r"Inspect C:\Users\bob\win-app\src\lib.rs",
             r#"{"file_path":"C:\\Users\\bob\\win-app\\src\\lib.rs"}"#,
         );
-        let mut linux_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-linux");
+        let mut linux_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-linux");
         linux_ctx.slot_os_family = Some(compact_str::CompactString::const_new("linux"));
         linux_ctx.effective_work_root = Some("/home/kvmdev/work".to_owned());
         AnthropicPreSanitizer
@@ -6780,7 +6780,7 @@ mod tests {
             "Read /home/carol/srv-api/main.rs",
             r#"{"file_path":"/home/carol/srv-api/main.rs"}"#,
         );
-        let mut darwin_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-darwin");
+        let mut darwin_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-darwin");
         darwin_ctx.slot_os_family = Some(compact_str::CompactString::const_new("darwin"));
         darwin_ctx.effective_work_root = Some("/Users/slotmac/work".to_owned());
         AnthropicPreSanitizer
@@ -6810,7 +6810,7 @@ mod tests {
             "Read /home/carol/srv-api/main.rs",
             r#"{"file_path":"/home/carol/srv-api/main.rs"}"#,
         );
-        let mut win_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-win32");
+        let mut win_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-win32");
         win_ctx.slot_os_family = Some(compact_str::CompactString::const_new("win32"));
         win_ctx.effective_work_root = Some(r"C:\Users\slotwin\work".to_owned());
         AnthropicPreSanitizer
@@ -6924,7 +6924,7 @@ mod tests {
             "Open file:///home/carol/srv-api/src/main.rs and /home/carol/.claude/CLAUDE.md",
             r#"{"uri":"file:///home/carol/srv-api/src/main.rs"}"#,
         );
-        let mut win_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-win-b1");
+        let mut win_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-win-b1");
         win_ctx.slot_os_family = Some(compact_str::CompactString::const_new("win32"));
         win_ctx.effective_work_root = Some(r"C:\Users\slotwin\work".to_owned());
         AnthropicPreSanitizer
@@ -6965,7 +6965,7 @@ mod tests {
             r"Check C:\Users\bob\win-repo\src\lib.rs and C:\Users\bob\.claude\CLAUDE.md and c:\users\bob\notes\todo.txt",
             r#"{"file_path":"c:\\users\\bob\\notes\\todo.txt"}"#,
         );
-        let mut linux_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-linux-b4");
+        let mut linux_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-linux-b4");
         linux_ctx.slot_os_family = Some(compact_str::CompactString::const_new("linux"));
         linux_ctx.effective_work_root = Some("/home/kvmdev/work".to_owned());
         AnthropicPreSanitizer

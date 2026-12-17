@@ -27,9 +27,18 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.17-crag-6.0.30",
+        label: Some(
+            "6.0.30（推荐）CRAG 普通请求只使用调用方提供的工作目录和环境，避免注入 VM 环境与记忆路径",
+        ),
+        size: 204485881,
+        manifest_sha256: "be627a14373acf4e2ce02ef3f37ede85308ba7ed8236d0860b1d5a4f5e525419",
+        sha256: "1ae6955087a866f24299d0b70465c23546aecdc2430dd82ef0f42963d1fd4985",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.17-crag-6.0.29",
         label: Some(
-            "6.0.29（推荐）伴生 PTY 遥测独立配置/OAuth 隔离、DSR 转义边界修复、冷启动遥测回执门控（12s）与空闲脏内存自动轮转守卫（crag#111），密钥零轮换",
+            "6.0.29 伴生 PTY 遥测独立配置/OAuth 隔离、DSR 转义边界修复、冷启动遥测回执门控（12s）与空闲脏内存自动轮转守卫（crag#111），密钥零轮换",
         ),
         size: 204309855,
         manifest_sha256: "1b1bdbdffdefb4482fe121d264ecb24c7f4f4ab1a855341123b1d21a3c15e1af",
