@@ -9523,11 +9523,13 @@ mod tests {
         let wire_plain = String::from_utf8(out_plain.to_vec()).unwrap();
         assert!(!wire_plain.contains("safeguard_results"));
 
-        let mut collected = gateway_ir::CollectedFlatResponse::default();
-        collected.stop_reason = gateway_ir::FlatStopReason::ToolUse;
-        collected.safeguard_results = Some(json!([
-            { "tool_use_ids": ["toolu_CLI2"], "verdict": "approved" }
-        ]));
+        let collected = gateway_ir::CollectedFlatResponse {
+            stop_reason: gateway_ir::FlatStopReason::ToolUse,
+            safeguard_results: Some(json!([
+                { "tool_use_ids": ["toolu_CLI2"], "verdict": "approved" }
+            ])),
+            ..Default::default()
+        };
         let rendered = AnthropicResponseRenderer.render(&collected).unwrap();
         let body: serde_json::Value = serde_json::from_slice(&rendered.body).unwrap();
         assert_eq!(
