@@ -559,3 +559,45 @@ fn saving_a_row_read_before_a_passive_update_does_not_revert_it() {
         "operator_clear"
     );
 }
+
+/// Blue-green promotion re-hydrates the book from PG: rows the old leader flushed after this
+/// standby booted replace the standby's stale copy; windows the standby itself observed later are
+/// kept.
+#[test]
+fn promotion_rehydrate_takes_newer_pg_rows_and_keeps_newer_hot_windows() {
+    // Standby booted with the row as it was at NOW.
+    let standby = book_with_row();
+    standby
+        .ingest_passive_headers(&event(NOW), NOW as f64)
+        .unwrap();
+
+    // Meanwhile the old leader served more traffic and flushed it during demote.
+    let leader = book_with_row();
+    leader
+        .ingest_passive_headers(&event(NOW), NOW as f64)
+        .unwrap();
+    let mut later = event(NOW + 60_000);
+    later.five_hour = Some(win(Some(0.37), Some(NOW + 2 * HOUR), Some("allowed")));
+    later.seven_day_oi = Some(win(Some(0.21), Some(NOW + 96 * HOUR), Some("allowed")));
+    let flushed = leader
+        .ingest_passive_headers(&later, (NOW + 60_000) as f64)
+        .unwrap();
+
+    let stored = standby.load(pg_round_trip(&flushed));
+    let q = quota_of(&stored, NOW + 61_000);
+    assert_eq!(q["utilization_5h"], json!(0.37), "newer PG row wins");
+    assert_eq!(q["utilization_7d_oi"], json!(0.21));
+
+    // A window the promoted node observed after the PG row stays.
+    let mut own = event(NOW + 90_000);
+    own.five_hour = Some(win(Some(0.40), Some(NOW + 2 * HOUR), Some("allowed")));
+    own.seven_day = None;
+    own.seven_day_oi = None;
+    standby
+        .ingest_passive_headers(&own, (NOW + 90_000) as f64)
+        .unwrap();
+    let stored = standby.load(pg_round_trip(&flushed));
+    let q = quota_of(&stored, NOW + 91_000);
+    assert_eq!(q["utilization_5h"], json!(0.40), "newer hot window kept");
+    assert_eq!(q["utilization_7d_oi"], json!(0.21));
+}
