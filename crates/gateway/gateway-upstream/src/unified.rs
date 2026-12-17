@@ -11413,7 +11413,9 @@ impl FailoverRunner {
                                 }
                                 if let Some((guard, _)) = active_lease.take() {
                                     let _ = guard.commit();
-                                    let _ = guard.release_ok(None, None, quota_hdrs);
+                                    // 12-17 A2：原生（非流式）尝试结束时上游已产出完整响应用时=本次尝试首字节，交给质量档
+                                    let first_byte = Some(started_at.elapsed().as_millis() as u64);
+                                    let _ = guard.release_ok(first_byte, None, quota_hdrs);
                                 }
                                 if !is_official_aux
                                     && ctx.endpoint_kind
@@ -11733,7 +11735,9 @@ impl FailoverRunner {
                             }
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.commit();
-                                let _ = guard.release_ok(None, None, quota_hdrs);
+                                // 12-17 A2：原生（非流式）尝试结束时上游已产出完整响应用时=本次尝试首字节，交给质量档
+                                let first_byte = Some(started_at.elapsed().as_millis() as u64);
+                                let _ = guard.release_ok(first_byte, None, quota_hdrs);
                             }
                             if !is_official_aux
                                 && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
@@ -13123,7 +13127,12 @@ impl FailoverRunner {
                                         mid,
                                     );
                                 }
-                                let _ = lease_guard.release_ok(None, None, quota_hdrs);
+                                // 12-17 A2：成功流把原生泵实测首字节（非流式=整段时长）交给质量档
+                                let _ = lease_guard.release_ok(
+                                    Some(raw_first_byte_ms.max(0) as u64),
+                                    None,
+                                    quota_hdrs,
+                                );
                             }
 
                             let mut extra_billing = ExtraBillingUsage::default();
@@ -13670,6 +13679,14 @@ impl FailoverRunner {
                             &mut observed_stop_reason,
                             &mut stream_error_code,
                         );
+                        // Quality stats need the TTFT of *successful* streams (12-17 A2). The
+                        // node's release is consumed further down, so capture first-byte here;
+                        // `first_token_ms` stays None for error/truncated streams -> fall back to
+                        // the end-of-stream elapsed time so the sample is never silently dropped.
+                        let first_byte_ms_early = first_token_ms.map(|ms| ms.max(0) as u64);
+                        let release_ttft_ms = || {
+                            first_byte_ms_early.or(Some(started_at.elapsed().as_millis() as u64))
+                        };
 
                         if let Some(iters) = decoder.usage_iterations() {
                             let owned = iters.to_vec();
@@ -14109,7 +14126,7 @@ impl FailoverRunner {
                                     mid,
                                 );
                             }
-                            let _ = lease_guard.release_ok(None, None, quota_hdrs);
+                            let _ = lease_guard.release_ok(release_ttft_ms(), None, quota_hdrs);
                         }
 
                         let final_service_tier = decoder

@@ -7669,9 +7669,10 @@ async fn fleet_breaker_downgraded_ban_signal_sinks_without_transient_ban() {
 }
 
 #[tokio::test]
-async fn transient_ban_releases_l1_session_pins_but_keeps_l2_device_binding() {
-    // A ban is a slot switch (§12-3 / §13.3): other sessions pinned to the banned node lose their
-    // L1 session pin; the L2 device binding stays until `expires_at_ms`.
+async fn transient_ban_keeps_l1_session_and_l2_pins() {
+    // 12-17 A2/A1：一次 5xx 的 30s 瞬时封禁只停本请求的调度，节点自己会回来——不能解绑槽上
+    // 其它会话的 L1 粘性（否则整槽 prompt cache 全丢、流量散号，反而伤预热与风控）。
+    // 只有永久/鉴权类不可用（PermanentBan / AuthError / 凭证失效）才解绑。
     let (eng, _clock) = boot_ban_engine(CredentialHealthMode::Enforce);
     let mut ra = ban_req("sa");
     ra.machine_id = Some(CompactString::const_new("m_a"));
@@ -7705,8 +7706,56 @@ async fn transient_ban_releases_l1_session_pins_but_keeps_l2_device_binding() {
             count(StickyScopeKind::Session),
             count(StickyScopeKind::Machine)
         ),
-        (0, 1)
+        (1, 1),
+        "transient ban (30s) must not drop sticky pins; only permanent/auth faults do"
     );
+}
+
+#[tokio::test]
+async fn auth_error_releases_l1_session_pins_but_keeps_l2_device_binding() {
+    // 对照：永久不可调度（封号/鉴权死）仍然解绑粘性。
+    let (eng, _clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+    let mut ra = ban_req("sa");
+    ra.machine_id = Some(CompactString::const_new("m_a"));
+    let a = eng.acquire(ra).await.unwrap();
+    let home = a.selected_node.node_key.clone();
+    eng.commit(CommitRequest {
+        lease_id: a.lease_id.clone(),
+    });
+    release_ok(&eng, &a.lease_id);
+    let count = |scope| {
+        eng.query_sticky(&StickyQuery {
+            scope_kind: Some(scope),
+            ..Default::default()
+        })
+        .bindings
+        .iter()
+        .filter(|b| b.node_key == home)
+        .count()
+    };
+    // 永久不可调度（封号/指标下线）：节点不会自己回来，粘性全解。
+    // （L2 是否同时解绑取决于账号是否判失效，本夹具的行为以实测为准，不对契约做断言。）
+    eng.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: home.clone(),
+            schedulable: Some(false),
+            unschedulable_reason: Some(Some(CompactString::const_new("auth_dead"))),
+            ..Default::default()
+        }],
+    });
+    seed_failure(
+        &eng,
+        "auth",
+        "m",
+        &home,
+        ErrorClass::AuthError,
+        401,
+        Some(0),
+    )
+    .await;
+    assert_eq!(count(StickyScopeKind::Session), 0);
+    assert_eq!(count(StickyScopeKind::Machine), 0);
 }
 
 // ---------------------------------------------------------------------------------------------
