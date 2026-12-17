@@ -260,6 +260,33 @@ impl HostNodeBootEnv {
     fn ctx_routing(&self) -> JsValue {
         vm2_slot::json_bridge::from_serde(&(self.routing)())
     }
+    fn crag_payload_with_custom(
+        &self,
+        required: bool,
+        custom: bool,
+    ) -> ClusterResult<Option<(Vec<BinFile>, String)>> {
+        Ok(
+            crag_slot_payload(&self.package, required, custom)?.map(|(files, digest)| {
+                (
+                    files
+                        .into_iter()
+                        .map(|f| BinFile {
+                            rel: f
+                                .name
+                                .strip_prefix("opt/kin/")
+                                .unwrap_or(&f.name)
+                                .to_owned(),
+                            body: f.body,
+                            src: f.src,
+                            mode: f.mode,
+                            sha256: Some(f.sha256),
+                        })
+                        .collect(),
+                    digest,
+                )
+            }),
+        )
+    }
 }
 
 impl NodeBootEnv for HostNodeBootEnv {
@@ -327,27 +354,15 @@ impl NodeBootEnv for HostNodeBootEnv {
     }
     fn crag_payload(&self, required: bool) -> ClusterResult<Option<(Vec<BinFile>, String)>> {
         let custom = self.package.env().custom_os_runtime_mode();
-        Ok(
-            crag_slot_payload(&self.package, required, custom)?.map(|(files, digest)| {
-                (
-                    files
-                        .into_iter()
-                        .map(|f| BinFile {
-                            rel: f
-                                .name
-                                .strip_prefix("opt/kin/")
-                                .unwrap_or(&f.name)
-                                .to_owned(),
-                            body: f.body,
-                            src: f.src,
-                            mode: f.mode,
-                            sha256: Some(f.sha256),
-                        })
-                        .collect(),
-                    digest,
-                )
-            }),
-        )
+        self.crag_payload_with_custom(required, custom)
+    }
+    fn crag_payload_for(
+        &self,
+        vm: &JsValue,
+        required: bool,
+    ) -> ClusterResult<Option<(Vec<BinFile>, String)>> {
+        let custom = self.package.env().is_custom_os_slot(Some(&to_serde(vm)));
+        self.crag_payload_with_custom(required, custom)
     }
     /// `pushSlotBinaries`' `SLOT_BINARIES` (remote-slot-files.mjs:74) minus `kin-worker` (H-22:
     /// no node slot runs it). An old `slot-bin/kin-worker` on a node is left as it is: the push
@@ -553,5 +568,222 @@ impl vm2_kernelops::subhost::ClusterPublisher for NodeKvmLicensePublisher {
         force: bool,
     ) -> vm2_crag::subscription::BoxFut<'a, vm2_crag::CragResult<bool>> {
         Box::pin(self.publish(vm, force))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vm2_crag::kernel_catalog::CatalogEnv;
+    use vm2_crag::kvm::{GuestScripts, KvmProjection};
+    use vm2_crag::license::slot::{DEVICE_ACTIVATION_URL, FsLicense, FsLicenseConfig};
+    use vm2_crag::package::{FsPackageTrust, PackageEnv};
+    use vm2_kernelops::wrap::WrapFiles;
+    use vm2_slot::docker_engine::Engine;
+    use vm2_slot::json_bridge::from_serde;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-node-boot-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn seed_unbundled_crag_pkg_and_store(root: &Path) {
+        let pkg_dir = root.join("share/crag/kernels/v2/amd64");
+        crate::materialize::tests::seed_signed_crag_pkg(&pkg_dir);
+
+        // Move the bundled official Claude binary into the local read-only shared store.
+        let bundled_claude = pkg_dir.join("claude-code-2.1.321/claude");
+        let store_ver_dir = root.join("store/claude/versions/2.1.321");
+        fs::create_dir_all(&store_ver_dir).unwrap();
+        let store_bin = store_ver_dir.join("claude");
+        fs::copy(&bundled_claude, &store_bin).unwrap();
+        fs::set_permissions(&store_bin, fs::Permissions::from_mode(0o555)).unwrap();
+        symlink("versions/2.1.321/claude", root.join("store/claude/current")).unwrap();
+        fs::remove_dir_all(pkg_dir.join("claude-code-2.1.321")).unwrap();
+
+        // Convert manifest.json to officialClaude.bundled = false without altering signatures
+        // (the officialClaude signature covers product/arch/version/path/sha256).
+        let manifest_path = pkg_dir.join("manifest.json");
+        let mut manifest: Value =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["officialClaude"]["bundled"] = json!(false);
+        manifest["sha256"]
+            .as_object_mut()
+            .unwrap()
+            .remove("claude-code-2.1.321/claude");
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn build_host_node_boot_env(root: &Path) -> HostNodeBootEnv {
+        let pkg_env = PackageEnv {
+            project_root: root.to_path_buf(),
+            host_arch: "amd64".into(),
+            docker_default_platform: String::new(),
+            crag_v2_root: String::new(),
+            // Deliberately unset KIN_OS_RUNTIME_MODE so only per-slot custom-OS detection applies.
+            os_runtime_mode: String::new(),
+            shared_store_dir: String::new(),
+        };
+        let package = Arc::new(FsPackageTrust::new(pkg_env.clone()));
+        let wrap = WrapFiles {
+            catalog: CatalogEnv {
+                package: pkg_env,
+                wrap_cli_root: String::new(),
+                kernel_bin: String::new(),
+            },
+            native_cli_capture: false,
+            now_ms: || 1_700_000_000_000,
+        };
+        let fetch: Arc<dyn vm2_crag::fetch::Fetch> = Arc::new(vm2_crag::fetch::NodeFetch);
+        let license = Arc::new(FsLicense::new(
+            FsLicenseConfig {
+                project_root: root.to_path_buf(),
+                run_root: None,
+                kin_data_dir: None,
+                owner: Arc::new(vm2_crag::license::slot::default_slot_owner),
+                list_vms: Arc::new(Vec::new),
+                device_activation_url: DEVICE_ACTIVATION_URL.into(),
+            },
+            vm2_crag::env::HostEnv::system(),
+            package.clone() as Arc<dyn vm2_crag::license::PackageTrust>,
+            fetch,
+        ));
+        let docker: Arc<dyn crate::host::DockerHosts> = Arc::new(crate::host::LocalAndNodes {
+            local: Arc::new(Engine::unix(&root.join("unused.sock"), "127.0.0.1")),
+            cluster: None,
+        });
+        let transport = Arc::new(crate::crag::HostGuestTransport {
+            docker,
+            project_root: root.to_path_buf(),
+        });
+        let projection = Arc::new(KvmProjection::new(
+            root,
+            transport.clone(),
+            license.clone() as Arc<dyn vm2_crag::kvm::GuestFiles>,
+            GuestScripts {
+                subscription: String::new(),
+                license: String::new(),
+            },
+        ));
+        let node_kvm = Arc::new(NodeKvmLicensePublisher {
+            project_root: root.to_path_buf(),
+            projection,
+            license: license.clone() as Arc<dyn vm2_crag::kvm::GuestFiles>,
+            guest: transport as Arc<dyn vm2_crag::kvm::GuestTransport>,
+            state: Arc::new(NodeLicensePublishing::default()),
+        });
+        HostNodeBootEnv {
+            env: SlotEnv::empty(),
+            project_root: root.to_path_buf(),
+            routing: Arc::new(|| json!({})),
+            wrap,
+            package,
+            license,
+            remote_grant: None,
+            node_kvm,
+            egress_bin: root.join("bin/kin-egress"),
+            egress_go: false,
+            pool_config: None,
+            ipv6: false,
+            allow_tcg: false,
+            persist_machine: Arc::new(|_, _| {}),
+            after_credentials: Arc::new(|_, _| {}),
+            now_ms: Arc::new(|| 1_700_000_000_000),
+        }
+    }
+
+    #[test]
+    fn crag_payload_for_accepts_unbundled_package_only_for_custom_os_slot() {
+        let root = temp_root("unbundled");
+        seed_unbundled_crag_pkg_and_store(&root);
+        let boot_env = build_host_node_boot_env(&root);
+
+        let crag_debian13_vm = from_serde(&json!({
+            "id": "slot-node-d13",
+            "node_id": "node-1",
+            "kernel": "crag-debian13",
+            "runtime_type": "docker",
+            "dataplane": "crag",
+            "crag_kernel_version": "v2",
+        }));
+        let (files, digest) = boot_env
+            .crag_payload_for(&crag_debian13_vm, true)
+            .expect("crag-debian13 slot must accept unbundled CRAG package with local shared store")
+            .expect("required payload must be Some");
+        assert_eq!(digest.len(), 64);
+        assert!(
+            digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        let rels: Vec<&str> = files.iter().map(|f| f.rel.as_str()).collect();
+        assert_eq!(
+            rels,
+            vec![
+                "crag-kernel",
+                "crag-v2/manifest.json",
+                "crag-v2/crag-license-public.pem",
+                "crag-v2/crag-v2",
+                "crag-v2/crag-v2.payload.enc",
+            ]
+        );
+
+        let legacy_vm = from_serde(&json!({
+            "id": "slot-node-ubuntu",
+            "node_id": "node-1",
+            "kernel": "ubuntu-24.04",
+            "runtime_type": "docker",
+            "dataplane": "crag",
+            "crag_kernel_version": "v2",
+        }));
+        let legacy_err = boot_env
+            .crag_payload_for(&legacy_vm, true)
+            .expect_err("legacy non-custom-OS slot must reject unbundled CRAG package");
+        assert_eq!(legacy_err.code, "slot_payload_invalid");
+
+        let global_err = boot_env.crag_payload(true).expect_err(
+            "global crag_payload without KIN_OS_RUNTIME_MODE must reject unbundled package",
+        );
+        assert_eq!(global_err.code, "slot_payload_invalid");
+
+        // crag-debian13 KVM slot also succeeds with unbundled store; writable store binary rejects.
+        let crag_debian13_kvm = from_serde(&json!({
+            "id": "slot-node-d13-kvm",
+            "node_id": "node-1",
+            "kernel": "crag-debian13",
+            "runtime_type": "kvm",
+            "dataplane": "crag",
+            "crag_kernel_version": "v2",
+        }));
+        let (_, kvm_digest) = boot_env
+            .crag_payload_for(&crag_debian13_kvm, true)
+            .expect("crag-debian13 KVM slot must accept unbundled package")
+            .expect("required payload must be Some");
+        assert_eq!(kvm_digest, digest);
+
+        let store_bin = root.join("store/claude/versions/2.1.321/claude");
+        fs::set_permissions(&store_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let writable_err = boot_env
+            .crag_payload_for(&crag_debian13_vm, true)
+            .expect_err("writable shared store binary must fail closed");
+        assert_eq!(writable_err.code, "slot_payload_invalid");
+        fs::set_permissions(&store_bin, fs::Permissions::from_mode(0o555)).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

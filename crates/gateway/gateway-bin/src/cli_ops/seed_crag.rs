@@ -8,22 +8,22 @@ use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
-use vm2_crag::fsx::{open_read_nofollow, resolve};
+use vm2_crag::fsx::resolve;
 use vm2_crag::kernel_catalog::CRAG_PINNED_RELEASES;
 use vm2_crag::package::{
-    DigestCache, PackageEnv, VerifiedTree, VerifyOpts, docker_platform_arch, normalize_crag_arch,
+    DigestCache, PackageEnv, VerifyOpts, docker_platform_arch, normalize_crag_arch,
     resolve_manifest_claude_path, verify_crag_v2_tree,
 };
-use vm2_crag::store_updater::is_claude_semver;
+use vm2_crag::shared_store::{
+    StoreSyncOptions, StoreSyncOutcome, shared_store_crag_would_change, sync_shared_store_crag,
+};
 use vm2_panel::handlers::release::{compare_semver, normalize_version};
 
 const MAX_CACHED_RELEASES: usize = 6;
-const DEFAULT_STORE_CRAG_RETAIN: usize = 3;
-const CRAG_V2_ENTRY: &str = "crag-v2";
 const CRAG_V2_RELEASE_ASSET: &str = "crag-v2-linux-amd64.tar.gz";
 
 pub fn run(args: &[String]) -> i32 {
@@ -77,10 +77,6 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-fn is_hex64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn sha256_file_hex(path: &Path) -> Option<String> {
     let bytes = fs::read(path).ok()?;
     Some(hex_encode(&Sha256::digest(&bytes)))
@@ -101,15 +97,6 @@ fn now_iso() -> String {
     vm2_store::jscompat_local::iso_from_ms(ms)
 }
 
-fn rand_hex(len: usize) -> String {
-    let mut out = String::with_capacity(len);
-    while out.len() < len {
-        out.push_str(&Uuid::new_v4().simple().to_string());
-    }
-    out.truncate(len);
-    out
-}
-
 fn is_valid_package_rel(arch: &str, rel: &str) -> bool {
     let prefix = format!("packages/{arch}-");
     let Some(rest) = rel.strip_prefix(&prefix) else {
@@ -119,16 +106,6 @@ fn is_valid_package_rel(arch: &str, rel: &str) -> bool {
         && rest
             .bytes()
             .all(|b| matches!(b, b'a'..=b'f' | b'0'..=b'9' | b'-'))
-}
-
-fn is_safe_store_crag_version(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    !bytes.is_empty()
-        && bytes.len() <= 128
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn mkdtemp(prefix: &Path) -> std::io::Result<PathBuf> {
@@ -484,621 +461,7 @@ fn stage_fresh_crag_tree(
 }
 
 // ---------------------------------------------------------------------------
-// Shared store sync (`syncSharedStoreIfPresent`, `sharedStoreCragWouldChange`,
-// `syncSharedStoreCrag`, `syncSharedStoreClaude`)
-
-struct StoreSyncOutcome {
-    changed: bool,
-    claude_version: Option<String>,
-}
-
-fn read_shared_store_crag_symlink(link_path: &Path) -> Option<String> {
-    let st = fs::symlink_metadata(link_path).ok()?;
-    if !st.file_type().is_symlink() {
-        return None;
-    }
-    let raw = fs::read_link(link_path)
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let ver = raw.strip_prefix("versions/")?;
-    if ver.contains('/') || !is_safe_store_crag_version(ver) {
-        return None;
-    }
-    Some(format!("versions/{ver}"))
-}
-
-fn read_shared_store_claude_symlink(link_path: &Path) -> Option<String> {
-    let st = fs::symlink_metadata(link_path).ok()?;
-    if !st.file_type().is_symlink() {
-        return None;
-    }
-    let raw = fs::read_link(link_path)
-        .ok()?
-        .to_string_lossy()
-        .replace('\\', "/");
-    let mid = raw.strip_prefix("versions/")?.strip_suffix("/claude")?;
-    if !is_claude_semver(mid) {
-        return None;
-    }
-    Some(format!("versions/{mid}/claude"))
-}
-
-fn resolve_shared_store_crag_current_dir(store_root: &Path) -> Option<PathBuf> {
-    let crag_dir = store_root.join("crag");
-    let current_path = crag_dir.join("current");
-    let st = fs::symlink_metadata(&current_path).ok()?;
-    if st.file_type().is_symlink() {
-        let rel = read_shared_store_crag_symlink(&current_path)?;
-        let versions_dir = crag_dir.join("versions");
-        let vst = fs::symlink_metadata(&versions_dir).ok()?;
-        if vst.file_type().is_symlink() || !vst.is_dir() {
-            return None;
-        }
-        let target = versions_dir.join(rel.strip_prefix("versions/")?);
-        let tst = fs::symlink_metadata(&target).ok()?;
-        return (!tst.file_type().is_symlink() && tst.is_dir()).then_some(target);
-    }
-    st.is_dir().then_some(current_path)
-}
-
-fn validate_read_only_no_follow(
-    target: &Path,
-    allowed_prefix: &Path,
-    require_executable: bool,
-    require_not_writable: bool,
-) -> Option<PathBuf> {
-    let pst = fs::symlink_metadata(allowed_prefix).ok()?;
-    if pst.file_type().is_symlink() || !pst.is_dir() {
-        return None;
-    }
-    let real_prefix = fs::canonicalize(allowed_prefix).ok()?;
-    let resolved_target = resolve(target);
-    let rel = resolved_target.strip_prefix(&real_prefix).ok()?;
-    let parts: Vec<_> = rel.components().collect();
-    if parts.is_empty() {
-        return None;
-    }
-    let mut current = real_prefix;
-    for (i, part) in parts.iter().enumerate() {
-        current.push(part.as_os_str());
-        let st = fs::symlink_metadata(&current).ok()?;
-        if st.file_type().is_symlink() {
-            return None;
-        }
-        let is_last = i + 1 == parts.len();
-        if !is_last && !st.is_dir() {
-            return None;
-        }
-        if is_last {
-            if !st.is_file() {
-                return None;
-            }
-            let mode = st.permissions().mode();
-            if require_executable && (mode & 0o111 == 0) {
-                return None;
-            }
-            if require_not_writable && (mode & 0o222 != 0) {
-                return None;
-            }
-        }
-    }
-    let f = open_read_nofollow(&current).ok()?;
-    f.metadata().ok().filter(|m| m.is_file())?;
-    Some(current)
-}
-
-fn expected_official_claude_sha256(verified: &VerifiedTree, src_dir: &Path) -> Option<String> {
-    if let Some(s) = verified
-        .manifest
-        .get("officialClaude")
-        .and_then(|o| o.get("sha256"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| is_hex64(s))
-    {
-        return Some(s.to_string());
-    }
-    if let Some(s) = verified
-        .manifest
-        .get("sha256")
-        .and_then(|m| m.get(&verified.claude_path))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| is_hex64(s))
-    {
-        return Some(s.to_string());
-    }
-    if verified.bundled_claude && !verified.claude_path.is_empty() {
-        return sha256_file_hex(&src_dir.join(&verified.claude_path));
-    }
-    None
-}
-
-fn shared_store_claude_matches(store_root: &Path, verified: &VerifiedTree, src_dir: &Path) -> bool {
-    let claude_version = verified.claude_version.trim();
-    if !is_claude_semver(claude_version) {
-        return false;
-    }
-    let claude_dir = store_root.join("claude");
-    let versions_dir = claude_dir.join("versions");
-    let current_link = claude_dir.join("current");
-    let target_rel = format!("versions/{claude_version}/claude");
-    if read_shared_store_claude_symlink(&current_link).as_deref() != Some(target_rel.as_str()) {
-        return false;
-    }
-    let target_bin = versions_dir.join(claude_version).join("claude");
-    let Some(checked) = validate_read_only_no_follow(&target_bin, &versions_dir, true, true) else {
-        return false;
-    };
-    if let Some(expected_sha) = expected_official_claude_sha256(verified, src_dir) {
-        return sha256_file_hex(&checked).as_deref() == Some(expected_sha.as_str());
-    }
-    if verified.bundled_claude && !verified.claude_path.is_empty() {
-        return files_equal(&src_dir.join(&verified.claude_path), &checked);
-    }
-    true
-}
-
-fn atomic_replace_relative_symlink(link_path: &Path, relative_target: &str) -> std::io::Result<()> {
-    let dir = link_path.parent().unwrap_or(Path::new("/"));
-    let base = link_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "link".into());
-    let tmp_link = dir.join(format!(".{base}.next.{}", rand_hex(12)));
-    std::os::unix::fs::symlink(relative_target, &tmp_link)?;
-    if let Err(err) = fs::rename(&tmp_link, link_path) {
-        let _ = fs::remove_file(&tmp_link);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn list_active_shared_store_claude_locks(locks_dir: &Path) -> HashSet<String> {
-    let mut active = HashSet::new();
-    let Ok(entries) = fs::read_dir(locks_dir) else {
-        return active;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".lock") {
-            continue;
-        }
-        let Ok(raw) = fs::read_to_string(entry.path()) else {
-            continue;
-        };
-        let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let Some(pid) = parsed.get("pid").and_then(Value::as_i64).filter(|&p| p > 0) else {
-            continue;
-        };
-        let Some(version) = parsed
-            .get("version")
-            .and_then(Value::as_str)
-            .filter(|v| is_claude_semver(v))
-        else {
-            continue;
-        };
-        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
-            continue;
-        };
-        // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
-        let rc = unsafe { libc::kill(pid_t, 0) };
-        if rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
-            active.insert(version.to_string());
-        }
-    }
-    active
-}
-
-fn mtime_ns(st: &fs::Metadata) -> i128 {
-    st.mtime() as i128 * 1_000_000_000 + st.mtime_nsec() as i128
-}
-
-fn prune_shared_store_claude_versions(
-    claude_dir: &Path,
-    protected_versions: &HashSet<String>,
-    retain_count: usize,
-) {
-    let versions_dir = claude_dir.join("versions");
-    let keep_total = retain_count.max(2);
-    let Ok(entries) = fs::read_dir(&versions_dir) else {
-        return;
-    };
-    let locked = list_active_shared_store_claude_locks(&claude_dir.join("locks"));
-    let mut rows: Vec<(String, PathBuf, i128)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_claude_semver(&name) {
-            continue;
-        }
-        let full = entry.path();
-        if let Ok(st) = fs::symlink_metadata(&full) {
-            if !st.file_type().is_symlink() && st.is_dir() {
-                rows.push((name, full, mtime_ns(&st)));
-            }
-        }
-    }
-    rows.sort_by(|a, b| b.2.cmp(&a.2));
-    let is_protected = |name: &str| protected_versions.contains(name) || locked.contains(name);
-    let kept = rows.iter().filter(|(n, _, _)| is_protected(n)).count();
-    let extra_limit = keep_total.saturating_sub(kept);
-    let mut extra_kept = 0usize;
-    for (name, dir, _) in rows {
-        if is_protected(&name) {
-            continue;
-        }
-        if extra_kept < extra_limit {
-            extra_kept += 1;
-            continue;
-        }
-        let bin_path = dir.join("claude");
-        if bin_path.exists() {
-            let _ = fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o600));
-        }
-        remove_staged(&dir);
-    }
-}
-
-fn prune_shared_store_crag_versions(
-    versions_dir: &Path,
-    protected_names: &HashSet<String>,
-    retain_count: usize,
-) {
-    let keep_total = retain_count.max(2);
-    let Ok(entries) = fs::read_dir(versions_dir) else {
-        return;
-    };
-    let mut rows: Vec<(String, PathBuf, i128)> = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !is_safe_store_crag_version(&name) {
-            continue;
-        }
-        let full = entry.path();
-        if let Ok(st) = fs::symlink_metadata(&full) {
-            if !st.file_type().is_symlink() && st.is_dir() {
-                rows.push((name, full, mtime_ns(&st)));
-            }
-        }
-    }
-    rows.sort_by(|a, b| b.2.cmp(&a.2));
-    let kept = rows
-        .iter()
-        .filter(|(n, _, _)| protected_names.contains(n))
-        .count();
-    let extra_limit = keep_total.saturating_sub(kept);
-    let mut extra_kept = 0usize;
-    for (name, dir, _) in rows {
-        if protected_names.contains(&name) {
-            continue;
-        }
-        if extra_kept < extra_limit {
-            extra_kept += 1;
-            continue;
-        }
-        remove_staged(&dir);
-    }
-}
-
-fn sync_shared_store_claude(
-    store_host: &Path,
-    src_dir: &Path,
-    verified: &VerifiedTree,
-) -> Result<(bool, String), String> {
-    let claude_version = verified.claude_version.trim().to_string();
-    if !is_claude_semver(&claude_version) {
-        return Err("crag_v2_store_claude_sync_failed".into());
-    }
-    let claude_dir = store_host.join("claude");
-    let versions_dir = claude_dir.join("versions");
-    let current_link = claude_dir.join("current");
-    let previous_link = claude_dir.join("previous");
-    let target_rel = format!("versions/{claude_version}/claude");
-    let target_dir = versions_dir.join(&claude_version);
-    let target_bin = target_dir.join("claude");
-    let expected_sha = expected_official_claude_sha256(verified, src_dir);
-
-    if shared_store_claude_matches(store_host, verified, src_dir) {
-        return Ok((false, claude_version));
-    }
-
-    let mut tmp_bin: Option<PathBuf> = None;
-    let res = (|| -> Result<(), String> {
-        fs::create_dir_all(&versions_dir).map_err(|_| "crag_v2_store_claude_sync_failed")?;
-        fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o755))
-            .map_err(|_| "crag_v2_store_claude_sync_failed")?;
-        fs::set_permissions(&versions_dir, fs::Permissions::from_mode(0o755))
-            .map_err(|_| "crag_v2_store_claude_sync_failed")?;
-
-        let existing_matches = validate_read_only_no_follow(&target_bin, &versions_dir, true, true)
-            .is_some_and(|checked| {
-                if let Some(ref sha) = expected_sha {
-                    sha256_file_hex(&checked).as_deref() == Some(sha.as_str())
-                } else {
-                    verified.bundled_claude
-                        && files_equal(&src_dir.join(&verified.claude_path), &checked)
-                }
-            });
-
-        if !existing_matches {
-            if !verified.bundled_claude {
-                return Err("crag_v2_store_claude_sync_failed".into());
-            }
-            let src_claude = src_dir.join(&verified.claude_path);
-            fs::create_dir_all(&target_dir).map_err(|_| "crag_v2_store_claude_sync_failed")?;
-            fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755))
-                .map_err(|_| "crag_v2_store_claude_sync_failed")?;
-            let tmp = target_dir.join(format!(".claude.tmp-{}", rand_hex(12)));
-            tmp_bin = Some(tmp.clone());
-            fs::copy(&src_claude, &tmp).map_err(|_| "crag_v2_store_claude_sync_failed")?;
-            fs::set_permissions(&tmp, fs::Permissions::from_mode(0o555))
-                .map_err(|_| "crag_v2_store_claude_sync_failed")?;
-            fs::rename(&tmp, &target_bin).map_err(|_| "crag_v2_store_claude_sync_failed")?;
-            tmp_bin = None;
-            fs::set_permissions(&target_bin, fs::Permissions::from_mode(0o555))
-                .map_err(|_| "crag_v2_store_claude_sync_failed")?;
-
-            let Some(post_checked) =
-                validate_read_only_no_follow(&target_bin, &versions_dir, true, true)
-            else {
-                return Err("crag_v2_store_claude_sync_failed".into());
-            };
-            if let Some(ref sha) = expected_sha {
-                if sha256_file_hex(&post_checked).as_deref() != Some(sha.as_str()) {
-                    return Err("crag_v2_store_claude_sync_failed".into());
-                }
-            }
-        }
-
-        let prev_rel = read_shared_store_claude_symlink(&current_link);
-        if let Ok(st) = fs::symlink_metadata(&current_link) {
-            if !st.file_type().is_symlink() {
-                if st.is_dir() {
-                    let legacy = versions_dir.join(format!("legacy-{}", rand_hex(8)));
-                    fs::rename(&current_link, &legacy)
-                        .map_err(|_| "crag_v2_store_claude_sync_failed")?;
-                } else {
-                    let _ = fs::remove_file(&current_link);
-                }
-            }
-        }
-        if let Some(prev) = prev_rel.as_deref().filter(|p| *p != target_rel) {
-            atomic_replace_relative_symlink(&previous_link, prev)
-                .map_err(|_| "crag_v2_store_claude_sync_failed")?;
-        }
-        atomic_replace_relative_symlink(&current_link, &target_rel)
-            .map_err(|_| "crag_v2_store_claude_sync_failed")?;
-        Ok(())
-    })();
-
-    if let Err(err) = res {
-        if let Some(tmp) = tmp_bin {
-            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-            let _ = fs::remove_file(&tmp);
-        }
-        return Err(err);
-    }
-
-    let mut protected = HashSet::new();
-    protected.insert(claude_version.clone());
-    if let Some(prev) = read_shared_store_claude_symlink(&previous_link) {
-        if let Some(v) = prev
-            .strip_prefix("versions/")
-            .and_then(|s| s.strip_suffix("/claude"))
-        {
-            protected.insert(v.to_string());
-        }
-    }
-    prune_shared_store_claude_versions(&claude_dir, &protected, DEFAULT_STORE_CRAG_RETAIN);
-    Ok((true, claude_version))
-}
-
-fn shared_store_crag_would_change(
-    src: &Path,
-    store_root: &Path,
-    verify_opts: &VerifyOpts,
-    digests: &DigestCache,
-) -> bool {
-    let current_link = store_root.join("crag/current");
-    if read_shared_store_crag_symlink(&current_link).is_none() {
-        return true;
-    }
-    let Some(current_dir) = resolve_shared_store_crag_current_dir(store_root) else {
-        return true;
-    };
-    if !files_equal(
-        &src.join("manifest.json"),
-        &current_dir.join("manifest.json"),
-    ) {
-        return true;
-    }
-    let mut check_opts = verify_opts.clone();
-    check_opts.allow_previous_claude = true;
-    let Ok(verified) = verify_crag_v2_tree(&current_dir, &check_opts, digests) else {
-        return true;
-    };
-    !shared_store_claude_matches(store_root, &verified, src)
-}
-
-fn sync_shared_store_crag(
-    store_host: &Path,
-    arch: &str,
-    src_dir: &Path,
-    digests: &DigestCache,
-) -> Result<StoreSyncOutcome, String> {
-    let mut verify_opts = VerifyOpts::new(arch);
-    verify_opts.allow_unbundled_store = true;
-    verify_opts.shared_claude_store_root = store_host.to_string_lossy().into_owned();
-
-    let verified = verify_crag_v2_tree(src_dir, &verify_opts, digests).map_err(|e| e.code)?;
-    let (claude_changed, claude_version) =
-        sync_shared_store_claude(store_host, src_dir, &verified)?;
-
-    let src_manifest = src_dir.join("manifest.json");
-    let manifest_sha =
-        sha256_file_hex(&src_manifest).ok_or_else(|| "crag_v2_store_sync_failed".to_string())?;
-    let crag_dir = store_host.join("crag");
-    let versions_dir = crag_dir.join("versions");
-    let current_link = crag_dir.join("current");
-    let previous_link = crag_dir.join("previous");
-
-    let prev_rel = read_shared_store_crag_symlink(&current_link);
-    let cur_dir = resolve_shared_store_crag_current_dir(store_host);
-    if prev_rel.is_some()
-        && cur_dir.as_ref().is_some_and(|d| {
-            let mut opts = verify_opts.clone();
-            opts.allow_previous_claude = true;
-            files_equal(&src_manifest, &d.join("manifest.json"))
-                && verify_crag_v2_tree(d, &opts, digests).is_ok()
-        })
-    {
-        return Ok(StoreSyncOutcome {
-            changed: claude_changed,
-            claude_version: Some(claude_version),
-        });
-    }
-
-    let raw_ver = verified
-        .manifest
-        .get("software_version")
-        .or_else(|| verified.manifest.get("version"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("v2");
-    let base_version = if is_safe_store_crag_version(raw_ver) {
-        raw_ver
-    } else {
-        "v2"
-    };
-    let sha8 = &manifest_sha[..manifest_sha.len().min(8)];
-
-    let matches_verified_dir = |dir: &Path| -> bool {
-        let Ok(st) = fs::symlink_metadata(dir) else {
-            return false;
-        };
-        if st.file_type().is_symlink() || !st.is_dir() {
-            return false;
-        }
-        files_equal(&src_manifest, &dir.join("manifest.json"))
-            && verify_crag_v2_tree(dir, &verify_opts, digests).is_ok()
-    };
-
-    let candidates = [base_version.to_string(), format!("{base_version}-{sha8}")];
-    let mut target_name = String::new();
-    let mut reuse_existing = false;
-    for candidate in &candidates {
-        if matches_verified_dir(&versions_dir.join(candidate)) {
-            target_name = candidate.clone();
-            reuse_existing = true;
-            break;
-        }
-    }
-    if target_name.is_empty() {
-        for candidate in &candidates {
-            if fs::symlink_metadata(versions_dir.join(candidate)).is_err() {
-                target_name = candidate.clone();
-                break;
-            }
-        }
-    }
-    if target_name.is_empty() {
-        target_name = format!("{base_version}-{sha8}-{}", rand_hex(6));
-    }
-
-    let target_dir = versions_dir.join(&target_name);
-    if !reuse_existing {
-        fs::create_dir_all(&versions_dir).map_err(|_| "crag_v2_store_sync_failed")?;
-        fs::set_permissions(&crag_dir, fs::Permissions::from_mode(0o755))
-            .map_err(|_| "crag_v2_store_sync_failed")?;
-        fs::set_permissions(&versions_dir, fs::Permissions::from_mode(0o755))
-            .map_err(|_| "crag_v2_store_sync_failed")?;
-
-        let mut listed = vec!["manifest.json".to_string()];
-        if let Some(sha_map) = verified.manifest.get("sha256").and_then(Value::as_object) {
-            listed.extend(sha_map.keys().cloned());
-        }
-
-        let staging = mkdtemp(&versions_dir.join(format!(".{target_name}.tmp-")))
-            .map_err(|_| "crag_v2_store_sync_failed")?;
-        let stage_res = (|| -> Result<(), String> {
-            fs::set_permissions(&staging, fs::Permissions::from_mode(0o755))
-                .map_err(|_| "crag_v2_store_sync_failed")?;
-            let mut created_dirs = HashSet::new();
-            created_dirs.insert(staging.clone());
-            for rel in &listed {
-                let src_file = src_dir.join(rel);
-                let dst_file = staging.join(rel);
-                if let Some(parent) = dst_file.parent() {
-                    if !created_dirs.contains(parent) {
-                        fs::create_dir_all(parent).map_err(|_| "crag_v2_store_sync_failed")?;
-                        let mut cur = parent.to_path_buf();
-                        while cur.starts_with(&staging) && !created_dirs.contains(&cur) {
-                            fs::set_permissions(&cur, fs::Permissions::from_mode(0o755))
-                                .map_err(|_| "crag_v2_store_sync_failed")?;
-                            created_dirs.insert(cur.clone());
-                            let Some(p) = cur.parent() else { break };
-                            cur = p.to_path_buf();
-                        }
-                    }
-                }
-                fs::copy(&src_file, &dst_file).map_err(|_| "crag_v2_store_sync_failed")?;
-                let is_exec = rel == CRAG_V2_ENTRY
-                    || (verified.bundled_claude && rel == &verified.claude_path);
-                let mode = if is_exec { 0o555 } else { 0o444 };
-                fs::set_permissions(&dst_file, fs::Permissions::from_mode(mode))
-                    .map_err(|_| "crag_v2_store_sync_failed")?;
-            }
-            verify_crag_v2_tree(&staging, &verify_opts, digests).map_err(|e| e.code)?;
-            match fs::rename(&staging, &target_dir) {
-                Ok(()) => Ok(()),
-                Err(e)
-                    if matches!(e.raw_os_error(), Some(libc::EEXIST | libc::ENOTEMPTY))
-                        && matches_verified_dir(&target_dir) =>
-                {
-                    remove_staged(&staging);
-                    Ok(())
-                }
-                Err(_) => Err("crag_v2_store_sync_failed".into()),
-            }
-        })();
-        if let Err(err) = stage_res {
-            remove_staged(&staging);
-            return Err(err);
-        }
-    }
-
-    let target_rel = format!("versions/{target_name}");
-    if let Ok(st) = fs::symlink_metadata(&current_link) {
-        if !st.file_type().is_symlink() && st.is_dir() {
-            let legacy_dest = versions_dir.join(format!("legacy-{}", rand_hex(8)));
-            fs::rename(&current_link, &legacy_dest).map_err(|_| "crag_v2_store_sync_failed")?;
-        }
-    }
-    if let Some(prev) = prev_rel.as_deref().filter(|p| *p != target_rel) {
-        atomic_replace_relative_symlink(&previous_link, prev)
-            .map_err(|_| "crag_v2_store_sync_failed")?;
-    }
-    atomic_replace_relative_symlink(&current_link, &target_rel)
-        .map_err(|_| "crag_v2_store_sync_failed")?;
-
-    let mut protected = HashSet::new();
-    protected.insert(target_name);
-    if let Some(prev) = read_shared_store_crag_symlink(&previous_link) {
-        if let Some(name) = prev.strip_prefix("versions/") {
-            protected.insert(name.to_string());
-        }
-    }
-    prune_shared_store_crag_versions(&versions_dir, &protected, DEFAULT_STORE_CRAG_RETAIN);
-
-    Ok(StoreSyncOutcome {
-        changed: true,
-        claude_version: Some(claude_version),
-    })
-}
+// Shared store sync (delegated to SSOT `vm2_crag::shared_store`)
 
 fn sync_shared_store_if_present(
     root: &Path,
@@ -1109,28 +472,26 @@ fn sync_shared_store_if_present(
     let env = PackageEnv::from_process(root.to_path_buf());
     let store_root_str = env.shared_store_dir();
     if store_root_str.is_empty() {
-        return Ok(StoreSyncOutcome {
-            changed: false,
-            claude_version: None,
-        });
+        return Ok(StoreSyncOutcome::skipped());
     }
     let store_root = PathBuf::from(&store_root_str);
-    if !store_root.exists() {
-        return Ok(StoreSyncOutcome {
-            changed: false,
-            claude_version: None,
-        });
+    if fs::symlink_metadata(&store_root).is_err() {
+        return Ok(StoreSyncOutcome::skipped());
     }
     let mut verify_opts = VerifyOpts::new(arch);
     verify_opts.allow_unbundled_store = true;
     verify_opts.shared_claude_store_root = store_root_str;
     if !shared_store_crag_would_change(src_dir, &store_root, &verify_opts, digests) {
-        return Ok(StoreSyncOutcome {
-            changed: false,
-            claude_version: None,
-        });
+        return Ok(StoreSyncOutcome::default());
     }
-    sync_shared_store_crag(&store_root, arch, src_dir, digests)
+    sync_shared_store_crag(
+        &store_root,
+        arch,
+        src_dir,
+        digests,
+        &StoreSyncOptions::default(),
+    )
+    .map_err(|e| e.code)
 }
 
 fn non_empty_opt(s: &str) -> Option<String> {
@@ -1412,4 +773,159 @@ pub fn seed_crag_factory(root: &Path, image_root: &Path, arch: &str) -> Result<V
         }
     }
     upgrade_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-seed-crag-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_elf64(tag: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 128];
+        b[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        b[16..18].copy_from_slice(&3u16.to_le_bytes());
+        b[18..20].copy_from_slice(&62u16.to_le_bytes());
+        b[64..64 + tag.len().min(64)].copy_from_slice(&tag[..tag.len().min(64)]);
+        b
+    }
+
+    fn seed_signed_crag_pkg(dir: &Path) {
+        fs::create_dir_all(dir.join("claude-code-2.1.321")).unwrap();
+        let crag_bin = fake_elf64(b"crag-5.0.3");
+        let claude_bin = fake_elf64(b"claude-2.1.321");
+        let mut payload_enc = b"CRAGV2E1".to_vec();
+        payload_enc.extend_from_slice(&[0x42u8; 64]);
+        let pem = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=\n-----END PUBLIC KEY-----\n";
+
+        fs::write(dir.join("crag-v2"), &crag_bin).unwrap();
+        fs::set_permissions(dir.join("crag-v2"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("crag-v2.payload.enc"), &payload_enc).unwrap();
+        fs::write(dir.join("crag-license-public.pem"), pem).unwrap();
+        let claude_path = dir.join("claude-code-2.1.321/claude");
+        fs::write(&claude_path, &claude_bin).unwrap();
+        fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = json!({
+            "family": "crag",
+            "version": "v2",
+            "software_version": "5.0.3",
+            "arch": "amd64",
+            "runtime": "native",
+            "entrypoint": "crag-v2",
+            "encrypted": true,
+            "authorization": {
+                "scheme": "ed25519-x25519-v1",
+                "product": "crag-v2",
+                "public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+                "public_key_id": "fe812c12f3ab4ce6ac5db69ac352f906cb1b11ef43fb33e252ef7ff552263889",
+            },
+            "payload": {
+                "path": "crag-v2.payload.enc",
+                "format": "CRAGV2E1",
+                "algorithm": "aes-256-gcm",
+                "key_id": "26a7b94c20fd44867de7c7f211d490a70fb562c417d58eb7ced7af1588cbd073",
+                "plaintext_sha256": "a0048eab957e905de426e9af3a412075c0579a9bc711dd92242d0b57a1ccde83",
+                "ciphertext_sha256": "6b9a269d2b7a23ff779bcd2a942ec0d92518b41053029fd73bb07505405ab5fc",
+                "signature": "r9Lm5tZiOZxhJe0iocWtN-e-ureuR2qwmV1AQdr2r9Sw-cBpKv2rYKf_Pq-OWQAY8ZwdbUZGT2JRul9AhpTyBQ",
+            },
+            "officialClaude": {
+                "version": "2.1.321",
+                "bundled": true,
+                "path": "claude-code-2.1.321/claude",
+                "sha256": "a1e52e03e98af6b15ee2e35a883b72169a295c12d057267212096f04871542af",
+                "signature": "zm_-l4sEnB5RWJQoQ04M9isRd-K2pOOChgMOwfwymXzho4KSyYYeEZGwJ2W8z557k9QQIYbIesmnLB5Z6w32Bw",
+                "elf": { "format": "ELF64", "endian": "little", "machine": 62 },
+            },
+            "capabilities": [
+                "official_full",
+                "zero",
+                "cancel",
+                "telemetry",
+                "unix_socket_envelope",
+                "headless_claude_bridge_v1",
+            ],
+            "sha256": {
+                "crag-v2": "402764fd39d7044f09bdd993add030f202bdaf7b4fe71d12f302fe62c3c2c080",
+                "crag-v2.payload.enc": "6b9a269d2b7a23ff779bcd2a942ec0d92518b41053029fd73bb07505405ab5fc",
+                "crag-license-public.pem": "5cc558a6d81dbb983bb823d90d832fe06569c2cd75488b299986fc36b3d5306f",
+                "claude-code-2.1.321/claude": "a1e52e03e98af6b15ee2e35a883b72169a295c12d057267212096f04871542af",
+            }
+        });
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn seed_crag_factory_syncs_and_heals_shared_store_when_present() {
+        let base = temp_root("sync");
+        let root = base.join("proj");
+        let image_root = base.join("image-crag");
+        fs::create_dir_all(&root).unwrap();
+        seed_signed_crag_pkg(&image_root.join("kernels/v2/amd64"));
+
+        // 1. Without `<root>/store`, seeding succeeds and skips store creation.
+        let r1 = seed_crag_factory(&root, &image_root, "amd64").expect("initial seed failed");
+        assert_eq!(r1["ok"], true);
+        assert_eq!(r1["seeded"], true);
+        assert_eq!(r1["store_changed"], false);
+        assert!(!root.join("store").exists());
+
+        // 2. Once `<root>/store` exists (e.g. Docker Compose bind mount `./store:/opt/vm2api/store`),
+        // even with restrictive 0700 mode, seed-crag populates it and fixes permissions to 0755/0555.
+        let store = root.join("store");
+        fs::create_dir_all(&store).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+        let r2 = seed_crag_factory(&root, &image_root, "amd64").expect("store sync failed");
+        assert_eq!(r2["ok"], true);
+        assert_eq!(r2["store_changed"], true);
+        assert_eq!(r2["reason"], "store_synced");
+        assert_eq!(r2["claude_version"], "2.1.321");
+        assert_eq!(
+            fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        let claude_bin = vm2_crag::shared_store::resolve_shared_store_claude_current_bin(&store)
+            .expect("store/claude/current must resolve");
+        assert_eq!(
+            fs::metadata(&claude_bin).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+
+        // 3. Idempotent re-run reports up_to_date / store_changed=false.
+        let r3 = seed_crag_factory(&root, &image_root, "amd64").expect("idempotent seed failed");
+        assert_eq!(r3["ok"], true);
+        assert_eq!(r3["changed"], false);
+        assert_eq!(r3["store_changed"], false);
+        assert_eq!(r3["reason"], "up_to_date");
+
+        // 4. Restrictive 0500 permission drift on Claude binary is detected and healed.
+        fs::set_permissions(&claude_bin, fs::Permissions::from_mode(0o500)).unwrap();
+        let r4 = seed_crag_factory(&root, &image_root, "amd64").expect("heal seed failed");
+        assert_eq!(r4["store_changed"], true);
+        assert_eq!(r4["reason"], "store_synced");
+        assert_eq!(
+            fs::metadata(&claude_bin).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+
+        remove_staged(&base);
+    }
 }

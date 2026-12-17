@@ -297,12 +297,17 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
     }
 
     fn cli_bin(&self, vm: &Value) -> String {
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
+        } else {
+            "x64"
+        };
         vm2_hostports::slothost::active_crag_claude_bin(
             &self.host.project_root.to_string_lossy(),
             vm,
             vm2_hostports::host::node_id(vm).is_some(),
             vm2_hostports::slothost::DEFAULT_CRAG_CLAUDE_VERSION,
-            "x64",
+            arch,
             &self.host.env,
         )
     }
@@ -322,23 +327,6 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
     /// their CLIs; an installed tree is verified as is; otherwise the package is staged
     /// (`materializeCragV2(.., { select: false })`).
     fn stage_auth_claude(&self, vm: &Value) -> Result<(), (String, String)> {
-        if vm2_hostports::host::node_id(vm).is_some() {
-            return Ok(());
-        }
-        let env = self.host.package.env();
-        if let Some(installed) = env.installed_root(vm) {
-            if installed.join("manifest.json").is_file() {
-                let mut opts = vm2_crag::package::VerifyOpts::new(&env.slot_arch(vm));
-                opts.allow_previous_claude = true;
-                return vm2_crag::package::verify_crag_v2_tree(
-                    &installed,
-                    &opts,
-                    self.host.package.digests(),
-                )
-                .map(|_| ())
-                .map_err(|e| (e.code.clone(), e.error.clone()));
-            }
-        }
         let lic = self.host.license.clone();
         let check = move |v: &Value| lic.check_license(v, "crag", false);
         let ctx = vm2_hostports::materialize::LayoutCtx {
@@ -347,20 +335,7 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
             package: &self.host.package,
             check_license: &check,
         };
-        let o = vm2_slot::owner::slot_runtime_owner(
-            &vm2_slot::json_bridge::from_serde(vm),
-            &self.host.env,
-        );
-        let id = |x: f64| (x.fract() == 0.0 && x >= 0.0).then_some(x as u32);
-        let r =
-            vm2_hostports::materialize::materialize_crag_v2(&ctx, vm, id(o.uid), id(o.gid), false);
-        if r.get("ok") == Some(&Value::Bool(false)) {
-            return Err((
-                r["code"].as_str().unwrap_or("crag_stage_failed").to_owned(),
-                r["error"].as_str().unwrap_or("").to_owned(),
-            ));
-        }
-        Ok(())
+        stage_auth_claude_with(&ctx, &self.host.env, vm)
     }
 
     /// `prepareClaudeClientCredentials(slotExec(projectRoot, vm))` (go-worker-client.mjs:3021):
@@ -451,6 +426,90 @@ impl vm2_hostports::console::ConsoleSlot for VmConsoleSlot {
     }
 }
 
+pub(crate) fn stage_auth_claude_with(
+    ctx: &vm2_hostports::materialize::LayoutCtx<'_>,
+    slot_env: &vm2_slot::env::SlotEnv,
+    vm: &Value,
+) -> Result<(), (String, String)> {
+    if vm2_hostports::host::node_id(vm).is_some() {
+        return Ok(());
+    }
+    let env = ctx.package.env();
+    let owner_ids = || {
+        let o =
+            vm2_slot::owner::slot_runtime_owner(&vm2_slot::json_bridge::from_serde(vm), slot_env);
+        let id = |x: f64| (x.fract() == 0.0 && x >= 0.0).then_some(x as u32);
+        (id(o.uid), id(o.gid))
+    };
+    if env.is_custom_os_slot(Some(vm)) {
+        let arch = env.slot_arch(vm);
+        let store_root_str = env.shared_store_dir();
+        let store_root = std::path::PathBuf::from(&store_root_str);
+        let resolve_tree = || {
+            env.installed_root(vm)
+                .filter(|p| p.join("manifest.json").is_file())
+                .or_else(|| {
+                    vm2_crag::shared_store::resolve_shared_store_crag_current_dir(&store_root)
+                        .filter(|p| p.join("manifest.json").is_file())
+                })
+                .or_else(|| {
+                    let legacy = store_root.join("crag");
+                    legacy.join("manifest.json").is_file().then_some(legacy)
+                })
+        };
+        let crag_tree = resolve_tree();
+        if vm2_crag::shared_store::verify_shared_store_auth_claude(
+            &store_root,
+            &arch,
+            crag_tree.as_deref(),
+            ctx.package.digests(),
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        let (uid, gid) = owner_ids();
+        let r = vm2_hostports::materialize::materialize_crag_v2(ctx, vm, uid, gid, false);
+        if r.get("ok") == Some(&Value::Bool(false)) {
+            return Err((
+                r["code"].as_str().unwrap_or("crag_stage_failed").to_owned(),
+                r["error"].as_str().unwrap_or("").to_owned(),
+            ));
+        }
+        let crag_tree = resolve_tree();
+        return vm2_crag::shared_store::verify_shared_store_auth_claude(
+            &store_root,
+            &arch,
+            crag_tree.as_deref(),
+            ctx.package.digests(),
+        )
+        .map(|_| ())
+        .map_err(|e| (e.code, e.error));
+    }
+    if let Some(installed) = env.installed_root(vm) {
+        if installed.join("manifest.json").is_file() {
+            let mut opts = vm2_crag::package::VerifyOpts::new(&env.slot_arch(vm));
+            opts.allow_previous_claude = true;
+            return vm2_crag::package::verify_crag_v2_tree(
+                &installed,
+                &opts,
+                ctx.package.digests(),
+            )
+            .map(|_| ())
+            .map_err(|e| (e.code.clone(), e.error.clone()));
+        }
+    }
+    let (uid, gid) = owner_ids();
+    let r = vm2_hostports::materialize::materialize_crag_v2(ctx, vm, uid, gid, false);
+    if r.get("ok") == Some(&Value::Bool(false)) {
+        return Err((
+            r["code"].as_str().unwrap_or("crag_stage_failed").to_owned(),
+            r["error"].as_str().unwrap_or("").to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// The three terminal backends of the panel.
 pub struct Consoles {
     pub slot: Arc<dyn vm2_panel::ws::console::SlotConsole>,
@@ -482,5 +541,204 @@ pub fn consoles(
         node: Arc::new(vm2_hostports::node_console::ClusterNodeConsole(Arc::new(
             vm2_hostports::node_console::ManagerNodes(slots.cluster.clone()),
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vm2_crag::kernel_catalog::CatalogEnv;
+    use vm2_crag::package::{FsPackageTrust, PackageEnv};
+    use vm2_hostports::materialize::LayoutCtx;
+    use vm2_kernelops::wrap::WrapFiles;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-console-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fake_elf64(tag: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 128];
+        b[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        b[16..18].copy_from_slice(&3u16.to_le_bytes());
+        b[18..20].copy_from_slice(&62u16.to_le_bytes());
+        b[64..64 + tag.len().min(64)].copy_from_slice(&tag[..tag.len().min(64)]);
+        b
+    }
+
+    fn seed_signed_crag_pkg(dir: &Path) {
+        fs::create_dir_all(dir.join("claude-code-2.1.321")).unwrap();
+        let crag_bin = fake_elf64(b"crag-5.0.3");
+        let claude_bin = fake_elf64(b"claude-2.1.321");
+        let mut payload_enc = b"CRAGV2E1".to_vec();
+        payload_enc.extend_from_slice(&[0x42u8; 64]);
+        let pem = "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=\n-----END PUBLIC KEY-----\n";
+
+        fs::write(dir.join("crag-v2"), &crag_bin).unwrap();
+        fs::set_permissions(dir.join("crag-v2"), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("crag-v2.payload.enc"), &payload_enc).unwrap();
+        fs::write(dir.join("crag-license-public.pem"), pem).unwrap();
+        let claude_path = dir.join("claude-code-2.1.321/claude");
+        fs::write(&claude_path, &claude_bin).unwrap();
+        fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let manifest = json!({
+            "family": "crag",
+            "version": "v2",
+            "software_version": "5.0.3",
+            "arch": "amd64",
+            "runtime": "native",
+            "entrypoint": "crag-v2",
+            "encrypted": true,
+            "authorization": {
+                "scheme": "ed25519-x25519-v1",
+                "product": "crag-v2",
+                "public_key": "6kpsY-KcUgq-9VB7Ey7F-ZVHdq6-vnuSQh7qaRRG0iw",
+                "public_key_id": "fe812c12f3ab4ce6ac5db69ac352f906cb1b11ef43fb33e252ef7ff552263889",
+            },
+            "payload": {
+                "path": "crag-v2.payload.enc",
+                "format": "CRAGV2E1",
+                "algorithm": "aes-256-gcm",
+                "key_id": "26a7b94c20fd44867de7c7f211d490a70fb562c417d58eb7ced7af1588cbd073",
+                "plaintext_sha256": "a0048eab957e905de426e9af3a412075c0579a9bc711dd92242d0b57a1ccde83",
+                "ciphertext_sha256": "6b9a269d2b7a23ff779bcd2a942ec0d92518b41053029fd73bb07505405ab5fc",
+                "signature": "r9Lm5tZiOZxhJe0iocWtN-e-ureuR2qwmV1AQdr2r9Sw-cBpKv2rYKf_Pq-OWQAY8ZwdbUZGT2JRul9AhpTyBQ",
+            },
+            "officialClaude": {
+                "version": "2.1.321",
+                "bundled": true,
+                "path": "claude-code-2.1.321/claude",
+                "sha256": "a1e52e03e98af6b15ee2e35a883b72169a295c12d057267212096f04871542af",
+                "signature": "zm_-l4sEnB5RWJQoQ04M9isRd-K2pOOChgMOwfwymXzho4KSyYYeEZGwJ2W8z557k9QQIYbIesmnLB5Z6w32Bw",
+                "elf": { "format": "ELF64", "endian": "little", "machine": 62 },
+            },
+            "capabilities": [
+                "official_full",
+                "zero",
+                "cancel",
+                "telemetry",
+                "unix_socket_envelope",
+                "headless_claude_bridge_v1",
+            ],
+            "sha256": {
+                "crag-v2": "402764fd39d7044f09bdd993add030f202bdaf7b4fe71d12f302fe62c3c2c080",
+                "crag-v2.payload.enc": "6b9a269d2b7a23ff779bcd2a942ec0d92518b41053029fd73bb07505405ab5fc",
+                "crag-license-public.pem": "5cc558a6d81dbb983bb823d90d832fe06569c2cd75488b299986fc36b3d5306f",
+                "claude-code-2.1.321/claude": "a1e52e03e98af6b15ee2e35a883b72169a295c12d057267212096f04871542af",
+            }
+        });
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn make_pkg_and_wrap(root: &Path) -> (FsPackageTrust, WrapFiles) {
+        let pkg_env = PackageEnv {
+            project_root: root.to_path_buf(),
+            host_arch: "amd64".into(),
+            docker_default_platform: String::new(),
+            crag_v2_root: String::new(),
+            os_runtime_mode: String::new(),
+            shared_store_dir: String::new(),
+        };
+        let wrap = WrapFiles {
+            catalog: CatalogEnv {
+                package: pkg_env.clone(),
+                wrap_cli_root: String::new(),
+                kernel_bin: String::new(),
+            },
+            native_cli_capture: false,
+            now_ms: || 1_700_000_000_000,
+        };
+        (FsPackageTrust::new(pkg_env), wrap)
+    }
+
+    #[test]
+    fn stage_auth_claude_self_heals_missing_or_restrictive_store_and_rejects_escape() {
+        let root = temp_root("stage");
+        let pkg_dir = root.join("share/crag/kernels/v2/amd64");
+        seed_signed_crag_pkg(&pkg_dir);
+        let (package, wrap) = make_pkg_and_wrap(&root);
+        let allow_license = |_: &Value| json!({ "ok": true });
+        let ctx = LayoutCtx {
+            project_root: &root,
+            wrap: &wrap,
+            package: &package,
+            check_license: &allow_license,
+        };
+        let slot_env = vm2_slot::env::SlotEnv::empty();
+        let vm = json!({
+            "id": "slot-auth-d13",
+            "kernel": "crag-debian13",
+            "runtime_type": "docker",
+            "dataplane": "crag",
+            "crag_kernel_version": "v2",
+        });
+
+        let store = root.join("store");
+        assert!(!store.exists());
+        // 1. Missing store is healed via materialize_crag_v2(..., select=false).
+        stage_auth_claude_with(&ctx, &slot_env, &vm).expect("initial stage must heal store");
+        let bin = vm2_crag::shared_store::resolve_shared_store_claude_current_bin(&store)
+            .expect("store/claude/current must resolve");
+        assert_eq!(
+            fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+
+        // 2. Restrictive 0700 store / 0500 binary fails verification, triggers heal, and is fixed back to 0755/0555.
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+        stage_auth_claude_with(&ctx, &slot_env, &vm)
+            .expect("restrictive store permissions must be healed for non-root Docker slots");
+        assert_eq!(
+            fs::metadata(&store).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
+
+        // 3. Escaping symlink with no package available fails closed.
+        fs::remove_dir_all(&pkg_dir).unwrap();
+        let claude_link = store.join("claude/current");
+        fs::remove_file(&claude_link).unwrap();
+        symlink("/bin/sh", &claude_link).unwrap();
+        let err = stage_auth_claude_with(&ctx, &slot_env, &vm)
+            .expect_err("escaping symlink with missing package must fail closed");
+        assert!(!err.0.is_empty());
+
+        fn make_writable_tree(p: &Path) {
+            if let Ok(st) = fs::symlink_metadata(p) {
+                if st.is_dir() {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+                    if let Ok(rd) = fs::read_dir(p) {
+                        for e in rd.flatten() {
+                            make_writable_tree(&e.path());
+                        }
+                    }
+                }
+            }
+        }
+        make_writable_tree(&root);
+        let _ = fs::remove_dir_all(&root);
     }
 }

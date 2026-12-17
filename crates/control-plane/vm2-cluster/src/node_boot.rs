@@ -123,6 +123,15 @@ pub trait NodeBootEnv: Send + Sync {
     /// `cragSlotPayload(projectRoot, { required })` → files (rel under `opt/kin/` stripped) +
     /// digest; `Ok(None)` = no package and not required.
     fn crag_payload(&self, required: bool) -> ClusterResult<Option<(Vec<BinFile>, String)>>;
+    /// Slot-aware variant of [`Self::crag_payload`] so per-slot custom-OS (`crag-debian13`) slots
+    /// allow unbundled shared-store CRAG packages even without global `KIN_OS_RUNTIME_MODE`.
+    fn crag_payload_for(
+        &self,
+        _vm: &JsValue,
+        required: bool,
+    ) -> ClusterResult<Option<(Vec<BinFile>, String)>> {
+        self.crag_payload(required)
+    }
     /// The binaries for slot-bin (missing = skipped): vm2d pushes `kin-egress` only (Node also
     /// `kin-worker`; vm2-hostports H-22).
     fn slot_binaries(&self) -> Vec<(String, Option<Vec<u8>>)>;
@@ -729,7 +738,7 @@ pub async fn push_slot_binaries(
     )
     .await?;
     let required = is_kvm_runtime(vm) && !is_codex_vm(vm);
-    let payload = env.crag_payload(required)?;
+    let payload = env.crag_payload_for(vm, required)?;
     push_crag_slot(
         bs.s(),
         bs.rng,
@@ -788,7 +797,7 @@ pub async fn push_slot_files(
                     ));
                 }
                 if crag {
-                    let payload = env.crag_payload(true)?;
+                    let payload = env.crag_payload_for(vm, true)?;
                     push_crag_slot(
                         bs.s(),
                         bs.rng,

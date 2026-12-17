@@ -52,6 +52,7 @@ pub mod license;
 pub mod package;
 pub mod release_kernel;
 pub mod routes;
+pub mod shared_store;
 pub mod shop;
 pub mod store_updater;
 pub mod subscription;
