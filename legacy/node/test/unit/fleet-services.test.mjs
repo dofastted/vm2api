@@ -228,6 +228,75 @@ test('fleet refresh treats telemetry_unsupported on non-CRAG slots as skipped ra
   )
 })
 
+test('fleet refresh downgrades telemetry confirmation failures to a warning instead of failing the upgrade (#4404)', async () => {
+  await withServer(
+    {
+      '/health': () => ({ status: 'ok' }),
+      '/api/panel/vms': () => ({
+        ok: true,
+        data: [
+          { id: 'vm-01', node_id: null },
+          { id: 'gpt-01', node_id: null },
+          { id: 'vm-02', node_id: null },
+        ],
+      }),
+      '/api/panel/wrap-cli/sync': () =>
+        kernelSync([
+          { id: 'vm-01', ok: true, kernel_changed: true },
+          { id: 'vm-02', ok: true },
+        ]),
+      '/api/panel/vms/fleet-update': () =>
+        telemetry([
+          { id: 'vm-01', ok: false, code: 'telemetry_observation_unavailable', error: 'CRAG 未确认原生遥测启动策略 (expected only a boolean enabled field)' },
+          { id: 'gpt-01', ok: false, code: 'telemetry_unsupported', error: '此槽不支持 VM 原生遥测' },
+          { id: 'vm-02', ok: false, code: 'telemetry_not_ready', error: 'native telemetry did not acknowledge policy' },
+        ]),
+    },
+    async (base) => {
+      const result = await runFleet({ KIN_AUTO_SYNC_BASE: base, VM2API_API_KEY: 'test-key' })
+      // The image upgrade itself succeeded; the CRAG telemetry policy confirmation
+      // failing must not turn the panel upgrade into a reported failure.
+      assert.equal(result.code, 0, result.stderr)
+      assert.match(result.stderr, /telemetry unsupported skipped: gpt-01/)
+      assert.match(
+        result.stderr,
+        /telemetry policy not confirmed on vm-01, vm-02; inspect the per-slot report/,
+      )
+    },
+  )
+})
+
+test('fleet refresh still fails when a telemetry failure is a real slot breakage', async () => {
+  await withServer(
+    {
+      '/health': () => ({ status: 'ok' }),
+      '/api/panel/vms': () => ({
+        ok: true,
+        data: [
+          { id: 'vm-31', node_id: null },
+          { id: 'vm-32', node_id: null },
+        ],
+      }),
+      '/api/panel/wrap-cli/sync': () =>
+        kernelSync([
+          { id: 'vm-31', ok: true },
+          { id: 'vm-32', ok: true },
+        ]),
+      '/api/panel/vms/fleet-update': () =>
+        telemetry([
+          { id: 'vm-31', ok: false, code: 'telemetry_sync_failed', error: 'telemetry sync failed: container not found' },
+          { id: 'vm-32', ok: true },
+        ]),
+    },
+    async (base) => {
+      const result = await runFleet({ KIN_AUTO_SYNC_BASE: base, VM2API_API_KEY: 'test-key' })
+      // telemetry_sync_failed means the slot itself is broken; the run must fail.
+      assert.equal(result.code, 1)
+      assert.doesNotMatch(result.stderr, /telemetry policy not confirmed/)
+    },
+  )
+})
+
 test('fleet-services --reconcile forwards declarative flags and handles deferred recreates cleanly', async () => {
   await withServer(
     {
