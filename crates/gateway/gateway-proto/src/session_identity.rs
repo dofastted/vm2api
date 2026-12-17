@@ -1560,6 +1560,66 @@ fn is_recognized_session_title_side_call(body: &Value, user_parts: &[&str]) -> b
     false
 }
 
+/// Detect Codex compaction requests (foreground Responses compaction or async V2 background
+/// compaction, `codex-rs` `compact.rs` / `compact_remote_v2_attempt.rs`) so they can bypass
+/// `SessionGate` FIFO serialization (#4181): a background compaction snapshot has no state
+/// dependency on the in-flight main turn, yet FIFO makes the main request wait out the whole
+/// compaction duration (measured: first byte +0.72s after a 37s compaction on v2.0.207).
+///
+/// Primary signal: the official client stamps compaction requests with the
+/// `x-codex-turn-metadata` header whose JSON carries `request_kind: "compaction"`
+/// (`codex-rs` `responses_metadata.rs` — enum { turn, prewarm, compaction, memory }).
+/// Fallback for clients without the header: the fixed SUMMARIZATION_PROMPT sentinel that
+/// foreground compaction appends as the newest user input item
+/// (`codex-rs/prompts/templates/compact/prompt.md`).
+pub fn is_codex_compaction_request(headers: &HeaderMap, body: &Value) -> bool {
+    if headers
+        .get("x-codex-turn-metadata")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|meta| {
+            meta.get("request_kind")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("compaction"))
+    {
+        return true;
+    }
+    let (body, _) = unwrap_ws_response_envelope(body);
+    let Some(items) = body.get("input").and_then(Value::as_array) else {
+        return false;
+    };
+    // The compaction prompt is appended as the newest input item; scan a bounded tail.
+    items.iter().rev().take(4).any(|item| {
+        let is_user = item
+            .get("role")
+            .or_else(|| item.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.trim().eq_ignore_ascii_case("user"));
+        if !is_user {
+            return false;
+        }
+        let content = item.get("content").or_else(|| item.get("input"));
+        let text = match content {
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(Value::Array(parts)) => parts.iter().find_map(|part| {
+                let t = part.get("type").and_then(Value::as_str)?;
+                if t == "text" || t == "input_text" {
+                    part.get("text").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            }),
+            _ => None,
+        };
+        text.is_some_and(|t| {
+            t.trim_start()
+                .starts_with("You are performing a CONTEXT CHECKPOINT COMPACTION")
+        })
+    })
+}
+
 /// Detect independent Claude Code mid-turn side-calls (title generation, compaction triggers,
 /// heartbeats) that reuse the main session_id without tools or tool_result blocks, matching
 /// `src/lib/pool/sticky-router.mjs::isSessionSideCall`.
@@ -2418,6 +2478,72 @@ mod tests {
     use super::*;
     use http::header::{HeaderName, HeaderValue};
     use serde_json::json;
+
+    fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        for (k, v) in pairs {
+            m.insert(
+                HeaderName::try_from(*k).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        m
+    }
+
+    #[test]
+    fn codex_compaction_detected_via_turn_metadata_header() {
+        // Official wire contract (codex-rs responses_metadata.rs): request_kind = compaction.
+        let headers = header_map(&[(
+            "x-codex-turn-metadata",
+            r#"{"session_id":"s1","request_kind":"compaction","compaction":{"trigger":"auto"}}"#,
+        )]);
+        let body = json!({"model": "gpt-6.2-sol", "input": [
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"do work"}]}
+        ]});
+        assert!(is_codex_compaction_request(&headers, &body));
+    }
+
+    #[test]
+    fn codex_compaction_not_detected_for_turn_or_prewarm_kinds() {
+        for kind in ["turn", "prewarm", "memory"] {
+            let headers = header_map(&[(
+                "x-codex-turn-metadata",
+                &format!(r#"{{"session_id":"s1","request_kind":"{kind}"}}"#),
+            )]);
+            let body = json!({"model": "gpt-6.2-sol", "input": [
+                {"type":"message","role":"user","content":[{"type":"input_text","text":"do work"}]}
+            ]});
+            assert!(
+                !is_codex_compaction_request(&headers, &body),
+                "kind={kind} must not be treated as compaction"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_compaction_fallback_sentinel_in_last_user_item() {
+        // Foreground compaction (codex-rs compact.rs) appends the fixed SUMMARIZATION_PROMPT
+        // as the newest user input item; clients may not send the turn-metadata header.
+        let headers = HeaderMap::new();
+        let body = json!({"model": "gpt-6.2-sol", "input": [
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"earlier turn"}]},
+            {"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nInclude:\n- Current progress"}]}
+        ]});
+        assert!(is_codex_compaction_request(&headers, &body));
+    }
+
+    #[test]
+    fn codex_compaction_fallback_not_triggered_by_plain_history() {
+        let headers = HeaderMap::new();
+        let body = json!({"model": "gpt-6.2-sol", "input": [
+            {"type":"message","role":"user","content":"please summarize the last chapter of the task"}]}
+        );
+        assert!(!is_codex_compaction_request(&headers, &body));
+        // Malformed header JSON must fall through to the sentinel path, not panic.
+        let bad = header_map(&[("x-codex-turn-metadata", "not-json")]);
+        assert!(!is_codex_compaction_request(&bad, &body));
+    }
 
     #[test]
     fn alterdo_two_projects_same_first_prompt_derive_distinct_sessions() {

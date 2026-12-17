@@ -122,7 +122,7 @@ use gateway_proto::{
     SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome, blocked_client_for,
     claude_code_only_from_routing, compute_policy_digest, compute_segment_digest,
     estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
-    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place,
+    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place, is_codex_compaction_request,
     is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
     is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
     mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
@@ -8580,11 +8580,18 @@ impl FailoverRunner {
                     }
                 }
             }
+            // Codex compaction snapshots (foreground or async V2 background) have no state
+            // dependency on the in-flight main turn; FIFO-serializing them stalls the whole
+            // conversation for the compaction duration (#4181).
+            let is_codex_compaction = model_family == ModelFamily::Openai
+                && !has_previous_response_id
+                && is_codex_compaction_request(&ctx.headers, inbound_body_json);
             let skip_session_gate = panel_diagnostics
                 || is_ephemeral_probe
                 || !has_stable_scheduler_session
                 || codex_skip_session_gate
-                || derived_skip_session_gate;
+                || derived_skip_session_gate
+                || is_codex_compaction;
             let continuing_node_keys = resolve_continuing_node_keys_for_family(
                 self.engine(),
                 has_stable_scheduler_session,
