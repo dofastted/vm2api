@@ -136,6 +136,12 @@ TERMINAL_READ = 16384
 TERMINAL_INPUT = 1024
 ATTEMPT = re.compile(r"[a-f0-9]{32}\Z")
 TOKEN_NAME = "antigravity-oauth-token"
+# AGY >= 1.5.2x writes unified consumer OAuth to `antigravity-oauth-token-unified`
+# while older builds (and our own imports) use the legacy name. Terminal login must
+# discover either, so a panel image never goes blind against a host that writes the
+# other name. Legacy stays first: hosts that still only read TOKEN_NAME keep working.
+TOKEN_NAME_UNIFIED = f"{TOKEN_NAME}-unified"
+TOKEN_NAMES = (TOKEN_NAME, TOKEN_NAME_UNIFIED)
 ACCESS_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,2}\Z")
 CLI_SETTINGS = {
     "toolPermission": "strict",
@@ -3461,8 +3467,57 @@ def _host_resolv_conf():
     return fallback
 
 
-def profile_secrets(profile, uid, *, include_raw=False):
-    """Open only beneath a root-owned profile, without traversing symlinks."""
+def _read_token_doc_in_dir_fd(dir_fd, name, uid):
+    """Read one token file by name under an already-validated directory fd."""
+    token_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    with os.fdopen(token_fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != uid
+            or info.st_mode & 0o077
+            or info.st_nlink != 1
+            or not 0 < info.st_size <= 16384
+        ):
+            return None
+        raw = stream.read(16385)
+    value = json.loads(raw) if len(raw) <= 16384 else None
+    credential = value.get("token") if isinstance(value, dict) else None
+    if not isinstance(credential, dict):
+        return None
+    access = credential.get("access_token")
+    if not isinstance(access, str) or not ACCESS_TOKEN.fullmatch(access):
+        return None
+    secrets = tuple(
+        item
+        for item in (
+            access,
+            credential.get("refresh_token"),
+            credential.get("id_token"),
+        )
+        if isinstance(item, str) and 1 <= len(item) <= 16384 and item.isascii()
+    )
+    return secrets, raw
+
+
+def profile_token_name(profile, uid, *, names=TOKEN_NAMES, default=TOKEN_NAME):
+    """Name of the token file already present in a profile, else `default`.
+
+    Writing refreshed bytes back under the name we read avoids leaving a second,
+    stale token file that AGY might pick instead (#4392).
+    """
+    for name in names:
+        if profile_secrets(profile, uid, names=(name,)) is not None:
+            return name
+    return default
+
+
+def profile_secrets(profile, uid, *, include_raw=False, names=TOKEN_NAMES):
+    """Open only beneath a root-owned profile, without traversing symlinks.
+
+    Accepts either the legacy token file or AGY's unified consumer file (#4392);
+    the first readable, well-formed name in `names` wins.
+    """
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = None
     try:
@@ -3477,36 +3532,17 @@ def profile_secrets(profile, uid, *, include_raw=False):
             info = os.fstat(fd)
             if info.st_uid != uid or info.st_mode & 0o077:
                 return None
-        token_fd = os.open(
-            TOKEN_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
-        )
-        with os.fdopen(token_fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != uid
-                or info.st_mode & 0o077
-                or info.st_nlink != 1
-                or not 0 < info.st_size <= 16384
-            ):
-                return None
-            raw = stream.read(16385)
-        value = json.loads(raw) if len(raw) <= 16384 else None
-        credential = value.get("token") if isinstance(value, dict) else None
-        if not isinstance(credential, dict):
+        found = None
+        for name in names:
+            try:
+                found = _read_token_doc_in_dir_fd(fd, name, uid)
+            except FileNotFoundError:
+                continue
+            if found is not None:
+                break
+        if found is None:
             return None
-        access = credential.get("access_token")
-        if not isinstance(access, str) or not ACCESS_TOKEN.fullmatch(access):
-            return None
-        secrets = tuple(
-            value
-            for value in (
-                access,
-                credential.get("refresh_token"),
-                credential.get("id_token"),
-            )
-            if isinstance(value, str) and 1 <= len(value) <= 16384 and value.isascii()
-        )
+        secrets, raw = found
         return (secrets, raw) if include_raw else secrets
     except (OSError, ValueError, RecursionError):
         return None
@@ -7613,12 +7649,16 @@ class Host:
         if shard is None and session is None:
             return False
         profile_dir = self.directory / identifier / profile_name
-        token_bytes = _read_guest_profile_file(
-            profile_dir,
-            (TOKEN_NAME,),
-            src_uid,
-            max_bytes=16384,
-        )
+        token_bytes = None
+        for name in TOKEN_NAMES:
+            token_bytes = _read_guest_profile_file(
+                profile_dir,
+                (name,),
+                src_uid,
+                max_bytes=16384,
+            )
+            if isinstance(token_bytes, (bytes, bytearray)) and token_bytes:
+                break
         if not isinstance(token_bytes, (bytes, bytearray)) or not token_bytes:
             return False
         token_bytes = bytes(token_bytes)
@@ -10069,8 +10109,9 @@ class Host:
         if current and current[1] == new_bytes:
             return False
         token_dir = profile_dir / "home" / ".gemini" / "antigravity-cli"
-        target = token_dir / TOKEN_NAME
-        staging = token_dir / f".{TOKEN_NAME}.{secrets.token_hex(8)}"
+        token_name = profile_token_name(profile_dir, uid)
+        target = token_dir / token_name
+        staging = token_dir / f".{token_name}.{secrets.token_hex(8)}"
         try:
             with os.fdopen(
                 os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
