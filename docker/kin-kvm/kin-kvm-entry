@@ -624,14 +624,65 @@ debugfs_replace_file() {
   debugfs_path_exists "$dbg_bin" "$img" "$dest" || die "debugfs post-write stat missing $dest on $img"
 }
 
+# Regular files of a state-disk directory (`debugfs ls -p`: /inode/mode/uid/gid/name/size/);
+# none when the directory does not exist.
+debugfs_list_files() {
+  local dbg_bin=$1 img=$2 dir=$3
+  "$dbg_bin" -R "ls -p $dir" "$img" 2>/dev/null \
+    | awk -F/ '$3 ~ /^10/ && $6 != "" { print $6 }' || true
+}
+
+# Remove $dir/<name> for every regular file of $dir not listed (one per line) in $keep.
+debugfs_prune_files() {
+  local dbg_bin=$1 img=$2 dir=$3 keep=$4 name cmdfile out removed=0
+  cmdfile=$(mktemp "${TMPDIR:-/tmp}/kin-dbg-prune.XXXXXX")
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    case "$name" in
+      *[!A-Za-z0-9._-]*|.*) die "unsafe file name on $img: $dir/$name" ;;
+    esac
+    if ! printf '%s\n' "$keep" | grep -Fxq -- "$name"; then
+      printf 'rm %s/%s\n' "$dir" "$name" >> "$cmdfile"
+      removed=$((removed + 1))
+    fi
+  done <<EOF
+$(debugfs_list_files "$dbg_bin" "$img" "$dir")
+EOF
+  if [ "$removed" -gt 0 ]; then
+    out=$("$dbg_bin" -w -f "$cmdfile" "$img" 2>&1) || {
+      rm -f "$cmdfile"
+      die "debugfs prune $dir failed on $img: $out"
+    }
+  fi
+  rm -f "$cmdfile"
+}
+
+# Remove one state-disk file if present.
+debugfs_remove_file() {
+  local dbg_bin=$1 img=$2 target=$3 out
+  debugfs_path_exists "$dbg_bin" "$img" "$target" || return 0
+  out=$("$dbg_bin" -w -R "rm $target" "$img" 2>&1) || die "debugfs rm $target failed on $img: $out"
+  ! debugfs_path_exists "$dbg_bin" "$img" "$target" || die "debugfs could not remove $target on $img: $out"
+}
+
 # macOS persona of the slot computer (only when it carries macos_persona.json): the persona
 # JSON and SystemVersion.plist go to /etc-override, the persona tools (python, 0755) to
 # /persona-bin, persona_volume.py to /persona-lib. kin-guest-init projects them for the slot
 # agent and crag only; the guest's own uname/mount/df/sysctl stay untouched.
+#
+# The state disk is reused across boots, so a slot that is no longer macOS (or a persona that
+# dropped a tool) must not keep the old files: the persona JSON is the guest's switch, so it is
+# removed first and written last, after every tool is in place and verified 0755.
 sync_state_ext4_macos_persona() {
-  local dbg_bin=$1 sync_dir=$2 persona_json plist bin_dir lib_dir f name verify
+  local dbg_bin=$1 sync_dir=$2 persona_json plist bin_dir lib_dir f name verify keep_bin='' keep_lib=''
   persona_json="$KIN_KVM_FINGERPRINT_DIR/macos_persona.json"
-  [ -f "$persona_json" ] && [ ! -L "$persona_json" ] || return 0
+  debugfs_remove_file "$dbg_bin" "$STATE_IMG" /etc-override/macos_persona.json
+  if [ ! -f "$persona_json" ] || [ -L "$persona_json" ]; then
+    debugfs_remove_file "$dbg_bin" "$STATE_IMG" /etc-override/SystemVersion.plist
+    debugfs_prune_files "$dbg_bin" "$STATE_IMG" /persona-bin ''
+    debugfs_prune_files "$dbg_bin" "$STATE_IMG" /persona-lib ''
+    return 0
+  fi
   plist="$KIN_KVM_FINGERPRINT_DIR/persona/System/Library/CoreServices/SystemVersion.plist"
   [ -f "$plist" ] || plist="$KIN_KVM_FINGERPRINT_DIR/system/System/Library/CoreServices/SystemVersion.plist"
   bin_dir="$KIN_KVM_FINGERPRINT_DIR/persona/usr/local/bin"
@@ -639,14 +690,6 @@ sync_state_ext4_macos_persona() {
   python3 -c 'import json,sys; d=json.load(open(sys.argv[1], encoding="utf-8")); sys.exit(0 if isinstance(d, dict) else 1)' "$persona_json" \
     || die "macos_persona.json is not a JSON object: $persona_json"
   mkdir -p "$sync_dir/persona"
-  cp -L "$persona_json" "$sync_dir/persona/macos_persona.json"
-  debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/macos_persona.json" /etc-override/macos_persona.json 0100644
-  if [ -f "$plist" ] && [ ! -L "$plist" ]; then
-    cp -L "$plist" "$sync_dir/persona/SystemVersion.plist"
-    debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/SystemVersion.plist" /etc-override/SystemVersion.plist 0100644
-  fi
-  debugfs_ensure_dir "$dbg_bin" "$STATE_IMG" /persona-bin
-  debugfs_ensure_dir "$dbg_bin" "$STATE_IMG" /persona-lib
   if [ -d "$bin_dir" ]; then
     for f in "$bin_dir"/*; do
       [ -f "$f" ] && [ ! -L "$f" ] || continue
@@ -654,11 +697,14 @@ sync_state_ext4_macos_persona() {
       case "$name" in
         *[!A-Za-z0-9._-]*|.*) die "unsafe persona tool name: $name" ;;
       esac
-      cp -L "$f" "$sync_dir/persona/$name"
-      debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/$name" "/persona-bin/$name" 0100755
-      verify=$("$dbg_bin" -R "stat /persona-bin/$name" "$STATE_IMG" 2>&1) || true
-      printf '%s\n' "$verify" | grep -Eq 'Type: regular[[:space:]]+Mode:[[:space:]]+0755' \
-        || die "persona tool /persona-bin/$name is not 0755 on $STATE_IMG: $verify"
+      # Only a tool the host's kin-computer left executable runs in the guest; files a
+      # package import restored (always 0644) are not promoted to /persona-bin.
+      if [ ! -x "$f" ]; then
+        log "macOS persona: skipping non-executable tool $name"
+        continue
+      fi
+      keep_bin="$keep_bin$name
+"
     done
   fi
   if [ -d "$lib_dir" ]; then
@@ -668,10 +714,39 @@ sync_state_ext4_macos_persona() {
       case "$name" in
         *[!A-Za-z0-9._-]*|.*) die "unsafe persona library name: $name" ;;
       esac
-      cp -L "$f" "$sync_dir/persona/$name"
-      debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/$name" "/persona-lib/$name" 0100644
+      keep_lib="$keep_lib$name
+"
     done
   fi
+  debugfs_ensure_dir "$dbg_bin" "$STATE_IMG" /persona-bin
+  debugfs_ensure_dir "$dbg_bin" "$STATE_IMG" /persona-lib
+  debugfs_prune_files "$dbg_bin" "$STATE_IMG" /persona-bin "$keep_bin"
+  debugfs_prune_files "$dbg_bin" "$STATE_IMG" /persona-lib "$keep_lib"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    cp -L "$bin_dir/$name" "$sync_dir/persona/$name"
+    debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/$name" "/persona-bin/$name" 0100755
+    verify=$("$dbg_bin" -R "stat /persona-bin/$name" "$STATE_IMG" 2>&1) || true
+    printf '%s\n' "$verify" | grep -Eq 'Type: regular[[:space:]]+Mode:[[:space:]]+0755' \
+      || die "persona tool /persona-bin/$name is not 0755 on $STATE_IMG: $verify"
+  done <<EOF
+$keep_bin
+EOF
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    cp -L "$lib_dir/$name" "$sync_dir/persona/$name"
+    debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/$name" "/persona-lib/$name" 0100644
+  done <<EOF
+$keep_lib
+EOF
+  if [ -f "$plist" ] && [ ! -L "$plist" ]; then
+    cp -L "$plist" "$sync_dir/persona/SystemVersion.plist"
+    debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/SystemVersion.plist" /etc-override/SystemVersion.plist 0100644
+  else
+    debugfs_remove_file "$dbg_bin" "$STATE_IMG" /etc-override/SystemVersion.plist
+  fi
+  cp -L "$persona_json" "$sync_dir/persona/macos_persona.json"
+  debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/macos_persona.json" /etc-override/macos_persona.json 0100644
   log "synced macOS persona into $STATE_IMG (/etc-override/macos_persona.json, /persona-bin)"
 }
 

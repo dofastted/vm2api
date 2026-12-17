@@ -68,22 +68,24 @@ die() {
   exit 1
 }
 
+# POSIX sh has no `local`: helpers use their own `_<fn>_` prefixed names so a call
+# never overwrites a variable of its caller.
 mount_if_needed() {
-  fstype=$1
-  src=$2
-  dest=$3
-  opts=$4
-  [ -d "$dest" ] || mkdir -p "$dest"
-  if ! grep -Fq " $dest " /proc/mounts 2>/dev/null; then
-    mount -t "$fstype" -o "$opts" "$src" "$dest"
+  _mi_fstype=$1
+  _mi_src=$2
+  _mi_dest=$3
+  _mi_opts=$4
+  [ -d "$_mi_dest" ] || mkdir -p "$_mi_dest"
+  if ! grep -Fq " $_mi_dest " /proc/mounts 2>/dev/null; then
+    mount -t "$_mi_fstype" -o "$_mi_opts" "$_mi_src" "$_mi_dest"
   fi
 }
 
 bind_ro() {
-  src=$1
-  dest=$2
-  mount --bind "$src" "$dest"
-  mount -o remount,bind,ro,nosuid,nodev,noexec "$dest"
+  _br_src=$1
+  _br_dest=$2
+  mount --bind "$_br_src" "$_br_dest"
+  mount -o remount,bind,ro,nosuid,nodev,noexec "$_br_dest"
 }
 
 is_valid_slot_user() {
@@ -573,43 +575,43 @@ start_sshd() {
 # own /usr/bin and the slot agent (which runs mount) stay Linux. /System, /Library and
 # /Users are projected only where the read-only image has their mountpoints.
 apply_macos_persona() {
-  src="$STATE_DIR/etc-override/macos_persona.json"
-  [ -f "$src" ] && [ ! -L "$src" ] || return 0
+  _amp_src="$STATE_DIR/etc-override/macos_persona.json"
+  [ -f "$_amp_src" ] && [ ! -L "$_amp_src" ] || return 0
   if [ -d "$PERSONA_ROOT" ]; then
     mount_if_needed tmpfs tmpfs "$PERSONA_ROOT" "mode=0755,nosuid,nodev,size=8m"
   else
     PERSONA_ROOT="$RUN_KIN/kin-persona"
     mkdir -p "$PERSONA_ROOT"
   fi
-  tree="$PERSONA_ROOT/persona"
-  mkdir -p "$tree/etc" "$tree/usr/local/bin" "$tree/usr/local/lib" "$tree/System/Library/CoreServices"
-  cp "$src" "$PERSONA_ROOT/macos_persona.json"
-  cp "$src" "$tree/etc/macos_persona.json"
-  cp "$src" "$RUN_KIN/macos_persona.json"
-  plist="$STATE_DIR/etc-override/SystemVersion.plist"
-  if [ -f "$plist" ] && [ ! -L "$plist" ]; then
-    cp "$plist" "$tree/System/Library/CoreServices/SystemVersion.plist"
+  _amp_tree="$PERSONA_ROOT/persona"
+  mkdir -p "$_amp_tree/etc" "$_amp_tree/usr/local/bin" "$_amp_tree/usr/local/lib" "$_amp_tree/System/Library/CoreServices"
+  cp "$_amp_src" "$PERSONA_ROOT/macos_persona.json"
+  cp "$_amp_src" "$_amp_tree/etc/macos_persona.json"
+  cp "$_amp_src" "$RUN_KIN/macos_persona.json"
+  _amp_plist="$STATE_DIR/etc-override/SystemVersion.plist"
+  if [ -f "$_amp_plist" ] && [ ! -L "$_amp_plist" ]; then
+    cp "$_amp_plist" "$_amp_tree/System/Library/CoreServices/SystemVersion.plist"
   fi
-  for f in "$STATE_DIR"/persona-bin/*; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    cp "$f" "$tree/usr/local/bin/${f##*/}"
+  for _amp_f in "$STATE_DIR"/persona-bin/*; do
+    [ -f "$_amp_f" ] && [ ! -L "$_amp_f" ] || continue
+    cp "$_amp_f" "$_amp_tree/usr/local/bin/${_amp_f##*/}"
   done
-  for f in "$STATE_DIR"/persona-lib/*.py; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    cp "$f" "$tree/usr/local/lib/${f##*/}"
+  for _amp_f in "$STATE_DIR"/persona-lib/*.py; do
+    [ -f "$_amp_f" ] && [ ! -L "$_amp_f" ] || continue
+    cp "$_amp_f" "$_amp_tree/usr/local/lib/${_amp_f##*/}"
   done
   chown -R 0:0 "$PERSONA_ROOT"
   find "$PERSONA_ROOT" -type d -exec chmod 0755 {} +
   find "$PERSONA_ROOT" -type f -exec chmod 0644 {} +
-  for f in "$tree"/usr/local/bin/*; do
-    [ -f "$f" ] && chmod 0755 "$f"
+  for _amp_f in "$_amp_tree"/usr/local/bin/*; do
+    [ -f "$_amp_f" ] && chmod 0755 "$_amp_f"
   done
   chmod 0644 "$RUN_KIN/macos_persona.json"
   if [ -f /etc/macos_persona.json ] && [ ! -L /etc/macos_persona.json ]; then
     bind_ro "$PERSONA_ROOT/macos_persona.json" /etc/macos_persona.json
   fi
   if [ -d /System ]; then
-    bind_ro "$tree/System" /System || log "macOS persona: /System bind failed"
+    bind_ro "$_amp_tree/System" /System || log "macOS persona: /System bind failed"
   fi
   if [ -d /Library ]; then
     if mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=1m tmpfs /Library; then
@@ -626,7 +628,7 @@ apply_macos_persona() {
       mount --bind "$STATE_DIR/home" "/Users/$SLOT_USER" || log "macOS persona: /Users/$SLOT_USER bind failed"
     fi
   fi
-  PERSONA_PATH="$tree/usr/local/bin"
+  PERSONA_PATH="$_amp_tree/usr/local/bin"
   log "macOS persona projected at $PERSONA_ROOT (tools on crag PATH only)"
 }
 

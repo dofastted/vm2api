@@ -770,20 +770,52 @@ unixTest('macOS slot computer: persona tools reach the state disk 0755 and the C
   fs.mkdirSync(path.join(fp, 'persona', 'System', 'Library', 'CoreServices'), { recursive: true })
   fs.writeFileSync(path.join(fp, 'macos_persona.json'), '{"macos_product_version":"14.5"}')
   fs.writeFileSync(path.join(fp, 'persona', 'System', 'Library', 'CoreServices', 'SystemVersion.plist'), '<plist/>')
-  fs.writeFileSync(path.join(bin, 'sw_vers'), '#!/usr/bin/env python3\n', { mode: 0o644 })
+  // kin-computer writes its tools executable; a file that is not (a package import restores
+  // every computer file 0644) never reaches /persona-bin.
+  fs.writeFileSync(path.join(bin, 'sw_vers'), '#!/usr/bin/env python3\n', { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, 'ioreg'), '#!/usr/bin/env python3\n', { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, 'imported'), '#!/bin/sh\n', { mode: 0o644 })
   fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'lib', 'persona_volume.py'), 'layout = {}\n')
-  const plan = runEntryDryRun(tmp, {
-    KIN_KVM_MODE: 'custom-erofs',
-    KIN_KVM_STORE_MODE: 'auto',
-    KIN_KVM_VSOCK_CID: '1044',
-    KIN_KVM_DRY_RUN_VSOCK: '1',
-  })
+  const boot = () =>
+    runEntryDryRun(tmp, {
+      KIN_KVM_MODE: 'custom-erofs',
+      KIN_KVM_STORE_MODE: 'auto',
+      KIN_KVM_VSOCK_CID: '1044',
+      KIN_KVM_DRY_RUN_VSOCK: '1',
+    })
+  const plan = boot()
   const stat = (p) => execFileSync('debugfs', ['-R', `stat ${p}`, plan.state_disk], { encoding: 'utf8', env: envPath })
   const cat = (p) => execFileSync('debugfs', ['-R', `cat ${p}`, plan.state_disk], { encoding: 'utf8', env: envPath })
+  const ls = (dir) =>
+    execFileSync('debugfs', ['-R', `ls -p ${dir}`, plan.state_disk], { encoding: 'utf8', env: envPath })
+      .split('\n')
+      .map((l) => l.split('/'))
+      .filter((f) => f.length > 5 && f[2].startsWith('10'))
+      .map((f) => f[5])
+      .sort()
+  const exists = (p) => /^Inode:\s+\d+/m.test(stat(p))
   assert.match(stat('/persona-bin/sw_vers'), /Type: regular\s+Mode:\s+0755/)
+  assert.deepEqual(ls('/persona-bin'), ['ioreg', 'sw_vers'])
   assert.equal(cat('/etc-override/macos_persona.json'), '{"macos_product_version":"14.5"}')
   assert.equal(cat('/etc-override/SystemVersion.plist'), '<plist/>')
   assert.equal(cat('/persona-lib/persona_volume.py'), 'layout = {}\n')
+
+  // The reused state disk follows the computer: a tool the persona dropped is removed, a new
+  // persona replaces the old one.
+  fs.rmSync(path.join(bin, 'ioreg'))
+  fs.writeFileSync(path.join(fp, 'macos_persona.json'), '{"macos_product_version":"15.8.2"}')
+  boot()
+  assert.deepEqual(ls('/persona-bin'), ['sw_vers'])
+  assert.equal(cat('/etc-override/macos_persona.json'), '{"macos_product_version":"15.8.2"}')
+
+  // Back to a Linux computer: no persona JSON, plist, tool or library is left behind.
+  fs.rmSync(path.join(fp, 'macos_persona.json'))
+  boot()
+  assert.equal(exists('/etc-override/macos_persona.json'), false)
+  assert.equal(exists('/etc-override/SystemVersion.plist'), false)
+  assert.deepEqual(ls('/persona-bin'), [])
+  assert.deepEqual(ls('/persona-lib'), [])
+  fs.writeFileSync(path.join(fp, 'macos_persona.json'), '{"macos_product_version":"14.5"}')
 
   // A persona that is not a JSON object fails the boot closed.
   fs.writeFileSync(path.join(fp, 'macos_persona.json'), '[]')
@@ -800,10 +832,113 @@ unixTest('macOS slot computer: persona tools reach the state disk 0755 and the C
 
   // kin-guest-init puts the persona tools on crag's PATH only.
   const initSrc = fs.readFileSync(GUEST_INIT, 'utf8')
+  assert.doesNotMatch(
+    initSrc.slice(initSrc.indexOf('apply_macos_persona() {'), initSrc.indexOf('start_slot_agent() {')),
+    /(^|[\s;])(src|tree|plist|f)=/m,
+    'apply_macos_persona uses its own _amp_ names (POSIX sh has no local)',
+  )
   assert.match(initSrc, /\napply_slot_identity_binds\napply_macos_persona\n/)
   const crag = initSrc.slice(initSrc.indexOf('supervise_crag_once() {'))
   assert.match(crag, /PATH="\$\{PERSONA_PATH:\+\$PERSONA_PATH:\}\$PATH"/)
   const agent = initSrc.slice(initSrc.indexOf('start_slot_agent() {'), initSrc.indexOf('start_kernel_relay() {'))
   assert.doesNotMatch(agent, /PERSONA_PATH/)
   assert.doesNotMatch(initSrc, /^PATH=.*kin-persona/m)
+})
+
+unixTest('kin-guest-init apply_macos_persona runs under sh with and without the persona mountpoint', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-guest-persona-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const initSrc = fs.readFileSync(GUEST_INIT, 'utf8')
+  const markerIdx = initSrc.indexOf('\ntrap shutdown_guest ')
+  assert.ok(markerIdx > 0, 'kin-guest-init missing main trap marker')
+  const libPath = path.join(tmp, 'init-lib.sh')
+  fs.writeFileSync(libPath, initSrc.slice(0, markerIdx + 1))
+
+  // Mount stand-ins: record the calls; never touch the host.
+  const fakeBin = path.join(tmp, 'fake-bin')
+  fs.mkdirSync(fakeBin)
+  const callLog = path.join(tmp, 'calls')
+  for (const tool of ['mount', 'chown']) {
+    fs.writeFileSync(path.join(fakeBin, tool), `#!/bin/sh\nprintf '${tool} %s\\n' "$*" >> "$CALL_LOG"\n`, {
+      mode: 0o755,
+    })
+  }
+
+  const run = (withMountpoint) => {
+    const root = path.join(tmp, withMountpoint ? 'with' : 'without')
+    const state = path.join(root, 'state')
+    fs.mkdirSync(path.join(state, 'etc-override'), { recursive: true })
+    fs.mkdirSync(path.join(state, 'persona-bin'), { recursive: true })
+    fs.mkdirSync(path.join(state, 'persona-lib'), { recursive: true })
+    fs.writeFileSync(path.join(state, 'etc-override', 'macos_persona.json'), '{"macos_product_version":"15.8.2"}')
+    fs.writeFileSync(path.join(state, 'etc-override', 'SystemVersion.plist'), '<plist/>')
+    fs.writeFileSync(path.join(state, 'persona-bin', 'sw_vers'), '#!/bin/sh\n', { mode: 0o755 })
+    fs.writeFileSync(path.join(state, 'persona-lib', 'persona_volume.py'), 'x = 1\n')
+    const runKin = path.join(root, 'run-kin')
+    fs.mkdirSync(runKin, { recursive: true })
+    const personaRoot = path.join(root, 'kin-persona')
+    if (withMountpoint) fs.mkdirSync(personaRoot)
+    fs.writeFileSync(callLog, '')
+    const out = execFileSync(
+      '/bin/sh',
+      [
+        '-eu',
+        '-c',
+        `
+        . "$1"
+        PATH="$2:$PATH"
+        export PATH CALL_LOG
+        STATE_DIR="$3"
+        RUN_KIN="$4"
+        PERSONA_ROOT="$5"
+        PERSONA_PATH=''
+        SLOT_USER=demo
+        SLOT_UID="$(id -u)"
+        SLOT_GID="$(id -g)"
+        apply_macos_persona
+        printf '%s\\n%s\\n' "$PERSONA_ROOT" "$PERSONA_PATH"
+        `,
+        '--',
+        libPath,
+        fakeBin,
+        state,
+        runKin,
+        personaRoot,
+      ],
+      { encoding: 'utf8', env: { ...process.env, CALL_LOG: callLog } },
+    )
+    const [effectiveRoot, personaPath] = out.trim().split('\n')
+    return { effectiveRoot, personaPath, runKin, personaRoot, calls: fs.readFileSync(callLog, 'utf8') }
+  }
+
+  // Mountpoint present: a tmpfs goes on it, then the tree is rebuilt there.
+  const withMp = run(true)
+  assert.equal(withMp.effectiveRoot, withMp.personaRoot)
+  assert.match(
+    withMp.calls,
+    new RegExp(`^mount -t tmpfs -o mode=0755,nosuid,nodev,size=8m tmpfs ${withMp.personaRoot}$`, 'm'),
+  )
+  assert.equal(withMp.personaPath, path.join(withMp.personaRoot, 'persona', 'usr', 'local', 'bin'))
+  assert.equal(
+    fs.readFileSync(path.join(withMp.personaRoot, 'persona', 'etc', 'macos_persona.json'), 'utf8'),
+    '{"macos_product_version":"15.8.2"}',
+  )
+  assert.equal(fs.statSync(path.join(withMp.personaPath, 'sw_vers')).mode & 0o777, 0o755)
+  assert.equal(
+    fs.readFileSync(path.join(withMp.runKin, 'macos_persona.json'), 'utf8'),
+    '{"macos_product_version":"15.8.2"}',
+  )
+
+  // No mountpoint in the image: the tree lives under the run dir, nothing is mounted for it.
+  const without = run(false)
+  assert.equal(without.effectiveRoot, path.join(without.runKin, 'kin-persona'))
+  assert.doesNotMatch(without.calls, /tmpfs/)
+  assert.equal(without.personaPath, path.join(without.runKin, 'kin-persona', 'persona', 'usr', 'local', 'bin'))
+  assert.equal(
+    fs.readFileSync(
+      path.join(without.effectiveRoot, 'persona', 'System', 'Library', 'CoreServices', 'SystemVersion.plist'),
+      'utf8',
+    ),
+    '<plist/>',
+  )
 })
