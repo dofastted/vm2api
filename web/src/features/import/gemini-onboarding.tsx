@@ -321,9 +321,15 @@ export function GeminiOnboardingProgress({
   const [retryError, setRetryError] = useState<string | null>(null)
   const [retrying, setRetrying] = useState(false)
   const [attempt, setAttempt] = useState(initial)
+  const [generation, setGeneration] = useState(0)
+  const [polledRun, setPolledRun] = useState<{
+    environmentId: string
+    generation: number
+    runId: string
+  } | null>(null)
   const doneRef = useRef(false)
   const query = useQuery({
-    queryKey: ['panel', 'gemini-onboarding', environmentId, attempt?.run_id],
+    queryKey: ['panel', 'gemini-onboarding', environmentId, attempt?.run_id, generation],
     queryFn: ({ signal }) => fetchGeminiOnboarding(environmentId, signal),
     refetchOnMount: 'always',
     retry: false,
@@ -339,15 +345,28 @@ export function GeminiOnboardingProgress({
     query.isFetchedAfterMount &&
     !query.isError &&
     query.data?.environment.id === environmentId
+  const polledRunId = fresh ? query.data?.onboarding?.run_id : undefined
+  useEffect(() => {
+    if (!polledRunId) return
+    setPolledRun((previous) => {
+      if (previous?.environmentId === environmentId && previous.generation === generation) {
+        return previous
+      }
+      return { environmentId, generation, runId: polledRunId }
+    })
+  }, [environmentId, generation, polledRunId])
+  // Legacy hosts omit run_id and reuse started_at across retries.
+  const runId = attempt?.run_id ||
+    (polledRun?.environmentId === environmentId && polledRun.generation === generation
+      ? polledRun.runId
+      : undefined)
   const stale =
     fresh &&
-    attempt?.run_id &&
-    query.data?.onboarding?.run_id !== attempt.run_id
+    runId &&
+    query.data?.onboarding?.run_id !== runId
   const current = fresh && !stale ? query.data : undefined
   const onboarding = current?.onboarding ?? attempt ?? null
   const environment = current?.environment
-  // Legacy hosts omit run_id and reuse started_at across retries.
-  const runId = attempt?.run_id || current?.onboarding?.run_id
   const confirmed =
     runId &&
     current?.onboarding?.status === 'completed' &&
@@ -371,7 +390,7 @@ export function GeminiOnboardingProgress({
     try {
       const reset = await retryGeminiOnboarding(environmentId, true)
       setAttempt(reset.onboarding)
-      if (reset.onboarding?.run_id === attempt?.run_id) await query.refetch()
+      setGeneration((previous) => previous + 1)
     } catch (error) {
       setRetryError(retryErrorText(error))
     } finally {
