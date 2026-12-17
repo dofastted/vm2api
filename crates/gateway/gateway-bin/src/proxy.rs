@@ -5679,6 +5679,29 @@ impl WsTurnObserver {
         Vec::new()
     }
 
+    fn interrupt(&mut self) -> Option<String> {
+        if self.terminal.is_some() {
+            return None;
+        }
+        let id = self
+            .response_id
+            .get_or_insert_with(|| format!("resp_{}", uuid::Uuid::new_v4().simple()))
+            .clone();
+        self.terminal = Some("incomplete");
+        self.incomplete_reason = Some("interrupted".to_owned());
+        Some(
+            json!({
+                "type": "response.incomplete",
+                "response": {
+                    "object": "response", "id": id, "status": "incomplete",
+                    "incomplete_details": {"reason":"interrupted"},
+                    "output": self.resolved_output()
+                }
+            })
+            .to_string(),
+        )
+    }
+
     fn should_remember(&self) -> bool {
         self.terminal == Some("completed")
             || (self.terminal == Some("incomplete")
@@ -6372,6 +6395,11 @@ async fn run_responses_ws_session(
         }
         if turn_cancelled {
             drop(conc_permit);
+            if let Some(end) = WsTurnObserver::default().interrupt() {
+                if socket.send(WsMessage::Text(end.into())).await.is_err() {
+                    break;
+                }
+            }
             continue;
         }
         let Some(exec_res) = exec_outcome else {
@@ -6398,7 +6426,7 @@ async fn run_responses_ws_session(
                                 &mut pending_queue,
                                 &mut queued_bytes,
                                 max_body_bytes,
-                                observer.terminal != Some("completed"),
+                                observer.terminal.is_none(),
                                 active_id.as_deref(),
                             ).await {
                                 WsIngressAction::Continue => {}
@@ -6459,7 +6487,14 @@ async fn run_responses_ws_session(
                 if stream_closed {
                     break;
                 }
-                if !stream_cancelled && observer.should_remember() {
+                if stream_cancelled {
+                    if let Some(end) = observer.interrupt() {
+                        if socket.send(WsMessage::Text(end.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if observer.should_remember() {
                     if let Some(resp_id) = observer.response_id.clone() {
                         replay.remember(
                             resp_id,
@@ -7405,6 +7440,29 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn interrupt_finishes_once_and_preserves_only_done_items() {
+        let mut observer = WsTurnObserver::default();
+        observer.observe_frame_str(r#"{"type":"response.created","response":{"id":"resp_1"}}"#);
+        observer.observe_frame_str(r#"{"type":"response.output_item.done","item":{"id":"done"}}"#);
+        observer
+            .observe_frame_str(r#"{"type":"response.output_item.added","item":{"id":"partial"}}"#);
+        let frame: serde_json::Value =
+            serde_json::from_str(&observer.interrupt().unwrap()).unwrap();
+        assert_eq!(frame["type"], "response.incomplete");
+        assert_eq!(frame["response"]["id"], "resp_1");
+        assert_eq!(
+            frame["response"]["incomplete_details"]["reason"],
+            "interrupted"
+        );
+        assert_eq!(frame["response"]["output"], json!([{"id":"done"}]));
+        assert!(observer.should_remember());
+        assert!(observer.interrupt().is_none());
+        let mut finished = WsTurnObserver::default();
+        finished.observe_frame_str(r#"{"type":"response.completed"}"#);
+        assert!(finished.interrupt().is_none());
     }
 
     #[test]
