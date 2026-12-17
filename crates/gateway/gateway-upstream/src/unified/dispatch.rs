@@ -300,7 +300,10 @@ impl FailoverRunner {
                         effective_preset_for_sections,
                     )
                 };
-                if slot_ctx.channel == TargetChannel::CcNativeCrag {
+                if matches!(
+                    slot_ctx.channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                ) {
                     let env = &mut resolved_sections.environment;
                     let compat = &routing_raw["compatibility"];
                     let enabled = |key: &str| {
@@ -633,6 +636,21 @@ impl FailoverRunner {
                     .crag_client()
                     .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), None)
                     .await?;
+                if let Some(flag_val) = resp
+                    .headers
+                    .get("x-cc-tender-quilt")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    tracing::warn!(
+                        slot_id = %slot_ctx.slot_id,
+                        account_id = %slot_ctx.account_id,
+                        model = %attempt_meta.upstream_model,
+                        x_cc_tender_quilt = %flag_val,
+                        "upstream flagged request via x-cc-tender-quilt response header"
+                    );
+                }
                 Ok((
                     resp.status,
                     resp.headers,

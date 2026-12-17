@@ -64,15 +64,13 @@ test('docker/kin-os/debian-13 baseline is Self-Probe-safe and OS_CATALOG exposes
   const raw = fs.readFileSync(settingsPath, 'utf8')
   const parsed = JSON.parse(raw)
   assert.equal(parsed.autoUpdates, false)
-  assert.deepEqual(parsed.env, {
-    DISABLE_AUTOUPDATER: '1',
-    CLAUDE_CODE_USE_BEDROCK: '0',
-    CLAUDE_CODE_USE_VERTEX: '0',
-    CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
-    CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: '1',
-  })
+  assert.deepEqual(parsed.env, {})
+  assert.equal(FORBIDDEN_MANAGED_ENV_KEYS.length, 13)
   for (const forbidden of FORBIDDEN_MANAGED_ENV_KEYS) {
     assert.equal(Object.hasOwn(parsed.env, forbidden), false, `must not define ${forbidden}`)
+    const bad = verifyManagedSettingsContent(JSON.stringify({ autoUpdates: false, env: { [forbidden]: '1' } }))
+    assert.equal(bad.length, 1, `must reject single forbidden key ${forbidden}`)
+    assert.equal(bad[0].code, 'managed_settings_self_probe_conflict')
   }
   assert.deepEqual(verifyManagedSettingsContent(raw), [])
 

@@ -1741,30 +1741,23 @@ pub(super) async fn unified_crag_uds_400k_zero_dom_reparse_fast_path_and_http_mo
         );
         assert!(env.get("virtual_cwd").is_none(), "{label}");
         let env_spec = &env["prompt_spec"]["sections"]["environment"];
-        assert_eq!(env_spec["enabled"], false, "{label}");
-        let expected = if body == &cc_no_pwd_body {
-            json!(["platform", "shell", "os_version", "timezone", "locale"])
-        } else {
-            json!(["shell", "os_version", "timezone", "locale"])
-        };
-        assert_eq!(env_spec["slot_defaults"], expected, "{label}");
-        assert!(env_spec.get("cwd").is_none());
+        assert_eq!(env_spec["enabled"], true, "{label}");
+        assert!(env_spec.get("slot_defaults").is_none(), "{label}");
+        assert_eq!(
+            env_spec.get("cwd").and_then(Value::as_str),
+            exp_caller_cwd,
+            "{label}: prompt_spec.sections.environment.cwd mismatch"
+        );
         if let Some(body_spec) = env["body"].get("crag_prompt_spec") {
             assert_eq!(&body_spec["sections"]["environment"], env_spec);
         }
         let messages = env["body"]["messages"].to_string();
         assert!(!messages.contains("/workspace/slot-1"));
-        assert_eq!(
-            messages.contains("Platform: linux"),
-            body == &cc_probe_pwd_body
-        );
         assert!(!messages.contains("/run/kin/work"));
-        assert!(!messages.contains("Shell: bash"));
+        assert!(!messages.contains("# Environment"));
+        assert!(!messages.contains("Platform: darwin"));
         if body == &cc_pwd_body {
             assert!(messages.contains("/Users/alice/my-repo/Cargo.toml"));
-            assert!(messages.contains("Platform: darwin"));
-        } else if body == &cc_no_pwd_body {
-            assert!(!messages.contains("# Environment"));
         }
     }
 
@@ -2317,22 +2310,19 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         assert!(!raw_env_str.contains("/home/kvmdev/work"));
         assert!(!raw_env_str.contains("Europe/Berlin"));
         assert!(!raw_env_str.contains("de-DE"));
-        assert!(raw_env_str.contains("Timezone: Asia/Tokyo"));
-        assert!(raw_env_str.contains("Language: ja-JP"));
-        assert_eq!(
-            env["prompt_spec"]["sections"]["environment"]["slot_defaults"],
-            json!(["shell", "os_version"])
-        );
+        let env_sec = &env["prompt_spec"]["sections"]["environment"];
+        assert_eq!(env_sec["enabled"], true);
+        assert_eq!(env_sec["timezone_value"], "Asia/Tokyo");
+        assert_eq!(env_sec["locale_value"], "ja-JP");
+        assert_eq!(env_sec["cwd"], r"C:\Users\bob\win-repo");
+        assert!(env_sec.get("slot_defaults").is_none());
         assert_eq!(env["caller_cwd"], r"C:\Users\bob\win-repo");
         assert!(env.get("virtual_cwd").is_none());
-        assert_eq!(
-            env["prompt_spec"]["sections"]["environment"]["enabled"],
-            false
-        );
         assert!(
-            env["body"]["messages"]
+            !env["body"]["messages"]
                 .to_string()
-                .contains("Platform: win32")
+                .contains("Platform: win32"),
+            "cross-OS caller Platform must not leak into messages[0]"
         );
         assert!(env["headers"].get("x-claude-code-auxiliary-type").is_none());
         assert!(env["headers"].get("x-claude-code-agent-id").is_none());

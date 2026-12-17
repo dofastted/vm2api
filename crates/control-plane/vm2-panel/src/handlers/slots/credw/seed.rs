@@ -41,23 +41,11 @@ fn telemetry_enabled(policy: &Value) -> bool {
 /// `seedTelemetryContract(pol, { disableNonessentialTraffic })` (protocol/seed-policy.mjs:132).
 pub fn seed_telemetry_contract(policy: &Value, disable_nonessential: bool) -> Map<String, Value> {
     let enabled = telemetry_enabled(policy);
-    let note_ne = if disable_nonessential {
-        "NONESSENTIAL=1"
-    } else {
-        "NONESSENTIAL deleted"
-    };
     let mut env = Map::new();
     if !enabled {
         env.insert("DISABLE_TELEMETRY".into(), json!("1"));
+        env.insert("DO_NOT_TRACK".into(), json!("1"));
     }
-    if disable_nonessential {
-        env.insert(
-            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
-            json!("1"),
-        );
-    }
-    env.insert("CLAUDE_CODE_USE_BEDROCK".into(), json!("0"));
-    env.insert("CLAUDE_CODE_USE_VERTEX".into(), json!("0"));
     let mut m = Map::new();
     m.insert("telemetry_enabled".into(), json!(enabled));
     m.insert("telemetry_disabled".into(), json!(!enabled));
@@ -74,13 +62,9 @@ pub fn seed_telemetry_contract(policy: &Value, disable_nonessential: bool) -> Ma
     m.insert(
         "note".into(),
         json!(if enabled {
-            format!(
-                "telemetry on: kill-switch keys deleted; {note_ne}; Bedrock and Vertex forced off; grove_enabled false"
-            )
+            "telemetry on: kill-switch keys deleted; Self-Probe forbidden keys stripped; grove_enabled false"
         } else {
-            format!(
-                "telemetry off: DISABLE_TELEMETRY=1; {note_ne}; Bedrock and Vertex forced off; grove_enabled false"
-            )
+            "telemetry off: DISABLE_TELEMETRY=1, DO_NOT_TRACK=1; Self-Probe forbidden keys stripped; grove_enabled false"
         }),
     );
     m

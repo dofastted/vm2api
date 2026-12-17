@@ -47,7 +47,7 @@ KIN_STORE_MODE='auto'
 KIN_AGENT_TRANSPORT='auto'
 KIN_VSOCK_PORT='7070'
 KIN_AGENT_VSOCK_PORT='7071'
-KIN_TZ='America/Los_Angeles'
+KIN_TZ=''
 KIN_LANG='en_US.UTF-8'
 KIN_SLOT_USER=''
 KIN_SLOT_UID=''
@@ -388,6 +388,13 @@ apply_slot_identity_binds() {
     fi
   fi
 
+  if [ -z "${KIN_TZ:-}" ] && [ -f "$STATE_DIR/etc-override/timezone" ] && [ ! -L "$STATE_DIR/etc-override/timezone" ]; then
+    KIN_TZ=$(tr -d '\r\n' < "$STATE_DIR/etc-override/timezone" 2>/dev/null || true)
+  fi
+  if [ -z "${KIN_TZ:-}" ]; then
+    KIN_TZ='America/Los_Angeles'
+  fi
+
   # Per-slot /etc/localtime + /etc/timezone RO bind backed by writable /run/kin/etc-tz for live agent sync.
   if [ -f "$STATE_DIR/etc-override/localtime" ] && [ ! -L "$STATE_DIR/etc-override/localtime" ]; then
     cp "$STATE_DIR/etc-override/localtime" "$ETC_TZ_DIR/localtime"
@@ -652,8 +659,10 @@ supervise_crag_once() {
   HOME="$_eff_home" \
   USER="$_eff_user" \
   LOGNAME="$_eff_user" \
+  SHELL="/bin/bash" \
+  TERM="${TERM:-xterm-256color}" \
   CLAUDE_CONFIG_DIR="${_eff_home}/.claude" \
-  TZ="$KIN_TZ" \
+  TZ="${KIN_TZ:-America/Los_Angeles}" \
   LANG="${LANG:-en_US.UTF-8}" \
   LC_ALL="${LANG:-en_US.UTF-8}" \
   setpriv --reuid="$_eff_uid" --regid="$_eff_gid" --clear-groups -- \
