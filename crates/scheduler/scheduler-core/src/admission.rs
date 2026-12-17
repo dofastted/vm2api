@@ -865,6 +865,26 @@ fn evaluate_anthropic_gates(
             return;
         }
 
+        // Independent Fable 7d_oi gate (#4073): the Fable window at its limit stops
+        // dispatching Fable requests only — other models keep their own 5h/7d gates.
+        // Reads the dedicated Fable telemetry field; no reset timestamp is recorded
+        // (the Fable window does not publish one), recovery follows the next probe.
+        if policy.quota.fable_7d_gate && is_fable {
+            let u_fable = st
+                .map(|s| (s.quota_fable_util_7d_pct as f64 / 100.0).clamp(0.0, 1.0))
+                .unwrap_or(0.0);
+            if u_fable + eps >= 1.0 {
+                out.push_restrict(RestrictReason::QuotaGateReached);
+                out.restricted_band = out.restricted_band.max(2);
+                out.dispatchable_now = false;
+                if out.exclude_reason.is_none() {
+                    out.exclude_reason = Some(ExcludeReason::QuotaExhausted);
+                    out.exclude_detail = Some("fable_7d_gate".to_owned());
+                }
+                return;
+            }
+        }
+
         let weekly_split_enabled = effective_override
             .and_then(|o| o.weekly_split)
             .unwrap_or(policy.quota.weekly_split.enabled);
@@ -2857,6 +2877,188 @@ pub(crate) fn evaluate_pool_member_live<'a>(
         continuing_known_session: false,
         continuing_own_session: false,
     })
+}
+
+#[cfg(test)]
+mod fable_7d_gate_tests {
+    use super::*;
+    use scheduler_proto::{
+        ConfigSnapshot, NodeCapacityConfig, NodeTelemetryUpdate, WeightTierMode,
+    };
+
+    fn node(id: &str) -> BackendNodeConfig {
+        BackendNodeConfig {
+            node_key: CompactString::from(format!("claude_vm:{id}")),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::from(id),
+            provider: Provider::Anthropic,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 5,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 4,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        }
+    }
+
+    fn snap_with(policy: AnthropicQuotaPolicy) -> IndexedSnapshot {
+        IndexedSnapshot::from_config(ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                ..Default::default()
+            }],
+            anthropic_quota: Some(policy),
+            ..Default::default()
+        })
+    }
+
+    fn fable_req() -> AcquireRequest {
+        AcquireRequest {
+            model: CompactString::const_new("claude-fable-5-2"),
+            is_fable_model: true,
+            ..Default::default()
+        }
+    }
+
+    fn opus_req() -> AcquireRequest {
+        AcquireRequest {
+            model: CompactString::const_new("claude-opus-5-5"),
+            is_fable_model: false,
+            ..Default::default()
+        }
+    }
+
+    fn fable_window_full_state() -> Arc<NodeRuntimeState> {
+        let state = Arc::new(NodeRuntimeState::new());
+        state.apply_telemetry_synced(&NodeTelemetryUpdate {
+            node_key: CompactString::const_new("claude_vm:f1"),
+            quota_fable_util_7d_pct: Some(100.0),
+            quota_util_7d_pct: Some(60.0),
+            quota_util_5h_pct: Some(30.0),
+            ..Default::default()
+        });
+        state
+    }
+
+    /// #4073: with `fable_7d_gate` on, a full Fable window stops Fable dispatches only;
+    /// Opus on the same node keeps serving at its own 5h/7d levels.
+    #[test]
+    fn fable_window_full_gates_fable_only() {
+        let mut policy = AnthropicQuotaPolicy::default();
+        policy.quota.fable_7d_gate = true;
+        let snap = snap_with(policy);
+        let cfg = node("f1");
+        let member = PoolMemberConfig {
+            node_key: cfg.node_key.clone(),
+            node_type: cfg.node_type,
+            node_id: cfg.node_id.clone(),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        };
+        let state = fable_window_full_state();
+        let st = state.inner.lock();
+        let st_ref = &*st;
+
+        let (fable_cls, _) = classify_node_with_state(
+            &snap,
+            &snap.raw.pools[0],
+            &member,
+            &cfg,
+            Some(st_ref),
+            Some(&fable_req()),
+            false,
+            false,
+            false,
+            None,
+            1_000,
+        );
+        assert!(
+            !fable_cls.dispatchable_now
+                && fable_cls
+                    .restrict_reasons
+                    .contains(&RestrictReason::QuotaGateReached),
+            "fable request must be gated by the full fable window"
+        );
+
+        let (opus_cls, _) = classify_node_with_state(
+            &snap,
+            &snap.raw.pools[0],
+            &member,
+            &cfg,
+            Some(st_ref),
+            Some(&opus_req()),
+            false,
+            false,
+            false,
+            None,
+            1_000,
+        );
+        assert!(
+            opus_cls.dispatchable_now,
+            "opus must keep serving at its own 5h/7d levels: {:?}",
+            opus_cls.restrict_reasons
+        );
+    }
+
+    /// Default off: the same full Fable window gates nothing by itself.
+    #[test]
+    fn fable_7d_gate_default_off_keeps_fable_dispatchable() {
+        let snap = snap_with(AnthropicQuotaPolicy::default());
+        let cfg = node("f1");
+        let member = PoolMemberConfig {
+            node_key: cfg.node_key.clone(),
+            node_type: cfg.node_type,
+            node_id: cfg.node_id.clone(),
+            enabled: true,
+            member_role: MemberRole::Active,
+            weight_tier_override: None,
+            sub_weight_override: None,
+            prompt_mask_override: None,
+            member_order: 1,
+        };
+        let state = fable_window_full_state();
+        let st = state.inner.lock();
+        let (cls, _) = classify_node_with_state(
+            &snap,
+            &snap.raw.pools[0],
+            &member,
+            &cfg,
+            Some(&*st),
+            Some(&fable_req()),
+            false,
+            false,
+            false,
+            None,
+            1_000,
+        );
+        assert!(
+            cls.dispatchable_now,
+            "default off: fable stays dispatchable, got {:?}",
+            cls.restrict_reasons
+        );
+    }
 }
 
 #[cfg(test)]

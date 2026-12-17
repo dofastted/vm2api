@@ -363,6 +363,12 @@ pub struct AnthropicQuotaRules {
     pub large_cold_uncached_tokens: u64,
     #[serde(default)]
     pub fable_requires_max: bool,
+    /// Independent Fable weekly (7d_oi) gate: when true, a Fable window at its limit
+    /// stops dispatching Fable requests ONLY (#4073) — the shared 5h/7d gates keep
+    /// serving other models at their own levels. The Fable utilization is read from
+    /// the dedicated telemetry field, not derived from the shared windows.
+    #[serde(default)]
+    pub fable_7d_gate: bool,
     #[serde(default)]
     pub weekly_split: AnthropicWeeklySplitPolicy,
     #[serde(default)]
@@ -382,6 +388,7 @@ impl Default for AnthropicQuotaRules {
             critical_band: default_critical_band(),
             large_cold_uncached_tokens: default_large_cold_uncached_tokens(),
             fable_requires_max: false,
+            fable_7d_gate: false,
             weekly_split: AnthropicWeeklySplitPolicy::default(),
             daily_session_gate: AnthropicDailySessionGatePolicy::default(),
         }
