@@ -185,10 +185,18 @@ pub fn host_facts(project_root: &Path, env: &SlotEnv) -> vm2_slot::spec::HostFac
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
     let root = project_root.to_string_lossy().to_string();
     let kernel_bin = env.trimmed("KIN_KERNEL_BIN");
+    let host_root = {
+        let primary = env.trimmed("VM2API_HOST_ROOT");
+        if primary.is_empty() {
+            env.trimmed("KIN_HOST_ROOT")
+        } else {
+            primary
+        }
+    };
     vm2_slot::spec::HostFacts {
         project_root: root.clone(),
         cwd: "/".into(),
-        host_map: Vec::new(),
+        host_map: vm2_slot::host_path::build_host_map(&root, &host_root, &[], "/"),
         // SAFETY: getuid / getgid have no preconditions.
         running_as_root: unsafe { libc::getuid() } == 0,
         gid: unsafe { libc::getgid() },
