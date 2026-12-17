@@ -296,6 +296,7 @@ pub fn build_pool_health(
         routing,
         now: Arc::new(vm2_jscompat::time::now_millis),
         on_answer: Arc::new(move |u: Value| {
+            let key = ready_key(&u);
             if let Ok(upd) = serde_json::from_value::<NodeTelemetryUpdate>(u) {
                 // The kernel capacity fact is a data-plane observation: under default
                 // ownership (`ClaudeVm` is data-plane owned) a ControlPlane-only batch is
@@ -319,7 +320,7 @@ pub fn build_pool_health(
                         TelemetryBatchRequest {
                             source: TelemetrySource::DataPlane,
                             nodes: vec![NodeTelemetryUpdate {
-                                node_key: ready_key(&u),
+                                node_key,
                                 kernel_ready_slots: ready,
                                 ..Default::default()
                             }],
