@@ -9512,6 +9512,7 @@ async fn bounded_break_cooldown_is_recovery_waitable_not_pool_exhausted() {
         None,
         30_000,
         true,
+        None,
     );
     assert!(
         admitted.is_empty(),
