@@ -445,6 +445,10 @@ impl FlatResultCollector {
                     *sig_slot = Some(signature);
                 }
             }
+            FlatStreamEvent::SealedThinking {
+                sealed: SealedBlob::ResponsesVideoItemAdded { .. },
+                ..
+            } => {} // Never turn an unfinished callback into a replayable item.
             FlatStreamEvent::SealedThinking { index, sealed } => {
                 let entry = self
                     .slots
