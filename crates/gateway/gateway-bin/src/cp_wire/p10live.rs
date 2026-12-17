@@ -520,7 +520,15 @@ fn build_seat_entry(node: &Value, rank: Option<&SeatRank>, default_main_pool: &s
         s.insert("kernel_ready_slots".into(), slots.clone());
         s.insert("kernel_busy".into(), node["kernel_busy"].clone());
     }
-    s.insert("queue_depth".into(), n(rank.map_or(0.0, |r| r.depth)));
+    // Prefer the node's own session-gate waiter count (scheduler live snapshot); fall
+    // back to the pool-level projection for engines that do not export it yet. The
+    // projection smears the pool queue onto every member, which read as ten idle nodes
+    // all "排队 10" while one sticky node carried the queue.
+    let node_queue = nn(node.get("session_queue_depth")).map(|v| num0(Some(v)));
+    s.insert(
+        "queue_depth".into(),
+        n(node_queue.unwrap_or_else(|| rank.map_or(0.0, |r| r.depth))),
+    );
     s.insert("inflight".into(), n(in_flight));
     s.insert("sessions".into(), Value::Array(sessions));
     s.insert(
@@ -573,7 +581,11 @@ fn build_gemini_seat_entry(node: &Value, rank: Option<&SeatRank>) -> Value {
     let mut s = Map::new();
     s.insert("seats_used".into(), n(in_flight));
     s.insert("seats_max".into(), n(live_max));
-    s.insert("queue_depth".into(), n(rank.map_or(0.0, |r| r.depth)));
+    let node_queue = nn(node.get("session_queue_depth")).map(|v| num0(Some(v)));
+    s.insert(
+        "queue_depth".into(),
+        n(node_queue.unwrap_or_else(|| rank.map_or(0.0, |r| r.depth))),
+    );
     s.insert("inflight".into(), n(in_flight));
     s.insert("sessions".into(), json!([]));
     s.insert(

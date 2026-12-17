@@ -871,6 +871,12 @@ pub struct LiveNodeSnapshot {
     pub active_primary_sessions: u32,
     pub max_primary_sessions: u32,
     pub sessions: Vec<LiveSessionEntry>,
+    /// Requests currently waiting on THIS node's sticky session gate (a session pinned to
+    /// this node is in-flight and later turns of the same session queue behind it).
+    /// This is the node's own queue, unlike the pool-level `queue_depth` which the panel
+    /// used to project onto every member.
+    #[serde(default)]
+    pub session_queue_depth: u32,
     pub weight_tier: u16,
     pub sub_weight: u16,
     pub quota_util_5h_pct: f32,
