@@ -18213,6 +18213,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ]
     }
@@ -18264,6 +18265,7 @@ mod tests {
                 FlatStreamEvent::Stop {
                     reason: FlatStopReason::EndTurn,
                     stop_sequence: None,
+                    safeguard_results: None,
                 },
                 &mut BytesMut::new(),
             )
@@ -18313,6 +18315,7 @@ mod tests {
         *events.last_mut().unwrap() = FlatStreamEvent::Stop {
             reason: FlatStopReason::Refusal,
             stop_sequence: None,
+            safeguard_results: None,
         };
 
         output.flush(&tx, events, false).await.unwrap();
@@ -18341,6 +18344,7 @@ mod tests {
                     FlatStreamEvent::Stop {
                         reason: FlatStopReason::EndTurn,
                         stop_sequence: None,
+                        safeguard_results: None,
                     },
                     &mut BytesMut::new(),
                 )

@@ -215,6 +215,7 @@ impl ClientOutputLimiter {
             FlatStreamEvent::Stop {
                 reason,
                 stop_sequence,
+                ..
             } => {
                 self.flush_pending_text(out);
                 if self.triggered {
@@ -223,6 +224,7 @@ impl ClientOutputLimiter {
                 out.push(FlatStreamEvent::Stop {
                     reason,
                     stop_sequence,
+                    safeguard_results: None,
                 });
             }
             FlatStreamEvent::Error(err) => {
@@ -419,6 +421,7 @@ impl ClientOutputLimiter {
         out.push(FlatStreamEvent::Stop {
             reason,
             stop_sequence,
+            safeguard_results: None,
         });
         self.triggered = true;
     }
@@ -545,6 +548,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::StopSequence,
                 stop_sequence: Some(seq),
+                ..
             } if seq == "STOP_NOW"
         )));
 
@@ -569,6 +573,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::StopSequence,
                 stop_sequence: Some(seq),
+                ..
             } if seq == "世界"
         )));
     }
@@ -598,6 +603,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
             &mut out,
         );
@@ -608,6 +614,7 @@ mod tests {
             Some(FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             })
         ));
     }
@@ -648,6 +655,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::MaxTokens,
                 stop_sequence: None,
+                ..
             }
         )));
     }
@@ -687,6 +695,7 @@ mod tests {
             Some(FlatStreamEvent::Stop {
                 reason: FlatStopReason::MaxTokens,
                 stop_sequence: None,
+                safeguard_results: None,
             })
         ));
     }
@@ -716,6 +725,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::StopSequence,
                 stop_sequence: Some(seq),
+                ..
             } if seq == "AB"
         )));
     }

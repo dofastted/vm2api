@@ -553,6 +553,7 @@ mod tests {
                     FlatStreamEvent::Stop {
                         reason: FlatStopReason::ToolUse,
                         stop_sequence: None,
+                        safeguard_results: None,
                     },
                 ],
                 &mut out,

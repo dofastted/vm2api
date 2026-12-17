@@ -1136,7 +1136,47 @@ impl SseRedactionRestorer {
                     restore_anthropic_opaque_tool_ids_with_seed(payload, id_map);
                 }
             }
-            FlatStreamEvent::Stop { .. } | FlatStreamEvent::Error(_) => {
+            FlatStreamEvent::Stop {
+                safeguard_results, ..
+            } => {
+                // Auto-mode approvals carry upstream-encrypted `tool_use_ids`;
+                // restore them to client ids before the terminal event reaches
+                // the client encoder (#4423).
+                if let Some(sg) = safeguard_results.as_mut() {
+                    if let Some(arr) = sg
+                        .get_mut("safeguard_results")
+                        .and_then(Value::as_array_mut)
+                    {
+                        for entry in arr.iter_mut() {
+                            if let Some(ids) =
+                                entry.get_mut("tool_use_ids").and_then(Value::as_array_mut)
+                            {
+                                for id in ids.iter_mut() {
+                                    if let Some(raw) = id.as_str().map(str::to_owned) {
+                                        *id =
+                                            Value::String(restore_tool_id_for_client(id_map, &raw));
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(arr) = sg.as_array_mut() {
+                        for entry in arr.iter_mut() {
+                            if let Some(ids) =
+                                entry.get_mut("tool_use_ids").and_then(Value::as_array_mut)
+                            {
+                                for id in ids.iter_mut() {
+                                    if let Some(raw) = id.as_str().map(str::to_owned) {
+                                        *id =
+                                            Value::String(restore_tool_id_for_client(id_map, &raw));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.flush_remaining(id_map, flushed_before_terminal);
+            }
+            FlatStreamEvent::Error(_) => {
                 self.flush_remaining(id_map, flushed_before_terminal);
             }
             _ => {}
@@ -1743,5 +1783,32 @@ mod tests {
             "Contact alice@secret-corp.io about sk-proj-AbCdEfGhIjKlMnOpQrStUvWx12"
         );
         assert_eq!(val["nested"][0], "Bearer topsecret_token_value_12345");
+    }
+    #[test]
+    fn stop_safeguard_results_tool_ids_restore_for_client() {
+        // #4423: Auto-mode approvals carry upstream-rewritten tool_use_ids;
+        // the terminal Stop must restore them to client ids before the client
+        // encoder renders the message_delta.
+        let mut id_map = gateway_ir::AttemptIdMap::default();
+        id_map.record_tool_id("toolu_CLIENT_1", "toolu_UPSTREAM_1");
+        let mut restorer = SseRedactionRestorer::new();
+        let mut flushed = Vec::new();
+        let mut ev = gateway_ir::FlatStreamEvent::Stop {
+            reason: gateway_ir::FlatStopReason::ToolUse,
+            stop_sequence: None,
+            safeguard_results: Some(serde_json::json!([
+                { "tool_use_ids": ["toolu_UPSTREAM_1"], "verdict": "approved" }
+            ])),
+        };
+        restorer.restore_stream_event(&mut ev, &id_map, &mut flushed);
+        match ev {
+            gateway_ir::FlatStreamEvent::Stop {
+                safeguard_results: Some(sg),
+                ..
+            } => {
+                assert_eq!(sg[0]["tool_use_ids"][0], "toolu_CLIENT_1");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

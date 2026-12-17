@@ -4850,6 +4850,7 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
             FlatStreamEvent::Stop {
                 reason,
                 stop_sequence,
+                safeguard_results,
             } => {
                 self.ensure_message_start(out);
                 self.close_open_blocks(out, None, true);
@@ -4878,15 +4879,25 @@ impl ClientStreamEncoder for AnthropicStreamEncoder {
                     }
                 }
 
+                // Auto-mode approvals ride the final message_delta (#4423); None
+                // keeps the exact prior on-wire shape.
+                let delta_obj = match safeguard_results {
+                    Some(ref sg) => json!({
+                        "stop_reason": wire_reason,
+                        "stop_sequence": stop_sequence,
+                        "safeguard_results": sg,
+                    }),
+                    None => json!({
+                        "stop_reason": wire_reason,
+                        "stop_sequence": stop_sequence,
+                    }),
+                };
                 write_named_sse(
                     out,
                     "message_delta",
                     &json!({
                         "type": "message_delta",
-                        "delta": {
-                            "stop_reason": wire_reason,
-                            "stop_sequence": stop_sequence,
-                        },
+                        "delta": delta_obj,
                         "usage": Value::Object(usage_delta),
                     }),
                 );
@@ -5325,7 +5336,7 @@ impl AnthropicResponseRenderer {
             }
         }
 
-        let body_json = json!({
+        let mut body_json = json!({
             "id": id,
             "type": "message",
             "role": "assistant",
@@ -5335,6 +5346,11 @@ impl AnthropicResponseRenderer {
             "stop_sequence": response.stop_sequence,
             "usage": Value::Object(usage_obj),
         });
+        // Auto-mode approvals ride the non-stream response top-level (#4423);
+        // None keeps the exact prior on-wire shape.
+        if let Some(ref sg) = response.safeguard_results {
+            body_json["safeguard_results"] = sg.clone();
+        }
 
         let body = Bytes::from(serde_json::to_vec(&body_json)?);
         Ok(RenderedClientResponse::json(StatusCode::OK, body))
@@ -6637,6 +6653,7 @@ mod tests {
                     FlatStreamEvent::Stop {
                         reason: FlatStopReason::EndTurn,
                         stop_sequence: None,
+                        safeguard_results: None,
                     },
                     &mut out,
                 )
@@ -6734,6 +6751,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -6847,6 +6865,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -7193,6 +7212,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::Other(CompactString::const_new("compaction")),
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -7880,6 +7900,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -8016,6 +8037,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -8094,6 +8116,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -8149,6 +8172,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -8200,6 +8224,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -8295,6 +8320,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ]);
         assert_eq!(body["content"][0]["type"], "thinking");
@@ -8335,6 +8361,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ]);
         let types: Vec<&str> = body["content"]
@@ -8378,6 +8405,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -8458,6 +8486,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
         let mut ttt_enc = AnthropicStreamEncoder::new();
@@ -8540,6 +8569,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ] {
             both_enc.encode(ev, &mut both_buf).unwrap();
@@ -8663,6 +8693,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ]);
         assert_eq!(
@@ -8706,6 +8737,7 @@ mod tests {
             usage: FlatUsage::default(),
             search_results: vec![],
             usage_iterations: None,
+            safeguard_results: None,
         };
         let explicit_rendered = AnthropicResponseRenderer.render(&explicit_resp).unwrap();
         let explicit_body: Value = serde_json::from_slice(&explicit_rendered.body).unwrap();
@@ -8737,6 +8769,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ]);
         assert_eq!(
@@ -8785,6 +8818,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ]);
         assert_eq!(
@@ -8857,6 +8891,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ]);
         assert_eq!(
@@ -8924,6 +8959,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ]);
         assert_eq!(
@@ -8986,6 +9022,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::ToolUse,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ]);
         assert_eq!(
@@ -9041,6 +9078,7 @@ mod tests {
             FlatStreamEvent::Stop {
                 reason: FlatStopReason::EndTurn,
                 stop_sequence: None,
+                safeguard_results: None,
             },
         ];
 
@@ -9445,6 +9483,56 @@ mod tests {
         assert_eq!(
             classify_anthropic_builtin_task_kind(&classifier_custom, true),
             None
+        );
+    }
+    #[test]
+    fn stop_safeguard_results_render_in_message_delta_and_nonstream_body() {
+        // #4423: with safeguard_results on the terminal Stop, the stream
+        // encoder must emit them on the final message_delta and the response
+        // renderer must emit them top-level; without them the wire output
+        // keeps its exact prior shape.
+        let mut enc = AnthropicStreamEncoder::new();
+        let mut out = BytesMut::new();
+        enc.encode(
+            FlatStreamEvent::Stop {
+                reason: gateway_ir::FlatStopReason::ToolUse,
+                stop_sequence: None,
+                safeguard_results: Some(json!([
+                    { "tool_use_ids": ["toolu_CLI1"], "verdict": "approved" }
+                ])),
+            },
+            &mut out,
+        )
+        .unwrap();
+        let wire = String::from_utf8(out.to_vec()).unwrap();
+        assert!(wire.contains("\"safeguard_results\":["));
+        assert!(wire.contains("\"toolu_CLI1\""));
+
+        let mut enc_plain = AnthropicStreamEncoder::new();
+        let mut out_plain = BytesMut::new();
+        enc_plain
+            .encode(
+                FlatStreamEvent::Stop {
+                    reason: gateway_ir::FlatStopReason::EndTurn,
+                    stop_sequence: None,
+                    safeguard_results: None,
+                },
+                &mut out_plain,
+            )
+            .unwrap();
+        let wire_plain = String::from_utf8(out_plain.to_vec()).unwrap();
+        assert!(!wire_plain.contains("safeguard_results"));
+
+        let mut collected = gateway_ir::CollectedFlatResponse::default();
+        collected.stop_reason = gateway_ir::FlatStopReason::ToolUse;
+        collected.safeguard_results = Some(json!([
+            { "tool_use_ids": ["toolu_CLI2"], "verdict": "approved" }
+        ]));
+        let rendered = AnthropicResponseRenderer.render(&collected).unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&rendered.body).unwrap();
+        assert_eq!(
+            body["safeguard_results"][0]["tool_use_ids"][0],
+            "toolu_CLI2"
         );
     }
 }
