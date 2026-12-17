@@ -671,6 +671,10 @@ pub struct VmRuntimeRecord {
     #[serde(default)]
     pub slot_work_root: Option<String>,
     #[serde(default)]
+    pub slot_timezone: Option<String>,
+    #[serde(default)]
+    pub slot_locale: Option<String>,
+    #[serde(default)]
     pub persona_preset: Option<String>,
     #[serde(default)]
     pub prompt_mask_override: Option<String>,

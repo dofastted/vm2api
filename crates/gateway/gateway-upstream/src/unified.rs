@@ -14542,7 +14542,7 @@ impl FailoverRunner {
                     fallback_session_seed,
                     resolved_cache_ttl,
                 );
-                let resolved_sections = if prompt_policy.source == PromptPolicySource::Pool
+                let mut resolved_sections = if prompt_policy.source == PromptPolicySource::Pool
                     && prompt_policy.mode == SystemPromptMode::Official
                 {
                     CcPromptSectionsConfig::default_for_preset(effective_preset_for_sections)
@@ -14552,6 +14552,23 @@ impl FailoverRunner {
                         effective_preset_for_sections,
                     )
                 };
+                if slot_ctx.channel == TargetChannel::CcNativeCrag {
+                    let env = &mut resolved_sections.environment;
+                    let compat = &routing_raw["compatibility"];
+                    let enabled = |key: &str| {
+                        compat[key][effective_preset_for_sections]
+                            .as_bool()
+                            .unwrap_or(true)
+                    };
+                    // The panel's two switches select slot facts even for a pool preset.
+                    let master = enabled("persona_env_presets");
+                    env.timezone = master && enabled("persona_timezone_presets");
+                    env.locale = master && enabled("persona_locale_presets");
+                    if let Some(vm) = vm_rec {
+                        env.timezone_value = vm.slot_timezone.clone();
+                        env.locale_value = vm.slot_locale.clone();
+                    }
+                }
                 let supports_ct_prompt_spec =
                     vm_rec.is_some_and(|v| vm_supports_count_tokens_prompt_spec(self.engine(), v));
                 let build_opts = CcNativeBuildOptions {
@@ -32222,6 +32239,8 @@ mod tests {
             virtual_cwd: None,
             slot_os_family: Some(CompactString::const_new("linux")),
             slot_work_root: Some("/home/kvmdev/work".to_owned()),
+            slot_timezone: Some("Asia/Tokyo".into()),
+            slot_locale: Some("ja-JP".into()),
             persona_preset: Some("official_full".to_owned()),
             kernel_socket: Some(uds_path.clone()),
             worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
@@ -32276,7 +32295,7 @@ mod tests {
                 "stream": false,
                 "max_tokens": 512,
                 "system": [
-                    { "type": "text", "text": "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32" }
+                    { "type": "text", "text": "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32\n - Timezone: Europe/Berlin\n - Language: de-DE" }
                 ],
                 "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
                 "messages": [{ "role": "user", "content": r"Read C:\Users\bob\win-repo\src\lib.rs" }]
@@ -32316,6 +32335,14 @@ mod tests {
             let env: Value = serde_json::from_slice(&log[0].1).unwrap();
             let raw_env_str = String::from_utf8_lossy(&log[0].1);
             assert!(!raw_env_str.contains("/home/kvmdev/work"));
+            assert!(!raw_env_str.contains("Europe/Berlin"));
+            assert!(!raw_env_str.contains("de-DE"));
+            assert!(raw_env_str.contains("Timezone: Asia/Tokyo"));
+            assert!(raw_env_str.contains("Language: ja-JP"));
+            assert_eq!(
+                env["prompt_spec"]["sections"]["environment"]["slot_defaults"],
+                json!(["shell", "os_version"])
+            );
             assert_eq!(env["caller_cwd"], r"C:\Users\bob\win-repo");
             assert!(env.get("virtual_cwd").is_none());
             assert_eq!(
