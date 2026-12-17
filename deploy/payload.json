@@ -1,7 +1,7 @@
 {
   "repo": "dofastted/vm2api",
   "release": "payload-2026.12.17-codex-kernel-0.5.20",
-  "crag_release": "payload-2026.12.17-crag-6.0.31",
+  "crag_release": "payload-2026.12.17-crag-6.0.32",
   "crag_debian13_release": {
     "tag": "payload-2026.11.28-crag-debian13-1.1.0",
     "dest_dir": "share/os/crag-debian13",
@@ -160,15 +160,15 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2",
-      "asset": "crag-v2-amd64-v6.0.31-crag-v2",
-      "size": 824512,
-      "sha256": "ff7561fdbd8d62618a0b32cae9e20f6c1e2dc5882f00ef63755abde736856cc3"
+      "asset": "crag-v2-amd64-v6.0.32-crag-v2",
+      "size": 824496,
+      "sha256": "9426147d09beedcd53f308b409cdb30002c7774e230621251fcde2f53e082805"
     },
     {
       "path": "share/crag/kernels/v2/amd64/crag-v2.payload.enc",
-      "asset": "crag-v2-amd64-v6.0.31-crag-v2.payload.enc",
-      "size": 10072084,
-      "sha256": "6a14a6fb9ae77a4ec27ec1e5205eb69fe697f979ad970e55b34bbddd2e346cce"
+      "asset": "crag-v2-amd64-v6.0.32-crag-v2.payload.enc",
+      "size": 10073972,
+      "sha256": "73f5e59d42c5c5e01ef7cc69170b57446ddfcadd64f072dc80122317261ef33b"
     },
     {
       "path": "share/crag/kernels/v2/amd64/kernel.json.example",
@@ -178,9 +178,9 @@
     },
     {
       "path": "share/crag/kernels/v2/amd64/manifest.json",
-      "asset": "crag-v2-amd64-v6.0.31-manifest.json",
+      "asset": "crag-v2-amd64-v6.0.32-manifest.json",
       "size": 3481,
-      "sha256": "753cd438c59dbf23372f6daa32bb3ebc5774d0cc801f36d925ddaa2c4e33cd09"
+      "sha256": "f2dfe07ffa2f6b5a587fec9659ee009c0b46f0047d07dfdc97715d22367b0029"
     },
     {
       "path": "share/crag/kernels/v2/amd64/unpack-note.md",
@@ -191,8 +191,8 @@
     {
       "path": "dist/crag-v2-licensed-amd64.tar.gz",
       "asset": "crag-v2-licensed-amd64.tar.gz",
-      "size": 204487071,
-      "sha256": "4d34986146fb3e9ebddfbc3032dafdf564493f1902110ff3f64a1e2aa5756bec"
+      "size": 204488799,
+      "sha256": "cd5ad217fb2d00029e1e6bfa80b6bf7d23cbd0b78c9b95ea5ccce6d962e652c5"
     }
   ]
 }
