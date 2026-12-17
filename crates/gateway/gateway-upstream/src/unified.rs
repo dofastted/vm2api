@@ -94,6 +94,7 @@ use gateway_platform::google_interactions::{
     classify_google_interactions_error, is_google_ai_plan_model, resolve_google_ai_plan_model,
 };
 use gateway_platform::{AnyUpstreamDecoder, DecodeError, PlatformBuilder};
+use gateway_proto::cc_identity::{CcEchoHeaders, CcIdentity};
 use gateway_proto::health_probe::{
     HEALTH_VIA_CACHE, HealthProbeConfig, HealthProbeProtocol, decide_health_probe_intercept,
     render_health_probe_http_response, render_health_probe_ws_frames,
@@ -122,7 +123,7 @@ use gateway_proto::{
     SseStreamProcessor, SseTransformOptions, SseTransformPlan, StreamOutcome, blocked_client_for,
     claude_code_only_from_routing, compute_policy_digest, compute_segment_digest,
     estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
-    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place,
+    evaluate_raw_sse_fast_path_parity, hide_persona_usage_in_place, is_codex_compaction_request,
     is_count_tokens_enabled as proto_is_count_tokens_enabled, is_official_auxiliary_request,
     is_session_side_call, is_valid_previous_response_id, mask_persona_response_message_in_place,
     mask_persona_response_text, materialize_cached_segment, outbound_session_mode_from_routing,
@@ -2611,6 +2612,18 @@ pub(crate) fn session_affinity_first_enabled(routing_raw: &Value) -> bool {
         .unwrap_or(true)
 }
 
+fn eager_tool_streaming_enabled(routing_raw: &Value) -> bool {
+    ["failover", "compatibility"]
+        .into_iter()
+        .find_map(|section| {
+            routing_raw
+                .get(section)?
+                .get("eager_tool_streaming")?
+                .as_bool()
+        })
+        .unwrap_or(true)
+}
+
 pub(crate) fn is_upstream_model_gate_error(status: u16, reason: &str, err_text: &str) -> bool {
     let r = reason.to_ascii_lowercase();
     if matches!(
@@ -2937,6 +2950,21 @@ fn is_account_side_failure_class(class: ErrorClass) -> bool {
     )
 }
 
+/// A Codex slot answered HTTP 400 `... is not supported when using Codex with a ChatGPT account`:
+/// the account behind the slot cannot serve the requested model (seat revoked, plan downgraded,
+/// account catalog without the model). It describes the account, so the request must switch to
+/// another node. The wording is Codex-specific and only honoured on the Codex channel.
+fn is_codex_account_model_unsupported(
+    channel: TargetChannel,
+    canonical: &CanonicalStreamError,
+) -> bool {
+    channel == TargetChannel::CodexOAuth
+        && scheduler_core::health::is_account_model_unsupported_400(
+            canonical.status,
+            canonical.message.as_str(),
+        )
+}
+
 #[derive(Clone, Debug)]
 struct PendingAttemptFailure {
     canonical: CanonicalStreamError,
@@ -3163,6 +3191,19 @@ impl PendingAttemptFailure {
         self
     }
 
+    /// Make a Codex account-level "model not supported" 400 retryable so the request switches to
+    /// another node, and stamp the scheduler signature that cools this model on this node.
+    /// `error_class` stays `Client4xx`: the account is alive, and a caller that runs out of nodes
+    /// still gets the original 400 with the original message.
+    fn with_codex_account_model_unsupported(mut self, channel: TargetChannel) -> Self {
+        if is_codex_account_model_unsupported(channel, &self.canonical) {
+            self.canonical.retryable = true;
+            self.scheduler_signature =
+                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
+        }
+        self
+    }
+
     fn to_failure_report(&self, exit_id: Option<String>) -> FailureReport {
         FailureReport {
             http_status: self.canonical.status,
@@ -3282,6 +3323,7 @@ fn selection_notes(acquired: &scheduler_proto::AcquireResponse, probe: bool) -> 
 
 #[derive(Clone, Debug, Default)]
 struct AttemptDiagnostics {
+    cc_echo_headers: CcEchoHeaders,
     selection_reason: String,
     selection_notes_json: Option<String>,
     hop_request_id: Option<String>,
@@ -3488,6 +3530,13 @@ impl AttemptDiagnostics {
                 self.observe_provider(&body);
             }
             if let Some(headers) = body.get("headers") {
+                if name == Some("response_headers")
+                    && let Some(map) = headers.as_object()
+                {
+                    for key in map.keys() {
+                        self.cc_echo_headers.observe(key);
+                    }
+                }
                 if let Some(id) = headers
                     .get("request-id")
                     .and_then(Value::as_str)
@@ -4050,9 +4099,12 @@ async fn resolve_unified_pre_commit_failure_inner(
     let now = Instant::now();
     // Break `keep_session_home` lock immediately on account-side failures (429 / QuotaExhausted /
     // AuthError / PermanentBan) and `model_not_found`, while retaining home wait/retry on
-    // `KernelBusy` (529) and transient `5xx`.
+    // `KernelBusy` (529) and transient `5xx`. A Codex account-level "model not supported" 400
+    // breaks it too: the home node cannot serve this model, so the retry must leave it.
     let break_home_lock = is_account_side_failure_class(pending.error_class)
-        || pending.canonical.code.as_str() == "model_not_found";
+        || pending.canonical.code.as_str() == "model_not_found"
+        || pending.scheduler_signature
+            == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
     if is_home_node && !break_home_lock {
         if !pending.canonical.retryable {
             release_active_lease_with_failure(active_lease, pending, exit_id);
@@ -5646,8 +5698,37 @@ fn apply_pool_prompt_policy_to_draft(
 fn proto_to_ir_cache_ttl(ttl: ProtoCacheTtl) -> gateway_ir::CacheTtl {
     match ttl {
         ProtoCacheTtl::FiveMin => gateway_ir::CacheTtl::FiveMin,
-        ProtoCacheTtl::OneHour => gateway_ir::CacheTtl::OneHour,
+        // `None` is never pinned/resolved as a requested TTL (`ProtoCacheTtl::parse` cannot
+        // yield it); breakpoint suppression travels via `CcNativeBuildOptions::cache_breakpoints_none`.
+        ProtoCacheTtl::OneHour | ProtoCacheTtl::None => gateway_ir::CacheTtl::OneHour,
     }
+}
+
+/// dofastted/vm2api#4129: true when a request carries zero prompt-cache signals and is not
+/// official Claude Code traffic, i.e. a third-party Anthropic `/v1/messages` call with no
+/// `x-kin-cache-ttl` header and no caller `cache_control` marker anywhere (tools, system,
+/// messages, content blocks or top-level automatic caching). `compatibility.cache_ttl` is
+/// TTL-only and does not count as a signal. Such requests may be sent to CRAG with
+/// `cache_ttl: "none"` when the slot advertises `request_cache_ttl_none`.
+fn third_party_request_has_zero_cache_signals(
+    draft: &AttemptDraft,
+    headers: &HeaderMap,
+    inbound_body: Option<&Value>,
+) -> bool {
+    let facts = draft.facts();
+    if facts.inbound_proto != WireProtocol::Anthropic
+        || draft.semantics().is_count_tokens
+        || facts.client_origin.is_verified_official_cc()
+    {
+        return false;
+    }
+    let has_ttl_header = headers
+        .get("x-kin-cache-ttl")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|s| !s.trim().is_empty());
+    !has_ttl_header
+        && !draft.semantics().has_client_cache_marks
+        && !inbound_body.is_some_and(gateway_proto::body_has_cache_control)
 }
 
 fn resolve_proto_cache_ttl(draft: &AttemptDraft, routing_raw: &Value) -> ProtoCacheTtl {
@@ -7847,6 +7928,8 @@ impl FailoverRunner {
         // live `UnifiedInflightGuard` (`routing` phase) + zero-slot-hold `PreDispatchGate`!
         let inbound_body_json_arc = get_raw_body_json();
         let inbound_body_json: &Value = inbound_body_json_arc.as_deref().unwrap_or(&Value::Null);
+        let caller_identity = (ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages)
+            .then(|| Arc::new(CcIdentity::capture(inbound_body_json, &ctx.headers)));
         let inbound_parent_session_id =
             extract_inbound_parent_session_id(&ctx.headers, inbound_body_json);
         let is_anthropic_count_tokens =
@@ -8580,11 +8663,18 @@ impl FailoverRunner {
                     }
                 }
             }
+            // Codex compaction snapshots (foreground or async V2 background) have no state
+            // dependency on the in-flight main turn; FIFO-serializing them stalls the whole
+            // conversation for the compaction duration (#4181).
+            let is_codex_compaction = model_family == ModelFamily::Openai
+                && !has_previous_response_id
+                && is_codex_compaction_request(&ctx.headers, inbound_body_json);
             let skip_session_gate = panel_diagnostics
                 || is_ephemeral_probe
                 || !has_stable_scheduler_session
                 || codex_skip_session_gate
-                || derived_skip_session_gate;
+                || derived_skip_session_gate
+                || is_codex_compaction;
             let continuing_node_keys = resolve_continuing_node_keys_for_family(
                 self.engine(),
                 has_stable_scheduler_session,
@@ -10270,6 +10360,17 @@ impl FailoverRunner {
                             hop_started_ms,
                         )
                     });
+                let cc_identity = caller_identity.as_ref().filter(|_| {
+                    matches!(
+                        target_channel,
+                        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                    )
+                });
+                if let (Some(identity), AnyUpstreamDecoder::Anthropic(dec)) =
+                    (cc_identity, &mut decoder)
+                {
+                    dec.set_cc_identity(Arc::clone(identity));
+                }
                 let upstream_model = attempt_meta.upstream_model;
                 let attempt_outbound_session_id = attempt_meta.outbound_session_id;
                 diagnostics.observe_headers(&up_headers);
@@ -10431,8 +10532,19 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(resp));
                         }
                     };
+                    let mut cc_error = None;
                     if let Ok(body) = serde_json::from_slice::<Value>(&err_bytes) {
                         diagnostics.observe_body(&body);
+                        if let Some(identity) = cc_identity {
+                            let root = body.as_object().and_then(|obj| identity.project(obj));
+                            let nested = body
+                                .get("error")
+                                .and_then(Value::as_object)
+                                .and_then(|obj| identity.project(obj));
+                            if root.is_some() || nested.is_some() {
+                                cc_error = Some((root, nested));
+                            }
+                        }
                     }
                     let err_text = String::from_utf8_lossy(&err_bytes).into_owned();
                     let _ = apply_upstream_response_telemetry(
@@ -10448,6 +10560,18 @@ impl FailoverRunner {
                             up_status,
                             &up_headers,
                             Some(&err_text),
+                        );
+                    }
+                    if matches!(
+                        target_channel,
+                        TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                    ) {
+                        self.record_anthropic_quota_response(
+                            node.node_key.as_str(),
+                            node.node_id.as_str(),
+                            up_status,
+                            &up_headers,
+                            hop_started_ms,
                         );
                     }
 
@@ -10956,12 +11080,25 @@ impl FailoverRunner {
                     let mut canonical = CanonicalStreamError {
                         code: class.reason.clone(),
                         message: gap_classified_message.unwrap_or_else(|| {
-                            extract_readable_upstream_error(&err_text, up_status)
+                            extract_readable_upstream_error(
+                                &err_text,
+                                up_status,
+                                cc_identity.is_some(),
+                            )
                         }),
                         status: up_status.as_u16(),
                         retryable: class.retryable && !is_ctx_overflow,
                         is_context_length_exceeded: is_ctx_overflow,
                     };
+                    // A Codex account that cannot serve the requested model answers an
+                    // account-level 400: make it retryable here so the refusal/replay recording
+                    // below (gated on `!canonical.retryable`) skips it and the request switches
+                    // to another node.
+                    let account_model_unsupported =
+                        is_codex_account_model_unsupported(target_channel, &canonical);
+                    if account_model_unsupported {
+                        canonical.retryable = true;
+                    }
                     let raw_upstream_error_message = canonical.message.clone();
                     let gem_error_details = (is_gemini_channel
                         && !log_cfg.is_off()
@@ -11094,7 +11231,8 @@ impl FailoverRunner {
                             class.error_class
                         };
                     let pending = PendingAttemptFailure {
-                        scheduler_signature: None,
+                        scheduler_signature: account_model_unsupported
+                            .then_some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE),
                         canonical: canonical.clone(),
                         error_class: failure_error_class,
                         retry_after_sec: class.retry_after_sec,
@@ -11116,7 +11254,9 @@ impl FailoverRunner {
                         &diagnostics,
                         Some(up_status.as_u16() as i32),
                         extract_upstream_error_type(&err_text),
-                        if class.retryable {
+                        // `canonical.retryable`, not `class.retryable`: an account-side 400 that
+                        // switches to another node is an upstream failure, not a request one.
+                        if canonical.retryable {
                             "upstream"
                         } else {
                             "request"
@@ -11125,7 +11265,7 @@ impl FailoverRunner {
                     );
                     attempt_log.overload =
                         codex_receipt.and_then(|receipt| receipt.http_error(&err_bytes));
-                    let resp = match resolve_unified_pre_commit_failure(
+                    let mut resp = match resolve_unified_pre_commit_failure(
                         &pending,
                         is_home_node,
                         pinned_node_key.is_some(),
@@ -11186,6 +11326,26 @@ impl FailoverRunner {
                         &resp,
                         failure_snapshot(),
                     );
+                    // Even when the refusal guard replaces the wording, these
+                    // projections contain only caller values, never upstream text.
+                    if let Some(identity) = cc_identity {
+                        identity.restore_headers(
+                            &up_headers,
+                            diagnostics.cc_echo_headers,
+                            &mut resp.headers,
+                        );
+                        if let Some((root, nested)) = cc_error
+                            && let Ok(mut json) = serde_json::from_slice::<Value>(&resp.body)
+                        {
+                            if let Some(echo) = root {
+                                echo.apply(&mut json);
+                            }
+                            if let (Some(echo), Some(error)) = (nested, json.get_mut("error")) {
+                                echo.apply(error);
+                            }
+                            resp.body = Bytes::from(json.to_string());
+                        }
+                    }
                     return Ok(UnifiedExecutionOutcome::Immediate(resp));
                 }
 
@@ -11202,6 +11362,18 @@ impl FailoverRunner {
                         up_status,
                         &up_headers,
                         None,
+                    );
+                }
+                if matches!(
+                    target_channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                ) {
+                    self.record_anthropic_quota_response(
+                        node.node_key.as_str(),
+                        node.node_id.as_str(),
+                        up_status,
+                        &up_headers,
+                        hop_started_ms,
                     );
                 }
                 let quota_hdrs = to_scheduler_quota_headers(&up_headers);
@@ -11406,7 +11578,9 @@ impl FailoverRunner {
                                 }
                                 if let Some((guard, _)) = active_lease.take() {
                                     let _ = guard.commit();
-                                    let _ = guard.release_ok(None, None, quota_hdrs);
+                                    // 12-17 A2：原生（非流式）尝试结束时上游已产出完整响应用时=本次尝试首字节，交给质量档
+                                    let first_byte = Some(started_at.elapsed().as_millis() as u64);
+                                    let _ = guard.release_ok(first_byte, None, quota_hdrs);
                                 }
                                 if !is_official_aux
                                     && ctx.endpoint_kind
@@ -11504,7 +11678,8 @@ impl FailoverRunner {
                                     .as_deref()
                                     .map(str::to_owned)
                                     .or(req_service_tier);
-                                if attempt_persona_mask.is_some()
+                                if cc_identity.is_some()
+                                    || attempt_persona_mask.is_some()
                                     || attempt_persona_hide
                                         .as_ref()
                                         .is_some_and(PersonaHideConfig::is_active)
@@ -11512,8 +11687,10 @@ impl FailoverRunner {
                                     if let Ok(mut msg_val) =
                                         serde_json::from_slice::<Value>(&native.body_bytes)
                                     {
-                                        let mut modified = false;
-                                        if let Some(ref mask_cfg) = attempt_persona_mask {
+                                        let mut modified = cc_identity.is_some_and(|identity| {
+                                            identity.restore_message(&mut msg_val)
+                                        });
+                                        if let Some(mask_cfg) = &attempt_persona_mask {
                                             modified |= mask_persona_response_message_in_place(
                                                 &mut msg_val,
                                                 mask_cfg,
@@ -11541,8 +11718,15 @@ impl FailoverRunner {
                                     }
                                 }
                                 let total_ms = started_at.elapsed().as_millis() as i64;
-                                let rendered =
+                                let mut rendered =
                                     RenderedClientResponse::json(StatusCode::OK, native.body_bytes);
+                                if let Some(identity) = cc_identity {
+                                    identity.restore_headers(
+                                        &up_headers,
+                                        diagnostics.cc_echo_headers,
+                                        &mut rendered.headers,
+                                    );
+                                }
                                 let response_capture = log_cfg.is_debug().then(|| {
                                     DebugResponseCapture::from_bytes(
                                         rendered.status.as_u16(),
@@ -11607,7 +11791,8 @@ impl FailoverRunner {
                                     quota_hdrs.clone(),
                                     true,
                                 )
-                                .with_sse_timeout_signature(target_channel, upstream_is_sse);
+                                .with_sse_timeout_signature(target_channel, upstream_is_sse)
+                                .with_codex_account_model_unsupported(target_channel);
                                 push_pre_commit_auth_dead_telemetry(
                                     self.engine(),
                                     &node.node_key,
@@ -11726,7 +11911,9 @@ impl FailoverRunner {
                             }
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.commit();
-                                let _ = guard.release_ok(None, None, quota_hdrs);
+                                // 12-17 A2：原生（非流式）尝试结束时上游已产出完整响应用时=本次尝试首字节，交给质量档
+                                let first_byte = Some(started_at.elapsed().as_millis() as u64);
+                                let _ = guard.release_ok(first_byte, None, quota_hdrs);
                             }
                             if !is_official_aux
                                 && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
@@ -11882,6 +12069,21 @@ impl FailoverRunner {
                                     e.to_string(),
                                 ))
                             })?;
+                            if let Some(identity) = cc_identity {
+                                identity.restore_headers(
+                                    &up_headers,
+                                    diagnostics.cc_echo_headers,
+                                    &mut rendered.headers,
+                                );
+                                if let AnyUpstreamDecoder::Anthropic(dec) = &mut decoder
+                                    && let Some(echo) = dec.take_cc_echo()
+                                    && let Ok(mut msg) =
+                                        serde_json::from_slice::<Value>(&rendered.body)
+                                {
+                                    echo.apply(&mut msg);
+                                    rendered.body = Bytes::from(msg.to_string());
+                                }
+                            }
                             let effective_outbound_session_id = decoder
                                 .gemini_provider_result_meta()
                                 .and_then(|m| m.conversation_id.as_deref())
@@ -12137,6 +12339,7 @@ impl FailoverRunner {
                             } else {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
+                                    .with_codex_account_model_unsupported(target_channel)
                             };
                             if uncertain_gemini_turn {
                                 pending.retry_same_account = false;
@@ -12332,7 +12535,8 @@ impl FailoverRunner {
                             transform_plan,
                             sse_cfg,
                             body_tx,
-                        );
+                        )
+                        .with_cc_identity(cc_identity.cloned());
                         let mut processor_opt = Some(processor);
                         let mut telemetry = RawAttemptTelemetry::default();
 
@@ -12566,7 +12770,8 @@ impl FailoverRunner {
                         if let Some(sse_err) = pre_commit_sse_err {
                             let pending =
                                 pending_from_pre_commit_sse_error(sse_err, quota_hdrs.clone())
-                                    .with_sse_timeout_signature(target_channel, true);
+                                    .with_sse_timeout_signature(target_channel, true)
+                                    .with_codex_account_model_unsupported(target_channel);
                             push_pre_commit_auth_dead_telemetry(
                                 self.engine(),
                                 &node.node_key,
@@ -12784,6 +12989,13 @@ impl FailoverRunner {
                         let reasoning_effort_clone = attempt_reasoning_effort.clone();
                         let attempt_count_val = attempt_idx as i32;
                         let attempt_no_val = total_hops as i32;
+                        if let Some(identity) = cc_identity {
+                            identity.restore_headers(
+                                &up_headers,
+                                diagnostics.cc_echo_headers,
+                                &mut resp_headers,
+                            );
+                        }
                         let mut stream_diagnostics = diagnostics;
                         let attempt_started_ms_val = hop_started_ms;
                         let queue_wait_ms_val = attempt_queue_wait_ms;
@@ -13116,7 +13328,12 @@ impl FailoverRunner {
                                         mid,
                                     );
                                 }
-                                let _ = lease_guard.release_ok(None, None, quota_hdrs);
+                                // 12-17 A2：成功流把原生泵实测首字节（非流式=整段时长）交给质量档
+                                let _ = lease_guard.release_ok(
+                                    Some(raw_first_byte_ms.max(0) as u64),
+                                    None,
+                                    quota_hdrs,
+                                );
                             }
 
                             let mut extra_billing = ExtraBillingUsage::default();
@@ -13368,6 +13585,7 @@ impl FailoverRunner {
                                         true,
                                     )
                                     .with_sse_timeout_signature(target_channel, upstream_is_sse)
+                                    .with_codex_account_model_unsupported(target_channel)
                                 };
                                 if uncertain_gemini_turn {
                                     pending.retry_same_account = false;
@@ -13474,19 +13692,29 @@ impl FailoverRunner {
                     let stream_custom_tool_names = shared_flat.effective_custom_tool_names();
                     let stream_namespaced_tools = shared_flat.effective_namespaced_tools();
                     let upstream_service_tier = decoder.upstream_service_tier();
-                    let mut encoder = build_client_stream_encoder(
-                        &ctx.endpoint_kind,
-                        ClientWireOptions {
-                            user_agent: ctx
-                                .headers
-                                .get("user-agent")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or(""),
-                            service_tier: upstream_service_tier.as_deref(),
-                            custom_tool_names: &stream_custom_tool_names,
-                            namespaced_tools: &stream_namespaced_tools,
-                        },
-                    );
+                    let opts = ClientWireOptions {
+                        user_agent: ctx
+                            .headers
+                            .get("user-agent")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or(""),
+                        service_tier: upstream_service_tier.as_deref(),
+                        custom_tool_names: &stream_custom_tool_names,
+                        namespaced_tools: &stream_namespaced_tools,
+                    };
+                    let mut encoder: Box<dyn ClientStreamEncoder> =
+                        if let AnyUpstreamDecoder::Anthropic(dec) = &mut decoder
+                            && let Some(echo) = dec.take_cc_echo()
+                        {
+                            let mut enc =
+                                gateway_proto::wire::anthropic::AnthropicStreamEncoder::new()
+                                    .with_user_agent(opts.user_agent)
+                                    .with_cc_echo(echo);
+                            enc.set_service_tier(upstream_service_tier);
+                            Box::new(enc)
+                        } else {
+                            build_client_stream_encoder(&ctx.endpoint_kind, opts)
+                        };
                     let resp_content_type = encoder.content_type();
                     let mut resp_headers = HeaderMap::new();
                     if let Ok(hv) = HeaderValue::from_str(resp_content_type) {
@@ -13553,6 +13781,13 @@ impl FailoverRunner {
                     let reasoning_effort_clone = attempt_reasoning_effort.clone();
                     let attempt_count_val = attempt_idx as i32;
                     let attempt_no_val = total_hops as i32;
+                    if let Some(identity) = cc_identity {
+                        identity.restore_headers(
+                            &up_headers,
+                            diagnostics.cc_echo_headers,
+                            &mut resp_headers,
+                        );
+                    }
                     let mut stream_diagnostics = diagnostics;
                     let attempt_started_ms_val = hop_started_ms;
                     let queue_wait_ms_val = attempt_queue_wait_ms;
@@ -13663,6 +13898,14 @@ impl FailoverRunner {
                             &mut observed_stop_reason,
                             &mut stream_error_code,
                         );
+                        // Quality stats need the TTFT of *successful* streams (12-17 A2). The
+                        // node's release is consumed further down, so capture first-byte here;
+                        // `first_token_ms` stays None for error/truncated streams -> fall back to
+                        // the end-of-stream elapsed time so the sample is never silently dropped.
+                        let first_byte_ms_early = first_token_ms.map(|ms| ms.max(0) as u64);
+                        let release_ttft_ms = || {
+                            first_byte_ms_early.or(Some(started_at.elapsed().as_millis() as u64))
+                        };
 
                         if let Some(iters) = decoder.usage_iterations() {
                             let owned = iters.to_vec();
@@ -14102,7 +14345,7 @@ impl FailoverRunner {
                                     mid,
                                 );
                             }
-                            let _ = lease_guard.release_ok(None, None, quota_hdrs);
+                            let _ = lease_guard.release_ok(release_ttft_ms(), None, quota_hdrs);
                         }
 
                         let final_service_tier = decoder
@@ -14550,10 +14793,6 @@ impl FailoverRunner {
                     .as_deref()
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or("official_full");
-                let explicit_eager = routing_raw
-                    .get("compatibility")
-                    .and_then(|c| c.get("eager_tool_streaming"))
-                    .and_then(Value::as_bool);
                 let outbound_session_mode = outbound_session_mode_from_routing(routing_raw);
                 let outbound_epoch = build_unified_outbound_epoch(
                     stood_in,
@@ -14581,6 +14820,12 @@ impl FailoverRunner {
                     fallback_session_seed,
                     resolved_cache_ttl,
                 );
+                // #4129: zero-signal third-party `/v1/messages` -> `cache_ttl: "none"`, gated on
+                // the real CRAG slot advertising `request_cache_ttl_none` (older kernels 400 on it).
+                let cache_breakpoints_none = slot_ctx.channel == TargetChannel::CcNativeCrag
+                    && http_mock.is_none()
+                    && vm_rec.is_some_and(|v| vm_supports_request_cache_ttl_none(self.engine(), v))
+                    && third_party_request_has_zero_cache_signals(draft, &ctx.headers, inbound_val);
                 let mut resolved_sections = if prompt_policy.source == PromptPolicySource::Pool
                     && prompt_policy.mode == SystemPromptMode::Official
                 {
@@ -14617,7 +14862,7 @@ impl FailoverRunner {
                     emit_fixed_system_on_crag: http_mock.is_some()
                         || (draft.semantics().is_count_tokens && !supports_ct_prompt_spec),
                     crag_count_tokens_prompt_spec_v1: supports_ct_prompt_spec,
-                    eager_tool_streaming: explicit_eager,
+                    eager_tool_streaming: Some(eager_tool_streaming_enabled(routing_raw)),
                     prompt_sections: Some(resolved_sections),
                     zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
                     outbound_session_mode: Some(outbound_session_mode.to_owned()),
@@ -14636,6 +14881,7 @@ impl FailoverRunner {
                         && !slot_ctx.session_purified,
                     client_discriminator: Some(client_discriminator),
                     cache_ttl: Some(proto_to_ir_cache_ttl(effective_requested_ttl)),
+                    cache_breakpoints_none,
                     ..CcNativeBuildOptions::default()
                 };
                 let outbound = CcNativeBuilder::new()
@@ -14645,13 +14891,17 @@ impl FailoverRunner {
                             e.to_string(),
                         ))
                     })?;
-                let sent_cache_ttl = outbound
-                    .transport_envelope
-                    .as_ref()
-                    .and_then(|env| env.get("cache_ttl"))
-                    .and_then(Value::as_str)
-                    .map(|s| ProtoCacheTtl::parse(s, effective_requested_ttl))
-                    .unwrap_or(effective_requested_ttl);
+                let sent_cache_ttl = if cache_breakpoints_none {
+                    ProtoCacheTtl::None
+                } else {
+                    outbound
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|env| env.get("cache_ttl"))
+                        .and_then(Value::as_str)
+                        .map(|s| ProtoCacheTtl::parse(s, effective_requested_ttl))
+                        .unwrap_or(effective_requested_ttl)
+                };
                 let upstream_model = outbound.payload.model.clone();
                 let outbound_session_id = extract_session_id_from_metadata(
                     outbound.payload.metadata.as_ref(),
@@ -16377,6 +16627,24 @@ pub(crate) fn vm_accepts_caller_cwd(
     }
 }
 
+/// True when this slot is a CRAG kernel advertising `request_cache_ttl_none` in record or live
+/// scheduler runtime capabilities (safe to dispatch `cache_ttl: "none"`; #4129).
+pub(crate) fn vm_supports_request_cache_ttl_none(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return false;
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => {
+            vm.supports_request_cache_ttl_none_with_runtime(&rt.inner.lock().runtime_capabilities)
+        }
+        None => vm.supports_request_cache_ttl_none_with_runtime(&BTreeMap::new()),
+    }
+}
+
 /// True when this slot is a CRAG kernel advertising `crag_count_tokens_prompt_spec_v1` in
 /// record or live scheduler runtime capabilities (safe to omit hardcoded `system` on
 /// `/internal/v1/messages/count_tokens` and delegate system assembly to CRAG).
@@ -17084,7 +17352,7 @@ fn valid_utf8_prefix_len(buf: &[u8]) -> usize {
     }
 }
 
-fn extract_readable_upstream_error(raw: &str, status: StatusCode) -> String {
+fn extract_readable_upstream_error(raw: &str, status: StatusCode, managed_cc: bool) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(raw) {
         if let Some(msg) = val
             .get("error")
@@ -17096,6 +17364,11 @@ fn extract_readable_upstream_error(raw: &str, status: StatusCode) -> String {
         }
         if let Some(msg) = val.get("message").and_then(Value::as_str) {
             return msg.to_owned();
+        }
+        // Don't stringify an internal identity-bearing object into the public
+        // error message. Only the separately projected fields may cross over.
+        if managed_cc && val.is_object() {
+            return format!("Upstream returned HTTP {}", status.as_u16());
         }
     }
     let trimmed = raw.trim();
@@ -23207,6 +23480,93 @@ mod tests {
         );
     }
 
+    #[test]
+    fn third_party_zero_cache_signal_gate_4129() {
+        let draft_for = |ep: InboundEndpointKind, body: Value| {
+            let parsed = parse_inbound_normalized(
+                &ep,
+                &serde_json::to_vec(&body).unwrap(),
+                &HeaderMap::new(),
+            )
+            .unwrap();
+            AttemptDraft::from_shared(Arc::new(parsed))
+        };
+        let plain = json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "system": "Answer in a single word.",
+            "messages": [{"role": "user", "content": "Reply with OK."}]
+        });
+        let d = draft_for(InboundEndpointKind::AnthropicMessages, plain.clone());
+        assert!(third_party_request_has_zero_cache_signals(
+            &d,
+            &HeaderMap::new(),
+            Some(&plain)
+        ));
+
+        // Explicit `x-kin-cache-ttl` header is a cache signal.
+        let mut hdr = HeaderMap::new();
+        hdr.insert("x-kin-cache-ttl", HeaderValue::from_static("1h"));
+        assert!(!third_party_request_has_zero_cache_signals(
+            &d,
+            &hdr,
+            Some(&plain)
+        ));
+
+        // Any caller `cache_control` marker (with or without ttl, any position) is a signal.
+        for marked in [
+            json!({"model": "claude-sonnet-4-6", "max_tokens": 64,
+                   "cache_control": {"type": "ephemeral"},
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "claude-sonnet-4-6", "max_tokens": 64,
+                   "system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+                   "messages": [{"role": "user", "content": "hi"}]}),
+            json!({"model": "claude-sonnet-4-6", "max_tokens": 64,
+                   "messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "5m"}}]}]}),
+        ] {
+            let d = draft_for(InboundEndpointKind::AnthropicMessages, marked.clone());
+            assert!(
+                !third_party_request_has_zero_cache_signals(&d, &HeaderMap::new(), Some(&marked)),
+                "{marked}"
+            );
+        }
+
+        // Official Claude Code traffic is never switched to `none` (1:1 client behavior).
+        let parsed = parse_inbound_normalized(
+            &InboundEndpointKind::AnthropicMessages,
+            &serde_json::to_vec(&plain).unwrap(),
+            &HeaderMap::new(),
+        )
+        .unwrap();
+        let mut official = parsed;
+        official.facts.client_origin = ClientOrigin::OfficialClaudeCode {
+            tier: OfficialCcOriginTier::OfficialAuxiliary,
+            version: None,
+        };
+        let d_official = AttemptDraft::from_shared(Arc::new(official));
+        assert!(!third_party_request_has_zero_cache_signals(
+            &d_official,
+            &HeaderMap::new(),
+            Some(&plain)
+        ));
+
+        // count_tokens and non-Anthropic inbound protocols are out of scope.
+        let d_ct = draft_for(InboundEndpointKind::AnthropicCountTokens, plain.clone());
+        assert!(!third_party_request_has_zero_cache_signals(
+            &d_ct,
+            &HeaderMap::new(),
+            Some(&plain)
+        ));
+        let chat =
+            json!({"model": "claude-sonnet-4-6", "messages": [{"role": "user", "content": "hi"}]});
+        let d_chat = draft_for(InboundEndpointKind::OpenAiChatCompletions, chat.clone());
+        assert!(!third_party_request_has_zero_cache_signals(
+            &d_chat,
+            &HeaderMap::new(),
+            Some(&chat)
+        ));
+    }
+
     #[tokio::test]
     async fn execute_unified_cross_account_switch_and_turn_n_plus_1_purify_anthropic_and_gemini() {
         use http_body_util::BodyExt;
@@ -24295,6 +24655,143 @@ mod tests {
             home_action(bad_request, &cfg).await,
             UnifiedAttemptFailureAction::ReturnImmediate(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn codex_account_model_unsupported_400_switches_nodes_and_keeps_the_original_400() {
+        async fn action(
+            pending: &PendingAttemptFailure,
+            is_home_node: bool,
+            distinct_nodes_count: usize,
+        ) -> UnifiedAttemptFailureAction {
+            let mut retries = 0usize;
+            let mut lease = None;
+            let now = Instant::now();
+            resolve_unified_pre_commit_failure_inner(
+                pending,
+                is_home_node,
+                false,
+                false,
+                false,
+                0,
+                1,
+                1,
+                4,
+                distinct_nodes_count,
+                4,
+                now,
+                now + Duration::from_secs(30),
+                &FailoverConfig::default(),
+                &mut retries,
+                &mut lease,
+                None,
+                WireProtocol::Anthropic,
+            )
+            .await
+        }
+        let mk = |status: u16, code: &str, message: &str| CanonicalStreamError {
+            code: CompactString::from(code),
+            message: message.to_owned(),
+            status,
+            retryable: false,
+            is_context_length_exceeded: false,
+        };
+        let codex = |canonical: CanonicalStreamError| {
+            PendingAttemptFailure::from_canonical(canonical, None, false)
+                .with_codex_account_model_unsupported(TargetChannel::CodexOAuth)
+        };
+        const WORDING: &str = "not supported when using Codex with a ChatGPT account";
+
+        // Wire shape 1: the upstream JSON error, reduced to `error.message`.
+        let plain = codex(mk(
+            400,
+            "model_not_found",
+            "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account.",
+        ));
+        // Wire shape 2: the same condition wrapped by the slot kernel.
+        let wrapped = codex(mk(
+            400,
+            "upstream_400",
+            "upstream status 400: {\"detail\":\"The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.\",\"error\":{\"type\":\"invalid_request_error\"}}",
+        ));
+
+        for pending in [&plain, &wrapped] {
+            assert!(pending.canonical.retryable);
+            // The account is alive: the class stays `Client4xx`, never auth-dead or banned.
+            assert_eq!(pending.error_class, ErrorClass::Client4xx);
+            assert!(!pending.auth_dead);
+            assert_eq!(
+                pending.scheduler_signature,
+                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE)
+            );
+            // The scheduler sees the upstream message and the distinct signature.
+            let report = pending.to_failure_report(None);
+            assert_eq!(report.http_status, 400);
+            assert_eq!(report.error_class, ErrorClass::Client4xx);
+            assert_eq!(
+                report.error_signature.as_deref(),
+                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE)
+            );
+            assert!(
+                report
+                    .error_message
+                    .as_deref()
+                    .is_some_and(|m| m.contains(WORDING))
+            );
+            // A sticky home node and a plain failover both switch to another node.
+            assert!(matches!(
+                action(pending, true, 1).await,
+                UnifiedAttemptFailureAction::SwitchToNextNode
+            ));
+            assert!(matches!(
+                action(pending, false, 1).await,
+                UnifiedAttemptFailureAction::SwitchToNextNode
+            ));
+            // No other node can serve the request: the client still gets the original 400.
+            let UnifiedAttemptFailureAction::ReturnImmediate(rendered) =
+                action(pending, false, 4).await
+            else {
+                panic!("node cap reached must return the upstream error");
+            };
+            assert_eq!(rendered.status, http::StatusCode::BAD_REQUEST);
+            let body: Value = serde_json::from_slice(&rendered.body).expect("json body");
+            assert!(
+                body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(WORDING))
+            );
+        }
+
+        // The match ignores case.
+        let upper = codex(mk(
+            400,
+            "model_not_found",
+            "The 'gpt-5.6-sol' model IS NOT SUPPORTED WHEN USING CODEX WITH A CHATGPT ACCOUNT.",
+        ));
+        assert!(upper.canonical.retryable);
+
+        // A generic 400 stays request-scoped and non-retryable.
+        let generic = codex(mk(400, "invalid_request_error", "messages: field required"));
+        assert!(!generic.canonical.retryable);
+        assert_eq!(generic.scheduler_signature, None);
+        assert!(matches!(
+            action(&generic, false, 1).await,
+            UnifiedAttemptFailureAction::ReturnImmediate(_)
+        ));
+
+        // The wording is Codex-specific: the same text on a Claude channel stays request-scoped.
+        let claude = PendingAttemptFailure::from_canonical(
+            mk(
+                400,
+                "invalid_request_error",
+                "The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account.",
+            ),
+            None,
+            false,
+        )
+        .with_codex_account_model_unsupported(TargetChannel::CcNativeCrag);
+        assert!(!claude.canonical.retryable);
+        assert_eq!(claude.scheduler_signature, None);
     }
 
     #[tokio::test]
@@ -27301,6 +27798,131 @@ mod tests {
             assert!(!messages.contains("Platform: darwin"));
             if body == &cc_pwd_body {
                 assert!(messages.contains("/Users/alice/my-repo/Cargo.toml"));
+            }
+        }
+
+        // 7. dofastted/vm2api#4129: third-party `/v1/messages` with zero cache signals sends
+        //    `cache_ttl: "none"` only to CRAG slots advertising `request_cache_ttl_none`;
+        //    caller markers / `x-kin-cache-ttl` and older slots keep the existing TTL.
+        fn count_cc(v: &Value) -> usize {
+            match v {
+                Value::Object(m) => {
+                    usize::from(m.get("cache_control").is_some_and(Value::is_object))
+                        + m.values().map(count_cc).sum::<usize>()
+                }
+                Value::Array(a) => a.iter().map(count_cc).sum(),
+                _ => 0,
+            }
+        }
+        let zero_signal_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 4096,
+                "stream": false,
+                "system": "Answer in a single word.",
+                "messages": [{"role": "user", "content": "Reply with OK."}],
+            }))
+            .unwrap(),
+        );
+        let marked_body = Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 4096,
+                "stream": false,
+                "system": "Answer in a single word.",
+                "messages": [{"role": "user", "content": [{"type": "text", "text": "Reply with OK, marked.", "cache_control": {"type": "ephemeral", "ttl": "5m"}}]}],
+            }))
+            .unwrap(),
+        );
+        let caps_none: &[&str] = &[
+            "headless_claude_bridge_v1",
+            "prompt_spec_v1",
+            "request_cache_ttl",
+            gateway_store::CAP_REQUEST_CACHE_TTL_NONE,
+        ];
+        let caps_legacy: &[&str] = &[
+            "headless_claude_bridge_v1",
+            "prompt_spec_v1",
+            "request_cache_ttl",
+        ];
+        let mut ttl_hdr = HeaderMap::new();
+        ttl_hdr.insert("x-kin-cache-ttl", HeaderValue::from_static("5m"));
+        let ttl_cases: [(&str, &[&str], &Bytes, HeaderMap, bool); 4] = [
+            (
+                "zero-signal-capable",
+                caps_none,
+                &zero_signal_body,
+                HeaderMap::new(),
+                true,
+            ),
+            (
+                "zero-signal-legacy",
+                caps_legacy,
+                &zero_signal_body,
+                HeaderMap::new(),
+                false,
+            ),
+            (
+                "caller-marker",
+                caps_none,
+                &marked_body,
+                HeaderMap::new(),
+                false,
+            ),
+            ("ttl-header", caps_none, &zero_signal_body, ttl_hdr, false),
+        ];
+        for (label, caps, body, headers, expect_none) in ttl_cases {
+            {
+                let mut vms = fleet.vms.lock().unwrap();
+                vms[0].dataplane = CompactString::const_new("crag");
+                vms[0].proxy_url = None;
+                vms[0].persona_preset = Some("official_full".to_owned());
+                vms[0].kernel_capabilities = caps.iter().map(|c| CompactString::from(*c)).collect();
+            }
+            let before = captured_uds.lock().unwrap().len();
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req-4129-{label}")),
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers,
+                    raw_body: body.clone(),
+                    api_key: api_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+            assert!(
+                matches!(out, UnifiedExecutionOutcome::Immediate(r) if r.status == StatusCode::OK),
+                "{label}: execute_unified must succeed"
+            );
+            let log = captured_uds.lock().unwrap();
+            assert_eq!(log.len(), before + 1, "{label}: must hit the slot UDS");
+            let env: Value = serde_json::from_slice(&log[before].1).unwrap();
+            assert_eq!(env["preserve_cache_breakpoints"], true, "{label}");
+            if expect_none {
+                assert_eq!(env["cache_ttl"], "none", "{label}");
+                assert_eq!(
+                    count_cc(&env["body"]),
+                    0,
+                    "{label}: gateway must add no breakpoints: {}",
+                    env["body"]
+                );
+            } else {
+                let ttl = env["cache_ttl"].as_str().unwrap_or_default();
+                assert!(
+                    ttl == "5m" || ttl == "1h",
+                    "{label}: must keep 5m/1h, got {ttl:?}"
+                );
+            }
+            if label == "caller-marker" {
+                assert!(
+                    count_cc(&env["body"]) > 0,
+                    "{label}: caller marker must be preserved"
+                );
             }
         }
         uds_handle.abort();
@@ -32918,6 +33540,31 @@ mod tests {
             "live runtime_capabilities must enable crag_count_tokens_prompt_spec_v1"
         );
 
+        // 6. #4129 `vm_supports_request_cache_ttl_none` gate (legacy OFF vs record cap ON vs
+        //    non-CRAG OFF vs live runtime_capabilities ON).
+        assert!(
+            !vm_supports_request_cache_ttl_none(&engine, &vm),
+            "CRAG slot without request_cache_ttl_none must never receive cache_ttl none"
+        );
+        let mut vm_none = vm.clone();
+        vm_none.kernel_capabilities.push(CompactString::const_new(
+            gateway_store::CAP_REQUEST_CACHE_TTL_NONE,
+        ));
+        assert!(vm_supports_request_cache_ttl_none(&engine, &vm_none));
+        let mut vm_none_shm = vm_none.clone();
+        vm_none_shm.dataplane = CompactString::const_new("shm");
+        assert!(!vm_supports_request_cache_ttl_none(&engine, &vm_none_shm));
+        if let Some(rt) = engine.config_snapshot().get_node_rt(vm.node_key.as_str()) {
+            rt.inner
+                .lock()
+                .runtime_capabilities
+                .insert(gateway_store::CAP_REQUEST_CACHE_TTL_NONE.to_owned(), true);
+        }
+        assert!(
+            vm_supports_request_cache_ttl_none(&engine, &vm),
+            "live runtime_capabilities must enable request_cache_ttl_none"
+        );
+
         uds_handle.abort();
     }
 
@@ -33305,6 +33952,65 @@ mod tests {
             "sess-cross-day-1",
         );
         assert!(other_key.is_empty());
+    }
+
+    #[test]
+    fn eager_tool_streaming_respects_panel_legacy_and_per_tool_settings() {
+        use gateway_proto::wire::InboundParser;
+        use gateway_proto::wire::anthropic::AnthropicWireParser;
+
+        let raw = serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 256,
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [
+                {"name": "Auto", "input_schema": {"type": "object"}},
+                {"name": "Off", "input_schema": {"type": "object"}, "eager_input_streaming": false},
+                {"name": "On", "input_schema": {"type": "object"}, "eager_input_streaming": true}
+            ]
+        }))
+        .unwrap();
+        let mut parsed = AnthropicWireParser.parse(&raw, &HeaderMap::new()).unwrap();
+        parsed.after_parse();
+        let draft = AttemptDraft::from_shared(Arc::new(parsed));
+        let slot = SlotContext::new(TargetChannel::CcNativeCrag, "vm-test");
+        for (routing, expected) in [
+            (json!({}), true),
+            (
+                json!({"compatibility": {"eager_tool_streaming": false}}),
+                false,
+            ),
+            (json!({"failover": {"eager_tool_streaming": false}}), false),
+            (
+                json!({
+                    "failover": {"eager_tool_streaming": true},
+                    "compatibility": {"eager_tool_streaming": false}
+                }),
+                true,
+            ),
+        ] {
+            let options = CcNativeBuildOptions {
+                eager_tool_streaming: Some(eager_tool_streaming_enabled(&routing)),
+                ..CcNativeBuildOptions::default()
+            };
+            let built = CcNativeBuilder
+                .fill_with_options(&draft, &slot, &options)
+                .unwrap();
+            let body = serde_json::to_value(&built.payload).unwrap();
+            let tools = body["tools"].as_array().unwrap();
+            let eager = |name: &str| {
+                tools
+                    .iter()
+                    .find(|tool| tool["name"] == name)
+                    .unwrap()
+                    .get("eager_input_streaming")
+                    .and_then(Value::as_bool)
+            };
+            assert_eq!(eager("Auto"), expected.then_some(true), "{routing}");
+            assert_eq!(eager("Off"), None);
+            assert_eq!(eager("On"), Some(true));
+        }
     }
 
     #[test]

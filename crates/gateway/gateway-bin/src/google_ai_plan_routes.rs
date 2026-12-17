@@ -2319,6 +2319,18 @@ async fn handle_panel_create_standalone_env(
         .and_then(Value::as_u64)
         .map(|v| v.clamp(1, 100) as u32)
         .unwrap_or_else(|| existing.as_ref().map_or(10, |e| e.weight));
+    // Explicit custom group pool memberships (#4162 option 2). `null`/absent keeps the
+    // stored value; an explicit array replaces it (empty array clears memberships).
+    let pool_ids: Vec<String> = if let Some(arr) = body.get("pool_ids").and_then(Value::as_array) {
+        arr.iter()
+            .filter_map(|v| v.as_str())
+            .map(str::to_owned)
+            .collect()
+    } else {
+        existing
+            .as_ref()
+            .map_or_else(Vec::new, |e| e.pool_ids.clone())
+    };
 
     let env = StandaloneGoogleAiPlanEnv {
         id: raw_id,
@@ -2328,6 +2340,7 @@ async fn handle_panel_create_standalone_env(
         schedulable,
         schedule_level,
         weight,
+        pool_ids,
         created_at_ms: existing.as_ref().map_or(0, |e| e.created_at_ms),
         updated_at_ms: 0,
     };

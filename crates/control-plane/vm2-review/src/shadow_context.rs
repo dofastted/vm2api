@@ -485,6 +485,9 @@ pub fn shadow_policy_identity(config: &Value, questions: &Value) -> String {
             o.set(key, v.clone());
         }
     }
+    if matches!(config.get("typesafe_long_context"), Some(Value::Bool(true))) {
+        o.set("typesafe_long_context", Value::Bool(true));
+    }
     o.set("questions", questions.clone());
     o.set("source_instruction", Value::str(POLICY_SOURCE_INSTRUCTION));
     o.set("noise_band", Value::Number(POLICY_NOUL_BAND));

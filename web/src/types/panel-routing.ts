@@ -327,6 +327,7 @@ export type JevInterceptConfig = {
     block_if_below: boolean
     fail_open: boolean
     dedup_sec: number
+    typesafe_long_context?: boolean
     max_state_chars: number
     expand_base64: boolean
     strip_reminders: boolean
@@ -355,6 +356,7 @@ export type JevInterceptConfig = {
   block_if_below: boolean
   fail_open: boolean
   dedup_sec: number
+  typesafe_long_context?: boolean
   max_state_chars: number
   expand_base64: boolean
   strip_reminders: boolean

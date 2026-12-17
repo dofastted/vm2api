@@ -4348,6 +4348,7 @@ dependencies = [
  "hex",
  "parking_lot",
  "reqwest",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
  "tokio-postgres",

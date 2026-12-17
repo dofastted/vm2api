@@ -4,7 +4,10 @@ use crate::crag_uds::CragUdsClient;
 use crate::craggemini_client::CragGeminiClient;
 use crate::google_ai_plan::GoogleAiPlanClient;
 use crate::pricing::PriceCatalog;
-use crate::quota_headers::{CodexRuntimePersistEvent, extract_codex_runtime_persist_event};
+use crate::quota_headers::{
+    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent, extract_anthropic_quota_persist_event,
+    extract_codex_runtime_persist_event,
+};
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -278,6 +281,10 @@ impl FailoverConfig {
 /// Non-blocking callback receiving parsed Codex response runtime snapshots for async PG write-behind.
 pub type CodexRuntimePersistHook = Arc<dyn Fn(CodexRuntimePersistEvent) + Send + Sync>;
 
+/// Non-blocking callback receiving passive Anthropic unified quota snapshots for write-behind into
+/// `accounts.extra` (#4016). Must never block the response path.
+pub type AnthropicQuotaPersistHook = Arc<dyn Fn(AnthropicQuotaPersistEvent) + Send + Sync>;
+
 /// Outcome of an in-request ABI 1 per-slot Codex OAuth 401 refresh attempt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CodexAccessRefreshOutcome {
@@ -324,6 +331,7 @@ pub struct FailoverRunner {
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
+    anthropic_quota_persist_hook: Option<AnthropicQuotaPersistHook>,
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
     config: FailoverConfig,
 }
@@ -406,6 +414,7 @@ impl FailoverRunner {
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             codex_runtime_persist_hook: None,
+            anthropic_quota_persist_hook: None,
             codex_per_slot_refresh_hook: None,
             config,
         }
@@ -434,6 +443,11 @@ impl FailoverRunner {
         self
     }
 
+    pub fn with_anthropic_quota_persist_hook(mut self, hook: AnthropicQuotaPersistHook) -> Self {
+        self.anthropic_quota_persist_hook = Some(hook);
+        self
+    }
+
     pub fn with_codex_per_slot_refresh_hook(mut self, hook: CodexPerSlotRefreshHook) -> Self {
         self.codex_per_slot_refresh_hook = Some(hook);
         self
@@ -455,6 +469,39 @@ impl FailoverRunner {
         if let Some(ev) =
             extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
         {
+            hook(ev);
+        }
+    }
+
+    /// Emit the passive `anthropic-ratelimit-unified-*` snapshot of an Anthropic upstream response
+    /// to the non-blocking `accounts.extra` write-behind (#4016). The account is the node's
+    /// configured `account_session_key` at dispatch time (the scheduler's passive sample key);
+    /// nodes without one fall back to the slot id like `resolveAccountSessionKey`.
+    pub fn record_anthropic_quota_response(
+        &self,
+        node_key: &str,
+        vm_id: &str,
+        status: StatusCode,
+        headers: &HeaderMap,
+        request_started_at_ms: u64,
+    ) {
+        let Some(ref hook) = self.anthropic_quota_persist_hook else {
+            return;
+        };
+        let snapshot = self.engine.config_snapshot();
+        let account = snapshot
+            .get_node(node_key)
+            .and_then(|n| n.account_session_key.as_deref())
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or(vm_id);
+        if let Some(ev) = extract_anthropic_quota_persist_event(
+            vm_id,
+            account,
+            status,
+            headers,
+            self.engine.now_ms(),
+            request_started_at_ms,
+        ) {
             hook(ev);
         }
     }

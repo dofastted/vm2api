@@ -20,7 +20,8 @@
 //!   `role.is_overlap()`);
 //! - **Cluster health + direct-link probes** (`vm2_cluster::jobs::register`);
 //! - **Credential lifecycle flusher** (`credential-lifecycle-flush`, 2.5 s `any_role` →
-//!   `LifecycleFlusher`);
+//!   `LifecycleFlusher`) and **account quota flusher** (`account-quota-flusher`, 1 s leader →
+//!   `QuotaFlusher`);
 //! - **Slot trash maintenance** (`slot-trash-maintain`, 10 min leader) and **PG pending-delete
 //!   retry** (`vm-pg-delete-retry`, 60 s leader).
 //!
@@ -874,6 +875,7 @@ pub struct JobRegisterInputs<'a> {
     pub gemini_plane: &'a GeminiPlane,
     pub monitors: Arc<Monitors>,
     pub lifecycle_flusher: vm2_store::flushers::LifecycleFlusher,
+    pub quota_flusher: vm2_store::flushers::QuotaFlusher,
     pub crs_mock: bool,
 }
 
@@ -1074,6 +1076,25 @@ pub fn register(
         job(move |_ctx| {
             let (t, s) = (Arc::clone(&tracker), Arc::clone(&lstore));
             async move { t.flush(s.as_ref()).await.map(|()| JobOutcome::Done) }
+        }),
+    );
+
+    // Account quota write-behind (`account-quota-flusher`, 1 s, Leader): drains the rows the
+    // account book queued (passive header windows #4016, official probes, tier / limit edits)
+    // into PG `accounts`. Without it they only reached PG at shutdown or demote.
+    let quota_flusher = i.quota_flusher;
+    runner.register(
+        JobSpec::leader("account-quota-flusher", Duration::from_secs(1))
+            .initial_delay(Duration::from_secs(1))
+            .timeout(Duration::from_secs(30)),
+        job(move |_ctx| {
+            let f = quota_flusher.clone();
+            async move {
+                f.flush()
+                    .await
+                    .map(|_| JobOutcome::Done)
+                    .map_err(|e| e.to_string())
+            }
         }),
     );
 

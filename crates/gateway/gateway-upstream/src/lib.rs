@@ -42,6 +42,7 @@ pub use unified::*;
 
 #[cfg(test)]
 mod tests {
+    mod cc_identity;
     mod unified_raw_sse;
     use super::*;
     use async_trait::async_trait;
@@ -87,13 +88,21 @@ mod tests {
     fn sample_engine_with_claude_vm_and_telemetry(
         initial_telemetry: Vec<NodeTelemetryUpdate>,
     ) -> Arc<SchedulerEngine> {
+        claude_vm_engine("vm1", initial_telemetry)
+    }
+
+    fn claude_vm_engine(
+        id: &str,
+        initial_telemetry: Vec<NodeTelemetryUpdate>,
+    ) -> Arc<SchedulerEngine> {
         let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        let key = CompactString::from(format!("claude_vm:{id}"));
         let snap = ConfigSnapshot {
             config_version: 1,
             nodes: vec![BackendNodeConfig {
-                node_key: CompactString::const_new("claude_vm:vm1"),
+                node_key: key.clone(),
                 node_type: NodeType::ClaudeVm,
-                node_id: CompactString::const_new("vm1"),
+                node_id: CompactString::from(id),
                 provider: Provider::Anthropic,
                 protocol: None,
                 owner_id: None,
@@ -121,9 +130,9 @@ mod tests {
             pools: vec![PoolConfig {
                 id: CompactString::const_new("__virtual_claude__"),
                 members: vec![PoolMemberConfig {
-                    node_key: CompactString::const_new("claude_vm:vm1"),
+                    node_key: key,
                     node_type: NodeType::ClaudeVm,
-                    node_id: CompactString::const_new("vm1"),
+                    node_id: CompactString::from(id),
                     enabled: true,
                     member_role: MemberRole::Active,
                     weight_tier_override: None,

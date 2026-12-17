@@ -160,6 +160,12 @@ pub struct StandaloneGoogleAiPlanEnv {
     pub schedule_level: u16,
     #[serde(default = "default_weight")]
     pub weight: u32,
+    /// Explicit custom (non-virtual) group pool memberships. When non-empty, sync injects
+    /// this account into exactly these pools in addition to the built-in virtual pools
+    /// (#4162 option 2). Unlisted accounts stay in the virtual pools only, preserving the
+    /// `strict_pool` boundary semantics (actionable-hint 503) for custom pools.
+    #[serde(default)]
+    pub pool_ids: Vec<String>,
     #[serde(default)]
     pub created_at_ms: u64,
     #[serde(default)]
@@ -894,6 +900,17 @@ impl GoogleAiPlanStore {
             .filter(|s| !s.is_empty())
             .map(normalize_proxy_url)
             .transpose()?;
+        clean.pool_ids = {
+            let mut ids: Vec<String> = clean
+                .pool_ids
+                .iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .collect();
+            ids.sort();
+            ids.dedup();
+            ids
+        };
         let now = current_time_ms();
         if clean.created_at_ms == 0 {
             clean.created_at_ms = now;
@@ -1020,12 +1037,39 @@ impl GoogleAiPlanStore {
             })
             .collect();
 
-        engine.sync_external_nodes_with_augments(
-            "google_ai_plan",
-            nodes,
-            augments,
-            &["__virtual_gemini__", "__virtual_all__"],
-        );
+        // Explicit custom (non-virtual) pool memberships from each account's `pool_ids`
+        // field (#4162 option 2): a `strict_pool` key whose default pool is a custom group
+        // can schedule onto the standalone accounts that opted into that pool. Pool ids are
+        // validated against the live engine config (typos / deleted pools are skipped, never
+        // invented), and the built-in virtual memberships are always kept. Accounts without
+        // explicit memberships stay in the virtual pools only, so the actionable-hint 503
+        // boundary for custom pools is unchanged.
+        let mut pool_ids: Vec<CompactString> = vec![
+            CompactString::const_new("__virtual_gemini__"),
+            CompactString::const_new("__virtual_all__"),
+        ];
+        let mut explicit_ids: Vec<&str> = standalone
+            .iter()
+            .flat_map(|env| env.pool_ids.iter().map(|p| p.as_str()))
+            .collect();
+        explicit_ids.sort_unstable();
+        explicit_ids.dedup();
+        for id in explicit_ids {
+            if id.starts_with("__virtual") {
+                continue;
+            }
+            let exists = engine
+                .config_snapshot()
+                .raw
+                .pools
+                .iter()
+                .any(|p| p.id.as_str() == id);
+            if exists && !pool_ids.iter().any(|p| p.as_str() == id) {
+                pool_ids.push(CompactString::from(id));
+            }
+        }
+        let pool_id_refs: Vec<&str> = pool_ids.iter().map(|p| p.as_str()).collect();
+        engine.sync_external_nodes_with_augments("google_ai_plan", nodes, augments, &pool_id_refs);
     }
 
     async fn resolve_proxy_id_fail_closed(
@@ -2175,6 +2219,7 @@ mod tests {
                 weight: 25,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                pool_ids: vec![],
             })
             .await
             .unwrap();
@@ -2575,6 +2620,7 @@ mod tests {
                     weight: 10,
                     created_at_ms: 0,
                     updated_at_ms: 0,
+                    pool_ids: vec![],
                 })
                 .await
                 .unwrap();
@@ -2630,6 +2676,7 @@ mod tests {
                 weight: 10,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                pool_ids: vec![],
             })
             .await
             .unwrap();
@@ -2781,6 +2828,7 @@ mod tests {
                 weight: 10,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                pool_ids: vec![],
             })
             .await
             .unwrap();
@@ -2811,6 +2859,7 @@ mod tests {
                 weight: 10,
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                pool_ids: vec![],
             })
             .await
             .unwrap();
