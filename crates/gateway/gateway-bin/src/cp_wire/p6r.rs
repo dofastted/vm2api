@@ -1792,10 +1792,24 @@ impl P6Runtime {
                     });
                 },
             )),
-            proxy_row: Arc::new(move |proxy_id: &str| {
-                PoolProxies(proxies_c.clone())
-                    .row(proxy_id)
-                    .map(|r| val(&r))
+            proxy_row: Arc::new({
+                let svc = proxies_c.clone();
+                move |proxy_id: &str| {
+                    let svc = svc.clone();
+                    PoolProxies(svc.clone()).row(proxy_id).map(|mut r| {
+                        // The create route's picked-exit check reads `bind_limit` (the
+                        // snapshot view injects the pool-wide limit; the raw pool row does
+                        // not carry it). Mirror `public_proxy` here: the global limit from
+                        // `proxy_pool_config`.
+                        let limit = block(async move {
+                            let ctl = svc.ctl.lock().await;
+                            vm2_slot::proxy_pool::bind_limit_of(&ctl.pool.config)
+                        })
+                        .unwrap_or(5.0);
+                        r.set("bind_limit", JsValue::from(limit));
+                        val(&r)
+                    })
+                }
             }),
             random: Arc::new(vm2_slot::machine_spec::SystemRandom),
         });
