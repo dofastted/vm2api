@@ -236,7 +236,7 @@ fn ready_key(u: &Value) -> scheduler_proto::NodeKey {
     u.get("node_key")
         .and_then(Value::as_str)
         .unwrap_or_default()
-        .to_owned()
+        .into()
 }
 
 pub type HealthProbe = Arc<dyn Fn(Value, u64) -> BoxFut<'static, Value> + Send + Sync>;
