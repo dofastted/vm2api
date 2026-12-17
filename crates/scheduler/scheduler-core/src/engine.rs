@@ -6845,7 +6845,13 @@ impl SchedulerEngine {
                         self.record_quality(&lease.node_key, false, ttft_ms);
                     }
                     self.schedule_node_wakeup_if_needed(&lease.node_key, now);
-                    if self.is_node_hard_unavailable(
+                    // Only a permanent/auth/credential-unavailable node drops its L1 session pins.
+                    // A transient ban (30s on 5xx) is a slot switch for *this* request — the node
+                    // comes back by itself, and unbinding every sticky session on the slot throws
+                    // away their prompt caches and scatters traffic across accounts. Health
+                    // re-admits the node after the ban window; sessions pinned to it keep their
+                    // affinity (they simply queue on the pool gate while it is banned).
+                    if self.is_node_hard_exclude_unavailable(
                         &lease.node_key,
                         Some(failure_snap.as_ref()),
                         now,
