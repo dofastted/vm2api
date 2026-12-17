@@ -29,6 +29,12 @@ pub const PRE_COMMIT_TIMEOUT_NODE_ESCALATION_THRESHOLD: u32 = 3;
 pub const PRE_COMMIT_TIMEOUT_MODEL_COOLDOWN_MS: u64 = 10_000;
 pub const TRANSIENT_SINK_RECOVERY_WINDOW_MS: u64 = 300_000;
 const ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC: u64 = 30;
+/// Consecutive anti-avalanche soft sinks (429/529 downgraded to sink-only because the node was
+/// the last dispatchable one in its pool) after which the next one takes a bounded break.
+const ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD: u32 = 3;
+/// Upper bound for the bounded anti-avalanche break. Kept below the default pool
+/// `recovery_wait_ms` (30s) so Pass 2 waits the break out instead of returning `pool_exhausted`.
+const ANTI_AVALANCHE_BREAK_MS: u64 = 15_000;
 
 const MODEL_COOLDOWN_LADDER_MS: &[u64] = &[15_000, 30_000, 60_000, 120_000, 300_000];
 const RATE_LIMIT_429_LADDER_MS: &[u64] = &[8_000, 15_000, 30_000, 60_000];
@@ -102,6 +108,16 @@ fn is_last_dispatchable_node_in_pool(
         }
     }
     true
+}
+
+/// Duration of the bounded anti-avalanche break: what the normal cooldown path would choose
+/// (Retry-After / header reset when present, else the first ladder step), capped at
+/// `ANTI_AVALANCHE_BREAK_MS`. A zero Retry-After counts as absent.
+fn anti_avalanche_break_ms(normal_dur_ms: Option<u64>, first_ladder_step_ms: u64) -> u64 {
+    normal_dur_ms
+        .filter(|&ms| ms > 0)
+        .unwrap_or(first_ladder_step_ms)
+        .min(ANTI_AVALANCHE_BREAK_MS)
 }
 
 fn resolve_cooldown_scope(
@@ -477,7 +493,7 @@ pub fn apply_failure(
     // 1. Classify non-node faults that MUST NOT penalize or cool down the node.
     //    Infer first so callers that omit `error_class` (e.g. plain 400/404/413/422) are exempt too.
     let effective_class = infer_error_class(failure);
-    if is_request_scoped_failure(failure) {
+    if is_request_scoped_failure(lease.node_type, failure) {
         return FailureVerdict::Recorded;
     }
 
@@ -493,6 +509,42 @@ pub fn apply_failure(
 
     if let Some(qh) = &failure.quota_headers {
         apply_quota_headers(&node_rt, qh);
+    }
+
+    // 1c. Codex account that cannot serve the requested model (`400 ... is not supported when
+    //     using Codex with a ChatGPT account`): the account is alive, this model is just missing
+    //     from it. Cool this model on this node for the first ladder step so the retry lands on
+    //     another node; no node cooldown, no Sink, no `consecutive_failures`.
+    if lease.node_type == NodeType::CodexVm && is_account_model_unsupported_failure(failure) {
+        let dur_ms = MODEL_COOLDOWN_LADDER_MS[0];
+        let scope = lease.model.clone();
+        {
+            let mut st = node_rt.inner.lock();
+            let entry = st
+                .model_cooldowns
+                .entry(scope.clone())
+                .or_insert(ModelCooldownEntry {
+                    until_ms: 0,
+                    reason: CompactString::const_new(ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE),
+                    ladder_step: 0,
+                });
+            let target_until = now_ms.saturating_add(dur_ms);
+            if entry.until_ms <= now_ms || target_until >= entry.until_ms {
+                entry.until_ms = target_until;
+                entry.reason = CompactString::const_new(ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
+            }
+            st.sync_fast(&node_rt.fast);
+        }
+        events.emit(
+            SchedulerEventKind::NodeCooldown,
+            Some(lease.resolved_pool_id.clone()),
+            Some(lease.node_key.clone()),
+            Some(lease.request_id.clone()),
+            Some(format!(
+                "model={scope} dur_ms={dur_ms} reason={ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE}"
+            )),
+        );
+        return FailureVerdict::Recorded;
     }
 
     // 2. Permanent account ban / unrecoverable fault
@@ -619,16 +671,58 @@ pub fn apply_failure(
                     || header_reset_ms.is_some()
                     || retry_ms.is_some_and(|ms| ms >= 2_000)
                     || quota_near_limit;
-                let apply_cooldown =
-                    wants_cooldown && (!is_last_dispatchable_in_pool || deterministic_rate_limit);
+                let bounded_break = is_last_dispatchable_in_pool
+                    && !deterministic_rate_limit
+                    && st.anti_avalanche_soft_sinks >= ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD;
+                let apply_cooldown = (wants_cooldown
+                    && (!is_last_dispatchable_in_pool || deterministic_rate_limit))
+                    || bounded_break;
+                // Bounded break: after ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD consecutive
+                // sink-only downgrades on the last dispatchable node, the next non-deterministic
+                // 429 takes one short real cooldown instead of absorbing 429s forever.
+                if is_last_dispatchable_in_pool && !deterministic_rate_limit {
+                    st.anti_avalanche_soft_sinks = if bounded_break {
+                        0
+                    } else {
+                        st.anti_avalanche_soft_sinks.saturating_add(1)
+                    };
+                }
 
-                // Sink on 429 (global restricted_band = 1) EXCEPT when an ApiEndpoint enters a
-                // timed cooldown — otherwise `sink_seq > 0` leaves it permanently stuck in
-                // `restricted_band = 1` behind healthy peers even after `Retry-After` expires.
+                // Sink on 429 (global restricted_band = 1) EXCEPT:
+                // - when an ApiEndpoint enters a timed cooldown — otherwise `sink_seq > 0`
+                //   leaves it permanently stuck in `restricted_band = 1` behind healthy
+                //   peers even after `Retry-After` expires;
+                // - when the failure explicitly names its own scope (an explicit
+                //   `cooldown_scope`, the `fable_rate_limited` signature, or a Gemini quota
+                //   group) — e.g. Fable's `group:fable` window. The sink is node-wide:
+                //   sinking on an explicitly scoped limit drags every other model on the
+                //   slot into the soft band (Opus reading "principal rate limit" after a
+                //   Fable 429, #4166/#4347). The scoped `model_cooldowns` entry already
+                //   covers exactly the affected requests, so the sink adds cross-model
+                //   contagion and nothing else. Note the DEFAULT model-scoped 429 (no
+                //   explicit signal) still sinks: that is the historical anti-flap shape.
+                //   The anti-avalanche guard also keeps its sink: when this is the last
+                //   dispatchable node, the soft band is the pool's only deadlock escape.
+                let explicitly_scoped = failure
+                    .cooldown_scope
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty())
+                    || failure
+                        .error_signature
+                        .as_deref()
+                        .is_some_and(|sig| sig.trim().eq_ignore_ascii_case("fable_rate_limited"))
+                    || (lease.node_type == NodeType::GeminiEnv
+                        && lease
+                            .quota_group
+                            .as_deref()
+                            .is_some_and(|g| format_quota_group_scope(g).is_some()));
                 if api_endpoint_timed_cooldown {
                     st.sink_seq = 0;
                     st.sink_is_rate_limit = false;
                     st.sink_expires_at_ms = 0;
+                } else if explicitly_scoped && !is_last_dispatchable_in_pool {
+                    // Explicitly scoped limit: leave the sink untouched (neither arm nor clear).
                 } else {
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     st.sink_seq = seq;
@@ -639,19 +733,23 @@ pub fn apply_failure(
 
                 if apply_cooldown {
                     if scope.as_str() == "*" {
-                        let dur_ms = match retry_ms {
-                            Some(ms) => ms,
-                            None => {
-                                let step = if lease.is_probe_one {
-                                    st.node_cooldown_step
-                                } else {
-                                    let s = st.node_cooldown_step;
-                                    st.node_cooldown_step = (st.node_cooldown_step + 1)
-                                        .min(RATE_LIMIT_429_LADDER_MS.len() as u32 - 1);
-                                    s
-                                };
-                                RATE_LIMIT_429_LADDER_MS
-                                    [(step as usize).min(RATE_LIMIT_429_LADDER_MS.len() - 1)]
+                        let dur_ms = if bounded_break {
+                            anti_avalanche_break_ms(retry_ms, RATE_LIMIT_429_LADDER_MS[0])
+                        } else {
+                            match retry_ms {
+                                Some(ms) => ms,
+                                None => {
+                                    let step = if lease.is_probe_one {
+                                        st.node_cooldown_step
+                                    } else {
+                                        let s = st.node_cooldown_step;
+                                        st.node_cooldown_step = (st.node_cooldown_step + 1)
+                                            .min(RATE_LIMIT_429_LADDER_MS.len() as u32 - 1);
+                                        s
+                                    };
+                                    RATE_LIMIT_429_LADDER_MS
+                                        [(step as usize).min(RATE_LIMIT_429_LADDER_MS.len() - 1)]
+                                }
                             }
                         };
                         if dur_ms > 0 {
@@ -692,25 +790,29 @@ pub fn apply_failure(
                         } else {
                             MODEL_COOLDOWN_LADDER_MS
                         };
-                        let dur_ms = match retry_ms {
-                            Some(ms) => ms,
-                            None => {
-                                let entry = st.model_cooldowns.entry(scope.clone()).or_insert(
-                                    ModelCooldownEntry {
-                                        until_ms: 0,
-                                        reason: CompactString::const_new("rate_limit_429"),
-                                        ladder_step: 0,
-                                    },
-                                );
-                                let step = if lease.is_probe_one {
-                                    entry.ladder_step
-                                } else {
-                                    let s = entry.ladder_step;
-                                    entry.ladder_step =
-                                        (entry.ladder_step + 1).min(ladder.len() as u32 - 1);
-                                    s
-                                };
-                                ladder[(step as usize).min(ladder.len() - 1)]
+                        let dur_ms = if bounded_break {
+                            anti_avalanche_break_ms(retry_ms, ladder[0])
+                        } else {
+                            match retry_ms {
+                                Some(ms) => ms,
+                                None => {
+                                    let entry = st.model_cooldowns.entry(scope.clone()).or_insert(
+                                        ModelCooldownEntry {
+                                            until_ms: 0,
+                                            reason: CompactString::const_new("rate_limit_429"),
+                                            ladder_step: 0,
+                                        },
+                                    );
+                                    let step = if lease.is_probe_one {
+                                        entry.ladder_step
+                                    } else {
+                                        let s = entry.ladder_step;
+                                        entry.ladder_step =
+                                            (entry.ladder_step + 1).min(ladder.len() as u32 - 1);
+                                        s
+                                    };
+                                    ladder[(step as usize).min(ladder.len() - 1)]
+                                }
                             }
                         };
                         if dur_ms > 0 {
@@ -721,7 +823,7 @@ pub fn apply_failure(
                                     ladder_step: 0,
                                 },
                             );
-                            if retry_ms.is_some() && !lease.is_probe_one {
+                            if retry_ms.is_some() && !lease.is_probe_one && !bounded_break {
                                 entry.ladder_step =
                                     (entry.ladder_step + 1).min(ladder.len() as u32 - 1);
                             }
@@ -765,26 +867,46 @@ pub fn apply_failure(
                         .retry_after_sec
                         .is_some_and(|s| s >= ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC);
                 let scope = resolve_cooldown_scope(lease, failure, true);
+                let bounded_break = is_last_dispatchable_in_pool
+                    && !deterministic_overload
+                    && st.anti_avalanche_soft_sinks >= ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD;
+                // Bounded break: after ANTI_AVALANCHE_SOFT_SINK_BREAK_THRESHOLD consecutive
+                // sink-only downgrades on the last dispatchable node, the next non-deterministic
+                // 529 takes one short real cooldown instead of absorbing 529s forever.
                 if is_last_dispatchable_in_pool && !deterministic_overload {
+                    st.anti_avalanche_soft_sinks = if bounded_break {
+                        0
+                    } else {
+                        st.anti_avalanche_soft_sinks.saturating_add(1)
+                    };
+                }
+                if is_last_dispatchable_in_pool && !deterministic_overload && !bounded_break {
                     let seq = sink_counter.fetch_add(1, Ordering::Relaxed) + 1;
                     st.sink_seq = seq;
                     st.sink_is_rate_limit = true;
                     st.sink_expires_at_ms = 0;
                     emit_sunk = true;
                 } else if scope.as_str() == "*" {
-                    let dur_ms = match failure.retry_after_sec {
-                        Some(s) => s.saturating_mul(1000),
-                        None => {
-                            let step = if lease.is_probe_one {
-                                st.node_cooldown_step
-                            } else {
-                                let s = st.node_cooldown_step;
-                                st.node_cooldown_step = (st.node_cooldown_step + 1)
-                                    .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                                s
-                            };
-                            MODEL_COOLDOWN_LADDER_MS
-                                [(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)]
+                    let dur_ms = if bounded_break {
+                        anti_avalanche_break_ms(
+                            failure.retry_after_sec.map(|s| s.saturating_mul(1000)),
+                            MODEL_COOLDOWN_LADDER_MS[0],
+                        )
+                    } else {
+                        match failure.retry_after_sec {
+                            Some(s) => s.saturating_mul(1000),
+                            None => {
+                                let step = if lease.is_probe_one {
+                                    st.node_cooldown_step
+                                } else {
+                                    let s = st.node_cooldown_step;
+                                    st.node_cooldown_step = (st.node_cooldown_step + 1)
+                                        .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                                    s
+                                };
+                                MODEL_COOLDOWN_LADDER_MS
+                                    [(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)]
+                            }
                         }
                     };
                     let target_until = now_ms.saturating_add(dur_ms);
@@ -827,19 +949,26 @@ pub fn apply_failure(
                                 reason: CompactString::const_new("overloaded_529"),
                                 ladder_step: 0,
                             });
-                    let dur_ms = match failure.retry_after_sec {
-                        Some(s) => s.saturating_mul(1000),
-                        None => {
-                            let step = if lease.is_probe_one {
-                                entry.ladder_step
-                            } else {
-                                let s = entry.ladder_step;
-                                entry.ladder_step = (entry.ladder_step + 1)
-                                    .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                                s
-                            };
-                            MODEL_COOLDOWN_LADDER_MS
-                                [(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)]
+                    let dur_ms = if bounded_break {
+                        anti_avalanche_break_ms(
+                            failure.retry_after_sec.map(|s| s.saturating_mul(1000)),
+                            MODEL_COOLDOWN_LADDER_MS[0],
+                        )
+                    } else {
+                        match failure.retry_after_sec {
+                            Some(s) => s.saturating_mul(1000),
+                            None => {
+                                let step = if lease.is_probe_one {
+                                    entry.ladder_step
+                                } else {
+                                    let s = entry.ladder_step;
+                                    entry.ladder_step = (entry.ladder_step + 1)
+                                        .min(MODEL_COOLDOWN_LADDER_MS.len() as u32 - 1);
+                                    s
+                                };
+                                MODEL_COOLDOWN_LADDER_MS
+                                    [(step as usize).min(MODEL_COOLDOWN_LADDER_MS.len() - 1)]
+                            }
                         }
                     };
                     let target_until = now_ms.saturating_add(dur_ms);
@@ -1483,9 +1612,47 @@ pub fn is_first_byte_timeout(f: &FailureReport) -> bool {
             .is_some_and(|sig| sig.eq_ignore_ascii_case(FIRST_BYTE_TIMEOUT_SIGNATURE))
 }
 
+/// Wording the ChatGPT backend uses when the account behind a Codex slot cannot serve the
+/// requested model (seat revoked, plan downgraded, account catalog without the model). It
+/// arrives as an account-level HTTP 400, not as a request fault.
+const ACCOUNT_MODEL_UNSUPPORTED_TEXT: &str =
+    "not supported when using codex with a chatgpt account";
+
+/// Signature the gateway stamps on that failure and the cooldown reason the scheduler stores
+/// for it, so operators can tell it apart from a generic 400.
+pub const ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE: &str = "account_model_unsupported";
+
+/// `true` when `text` carries the Codex account-model-unsupported wording (case-insensitive).
+pub fn is_account_model_unsupported_text(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains(ACCOUNT_MODEL_UNSUPPORTED_TEXT)
+}
+
+/// `true` when an HTTP 400 upstream message carries that wording.
+pub fn is_account_model_unsupported_400(http_status: u16, message: &str) -> bool {
+    http_status == 400 && is_account_model_unsupported_text(message)
+}
+
+/// `true` when a failure report carries the Codex account-level "model not supported" 400.
+fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
+    f.http_status == 400
+        && [f.error_message.as_deref(), f.error_signature.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(is_account_model_unsupported_text)
+}
+
 /// Failures attributed to the request instead of the node (see [`is_request_fault`] and
 /// [`is_first_byte_timeout`]).
-pub fn is_request_scoped_failure(f: &FailureReport) -> bool {
+///
+/// A Codex slot answering 400 `... is not supported when using Codex with a ChatGPT account`
+/// describes its account, not the request: that node cannot serve this model, so the failure is
+/// node/model-scoped and [`apply_failure`] cools that model on that node. The wording is
+/// Codex-specific, so it is only honoured for `NodeType::CodexVm`.
+pub fn is_request_scoped_failure(node_type: NodeType, f: &FailureReport) -> bool {
+    if node_type == NodeType::CodexVm && is_account_model_unsupported_failure(f) {
+        return false;
+    }
     is_request_fault(infer_error_class(f), f.http_status) || is_first_byte_timeout(f)
 }
 
@@ -1565,6 +1732,7 @@ pub fn record_healthy_recovery(
         st.sink_is_rate_limit = false;
         st.sink_expires_at_ms = 0;
         st.consecutive_failures = 0;
+        st.anti_avalanche_soft_sinks = 0;
         if !st.schedulable
             && st.unschedulable_reason.as_deref() == Some("no_ready_api_key")
             && st.temp_unschedulable_reason.as_deref() == Some("all_api_keys_cooling")
@@ -1723,6 +1891,7 @@ pub fn unrest_node(
                         }
                     }
                     st.consecutive_failures = 0;
+                    st.anti_avalanche_soft_sinks = 0;
                     st.probe_in_flight = false;
                     st.last_probe_at_ms = 0;
                     for (m, _) in st.model_cooldowns.drain() {
@@ -1793,6 +1962,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
             stood_in: false,
@@ -1895,6 +2065,157 @@ mod tests {
     }
 
     #[test]
+    fn codex_account_model_unsupported_400_cools_only_that_model() {
+        let mk_lease = |node_key: &CompactString, node_type: NodeType| ActiveLease {
+            lease_id: CompactString::const_new("lease_1"),
+            request_id: CompactString::const_new("req_model_unsupported"),
+            attempt_no: 1,
+            controller_epoch: CompactString::const_new("ep1"),
+            origin_pool_id: CompactString::const_new("p1"),
+            resolved_pool_id: CompactString::const_new("p1"),
+            model: CompactString::const_new("gpt-6.2-sol"),
+            model_group: None,
+            model_family: ModelFamily::Openai,
+            quota_group: None,
+            provider: Provider::Openai,
+            node_key: node_key.clone(),
+            node_type,
+            node_id: CompactString::const_new("n1"),
+            session_key: ScopedSessionKey::new("p1", ModelFamily::Openai, "s1"),
+            parent_session_key: None,
+            machine_id: None,
+            daily_account_key: None,
+            is_ephemeral_probe: false,
+            is_probe_one: false,
+            stood_in: false,
+            preserve_machine_home: false,
+            keep_session_pin: false,
+            prior_node_key: None,
+            prior_generation: 0,
+            parent_node_key: None,
+            reset_generation: 0,
+            target_generation: 0,
+            committed: false,
+            strict_session_overflow: false,
+            gate_hold: None,
+            created_at_ms: 1_000,
+            expires_at_ms: 10_000,
+        };
+        let nodes = DashMap::new();
+        let codex_key = CompactString::const_new("codex_vm:n1");
+        let codex_node = Arc::new(NodeRuntimeState::default());
+        nodes.insert(codex_key.clone(), Arc::clone(&codex_node));
+        let wrapped_key = CompactString::const_new("codex_vm:n2");
+        let wrapped_node = Arc::new(NodeRuntimeState::default());
+        nodes.insert(wrapped_key.clone(), Arc::clone(&wrapped_node));
+        let claude_key = CompactString::const_new("claude_vm:n3");
+        let claude_node = Arc::new(NodeRuntimeState::default());
+        nodes.insert(claude_key.clone(), Arc::clone(&claude_node));
+        let generic_key = CompactString::const_new("codex_vm:n4");
+        let generic_node = Arc::new(NodeRuntimeState::default());
+        nodes.insert(generic_key.clone(), Arc::clone(&generic_node));
+        let poison_tracker = DashMap::new();
+        let provider_last_healthy = DashMap::new();
+        let sink_counter = AtomicU64::new(0);
+        let delta_ring = DirtyDeltaRing::new();
+        let events = EventRingBuffer::new("ep1");
+
+        // Wire shape 1: the upstream JSON error, already reduced to `error.message`.
+        let unsupported = FailureReport {
+            http_status: 400,
+            error_class: ErrorClass::Client4xx,
+            error_signature: Some(ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE.to_owned()),
+            error_message: Some(
+                "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account."
+                    .to_owned(),
+            ),
+            ..Default::default()
+        };
+        // Wire shape 2: the same condition wrapped by the slot kernel.
+        let wrapped = FailureReport {
+            http_status: 400,
+            error_class: ErrorClass::Client4xx,
+            error_signature: Some("upstream_400".to_owned()),
+            error_message: Some(
+                "upstream status 400: {\"detail\":\"The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account.\",\"error\":{\"type\":\"invalid_request_error\"}}"
+                    .to_owned(),
+            ),
+            ..Default::default()
+        };
+        let generic = FailureReport {
+            http_status: 400,
+            error_class: ErrorClass::Client4xx,
+            error_signature: Some("upstream_400".to_owned()),
+            error_message: Some("messages: field required".to_owned()),
+            ..Default::default()
+        };
+
+        assert!(!is_request_scoped_failure(NodeType::CodexVm, &unsupported));
+        assert!(!is_request_scoped_failure(NodeType::CodexVm, &wrapped));
+        assert!(is_request_scoped_failure(NodeType::CodexVm, &generic));
+        // The wording is Codex-specific: a Claude node stays request-scoped.
+        assert!(is_request_scoped_failure(NodeType::ClaudeVm, &unsupported));
+
+        for (node_key, node, failure) in [
+            (&codex_key, &codex_node, &unsupported),
+            (&wrapped_key, &wrapped_node, &wrapped),
+        ] {
+            assert_eq!(
+                apply_failure(
+                    &mk_lease(node_key, NodeType::CodexVm),
+                    failure,
+                    None,
+                    &nodes,
+                    &poison_tracker,
+                    &provider_last_healthy,
+                    &sink_counter,
+                    &delta_ring,
+                    &events,
+                    5_000,
+                ),
+                FailureVerdict::Recorded
+            );
+            let st = node.inner.lock();
+            let mc = st
+                .model_cooldowns
+                .get("gpt-6.2-sol")
+                .expect("signature 400 must cool the requested model on the node");
+            assert_eq!(mc.until_ms, 5_000 + MODEL_COOLDOWN_LADDER_MS[0]);
+            assert_eq!(mc.reason.as_str(), ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
+            assert_eq!(st.node_cooldown_until_ms, 0);
+            assert_eq!(st.consecutive_failures, 0);
+            assert_eq!(st.sink_seq, 0);
+        }
+
+        // A generic 400 and the Codex wording on a non-Codex node stay request-scoped.
+        for (node_key, node, node_type, failure) in [
+            (&generic_key, &generic_node, NodeType::CodexVm, &generic),
+            (&claude_key, &claude_node, NodeType::ClaudeVm, &unsupported),
+        ] {
+            assert_eq!(
+                apply_failure(
+                    &mk_lease(node_key, node_type),
+                    failure,
+                    None,
+                    &nodes,
+                    &poison_tracker,
+                    &provider_last_healthy,
+                    &sink_counter,
+                    &delta_ring,
+                    &events,
+                    6_000,
+                ),
+                FailureVerdict::Recorded
+            );
+            let st = node.inner.lock();
+            assert!(st.model_cooldowns.is_empty());
+            assert_eq!(st.node_cooldown_until_ms, 0);
+            assert_eq!(st.consecutive_failures, 0);
+            assert_eq!(st.sink_seq, 0);
+        }
+    }
+
+    #[test]
     fn forced_release_before_commit_recovery_never_leaks_committed_in_flight() {
         let rt = NodeRuntimeState::default();
         let delta_ring = DirtyDeltaRing::new();
@@ -1957,6 +2278,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
             stood_in: false,
@@ -2169,6 +2491,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
             stood_in: false,
@@ -2302,6 +2625,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
             stood_in: false,
@@ -2464,6 +2788,7 @@ mod tests {
             parent_session_key: None,
             machine_id: None,
             daily_account_key: None,
+            account_key: None,
             is_ephemeral_probe: false,
             is_probe_one: false,
             stood_in: false,
@@ -2637,6 +2962,7 @@ mod tests {
             false,
             false,
             None,
+            None,
             11_000,
         );
         assert_eq!(cls_during.restricted_band, 2);
@@ -2660,6 +2986,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             None,
             12_500,
         );
@@ -2701,6 +3028,7 @@ mod tests {
             false,
             false,
             false,
+            None,
             None,
             15_000,
         );

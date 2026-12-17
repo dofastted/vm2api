@@ -822,6 +822,7 @@ pub fn attach(plane: &crate::cp_wire::slots::SlotPlane, host: &Arc<HostPlane>) {
             pool_config: Some(crate::cp_wire::slots::pool_config_fn(plane.proxies.clone())),
         }),
         clock: Arc::new(vm2_slot::util::SystemClock),
+        self_mounts: tokio::sync::OnceCell::new(),
     }));
     let node = vm2_cluster::node_runtime::NodeSlotRuntime::new(
         plane.cluster.clone(),

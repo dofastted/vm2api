@@ -70,6 +70,8 @@
 | `persona_park` | `false` | 与 `overlay_preset=off` 对齐 |
 | `cache_ttl` | `1h` | 非透传请求缺失 TTL 与平台新增 marker 的缺省 TTL；`x-kin-cache-ttl` 参与首次会话选择。调用方显式 `1h`、`5m`、`1h → 5m` 保留；官方透传保留调用方缺失 TTL |
 
+**第三方零缓存信号（#4129）**：`cache_ttl` 只决定 TTL，不算调用方的缓存意图。第三方 Anthropic `/v1/messages`（非官方 Claude Code、非 `count_tokens`）若没有 `x-kin-cache-ttl` 请求头，`tools` / `system` / `messages` / 内容块 / 顶层都没有任何 `cache_control`，且目标 CRAG 槽位在能力里声明了 `request_cache_ttl_none`，网关向 CRAG 发送 `cache_ttl: "none"`（`preserve_cache_breakpoints: true`），自身也不再补滚动断点和固定 system 断点，最终上游 POST 不含任何缓存断点。未声明该能力的旧 CRAG 槽位、带任意调用方 marker 或 TTL 请求头的请求、官方 Claude Code 流量都保持原行为。`"none"` 不能通过请求头或 `compatibility.cache_ttl` 选择。
+
 **official / official_full 模板**统一采用 2.1.303 OAuth 抓包中的 harness + guidance；顶层 `system` 只装提示词与调用方 `caller_system`。Environment 放入 `messages[].role=system`，不打缓存点，不混入顶层提示词。身份和 billing 入口跟随 `cc_entrypoint`。所有档位均使用 2.1.303，不再提供单独的 `official_303` 选项；旧值读写时归一为 `official_full`，旧开关和模板迁移到完整版，已有明确的完整版配置优先。
 
 **official_full 环境扩展**额外提供抓包中的工具 / agent / MCP / skills 长说明（`{{env_instructions_303}}`），默认不加载，可开启、改写或整块移除。抓包样本仅为文字，不会创建对应工具能力，启用前须按实际客户端修改。个人目录、实时日期与剩余 token 不固化到该长说明。模型附加句也写入环境区域。时区和语言通过 `{{env_timezone}}` / `{{env_locale}}` 独立按需加载，默认关闭。

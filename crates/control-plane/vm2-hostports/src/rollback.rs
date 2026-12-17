@@ -11,9 +11,8 @@
 //! only after an authenticated kernel health check and an unchanged manifest digest — otherwise
 //! the slot is stopped with its restart policy suspended (the backup is kept for an operator).
 //!
-//! The shared-store CRAG sync of custom-OS slots (`syncSharedStoreCrag`) is not ported (H-6):
-//! a custom-erofs KVM slot whose host shared store exists is not restored (Node would refuse when
-//! that sync fails; here it is never attempted), other custom-OS slots restore their own tree.
+//! On local custom-OS (`crag-debian13`) slots, rollback also re-syncs the host read-only shared
+//! store (`vm2_crag::shared_store::sync_shared_store_crag`) from the restored backup package.
 //! Tests: `tests/rollback_golden.rs` (Node oracle, `tests/golden/rollback.json`).
 
 use crate::BoxFut;
@@ -267,10 +266,23 @@ pub async fn restore_crag_rollback(
         .is_some_and(|n| !matches!(n, Value::Null | Value::Bool(false)) && n != "");
     if env.is_custom_os_slot(Some(vm)) && !node {
         let store = env.shared_store_dir();
-        if !store.is_empty() && Path::new(&store).exists() && ops.is_custom_kvm(vm) {
-            // syncSharedStoreCrag is not ported (H-6): never boot a custom-erofs guest whose
-            // shared store still carries the failed CRAG.
-            return None;
+        let kernel = vm.get("kernel").and_then(Value::as_str).unwrap_or("");
+        let is_debian13 = vm2_slot::kind::is_crag_debian13_kernel(kernel);
+        if !store.is_empty() && (fs::symlink_metadata(&store).is_ok() || is_debian13) {
+            let sync = vm2_crag::shared_store::sync_shared_store_crag(
+                Path::new(&store),
+                &env.slot_arch(vm),
+                &pkg,
+                trust.digests(),
+                &vm2_crag::shared_store::StoreSyncOptions {
+                    create_if_missing: is_debian13,
+                    allow_previous_claude: true,
+                    ..Default::default()
+                },
+            );
+            if sync.is_err() && (ops.is_custom_kvm(vm) || is_debian13) {
+                return None;
+            }
         }
     }
     let checked = ops.check_license(vm);
@@ -370,5 +382,185 @@ fn js_number(v: &Value) -> f64 {
         Value::Bool(b) => f64::from(u8::from(*b)),
         Value::Null => 0.0,
         _ => f64::NAN,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vm2_crag::package::PackageEnv;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "vm2-rollback-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct StubRestoreOps {
+        record: Mutex<Value>,
+        observed_claude_on_start: Mutex<Option<String>>,
+        store_dir: PathBuf,
+    }
+
+    impl RestoreOps for StubRestoreOps {
+        fn read_record(&self, _id: &str) -> Option<Value> {
+            Some(self.record.lock().unwrap().clone())
+        }
+        fn patch_record<'a>(
+            &'a self,
+            _id: &'a str,
+            f: Box<dyn FnOnce(&mut JsObject) + Send + 'a>,
+        ) -> BoxFut<'a, Option<Value>> {
+            Box::pin(async move {
+                let mut g = self.record.lock().unwrap();
+                let mut o = match from_serde(&g) {
+                    JsValue::Object(o) => o,
+                    _ => JsObject::new(),
+                };
+                f(&mut o);
+                *g = to_serde(&JsValue::Object(o));
+                Some(g.clone())
+            })
+        }
+        fn stop<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Value> {
+            Box::pin(async { json!({ "ok": true }) })
+        }
+        fn suspend_restart<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Value> {
+            Box::pin(async { json!({ "ok": true }) })
+        }
+        fn check_license(&self, _vm: &Value) -> Value {
+            json!({ "ok": true })
+        }
+        fn start<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Value> {
+            Box::pin(async move {
+                let link = vm2_crag::shared_store::read_shared_store_claude_symlink(
+                    &self.store_dir.join("claude/current"),
+                );
+                *self.observed_claude_on_start.lock().unwrap() = link;
+                json!({
+                    "ok": true,
+                    "rust_ok": true,
+                    "rust": { "ok": true },
+                    "runtime": { "stopped": false }
+                })
+            })
+        }
+        fn restart_kernel<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Value> {
+            Box::pin(async { json!({ "ok": true }) })
+        }
+        fn health<'a>(&'a self, _vm: &'a Value) -> BoxFut<'a, Value> {
+            Box::pin(async {
+                json!({
+                    "ok": true,
+                    "healthy": true,
+                    "internalTokenAuthenticated": true,
+                    "execution_mode": "v2_process_pool",
+                    "cli_pid": 4242
+                })
+            })
+        }
+        fn has_credential(&self, _record: &Value) -> bool {
+            true
+        }
+        fn is_custom_kvm(&self, _vm: &Value) -> bool {
+            false
+        }
+        fn now_ms(&self) -> i64 {
+            1_700_000_000_000
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_crag_rollback_resyncs_shared_store_and_fails_closed_when_blocked_for_debian13_docker()
+     {
+        let root = temp_root("debian13-docker");
+        let pkg_dir = root.join("share/crag/kernels/v2/amd64");
+        crate::materialize::tests::seed_signed_crag_pkg(&pkg_dir);
+
+        let vm = json!({
+            "id": "vm-rb1",
+            "kernel": "crag-debian13",
+            "dataplane": "crag",
+            "crag_kernel_version": "v2",
+            "runtime": { "type": "docker", "arch": "amd64" },
+        });
+        let trust = FsPackageTrust::new(PackageEnv {
+            project_root: root.clone(),
+            host_arch: "amd64".into(),
+            docker_default_platform: String::new(),
+            crag_v2_root: String::new(),
+            os_runtime_mode: String::new(),
+            shared_store_dir: String::new(),
+        });
+
+        // Seed slot's original crag-v2 tree + kin-kernel wrapper and create a rollback backup.
+        let kin_dir = crate::materialize::wrap_cli_home_dir(&root, "vm-rb1");
+        let installed = kin_dir.join(CRAG_V2_DIR);
+        crate::materialize::copy_tree(&pkg_dir, &installed).unwrap();
+        let wrapper = kin_dir.join("kin-kernel");
+        fs::write(&wrapper, crate::node_boot::crag_v2_kernel_wrapper_script()).unwrap();
+        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+        let allow_license = |_: &Value| json!({ "ok": true });
+        let rb = prepare_crag_rollback(&root, &trust, &vm, &allow_license)
+            .expect("prepare_crag_rollback must succeed")
+            .expect("prepare_crag_rollback must return Some(Rollback)");
+
+        // Store starts absent/cleared (simulating failed upgrade or cleared store).
+        let store = root.join("store");
+        assert!(!store.exists());
+        let ops = StubRestoreOps {
+            record: Mutex::new(vm.clone()),
+            observed_claude_on_start: Mutex::new(None),
+            store_dir: store.clone(),
+        };
+        let restored = restore_crag_rollback(&trust, &ops, &vm, &rb, false, false).await;
+        assert!(
+            restored.is_some(),
+            "rollback must succeed and re-sync store"
+        );
+        assert_eq!(
+            ops.observed_claude_on_start.lock().unwrap().as_deref(),
+            Some("versions/2.1.321/claude"),
+            "shared store claude/current must be re-synced before rollback boots the container"
+        );
+        assert_eq!(
+            vm2_crag::shared_store::read_shared_store_crag_symlink(&store.join("crag/current"))
+                .as_deref(),
+            Some("versions/5.0.3")
+        );
+
+        // When <root>/store is blocked by a regular file on crag-debian13 Docker, rollback must fail closed.
+        fn make_writable_tree(p: &Path) {
+            if let Ok(st) = fs::symlink_metadata(p) {
+                if st.is_dir() {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+                    if let Ok(rd) = fs::read_dir(p) {
+                        for e in rd.flatten() {
+                            make_writable_tree(&e.path());
+                        }
+                    }
+                }
+            }
+        }
+        make_writable_tree(&store);
+        fs::remove_dir_all(&store).unwrap();
+        fs::write(&store, b"blocked").unwrap();
+        let failed = restore_crag_rollback(&trust, &ops, &vm, &rb, false, false).await;
+        assert!(
+            failed.is_none(),
+            "rollback must fail closed when crag-debian13 Docker shared store sync fails"
+        );
+
+        make_writable_tree(&root);
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -282,7 +282,11 @@ export function JevUsagePanel({
                       <td className='p-2'>{row.model || '未返回'}</td>
                       <td className='p-2'>
                         {row.http_status ?? '网络失败'} ·{' '}
-                        {row.outcome === 'success' ? '完成' : '未完成'}
+                        {row.outcome === 'max_tokens_exceeded'
+                          ? '上下文超限'
+                          : row.outcome === 'success'
+                            ? '完成'
+                            : '未完成'}
                         <br />
                         {row.duration_ms} ms
                       </td>

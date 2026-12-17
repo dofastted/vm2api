@@ -257,6 +257,38 @@ impl PoolStreamHub {
         self.shared.wake.notify_one();
     }
 
+    /// `quotaFeed` listener (`pool-seat-stream.mjs:281`): write one coalesced `event: quota`
+    /// frame (`{ <vm_id>: { utilization_5h, reset_5h, ... } }`) to every viewer, scoped to the
+    /// slots each tenant can see. Viewers that see none of the changed slots get nothing.
+    pub fn push_quota(&self, changes: &Map<String, Value>) {
+        let sh = &self.shared;
+        if changes.is_empty() || !sh.has_subs() {
+            return;
+        }
+        let now = (sh.clock)();
+        let mut frames: Vec<(u64, Bytes)> = Vec::new();
+        {
+            let g = sh.inner.lock();
+            let admin = sse_event("quota", &Value::Object(changes.clone()));
+            for (id, sub) in &g.subs {
+                match &sub.tenant {
+                    None => frames.push((*id, admin.clone())),
+                    Some(t) => {
+                        let scoped = scope_by_visible(changes, Some(&sh.visible_for(t, now)));
+                        if !scoped.is_empty() {
+                            frames.push((*id, sse_event("quota", &Value::Object(scoped))));
+                        }
+                    }
+                }
+            }
+        }
+        let targets: Vec<u64> = frames.iter().map(|(id, _)| *id).collect();
+        let mut by_id: BTreeMap<u64, Bytes> = frames.into_iter().collect();
+        sh.write_each_id(Some(&targets), |id, _| {
+            by_id.remove(&id).unwrap_or_default()
+        });
+    }
+
     pub fn subscriber_count(&self) -> usize {
         self.shared.count.load(Ordering::Acquire)
     }
@@ -305,11 +337,16 @@ impl Shared {
 
     /// Write to the given viewers (`None` = all); viewers whose queue is full or gone are dropped.
     fn write_each(&self, targets: Option<&[u64]>, mut render: impl FnMut(&Sub) -> Bytes) {
+        self.write_each_id(targets, |_, sub| render(sub));
+    }
+
+    /// [`Self::write_each`] whose renderer also receives the viewer id.
+    fn write_each_id(&self, targets: Option<&[u64]>, mut render: impl FnMut(u64, &Sub) -> Bytes) {
         let mut dead = Vec::new();
         {
             let g = self.inner.lock();
             let mut each = |id: u64, sub: &Sub| {
-                if sub.tx.try_send(render(sub)).is_err() {
+                if sub.tx.try_send(render(id, sub)).is_err() {
                     dead.push(id);
                 }
             };
@@ -555,4 +592,74 @@ fn advance(mut at: Instant, period: Duration, now: Instant) -> Instant {
         at += period;
     }
     at
+}
+
+#[cfg(test)]
+mod quota_frame_tests {
+    use super::*;
+
+    struct Owned;
+    impl VisibleSlots for Owned {
+        fn visible_vm_ids(&self, owner: Option<&str>) -> HashSet<String> {
+            match owner {
+                Some("u1") => HashSet::from(["vm-a".to_owned()]),
+                _ => HashSet::new(),
+            }
+        }
+    }
+
+    fn hub() -> PoolStreamHub {
+        PoolStreamHub::new(
+            Arc::new(NoPoolSource),
+            Arc::new(Owned),
+            Arc::new(|| 1_000),
+            PoolHubTiming {
+                throttle: Duration::from_secs(3600),
+                poll: Duration::ZERO,
+                ping: Duration::ZERO,
+            },
+        )
+    }
+
+    fn quota_frames(sub: &mut PoolSubscription) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Some(chunk) = sub.try_recv() {
+            let text = String::from_utf8_lossy(&chunk).into_owned();
+            if let Some(data) = text.strip_prefix("event: quota\ndata: ") {
+                out.push(serde_json::from_str(data.trim_end()).unwrap());
+            }
+        }
+        out
+    }
+
+    /// #4016: passive window updates reach the panel as `event: quota` frames; admins see every
+    /// slot, a tenant only its own, and a tenant without any changed slot gets no frame.
+    #[tokio::test]
+    async fn quota_frames_are_scoped_per_viewer() {
+        let hub = hub();
+        let mut admin = hub.subscribe(None);
+        let mut owner = hub.subscribe(Some(TenantView::for_user(Some("u1"))));
+        let mut stranger = hub.subscribe(Some(TenantView::for_user(Some("u2"))));
+        let changes = json!({
+            "vm-a": { "utilization_5h": 0, "utilization_7d": 0.42, "utilization_7d_oi": 0.13,
+                      "reset_5h": "2027-01-01T00:00:00.000Z", "reset_7d": null, "reset_7d_oi": null },
+            "vm-b": { "utilization_5h": 0.5 },
+        });
+        hub.push_quota(changes.as_object().unwrap());
+        assert_eq!(quota_frames(&mut admin), vec![changes.clone()]);
+        assert_eq!(
+            quota_frames(&mut owner),
+            vec![json!({ "vm-a": changes["vm-a"].clone() })]
+        );
+        assert!(quota_frames(&mut stranger).is_empty());
+    }
+
+    #[tokio::test]
+    async fn quota_frames_skip_empty_changes_and_idle_hub() {
+        let hub = hub();
+        hub.push_quota(json!({ "vm-a": {} }).as_object().unwrap());
+        let mut admin = hub.subscribe(None);
+        hub.push_quota(&Map::new());
+        assert!(quota_frames(&mut admin).is_empty());
+    }
 }

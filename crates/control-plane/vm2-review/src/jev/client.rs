@@ -34,8 +34,8 @@ use super::usage::{
 use super::verdict::{Verdict, hits_of, policy_scores, scores_value};
 use super::verdict_cache_key;
 use crate::document::{
-    ACTIVE_REVIEW_MAX_CHARS, ToolIndex, bounded_active_review, bounded_policy_document,
-    read_policy_document,
+    ACTIVE_REVIEW_MAX_CHARS, ToolIndex, bounded_policy_document, read_policy_document,
+    select_active_review,
 };
 use crate::js::is_true;
 use crate::prepare::{PrepareOptions, PreparedText, prepare_intercept_text};
@@ -269,6 +269,8 @@ impl MsClock for SystemClock {
 pub enum Shared {
     /// The judge decided (`Verdict::decided`); cacheable.
     Decided(Verdict),
+    /// Deterministic input failure. Never replay it as a safety decision or fail open.
+    ReviewIncomplete,
     /// No usable decision: each caller builds `unavailable(its config, detail)`.
     Unavailable { detail: JsString, aborted: bool },
 }
@@ -306,6 +308,7 @@ struct Plan {
     body: bytes::Bytes,
     timeout: Duration,
     provider: &'static str,
+    typesafe_long_context: bool,
     model: JsString,
     request_id: Option<Value>,
     ids: Vec<JsString>,
@@ -490,7 +493,9 @@ impl JevClient {
             _ => prepare_intercept_text(text, prep),
         };
         let max_state = config.max_state_chars.max(0) as usize;
-        let state_budget = if opts.bounded_review {
+        let state_budget = if config.typesafe_long_context {
+            max_state
+        } else if opts.bounded_review {
             ACTIVE_REVIEW_MAX_CHARS
         } else if opts.require_complete_document {
             max_state.max(ACTIVE_REVIEW_MAX_CHARS.min(prepared.len()))
@@ -517,7 +522,7 @@ impl JevClient {
         };
         let selection = opts
             .bounded_review
-            .then(|| bounded_active_review(&prepared, &required, Some(state_budget as f64)));
+            .then(|| select_active_review(&prepared, &required, state_budget));
         let document = match &selection {
             Some(s) => s.document.clone(),
             None => bounded_policy_document(&prepared, state_budget),
@@ -565,6 +570,9 @@ impl JevClient {
             let mut cfg_hash = Object::new();
             cfg_hash.set("provider", Value::str(config.provider));
             cfg_hash.set("model", Value::String(model.clone()));
+            if config.typesafe_long_context {
+                cfg_hash.set("typesafe_long_context", Value::Bool(true));
+            }
             cfg_hash.set("threshold", Value::Number(config.safety_threshold));
             cfg_hash.set("block_if_below", Value::Bool(config.block_if_below));
             cfg_hash.set("questions", questions.clone());
@@ -663,7 +671,10 @@ impl JevClient {
             .and_then(Value::as_array)
             .map_or(0, Vec::len);
         if selection.as_ref().is_some_and(|s| !s.required_complete)
-            || (opts.require_complete_document && document_incomplete)
+            || ((opts.require_complete_document || config.typesafe_long_context)
+                && document_incomplete)
+            || (config.typesafe_long_context
+                && selection.as_ref().is_some_and(|s| !s.coverage_complete))
             || (opts.require_tool_evidence && tool_evidence_len == 0)
         {
             return finish(
@@ -691,6 +702,9 @@ impl JevClient {
         // as stringifying the whole object) — without copying `prepared` into a value first.
         let mut rest = Object::new();
         rest.set("scope", Value::str(scope));
+        if config.typesafe_long_context {
+            rest.set("typesafe_long_context", Value::Bool(true));
+        }
         if opts.shadow_fragment {
             if let Some(h) = &opts.full_source_hash {
                 rest.set("full_source_hash", h.clone());
@@ -774,6 +788,7 @@ impl JevClient {
             body: bytes::Bytes::from(utf8(&json::stringify(&Value::Object(payload)))),
             timeout: Duration::from_millis(config.timeout_ms.max(0) as u64),
             provider: config.provider,
+            typesafe_long_context: config.typesafe_long_context,
             model: model.clone(),
             request_id: opts.request_id.clone(),
             ids: asked.iter().map(|(id, _)| id.clone()).collect(),
@@ -804,6 +819,13 @@ impl JevClient {
                 let empty = scores.is_empty();
                 finish(v, &scores, false, None, empty)
             }
+            Ok((Shared::ReviewIncomplete, _)) => finish(
+                Verdict::review_incomplete(opts.require_tool_evidence),
+                &[],
+                false,
+                Some("review_incomplete"),
+                true,
+            ),
             Ok((Shared::Unavailable { detail, aborted }, _)) => {
                 unavailable_verdict(&detail, aborted || opts.aborted())
             }
@@ -816,7 +838,7 @@ fn storage_of(shared: &Shared) -> Storage {
     match shared {
         Shared::Decided(v) if v.is_block() => Storage::Block,
         Shared::Decided(_) => Storage::Pass,
-        Shared::Unavailable { .. } => Storage::NoStore,
+        Shared::Unavailable { .. } | Shared::ReviewIncomplete => Storage::NoStore,
     }
 }
 
@@ -853,6 +875,10 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
     let mut http: JsString = Vec::new();
     let mut skip_url: Vec<JsString> = Vec::new();
     let n = plan.targets.len();
+    // Rotating a key or host must not restart the long-context timeout.
+    let deadline = plan
+        .typesafe_long_context
+        .then(|| Instant::now() + plan.timeout);
     for i in 0..plan.attempt_limit {
         if aborted() {
             return unavailable(Vec::new());
@@ -863,6 +889,10 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
         }
         let started_ms = state.clock.now_ms();
         let started = Instant::now();
+        let attempt_deadline = deadline.unwrap_or(started + plan.timeout);
+        if started >= attempt_deadline {
+            return unavailable(w("审核超时"));
+        }
         let url_text = lossy(&target.url);
         let usage = AttemptUsage {
             created_at: vm2_jscompat::time::iso_millis(started_ms as f64).unwrap_or_default(),
@@ -897,7 +927,8 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
             url: url_text,
             api_key: lossy(&target.api_key),
             body: plan.body.clone(),
-            deadline: started + plan.timeout,
+            typesafe_long_context: plan.typesafe_long_context,
+            deadline: attempt_deadline,
         };
         let sent = match &plan.signal {
             Some(sig) => {
@@ -927,14 +958,13 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
             Some(Ok(reply)) => {
                 let status = match &reply {
                     super::http::JudgeReply::Ok { status, .. }
-                    | super::http::JudgeReply::BodyFailed { status, .. } => *status,
-                    super::http::JudgeReply::Status(s) => *s,
+                    | super::http::JudgeReply::BodyFailed { status, .. }
+                    | super::http::JudgeReply::Status { status, .. } => *status,
                 };
                 usage.http_status = (status != 0).then_some(f64::from(status));
-                usage.outcome = if matches!(reply, super::http::JudgeReply::Status(_)) {
-                    "http_error"
-                } else {
-                    "invalid_response"
+                usage.outcome = match &reply {
+                    super::http::JudgeReply::Status { outcome, .. } => *outcome,
+                    _ => "invalid_response",
                 };
                 if aborted() {
                     result = Some(unavailable(Vec::new()));
@@ -949,7 +979,16 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                                 super::http::JudgeFailure::Network => ErrorClass::Network,
                             }));
                         }
-                        super::http::JudgeReply::Status(status) => {
+                        super::http::JudgeReply::Status {
+                            status: 400,
+                            outcome,
+                        } if outcome == super::http::MAX_TOKENS_EXCEEDED
+                            || plan.typesafe_long_context =>
+                        {
+                            // Record the attempt, but do not try another target with the same input.
+                            result = Some(Shared::ReviewIncomplete);
+                        }
+                        super::http::JudgeReply::Status { status, .. } => {
                             health = Some(Err(ErrorClass::Http(status)));
                             if matches!(status, 401 | 429 | 529) {
                                 if !target.api_key.is_empty() && !plan.observation_only {
@@ -958,14 +997,10 @@ async fn run(state: Arc<State>, plan: Plan) -> Shared {
                             } else {
                                 skip_url.push(target.url.clone());
                                 if http.is_empty() {
-                                    http = w(&format!(
-                                        "上游 {}",
-                                        if status == 0 {
-                                            "失败".to_string()
-                                        } else {
-                                            status.to_string()
-                                        }
-                                    ));
+                                    http = match status {
+                                        0 => w("上游 失败"),
+                                        _ => w(&format!("上游 {status}")),
+                                    };
                                 }
                             }
                         }

@@ -193,37 +193,50 @@ impl AccountQuotaBook {
         self.entries.lock().get(id).cloned()
     }
 
-    pub fn load(&self, acc: Map<String, Value>) {
+    /// Install `acc` as the hot row and return what is stored. Callers save full rows they read
+    /// earlier (probe metadata, tier, rebind, limits): any quota window the hot row observed after
+    /// that read (a passive header sample or an official probe landing in between) is carried
+    /// over instead of being reverted (#4016).
+    pub fn load(&self, mut acc: Map<String, Value>) -> Map<String, Value> {
         let Some(id) = acc
             .get("account_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
         else {
-            return;
+            return acc;
         };
         let used = window::parse_timestamp_ms(acc.get("last_used"))
             .or_else(|| window::parse_timestamp_ms(acc.get("last_used_at")));
         let mut map = self.entries.lock();
         if let Some(entry) = map.get(&id) {
             let mut g = entry.lock();
+            carry_newer_windows(&mut acc, &g.acc);
             g.acc = acc;
             if let Some(u) = used {
                 g.last_used_ms = Some(g.last_used_ms.map_or(u, |prev| prev.max(u)));
             }
+            g.acc.clone()
         } else {
             map.insert(
                 id,
                 Arc::new(Mutex::new(AccountEntry {
-                    acc,
+                    acc: acc.clone(),
                     last_used_ms: used,
                 })),
             );
+            acc
         }
     }
 
     pub fn account(&self, id: &str) -> Option<Map<String, Value>> {
         self.slot_lock(id).map(|e| e.lock().acc.clone())
+    }
+
+    /// Every loaded row (a snapshot copy).
+    pub fn accounts(&self) -> Vec<Map<String, Value>> {
+        let entries: Vec<_> = self.entries.lock().values().cloned().collect();
+        entries.iter().map(|e| e.lock().acc.clone()).collect()
     }
 
     pub fn last_used_ms(&self, id: &str) -> Option<f64> {
@@ -275,6 +288,27 @@ impl AccountQuotaBook {
             f.account(saved.clone());
         }
         Some((saved, outcome))
+    }
+
+    /// `ingestHeaders(accountId, headers)` for the Rust Anthropic dataplane (#4016): merge one
+    /// passive `anthropic-ratelimit-unified-*` snapshot into the hot row under its lock and queue
+    /// it on `QuotaFlusher`. Returns the saved row when any window changed; `None` when the
+    /// account is not loaded or every window was older than what is stored.
+    pub fn ingest_passive_headers(
+        &self,
+        ev: &gateway_upstream::AnthropicQuotaPersistEvent,
+        now: f64,
+    ) -> Option<Map<String, Value>> {
+        let entry = self.slot_lock(&ev.account_id)?;
+        let mut g = entry.lock();
+        if !apply_passive_headers(&mut g.acc, ev, now) {
+            return None;
+        }
+        let saved = g.acc.clone();
+        if let Some(f) = &self.flusher {
+            f.account(saved.clone());
+        }
+        Some(saved)
     }
 
     /// `recordLastProbe(accountId, probe)` on a loaded account: a test probe never overwrites a
@@ -436,6 +470,279 @@ pub(super) fn merge_passive_windows(
         });
         store_header(acc, key, reading, &window::iso(at));
     }
+}
+
+/// `statusFromUtil(u)` (account-quota.mjs:3674): the status of a window whose header carried a
+/// utilization but no status.
+fn status_from_util(raw: f64) -> &'static str {
+    let ratio = if raw > 1.5 { raw / 100.0 } else { raw };
+    if ratio >= 1.0 {
+        "rate_limited"
+    } else if ratio >= 0.85 {
+        "warning"
+    } else {
+        "active"
+    }
+}
+
+fn is_rejected_text(s: &str) -> bool {
+    s.eq_ignore_ascii_case("rejected") || s.eq_ignore_ascii_case("rate_limited")
+}
+
+fn is_rejected_status(v: Option<&Value>) -> bool {
+    v.and_then(Value::as_str).is_some_and(is_rejected_text)
+}
+
+/// When each source last observed `key`: `(headers, official)`. `7d_oi` has no slot of its own
+/// under `headers`; the official probe and Node also keep that window at `unified["7d_oi"]`,
+/// which the panel reads first, so its stamp counts as a header observation.
+fn window_observed_ms(u: &Value, key: &str) -> (Option<f64>, Option<f64>) {
+    let headers = [
+        window::parse_timestamp_ms(u["headers"][key].get("sampled_at")),
+        window::parse_timestamp_ms(u["quota_observed_at"]["headers"].get(key)),
+        (key == "7d_oi")
+            .then(|| window::parse_timestamp_ms(u[key].get("sampled_at")))
+            .flatten(),
+    ];
+    let official = [
+        window::parse_timestamp_ms(u["official"][key].get("sampled_at")),
+        window::parse_timestamp_ms(u["quota_observed_at"]["official"].get(key)),
+    ];
+    let newest = |v: &[Option<f64>]| v.iter().flatten().copied().reduce(f64::max);
+    (newest(&headers), newest(&official))
+}
+
+/// A passive sample stamped `at` may replace the stored `key` window: it is newer than the
+/// stored official reading, and not older than the stored passive one. Equal passive stamps are
+/// allowed because the scheduler's lossy `QuotaSample` of the same response (`merge_passive_windows`)
+/// carries the same millisecond; the precise header snapshot must win over it.
+fn passive_sample_is_newer(u: &Value, key: &str, at: f64) -> bool {
+    let (headers, official) = window_observed_ms(u, key);
+    headers.is_none_or(|t| at >= t) && official.is_none_or(|t| at > t)
+}
+
+/// `load`'s merge: copy every quota window `hot` observed strictly after `incoming` did.
+fn carry_newer_windows(incoming: &mut Map<String, Value>, hot: &Map<String, Value>) {
+    let Some(Value::Object(hot_u)) = hot.get("unified") else {
+        return;
+    };
+    let hot_v = Value::Object(hot_u.clone());
+    let stamp = |v: &Value| window::parse_timestamp_ms(v.get("sampled_at"));
+    let newer = |h: Option<f64>, i: Option<f64>| h.is_some_and(|h| i.is_none_or(|i| h > i));
+    let mut carried_headers = false;
+    for key in ["5h", "7d", "7d_oi"] {
+        let in_v = incoming.get("unified").cloned().unwrap_or(Value::Null);
+        let (hot_h, hot_o) = window_observed_ms(&hot_v, key);
+        let (in_h, in_o) = window_observed_ms(&in_v, key);
+        // An operator clear drops the sample stamp on purpose; it must win.
+        let cleared = in_v["headers"][key]["stale_reason"] == "operator_clear";
+        if !cleared && newer(hot_h, in_h) {
+            let u = window::unified_mut(incoming);
+            if let Some(w) = hot_u.get("headers").and_then(|h| h.get(key)) {
+                window::obj_mut(u, "headers").insert(key.into(), w.clone());
+            }
+            if let Some(t) = hot_v["quota_observed_at"]["headers"].get(key) {
+                let times = window::obj_mut(u, "quota_observed_at");
+                window::obj_mut(times, "headers").insert(key.into(), t.clone());
+            }
+            carried_headers = true;
+        }
+        if newer(hot_o, in_o) {
+            let u = window::unified_mut(incoming);
+            if let Some(w) = hot_u.get("official").and_then(|o| o.get(key)) {
+                window::obj_mut(u, "official").insert(key.into(), w.clone());
+            }
+            if let Some(t) = hot_v["quota_observed_at"]["official"].get(key) {
+                let times = window::obj_mut(u, "quota_observed_at");
+                window::obj_mut(times, "official").insert(key.into(), t.clone());
+            }
+            if key != "7d_oi" {
+                if let Some(w) = hot_u.get(key) {
+                    u.insert(key.into(), w.clone());
+                }
+            }
+        }
+        if key == "7d_oi"
+            && let Some(w) = hot_u.get(key)
+            && newer(stamp(w), stamp(&in_v[key]))
+        {
+            window::unified_mut(incoming).insert(key.into(), w.clone());
+        }
+    }
+    if carried_headers {
+        let headers = window::obj_mut(window::unified_mut(incoming), "headers");
+        let hot_h = &hot_v["headers"];
+        if newer(stamp(hot_h), stamp(&Value::Object(headers.clone()))) {
+            headers.insert("sampled_at".into(), hot_h["sampled_at"].clone());
+        }
+        let exhausted = |v: Option<&Value>| window::parse_timestamp_ms(v);
+        if newer(
+            exhausted(hot_h.get("exhausted_at")),
+            exhausted(headers.get("exhausted_at")),
+        ) {
+            headers.insert("exhausted_at".into(), hot_h["exhausted_at"].clone());
+        }
+        let rejected = ["5h", "7d"]
+            .iter()
+            .any(|k| is_rejected_status(headers.get(*k).and_then(|w| w.get("status"))));
+        if !rejected && headers.get("exhausted_at").is_some_and(|v| !v.is_null()) {
+            headers.insert("exhausted_at".into(), Value::Null);
+        }
+    }
+}
+
+/// The stored reset as ISO when it parses, else the header text verbatim.
+fn reset_value(raw: Option<&str>) -> Option<Value> {
+    let raw = raw?;
+    let ms = window::parse_reset_ms(Some(&json!(raw)));
+    Some(if ms.is_finite() {
+        json!(window::iso(ms))
+    } else {
+        json!(raw)
+    })
+}
+
+/// `ingestHeaders(accountId, headers)` (account-quota.mjs:1093) for one passive Rust dataplane
+/// snapshot (#4016) → whether the row changed.
+///
+/// Each window (5h / 7d / 7d_oi) is written independently and only when the snapshot is newer
+/// than every observation the row already holds for that window, from passive headers or the
+/// official `/usage` probe. A late or out-of-order delivery is therefore a no-op instead of
+/// overwriting a fresher reading; the probe keeps its own `newer_headers` guard
+/// (`apply_oauth_usage`) for the opposite order. A response whose request started before a
+/// confirmed reset boundary is denied by `checkResetWindowWrite`. Only the passive slots are
+/// written (`unified.headers.*`, `unified["7d_oi"]`): `unified.official`, the request counters
+/// and the scheduler gate stay untouched.
+pub(crate) fn apply_passive_headers(
+    acc: &mut Map<String, Value>,
+    ev: &gateway_upstream::AnthropicQuotaPersistEvent,
+    now: f64,
+) -> bool {
+    let at_ms = ev.sampled_at_ms as f64;
+    let at = window::iso(at_ms);
+    let started = Some(ev.request_started_at_ms as f64).filter(|s| *s > 0.0);
+    window::preserve_quota_observation_times(acc);
+    // Claim / overage carry no stamp of their own: they follow the newest passive sample only.
+    let newest_sample = window::parse_timestamp_ms(acc["unified"]["headers"].get("sampled_at"));
+    let latest = newest_sample.is_none_or(|t| at_ms >= t);
+    let mut wrote = Vec::new();
+    let mut any_allowed = false;
+    for key in ["5h", "7d", "7d_oi"] {
+        let check = quota_oauth::check_reset_window_write(acc, key, None, started, None, false);
+        any_allowed |= check.allowed;
+        let Some(inc) = ev.window(key) else { continue };
+        if !check.allowed
+            || !passive_sample_is_newer(&acc["unified"], key, at_ms)
+            || (key == "7d_oi" && inc.utilization.is_none() && inc.status.is_none())
+        {
+            continue;
+        }
+        let reconcile = check.pending_reset
+            && (inc.utilization.is_some() || inc.status.as_deref().is_some_and(is_rejected_text));
+        let u = &acc["unified"];
+        let stored = if key == "7d_oi" {
+            &u[key]
+        } else {
+            &u["headers"][key]
+        };
+        let cur = if reconcile
+            || window::parse_reset_ms(stored.get("reset")) <= now
+            || window::is_lifted_no_reset_reject(Some(stored))
+        {
+            &Value::Null
+        } else {
+            stored
+        };
+        let utilization = inc
+            .utilization
+            .map(json_num)
+            .or_else(|| window::nn(cur.get("utilization")).cloned())
+            .unwrap_or(Value::Null);
+        let reset = reset_value(inc.reset.as_deref())
+            .or_else(|| window::nn(cur.get("reset")).cloned())
+            .unwrap_or(Value::Null);
+        let status = inc
+            .status
+            .clone()
+            .map(Value::String)
+            .or_else(|| inc.utilization.map(|v| json!(status_from_util(v))))
+            .or_else(|| window::nn(cur.get("status")).cloned())
+            .unwrap_or(Value::Null);
+        let mut reading = json!({ "utilization": utilization, "reset": reset, "status": status });
+        if let Some(t) = stored.get("rate_limit_type").filter(|v| truthy_v(Some(v))) {
+            reading["rate_limit_type"] = t.clone();
+        }
+        if key == "7d_oi" {
+            reading["sampled_at"] = json!(at);
+            window::unified_mut(acc).insert(key.into(), reading.clone());
+        }
+        store_header(acc, key, reading, &at);
+        if reconcile {
+            let b = window::obj_mut(window::unified_mut(acc), "reset_boundaries")
+                .entry(key)
+                .or_insert_with(|| json!({}));
+            b["reconciled"] = json!(true);
+            b["reconciled_at"] = json!(at);
+        }
+        wrote.push(key);
+    }
+    let claim = ev.representative_claim.as_deref();
+    let mut changed = !wrote.is_empty();
+    if any_allowed && latest {
+        let u = window::unified_mut(acc);
+        for (field, value) in [
+            ("representative_claim", claim),
+            ("overage_status", ev.overage_status.as_deref()),
+        ] {
+            if let Some(v) = value
+                && u.get(field) != Some(&json!(v))
+            {
+                u.insert(field.into(), json!(v));
+                changed = true;
+            }
+        }
+        if let Some(c) = claim.filter(|c| {
+            let c = c.to_ascii_lowercase();
+            c.contains("seven_day_overage_included") || c.contains("7d_oi")
+        }) && wrote.contains(&"7d_oi")
+            && let Some(Value::Object(oi)) = u.get_mut("7d_oi")
+        {
+            oi.insert("claim".into(), json!(c));
+        }
+    }
+    if !changed {
+        return false;
+    }
+    let u = window::unified_mut(acc);
+    u.insert("updated_at".into(), json!(at));
+    let headers = window::obj_mut(u, "headers");
+    // `settleElapsedHeaderWindows`: a window this snapshot did not read again, whose reset has
+    // passed, is stored stale now instead of sitting beside fresher numbers.
+    for key in ["5h", "7d"] {
+        if wrote.contains(&key) || headers.get(key).is_some_and(|w| w["stale"] == true) {
+            continue;
+        }
+        if let Some(w) = window::wipe_elapsed_window(headers.get(key), now) {
+            headers.insert(key.into(), w);
+        }
+    }
+    // `exhausted_at` anchors the panel's no-reset reject hold: refresh it on every rejected
+    // reading and clear it once neither 5h nor 7d is rejected any more.
+    let rejected = ["5h", "7d"]
+        .iter()
+        .any(|k| is_rejected_status(headers.get(*k).and_then(|w| w.get("status"))));
+    let fresh_reject = ["5h", "7d"].iter().any(|k| {
+        wrote.contains(k) && is_rejected_status(headers.get(*k).and_then(|w| w.get("status")))
+    });
+    if fresh_reject {
+        headers.insert("exhausted_at".into(), json!(at));
+    } else if !rejected && headers.get("exhausted_at").is_some_and(|v| !v.is_null()) {
+        headers.insert("exhausted_at".into(), Value::Null);
+    }
+    let readings = ["5h", "7d"].map(|key| (key, acc["unified"]["headers"].get(key).cloned()));
+    let history = window::roll_window_history(acc.get("window_history"), &readings, now);
+    acc.insert("window_history".into(), history);
+    true
 }
 
 fn apply_oauth_usage(
@@ -1126,8 +1433,8 @@ impl Accounts {
     }
 
     pub fn save(&self, acc: Map<String, Value>) {
-        self.quota.load(acc.clone());
-        self.flusher.account(acc);
+        let stored = self.quota.load(acc);
+        self.flusher.account(stored);
     }
 
     fn default_max(&self) -> f64 {
@@ -1727,6 +2034,8 @@ pub struct P6Runtime {
     pub test_chat: OnceLock<crate::cp_wire::monitors::Shared>,
     /// Shared `LateMonitors` fallback for `MonitorRuntime` methods if invoked via `SlotOpsRuntime`.
     pub monitors: OnceLock<Arc<crate::cp_wire::monitors::LateMonitors>>,
+    /// #4016: coalesced `event: quota` feed, notified on every quota window write.
+    pub quota_feed: OnceLock<Arc<crate::cp_wire::quota_feed::QuotaFeed>>,
 }
 
 /// Inputs of [`P6Runtime::new`].
@@ -1745,6 +2054,13 @@ pub struct P6Inputs {
 }
 
 impl P6Runtime {
+    /// Announce a quota window write of `account` (bound to `vm_id`) to the panel feed.
+    pub fn notify_quota_window(&self, vm_id: &str, account: &str) {
+        if let Some(feed) = self.quota_feed.get() {
+            feed.update(vm_id, account);
+        }
+    }
+
     pub fn new(i: P6Inputs) -> Arc<Self> {
         let host = i.host.clone();
         let p6 = host.p6();
@@ -1853,6 +2169,7 @@ impl P6Runtime {
             models: OnceLock::new(),
             test_chat: OnceLock::new(),
             monitors: OnceLock::new(),
+            quota_feed: OnceLock::new(),
         })
     }
 
@@ -2086,6 +2403,7 @@ impl P6Runtime {
                 // never flow passive rate-limit headers back on this path). The account
                 // row carries the authoritative `vm_id` binding for the node key.
                 crate::cp_wire::usage::push_official_quota_admission(&self.engine, Some(acc));
+                self.notify_quota_window(vm_id, &account_id);
             }
         }
 
@@ -4647,3 +4965,7 @@ mod usage_window_tests {
         assert_eq!(row["unified"]["headers"]["5h"]["utilization"], 0);
     }
 }
+
+#[cfg(test)]
+#[path = "p6r_passive_tests.rs"]
+mod passive_header_tests;

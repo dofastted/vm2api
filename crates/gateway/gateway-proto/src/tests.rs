@@ -382,6 +382,70 @@ fn body_cache_ttl_and_resolve_cache_ttl_precedence() {
 }
 
 #[test]
+fn cache_ttl_none_serde_and_never_parsed_from_config() {
+    // dofastted/vm2api#4129 / dofastted/crag#119: `"none"` wire value.
+    assert_eq!(CacheTtl::None.as_str(), "none");
+    assert_eq!(serde_json::to_value(CacheTtl::None).unwrap(), json!("none"));
+    assert_eq!(
+        serde_json::from_value::<CacheTtl>(json!("none")).unwrap(),
+        CacheTtl::None
+    );
+    assert_eq!(
+        serde_json::to_value(CacheTtl::OneHour).unwrap(),
+        json!("1h")
+    );
+    assert_eq!(
+        serde_json::to_value(CacheTtl::FiveMin).unwrap(),
+        json!("5m")
+    );
+    // Headers / routing config can never select `none` (only a capability-gated gateway
+    // decision can), so older CRAG slots never see it from these paths.
+    assert_eq!(
+        CacheTtl::parse("none", CacheTtl::OneHour),
+        CacheTtl::OneHour
+    );
+    assert_eq!(
+        CacheTtl::parse("NONE", CacheTtl::FiveMin),
+        CacheTtl::FiveMin
+    );
+    assert_eq!(
+        resolve_cache_ttl(Some("none"), &json!({}), None),
+        CacheTtl::OneHour
+    );
+    // `none` never pins a conversation.
+    assert_eq!(CacheTtl::None.ttl_ms(), 0);
+    let mut pin = ConversationCacheTtlPin::default();
+    assert_eq!(pin.pin("conv-n", CacheTtl::None, 1_000), CacheTtl::None);
+    assert_eq!(
+        pin.pin("conv-n", CacheTtl::FiveMin, 1_001),
+        CacheTtl::FiveMin
+    );
+}
+
+#[test]
+fn body_has_cache_control_detects_any_caller_marker() {
+    assert!(!body_has_cache_control(&json!({
+        "system": "Answer in a single word.",
+        "messages": [{"role": "user", "content": "Reply with OK."}]
+    })));
+    assert!(!body_has_cache_control(&json!({
+        "system": [{"type": "text", "text": "s"}],
+        "tools": [{"name": "t"}],
+        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]
+    })));
+    let marked = [
+        json!({"cache_control": {"type": "ephemeral"}}),
+        json!({"tools": [{"name": "t", "cache_control": {"type": "ephemeral"}}]}),
+        json!({"system": [{"type": "text", "text": "s", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]}),
+        json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral", "ttl": "5m"}}]}]}),
+        json!({"messages": [{"role": "user", "content": "hi", "cache_control": {"type": "ephemeral"}}]}),
+    ];
+    for body in marked {
+        assert!(body_has_cache_control(&body), "{body}");
+    }
+}
+
+#[test]
 fn feistel_tool_id_bijection_and_conversation_ttl_pin() {
     let ids = [
         "toolu_01ABCDefgh1234567890AB",
@@ -3971,7 +4035,7 @@ fn cc_2_1_337_crag_6_0_17_golden_baseline_locks_mcp_ext_tool_wire_mapping() {
     let baseline: serde_json::Value =
         serde_json::from_str(raw_baseline).expect("valid baseline json");
     assert_eq!(baseline["claude_version"], "2.1.337");
-    assert_eq!(baseline["crag_version"], "6.0.32");
+    assert_eq!(baseline["crag_version"], "6.0.33");
     let tools = &baseline["outbound_messages"]["tools"];
     assert_eq!(tools["mcp_ext_bridge"], true);
     assert_eq!(tools["zero_tool_array"], true);
