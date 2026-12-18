@@ -10,7 +10,7 @@ const CLIENT_MODEL_SQL: &str =
 const KEY_SELF_MODELS: usize = 50;
 pub(super) const KEY_SELF_RECENT_MAX: usize = 100;
 
-struct RawKeyPeriodRow {
+pub(super) struct RawKeyPeriodRow {
     model: Option<String>,
     band: usize,
     requests: i64,
