@@ -132,6 +132,20 @@ has_cpuid_tuple = family.isdigit() and model.isdigit() and stepping.isdigit()
 raw_model_id = hardware.get("cpu_model_id") or hardware.get("cpu_brand") or ""
 escaped_model_id = sanitize_model_id(raw_model_id)
 
+# A Mac target (identity.json target_guest_os, or a macos_persona.json beside it) runs a
+# Linux guest kernel on this x86_64 host: keep the host CPU vendor so the guest boots, and
+# let the Apple hardware reach the guest only through SMBIOS and /var/lib/kin-persona.
+mac_target = str(identity.get("target_guest_os") or "").strip().lower() == "macos" or (
+    source.parent / "macos_persona.json"
+).is_file()
+if mac_target and accel != "tcg":
+    host_cpu = detect_host_vendor()
+    if host_cpu and raw_model_id and norm_vendor(raw_model_id) != host_cpu:
+        not_applied.append("macos_cpu_model")
+        raw_model_id = ""
+        escaped_model_id = ""
+        has_cpuid_tuple = False
+
 profile_vendor = norm_vendor(hardware.get("cpu_vendor") or hardware.get("cpuid_vendor"))
 if not profile_vendor and raw_model_id:
     profile_vendor = norm_vendor(raw_model_id)

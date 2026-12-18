@@ -1365,6 +1365,17 @@ pub fn vm_config(patch: Js<'_>) -> Result<(), String> {
     if p.contains_key("default_runtime") && !s_in(p.get("default_runtime"), &["docker", "kvm"]) {
         return inv("default_runtime", "必须是 docker 或 kvm");
     }
+    if p.contains_key("default_computer_os")
+        && vm2_core::routing::normalize::normalize_computer_os(
+            p.get("default_computer_os").and_then(Value::as_str),
+        )
+        .is_none()
+    {
+        return inv(
+            "default_computer_os",
+            "必须是 macos、linux、windows 或 auto",
+        );
+    }
     if p.contains_key("allow_tcg") && !is_bool(p.get("allow_tcg")) {
         return inv("allow_tcg", "必须是布尔值");
     }

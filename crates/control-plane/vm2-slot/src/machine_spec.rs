@@ -181,10 +181,44 @@ fn normalize_kernel_value(v: Option<&JsValue>) -> String {
     }
 }
 
+/// `routing.vm.default_computer_os` when absent or invalid.
+pub const DEFAULT_COMPUTER_OS: &str = "macos";
+
+/// `macos | darwin → macos`, `linux`, `windows | win32 → windows`, `auto`; `None` otherwise.
+pub fn normalize_computer_os(raw: Option<&str>) -> Option<&'static str> {
+    match js_trim(raw?).to_lowercase().as_str() {
+        "macos" | "darwin" => Some("macos"),
+        "linux" => Some("linux"),
+        "windows" | "win32" => Some("windows"),
+        "auto" => Some("auto"),
+        _ => None,
+    }
+}
+
+/// Concrete computer system (`auto` excluded) → `machine_profile.os_family`.
+pub fn computer_os_family(os: &str) -> &'static str {
+    match os {
+        "macos" => "darwin",
+        "windows" => "win32",
+        _ => "linux",
+    }
+}
+
+/// `machine_profile.os_family` → concrete computer system.
+pub fn computer_os_of_family(family: &str) -> &'static str {
+    match family {
+        "darwin" => "macos",
+        "win32" => "windows",
+        _ => "linux",
+    }
+}
+
 /// The fields of `normalizeVmConfig(routing.vm)` a create reads.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VmConfig {
     pub default_runtime: String,
+    /// `macos | linux | windows | auto` (`routing.vm.default_computer_os`, default `macos`).
+    pub default_computer_os: String,
     pub default_kernel: String,
     pub memory: String,
     pub vcpus: f64,
@@ -205,6 +239,11 @@ pub fn normalize_vm_config(raw: Option<&JsValue>) -> VmConfig {
             Some(r @ ("docker" | "kvm")) => r.to_string(),
             _ => "docker".into(),
         },
+        default_computer_os: normalize_computer_os(
+            src.get("default_computer_os").and_then(JsValue::as_str),
+        )
+        .unwrap_or(DEFAULT_COMPUTER_OS)
+        .into(),
         default_kernel: if VM_KERNELS.contains(&kernel.as_str()) {
             kernel
         } else {

@@ -20,7 +20,10 @@ use std::collections::BTreeSet;
 
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 use crate::kind::{VmKind, is_crag_debian13_kernel, normalize_vm_kind, stamp_vm_kind};
-use crate::machine_spec::{MachineRandom, normalize_vm_config, resolve_machine_spec};
+use crate::machine_spec::{
+    DEFAULT_COMPUTER_OS, MachineRandom, computer_os_of_family, normalize_computer_os,
+    normalize_vm_config, resolve_machine_spec,
+};
 use crate::naming::{is_local_egress_id, is_local_egress_proxy, normalize_os_kernel, os_spec};
 use crate::owner::{next_numeric_index, pad_vm};
 use crate::util::iso_from_ms;
@@ -128,6 +131,10 @@ pub trait CreateEnv: Send + Sync {
     }
     /// `slotRegistry.syncSlotMetadata({ rawId, provider, displayName })`.
     fn sync_slot_display_name(&self, _id: &str, _provider: &str, _display_name: &str) {}
+    /// `ensureVmSlotMachineProfile(vm, { timezoneHint })` for a new Claude slot that chose a
+    /// computer system: its profile is drawn at create time, so the first kernel.json already
+    /// carries it. Hosts without the identity half leave the record as it is.
+    fn ensure_profile(&self, _vm: &mut JsObject) {}
     /// Proxy row for a picked exit: `Some(true)` usable, `Some(false)` disabled /
     /// dead / blocked / full, `None` missing or not bindable by this owner.
     fn picked_proxy_state(&self, proxy_id: &str, owner: Option<&str>, role: &str) -> Option<bool>;
@@ -198,6 +205,26 @@ pub fn kernel_for_index(i: u64) -> &'static str {
         .collect();
     let n = (i as i64 - 1).rem_euclid(pool.len() as i64) as usize;
     pool[n]
+}
+
+const INVALID_COMPUTER_OS: &str = "computer_os 必须是 macos、linux、windows 或 auto";
+
+/// The concrete system of an `auto` slot: the 3-OS draw of its account-less
+/// machine profile (`fallbackSeed = id`), so the computer and the profile agree.
+pub fn auto_computer_os(id: &str) -> &'static str {
+    let profile = crate::machine_profile::derive_slot_machine_profile(
+        &crate::machine_profile::ProfileInput {
+            fallback_seed: id.to_string(),
+            three_os: true,
+            ..Default::default()
+        },
+    );
+    computer_os_of_family(
+        profile
+            .get("os_family")
+            .and_then(JsValue::as_str)
+            .unwrap_or("linux"),
+    )
 }
 
 /// `SLOT_LOCALES`.
@@ -370,6 +397,28 @@ impl BodyFactory<'_> {
                     .map_err(|e| bad(400, "invalid_machine", &e.0))?,
             )
         };
+        // `computer_os` (`macos` / `linux` / `windows` / `auto`): the system the slot's
+        // computer is built as. Claude slots only; Codex slots keep the Linux computer.
+        let computer_os_choice = match body.get("computer_os") {
+            None | Some(JsValue::Null) => None,
+            Some(JsValue::String(s)) if js_trim(s).is_empty() => None,
+            Some(JsValue::String(s)) => Some(
+                normalize_computer_os(Some(s))
+                    .ok_or_else(|| bad(400, "invalid_computer_os", INVALID_COMPUTER_OS))?,
+            ),
+            Some(_) => return Err(bad(400, "invalid_computer_os", INVALID_COMPUTER_OS)),
+        };
+        let computer_os: Option<(&'static str, &'static str)> = (!codex_create).then(|| {
+            let mode = computer_os_choice
+                .or_else(|| normalize_computer_os(Some(&vm_cfg.default_computer_os)))
+                .unwrap_or(DEFAULT_COMPUTER_OS);
+            let target = if mode == "auto" {
+                auto_computer_os(id)
+            } else {
+                mode
+            };
+            (mode, target)
+        });
         let requested_node_id = body
             .get("node_id")
             .filter(|v| v.truthy())
@@ -508,6 +557,10 @@ impl BodyFactory<'_> {
             probe.set("timezone", tz.as_str());
             probe.set("locale", locale.as_str());
             probe.set("runtime", JsObject::new().with("type", runtime.as_str()));
+            if let Some((_, target)) = computer_os {
+                probe.set("computer_os", target);
+                probe.set("target_computer_os", target);
+            }
             Some(self.env.computer_pack(&probe, live).map_err(|(c, m)| {
                 bad(
                     400,
@@ -657,6 +710,12 @@ impl BodyFactory<'_> {
         }
         if let Some(m) = machine {
             vm.set("machine", m);
+        }
+        if let Some((mode, target)) = computer_os {
+            vm.set("computer_os", mode);
+            vm.set("target_computer_os", target);
+            // The profile follows the computer system from the first boot on.
+            self.env.ensure_profile(&mut vm);
         }
         if role == "user" {
             let o = owner_of(
@@ -1374,11 +1433,13 @@ mod codex_lifecycle_tests {
 
     struct TestCreateEnv {
         providers: Mutex<Vec<String>>,
+        probes: Mutex<Vec<JsObject>>,
     }
     impl TestCreateEnv {
         fn new() -> Self {
             Self {
                 providers: Mutex::new(Vec::new()),
+                probes: Mutex::new(Vec::new()),
             }
         }
     }
@@ -1394,9 +1455,10 @@ mod codex_lifecycle_tests {
         }
         fn computer_pack(
             &self,
-            _probe: &JsObject,
+            probe: &JsObject,
             _live: &[JsObject],
         ) -> Result<JsObject, (String, String)> {
+            self.probes.lock().unwrap().push(probe.clone());
             let mut o = JsObject::new();
             o.set("hostname", "codex-box");
             o.set("guest_machine_id", "0123456789abcdef0123456789abcdef");
@@ -1741,6 +1803,87 @@ mod codex_lifecycle_tests {
             cluster: None,
         });
         (lc, runtime, sched)
+    }
+
+    /// `computer_os`: Claude slots record the chosen system and the concrete computer the
+    /// probe builds; `auto` resolves through the slot's 3-OS draw; bad values are a 400;
+    /// Codex slots ignore it.
+    #[tokio::test]
+    async fn claude_create_records_the_computer_system() {
+        let env = TestCreateEnv::new();
+        let build = |body: JsObject, routing: JsValue| {
+            let env = &env;
+            async move {
+                let f = BodyFactory {
+                    body,
+                    routing,
+                    caller: Caller {
+                        role: "admin".into(),
+                        ..Default::default()
+                    },
+                    env,
+                    now_ms: 1_700_000_000_000,
+                    defaults: CreateDefaults::default(),
+                };
+                f.build("vm-a-07", 7, &[]).await
+            }
+        };
+        let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
+        let no_routing = JsValue::Object(JsObject::new());
+
+        // Default (`routing.vm.default_computer_os` unset) is macOS.
+        let built = build(JsObject::new(), no_routing.clone()).await.unwrap();
+        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("macos"));
+        assert_eq!(
+            s(&built.record, "target_computer_os").as_deref(),
+            Some("macos")
+        );
+        let probe = env.probes.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(s(&probe, "target_computer_os").as_deref(), Some("macos"));
+
+        // The routing default applies when the body names none; the body wins over it.
+        let routing = JsValue::Object(
+            JsObject::new().with("vm", JsObject::new().with("default_computer_os", "win32")),
+        );
+        let built = build(JsObject::new(), routing.clone()).await.unwrap();
+        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("windows"));
+        let body = JsObject::new().with("computer_os", "Linux");
+        let built = build(body, routing).await.unwrap();
+        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("linux"));
+        assert_eq!(
+            s(&built.record, "target_computer_os").as_deref(),
+            Some("linux")
+        );
+
+        // `auto` keeps the choice and pins the 3-OS draw of this slot id.
+        let body = JsObject::new().with("computer_os", "auto");
+        let built = build(body, no_routing.clone()).await.unwrap();
+        assert_eq!(s(&built.record, "computer_os").as_deref(), Some("auto"));
+        let target = s(&built.record, "target_computer_os").unwrap();
+        assert_eq!(target, auto_computer_os("vm-a-07"));
+        assert!(["macos", "linux", "windows"].contains(&target.as_str()));
+        let probe = env.probes.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(s(&probe, "target_computer_os"), Some(target));
+
+        for bad in [JsValue::from("solaris"), JsValue::Number(1.0)] {
+            let body = JsObject::new().with("computer_os", bad);
+            let err = build(body, no_routing.clone()).await.unwrap_err();
+            assert_eq!(
+                (err.status, err.code.as_str()),
+                (400, "invalid_computer_os")
+            );
+        }
+
+        // Codex slots keep their Linux computer and never record a system choice.
+        let body = JsObject::new()
+            .with("platform", "openai")
+            .with("runtime_type", "docker")
+            .with("computer_os", "macos");
+        let built = build(body, no_routing).await.unwrap();
+        assert!(built.record.get("computer_os").is_none());
+        assert!(built.record.get("target_computer_os").is_none());
+        let probe = env.probes.lock().unwrap().last().cloned().unwrap();
+        assert!(probe.get("target_computer_os").is_none());
     }
 
     #[tokio::test]

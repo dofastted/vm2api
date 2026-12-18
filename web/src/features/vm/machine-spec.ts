@@ -1,5 +1,6 @@
 import type { NodePreflight, PreflightCheck } from '@/types/panel-cluster'
 import type {
+  ComputerOsOption,
   VmDefaultDataplane,
   VmDefaultPlatform,
   VmRoutingConfig,
@@ -76,10 +77,13 @@ export const MAC_OUI_RE = /^[0-9a-fA-F]{2}(:[0-9a-fA-F]{2}){2}$/
 
 export const TCG_WARNING = '当前为 TCG 软件模拟，速度很慢，仅供测试。'
 
+export const DEFAULT_COMPUTER_OS: ComputerOsOption = 'macos'
+
 export const VM_CONFIG_DEFAULTS: VmRoutingConfig = {
   default_platform: 'anthropic',
   default_dataplane: 'wrap',
   default_runtime: 'docker',
+  default_computer_os: DEFAULT_COMPUTER_OS,
   default_kernel: KERNELS[0].id,
   default_region: VM_REGION_AUTO,
   default_locale: VM_LOCALES[0][0],
@@ -99,6 +103,25 @@ export const VM_CONFIG_DEFAULTS: VmRoutingConfig = {
 
 export function isRuntimeType(value: unknown): value is RuntimeType {
   return value === 'host' || value === 'docker' || value === 'kvm'
+}
+
+/** `macos` / `linux` / `windows` / `auto`，别名 `darwin`、`win32`；非法为 null。对齐后端 `normalize_computer_os`。 */
+export function normalizeComputerOs(value: unknown): ComputerOsOption | null {
+  if (typeof value !== 'string') return null
+  switch (value.trim().toLowerCase()) {
+    case 'macos':
+    case 'darwin':
+      return 'macos'
+    case 'linux':
+      return 'linux'
+    case 'windows':
+    case 'win32':
+      return 'windows'
+    case 'auto':
+      return 'auto'
+    default:
+      return null
+  }
 }
 
 export function isDefaultPlatform(value: unknown): value is VmDefaultPlatform {
@@ -202,6 +225,8 @@ export function normalizeVmConfig(raw: unknown): VmRoutingConfig {
     default_runtime: isRuntimeType(src.default_runtime)
       ? src.default_runtime
       : VM_CONFIG_DEFAULTS.default_runtime,
+    default_computer_os:
+      normalizeComputerOs(src.default_computer_os) ?? DEFAULT_COMPUTER_OS,
     default_kernel,
     default_region,
     default_locale,
@@ -239,6 +264,7 @@ export type VmConfigField =
   | 'default_platform'
   | 'default_dataplane'
   | 'default_runtime'
+  | 'default_computer_os'
   | 'default_kernel'
   | 'default_region'
   | 'default_locale'
@@ -286,6 +312,12 @@ export function vmConfigFieldErrors(raw: unknown): VmConfigFieldErrors {
   }
   if (src.default_runtime != null && !isRuntimeType(src.default_runtime)) {
     errors.default_runtime = '默认形态须为容器或虚拟机'
+  }
+  if (
+    src.default_computer_os != null &&
+    normalizeComputerOs(src.default_computer_os) == null
+  ) {
+    errors.default_computer_os = '必须是 macos、linux、windows 或 auto'
   }
   if (src.memory != null && !isMemoryOption(src.memory)) {
     errors.memory = `内存须为 ${VM_MEMORY_OPTIONS.join(' / ')}`
