@@ -47,7 +47,6 @@ function renderHealthPane({
           failover,
           healthProbe,
           compatibility,
-          onFailoverChange() {},
           onHealthProbeChange() {},
           onCompatibilityChange() {},
         })
@@ -310,7 +309,6 @@ describe('Three-platform multi-model health probe settings', () => {
             failover: {},
             healthProbe: { enabled: true },
             compatibility: {},
-            onFailoverChange() {},
             onHealthProbeChange() {},
             onCompatibilityChange() {},
           })

@@ -28,7 +28,6 @@ type HealthPaneProps = {
   failover: Obj
   healthProbe: Obj | undefined
   compatibility: Obj
-  onFailoverChange?: (next: Obj) => void
   onHealthProbeChange: (next: Obj) => void
   onCompatibilityChange: (next: Obj) => void
 }

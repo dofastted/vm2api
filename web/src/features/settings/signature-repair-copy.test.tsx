@@ -17,7 +17,6 @@ describe('signature repair wording', () => {
           failover={{}}
           healthProbe={{}}
           compatibility={{ min_max_tokens: {} }}
-          onFailoverChange={() => {}}
           onHealthProbeChange={() => {}}
           onCompatibilityChange={() => {}}
         />

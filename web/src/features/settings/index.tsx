@@ -518,9 +518,6 @@ export function SettingsPage() {
                     (draft.compatibility as
                       Record<string, unknown> | undefined) || {}
                   }
-                  onFailoverChange={(next) =>
-                    setDraft({ ...draft, failover: next })
-                  }
                   onHealthProbeChange={(next) =>
                     setDraft({ ...draft, health_probe: next })
                   }
