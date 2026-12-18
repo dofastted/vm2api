@@ -411,6 +411,29 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
     })
 }
 
+/// When the 5h / 7d windows of a persisted reading (`codex.extra`, a runtime row's `extra`, a
+/// snapshot or a built view) were sampled. `None` when it has no window reading or no sample
+/// time: such a reading (a 429 that only left `codex_limited_until`, a credits-only patch) cannot
+/// say which of two readings is newer. The row-level `usage_updated_at` is not the window time:
+/// the data plane advances it on every event, including those without window data.
+pub fn codex_window_reading_sampled_ms(reading: &Value, now: f64) -> Option<i64> {
+    let view = build_codex_usage_view(Some(reading), now);
+    let limits = prop(Some(&view), "limits");
+    let has_window = ["used_5h_percent", "used_7d_percent"]
+        .iter()
+        .any(|k| prop(limits, k).and_then(Value::as_f64).is_some());
+    if !has_window {
+        return None;
+    }
+    let at = path(Some(&view), &["snapshot", "updated_at"])?;
+    let ms = match at {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => date_parse(s),
+        _ => None,
+    }?;
+    (ms.is_finite() && ms > 0.0).then_some(ms as i64)
+}
+
 /// `codexUnifiedForUsageProbe(viewOrExtra)` (codex-usage.mjs:238): the account-shaped `unified` the
 /// usage-probe monitor's due check reads for a Codex slot (its quota lives on the slot file, not
 /// in the accounts repo): the 5h / 7d reset boundaries plus the sample clock as `last_probe.at`.
@@ -1156,8 +1179,13 @@ pub fn build_codex_node(
     node.insert("protocol".into(), json!("openai"));
     node.insert("owner_id".into(), json!(owner));
     node.insert("plan_tier".into(), codex_plan_tier(vm));
-    if let Some(key) = codex_chatgpt_account_session_key(vm) {
-        node.insert("account_session_key".into(), json!(key));
+    // Always keyed, like the readers (`resolve_codex_account_session_key`): the DataPlane quota
+    // ordering and the passive sample cache are per account, and a keyless node has neither. The
+    // per-slot `codex_vm:<id>` fallback never aggregates (`AccountConcurrency::shared_key`) and is
+    // what the daily ledger falls back to anyway.
+    let account_session_key = resolve_codex_account_session_key(vm);
+    if !account_session_key.is_empty() {
+        node.insert("account_session_key".into(), json!(account_session_key));
     }
     node.insert(
         "weight_tier_mode".into(),

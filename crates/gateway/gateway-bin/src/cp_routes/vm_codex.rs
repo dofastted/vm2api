@@ -1083,6 +1083,99 @@ fn normalize_codex_credits(raw: Option<&Value>, now_ms: i64) -> Option<Value> {
     }))
 }
 
+/// What one `openai-quota/refresh` reading writes into the slot's vm.json `codex` block.
+struct QuotaRecordPatch<'a> {
+    extra: &'a Map<String, Value>,
+    usage: &'a Value,
+    reset_credits: &'a Value,
+    credits: Option<&'a Value>,
+    plan_type: Option<&'a str>,
+    email: Option<&'a str>,
+    sampled_at_ms: i64,
+}
+
+/// Write a probe reading into vm.json unless the record already holds a newer window reading
+/// (`codex.extra`, judged like the restart seed by
+/// [`vm2_schedcfg::codex::codex_window_reading_sampled_ms`]): two probes can answer in reverse
+/// order, and the older answer must not replace the newer one on disk. The PG row is guarded by
+/// its `updated_at` (the same sample time) and the scheduler push by the node's own sample clock.
+/// Returns the record as it is on disk afterwards and whether this reading was written.
+fn patch_vm_quota_record(
+    vm_store: &vm2_slot::vm_file::VmStore,
+    vm_id: &str,
+    p: &QuotaRecordPatch<'_>,
+) -> Option<(Value, bool)> {
+    let now_iso = vm2_store::jscompat_local::iso_from_ms(p.sampled_at_ms);
+    let mut written = false;
+    let patched = vm_store
+        .patch(vm_id, |rec| {
+            let mut codex = match rec.get("codex") {
+                Some(JsValue::Object(o)) => o.clone(),
+                _ => JsObject::new(),
+            };
+            let on_disk = codex.get("extra").map(to_serde).and_then(|e| {
+                vm2_schedcfg::codex::codex_window_reading_sampled_ms(&e, p.sampled_at_ms as f64)
+            });
+            if on_disk.is_some_and(|at| at > p.sampled_at_ms) {
+                return Patch::Skip;
+            }
+            let mut merged_extra = match codex.get("extra") {
+                Some(JsValue::Object(o)) => o.clone(),
+                _ => JsObject::new(),
+            };
+            for (k, v) in p.extra {
+                merged_extra.set(k.as_str(), from_serde(v));
+            }
+            codex.set("extra", JsValue::Object(merged_extra));
+            codex.set("usage", from_serde(p.usage));
+            if let Some(c) = p.credits {
+                codex.set("credits", from_serde(c));
+            }
+            if let Some(v) = p.plan_type.map(str::trim).filter(|s| !s.is_empty()) {
+                codex.set("plan_type", JsValue::String(v.to_owned()));
+            }
+            if let Some(v) = p.email.map(str::trim).filter(|s| !s.is_empty()) {
+                codex.set("email", JsValue::String(v.to_owned()));
+            }
+            codex.set("reset_credits", from_serde(p.reset_credits));
+            codex.remove("refresh_error");
+            codex.remove("refresh_error_at");
+            rec.remove("refresh_error");
+            rec.remove("refresh_error_at");
+            rec.set("codex", JsValue::Object(codex));
+            rec.set("updated_at", JsValue::String(now_iso.clone()));
+            written = true;
+            Patch::Mutated
+        })
+        .ok()
+        .flatten()?;
+    Some((to_serde(&JsValue::Object(patched)), written))
+}
+
+/// [`patch_vm_quota_record`] with only the window reading, for the ordering tests.
+#[cfg(test)]
+pub(crate) fn patch_vm_quota_record_for_test(
+    vm_store: &vm2_slot::vm_file::VmStore,
+    extra: &Map<String, Value>,
+    usage: &Value,
+    sampled_at_ms: i64,
+) -> Option<bool> {
+    patch_vm_quota_record(
+        vm_store,
+        "vm-test",
+        &QuotaRecordPatch {
+            extra,
+            usage,
+            reset_credits: &Value::Null,
+            credits: None,
+            plan_type: None,
+            email: None,
+            sampled_at_ms,
+        },
+    )
+    .map(|(_, written)| written)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn persist_quota_snapshot_and_runtime(
     cp: &CpRoutesState,
@@ -1099,39 +1192,27 @@ async fn persist_quota_snapshot_and_runtime(
     let extra_val = Value::Object(extra.clone());
     let mut updated_vm_opt: Option<Value> = None;
 
-    if let Ok(Some(patched)) = cp.vm_store.patch(vm_id, |rec| {
-        let mut codex = match rec.get("codex") {
-            Some(JsValue::Object(o)) => o.clone(),
-            _ => JsObject::new(),
-        };
-        let mut merged_extra = match codex.get("extra") {
-            Some(JsValue::Object(o)) => o.clone(),
-            _ => JsObject::new(),
-        };
-        for (k, v) in extra {
-            merged_extra.set(k.as_str(), from_serde(v));
+    if let Some((patched, written)) = patch_vm_quota_record(
+        &cp.vm_store,
+        vm_id,
+        &QuotaRecordPatch {
+            extra,
+            usage,
+            reset_credits,
+            credits,
+            plan_type,
+            email,
+            sampled_at_ms: now_ms,
+        },
+    ) {
+        if !written {
+            tracing::info!(
+                vm_id,
+                sampled_at_ms = now_ms,
+                "codex quota reading older than the one on disk; vm.json kept"
+            );
         }
-        codex.set("extra", JsValue::Object(merged_extra));
-        codex.set("usage", from_serde(usage));
-        if let Some(c) = credits {
-            codex.set("credits", from_serde(c));
-        }
-        if let Some(p) = plan_type.map(str::trim).filter(|s| !s.is_empty()) {
-            codex.set("plan_type", JsValue::String(p.to_owned()));
-        }
-        if let Some(e) = email.map(str::trim).filter(|s| !s.is_empty()) {
-            codex.set("email", JsValue::String(e.to_owned()));
-        }
-        codex.set("reset_credits", from_serde(reset_credits));
-        codex.remove("refresh_error");
-        codex.remove("refresh_error_at");
-        rec.remove("refresh_error");
-        rec.remove("refresh_error_at");
-        rec.set("codex", JsValue::Object(codex));
-        rec.set("updated_at", JsValue::String(now_iso.clone()));
-        Patch::Mutated
-    }) {
-        updated_vm_opt = Some(to_serde(&JsValue::Object(patched)));
+        updated_vm_opt = Some(patched);
     }
 
     let vm_ref = updated_vm_opt.as_ref();

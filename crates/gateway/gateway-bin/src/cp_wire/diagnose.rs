@@ -120,19 +120,29 @@ static RE_URL_AUTH: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)([a-z][A-Za-z0-9_+.\-]*://)[^/@\s]+@").expect("re"));
 static RE_BEARER: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)(bearer\s+)[A-Za-z0-9_.~+/=\-]+").expect("re"));
+// A Cookie header is a `;`-separated list of `name=value` pairs: mask everything up to the end
+// of the line or the closing quote, not just the first pair.
+static RE_COOKIE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?i)(\\?["']?(?:set-)?cookie\\?["']?\s*[:=]\s*\\?["']?)[^"'\r\n\\]+"#)
+        .expect("re")
+});
+// `\\?` before each quote: kernel and upstream errors often embed a body as an escaped JSON
+// string (`\"refresh_token\":\"…\"`); the value stops at the escaping backslash.
 static RE_SECRET: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(
-        r#"(?i)(["']?(?:[a-z_]*token|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)["']?\s*[:=]\s*["']?)[^"'\s,;&}]+"#,
+        r#"(?i)(\\?["']?(?:[a-z_]*token|api[_-]?key|secret|password|passwd|authorization|cookie|session[_-]?key)\\?["']?\s*[:=]\s*\\?["']?)[^"'\s,;&}\\]+"#,
     )
     .expect("re")
 });
 static RE_SK: LazyLock<regex::Regex> =
     LazyLock::new(|| regex::Regex::new(r"(?i)(?-u:\b)sk-[A-Za-z0-9_\-]{6,}").expect("re"));
 
-/// `redactSecrets(text)` (slot-recovery.mjs:51).
+/// `redactSecrets(text)` (slot-recovery.mjs:51), masking more than Node: values inside escaped
+/// JSON and every pair of a Cookie header.
 pub fn redact_secrets(text: &str) -> String {
     let t = RE_URL_AUTH.replace_all(text, "${1}***@");
     let t = RE_BEARER.replace_all(&t, "${1}***");
+    let t = RE_COOKIE.replace_all(&t, "${1}***");
     let t = RE_SECRET.replace_all(&t, "${1}***");
     RE_SK.replace_all(&t, "sk-***").into_owned()
 }
