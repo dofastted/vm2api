@@ -3607,5 +3607,20 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     )
     expect(renderBadge(unknownCodex, true)).toContain('未探测')
     expect(renderBadge(claudeVm)).toBe('')
+
+    // Verify collapsed heatmap matrix cards also surface degraded/normal for Codex slots only
+    const heatHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmHeatmapMatrix
+            vms={[degradedCodex, normalCodex, unprobedCodex, claudeVm]}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(heatHtml).toContain('data-vm-heat-card="vm-cx-deg"')
+    expect(heatHtml).toContain('data-openai-degradation="degraded"')
+    expect(heatHtml).toContain('data-openai-degradation="normal"')
+    expect(heatHtml.match(/data-openai-degradation=/g)?.length).toBe(2)
   })
 })

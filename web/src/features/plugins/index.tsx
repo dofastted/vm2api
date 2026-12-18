@@ -151,6 +151,7 @@ function OpenAiDegradedPanel({ plugin }: { plugin: PluginDetail }) {
   const invalidateAll = () => {
     void qc.invalidateQueries({ queryKey: ['panel', 'plugins'] })
     void qc.invalidateQueries({ queryKey: ['panel', 'vms'] })
+    void qc.invalidateQueries({ queryKey: ['panel', 'vm'] })
   }
 
   const toggleMutation = useMutation({

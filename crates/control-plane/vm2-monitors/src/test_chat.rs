@@ -2415,4 +2415,103 @@ mod tests {
         assert_eq!(unauth["ok"], false);
         assert_eq!(unauth["error"]["code"], "oauth_unauthorized");
     }
+
+    #[tokio::test]
+    async fn codex_test_chat_audio_probe_skips_policy_appends_content_and_overrides_session_headers()
+     {
+        let vm = codex_vm(true);
+        let policy = ModelPolicy::new(json!({ "models": {} }));
+        let gpt = gpt_policy_doc(); // does not include gpt-6.3-astra
+        let routing = json!({});
+        let now = || 1_700_000_000_000_i64;
+        let transport = FakeTransport {
+            seen: Mutex::new(Vec::new()),
+            reply: Ok(ChatReply {
+                status: 200,
+                headers: Map::new(),
+                content_type: "text/event-stream".into(),
+                body: concat!(
+                    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n",
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_audio\",\"model\":\"gpt-6.3-astra\",\"status\":\"completed\"}}\n\n"
+                )
+                .as_bytes()
+                .to_vec(),
+            }),
+        };
+
+        let sid = "audio-probe-vm-cx1-test-uuid";
+        let audio_blocks = vec![crate::openai_degraded::audio_probe_content_block()];
+        let headers = [("x-session-id", sid), ("session-id", sid)];
+        let timeout_val = json!(45_000);
+
+        let out = run_vm_test_chat(
+            ChatInputs {
+                vm: Some(&vm),
+                vm_id: "vm-cx1",
+                routing: &routing,
+                policy: &policy,
+                gpt_policy: Some(&gpt),
+                api_key: "sk-master",
+                model: "gpt-6.3-astra",
+                prompt: "Reply OK",
+                max_tokens: None,
+                reasoning_effort: Some("low"),
+                timeout_ms: Some(&timeout_val),
+                extra_headers: &headers,
+                now: &now,
+                default_model: None,
+                codex_has_credential: Some(true),
+                codex_catalog_version: None,
+                require_codex_terminal: true,
+                extra_input_content: Some(&audio_blocks),
+                skip_model_policy_check: true,
+            },
+            &transport,
+        )
+        .await;
+
+        assert_eq!(out["ok"], true);
+        assert_eq!(out["status"], 200);
+        assert_eq!(out["model"], "gpt-6.3-astra");
+        assert_eq!(out["text"], "OK");
+
+        let sent = transport.seen.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        let req = &sent[0];
+        assert_eq!(req.path, "/v1/responses");
+        assert_eq!(req.body["model"], "gpt-6.3-astra");
+        assert_eq!(req.body["stream"], true);
+        assert_eq!(req.body["reasoning"]["effort"], "low");
+
+        let content = req.body["input"][0]["content"]
+            .as_array()
+            .expect("user message content array");
+        assert_eq!(content.len(), 2);
+        assert_eq!(
+            content[0],
+            json!({ "type": "input_text", "text": "Reply OK" })
+        );
+        assert_eq!(content[1]["type"], "input_audio");
+        assert!(
+            content[1]["audio_url"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("data:audio/wav;base64,")
+        );
+
+        let x_sids: Vec<&str> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("x-session-id"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let sids: Vec<&str> = req
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("session-id"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(x_sids, vec![sid]);
+        assert_eq!(sids, vec![sid]);
+    }
 }
