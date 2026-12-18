@@ -1212,6 +1212,14 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             truncated = true;
         }
         if !truncated && decoder.finish(&mut tail_evs).is_err() {
+            // The Codex decoder rejects EOF after activity without a terminal event.
+            if is_codex_responses_stream(
+                target_channel,
+                &ctx_clone.endpoint_kind,
+                &ctx_clone.headers,
+            ) {
+                transport_error = Some(crate::error::UpstreamTransportKind::StreamReset);
+            }
             truncated = true;
         }
         if let Some(st) = decoder
@@ -1364,17 +1372,14 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
 
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
-        let _ = lease_guard.release_failure(
-            ReleaseOutcome::Error,
-            FailureReport {
-                http_status: 502,
-                error_class: ErrorClass::Server5xx,
-                quota_headers: quota_hdrs,
-                exit_id,
-                ..FailureReport::default()
-            },
-            None,
+        let mut report = decoded_stream_failure(
+            is_codex_responses_stream(target_channel, &ctx_clone.endpoint_kind, &ctx_clone.headers),
+            transport_error,
+            stream_error_code.as_deref(),
         );
+        report.quota_headers = quota_hdrs;
+        report.exit_id = exit_id;
+        let _ = lease_guard.release_failure(ReleaseOutcome::Error, report, None);
     } else {
         if let (Some(sk), Some(mid)) = (
             resume_session_key_clone.as_deref(),
@@ -1534,6 +1539,143 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         GeminiTurnLogAction::SkipLog => {}
     }
     inflight_guard.clear_now();
+}
+
+// The decoded runner is shared. A Codex slot alone does not identify the client.
+fn is_codex_responses_stream(
+    channel: TargetChannel,
+    endpoint: &super::InboundEndpointKind,
+    headers: &HeaderMap,
+) -> bool {
+    use super::InboundEndpointKind::{OpenAiResponsesHttp, OpenAiResponsesWs};
+    channel == TargetChannel::CodexOAuth
+        && matches!(endpoint, OpenAiResponsesHttp | OpenAiResponsesWs)
+        && headers
+            .get(http::header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(gateway_proto::should_use_codex_responses_keepalive)
+}
+
+// A committed Codex stream can end without a terminal frame. A lost stream
+// alone is not evidence that the entire account returned HTTP 502.
+fn decoded_stream_failure(
+    codex: bool,
+    transport: Option<crate::error::UpstreamTransportKind>,
+    event_code: Option<&str>,
+) -> FailureReport {
+    if codex {
+        // Preserve explicit upstream errors even if the socket subsequently resets.
+        let class = match event_code {
+            Some("stream_timeout") => Some(ErrorClass::Timeout),
+            Some("upstream_stream_error" | "stream_reset" | "stream_disconnected") => {
+                Some(ErrorClass::Transport)
+            }
+            Some(_) => None,
+            None => {
+                Some(transport.map_or(ErrorClass::RequestProtocol, |kind| kind.as_error_class()))
+            }
+        };
+        if let Some(error_class) = class {
+            return FailureReport {
+                http_status: 200,
+                error_class,
+                // Transport faults sink within the tier, without a node-wide cooldown.
+                retry_after_sec: Some(0),
+                ..FailureReport::default()
+            };
+        }
+    }
+    FailureReport {
+        http_status: 502,
+        error_class: ErrorClass::Server5xx,
+        ..FailureReport::default()
+    }
+}
+
+#[cfg(test)]
+mod decoded_failure_tests {
+    use super::*;
+    use crate::error::UpstreamTransportKind::{IdleTimeout, StreamReset};
+    #[test]
+    fn only_codex_clients_on_managed_responses_streams_opt_in() {
+        use super::super::{InboundEndpointKind::*, WireProtocol};
+        use TargetChannel::*;
+        let mut h = HeaderMap::new();
+        h.insert(
+            http::header::USER_AGENT,
+            "codex-tui/0.179.0".parse().unwrap(),
+        );
+        for endpoint in [OpenAiResponsesHttp, OpenAiResponsesWs] {
+            assert!(is_codex_responses_stream(CodexOAuth, &endpoint, &h));
+            for channel in [
+                CcNativeCrag,
+                CcNativeShm,
+                GeminiCrag,
+                GoogleAiPlan,
+                ApiDirect(WireProtocol::Anthropic),
+                ApiDirect(WireProtocol::OpenAiResponses),
+            ] {
+                assert!(!is_codex_responses_stream(channel, &endpoint, &h));
+            }
+        }
+        assert!(!is_codex_responses_stream(
+            CodexOAuth,
+            &AnthropicMessages,
+            &h
+        ));
+        assert!(!is_codex_responses_stream(
+            CodexOAuth,
+            &OpenAiChatCompletions,
+            &h
+        ));
+        h.insert("session-id", "shared".parse().unwrap());
+        for ua in ["claude-cli/2.1", "openai-python/1", "opencode/1", ""] {
+            h.insert(http::header::USER_AGENT, ua.parse().unwrap());
+            assert!(!is_codex_responses_stream(
+                CodexOAuth,
+                &OpenAiResponsesWs,
+                &h
+            ));
+        }
+    }
+
+    #[test]
+    fn codex_eof_or_reset_does_not_report_an_account_502() {
+        for (kind, code) in [
+            (Some(StreamReset), Some("stream_disconnected")),
+            (Some(StreamReset), None),
+            (None, Some("upstream_stream_error")),
+        ] {
+            let report = decoded_stream_failure(true, kind, code);
+            assert_eq!(report.error_class, ErrorClass::Transport);
+            assert_eq!(report.retry_after_sec, Some(0));
+            assert_eq!(report.http_status, 200);
+        }
+        assert_eq!(
+            decoded_stream_failure(true, None, None).error_class,
+            ErrorClass::RequestProtocol
+        );
+        for (kind, code) in [(Some(IdleTimeout), None), (None, Some("stream_timeout"))] {
+            assert_eq!(
+                decoded_stream_failure(true, kind, code).error_class,
+                ErrorClass::Timeout
+            );
+        }
+    }
+    #[test]
+    fn explicit_errors_and_other_channels_retain_previous_policy() {
+        for code in [
+            "server_error",
+            "rate_limit_exceeded",
+            "authentication_error",
+            "unknown",
+        ] {
+            let report = decoded_stream_failure(true, Some(StreamReset), Some(code));
+            assert_eq!(report.error_class, ErrorClass::Server5xx);
+            assert_eq!(report.retry_after_sec, None);
+        }
+        assert_eq!(decoded_stream_failure(false, None, None).http_status, 502);
+    }
 }
 
 /// Only a measured first token is a TTFT sample for the quality stats. An unmeasured success

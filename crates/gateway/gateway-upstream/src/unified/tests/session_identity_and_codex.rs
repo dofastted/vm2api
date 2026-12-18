@@ -3337,7 +3337,7 @@ pub(super) async fn execute_unified_prev_response_preserves_custom_tool_result_a
     srv.abort();
 }
 
-pub(super) async fn execute_unified_codex_astra_responses_lite_passthrough_1to1() {
+pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     use http_body_util::BodyExt;
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
@@ -3412,13 +3412,23 @@ pub(super) async fn execute_unified_codex_astra_responses_lite_passthrough_1to1(
                 .map(|c| c.to_bytes())
                 .unwrap_or_default();
             let body_val: Value = serde_json::from_slice(&body_bytes).unwrap();
-            cap.lock().unwrap().push((body_val, hdrs));
-            let sse = concat!(
+            let first = {
+                let mut requests = cap.lock().unwrap();
+                requests.push((body_val, hdrs));
+                requests.len() == 1
+            };
+            let sse = if truncate_first && first {
+                concat!(
+                    "event: response.output_text.delta\n",
+                    r#"data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg_test","delta":"partial"}"#,
+                    "\n\n",
+                )
+            } else { concat!(
                 "event: response.created\n",
                 "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_astra_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-6.3-astra\"}}\n\n",
                 "event: response.completed\n",
                 "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_astra_1\",\"object\":\"response\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n",
-            );
+            ) };
             http::Response::builder()
                 .status(200)
                 .header("content-type", "text/event-stream")
@@ -3562,34 +3572,45 @@ pub(super) async fn execute_unified_codex_astra_responses_lite_passthrough_1to1(
     }))
     .unwrap();
 
-    let out = runner
-        .execute_unified(UnifiedRequestContext {
-            request_id: CompactString::const_new("req-astra-e2e"),
-            endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
-            method: "POST".to_owned(),
-            path: "/v1/responses".to_owned(),
-            headers: hdrs,
-            raw_body: Bytes::from(req_body),
-            api_key: ApiKeyAuthRecord {
-                id: CompactString::const_new("ak-astra"),
-                status: CompactString::const_new("active"),
-                ..Default::default()
-            },
-            client_ip: None,
-            device_id: None,
-            enabled_platforms: EnabledTargetPlatforms::all(),
-        })
-        .await
-        .unwrap();
-    if let UnifiedExecutionOutcome::Stream(mut s) = out {
-        assert_eq!(s.status, StatusCode::OK);
-        while s.body_rx.recv().await.is_some() {}
-    } else {
-        panic!("expected Stream 200 OK");
+    for attempt in 0..=usize::from(truncate_first) {
+        let out = runner
+            .execute_unified(UnifiedRequestContext {
+                request_id: CompactString::from(format!("req-astra-{attempt}")),
+                endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
+                method: "POST".to_owned(),
+                path: "/v1/responses".to_owned(),
+                headers: hdrs.clone(),
+                raw_body: Bytes::copy_from_slice(&req_body),
+                api_key: ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak-astra"),
+                    status: CompactString::const_new("active"),
+                    ..Default::default()
+                },
+                client_ip: None,
+                device_id: None,
+                enabled_platforms: EnabledTargetPlatforms::all(),
+            })
+            .await
+            .unwrap();
+        if let UnifiedExecutionOutcome::Stream(mut s) = out {
+            assert_eq!(s.status, StatusCode::OK);
+            let mut body = Vec::new();
+            while let Some(chunk) = s.body_rx.recv().await {
+                body.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8_lossy(&body);
+            if truncate_first && attempt == 0 {
+                assert!(text.contains("partial"));
+                assert!(!text.contains("response.completed"));
+            } else {
+                assert!(text.contains("response.completed"));
+            }
+        } else {
+            panic!("expected Stream 200 OK");
+        }
     }
-
     let caps = captured.lock().unwrap();
-    assert_eq!(caps.len(), 1);
+    assert_eq!(caps.len(), 1 + usize::from(truncate_first));
     let (sent_body, sent_hdrs) = &caps[0];
     assert!(sent_body.get("instructions").is_none());
     assert_eq!(sent_body["tools"], json!([]));
