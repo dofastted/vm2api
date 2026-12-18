@@ -682,4 +682,32 @@ mod kernel_error_redaction_tests {
         }
         assert!(err.message.contains("invalid_request"), "{}", err.message);
     }
+
+    /// P2-3 (#4635 review): a kernel answer whose `error` is a plain string becomes the error's
+    /// `code`, which `Display` prints next to the message. The string can echo the upstream body:
+    /// neither the code nor the Display may carry its credential values.
+    #[test]
+    fn a_string_kernel_error_does_not_reach_display_verbatim() {
+        let resp = CodexUdsJsonResponse {
+            status: 502,
+            ok: false,
+            json: Some(json!({
+                "error": "upstream 400: refresh_token=fake-refresh-value-0201 Authorization: Bearer fake-bearer-value-0202",
+            })),
+            raw: String::new(),
+            error: None,
+        };
+
+        let err = CodexKernelOpError::from_resp(&resp, "refresh_failed");
+        let shown = err.to_string();
+
+        for secret in ["fake-refresh-value-0201", "fake-bearer-value-0202"] {
+            assert!(!err.code.contains(secret), "code leaks: {}", err.code);
+            assert!(!shown.contains(secret), "display leaks: {shown}");
+        }
+        assert!(
+            shown.contains("upstream 400"),
+            "keeps the diagnosis: {shown}"
+        );
+    }
 }

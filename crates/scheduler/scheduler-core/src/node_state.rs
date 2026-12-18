@@ -2234,6 +2234,125 @@ mod official_probe_ordering_tests {
         assert_eq!(spendable(&rt), Some(true));
     }
 
+    /// The credits fields one control-plane tick writes for a slot whose vm.json / runtime row
+    /// credits were fetched at `fetched_at_ms`, decoded from the tick's JSON (the shape
+    /// `vm2_schedcfg::codex::codex_telemetry_update` emits).
+    fn control_plane_credits(
+        spendable: bool,
+        fetched_at_ms: u64,
+        sampled: bool,
+    ) -> NodeTelemetryUpdate {
+        let mut upd = credits(spendable, fetched_at_ms);
+        if sampled {
+            upd.codex_credits_sampled_at_ms = Some(fetched_at_ms);
+        }
+        upd
+    }
+
+    /// P1-2 (#4635 review): the control plane read a newer `credits=false` (fetched at t2) and
+    /// installed it first; the official `credits=true` sampled at t1 < t2 lands afterwards and
+    /// must not replace it. Sending the control-plane reading again keeps it.
+    #[test]
+    fn a_late_official_credits_reading_does_not_overwrite_newer_control_plane_credits() {
+        let rt = NodeRuntimeState::new();
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 6_000,
+        );
+        assert_eq!(spendable(&rt), Some(false));
+        let mut late = probe(30.0, 12.0, T0);
+        let c = credits(true, T0);
+        late.has_spendable_credits = c.has_spendable_credits;
+        late.codex_credits_expires_at_ms = c.codex_credits_expires_at_ms;
+        late.codex_credits_sampled_at_ms = Some(T0);
+
+        apply(&rt, &late, T0 + 9_000, "acct");
+
+        assert_eq!(
+            spendable(&rt),
+            Some(false),
+            "the older official credits reading must not replace the newer control-plane one"
+        );
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 12_000,
+        );
+        assert_eq!(spendable(&rt), Some(false));
+    }
+
+    /// P1-2: the official `credits=true` (t1) is installed first; a control-plane tick then reads
+    /// the newer `credits=false` (t2 > t1). It has no expiry, but its fetch time is newer: it
+    /// replaces the official reading, and the next tick that sends it again keeps it.
+    #[test]
+    fn a_newer_control_plane_credits_false_replaces_an_older_official_true() {
+        let rt = NodeRuntimeState::new();
+        let mut official = probe(30.0, 12.0, T0);
+        let c = credits(true, T0);
+        official.has_spendable_credits = c.has_spendable_credits;
+        official.codex_credits_expires_at_ms = c.codex_credits_expires_at_ms;
+        official.codex_credits_sampled_at_ms = Some(T0);
+        apply(&rt, &official, T0 + 1_000, "acct");
+        assert_eq!(spendable(&rt), Some(true));
+
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 6_000,
+        );
+        assert_eq!(
+            spendable(&rt),
+            Some(false),
+            "newer control-plane false wins"
+        );
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 5_000, true),
+            T0 + 12_000,
+        );
+        assert_eq!(spendable(&rt), Some(false), "a repeated send keeps it");
+    }
+
+    /// P2-2 (#4635 review): an official reading stamped a day ahead (skewed clock) must not keep
+    /// outranking the normal readings sampled after it.
+    #[test]
+    fn a_future_stamped_official_reading_does_not_block_later_readings() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &probe(100.0, 40.0, T0 + 86_400_000), T0, "acct");
+        assert_eq!(reading(&rt).0, 100.0);
+
+        apply(&rt, &probe(30.0, 12.0, T0 + 60_000), T0 + 61_000, "acct");
+
+        let (u5, u7, _) = reading(&rt);
+        assert_eq!(
+            (u5, u7),
+            (30.0, 12.0),
+            "a reading sampled after the skewed one replaces it"
+        );
+    }
+
+    /// P2-2: a control-plane credits reading stamped a day ahead must not block the official
+    /// reading sampled after it either.
+    #[test]
+    fn a_future_stamped_control_plane_credits_reading_does_not_block_later_ones() {
+        let rt = NodeRuntimeState::new();
+        apply_control_plane(
+            &rt,
+            &control_plane_credits(false, T0 + 86_400_000, true),
+            T0,
+        );
+        let mut later = probe(30.0, 12.0, T0 + 60_000);
+        let c = credits(true, T0 + 60_000);
+        later.has_spendable_credits = c.has_spendable_credits;
+        later.codex_credits_expires_at_ms = c.codex_credits_expires_at_ms;
+        later.codex_credits_sampled_at_ms = Some(T0 + 60_000);
+
+        apply(&rt, &later, T0 + 61_000, "acct");
+
+        assert_eq!(spendable(&rt), Some(true));
+    }
+
     /// Two official readings pushed in reverse order (the first probe's answer arrives last, or a
     /// deferred startup seed lands after a promotion seed): the newer sample stays.
     #[test]

@@ -1599,6 +1599,64 @@ mod codex_credits_tests {
         assert!(upd_none.get("daily_sessions_used").is_none());
     }
 
+    /// P2-1 (#4635 review): a sample time stored as a numeric-milliseconds string (older writers
+    /// stringify epoch ms) parsed before #4635 and must parse again: without it the restart seed
+    /// finds no datable reading and seeds nothing.
+    #[test]
+    fn window_sample_time_accepts_a_numeric_millisecond_string() {
+        let at = 1_800_000_000_000_i64;
+        let extra = json!({
+            "codex_usage_updated_at": at.to_string(),
+            "codex_primary_used_percent": 64, "codex_primary_window_minutes": 300,
+            "codex_secondary_used_percent": 12, "codex_secondary_window_minutes": 10080,
+        });
+        assert_eq!(
+            codex_window_reading_sampled_ms(&extra, at as f64 + 60_000.0),
+            Some(at)
+        );
+    }
+
+    /// P1-2 (#4635 review): the control-plane tick carries the credits' fetch time, so the
+    /// scheduler can order a "none spendable" reading (no expiry) against an official one.
+    #[test]
+    fn codex_telemetry_carries_the_credits_fetch_time() {
+        let input = crate::TopologyInput::default();
+        let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(&input.routing);
+        let now = 1_800_000_000_000.0;
+        let ctx = SlotCtx {
+            routing: &input.routing,
+            routing_js: &routing_js,
+            env: &input.slot_env,
+            project_root: &input.project_root,
+            process_arch: "x86_64",
+            manifest_fs: input.manifest_fs.as_ref(),
+            health: None,
+            now,
+            reset_priority: true,
+            default_vm_conc: 4.0,
+            default_vm_rpm: None,
+            default_primary_sessions: None,
+            default_subagents: None,
+        };
+        let fetched = now - 30_000.0;
+        for (has, ms) in [
+            (false, json!(iso_millis(fetched).unwrap())),
+            (true, json!(fetched)),
+        ] {
+            let vm = json!({"id": "cx-cr", "platform": "openai", "codex_kernel": true,
+                "codex": {"credits": {"has_credits": has, "unlimited": false, "fetched_at": ms}}});
+            let upd =
+                codex_telemetry_update(&vm, None, None, now, true, false, 0.0, true, &ctx, None)
+                    .unwrap();
+            assert_eq!(upd["has_spendable_credits"], json!(has));
+            assert_eq!(
+                upd["codex_credits_sampled_at_ms"],
+                json!(fetched as u64),
+                "has_credits={has}"
+            );
+        }
+    }
+
     #[test]
     fn codex_lifecycle_snapshot_and_telemetry_agree() {
         let input = crate::TopologyInput::default();

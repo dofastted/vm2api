@@ -1203,6 +1203,28 @@ mod tests {
             .unwrap()
     }
 
+    /// P2-3 (#4635 review): Cookie values in quoted form are masked pair by pair, including each
+    /// value quoted on its own (`name="value"`, RFC 6265 `cookie-value = DQUOTE *cookie-octet
+    /// DQUOTE`), where the mask used to stop at the first quote and leak every value.
+    #[test]
+    fn redact_secrets_masks_every_pair_of_a_quoted_cookie() {
+        for text in [
+            r#"Cookie: session="fake-cookie-value-0101"; __Secure-next="fake-cookie-value-0102""#,
+            r#"set-cookie: session="fake-cookie-value-0101"; __Secure-next="fake-cookie-value-0102""#,
+            r#"{\"cookie\":\"session=\\\"fake-cookie-value-0101\\\"; next=\\\"fake-cookie-value-0102\\\"\"}"#,
+            r#"Cookie: "session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102""#,
+            r#"cookie="session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102""#,
+            r#"{"cookie":"session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102"}"#,
+            r#"{\"Cookie\":\"session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102\"}"#,
+            r#"Cookie: 'session=fake-cookie-value-0101; __Secure-next=fake-cookie-value-0102'"#,
+        ] {
+            let shown = redact_secrets(text);
+            for secret in ["fake-cookie-value-0101", "fake-cookie-value-0102"] {
+                assert!(!shown.contains(secret), "{text} -> {shown}");
+            }
+        }
+    }
+
     /// #4550: the five Codex kernel states `kernel_check` must keep apart.
     #[test]
     fn codex_kernel_check_tells_per_slot_fallback_from_a_down_kernel() {

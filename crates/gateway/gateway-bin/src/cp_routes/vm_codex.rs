@@ -1176,10 +1176,59 @@ pub(crate) fn patch_vm_quota_record_for_test(
     .map(|(_, written)| written)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn persist_quota_snapshot_and_runtime(
-    cp: &CpRoutesState,
+/// The whole post-fetch persistence of one wham answer minus PG and the scheduler push, for the
+/// ordering tests: the real parser (`build_extra_and_usage`, `normalize_codex_credits`), the
+/// vm.json patch and the runtime row the probe upserts. Returns the record on disk afterwards,
+/// the row and the usage view the probe pushes.
+#[cfg(test)]
+pub(crate) fn persist_probe_answer_for_test(
+    vm_store: &vm2_slot::vm_file::VmStore,
     vm_id: &str,
+    usage_payload: &Value,
+    sampled_at_ms: i64,
+    wall_now_ms: i64,
+) -> (Option<Value>, CodexSlotRuntimeRecord, Value) {
+    let _ = wall_now_ms;
+    let rate_limit = usage_payload
+        .get("rate_limit")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let (extra, usage) = build_extra_and_usage(&rate_limit, sampled_at_ms);
+    let credits = normalize_codex_credits(usage_payload.get("credits"), sampled_at_ms);
+    let reset_credits = json!({ "available_count": 0, "credits": [] });
+    let patched = patch_vm_quota_record(
+        vm_store,
+        vm_id,
+        &QuotaRecordPatch {
+            extra: &extra,
+            usage: &usage,
+            reset_credits: &reset_credits,
+            credits: credits.as_ref(),
+            plan_type: None,
+            email: None,
+            sampled_at_ms,
+        },
+    );
+    let vm_after = patched.map(|(vm, _)| vm);
+    let rec = probe_runtime_record(
+        vm_id,
+        vm_after.as_ref(),
+        &extra,
+        &usage,
+        &reset_credits,
+        credits.as_ref(),
+        None,
+        None,
+        sampled_at_ms,
+    );
+    (vm_after, rec, usage)
+}
+
+/// The `codex_slot_runtime` row one probe answer upserts.
+#[allow(clippy::too_many_arguments)]
+fn probe_runtime_record(
+    vm_id: &str,
+    vm_after: Option<&Value>,
     extra: &Map<String, Value>,
     usage: &Value,
     reset_credits: &Value,
@@ -1187,38 +1236,12 @@ async fn persist_quota_snapshot_and_runtime(
     plan_type: Option<&str>,
     email: Option<&str>,
     now_ms: i64,
-) {
+) -> CodexSlotRuntimeRecord {
     let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
     let extra_val = Value::Object(extra.clone());
-    let mut updated_vm_opt: Option<Value> = None;
-
-    if let Some((patched, written)) = patch_vm_quota_record(
-        &cp.vm_store,
-        vm_id,
-        &QuotaRecordPatch {
-            extra,
-            usage,
-            reset_credits,
-            credits,
-            plan_type,
-            email,
-            sampled_at_ms: now_ms,
-        },
-    ) {
-        if !written {
-            tracing::info!(
-                vm_id,
-                sampled_at_ms = now_ms,
-                "codex quota reading older than the one on disk; vm.json kept"
-            );
-        }
-        updated_vm_opt = Some(patched);
-    }
-
-    let vm_ref = updated_vm_opt.as_ref();
-    let codex_ref = vm_ref.and_then(|v| v.get("codex"));
+    let codex_ref = vm_after.and_then(|v| v.get("codex"));
     let quota = usage.get("quota");
-    let rec = CodexSlotRuntimeRecord {
+    CodexSlotRuntimeRecord {
         vm_id: vm_id.to_owned(),
         chatgpt_account_id: codex_ref
             .and_then(|c| c.get("chatgpt_account_id"))
@@ -1269,7 +1292,57 @@ async fn persist_quota_snapshot_and_runtime(
         refresh_error_at: None,
         usage_updated_at: Some(now_iso.clone()),
         updated_at: now_iso,
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn persist_quota_snapshot_and_runtime(
+    cp: &CpRoutesState,
+    vm_id: &str,
+    extra: &Map<String, Value>,
+    usage: &Value,
+    reset_credits: &Value,
+    credits: Option<&Value>,
+    plan_type: Option<&str>,
+    email: Option<&str>,
+    now_ms: i64,
+) {
+    let mut updated_vm_opt: Option<Value> = None;
+
+    if let Some((patched, written)) = patch_vm_quota_record(
+        &cp.vm_store,
+        vm_id,
+        &QuotaRecordPatch {
+            extra,
+            usage,
+            reset_credits,
+            credits,
+            plan_type,
+            email,
+            sampled_at_ms: now_ms,
+        },
+    ) {
+        if !written {
+            tracing::info!(
+                vm_id,
+                sampled_at_ms = now_ms,
+                "codex quota reading older than the one on disk; vm.json kept"
+            );
+        }
+        updated_vm_opt = Some(patched);
+    }
+
+    let rec = probe_runtime_record(
+        vm_id,
+        updated_vm_opt.as_ref(),
+        extra,
+        usage,
+        reset_credits,
+        credits,
+        plan_type,
+        email,
+        now_ms,
+    );
     match cp.vm2_store.codex_slot_runtime().upsert(&rec).await {
         Ok(committed) => {
             committed.publish(cp.vm2_store.cache().as_ref());

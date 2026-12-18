@@ -2189,6 +2189,410 @@ mod tests {
         );
     }
 
+    /// A temp project root with an empty `vms/` dir and a `VmStore` on the fixture clock.
+    fn temp_vm_store(tag: &str) -> (std::path::PathBuf, vm2_slot::vm_file::VmStore) {
+        let root = std::env::temp_dir().join(format!("codex-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("vms")).unwrap();
+        let store = vm2_slot::vm_file::VmStore::new(
+            root.to_string_lossy().into_owned(),
+            std::sync::Arc::new(vm2_slot::util::FixedClock(CLOCK_T0 as i64)),
+        );
+        (root, store)
+    }
+
+    fn write_vm(root: &std::path::Path, vm: &Value) {
+        let id = vm["id"].as_str().unwrap();
+        std::fs::write(
+            root.join("vms").join(format!("{id}.json")),
+            serde_json::to_vec(vm).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn read_vm(root: &std::path::Path, id: &str) -> Value {
+        serde_json::from_slice(&std::fs::read(root.join("vms").join(format!("{id}.json"))).unwrap())
+            .unwrap()
+    }
+
+    /// A wham `/usage` answer: `primary` = 5h (300 min), `secondary` = 7d (10080 min); either
+    /// window may be left out. `credits` = `(has_credits, unlimited)`.
+    fn wham_payload(
+        sampled_at_ms: u64,
+        used_5h: Option<f64>,
+        used_7d: Option<f64>,
+        credits: Option<(bool, bool)>,
+    ) -> Value {
+        let now_s = (sampled_at_ms / 1000) as i64;
+        let mut rate_limit = serde_json::Map::new();
+        if let Some(p) = used_5h {
+            rate_limit.insert(
+                "primary_window".into(),
+                json!({ "used_percent": p, "limit_window_seconds": 18000,
+                        "reset_after_seconds": 3600, "reset_at": now_s + 3600 }),
+            );
+        }
+        if let Some(p) = used_7d {
+            rate_limit.insert(
+                "secondary_window".into(),
+                json!({ "used_percent": p, "limit_window_seconds": 604800,
+                        "reset_after_seconds": 86400, "reset_at": now_s + 86400 }),
+            );
+        }
+        let mut payload = json!({ "rate_limit": Value::Object(rate_limit) });
+        if let Some((has, unlimited)) = credits {
+            payload["credits"] =
+                json!({ "has_credits": has, "unlimited": unlimited, "balance": "9.5" });
+        }
+        payload
+    }
+
+    /// A passive response as the data plane sees it, run through the real persist-event parser
+    /// and the write-behind row merge (`apply_codex_runtime_event_to_record`).
+    fn passive_frame_into_row(
+        row: Option<vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord>,
+        headers: &http::HeaderMap,
+        observed_at_ms: u64,
+    ) -> vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+        let ev = gateway_upstream::quota_headers::extract_codex_runtime_persist_event(
+            "vm-test",
+            http::StatusCode::OK,
+            headers,
+            None,
+            observed_at_ms,
+        )
+        .expect("passive frame yields a runtime event");
+        crate::wiring::apply_codex_runtime_event_to_record(row, &ev).0
+    }
+
+    fn credits_headers(has_credits: &str, unlimited: &str) -> http::HeaderMap {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-codex-credits-has-credits",
+            http::HeaderValue::from_str(has_credits).unwrap(),
+        );
+        headers.insert(
+            "x-codex-credits-unlimited",
+            http::HeaderValue::from_str(unlimited).unwrap(),
+        );
+        headers
+    }
+
+    /// One control-plane telemetry tick for the slot, built by the real `build_telemetry_batch`
+    /// over the raw record and its runtime row (Codex owned by the data plane: dynamic quota
+    /// omitted), decoded and pushed as `TelemetrySource::ControlPlane` the way the topology
+    /// controller pushes it.
+    fn control_plane_tick(engine: &SchedulerEngine, vm: &Value, runtime: Option<&Value>) {
+        let routing = json!({});
+        let mut codex_runtime = HashMap::new();
+        if let Some(rt) = runtime {
+            codex_runtime.insert(vm["id"].as_str().unwrap().to_owned(), rt.clone());
+        }
+        let now = engine.now_ms() as f64;
+        let input = vm2_schedcfg::TopologyInput {
+            vms: vm2_schedcfg::list_vms(std::slice::from_ref(vm), &routing, now),
+            codex_runtime,
+            routing,
+            config_version: 1,
+            now_ms: now,
+            ..Default::default()
+        };
+        let live_ctx = vm2_schedcfg::telemetry::LiveCtx::default();
+        let slot_live = |_: &Value| vm2_schedcfg::telemetry::SlotLive::default();
+        let gemini_external = |_: &str, _: &str| 0.0;
+        let batch = vm2_schedcfg::telemetry::build_telemetry_batch(
+            &input,
+            &vm2_schedcfg::telemetry::BatchLive {
+                ipv6_enabled: false,
+                proxy_pool: None,
+                ctx: &live_ctx,
+                omit_codex_dynamic: true,
+                slot_live: &slot_live,
+                gemini_external: &gemini_external,
+            },
+        );
+        let nodes: Vec<NodeTelemetryUpdate> = batch
+            .into_iter()
+            .map(|u| serde_json::from_value(u).expect("telemetry decodes"))
+            .collect();
+        assert!(nodes.iter().any(|n| n.node_key.as_str() == NODE_KEY));
+        engine.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes,
+            },
+        );
+    }
+
+    fn live_spendable(engine: &SchedulerEngine) -> Option<bool> {
+        engine
+            .config_snapshot()
+            .get_node_rt(NODE_KEY)
+            .expect("node runtime")
+            .inner
+            .lock()
+            .has_spendable_credits_live
+    }
+
+    /// P1-1 (#4635 review): a probe read 100% / 100% with spendable credits and wrote vm.json and
+    /// the runtime row. A later passive frame carrying only credits headers said none are
+    /// spendable; the write-behind put that on the row but left the window sample time alone.
+    /// The restart seed must take the credits from the row (newer) and the windows from wherever
+    /// they are newest, so after the restart and one control-plane tick the 100% gate stays shut.
+    #[test]
+    fn restart_seed_takes_newer_passive_credits_even_when_window_times_tie() {
+        let (root, store) = temp_vm_store("p11-seed-credits");
+        write_vm(
+            &root,
+            &json!({ "id": "vm-test", "platform": "openai", "status": "running", "codex": {} }),
+        );
+        let probed_at = CLOCK_T0 - 120_000;
+        let (vm_after, probe_row, _) = crate::cp_routes::vm_codex::persist_probe_answer_for_test(
+            &store,
+            "vm-test",
+            &wham_payload(probed_at, Some(100.0), Some(100.0), Some((true, false))),
+            probed_at as i64,
+            CLOCK_T0 as i64,
+        );
+        let vm = vm_after.expect("vm.json written");
+        assert_eq!(vm["codex"]["credits"]["has_credits"], json!(true));
+        let row = passive_frame_into_row(
+            Some(probe_row),
+            &credits_headers("false", "false"),
+            CLOCK_T0 - 60_000,
+        );
+        assert_eq!(row.credits.as_ref().unwrap()["has_credits"], json!(false));
+        let row = serde_json::to_value(row).unwrap();
+        std::fs::remove_dir_all(&root).ok();
+
+        let (engine, _clock) = boot_codex_engine_from_records(&vm, Some(&row));
+        let seeded = seed_scheduler_from_codex_slots(
+            &engine,
+            [(vm.clone(), Some(row.clone()))],
+            CLOCK_T0 as i64,
+        );
+        assert_eq!(seeded, 1);
+        assert_eq!(live_node(&engine).quota_util_5h_pct, 100.0);
+        assert_eq!(
+            live_spendable(&engine),
+            Some(false),
+            "the newer passive credits=false must win over vm.json's older credits=true"
+        );
+        control_plane_tick(&engine, &vm, Some(&row));
+
+        assert_eq!(live_spendable(&engine), Some(false));
+        assert!(
+            gate_reached(&engine),
+            "after restart and one control-plane tick the 100% gate must stay shut: {:?}",
+            live_node(&engine).restrict_reasons
+        );
+    }
+
+    /// P1-1: a deferred seed must not stamp vm.json's older credits with a newer window time.
+    /// vm.json: credits=true from a probe at t0, windows from a later probe at t2 whose answer
+    /// carried no credits. Traffic at t1 (t0 < t1 < t2) said none are spendable. The seed lands
+    /// after all of it and must not turn the t0 credits back on.
+    #[test]
+    fn deferred_seed_does_not_stamp_old_credits_with_a_newer_window_time() {
+        let (root, store) = temp_vm_store("p11-deferred-seed");
+        let vm0 =
+            json!({ "id": "vm-test", "platform": "openai", "status": "running", "codex": {} });
+        write_vm(&root, &vm0);
+        let (engine, clock) = boot_codex_engine_from_records(&vm0, None);
+        let first = CLOCK_T0 - 300_000;
+        crate::cp_routes::vm_codex::persist_probe_answer_for_test(
+            &store,
+            "vm-test",
+            &wham_payload(first, Some(100.0), Some(100.0), Some((true, false))),
+            first as i64,
+            CLOCK_T0 as i64,
+        );
+        clock.advance_ms(1_000);
+        let mut traffic = codex_rate_limit_headers("100", "100");
+        traffic.extend(credits_headers("false", "false"));
+        push_traffic_headers(&engine, &traffic);
+        assert_eq!(live_spendable(&engine), Some(false));
+        clock.advance_ms(1_000);
+        let second = engine.now_ms();
+        let (vm_after, row, usage) = crate::cp_routes::vm_codex::persist_probe_answer_for_test(
+            &store,
+            "vm-test",
+            &wham_payload(second, Some(100.0), Some(100.0), None),
+            second as i64,
+            CLOCK_T0 as i64,
+        );
+        push_persisted_quota_reading(&engine, "vm-test", &usage, None, second as i64);
+        let vm = vm_after.expect("vm.json written");
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(vm["codex"]["credits"]["has_credits"], json!(true));
+        clock.advance_ms(1_000);
+
+        seed_scheduler_from_codex_slots(
+            &engine,
+            [(vm, Some(serde_json::to_value(row).unwrap()))],
+            engine.now_ms() as i64,
+        );
+
+        assert_eq!(
+            live_spendable(&engine),
+            Some(false),
+            "vm.json's credits are older than the traffic reading and must stay out"
+        );
+        assert!(gate_reached(&engine));
+    }
+
+    /// P1-3 (#4635 review): the probe wrote both windows to vm.json, but its runtime-row upsert
+    /// failed (or the row predates it), so the row the data plane's write-behind holds was created
+    /// by a newer passive frame that only carried the 7d window. The restart seed must keep the 5h
+    /// reading from vm.json instead of zeroing it: (100, 50), not (0, 50).
+    #[test]
+    fn restart_seed_keeps_the_5h_window_when_the_newer_row_only_has_7d() {
+        let (root, store) = temp_vm_store("p13-seed-7d-only");
+        write_vm(
+            &root,
+            &json!({ "id": "vm-test", "platform": "openai", "status": "running", "codex": {} }),
+        );
+        let probed_at = CLOCK_T0 - 120_000;
+        let (vm_after, probe_row, _) = crate::cp_routes::vm_codex::persist_probe_answer_for_test(
+            &store,
+            "vm-test",
+            &wham_payload(probed_at, Some(100.0), Some(40.0), None),
+            probed_at as i64,
+            CLOCK_T0 as i64,
+        );
+        let vm = vm_after.expect("vm.json written");
+        std::fs::remove_dir_all(&root).ok();
+        let mut headers = http::HeaderMap::new();
+        for (name, value) in [
+            ("x-codex-secondary-used-percent", "50"),
+            ("x-codex-secondary-window-minutes", "10080"),
+            ("x-codex-secondary-reset-after-seconds", "86400"),
+        ] {
+            headers.insert(
+                http::HeaderName::from_static(name),
+                http::HeaderValue::from_static(value),
+            );
+        }
+        drop(probe_row);
+        let row = passive_frame_into_row(None, &headers, CLOCK_T0 - 60_000);
+        let row = serde_json::to_value(row).unwrap();
+        let engine = boot_codex_engine();
+
+        let seeded = seed_scheduler_from_codex_slots(&engine, [(vm, Some(row))], CLOCK_T0 as i64);
+
+        assert_eq!(seeded, 1);
+        let node = live_node(&engine);
+        assert_eq!(
+            (node.quota_util_5h_pct, node.quota_util_7d_pct),
+            (100.0, 50.0),
+            "a 7d-only frame must not zero the 5h window"
+        );
+        assert!(gate_reached(&engine));
+    }
+
+    /// P1-3: an official answer that only carries the 7d window, persisted after an earlier full
+    /// answer. Before the restart the scheduler keeps the 5h reading; the restart seed of what
+    /// the probe left on disk and in the row must too.
+    #[test]
+    fn a_7d_only_probe_answer_keeps_the_5h_window_before_and_after_restart() {
+        let (root, store) = temp_vm_store("p13-probe-7d-only");
+        write_vm(
+            &root,
+            &json!({ "id": "vm-test", "platform": "openai", "status": "running", "codex": {} }),
+        );
+        let (engine, _clock) = boot_codex_engine_with_clock();
+        let first = CLOCK_T0 - 120_000;
+        let (_, _, usage) = crate::cp_routes::vm_codex::persist_probe_answer_for_test(
+            &store,
+            "vm-test",
+            &wham_payload(first, Some(100.0), Some(40.0), None),
+            first as i64,
+            CLOCK_T0 as i64,
+        );
+        push_persisted_quota_reading(&engine, "vm-test", &usage, None, first as i64);
+        let second = CLOCK_T0 - 60_000;
+        let (vm_after, row, usage) = crate::cp_routes::vm_codex::persist_probe_answer_for_test(
+            &store,
+            "vm-test",
+            &wham_payload(second, None, Some(50.0), None),
+            second as i64,
+            CLOCK_T0 as i64,
+        );
+        push_persisted_quota_reading(&engine, "vm-test", &usage, None, second as i64);
+        let node = live_node(&engine);
+        assert_eq!(
+            (node.quota_util_5h_pct, node.quota_util_7d_pct),
+            (100.0, 50.0),
+            "before restart"
+        );
+        let vm = vm_after.expect("vm.json written");
+        let on_disk = read_vm(&root, "vm-test");
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(on_disk, vm);
+        let row = serde_json::to_value(row).unwrap();
+        let restarted = boot_codex_engine();
+
+        seed_scheduler_from_codex_slots(&restarted, [(vm, Some(row))], CLOCK_T0 as i64);
+
+        let node = live_node(&restarted);
+        assert_eq!(
+            (node.quota_util_5h_pct, node.quota_util_7d_pct),
+            (100.0, 50.0),
+            "after restart"
+        );
+    }
+
+    /// P1-2 (#4635 review), on the real topology: the control-plane tick reads a newer
+    /// `credits=false` from vm.json first; the official `credits=true` sampled before it arrives
+    /// late and must not reopen the 100% gate; the next tick sending the same false keeps it shut.
+    #[test]
+    fn control_plane_false_first_then_late_official_true_keeps_the_gate_shut() {
+        let probed_at = CLOCK_T0 - 60_000;
+        let (usage, credits) = refreshed_usage(probed_at, 100.0, 100.0);
+        let vm = json!({
+            "id": "vm-test", "platform": "openai", "status": "running",
+            "codex": {
+                "chatgpt_account_id": "acct-fixture-2",
+                "credits": { "has_credits": false, "unlimited": false,
+                             "fetched_at": iso(CLOCK_T0 - 30_000) },
+            },
+        });
+        let (engine, clock) = boot_codex_engine_from_records(&vm, None);
+        push_traffic_headers(&engine, &codex_rate_limit_headers("100", "100"));
+        clock.advance_ms(1_000);
+        control_plane_tick(&engine, &vm, None);
+        assert_eq!(live_spendable(&engine), Some(false));
+        clock.advance_ms(1_000);
+
+        push_persisted_quota_reading(&engine, "vm-test", &usage, Some(&credits), probed_at as i64);
+
+        assert_eq!(live_spendable(&engine), Some(false));
+        assert!(gate_reached(&engine));
+        clock.advance_ms(1_000);
+        control_plane_tick(&engine, &vm, None);
+        assert_eq!(live_spendable(&engine), Some(false));
+        assert!(gate_reached(&engine));
+    }
+
+    /// P2-2 (#4635 review): an official reading stamped a day ahead (skewed upstream or host
+    /// clock) installed 100%; a normal 30% reading sampled a minute later must replace it.
+    #[test]
+    fn a_future_stamped_probe_does_not_block_a_later_normal_probe() {
+        let (engine, clock) = boot_codex_engine_with_clock();
+        let skewed = CLOCK_T0 + 86_400_000;
+        let (future, _) = refreshed_usage(skewed, 100.0, 40.0);
+        push_persisted_quota_reading(&engine, "vm-test", &future, None, skewed as i64);
+        assert!(gate_reached(&engine));
+        clock.advance_ms(60_000);
+        let now = engine.now_ms();
+        let (normal, _) = refreshed_usage(now, 30.0, 12.0);
+
+        push_persisted_quota_reading(&engine, "vm-test", &normal, None, now as i64);
+
+        assert_eq!(live_node(&engine).quota_util_5h_pct, 30.0);
+        assert!(!gate_reached(&engine));
+    }
+
     /// Slots the scheduler does not know, and non-Codex records, are skipped.
     #[test]
     fn restart_seed_skips_unconfigured_and_non_codex_slots() {
