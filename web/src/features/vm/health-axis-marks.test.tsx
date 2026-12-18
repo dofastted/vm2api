@@ -4,8 +4,10 @@ import {
   keepPreviousData,
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import * as useNowMod from '@/hooks/use-now'
 import { AllowedModelsCard } from './allowed-models-card'
+import { HealthScopePills } from './health-status-badges'
 import { vmHealthQueryOptions } from './queries'
 import { HealthAxis } from './vm-row-detail'
 
@@ -52,5 +54,34 @@ describe('request health axis marks', () => {
     expect(html).toContain('模型矩阵加载失败：model_catalog_unavailable')
     expect(html).toContain('>重试<')
     expect(html).not.toContain('模型矩阵未加载')
+  })
+
+  it('does not mount HealthEvidenceDialog or start a row timer when closed with shared now', () => {
+    const spy = vi.spyOn(useNowMod, 'useNow')
+    try {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <HealthScopePills
+            now={1_700_000_000_000}
+            vm={{
+              id: 'vm-01',
+              health_verdict: {
+                credential: { kind: 'valid' },
+                capacity: [],
+                path: { kind: 'ok' },
+                schedulability: { kind: 'blocked' },
+                findings: [],
+                quarantined: true,
+              },
+            }}
+          />
+        </QueryClientProvider>
+      )
+      expect(html).toContain('诊断')
+      expect(spy).toHaveBeenCalledTimes(1)
+      expect(spy).toHaveBeenCalledWith(30_000, false)
+    } finally {
+      spy.mockRestore()
+    }
   })
 })

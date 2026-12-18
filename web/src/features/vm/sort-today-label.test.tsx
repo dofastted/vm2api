@@ -10,6 +10,7 @@ import {
   vmSeedQueryOptions,
   vmSeedUploadLogQueryOptions,
 } from './queries'
+import { VmActionsProvider } from './vm-actions-provider'
 
 const recordedQueries = vi.hoisted(
   () =>
@@ -313,5 +314,28 @@ describe('VM today sort wording and query convergence', () => {
     const adminRes = renderWithRole('admin')
     expect(adminRes.html).toContain('admin')
     expect(adminRes.proxiesQuery?.enabled).toBe(true)
+  })
+
+  it('skips duplicate vms query subscription in VmActionsProvider when slots are provided', () => {
+    const renderProvider = (withSlots: boolean) => {
+      recordedQueries.length = 0
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      client.setQueryData(['panel', 'me'], { role: 'admin' })
+      renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <VmActionsProvider slots={withSlots ? [{ id: 'vm-01' }] : undefined}>
+            <span>ok</span>
+          </VmActionsProvider>
+        </QueryClientProvider>
+      )
+      return recordedQueries.find(
+        (q) => JSON.stringify(q.queryKey) === JSON.stringify(['panel', 'vms'])
+      )
+    }
+
+    expect(renderProvider(true)?.enabled).toBe(false)
+    expect(renderProvider(false)?.enabled).toBe(true)
   })
 })

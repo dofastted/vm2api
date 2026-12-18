@@ -39,6 +39,7 @@ import { vmQueryOptions, vmsListQueryOptions } from '@/features/vm/queries'
 
 type HealthScopePillsProps = {
   vm: Vm
+  now?: number
   compact?: boolean
   canRecover?: boolean
   canUnban?: boolean
@@ -97,11 +98,13 @@ function formatSinceTime(sinceMs: number): string {
 
 export function HealthScopePills({
   vm,
+  now: nowProp,
   compact = false,
   canRecover = false,
   canUnban = false,
 }: HealthScopePillsProps) {
-  const now = useNow()
+  const fallbackNow = useNow(30_000, nowProp === undefined)
+  const now = nowProp ?? fallbackNow
   const [open, setOpen] = useState(false)
   const pills = vmScopePills(vm, now)
   const hasEvidence = vmHasHealthEvidence(vm, now)
@@ -179,13 +182,15 @@ export function HealthScopePills({
           <span>{triggerLabel || '诊断'}</span>
         </button>
       ) : null}
-      <HealthEvidenceDialog
-        vm={vm}
-        open={open}
-        onOpenChange={setOpen}
-        canRecover={canRecover}
-        canUnban={canUnban}
-      />
+      {open ? (
+        <HealthEvidenceDialog
+          vm={vm}
+          open={open}
+          onOpenChange={setOpen}
+          canRecover={canRecover}
+          canUnban={canUnban}
+        />
+      ) : null}
     </>
   )
 }

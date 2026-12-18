@@ -270,6 +270,7 @@ export function VmStatusBoard(props: Props) {
             />
             <HealthScopePills
               vm={vm}
+              now={now}
               canRecover={Boolean(perms.power || perms.admin)}
               canUnban={Boolean(perms.admin)}
             />

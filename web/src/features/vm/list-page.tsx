@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -528,6 +528,16 @@ export function VmListPage() {
   const deleteSwitchId =
     deletePlan.kind === 'switch' ? deletePlan.replacement.id : undefined
 
+  const handleOpenReset = useCallback((vm: Vm) => {
+    setResetInput('')
+    setResetTarget(vm)
+  }, [])
+  const handleOpenDelete = useCallback((vm: Vm) => {
+    setDeleteInput('')
+    setForceDelete(false)
+    setDeleteTarget(vm)
+  }, [])
+
   const headerExtra = (
     <div className='flex flex-wrap items-center gap-1.5 sm:gap-2.5'>
       {poolQueue ? (
@@ -866,23 +876,8 @@ export function VmListPage() {
         ) : null}
         <VmActionsProvider
           slots={slots}
-          onReset={
-            perms.admin
-              ? (vm) => {
-                  setResetInput('')
-                  setResetTarget(vm)
-                }
-              : undefined
-          }
-          onDelete={
-            perms.remove
-              ? (vm) => {
-                  setDeleteInput('')
-                  setForceDelete(false)
-                  setDeleteTarget(vm)
-                }
-              : undefined
-          }
+          onReset={perms.admin ? handleOpenReset : undefined}
+          onDelete={perms.remove ? handleOpenDelete : undefined}
         >
           {list.length ? (
             view === 'grid' ? (

@@ -589,7 +589,7 @@ function unavailableReasonDetail(
   return `${cleanBase} · ${detail}`
 }
 
-function SchedCell({ vm }: { vm: Vm }) {
+function SchedCell({ vm, now }: { vm: Vm; now: number }) {
   const perms = useVmPerms()
   const level = Number(vm.schedule_level)
   const levelOk = Number.isInteger(level) && level >= 1 && level <= 10
@@ -730,6 +730,7 @@ function SchedCell({ vm }: { vm: Vm }) {
       ) : null}
       <HealthScopePills
         vm={vm}
+        now={now}
         compact
         canRecover={Boolean(perms.power || perms.admin)}
         canUnban={Boolean(perms.admin)}
@@ -1095,7 +1096,7 @@ const COLS: Col[] = [
   {
     id: 'sched',
     label: '调度 · 优先级',
-    cell: (r) => <SchedCell vm={r.vm} />,
+    cell: (r, now) => <SchedCell vm={r.vm} now={now} />,
   },
   {
     id: 'health',
