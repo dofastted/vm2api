@@ -671,6 +671,11 @@ pub struct VmRuntimeRecord {
     /// filtered to match `slot_os_family`.
     #[serde(default)]
     pub slot_work_root: Option<String>,
+    /// Actual Linux guest/container `HOME` derived from `fingerprint.username` (`/home/<user>`,
+    /// independent of `machine_profile` persona username), which CRAG `runtime.rs:671` prioritizes
+    /// when deriving `# Memory` paths on Docker/KVM slots.
+    #[serde(default)]
+    pub slot_guest_home: Option<String>,
     #[serde(default)]
     pub slot_timezone: Option<String>,
     #[serde(default)]

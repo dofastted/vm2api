@@ -1336,6 +1336,24 @@ pub fn parse_vm_runtime_record(
                 None
             }
         });
+    // Actual Linux guest/container `HOME` from `fingerprint.username` (`vm2-slot/src/kind.rs:438`),
+    // distinct from `machine_profile`'s independently generated `persona_username`.
+    let slot_guest_home = obj
+        .get("fingerprint")
+        .and_then(|f| f.get("username"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|u| {
+            !u.is_empty()
+                && u.len() <= 32
+                && !matches!(
+                    u.to_ascii_lowercase().as_str(),
+                    "root" | "nobody" | "daemon" | "bin" | "sys"
+                )
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        })
+        .map(|user| format!("/home/{user}"));
 
     let persona_preset = obj
         .get("persona_preset")
@@ -1418,6 +1436,7 @@ pub fn parse_vm_runtime_record(
         virtual_cwd,
         slot_os_family,
         slot_work_root,
+        slot_guest_home,
         slot_timezone: slot_setting("timezone", 128),
         slot_locale: slot_setting("locale", 64),
         persona_preset,

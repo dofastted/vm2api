@@ -1841,13 +1841,14 @@ fn cc_memory_dir_for(project: &str, home: &str, target_os: gateway_ir::CwdOsFami
 /// - When `cwd` itself lies under a CRAG-recognized user home of `target_os`, CRAG always derives
 ///   the home from `cwd` directly.
 /// - Otherwise (e.g. `/opt/app`, `/srv/app`, or lowercase `/users/...` on Darwin), CRAG falls back
-///   to `workRoot`'s home (when under a user home of `target_os`) OR `default_crag_home(target_os)`
-///   (`/Users/claude`, `/home/claude`, `C:\Users\claude`) when KVM guest `HOME=/home/<user>` is
-///   prioritized by CRAG `runtime.rs:671` on a non-Linux profile.
+///   to `workRoot`'s home (either `machine_profile` `slot_work_root` or the actual Linux guest
+///   `HOME` from `fingerprint.username`, which CRAG `runtime.rs:671` prioritizes) OR
+///   `default_crag_home(target_os)` (`/Users/claude`, `/home/claude`, `C:\Users\claude`).
 fn crag_memory_dirs(
     cwd: &str,
     target_os: gateway_ir::CwdOsFamily,
     slot_work_root: Option<&str>,
+    slot_guest_home: Option<&str>,
 ) -> Vec<String> {
     let cwd = trim_trailing_sep(cwd);
     if cwd.is_empty() {
@@ -1856,14 +1857,23 @@ fn crag_memory_dirs(
     if let Some(cwd_home) = user_home_of(cwd, target_os) {
         return vec![cc_memory_dir_for(cwd, &cwd_home, target_os)];
     }
-    let mut dirs = Vec::with_capacity(2);
+    let mut dirs = Vec::with_capacity(3);
+    let mut push_unique = |dir: String| {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
     if let Some(slot_home) = slot_work_root.and_then(|r| user_home_of(r, target_os)) {
-        dirs.push(cc_memory_dir_for(cwd, &slot_home, target_os));
+        push_unique(cc_memory_dir_for(cwd, &slot_home, target_os));
     }
-    let default_mem = cc_memory_dir_for(cwd, default_crag_home(target_os), target_os);
-    if !dirs.contains(&default_mem) {
-        dirs.push(default_mem);
+    if let Some(guest_home) = slot_guest_home.and_then(|g| user_home_of(g, target_os)) {
+        push_unique(cc_memory_dir_for(cwd, &guest_home, target_os));
     }
+    push_unique(cc_memory_dir_for(
+        cwd,
+        default_crag_home(target_os),
+        target_os,
+    ));
     dirs
 }
 
@@ -1871,40 +1881,49 @@ fn crag_memory_dirs(
 /// when `caller_cwd` is absent — write from `mp.effective_work_root`:
 /// - From the profile `slot_work_root` (e.g. `/home/<slot>/work` -> `-home-<slot>-work`) and bare
 ///   slot home (`-home-<slot>`).
-/// - On non-Linux KVM profiles (`Darwin` / `Win32`), `kin-guest-setup:226` sets Linux guest
-///   `HOME=/home/<user>`, which CRAG `runtime.rs:671` prioritizes as `mp.effective_work_root`,
-///   causing `02b-native-override.mjs` to emit `<default_crag_home>/.claude/projects/-home-<user>/memory`
-///   (e.g. `/Users/claude/.claude/projects/-home-macdev/memory`).
+/// - From the actual Linux guest `HOME` (`slot_guest_home`, derived from `fingerprint.username`),
+///   which may differ from `machine_profile`'s independently generated `persona_username` and is
+///   prioritized by CRAG `runtime.rs:671` on both Linux slots (`/home/<guest>/.claude/projects/...`)
+///   and non-Linux KVM profiles (`<default_crag_home>/.claude/projects/-home-<guest>/memory`).
 fn crag_legacy_memory_dirs(
     target_os: gateway_ir::CwdOsFamily,
     slot_work_root: Option<&str>,
+    slot_guest_home: Option<&str>,
 ) -> Vec<String> {
-    let Some(raw_root) = slot_work_root else {
-        return Vec::new();
-    };
-    let work_root = trim_trailing_sep(raw_root);
-    if work_root.is_empty() {
-        return Vec::new();
-    }
     let default_home = default_crag_home(target_os);
-    let profile_home = user_home_of(work_root, target_os);
-    let home = profile_home
-        .clone()
-        .unwrap_or_else(|| default_home.to_owned());
-    let mut dirs = Vec::with_capacity(4);
+    let mut dirs = Vec::with_capacity(6);
     let mut push_unique = |dir: String| {
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
     };
-    push_unique(cc_memory_dir_for(work_root, &home, target_os));
-    push_unique(cc_memory_dir_for(&home, &home, target_os));
-    if target_os != gateway_ir::CwdOsFamily::Linux {
-        if let Some(user) = profile_home.as_deref().and_then(username_of_home) {
-            let guest_home = format!("/home/{user}");
-            let guest_work = format!("/home/{user}/work");
-            push_unique(cc_memory_dir_for(&guest_home, default_home, target_os));
-            push_unique(cc_memory_dir_for(&guest_work, default_home, target_os));
+    if let Some(raw_root) = slot_work_root {
+        let work_root = trim_trailing_sep(raw_root);
+        if !work_root.is_empty() {
+            let profile_home = user_home_of(work_root, target_os);
+            let home = profile_home
+                .clone()
+                .unwrap_or_else(|| default_home.to_owned());
+            push_unique(cc_memory_dir_for(work_root, &home, target_os));
+            push_unique(cc_memory_dir_for(&home, &home, target_os));
+            if target_os != gateway_ir::CwdOsFamily::Linux {
+                if let Some(user) = profile_home.as_deref().and_then(username_of_home) {
+                    let guest_home = format!("/home/{user}");
+                    let guest_work = format!("/home/{user}/work");
+                    push_unique(cc_memory_dir_for(&guest_home, default_home, target_os));
+                    push_unique(cc_memory_dir_for(&guest_work, default_home, target_os));
+                }
+            }
+        }
+    }
+    if let Some(raw_guest_home) = slot_guest_home {
+        let guest_home = trim_trailing_sep(raw_guest_home);
+        if !guest_home.is_empty() {
+            let guest_work = format!("{guest_home}/work");
+            let mem_home =
+                user_home_of(guest_home, target_os).unwrap_or_else(|| default_home.to_owned());
+            push_unique(cc_memory_dir_for(guest_home, &mem_home, target_os));
+            push_unique(cc_memory_dir_for(&guest_work, &mem_home, target_os));
         }
     }
     dirs
@@ -3572,10 +3591,11 @@ impl AnthropicPreSanitizer {
         // aliases back to the client's memory directory whenever CRAG's path can differ.
         if let Some(client_mem) = client_memory_dir {
             let work_root = ctx.effective_work_root.as_deref();
-            let mut slot_mems: Vec<String> = Vec::with_capacity(6);
+            let guest_home = ctx.slot_guest_home.as_deref();
+            let mut slot_mems: Vec<String> = Vec::with_capacity(8);
             let cwd_mems = outbound_cwd
                 .as_deref()
-                .map(|cwd| crag_memory_dirs(cwd, target_os, work_root))
+                .map(|cwd| crag_memory_dirs(cwd, target_os, work_root, guest_home))
                 .unwrap_or_default();
             for mem in &cwd_mems {
                 if mem != &client_mem && !slot_mems.contains(mem) {
@@ -3590,13 +3610,27 @@ impl AnthropicPreSanitizer {
             let need_legacy_mem_aliases =
                 !ctx.crag_memory_aligns_to_caller_cwd || !cwd_matches_client_mem_exact;
             if need_legacy_mem_aliases {
-                for mem in crag_legacy_memory_dirs(target_os, work_root) {
+                for mem in crag_legacy_memory_dirs(target_os, work_root, guest_home) {
                     if mem != client_mem && !slot_mems.contains(&mem) {
                         slot_mems.push(mem);
                     }
                 }
             }
             for alias in slot_mems {
+                if target_os == gateway_ir::CwdOsFamily::Win32 {
+                    let alias_json = alias.replace('\\', "\\\\");
+                    let alias_fwd = alias.replace('\\', "/");
+                    if alias_json != alias {
+                        draft
+                            .id_map
+                            .record_reverse_path_alias(alias_json, client_mem.clone());
+                    }
+                    if alias_fwd != alias {
+                        draft
+                            .id_map
+                            .record_reverse_path_alias(alias_fwd, client_mem.clone());
+                    }
+                }
                 draft
                     .id_map
                     .record_reverse_path_alias(alias, client_mem.clone());

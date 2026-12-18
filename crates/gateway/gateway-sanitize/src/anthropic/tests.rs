@@ -3402,4 +3402,27 @@ fn crag_round2_regressions_guest_home_lowercase_users_multiuser_claude_and_no_cw
         ),
         "/home/alice/.claude/projects/-home-alice-repo/memory/MEMORY.md"
     );
+
+    // Round-3 P2: Win32 target slot `# Memory` must also register JSON-escaped double-backslash
+    // reverse aliases so SSE `input_json_delta` tool arguments restore cleanly.
+    let mut win_slot_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-win32-mem");
+    win_slot_ctx.slot_os_family = Some(CompactString::const_new("win32"));
+    win_slot_ctx.effective_work_root = Some(r"C:\Users\slotwin\work".to_owned());
+    let mut linux_on_win = make_req(
+        Some("# Environment\n - Primary working directory: /home/alice/repo\n - Platform: linux"),
+        Some("/home/alice/.claude/projects/-home-alice-repo/memory/"),
+        "Read /home/alice/repo/src/lib.rs",
+    );
+    AnthropicPreSanitizer
+        .sanitize(&mut linux_on_win, &win_slot_ctx)
+        .unwrap();
+    let restored_win_mem_json = linux_on_win.id_map.restore_virtual_paths_in_json(
+        r#"{"file_path":"C:\\Users\\slotwin\\.claude\\projects\\C--Users-slotwin-work-repo\\memory\\MEMORY.md"}"#,
+    );
+    let parsed_win_mem: Value =
+        serde_json::from_str(&restored_win_mem_json).expect("restored Win32 memory JSON");
+    assert_eq!(
+        parsed_win_mem["file_path"],
+        "/home/alice/.claude/projects/-home-alice-repo/memory/MEMORY.md"
+    );
 }

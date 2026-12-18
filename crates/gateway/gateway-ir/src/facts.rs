@@ -248,6 +248,10 @@ pub struct SlotContext {
     /// when a cross-OS `caller_cwd` arrives without an explicit `virtual_cwd`.
     #[serde(default)]
     pub effective_work_root: Option<String>,
+    /// Actual Linux guest/container `HOME` derived from `fingerprint.username` (`/home/<user>`),
+    /// which may differ from `effective_work_root`'s `machine_profile` persona username.
+    #[serde(default)]
+    pub slot_guest_home: Option<String>,
     /// True when the target CRAG kernel advertises `caller_cwd_memory_align_v1` (deriving
     /// `# Memory` from `caller_cwd` rather than legacy slot `effective_work_root`), allowing
     /// same-OS under-home requests to skip legacy memory reverse aliases and keep the
@@ -284,6 +288,7 @@ impl Default for SlotContext {
             virtual_cwd: None,
             slot_os_family: None,
             effective_work_root: None,
+            slot_guest_home: None,
             crag_memory_aligns_to_caller_cwd: false,
             persona_preset: None,
             model_override: None,
