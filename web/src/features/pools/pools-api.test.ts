@@ -11,8 +11,13 @@ import type { SchedulerPool } from '@/types/panel-pools'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
-import { listSchedulerPools, POOLS_BACKEND_NOT_READY } from './api'
+import {
+  listSchedulerPools,
+  POOLS_BACKEND_NOT_READY,
+  updateSchedulerPool,
+} from './api'
 import { PoolDetailPage } from './detail-page'
+import { PoolsListPage } from './list-page'
 import {
   PoolMembersTab,
   isPoolMemberUnavailable,
@@ -329,6 +334,233 @@ describe('listSchedulerPools', () => {
 
     const sticky = schedulerStickyQueryOptions({ pool_id: 'pool-1' })
     expect(sticky.queryKey.slice(0, 2)).toEqual(SCHEDULER_STICKY_KEY)
+  })
+
+  it('normalizes inherit/null/empty intra_tier_strategy to inherit while preserving explicit legacy strategies, and PATCHes inherit cleanly', async () => {
+    next = () => ({
+      pools: [
+        { id: 'p-default', provider_scope: 'anthropic' },
+        { id: 'p-null', provider_scope: 'openai', intra_tier_strategy: null },
+        {
+          id: 'p-inherit',
+          provider_scope: 'google',
+          intra_tier_strategy: 'inherit',
+        },
+        {
+          id: 'p-legacy',
+          provider_scope: 'anthropic',
+          intra_tier_strategy: 'least_inflight_swrr',
+        },
+        {
+          id: 'p-fill',
+          provider_scope: 'mixed',
+          intra_tier_strategy: 'fill',
+        },
+      ],
+    })
+    const pools = await listSchedulerPools()
+    expect(pools.map((p) => p.intra_tier_strategy)).toEqual([
+      'inherit',
+      'inherit',
+      'inherit',
+      'least_inflight_swrr',
+      'fill',
+    ])
+
+    let capturedBody: string | undefined
+    next = (_path?: string, init?: RequestInit) => {
+      capturedBody = String(init?.body || '')
+      return {
+        pool: {
+          id: 'p-legacy',
+          provider_scope: 'anthropic',
+          intra_tier_strategy: 'inherit',
+          unbound_idle_first_window_seconds: 180,
+        },
+      }
+    }
+    const updated = await updateSchedulerPool('p-legacy', {
+      intra_tier_strategy: 'inherit',
+      unbound_idle_first_window_seconds: 180,
+    })
+    expect(JSON.parse(capturedBody || '{}')).toEqual({
+      intra_tier_strategy: 'inherit',
+      unbound_idle_first_window_seconds: 180,
+    })
+    expect(updated.intra_tier_strategy).toBe('inherit')
+    expect(updated.unbound_idle_first_window_seconds).toBe(180)
+  })
+
+  it('renders 跟随全局 on PoolsListPage for inherit pools while keeping explicit labels', () => {
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: 0 } },
+    })
+    qc.setQueryData(SCHEDULER_POOLS_KEY, [
+      {
+        id: 'pool-inherit-1',
+        slug: 'pool-inherit-1',
+        name: 'Inherit Pool',
+        description: '',
+        enabled: true,
+        exclusive_members: false,
+        provider_scope: 'anthropic',
+        plan_tags: [],
+        pool_role: 'standard',
+        sort_order: 0,
+        fallback_pool_id: null,
+        allow_cross_prompt_fallback: false,
+        intra_tier_strategy: 'inherit',
+        session_queue_max: 16,
+        session_queue_timeout_ms: 60000,
+        queue_wait_ms: 15000,
+        queue_max: 50,
+        machine_sticky_enabled: true,
+        machine_ttl_seconds: 604800,
+        session_sticky_enabled: true,
+        session_ttl_seconds: 86400,
+        session_busy_wait_ms: 0,
+        session_overflow_policy: 'spill_immediately',
+        unbound_idle_first_window_seconds: null,
+        system_prompt_mode: 'inherit_global',
+        system_prompt_preset: 'official_full',
+        system_prompt_text: '',
+        client_system_policy: 'prepend_pool',
+        jev_profile: 'inherit_global',
+        prompt_mask_mode: 'inherit',
+        allowed_models: [],
+        members: [],
+      },
+      {
+        id: 'pool-fill-1',
+        slug: 'pool-fill-1',
+        name: 'Fill Pool',
+        description: '',
+        enabled: true,
+        exclusive_members: false,
+        provider_scope: 'openai',
+        plan_tags: [],
+        pool_role: 'standard',
+        sort_order: 1,
+        fallback_pool_id: null,
+        allow_cross_prompt_fallback: false,
+        intra_tier_strategy: 'fill',
+        session_queue_max: 16,
+        session_queue_timeout_ms: 60000,
+        queue_wait_ms: 15000,
+        queue_max: 50,
+        machine_sticky_enabled: true,
+        machine_ttl_seconds: 604800,
+        session_sticky_enabled: true,
+        session_ttl_seconds: 86400,
+        session_busy_wait_ms: 0,
+        session_overflow_policy: 'spill_immediately',
+        unbound_idle_first_window_seconds: null,
+        system_prompt_mode: 'passthrough',
+        system_prompt_preset: 'official_full',
+        system_prompt_text: '',
+        client_system_policy: 'prepend_pool',
+        jev_profile: 'inherit_global',
+        prompt_mask_mode: 'off',
+        allowed_models: [],
+        members: [],
+      },
+    ])
+    qc.setQueryData(['panel', 'routing'], { pool: { strategy: 'cache_first' } })
+
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    detailMock.cursor = 0
+    detailMock.refCursor = 0
+    try {
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolsListPage)
+        )
+      )
+      expect(html).toContain('Inherit Pool')
+      expect(html).toContain('跟随全局 · — 满了就换')
+      expect(html).toContain('Fill Pool')
+      expect(html).toContain('填充 · — 满了就换')
+    } finally {
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+    }
+
+    // Also render PoolDetailPage sticky tab (mocked Select renders all SelectItems) to verify '跟随全局' appears first and idle window is shown for 'inherit'
+    qc.setQueryData(schedulerPoolDetailKey('pool-draft-1'), {
+      id: 'pool-draft-1',
+      slug: 'pool-draft-1',
+      name: 'Inherit Detail Pool',
+      description: '',
+      enabled: true,
+      exclusive_members: false,
+      provider_scope: 'anthropic',
+      plan_tags: [],
+      pool_role: 'standard',
+      sort_order: 0,
+      fallback_pool_id: null,
+      allow_cross_prompt_fallback: false,
+      intra_tier_strategy: 'inherit',
+      session_queue_max: 16,
+      session_queue_timeout_ms: 60000,
+      queue_wait_ms: 15000,
+      queue_max: 50,
+      machine_sticky_enabled: true,
+      machine_ttl_seconds: 604800,
+      session_sticky_enabled: true,
+      session_ttl_seconds: 86400,
+      session_busy_wait_ms: 0,
+      session_overflow_policy: 'spill_immediately',
+      unbound_idle_first_window_seconds: null,
+      system_prompt_mode: 'inherit_global',
+      system_prompt_preset: 'official_full',
+      system_prompt_text: '',
+      client_system_policy: 'prepend_pool',
+      jev_profile: 'inherit_global',
+      prompt_mask_mode: 'inherit',
+      allowed_models: [],
+      members: [],
+    })
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    try {
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolDetailPage)
+        )
+      )
+      detailMock.onTabChange?.('sticky')
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      const stickyHtml = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolDetailPage)
+        )
+      )
+      expect(stickyHtml).toContain(
+        '跟随全局（inherit · 沿用全局或对应平台默认策略）'
+      )
+      expect(stickyHtml).toContain('id="pool-idle-first-window"')
+    } finally {
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+    }
   })
 })
 

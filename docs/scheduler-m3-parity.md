@@ -76,7 +76,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 | kernel lease 账本 | PS238:3046 | 无 | 丢失，未修 | 线上 kernel_lease=observe，无影响 |
 | CRAG 席位超额 | PS238:2283 | crag_license_ok | 已迁移 | — |
 | 工作时段 | active-hours | active_hours_ok | 已迁移 | — |
-| 预算余量排序 budgetHeadroom | availability:230 | Rust quota_headroom_bps | 有意替代 | 仅负载均衡 |
+| 预算余量排序 budgetHeadroom | availability:230 | Rust quota_headroom_bps | 有意替代 | 同档等负载决胜键（策略优先；`ordered` 除外） |
 | seat_budget_reserve_pct / SeatPlanner | PS238:675 | 无 | 有意删除（PS:395 注释 "SeatPlanner ... have been deleted"） | 仅负载均衡 |
 
 ### 2.2 亲和、粘性、子代理
@@ -217,7 +217,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
    - `balanced`：按 `sub_weight` 负载归一化原子 SWRR，严格在同档有效候选间更新并钳制 credit；串行与并发均按权重比例分发，且不被 L2 机器粘性劫持。
    - `fill`：`sub_weight DESC → load_ratio_bps DESC → member_order ASC`，先将同档高权重节点打满再启用下一个。
    - `cache_first`：严格**同档内**优先命中 L2 缓存/亲和热节点，其次同档空闲节点，再用 `sub_weight` SWRR 决胜；严禁为缓存亲和跨档跌落到低优先级。
-5. 决胜键：`quota_headroom_bps DESC → member_order ASC → node_key ASC`。
+5. 决胜键：`quota_headroom_bps DESC → member_order ASC → node_key ASC`（`ordered` 仅 `member_order ASC → node_key ASC`）。
 
 - 权重默认值在 Anthropic / OpenAI / Google / API 端点统一为 `10`（可编辑 `1..100`），`LiveNodeSnapshot` 使用 `effective_sub_weight: u32` 消除 `u16` 截断。
 - 三池策略键独立：`routing.pool.strategy`（Anthropic）、`routing.codex.pool.strategy`（OpenAI，未设时回退 `routing.pool.strategy`）、`routing.gemini.pool.strategy`（Google）。控制面移除 60s 队列等待硬截断，并落实 `routing.sticky` 到虚拟池。
@@ -259,7 +259,7 @@ Claude 遥测使用 `listQuotaFromHeaders` 的有效被动窗口，不以保留�
 | **P11** | ban 到期不自动恢复：enforce 池读 credential-health 账号级 `Recovery`：无未恢复问题才解除；`Auto` 等到期；`Probe` 进入半开，只放 1 条真实请求探测（同节点间隔 ≥1s，同时最多 1 条），成功解除、失败再 ban 30 秒；`UserAction`/`Manual`/封禁不解除。off/shadow 池只做最简兜底（账号无效或永久 → 不解除；节点冷却/额度停车未到期 → 等到期） | `ban_expiry_with_user_action_recovery_stays_banned` 及 `tier_rank_health_tests` 的 ban/半开用例 | 忽略 `Probe` 结论 → 到期即放开，ban 用例 FAIL |
 | **P12** | 粘性按原因拆分：切槽、ban、临时不可调度、逃离只清 L1 会话粘性；L2 设备粘性只在节点移除或账号无效（删除、`auth_dead`、永久封禁、人工停用）时清，其余等自然过期 | `slot_switch_releases_l1_keeps_l2_until_expiry`、`account_invalid_clears_l2`、`transient_ban_releases_l1_session_pins_but_keeps_l2_device_binding` | `SessionOnly` 也清 L2 → `scheduler-core` 全量下 L2 用例 FAIL |
 | **P13** | 所有切槽（ban、跨号 429、其它故障、SessionGate 溢出、粘性逃离）先等 `slot_switch_enqueue_buffer_ms`（池级，默认 1ms，配 0 按 1ms），缓冲期间不在任何队列里；缓冲结束仍无空位时先进切槽子队列（上限 `sticky_max_waiting`），子队列满改排普通队列，不比改前更早拒绝；切槽票在两条队列里的等待时长都与普通排队相同（`queue_wait_ms` 或恢复窗口），不用 `sticky_wait_timeout_ms`；网关在向新槽派发前跑完整清洗 | `switch_enqueue_waits_buffer_before_dispatchable`（四种入口）、`switch_queue_dispatch_only_after_full_sanitize`、`switch_lane_wait_never_exceeds_regular_queue_wait` | 去掉缓冲 → 缓冲用例 FAIL；切槽子队列改等 `sticky_wait_timeout_ms` → 等待时长用例 FAIL |
-| **P14** | 新会话（无 L1 命中且非续轮）在同档、同 band 内优先 `quota_headroom_bps` 更高的槽；headroom 不跨 `weight_tier`、不跨 `restricted_band`（P4 的延伸） | `new_session_prefers_higher_quota_headroom_within_tier_and_band`、`headroom_never_crosses_weight_tier` | 关掉 headroom 排序 → 新会话用例 FAIL；合并档位 → 不跨档用例 FAIL |
+| **P14** | 策略优先，同档同 band 等负载下 `quota_headroom_bps DESC` 作为决胜键（不跨 `weight_tier`、不跨 `restricted_band`，也不抢占 Balanced/CacheFirst SWRR 轮转、Fill 打包或 Ordered 顺序） | `balanced_swrr_rotates_despite_headroom_gap_and_breaks_equal_load_ties`、`headroom_never_crosses_weight_tier`、`strategies_precede_headroom_across_fill_cache_first_and_ordered` | 在等负载决胜前移除 headroom 比较 → 同载决胜用例 FAIL；让 headroom 抢占 SWRR/Fill/CacheFirst/Ordered 或合并档位 → 对应策略优先/不跨档用例 FAIL |
 | **P15** | 质量逃离：节点 TTFT EWMA > `sticky_escape_ttft_ms`（15000）或错误率 EWMA > `sticky_escape_error_rate`（0.5）时，本会话的 L1 命中改走切槽，只释放 L1，不降档；EWMA 只在内存、只由 Leader 维护。并发满不是逃离条件：保持借座（默认立即借替补、保留 L1/L2、空闲回原号、不走切槽缓冲，explain 记 `session_spill_busy`） | `sticky_escape_on_ttft_ewma`、`sticky_escape_on_error_rate`、`sticky_escape_concurrency_full` | TTFT 永不触发 → TTFT 用例 FAIL；并发满按逃离处理 → 借座用例 FAIL |
 | **P16** | 一次调度决定最多探测 64 个不同节点，超出的候选本轮视为无候选，走排队或耗尽 | `selection_probe_budget_caps_at_64` | 上限放大到 4096 → 用例 FAIL |
 | **P17** | `DecisionExplain` 新字段（排除项的 `transient_ban`、`sticky_escape`、`quality`、`queue_kind`、`probe_budget_used`、`slot_switch`）全部可选，未设置时不序列化；旧载荷可解析；对外仍只暴露二态。RecoveryWait 票由冷却到期堆单独唤醒（不依赖释放、遥测或 unrest） | `decision_explain_r9_fields_are_optional_and_old_payloads_parse`、`recovery_wait_wakes_on_cooldown_expiry` 及各 `explain_*` 用例 | 未设置时仍序列化 → 协议用例 FAIL；到期不交接 → RecoveryWait 用例 FAIL |

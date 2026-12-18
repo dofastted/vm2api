@@ -519,8 +519,8 @@ async fn auth_error_releases_l1_session_pins_but_keeps_l2_device_binding() {
 }
 
 #[tokio::test]
-async fn new_session_prefers_higher_quota_headroom_within_tier_and_band() {
-    ranking_and_swrr::new_session_prefers_higher_quota_headroom_within_tier_and_band().await;
+async fn balanced_swrr_rotates_despite_headroom_gap_and_breaks_equal_load_ties() {
+    ranking_and_swrr::balanced_swrr_rotates_despite_headroom_gap_and_breaks_equal_load_ties().await;
 }
 
 #[tokio::test]
@@ -529,8 +529,13 @@ async fn headroom_never_crosses_weight_tier() {
 }
 
 #[tokio::test]
-async fn new_session_headroom_applies_to_every_intra_tier_strategy_but_keeps_l2_machine_home() {
-    ranking_and_swrr::new_session_headroom_applies_to_every_intra_tier_strategy_but_keeps_l2_machine_home().await;
+async fn strategies_precede_headroom_across_fill_cache_first_and_ordered() {
+    ranking_and_swrr::strategies_precede_headroom_across_fill_cache_first_and_ordered().await;
+}
+
+#[tokio::test]
+async fn fast_path_decays_expired_quota_before_ranking() {
+    ranking_and_swrr::fast_path_decays_expired_quota_before_ranking().await;
 }
 
 #[tokio::test]

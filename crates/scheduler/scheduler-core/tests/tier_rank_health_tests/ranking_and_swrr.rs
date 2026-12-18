@@ -1495,8 +1495,9 @@ pub(super) async fn held_seats_prefer_free_accounts_enforce_tier_local_lru_and_r
 }
 
 // ---------------------------------------------------------------------------------------------
-// R6: a new session (no L1 hit, not Continuing) starts on the slot with the most quota headroom
-// inside its own `(restricted_band, member_role, weight_tier)` group.
+// Quota headroom tie-break (strategy-first: headroom never preempts Balanced/CacheFirst SWRR,
+// Fill sub_weight packing, CacheFirst L2/idle-first, or Ordered member_order; it breaks
+// equal-load ties inside each `(restricted_band, member_role, weight_tier)` group).
 // ---------------------------------------------------------------------------------------------
 fn quota_telemetry(node_key: &str, pct_5h: f32) -> NodeTelemetryUpdate {
     NodeTelemetryUpdate {
@@ -1506,7 +1507,7 @@ fn quota_telemetry(node_key: &str, pct_5h: f32) -> NodeTelemetryUpdate {
     }
 }
 
-pub(super) async fn new_session_prefers_higher_quota_headroom_within_tier_and_band() {
+pub(super) async fn balanced_swrr_rotates_despite_headroom_gap_and_breaks_equal_load_ties() {
     let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
     let eng = Arc::new(SchedulerEngine::with_clock(
         EngineOptions::default(),
@@ -1523,9 +1524,9 @@ pub(super) async fn new_session_prefers_higher_quota_headroom_within_tier_and_ba
                 queue_wait_ms: 0,
                 recovery_wait_ms: 0,
                 members: vec![
-                    member("claude_vm:n1", "n1", MemberRole::Active, 1),
+                    member("claude_vm:n3", "n3", MemberRole::Active, 1),
                     member("claude_vm:n2", "n2", MemberRole::Active, 2),
-                    member("claude_vm:n3", "n3", MemberRole::Active, 3),
+                    member("claude_vm:n1", "n1", MemberRole::Active, 3),
                     member("claude_vm:n4", "n4", MemberRole::Active, 4),
                 ],
                 ..Default::default()
@@ -1545,7 +1546,7 @@ pub(super) async fn new_session_prefers_higher_quota_headroom_within_tier_and_ba
         ],
         ..Default::default()
     });
-    // n4 has the most headroom (no usage) but sits in restricted_band 1 after a soft 429 sink.
+    // n4 has the most headroom (0% used) but sits in restricted_band 1 after a soft 429 sink.
     let mut seed = req("hr_seed", "p_hr", "claude-sonnet-4", "s_hr_seed");
     seed.is_admin_diagnostic = true;
     seed.pin_node_key = Some(CompactString::const_new("claude_vm:n4"));
@@ -1559,9 +1560,11 @@ pub(super) async fn new_session_prefers_higher_quota_headroom_within_tier_and_ba
     );
     clock.advance_ms(2_000);
 
-    // (a) Sequential new sessions (released in between) all start on n1: SWRR only rotates
-    //     peers with the same headroom, so it never moves a new session to n2/n3.
-    for i in 0..3 {
+    // (a) With equal load (0), the first pick breaks ties via `quota_headroom_bps DESC` (`n1`,
+    //     even though its member_order is 3), and subsequent sequential new sessions still rotate
+    //     across n1 -> n2 -> n3 via Balanced SWRR despite the 50% headroom gap.
+    let mut picks = Vec::new();
+    for i in 0..6 {
         let r = eng
             .acquire(req(
                 &format!("hr_a{i}"),
@@ -1571,65 +1574,63 @@ pub(super) async fn new_session_prefers_higher_quota_headroom_within_tier_and_ba
             ))
             .await
             .unwrap();
-        assert_eq!(r.selected_node.node_key, "claude_vm:n1", "new session #{i}");
         assert_eq!(
             r.explain.order.last().map(|o| o.node.as_str()),
             Some("claude_vm:n4"),
             "the soft-429 band-1 node ranks below every band-0 node despite its headroom"
         );
+        picks.push(r.selected_node.node_key.to_string());
         release_ok(&eng, &r.lease_id);
     }
+    assert_eq!(
+        picks,
+        vec![
+            "claude_vm:n1",
+            "claude_vm:n2",
+            "claude_vm:n3",
+            "claude_vm:n1",
+            "claude_vm:n2",
+            "claude_vm:n3",
+        ],
+        "first pick must break equal-load tie by headroom and SWRR must keep rotating across 40%+ quota differences"
+    );
 
-    // (b) Held new sessions: headroom ranks ahead of load, so n1 keeps taking them.
-    let h1 = eng
-        .acquire(req("hr_b1", "p_hr", "claude-sonnet-4", "s_hr_b1"))
-        .await
-        .unwrap();
-    let h2 = eng
-        .acquire(req("hr_b2", "p_hr", "claude-sonnet-4", "s_hr_b2"))
-        .await
-        .unwrap();
-    assert_eq!(h1.selected_node.node_key, "claude_vm:n1");
-    assert_eq!(h2.selected_node.node_key, "claude_vm:n1");
-
-    // (c) A Continuing request is not a new session: the pool's Balanced load order applies
-    //     (n1 is loaded, so the idle n2 wins).
-    let mut cont = req("hr_c", "p_hr", "claude-sonnet-4", "s_hr_c");
-    cont.continuing_node_keys = vec![CompactString::const_new("claude_vm:gone")];
-    let c = eng.acquire(cont).await.unwrap();
-    assert_eq!(c.selected_node.node_key, "claude_vm:n2");
-
-    // (e) A session with an L1 stick that spills off its busy home is not a new session either:
-    //     with n2 loaded by (c), load order picks the idle n3 rather than the higher-headroom n2.
-    let l1_first = eng
-        .acquire(req("hr_e0", "p_hr", "claude-sonnet-4", "s_hr_e"))
-        .await
-        .unwrap();
-    assert_eq!(l1_first.selected_node.node_key, "claude_vm:n1");
-    eng.commit(CommitRequest {
-        lease_id: l1_first.lease_id.clone(),
-    });
-    release_ok(&eng, &l1_first.lease_id);
-    let busy = |on: bool| TelemetryBatchRequest {
-        source: TelemetrySource::Full,
-        nodes: vec![NodeTelemetryUpdate {
-            node_key: CompactString::const_new("claude_vm:n1"),
-            kernel_busy: Some(on),
+    // (b) Even a tiny 1 bps headroom difference never pins concurrent sessions on one node.
+    let eng_1bps = boot_pool(
+        EngineOptions::default(),
+        PoolConfig {
+            id: CompactString::const_new("p_1bps"),
+            queue_wait_ms: 0,
+            members: vec![
+                member("claude_vm:b2", "b2", MemberRole::Active, 1),
+                member("claude_vm:b1", "b1", MemberRole::Active, 2),
+            ],
             ..Default::default()
-        }],
-    };
-    eng.update_telemetry(busy(true));
-    let spilled = eng
-        .acquire(req("hr_e1", "p_hr", "claude-sonnet-4", "s_hr_e"))
+        },
+        vec![
+            node_cfg("claude_vm:b1", "b1", 8, 10, 4, 4),
+            node_cfg("claude_vm:b2", "b2", 8, 10, 4, 4),
+        ],
+        vec![
+            quota_telemetry("claude_vm:b1", 20.0),
+            quota_telemetry("claude_vm:b2", 20.01),
+        ],
+    );
+    let held_1 = eng_1bps
+        .acquire(req("bps_1", "p_1bps", "claude-sonnet-4", "s_bps_1"))
         .await
         .unwrap();
-    assert_eq!(spilled.selected_node.node_key, "claude_vm:n3");
-    eng.update_telemetry(busy(false));
-    for l in [&h1, &h2, &c, &spilled] {
-        release_ok(&eng, &l.lease_id);
-    }
+    let held_2 = eng_1bps
+        .acquire(req("bps_2", "p_1bps", "claude-sonnet-4", "s_bps_2"))
+        .await
+        .unwrap();
+    assert_eq!(held_1.selected_node.node_key, "claude_vm:b1");
+    assert_eq!(held_2.selected_node.node_key, "claude_vm:b2");
+    release_ok(&eng_1bps, &held_1.lease_id);
+    release_ok(&eng_1bps, &held_2.lease_id);
 
-    // (d) Inside restricted_band 1 (soft quota warning >= 85%) new sessions also prefer headroom.
+    // (c) Inside restricted_band 1 (soft quota warning >= 85%): load precedes headroom, and
+    //     equal load breaks ties via `quota_headroom_bps DESC` (`q1` 86% beats `q2` 90%).
     let eng_b1 = boot_pool(
         EngineOptions::default(),
         PoolConfig {
@@ -1654,12 +1655,15 @@ pub(super) async fn new_session_prefers_higher_quota_headroom_within_tier_and_ba
         .acquire(req("hr_d1", "p_hr_b1", "claude-sonnet-4", "s_hr_d1"))
         .await
         .unwrap();
+    assert_eq!(b1.selected_node.node_key, "claude_vm:q1");
     let b2 = eng_b1
         .acquire(req("hr_d2", "p_hr_b1", "claude-sonnet-4", "s_hr_d2"))
         .await
         .unwrap();
-    assert_eq!(b1.selected_node.node_key, "claude_vm:q1");
-    assert_eq!(b2.selected_node.node_key, "claude_vm:q1");
+    assert_eq!(
+        b2.selected_node.node_key, "claude_vm:q2",
+        "in band 1, weighted_load_score precedes quota_headroom_bps once q1 carries load"
+    );
     release_ok(&eng_b1, &b1.lease_id);
     release_ok(&eng_b1, &b2.lease_id);
 }
@@ -1706,8 +1710,7 @@ pub(super) async fn headroom_never_crosses_weight_tier() {
     }
 }
 
-pub(super) async fn new_session_headroom_applies_to_every_intra_tier_strategy_but_keeps_l2_machine_home()
- {
+pub(super) async fn strategies_precede_headroom_across_fill_cache_first_and_ordered() {
     let two_node_pool = |pool_id: &'static str,
                          strategy: IntraTierStrategy,
                          a: (&'static str, u32, f32),
@@ -1736,7 +1739,7 @@ pub(super) async fn new_session_headroom_applies_to_every_intra_tier_strategy_bu
         )
     };
 
-    // Fill would pack the heavier `fa` first; a new session starts on `fb` (90% headroom).
+    // Fill packs higher `sub_weight` (`fa`, weight 20) first even though `fb` has more headroom.
     let eng = two_node_pool(
         "p_fill",
         IntraTierStrategy::Fill,
@@ -1747,10 +1750,29 @@ pub(super) async fn new_session_headroom_applies_to_every_intra_tier_strategy_bu
         .acquire(req("fill_1", "p_fill", "claude-sonnet-4", "s_fill_1"))
         .await
         .unwrap();
-    assert_eq!(r.selected_node.node_key, "claude_vm:fb");
+    assert_eq!(r.selected_node.node_key, "claude_vm:fa");
     release_ok(&eng, &r.lease_id);
 
-    // Ordered would take `oa` (member_order 1); a new session starts on `ob`.
+    // Fill with equal `sub_weight` and equal load breaks ties via `quota_headroom_bps DESC` (`fd`).
+    let eng_fill_tie = two_node_pool(
+        "p_fill_tie",
+        IntraTierStrategy::Fill,
+        ("fc", 10, 50.0),
+        ("fd", 10, 10.0),
+    );
+    let r = eng_fill_tie
+        .acquire(req(
+            "fill_tie",
+            "p_fill_tie",
+            "claude-sonnet-4",
+            "s_fill_tie",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.selected_node.node_key, "claude_vm:fd");
+    release_ok(&eng_fill_tie, &r.lease_id);
+
+    // Ordered preserves `member_order ASC` (`oa`) even though `ob` has more headroom.
     let eng = two_node_pool(
         "p_ord",
         IntraTierStrategy::Ordered,
@@ -1761,11 +1783,12 @@ pub(super) async fn new_session_headroom_applies_to_every_intra_tier_strategy_bu
         .acquire(req("ord_1", "p_ord", "claude-sonnet-4", "s_ord_1"))
         .await
         .unwrap();
-    assert_eq!(r.selected_node.node_key, "claude_vm:ob");
+    assert_eq!(r.selected_node.node_key, "claude_vm:oa");
     release_ok(&eng, &r.lease_id);
 
-    // CacheFirst idle-first would avoid `cb` (occupied by another conversation); headroom ranks
-    // ahead of idle-first for a new session.
+    // CacheFirst idle-first (`occ_a < occ_b`): occupies `cb` first (both idle, `cb` wins on
+    // headroom 10% < 60%); then an unbound new session picks the still-unoccupied `ca` despite
+    // `cb` keeping much higher headroom!
     let eng = two_node_pool(
         "p_cf",
         IntraTierStrategy::CacheFirst,
@@ -1785,10 +1808,30 @@ pub(super) async fn new_session_headroom_applies_to_every_intra_tier_strategy_bu
         .acquire(req("cf_new", "p_cf", "claude-sonnet-4", "s_cf_new"))
         .await
         .unwrap();
-    assert_eq!(r.selected_node.node_key, "claude_vm:cb");
+    assert_eq!(r.selected_node.node_key, "claude_vm:ca");
     release_ok(&eng, &r.lease_id);
 
-    // CacheFirst L2 machine home outranks headroom (R3 keeps device stickiness until expiry).
+    // CacheFirst with equal occupancy & equal load breaks ties on headroom first (`ea` then SWRR `eb`).
+    let eng_cf_swrr = two_node_pool(
+        "p_cf_swrr",
+        IntraTierStrategy::CacheFirst,
+        ("eb", 10, 50.0),
+        ("ea", 10, 10.0),
+    );
+    let r1 = eng_cf_swrr
+        .acquire(req("cf_s1", "p_cf_swrr", "claude-sonnet-4", "s_cf_s1"))
+        .await
+        .unwrap();
+    assert_eq!(r1.selected_node.node_key, "claude_vm:ea");
+    release_ok(&eng_cf_swrr, &r1.lease_id);
+    let r2 = eng_cf_swrr
+        .acquire(req("cf_s2", "p_cf_swrr", "claude-sonnet-4", "s_cf_s2"))
+        .await
+        .unwrap();
+    assert_eq!(r2.selected_node.node_key, "claude_vm:eb");
+    release_ok(&eng_cf_swrr, &r2.lease_id);
+
+    // CacheFirst L2 machine home stays sticky across headroom drops.
     let eng = two_node_pool(
         "p_home",
         IntraTierStrategy::CacheFirst,
@@ -1815,6 +1858,182 @@ pub(super) async fn new_session_headroom_applies_to_every_intra_tier_strategy_bu
         "a live L2 machine home keeps the device on its account even with less headroom"
     );
     release_ok(&eng, &r1.lease_id);
+}
+
+pub(super) async fn fast_path_decays_expired_quota_before_ranking() {
+    let clock = Arc::new(scheduler_core::ManualClock::new(BAN_T0));
+    let eng = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    let codex_node = |id: &str| BackendNodeConfig {
+        node_key: CompactString::from(format!("codex_vm:{id}")),
+        node_type: NodeType::CodexVm,
+        node_id: CompactString::from(id),
+        provider: Provider::Openai,
+        protocol: Some(CompactString::const_new("openai")),
+        owner_id: None,
+        plan_tier: None,
+        weight_tier_mode: WeightTierMode::Manual,
+        weight_tier: 5,
+        auto_weight_tier: None,
+        sub_weight: 10,
+        supported_models: vec![],
+        capacity: NodeCapacityConfig {
+            max_concurrency: 4,
+            max_sessions: 4,
+            ..Default::default()
+        },
+        enabled: true,
+        temp_unschedulable_until_ms: None,
+        temp_unschedulable_reason: None,
+        quota_override: None,
+        model_allowlist: vec![],
+        active_hours_window: None,
+        account_session_key: None,
+        has_spendable_credits: None,
+        codex_credits_expires_at_ms: None,
+        codex_credits_balance: None,
+    };
+    let codex_member = |id: &str, order: i32| PoolMemberConfig {
+        node_key: CompactString::from(format!("codex_vm:{id}")),
+        node_type: NodeType::CodexVm,
+        node_id: CompactString::from(id),
+        enabled: true,
+        member_role: MemberRole::Active,
+        weight_tier_override: None,
+        sub_weight_override: None,
+        prompt_mask_override: None,
+        member_order: order,
+    };
+    let codex_req = |rid: &str, sid: &str| {
+        let mut r = req(rid, "p_codex_fast", "gpt-5", sid);
+        r.model_family = ModelFamily::Openai;
+        r.protocol = CompactString::const_new("openai");
+        r
+    };
+
+    eng.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            codex_quota: CodexQuotaPolicy {
+                limit_5h: 0.80,
+                limit_7d: 0.95,
+                ..Default::default()
+            },
+            pools: vec![
+                PoolConfig {
+                    id: CompactString::const_new("p_codex_fast"),
+                    intra_tier_strategy: IntraTierStrategy::Fill,
+                    queue_wait_ms: 0,
+                    members: vec![codex_member("c1", 1), codex_member("c2", 2)],
+                    ..Default::default()
+                },
+                PoolConfig {
+                    id: CompactString::const_new("p_claude_fast"),
+                    intra_tier_strategy: IntraTierStrategy::Fill,
+                    queue_wait_ms: 0,
+                    members: vec![
+                        member("claude_vm:a1", "a1", MemberRole::Active, 1),
+                        member("claude_vm:a2", "a2", MemberRole::Active, 2),
+                    ],
+                    ..Default::default()
+                },
+            ],
+            nodes: vec![
+                codex_node("c1"),
+                codex_node("c2"),
+                node_cfg("claude_vm:a1", "a1", 5, 10, 4, 4),
+                node_cfg("claude_vm:a2", "a2", 5, 10, 4, 4),
+            ],
+            ..Default::default()
+        },
+        initial_telemetry: vec![
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("codex_vm:c1"),
+                quota_util_5h_pct: Some(88.0),
+                quota_util_7d_pct: Some(25.0),
+                quota_reset_5h_at_ms: Some(Some(BAN_T0 + 5_000)),
+                quota_reset_7d_at_ms: Some(Some(BAN_T0 + 100_000)),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("codex_vm:c2"),
+                quota_util_5h_pct: Some(50.0),
+                quota_reset_7d_at_ms: Some(Some(BAN_T0 + 100_000)),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:a1"),
+                quota_util_5h_pct: Some(88.0),
+                quota_util_7d_pct: Some(25.0),
+                quota_reset_5h_at_ms: Some(Some(BAN_T0 + 5_000)),
+                quota_reset_7d_at_ms: Some(Some(BAN_T0 + 100_000)),
+                ..Default::default()
+            },
+            NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:a2"),
+                quota_util_5h_pct: Some(50.0),
+                quota_reset_7d_at_ms: Some(Some(BAN_T0 + 100_000)),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    });
+
+    // At BAN_T0: codex `c1` (88% >= limit_5h 80%) is quota-gated while `c2` wins;
+    // claude `a1` (88% >= 85% soft warning) is in restricted_band 1 (`sub_bucket == 1`) while `a2` wins.
+    let rc0 = eng.acquire(codex_req("cf_0", "s_cf_0")).await.unwrap();
+    assert_eq!(rc0.selected_node.node_key, "codex_vm:c2");
+    release_ok(&eng, &rc0.lease_id);
+
+    let ra0 = eng
+        .acquire(req("af_0", "p_claude_fast", "claude-sonnet-4", "s_af_0"))
+        .await
+        .unwrap();
+    assert_eq!(ra0.selected_node.node_key, "claude_vm:a2");
+    assert_eq!(
+        ra0.explain
+            .order
+            .iter()
+            .find(|e| e.node == "claude_vm:a1")
+            .map(|e| e.sub_bucket),
+        Some(1)
+    );
+    release_ok(&eng, &ra0.lease_id);
+
+    // Advance past the 5h reset WITHOUT sending telemetry: both `AtomicNodeFast::snapshot_metrics_fast`
+    // and slow-path snapshots must decay 5h usage to 0.0% while retaining 25% 7d (headroom 7500 > 5000).
+    clock.advance_ms(6_000);
+    let rc1 = eng.acquire(codex_req("cf_1", "s_cf_1")).await.unwrap();
+    assert_eq!(rc1.selected_node.node_key, "codex_vm:c1");
+    assert_eq!(
+        rc1.explain
+            .order
+            .iter()
+            .find(|e| e.node == "codex_vm:c1")
+            .map(|e| e.sub_bucket),
+        Some(0)
+    );
+    release_ok(&eng, &rc1.lease_id);
+
+    let ra1 = eng
+        .acquire(req("af_1", "p_claude_fast", "claude-sonnet-4", "s_af_1"))
+        .await
+        .unwrap();
+    assert_eq!(ra1.selected_node.node_key, "claude_vm:a1");
+    assert_eq!(
+        ra1.explain
+            .order
+            .iter()
+            .find(|e| e.node == "claude_vm:a1")
+            .map(|e| e.sub_bucket),
+        Some(0)
+    );
+    release_ok(&eng, &ra1.lease_id);
 }
 
 /// R8: `deny` Tier-10 nodes that admission accepts but every reservation refuses

@@ -718,13 +718,15 @@ export function PoolsListPage() {
                           调度策略 · 溢出
                         </div>
                         <div className='mt-0.5 truncate font-mono text-[11px] tabular-nums'>
-                          {pool.intra_tier_strategy === 'fill'
-                            ? '填充'
-                            : pool.intra_tier_strategy === 'cache_first'
-                              ? '缓存优先'
-                              : pool.intra_tier_strategy === 'ordered'
-                                ? '顺序'
-                                : '平衡'}{' '}
+                          {pool.intra_tier_strategy === 'inherit'
+                            ? '跟随全局'
+                            : pool.intra_tier_strategy === 'fill'
+                              ? '填充'
+                              : pool.intra_tier_strategy === 'cache_first'
+                                ? '缓存优先'
+                                : pool.intra_tier_strategy === 'ordered'
+                                  ? '顺序'
+                                  : '平衡'}{' '}
                           · {fmtRatePct(metrics.spillRate)}{' '}
                           {pool.session_overflow_policy === 'spill_immediately'
                             ? '满了就换'

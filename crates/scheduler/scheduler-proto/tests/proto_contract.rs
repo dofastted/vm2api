@@ -610,7 +610,7 @@ fn sticky_ssot_fields_backward_compat_and_defaults() {
 #[test]
 fn phase1_pure_rust_ssot_telemetry_live_snapshot_and_idle_first_contracts() {
     let pool_default: PoolConfig = serde_json::from_str(r#"{"id":"pool_idle_def"}"#).unwrap();
-    assert_eq!(pool_default.unbound_idle_first_window_seconds, 3_600);
+    assert_eq!(pool_default.unbound_idle_first_window_seconds, 300);
 
     let pool_disabled: PoolConfig =
         serde_json::from_str(r#"{"id":"pool_idle_off","unbound_idle_first_window_seconds":0}"#)

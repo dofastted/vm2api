@@ -117,6 +117,7 @@ pub struct AtomicNodeFast {
     pub quota_5h_bps: AtomicU32,
     pub quota_7d_bps: AtomicU32,
     pub quota_fable_7d_bps: AtomicU32,
+    pub quota_reset_5h_at_ms: AtomicU64,
     pub quota_reset_7d_at_ms: AtomicU64,
     pub daily_sessions_used: AtomicU32,
     pub last_recent_session_ms: AtomicU64,
@@ -144,6 +145,7 @@ impl Default for AtomicNodeFast {
             quota_5h_bps: AtomicU32::new(0),
             quota_7d_bps: AtomicU32::new(0),
             quota_fable_7d_bps: AtomicU32::new(0),
+            quota_reset_5h_at_ms: AtomicU64::new(0),
             quota_reset_7d_at_ms: AtomicU64::new(0),
             daily_sessions_used: AtomicU32::new(0),
             last_recent_session_ms: AtomicU64::new(0),
@@ -262,11 +264,34 @@ impl AtomicNodeFast {
             max_primary_sessions: cap.max_primary_sessions.unwrap_or(0),
             recent_rpm: self.rpm_count.load(Ordering::Acquire),
             max_rpm: cap.max_rpm.unwrap_or(0),
-            quota_util_5h_pct: (self.quota_5h_bps.load(Ordering::Acquire) as f32) / 100.0,
-            quota_util_7d_pct: (self.quota_7d_bps.load(Ordering::Acquire) as f32) / 100.0,
-            soonest_reset_at_ms: match self.soonest_reset_at_ms.load(Ordering::Acquire) {
-                0 => None,
-                ts => Some(ts),
+            quota_util_5h_pct: {
+                let reset_5h = self.quota_reset_5h_at_ms.load(Ordering::Acquire);
+                if reset_5h > 0 && reset_5h <= now_ms {
+                    0.0
+                } else {
+                    (self.quota_5h_bps.load(Ordering::Acquire) as f32) / 100.0
+                }
+            },
+            quota_util_7d_pct: {
+                let reset_7d = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
+                if reset_7d > 0 && reset_7d <= now_ms {
+                    0.0
+                } else {
+                    (self.quota_7d_bps.load(Ordering::Acquire) as f32) / 100.0
+                }
+            },
+            soonest_reset_at_ms: {
+                let stored_soonest = self.soonest_reset_at_ms.load(Ordering::Acquire);
+                if stored_soonest > now_ms {
+                    Some(stored_soonest)
+                } else {
+                    let reset_5h = self.quota_reset_5h_at_ms.load(Ordering::Acquire);
+                    let reset_7d = self.quota_reset_7d_at_ms.load(Ordering::Acquire);
+                    [reset_5h, reset_7d]
+                        .into_iter()
+                        .filter(|&ts| ts > now_ms)
+                        .min()
+                }
             },
             sink_seq: effective_sink_seq_at(
                 self.sink_seq.load(Ordering::Acquire),
@@ -741,6 +766,8 @@ impl NodeMutable {
             (self.quota_fable_util_7d_pct.clamp(0.0, 100.0) * 100.0).round() as u32,
             Ordering::Release,
         );
+        fast.quota_reset_5h_at_ms
+            .store(self.quota_reset_5h_at_ms.unwrap_or(0), Ordering::Release);
         fast.quota_reset_7d_at_ms
             .store(self.quota_reset_7d_at_ms.unwrap_or(0), Ordering::Release);
         fast.daily_sessions_used
@@ -2190,5 +2217,57 @@ mod saturation_split_tests {
         .build();
         assert!(m.has_free_slot());
         assert!(reasons(&m).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fast_snapshot_quota_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_metrics_fast_decays_expired_quotas_and_unexpired_soonest_reset() {
+        let cap = NodeCapacityConfig {
+            max_concurrency: 4,
+            ..Default::default()
+        };
+        let fast = AtomicNodeFast::default();
+        let node = NodeMutable {
+            quota_util_5h_pct: 82.5,
+            quota_util_7d_pct: 64.0,
+            quota_reset_5h_at_ms: Some(10_000),
+            quota_reset_7d_at_ms: Some(50_000),
+            ..Default::default()
+        };
+        node.sync_fast(&fast);
+
+        // Both windows unexpired: keep reported usage and soonest 5h reset.
+        let before = fast.snapshot_metrics_fast(&cap, 5_000);
+        assert_eq!(before.quota_util_5h_pct, 82.5);
+        assert_eq!(before.quota_util_7d_pct, 64.0);
+        assert_eq!(before.soonest_reset_at_ms, Some(10_000));
+
+        // At 5h boundary (`reset_5h <= now_ms`), 5h usage decays to 0 and soonest advances to 7d.
+        let at_5h_reset = fast.snapshot_metrics_fast(&cap, 10_000);
+        assert_eq!(at_5h_reset.quota_util_5h_pct, 0.0);
+        assert_eq!(at_5h_reset.quota_util_7d_pct, 64.0);
+        assert_eq!(at_5h_reset.soonest_reset_at_ms, Some(50_000));
+
+        // Once 7d also expires (`reset_7d <= now_ms`), both windows decay and soonest clears.
+        let after_both = fast.snapshot_metrics_fast(&cap, 50_000);
+        assert_eq!(after_both.quota_util_5h_pct, 0.0);
+        assert_eq!(after_both.quota_util_7d_pct, 0.0);
+        assert_eq!(after_both.soonest_reset_at_ms, None);
+
+        // Missing reset timestamps (`0`) never trigger spurious expiry decay.
+        let unset_resets = NodeMutable {
+            quota_util_5h_pct: 45.0,
+            quota_util_7d_pct: 30.0,
+            ..Default::default()
+        };
+        unset_resets.sync_fast(&fast);
+        let unset = fast.snapshot_metrics_fast(&cap, 50_000);
+        assert_eq!(unset.quota_util_5h_pct, 45.0);
+        assert_eq!(unset.quota_util_7d_pct, 30.0);
+        assert_eq!(unset.soonest_reset_at_ms, None);
     }
 }
