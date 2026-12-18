@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { ProviderScope } from '@/types/panel-pools'
 import { ChevronDown, ChevronRight, Cpu, Plus, X } from 'lucide-react'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -274,9 +275,8 @@ export function PoolModelSelector({
               placeholder='手动添加模型 ID（如 claude-sonnet-4-6）'
               className='h-7 flex-1 font-mono text-xs'
               onChange={(e) => setManualId(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') {
-                  e.preventDefault()
+              onKeyDown={(event) => {
+                if (consumeSubmitEnter(event)) {
                   addManualModel()
                 }
               }}

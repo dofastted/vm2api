@@ -14,6 +14,7 @@ import {
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -987,12 +988,12 @@ export function VmListPage() {
           aria-label='确认 ID'
           value={resetInput}
           onChange={(e) => setResetInput(e.target.value)}
-          onKeyDown={(e) => {
+          onKeyDown={(event) => {
             if (
-              e.key === 'Enter' &&
               resetInput.trim() === resetTarget?.id &&
               !resetVm.isPending &&
-              resetTarget
+              resetTarget &&
+              consumeSubmitEnter(event)
             ) {
               resetVm.mutate({ id: resetTarget.id, mode: resetMode })
             }
@@ -1061,12 +1062,12 @@ export function VmListPage() {
           aria-label='确认 ID'
           value={deleteInput}
           onChange={(e) => setDeleteInput(e.target.value)}
-          onKeyDown={(e) => {
+          onKeyDown={(event) => {
             if (
-              e.key === 'Enter' &&
               deleteInput.trim() === deleteTarget?.id &&
               !deleteVm.isPending &&
-              !deleteBlocked
+              !deleteBlocked &&
+              consumeSubmitEnter(event)
             ) {
               deleteVm.mutate({
                 id: deleteTarget.id,

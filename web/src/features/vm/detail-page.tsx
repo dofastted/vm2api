@@ -26,6 +26,7 @@ import {
   vmCost,
   weeklySplitInfo,
 } from '@/lib/fable-status'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { isCodexVm, slotCodeOf, slotDisplayTitle } from '@/lib/vm-kind'
 import {
   accountStatus,
@@ -852,11 +853,11 @@ export function VmDetailBody({
             aria-label='确认 ID'
             value={resetInput}
             onChange={(e) => setResetInput(e.target.value)}
-            onKeyDown={(e) => {
+            onKeyDown={(event) => {
               if (
-                e.key === 'Enter' &&
                 resetInput.trim() === id &&
-                !resetVm.isPending
+                !resetVm.isPending &&
+                consumeSubmitEnter(event)
               ) {
                 resetVm.mutate(resetMode)
               }

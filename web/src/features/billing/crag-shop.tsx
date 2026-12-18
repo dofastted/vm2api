@@ -2122,27 +2122,20 @@ function ShopOrders({
     const feedback = (value: ApplicationFeedback) =>
       setApplications((prior) => ({ ...prior, [order.order_id]: value }))
     const requestOrder = async (apply: boolean) => {
-      const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 15_000)
-      try {
-        const updated = await request<Order>(
-          `${root}/orders/${encodeURIComponent(order.order_id)}${apply ? '/apply' : ''}`,
-          {
-            ...(apply ? { method: 'POST', body: '{}' } : {}),
-            signal: controller.signal,
-          }
+      const updated = await request<Order>(
+        `${root}/orders/${encodeURIComponent(order.order_id)}${apply ? '/apply' : ''}`,
+        {
+          ...(apply ? { method: 'POST', body: '{}' } : {}),
+          signal: AbortSignal.timeout(15_000),
+        }
+      )
+      if (updated.order_id !== order.order_id) throw new Error('order mismatch')
+      setOrders((prior) =>
+        prior?.map((item) =>
+          item.order_id === updated.order_id ? updated : item
         )
-        if (updated.order_id !== order.order_id)
-          throw new Error('order mismatch')
-        setOrders((prior) =>
-          prior?.map((item) =>
-            item.order_id === updated.order_id ? updated : item
-          )
-        )
-        return updated
-      } finally {
-        clearTimeout(timeout)
-      }
+      )
+      return updated
     }
     const confirm = async (updated: Order) => {
       if (updated.activation?.state !== 'active') return false
