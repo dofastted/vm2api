@@ -210,6 +210,7 @@ pub(super) struct UnifiedUsageLogMeta {
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) outbound_capture: Option<DebugOutboundCapture>,
     pub(super) response_capture: Option<DebugResponseCapture>,
+    pub(super) intercept: Option<String>,
 }
 
 pub(super) fn committed_stream_log_outcome(
@@ -596,6 +597,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
                 user_agent,
                 jev_state: jev_state.map(str::to_owned),
+                intercept: meta.intercept,
                 ..UsageLogRow::default()
             };
             let inbound_val = if meta.log_cfg.is_debug() || observability.is_some() {
@@ -1085,6 +1087,7 @@ impl FailoverRunner {
             inbound_device_id: snap.inbound_device_id,
             ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
             user_agent,
+            intercept: snap.intercept,
             ..UsageLogRow::default()
         };
         let inbound_val = if log_cfg.is_debug() || self.observability().is_some() {
@@ -1230,6 +1233,7 @@ impl FailoverRunner {
         err_code: &str,
         err_message: &str,
         rendered: &RenderedClientResponse,
+        pre_dispatch_intercept: Option<&str>,
         selected: Option<(&str, &str, i32, Option<&gateway_risk::AccountBlock>)>,
     ) {
         if log_cfg.is_off() {
@@ -1300,6 +1304,7 @@ impl FailoverRunner {
             error_message: Some(err_message.to_owned()),
             error_details,
             jev_state,
+            intercept: pre_dispatch_intercept.map(str::to_owned),
             session_id: session_id_for_log(facts.session_key.as_deref()),
             scheduler_session_id: session_id_for_log(effective_pre_session_id),
             reasoning_effort,
@@ -1316,7 +1321,9 @@ impl FailoverRunner {
             if let Some(block) = block {
                 row.via = block.via.clone().or(row.via);
                 row.final_state = block.final_state.clone().or(row.final_state);
-                row.intercept = block.intercept.clone();
+                if block.intercept.is_some() {
+                    row.intercept = block.intercept.clone();
+                }
             }
         }
         let inbound_ref = if log_cfg.is_debug() || self.observability().is_some() {

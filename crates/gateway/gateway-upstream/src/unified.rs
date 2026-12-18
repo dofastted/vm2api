@@ -146,8 +146,9 @@ use gateway_proto::{
     session_context_discriminator, uuid_from_seed,
 };
 use gateway_risk::{
-    ClaudeAdmissionCheck, ClaudeAdmissionOutcome, ClientClass, GEMINI_429_REFUSAL_REASON,
-    GEMINI_429_SESSION_REASON, PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput,
+    AccountReviewOutcome, ClaudeAdmissionCheck, ClaudeAdmissionOutcome, ClientClass,
+    GEMINI_429_REFUSAL_REASON, GEMINI_429_SESSION_REASON, PreDispatchBodyContext,
+    PreDispatchDecision, PreDispatchInput, PreDispatchSelectionOutcome,
     UpstreamRefusalRememberInput, classify_upstream_400_error, derive_gemini_prefix_seed_from_json,
     derive_gemini_stateless_session_id, gemini_429_flavour_details, is_gemini_ban_eligible_429,
     is_gemini_ban_eligible_429_message, is_gemini_individual_quota_text,
@@ -444,6 +445,7 @@ impl FailoverRunner {
             jev_downgrade_pool_id,
             jev_state,
             account_review,
+            pre_dispatch_intercept,
         } = match self
             .evaluate_unified_pre_dispatch_gate(pre_dispatch::PreDispatchGateInput {
                 ctx: &ctx,
@@ -907,61 +909,73 @@ impl FailoverRunner {
                 node.node_id.as_str(),
                 account_id.as_str(),
             );
+            let mut attempt_intercept = pre_dispatch_intercept.clone();
             if let (Some(review), Some(vm)) = (&account_review, &vm_rec) {
                 let result = tokio::time::timeout_at(
                     deadline.into(),
-                    review.blocked(
+                    review.evaluate(
                         &vm.vm_id,
                         node.node_type == NodeType::CodexVm,
                         vm.plan_tier.as_deref(),
                     ),
                 )
                 .await;
-                if !matches!(result, Ok(None)) {
-                    if let Some((guard, _)) = active_lease.take() {
-                        guard.release_aborted(Some("account_review".into()));
+                match result {
+                    Ok(AccountReviewOutcome::Pass { intercept }) => {
+                        if intercept.is_some() {
+                            attempt_intercept = intercept;
+                        }
                     }
-                    let block = result.ok().flatten();
-                    let err = match &block {
-                        Some(b) => CanonicalStreamError {
-                            code: b.code.clone(),
-                            message: b.message.clone(),
-                            status: b.status,
-                            retryable: false,
-                            is_context_length_exceeded: false,
-                        },
-                        None => CanonicalStreamError {
-                            code: CompactString::const_new("gateway_timeout"),
-                            message: "account review exceeded pre-commit deadline".to_owned(),
-                            status: 504,
-                            retryable: true,
-                            is_context_length_exceeded: false,
-                        },
-                    };
-                    let mut rendered = write_error_as(inbound_proto, &err);
-                    if err.code == "refusal_guard" {
-                        rendered = with_no_retry_header(rendered);
+                    other => {
+                        if let Some((guard, _)) = active_lease.take() {
+                            guard.release_aborted(Some("account_review".into()));
+                        }
+                        let block = match other {
+                            Ok(AccountReviewOutcome::Block(b)) => Some(b),
+                            _ => None,
+                        };
+                        let err = match &block {
+                            Some(b) => CanonicalStreamError {
+                                code: b.code.clone(),
+                                message: b.message.clone(),
+                                status: b.status,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            },
+                            None => CanonicalStreamError {
+                                code: CompactString::const_new("gateway_timeout"),
+                                message: "account review exceeded pre-commit deadline".to_owned(),
+                                status: 504,
+                                retryable: true,
+                                is_context_length_exceeded: false,
+                            },
+                        };
+                        let mut rendered = write_error_as(inbound_proto, &err);
+                        if err.code == "refusal_guard" {
+                            rendered = with_no_retry_header(rendered);
+                        }
+                        self.record_pre_dispatch_block_log(
+                            &ctx,
+                            &facts,
+                            log_cfg,
+                            effective_pre_session_id.as_deref(),
+                            effective_device_id.as_deref(),
+                            gemini_ban_session_id.as_deref(),
+                            started_at,
+                            inbound_body_json,
+                            &err.code,
+                            &err.message,
+                            &rendered,
+                            attempt_intercept.as_deref(),
+                            Some((
+                                &logged_vm_id,
+                                &account_id,
+                                total_hops as i32,
+                                block.as_ref(),
+                            )),
+                        );
+                        return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                     }
-                    self.record_pre_dispatch_block_log(
-                        &ctx,
-                        &facts,
-                        log_cfg,
-                        effective_pre_session_id.as_deref(),
-                        effective_device_id.as_deref(),
-                        gemini_ban_session_id.as_deref(),
-                        started_at,
-                        inbound_body_json,
-                        &err.code,
-                        &err.message,
-                        &rendered,
-                        Some((
-                            &logged_vm_id,
-                            &account_id,
-                            total_hops as i32,
-                            block.as_ref(),
-                        )),
-                    );
-                    return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                 }
             }
             inflight_guard.update_phase(|m| {
@@ -1179,6 +1193,7 @@ impl FailoverRunner {
                         outbound_capture: None,
                         error_details: None,
                         refusal: false,
+                        intercept: attempt_intercept.clone(),
                     };
                 let chosen_sub_key = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
                     if let Some(ref ep) = ep_rec {
@@ -1867,6 +1882,7 @@ impl FailoverRunner {
                             outbound_capture: err_outbound_capture.clone(),
                             error_details: None,
                             refusal,
+                            intercept: attempt_intercept.clone(),
                         }
                     };
 
@@ -2990,6 +3006,7 @@ impl FailoverRunner {
                                             effective_cache_ttl,
                                             effective_fast_mode,
                                             jev_state: &jev_state,
+                                            intercept: &attempt_intercept,
                                             started_at,
                                             deadline,
                                             inflight_token: &inflight_token,
@@ -3182,6 +3199,7 @@ impl FailoverRunner {
                                         effective_cache_ttl,
                                         effective_fast_mode,
                                         jev_state: &jev_state,
+                                        intercept: &attempt_intercept,
                                         started_at,
                                         deadline,
                                         inflight_token: &inflight_token,
@@ -3893,6 +3911,7 @@ impl FailoverRunner {
                         let acct_id_str = slot_ctx.account_id.to_string();
                         let outbound_epoch_str = attempt_outbound_epoch.clone();
                         let jev_state_clone = jev_state.clone();
+                        let intercept_clone = attempt_intercept.clone();
                         let client_session_clone = effective_client_session_id.clone();
                         let resume_session_key_clone = (!is_official_aux
                             && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens)
@@ -4011,6 +4030,7 @@ impl FailoverRunner {
                                 effective_cache_ttl,
                                 effective_fast_mode,
                                 jev_state_clone,
+                                intercept_clone,
                             },
                         ));
 
@@ -4355,6 +4375,7 @@ impl FailoverRunner {
                     let acct_id_str = slot_ctx.account_id.to_string();
                     let outbound_epoch_str = attempt_outbound_epoch.clone();
                     let jev_state_clone = jev_state.clone();
+                    let intercept_clone = attempt_intercept.clone();
                     let client_session_clone = facts.session_key.clone();
                     let resume_session_key_clone = (!is_official_aux
                         && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens)
@@ -4507,6 +4528,7 @@ impl FailoverRunner {
                             effective_cache_ttl,
                             effective_fast_mode,
                             jev_state_clone,
+                            intercept_clone,
                             codex_receipt,
                             stream_outbound_capture,
                             client_cancel: Some(client_cancel.clone()),

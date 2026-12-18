@@ -2,8 +2,8 @@
 
 use super::super::*;
 use super::support::{
-    CaptureLogSink, NoopAuthStore, QaAllowAllGate, QaTestAuthStore, QaTestLogSink,
-    spawn_qa_mock_server,
+    CaptureLogSink, NoopAuthStore, QaAllowAllGate, QaTestAuthStore, QaTestFleetStore,
+    QaTestLogSink, make_qa_endpoint, spawn_qa_mock_server,
 };
 use gateway_proto::convert::parse_inbound_normalized;
 use gateway_proto::wire::anthropic::record_anthropic_signature_owner;
@@ -4067,6 +4067,353 @@ pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert!(auth_store.take_deltas().is_empty());
     }
+
+    srv_handle.abort();
+}
+
+pub(super) async fn intercept_propagates_across_all_four_usage_log_paths() {
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+        PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const PASS_INTERCEPT: &str = r#"{"kind":"pass","by":"jev","keyword":"","rule":""}"#;
+    const BLOCK_INTERCEPT: &str = r#"{"kind":"block","by":"jev","keyword":"abuse","rule":""}"#;
+
+    struct StubLicense;
+    impl gateway_risk::CragLicenseVerifier for StubLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    struct ModeGate {
+        block_mode: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl gateway_risk::PreDispatchGate for ModeGate {
+        async fn evaluate(
+            &self,
+            _: &gateway_risk::PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, gateway_risk::RiskError> {
+            Ok(PreDispatchDecision::Allow)
+        }
+
+        async fn evaluate_for_selection(
+            &self,
+            _: &gateway_risk::PreDispatchInput<'_>,
+            _: &PreDispatchBodyContext<'_>,
+        ) -> Result<PreDispatchSelectionOutcome, gateway_risk::RiskError> {
+            if self.block_mode.load(Ordering::SeqCst) {
+                Ok(PreDispatchSelectionOutcome {
+                    decision: PreDispatchDecision::Block {
+                        http_status: 400,
+                        code: CompactString::const_new("policy_blocked"),
+                        message: "请求被协议拦截: 决策模型判定违规".to_owned(),
+                    },
+                    account_review: None,
+                    intercept: Some(BLOCK_INTERCEPT.to_owned()),
+                })
+            } else {
+                Ok(PreDispatchSelectionOutcome {
+                    decision: PreDispatchDecision::Allow,
+                    account_review: None,
+                    intercept: Some(PASS_INTERCEPT.to_owned()),
+                })
+            }
+        }
+    }
+
+    let mode = Arc::new(AtomicUsize::new(0));
+    let mode_srv = Arc::clone(&mode);
+    let (base_url, srv_handle) = spawn_qa_mock_server(move |_req| {
+        let cur = mode_srv.load(Ordering::SeqCst);
+        async move {
+            match cur {
+                0 => {
+                    let reply = r#"{"id":"msg_ns","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#;
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(reply)))
+                        .unwrap()
+                }
+                1 => {
+                    let sse = concat!(
+                        "event: message_start\n",
+                        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_st\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":7,\"output_tokens\":0}}}\n\n",
+                        "event: content_block_start\n",
+                        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\n",
+                        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+                        "event: content_block_stop\n",
+                        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                        "event: message_delta\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+                        "event: message_stop\n",
+                        "data: {\"type\":\"message_stop\"}\n\n"
+                    );
+                    http::Response::builder()
+                        .status(200)
+                        .header("content-type", "text/event-stream")
+                        .body(http_body_util::Full::new(Bytes::from(sse)))
+                        .unwrap()
+                }
+                _ => {
+                    let err_body = r#"{"type":"error","error":{"type":"invalid_request_error","message":"bad prompt parameter"}}"#;
+                    http::Response::builder()
+                        .status(400)
+                        .header("content-type", "application/json")
+                        .body(http_body_util::Full::new(Bytes::from(err_body)))
+                        .unwrap()
+                }
+            }
+        }
+    })
+    .await;
+
+    let engine = Arc::new(SchedulerEngine::new(
+        scheduler_core::EngineOptions::default(),
+    ));
+    engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-intercept"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: NodeKey::from("api_endpoint:ant-int"),
+                node_type: NodeType::ApiEndpoint,
+                node_id: CompactString::const_new("ant-int"),
+                provider: Provider::Anthropic,
+                protocol: Some(CompactString::const_new("anthropic")),
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 1,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: vec![PoolMemberConfig {
+                    node_key: NodeKey::from("api_endpoint:ant-int"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ant-int"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let fleet = Arc::new(QaTestFleetStore {
+        routing: Value::Null,
+        endpoints: vec![make_qa_endpoint("ant-int", &base_url, "anthropic", true)],
+    });
+    let log_sink = Arc::new(CaptureLogSink::new());
+    let gate = Arc::new(ModeGate {
+        block_mode: std::sync::atomic::AtomicBool::new(false),
+    });
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(QaTestAuthStore),
+        fleet.clone(),
+        log_sink.clone(),
+        gate.clone(),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(StubLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+
+    let api_key = ApiKeyAuthRecord {
+        id: CompactString::const_new("ak-int"),
+        status: CompactString::const_new("active"),
+        tier_policy: Some(json!({ "category": "api" })),
+        allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+        ..Default::default()
+    };
+
+    let wait_for_usage = |sink: Arc<CaptureLogSink>| async move {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let rows = sink.take_usage_rows();
+            if !rows.is_empty() {
+                return rows;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for usage log row"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+
+    let make_anthropic_req = |req_id: &'static str, stream: bool| UnifiedRequestContext {
+        request_id: CompactString::const_new(req_id),
+        method: "POST".to_owned(),
+        path: "/v1/messages".to_owned(),
+        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from(
+            serde_json::to_vec(&json!({
+                "model": "claude-sonnet-4-6",
+                "stream": stream,
+                "max_tokens": 64,
+                "messages": [{ "role": "user", "content": "hello" }]
+            }))
+            .unwrap(),
+        ),
+        api_key: api_key.clone(),
+        client_ip: None,
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+
+    // 1a. Non-streaming (native Anthropic JSON) -> persists PASS_INTERCEPT
+    mode.store(0, Ordering::SeqCst);
+    let out_ns = runner
+        .execute_unified(make_anthropic_req("req-int-nonstream", false))
+        .await
+        .unwrap();
+    assert!(matches!(out_ns, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200));
+    let rows_ns = wait_for_usage(Arc::clone(&log_sink)).await;
+    assert_eq!(rows_ns.len(), 1);
+    assert_eq!(rows_ns[0].intercept.as_deref(), Some(PASS_INTERCEPT));
+
+    // 1b. Non-streaming (collected cross-protocol: OpenAI Chat -> Anthropic) -> persists PASS_INTERCEPT
+    mode.store(0, Ordering::SeqCst);
+    let out_ns_col = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-int-nonstream-collected"),
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                serde_json::to_vec(&json!({
+                    "model": "claude-sonnet-4-6",
+                    "stream": false,
+                    "messages": [{ "role": "user", "content": "hello" }]
+                }))
+                .unwrap(),
+            ),
+            api_key: api_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(out_ns_col, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 200)
+    );
+    let rows_ns_col = wait_for_usage(Arc::clone(&log_sink)).await;
+    assert_eq!(rows_ns_col.len(), 1);
+    assert_eq!(rows_ns_col[0].intercept.as_deref(), Some(PASS_INTERCEPT));
+
+    // 2a. Streaming (raw SSE fast-path) -> persists PASS_INTERCEPT
+    mode.store(1, Ordering::SeqCst);
+    let out_raw = runner
+        .execute_unified(make_anthropic_req("req-int-stream-raw", true))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Stream(mut stream_raw) = out_raw else {
+        panic!("expected streaming response for raw SSE path");
+    };
+    while stream_raw.body_rx.recv().await.is_some() {}
+    let rows_raw = wait_for_usage(Arc::clone(&log_sink)).await;
+    assert_eq!(rows_raw.len(), 1);
+    assert_eq!(rows_raw[0].intercept.as_deref(), Some(PASS_INTERCEPT));
+
+    // 2b. Streaming (decoded stream path: OpenAI Chat inbound -> Anthropic upstream) -> persists PASS_INTERCEPT
+    mode.store(1, Ordering::SeqCst);
+    let out_dec = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-int-stream-decoded"),
+            method: "POST".to_owned(),
+            path: "/v1/chat/completions".to_owned(),
+            endpoint_kind: InboundEndpointKind::OpenAiChatCompletions,
+            headers: HeaderMap::new(),
+            raw_body: Bytes::from(
+                serde_json::to_vec(&json!({
+                    "model": "claude-sonnet-4-6",
+                    "stream": true,
+                    "messages": [{ "role": "user", "content": "hello" }]
+                }))
+                .unwrap(),
+            ),
+            api_key: api_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Stream(mut stream_dec) = out_dec else {
+        panic!("expected streaming response for decoded stream path");
+    };
+    while stream_dec.body_rx.recv().await.is_some() {}
+    let rows_dec = wait_for_usage(Arc::clone(&log_sink)).await;
+    assert_eq!(rows_dec.len(), 1);
+    assert_eq!(rows_dec[0].intercept.as_deref(), Some(PASS_INTERCEPT));
+
+    // 3. Terminal error (upstream non-retryable 400) -> persists PASS_INTERCEPT
+    mode.store(2, Ordering::SeqCst);
+    let out_err = runner
+        .execute_unified(make_anthropic_req("req-int-terminal-err", false))
+        .await
+        .unwrap();
+    assert!(matches!(out_err, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 400));
+    let rows_err = wait_for_usage(Arc::clone(&log_sink)).await;
+    assert_eq!(rows_err.len(), 1);
+    assert_eq!(rows_err[0].intercept.as_deref(), Some(PASS_INTERCEPT));
+
+    // 4. Pre-dispatch block (via unified/pre_dispatch.rs) -> persists BLOCK_INTERCEPT
+    gate.block_mode.store(true, Ordering::SeqCst);
+    let out_blk = runner
+        .execute_unified(make_anthropic_req("req-int-pre-block", false))
+        .await
+        .unwrap();
+    assert!(matches!(out_blk, UnifiedExecutionOutcome::Immediate(r) if r.status.as_u16() == 400));
+    let rows_blk = wait_for_usage(Arc::clone(&log_sink)).await;
+    assert_eq!(rows_blk.len(), 1);
+    assert_eq!(rows_blk[0].intercept.as_deref(), Some(BLOCK_INTERCEPT));
 
     srv_handle.abort();
 }

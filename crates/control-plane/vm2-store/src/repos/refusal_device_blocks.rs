@@ -88,18 +88,12 @@ impl DeviceRow {
         }
     }
 
-    /// `banExpiry(row)`: stored end, or first_seen + 60 min for rows saved without one.
-    fn expiry(&self) -> String {
-        if let Some(e) = self.expires_at.as_ref().filter(|e| !e.is_empty()) {
-            return e.clone();
-        }
-        let since = parse_date_ms(&self.first_seen_at).unwrap_or(0);
-        iso_from_ms(since + MAX_TIMED_BAN_MINUTES * 60_000)
-    }
-
-    /// `banActive(row, now)`.
+    /// `banActive(row, now)`: permanent bans (`expires_at IS NULL`) stay active; timed bans expire at `expires_at`.
     fn active(&self, now_ms: i64) -> bool {
-        parse_date_ms(&self.expiry()).is_some_and(|t| t > now_ms)
+        match self.expires_at.as_deref().filter(|e| !e.is_empty()) {
+            None => true,
+            Some(e) => parse_date_ms(e).is_some_and(|t| t > now_ms),
+        }
     }
 
     fn to_rec(&self) -> DeviceBanRecord {
@@ -119,7 +113,7 @@ impl DeviceRow {
                 .unwrap_or_else(|| self.device_id.clone()),
             session_id: self.session_id.clone(),
             violations: self.violations as i64,
-            expires_at: self.expiry(),
+            expires_at: self.expires_at.clone().filter(|e| !e.is_empty()),
             created: None,
         }
     }
@@ -139,7 +133,7 @@ pub struct DeviceBanRecord {
     pub identity_value: String,
     pub session_id: Option<String>,
     pub violations: i64,
-    pub expires_at: String,
+    pub expires_at: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub created: Option<bool>,
 }
@@ -326,6 +320,16 @@ impl RefusalDeviceBlocksRepo {
         let id = js_trim(device_id);
         let c = self.store.db().hot().await?;
         get_active(&c, id, self.store.now_ms()).await
+    }
+
+    /// Raw stored ban record regardless of expiration (used by admin unban/cleanup paths).
+    pub async fn get_raw(&self, device_id: &str) -> Result<Option<DeviceBanRecord>> {
+        let id = js_trim(device_id);
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let c = self.store.db().hot().await?;
+        Ok(get_row(&c, id).await?.map(|r| r.to_rec()))
     }
 
     /// `findBan(identity, now, accepts)`.
@@ -599,6 +603,23 @@ impl RefusalDeviceBlocksRepo {
             .collect())
     }
 
+    /// All stored bans (active, permanent, and expired), latest first, for the admin panel.
+    pub async fn list_all(&self, limit: Option<i64>) -> Result<Vec<DeviceBanRecord>> {
+        let n = clamp_limit(limit, 200, 500);
+        let c = self.store.db().heavy().await?;
+        let rows = c
+            .query(
+                "SELECT * FROM refusal_device_blocks ORDER BY last_seen_at DESC, device_id LIMIT $1",
+                &[&n],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(DeviceRow::from_row)
+            .map(|r| r.to_rec())
+            .collect())
+    }
+
     pub async fn count(&self) -> Result<i64> {
         let c = self.store.db().hot().await?;
         Ok(
@@ -631,5 +652,49 @@ impl RefusalDeviceBlocksRepo {
         drop(c);
         self.changed();
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_row(expires_at: Option<&str>) -> DeviceRow {
+        DeviceRow {
+            device_id: "risk:abc".into(),
+            first_seen_at: "2026-01-01T00:00:00.000Z".into(),
+            last_seen_at: "2026-01-01T00:05:00.000Z".into(),
+            hit_count: 3,
+            source_request_id: Some("req-1".into()),
+            fingerprint: None,
+            reason: Some("refusal_guard".into()),
+            subject_kind: "device".into(),
+            identity_value: Some("dev-1".into()),
+            session_id: Some("sess-1".into()),
+            violations: 3,
+            expires_at: expires_at.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn permanent_ban_stays_active_and_preserves_null_expires_at() {
+        let row = sample_row(None);
+        let far_future = parse_date_ms("2027-01-01T00:00:00.000Z").unwrap();
+        assert!(row.active(far_future));
+        let rec = row.to_rec();
+        assert_eq!(rec.expires_at, None);
+    }
+
+    #[test]
+    fn timed_ban_active_before_expiry_and_inactive_after() {
+        let row = sample_row(Some("2026-01-01T01:00:00.000Z"));
+        let before = parse_date_ms("2026-01-01T00:30:00.000Z").unwrap();
+        let after = parse_date_ms("2026-01-01T01:00:01.000Z").unwrap();
+        assert!(row.active(before));
+        assert!(!row.active(after));
+        assert_eq!(
+            row.to_rec().expires_at.as_deref(),
+            Some("2026-01-01T01:00:00.000Z")
+        );
     }
 }

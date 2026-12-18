@@ -1219,6 +1219,7 @@ pub(super) struct LastAttemptLogSnapshot {
     pub(super) outbound_capture: Option<DebugOutboundCapture>,
     pub(super) error_details: Option<String>,
     pub(super) refusal: bool,
+    pub(super) intercept: Option<String>,
 }
 
 pub(super) fn pending_from_pre_commit_sse_error(

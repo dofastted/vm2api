@@ -88,6 +88,7 @@ pub(super) struct RawSseStreamTaskArgs {
     pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
     pub(super) effective_fast_mode: bool,
     pub(super) jev_state_clone: Option<String>,
+    pub(super) intercept_clone: Option<String>,
 }
 
 pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
@@ -150,6 +151,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
         effective_cache_ttl,
         effective_fast_mode,
         jev_state_clone,
+        intercept_clone,
     } = args;
     let _stream_inflight = stream_inflight;
     let mut inflight_guard = inflight_guard;
@@ -604,6 +606,7 @@ pub(super) async fn run_raw_sse_stream_task(args: RawSseStreamTaskArgs) {
             log_cfg,
             outbound_capture: raw_outbound_capture,
             response_capture,
+            intercept: intercept_clone,
         },
     )
     .await;
@@ -691,6 +694,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
     pub(super) effective_fast_mode: bool,
     pub(super) jev_state_clone: Option<String>,
+    pub(super) intercept_clone: Option<String>,
     pub(super) codex_receipt: Option<CodexReceipt>,
     pub(super) stream_outbound_capture: Option<DebugOutboundCapture>,
     pub(super) client_cancel: Option<crate::codex_ws::CancelToken>,
@@ -1070,6 +1074,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         effective_cache_ttl,
         effective_fast_mode,
         jev_state_clone,
+        intercept_clone,
         codex_receipt,
         stream_outbound_capture,
         client_cancel,
@@ -1948,6 +1953,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                     log_cfg,
                     outbound_capture: stream_outbound_capture,
                     response_capture: debug_resp_tap,
+                    intercept: intercept_clone,
                 },
             )
             .await;
