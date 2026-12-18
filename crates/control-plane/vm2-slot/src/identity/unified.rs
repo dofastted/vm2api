@@ -940,7 +940,7 @@ pub(crate) fn write_file_atomic_mode_644(dest: &str, bytes: &[u8]) -> std::io::R
 
 /// `overwriteRegularFileInPlaceOrCreate(dest, bytes)`: an existing regular file
 /// keeps its inode (single-file `:ro` bind mounts); otherwise temp + rename 0644.
-fn overwrite_in_place_or_create(dest: &str, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn overwrite_in_place_or_create(dest: &str, bytes: &[u8]) -> std::io::Result<()> {
     let dir = jspath::dirname(dest);
     super::mkdir_p_755(&dir)?;
     let existing = match fs::symlink_metadata(dest) {

@@ -1733,6 +1733,10 @@ pub async fn create_options(State(state): State<PanelState>) -> Response {
     if let Value::Object(m) = rt.afo_view() {
         data.extend(m);
     }
+    // The shared hand-filled specs and shared computer database the slot may be built from.
+    if let Value::Object(m) = crate::handlers::computer_specs::create_options_sources(&state) {
+        data.extend(m);
+    }
     ok(Value::Object(data))
 }
 

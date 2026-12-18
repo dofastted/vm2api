@@ -17,16 +17,20 @@ use crate::env::SlotEnv;
 use crate::jscompat_local::json::{self as jsjson, JsObject, JsValue, js_trim};
 use crate::jscompat_local::path as jspath;
 use crate::kind::{
-    DEFAULT_SLOT_USER, ModeOpts, is_kvm_runtime, is_valid_slot_username, slot_home, slot_user,
+    DEFAULT_SLOT_USER, ModeOpts, guest_safe_locale, is_kvm_runtime, is_valid_slot_username,
+    slot_home, slot_user, str_or_empty,
 };
 use crate::machine_profile::valid_timezone;
 
 use super::computer::fingerprint_dir;
 use super::profile::{nullish, string_nullish, string_or_empty};
-use super::unified::{ZONEINFO_ROOT, sync_computer_system_timezone, write_file_atomic_mode_644};
+use super::unified::{
+    ZONEINFO_ROOT, overwrite_in_place_or_create, sync_computer_system_timezone,
+    write_file_atomic_mode_644,
+};
 use super::workstation::STANDARD_LOCALE;
 
-const FORBIDDEN_PRESET_ENV_KEYS: [&str; 13] = [
+pub const FORBIDDEN_PRESET_ENV_KEYS: [&str; 13] = [
     "CLAUDE_CODE_ATTRIBUTION_HEADER",
     "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
@@ -186,7 +190,10 @@ pub fn sync_slot_identity_timezone_and_preset(
             _ => None,
         }
     });
-    let next = sanitize_slot_preset_object(existing.as_ref(), &zone, &locale, telemetry);
+    // The preset's `LANG` / `LC_ALL` override the guest process env, so they carry the
+    // locale the guest image can load; `locale` (returned below) stays the slot's tag.
+    let env_locale = guest_safe_locale(&str_or_empty(vm.get("kernel")), &locale);
+    let next = sanitize_slot_preset_object(existing.as_ref(), &zone, &env_locale, telemetry);
     let next_raw = format!("{}\n", jsjson::stringify_pretty(&JsValue::Object(next)));
     let preset_changed = prev_raw != next_raw;
     if preset_changed || !Path::new(&preset_path).exists() {
@@ -196,6 +203,23 @@ pub fn sync_slot_identity_timezone_and_preset(
             std::os::unix::fs::PermissionsExt::from_mode(0o755),
         );
         let _ = write_file_atomic_mode_644(&preset_path, next_raw.as_bytes());
+    }
+    // A macOS computer's managed settings also live where Claude Code looks on a Mac
+    // (`/Library/Application Support/ClaudeCode`, mounted read-only from `system/Library`).
+    if Path::new(&jspath::join(&[&comp, "macos_persona.json"])).is_file() {
+        let mac_dir = jspath::join(&[
+            &comp,
+            "system",
+            "Library",
+            "Application Support",
+            "ClaudeCode",
+            "managed-settings.d",
+        ]);
+        let mac_path = jspath::join(&[&mac_dir, "10-slot-preset.json"]);
+        if fs::read(&mac_path).ok().as_deref() != Some(next_raw.as_bytes()) {
+            let _ = super::mkdir_p_755(&mac_dir);
+            let _ = write_file_atomic_mode_644(&mac_path, next_raw.as_bytes());
+        }
     }
     let zoneinfo = opts
         .zoneinfo_root
@@ -409,8 +433,12 @@ pub fn ensure_docker_slot_passwd_files(
         .map_err(|e| e.to_string())?;
     let passwd_path = jspath::join(&[&dir, "passwd"]);
     let group_path = jspath::join(&[&dir, "group"]);
-    write_file_atomic_mode_644(&passwd_path, passwd.as_bytes()).map_err(|e| e.to_string())?;
-    write_file_atomic_mode_644(&group_path, group.as_bytes()).map_err(|e| e.to_string())?;
+    // Docker bind-mounts these as `/etc/passwd` / `/etc/group`. A path that is missing at
+    // `docker run` time is created as a *directory* by the daemon, and an interrupted creator can
+    // leave one behind: replace any non-regular file instead of failing the rename, so the slot
+    // does not stay offline (`runtime_start_failed`).
+    overwrite_in_place_or_create(&passwd_path, passwd.as_bytes()).map_err(|e| e.to_string())?;
+    overwrite_in_place_or_create(&group_path, group.as_bytes()).map_err(|e| e.to_string())?;
     let mut out = JsObject::new();
     out.set("dir", dir);
     out.set("passwdPath", passwd_path);
@@ -420,4 +448,172 @@ pub fn ensure_docker_slot_passwd_files(
     out.set("gid", crate::engine::js_number(Some(gid)));
     out.set("homeDir", home);
     Ok(out)
+}
+
+#[cfg(test)]
+mod runtime_etc_tests {
+    use super::*;
+
+    /// A directory left at `runtime-etc/passwd` / `group` (Docker creates one when the bind
+    /// source is missing at `docker run`) must be replaced by the regular file, not fail the
+    /// write and keep the slot offline.
+    #[test]
+    fn passwd_files_replace_a_stale_directory() {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-runtime-etc-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4).unwrap()
+        ));
+        let root_s = root.to_string_lossy().to_string();
+        let vm = JsValue::Object(
+            JsObject::new()
+                .with("id", "vm-07")
+                .with("fingerprint", JsObject::new().with("username", "alice")),
+        );
+        let etc = jspath::join(&[&fingerprint_dir(&root_s, "vm-07"), "runtime-etc"]);
+        for name in ["passwd", "group"] {
+            let p = Path::new(&etc).join(name);
+            fs::create_dir_all(p.join("leftover")).unwrap();
+            fs::write(p.join("leftover").join("x"), b"x").unwrap();
+        }
+        let env = SlotEnv::empty();
+        let out = ensure_docker_slot_passwd_files(
+            &root_s,
+            &vm,
+            &JsValue::from(10007.0),
+            &JsValue::from(987.0),
+            "",
+            "",
+            &env,
+        )
+        .expect("stale directories must be replaced");
+        for key in ["passwdPath", "groupPath"] {
+            let p = out.get(key).map(JsValue::to_js_string).unwrap();
+            let meta = fs::symlink_metadata(&p).unwrap();
+            assert!(meta.is_file(), "{key} must be a regular file");
+        }
+        let passwd = fs::read_to_string(Path::new(&etc).join("passwd")).unwrap();
+        assert!(passwd.contains("alice:x:10007:987:"), "{passwd}");
+        // A second run keeps it a regular file (inode-preserving overwrite).
+        ensure_docker_slot_passwd_files(
+            &root_s,
+            &vm,
+            &JsValue::from(10007.0),
+            &JsValue::from(987.0),
+            "",
+            "",
+            &env,
+        )
+        .unwrap();
+        assert!(
+            fs::symlink_metadata(Path::new(&etc).join("group"))
+                .unwrap()
+                .is_file()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The preset's `LANG` / `LC_ALL` follow what the guest image can load (bash warns
+    /// `setlocale: LC_ALL: cannot change locale` otherwise); the slot's locale tag is kept.
+    #[test]
+    fn preset_locale_env_is_guest_safe_and_slot_locale_is_kept() {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-preset-locale-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4).unwrap()
+        ));
+        let root_s = root.to_string_lossy().to_string();
+        let opts = PresetOpts {
+            zoneinfo_root: Some("/nonexistent-zoneinfo".into()),
+            ..PresetOpts::default()
+        };
+        for (i, (kernel, locale, want)) in [
+            ("debian-12", "en_US.UTF-8", "C.UTF-8"),
+            ("ubuntu-24.04", "en_US.UTF-8", "C.UTF-8"),
+            ("archlinux", "zh_CN.UTF-8", "C.UTF-8"),
+            ("fedora-41", "ja_JP.UTF-8", "C.UTF-8"),
+            ("crag-debian13", "en_US.UTF-8", "en_US.UTF-8"),
+            ("crag-debian13", "ja_JP.UTF-8", "C.UTF-8"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("vm-loc-{i}");
+            let vm = JsValue::Object(
+                JsObject::new()
+                    .with("id", id.as_str())
+                    .with("kernel", kernel)
+                    .with("timezone", "UTC")
+                    .with("locale", locale),
+            );
+            let comp = fingerprint_dir(&root_s, &id);
+            fs::create_dir_all(&comp).unwrap();
+            fs::write(jspath::join(&[&comp, "macos_persona.json"]), "{}").unwrap();
+            let out = sync_slot_identity_timezone_and_preset(&root_s, &vm, &opts);
+            assert_eq!(out.get("locale"), Some(&JsValue::from(locale)), "{kernel}");
+            for rel in [
+                "system/etc/claude-code/managed-settings.d/10-slot-preset.json",
+                "system/Library/Application Support/ClaudeCode/managed-settings.d/10-slot-preset.json",
+            ] {
+                let raw = fs::read_to_string(jspath::join(&[&comp, rel])).unwrap();
+                let env = jsjson::parse(&raw).unwrap().get("env").cloned().unwrap();
+                assert_eq!(
+                    env.get("LANG"),
+                    Some(&JsValue::from(want)),
+                    "{kernel} {rel}"
+                );
+                assert_eq!(
+                    env.get("LC_ALL"),
+                    Some(&JsValue::from(want)),
+                    "{kernel} {rel}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A macOS computer gets the slot preset under `system/Library/Application Support/
+    /// ClaudeCode` too (mounted as `/Library`); a Linux computer does not.
+    #[test]
+    fn macos_computer_mirrors_the_preset_into_library() {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-preset-mac-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4).unwrap()
+        ));
+        let root_s = root.to_string_lossy().to_string();
+        let vm = JsValue::Object(
+            JsObject::new()
+                .with("id", "vm-07")
+                .with("timezone", "Asia/Tokyo")
+                .with("locale", "ja_JP.UTF-8"),
+        );
+        let comp = fingerprint_dir(&root_s, "vm-07");
+        let lib = jspath::join(&[
+            &comp,
+            "system/Library/Application Support/ClaudeCode/managed-settings.d/10-slot-preset.json",
+        ]);
+        let etc = jspath::join(&[
+            &comp,
+            "system/etc/claude-code/managed-settings.d/10-slot-preset.json",
+        ]);
+        let opts = PresetOpts {
+            zoneinfo_root: Some("/nonexistent-zoneinfo".into()),
+            ..PresetOpts::default()
+        };
+        fs::create_dir_all(&comp).unwrap();
+        sync_slot_identity_timezone_and_preset(&root_s, &vm, &opts);
+        assert!(Path::new(&etc).is_file());
+        assert!(!Path::new(&lib).exists());
+
+        fs::write(jspath::join(&[&comp, "macos_persona.json"]), "{}").unwrap();
+        sync_slot_identity_timezone_and_preset(&root_s, &vm, &opts);
+        assert_eq!(fs::read(&lib).unwrap(), fs::read(&etc).unwrap());
+        assert!(
+            String::from_utf8(fs::read(&lib).unwrap())
+                .unwrap()
+                .contains("Asia/Tokyo")
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

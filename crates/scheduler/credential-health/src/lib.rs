@@ -388,7 +388,8 @@ pub fn manual_unban(mut state: HealthState, observed_at_ms: u64, now_ms: u64) ->
     Transition { state, events }
 }
 
-/// Clear capacity, path, and recoverable credential faults (keeping banned/revoked/action-required unless `clear_ban`).
+/// Operator unrest clears capacity, path, recoverable faults and Gemini inference
+/// reauth locks. Other action-required and banned/revoked states need `clear_ban`.
 pub fn clear_recoverable(
     mut state: HealthState,
     clear_ban: bool,
@@ -406,6 +407,12 @@ pub fn clear_recoverable(
     if let Some(held) = state.entries.get(&key) {
         let should_clear = match held.current.code {
             AuthRejected | BanSuspected => true,
+            Reauth
+                if state.channel.platform() == Platform::Gemini
+                    && held.current.source == Source::Inference =>
+            {
+                true
+            }
             AccountBanned | CredentialRevoked | Reauth | VerifyAccount | LocationUnsupported
             | ClientUnsupported | AccountIneligible => clear_ban,
             _ => false,
@@ -471,6 +478,16 @@ fn accept(
         code: signal.code,
         observed_at_ms,
     };
+    // An older in-flight turn or a metadata refresh can finish after an
+    // explicit rejection. Only replacement or operator unrest clears it.
+    if state.channel.platform() == Platform::Gemini
+        && matches!(signal.code, InferenceSucceeded | CredentialValidated)
+        && state.entries.get(&key).is_some_and(|entry| {
+            entry.current.code == Reauth && entry.current.source == Source::Inference
+        })
+    {
+        return;
+    }
     if state.channel == Channel::GeminiHost && source == Source::KernelHealth {
         let held = state.entries.get(&key);
         // A tier recheck can only retract an older metadata-only finding. Check

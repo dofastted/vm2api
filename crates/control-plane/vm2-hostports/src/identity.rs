@@ -553,7 +553,17 @@ pub fn guest_identity_answer(stdout: &str, runtime_kind: &str, now_iso: &str) ->
     id.set("arch", fields[4]);
     id.set("machine_id", fields[5]);
     id.set("timezone", fields[6]);
-    id.set("locale", fields[7]);
+    // The slot env carries a guest-safe `C.UTF-8` (`vm2_slot::kind::guest_safe_locale`) where the
+    // image lacks the slot's locale: that is the glibc fallback, not the slot's language tag.
+    let locale = match fields[7]
+        .to_ascii_lowercase()
+        .replace(['-', '_'], "")
+        .as_str()
+    {
+        "c" | "posix" | "c.utf8" => "",
+        _ => fields[7],
+    };
+    id.set("locale", locale);
     id.set("goos", "linux");
     id.set("collected_at", now_iso);
     if let Some(mut hw) = parse_guest_hardware(fields[8]) {
@@ -902,4 +912,41 @@ fn to_js_text(v: &Value) -> String {
 /// The slot dir's `cli-home` (for callers).
 pub fn cli_home(project_root: &Path, id: &str) -> String {
     jspath::join(&[&project_root.to_string_lossy(), "vms", id, "cli-home"])
+}
+
+#[cfg(test)]
+mod guest_locale_tests {
+    use super::*;
+
+    fn answer(locale: &str) -> Value {
+        let stdout = [
+            "h",
+            "debian",
+            "Debian 12",
+            "6.1",
+            "x86_64",
+            "mid",
+            "UTC",
+            locale,
+            "",
+            "12",
+            "",
+        ]
+        .join("\0");
+        guest_identity_answer(&stdout, "docker", "2026-01-01T00:00:00.000Z")
+    }
+
+    /// The guest-safe `C.UTF-8` in the slot env never comes back as the slot's locale tag.
+    #[test]
+    fn guest_identity_answer_drops_the_c_locale_fallback() {
+        for l in ["C.UTF-8", "C.utf8", "C", "POSIX"] {
+            let a = answer(l);
+            assert_eq!(a["ok"], true, "{a}");
+            assert_eq!(a["body"]["identity"]["locale"], "", "{l}: {a}");
+        }
+        assert_eq!(
+            answer("en_US.UTF-8")["body"]["identity"]["locale"],
+            "en_US.UTF-8"
+        );
+    }
 }

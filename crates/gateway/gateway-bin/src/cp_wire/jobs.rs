@@ -20,7 +20,8 @@
 //!   `role.is_overlap()`);
 //! - **Cluster health + direct-link probes** (`vm2_cluster::jobs::register`);
 //! - **Credential lifecycle flusher** (`credential-lifecycle-flush`, 2.5 s `any_role` →
-//!   `LifecycleFlusher`);
+//!   `LifecycleFlusher`) and **account quota flusher** (`account-quota-flusher`, 1 s leader →
+//!   `QuotaFlusher`);
 //! - **Slot trash maintenance** (`slot-trash-maintain`, 10 min leader) and **PG pending-delete
 //!   retry** (`vm-pg-delete-retry`, 60 s leader).
 //!
@@ -874,6 +875,7 @@ pub struct JobRegisterInputs<'a> {
     pub gemini_plane: &'a GeminiPlane,
     pub monitors: Arc<Monitors>,
     pub lifecycle_flusher: vm2_store::flushers::LifecycleFlusher,
+    pub quota_flusher: vm2_store::flushers::QuotaFlusher,
     pub crs_mock: bool,
 }
 
@@ -1077,19 +1079,57 @@ pub fn register(
         }),
     );
 
-    // 24-hour slot recycle bin maintenance (Leader-only, 10 min, blocking thread).
+    // Account quota write-behind (`account-quota-flusher`, 1 s, Leader): drains the rows the
+    // account book queued (passive header windows #4016, official probes, tier / limit edits)
+    // into PG `accounts`. Without it they only reached PG at shutdown or demote.
+    let quota_flusher = i.quota_flusher;
+    runner.register(
+        JobSpec::leader("account-quota-flusher", Duration::from_secs(1))
+            .initial_delay(Duration::from_secs(1))
+            .timeout(Duration::from_secs(30)),
+        job(move |_ctx| {
+            let f = quota_flusher.clone();
+            async move {
+                f.flush()
+                    .await
+                    .map(|_| JobOutcome::Done)
+                    .map_err(|e| e.to_string())
+            }
+        }),
+    );
+
+    // 24-hour slot recycle bin maintenance (Leader-only, 10 min, blocking thread). Then drop
+    // `/specs` pinned copies whose slot has no record and no recycle-bin entry left.
     let trash = Arc::clone(&slots.trash);
+    let identity = Arc::clone(&slots.identity);
     runner.register(
         JobSpec::leader("slot-trash-maintain", Duration::from_secs(600))
             .initial_delay(Duration::from_secs(600))
             .timeout(Duration::from_secs(300)),
         job(move |_ctx| {
             let t = Arc::clone(&trash);
+            let id = Arc::clone(&identity);
             async move {
-                let m = tokio::task::spawn_blocking(move || t.maintain())
-                    .await
-                    .map_err(|e| e.to_string())?;
+                let (m, pins) = tokio::task::spawn_blocking(move || {
+                    let m = t.maintain();
+                    let pins = vm2_slot::identity::custom_spec::sweep_orphan_slot_pins(
+                        &id.project_root,
+                        &id.env,
+                        &t,
+                        id.clock.now_ms(),
+                    );
+                    (m, pins)
+                })
+                .await
+                .map_err(|e| e.to_string())?;
                 crate::cp_wire::slots::log_trash_maintenance("periodic", &m);
+                match pins {
+                    Ok(ids) if !ids.is_empty() => {
+                        tracing::info!(slots = ?ids, "[slots] removed orphan computer-spec pins");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "[slots] computer-spec pin sweep failed"),
+                }
                 Ok(JobOutcome::Done)
             }
         }),

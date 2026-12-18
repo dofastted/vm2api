@@ -1021,121 +1021,14 @@ pub fn validate_read_only_no_follow(
     require_exec: bool,
     require_not_writable: bool,
 ) -> Value {
-    let real_prefix = match std::fs::symlink_metadata(prefix) {
-        Ok(m) if !m.file_type().is_symlink() && m.is_dir() => match std::fs::canonicalize(prefix) {
-            Ok(r) => r,
-            Err(_) => {
-                return fail(
-                    "shared_store_prefix_missing",
-                    "store prefix directory is missing".into(),
-                );
-            }
-        },
-        Ok(_) => {
-            return fail(
-                "shared_store_prefix_invalid",
-                "store prefix must be a real directory".into(),
-            );
-        }
-        Err(_) => {
-            return fail(
-                "shared_store_prefix_missing",
-                "store prefix directory is missing".into(),
-            );
-        }
-    };
-    let resolved = crate::fsx::resolve(target);
-    let Ok(rel) = resolved.strip_prefix(&real_prefix) else {
-        return fail(
-            "shared_store_path_escape",
-            format!(
-                "target path escapes read-only store whitelist: {}",
-                target.display()
-            ),
-        );
-    };
-    let parts: Vec<String> = rel
-        .iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    if parts.is_empty() {
-        return fail(
-            "shared_store_path_escape",
-            format!(
-                "target path escapes read-only store whitelist: {}",
-                target.display()
-            ),
-        );
-    }
-    let mut current = real_prefix.clone();
-    for (i, part) in parts.iter().enumerate() {
-        current.push(part);
-        let Ok(st) = std::fs::symlink_metadata(&current) else {
-            return fail(
-                "shared_store_target_missing",
-                format!("missing store path: {}", current.display()),
-            );
-        };
-        if st.file_type().is_symlink() {
-            return fail(
-                "shared_store_symlink_rejected",
-                format!(
-                    "symlink rejected inside read-only store path: {}",
-                    current.display()
-                ),
-            );
-        }
-        let last = i + 1 == parts.len();
-        if !last && !st.is_dir() {
-            return fail(
-                "shared_store_path_invalid",
-                format!("expected directory component: {}", current.display()),
-            );
-        }
-        if last {
-            if !st.is_file() {
-                return fail(
-                    "shared_store_path_invalid",
-                    format!("target must be a regular file: {}", current.display()),
-                );
-            }
-            let mode = st.permissions().mode();
-            if require_exec && mode & 0o111 == 0 {
-                return fail(
-                    "shared_store_not_executable",
-                    format!(
-                        "shared store binary is missing executable permission: {}",
-                        current.display()
-                    ),
-                );
-            }
-            if require_not_writable && mode & 0o222 != 0 {
-                return fail(
-                    "shared_store_writable_rejected",
-                    format!(
-                        "shared store binary must be read-only (non-writable): {}",
-                        current.display()
-                    ),
-                );
-            }
-        }
-    }
-    match crate::fsx::open_read_nofollow(&current) {
-        Ok(f) => match f.metadata() {
-            Ok(m) if m.is_file() => json!({ "ok": true, "path": current.to_string_lossy() }),
-            _ => fail(
-                "shared_store_path_invalid",
-                "opened target is not a regular file".into(),
-            ),
-        },
-        Err(e) => fail(
-            if e.raw_os_error() == Some(libc::ELOOP) {
-                "shared_store_symlink_rejected"
-            } else {
-                "shared_store_open_failed"
-            },
-            format!("O_NOFOLLOW open failed: {e}"),
-        ),
+    match crate::shared_store::validate_read_only_no_follow(
+        target,
+        prefix,
+        require_exec,
+        require_not_writable,
+    ) {
+        Ok(path) => json!({ "ok": true, "path": path.to_string_lossy() }),
+        Err(e) => fail(&e.code, e.error),
     }
 }
 

@@ -19,6 +19,7 @@ import {
   finalChainItem,
   finalProviderName,
   formatShortDistance,
+  hasFastMode,
   isGeminiTierEquivalentModel,
   isInFlightLog,
   isStickySelectionReason,
@@ -264,6 +265,18 @@ describe('display helpers', () => {
     expect(statusBadgeClass(200, 'verified')).toContain('bg-green-100')
     expect(statusBadgeTooltip(200, null, 'x')).toBeNull()
     expect(statusBadgeTooltip(200, 'verified', 'x')).toBeNull()
+    // Historical local 200 short-circuit rows wrote their `via` tag into `final_state`.
+    for (const state of [
+      'health-cache',
+      'warmup-intercept',
+      'desktop-connection-probe',
+    ]) {
+      expect(statusBadgeClass(200, state)).toContain('bg-green-100')
+      expect(statusBadgeTooltip(200, state, null)).toBeNull()
+      expect(
+        chainItemStatus(attempt({ attemptNumber: 1, terminalState: state }))
+      ).toBe('success')
+    }
     // A non-2xx status keeps its own colour regardless of the terminal.
     expect(statusBadgeClass(503, 'rejected')).toContain('bg-red-100')
     expect(statusBadgeClass(429, 'rejected')).toContain('bg-yellow-100')
@@ -902,6 +915,26 @@ describe('progressive cache-read token color scale', () => {
     expect(cacheReadTokenClass(1_000_000)).toContain('bg-fuchsia-100/75')
     expect(cacheReadTokenClass(2_000_000)).toContain('bg-purple-100/85')
     expect(cacheReadTokenClass(2_000_000)).toContain('ring-1')
+  })
+})
+
+describe('hasFastMode', () => {
+  it.each(['fast', 'priority'])(
+    'recognizes OpenAI %s with standard speed',
+    (serviceTier) => {
+      const row = {
+        speed: 'standard',
+        serviceTier,
+        upstreamServiceTier: 'default',
+      }
+      expect(hasFastMode(row as UsageLogRow)).toBe(true)
+    }
+  )
+
+  it('keeps standard and ultrafast separate and preserves Anthropic fast', () => {
+    expect(hasFastMode({ serviceTier: 'standard' } as UsageLogRow)).toBe(false)
+    expect(hasFastMode({ serviceTier: 'ultrafast' } as UsageLogRow)).toBe(false)
+    expect(hasFastMode({ speed: 'fast' } as UsageLogRow)).toBe(true)
   })
 })
 

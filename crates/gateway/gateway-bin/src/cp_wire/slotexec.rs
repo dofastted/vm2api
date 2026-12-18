@@ -185,10 +185,18 @@ pub fn host_facts(project_root: &Path, env: &SlotEnv) -> vm2_slot::spec::HostFac
     let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
     let root = project_root.to_string_lossy().to_string();
     let kernel_bin = env.trimmed("KIN_KERNEL_BIN");
+    let host_root = {
+        let primary = env.trimmed("VM2API_HOST_ROOT");
+        if primary.is_empty() {
+            env.trimmed("KIN_HOST_ROOT")
+        } else {
+            primary
+        }
+    };
     vm2_slot::spec::HostFacts {
         project_root: root.clone(),
         cwd: "/".into(),
-        host_map: Vec::new(),
+        host_map: vm2_slot::host_path::build_host_map(&root, &host_root, &[], "/"),
         // SAFETY: getuid / getgid have no preconditions.
         running_as_root: unsafe { libc::getuid() } == 0,
         gid: unsafe { libc::getgid() },
@@ -1110,6 +1118,13 @@ impl SlotRuntime for EngineSlotRuntime {
                 }
                 vm2_slot::vm_file::Patch::Mutated
             });
+            if let Some(updated) = store.read(vm_id).ok().flatten() {
+                sync_slot_timezone_identity_files(
+                    &self.project_root,
+                    &JsValue::Object(updated),
+                    &zone,
+                );
+            }
             tracing::info!(vm = %vm_id, timezone = %zone, "[slot-timezone] filled from exit geo");
         })
     }
@@ -1154,6 +1169,37 @@ pub fn is_node_slot(vm: &Value) -> bool {
         Some(Value::String(s)) => !s.is_empty(),
         Some(Value::Number(n)) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
         Some(_) => true,
+    }
+}
+
+/// Synchronize `system/etc/{timezone,localtime}` and `10-slot-preset.json` after `fill_timezone`
+/// patches a slot record. Skips gracefully when the slot directory does not exist or is read-only.
+fn sync_slot_timezone_identity_files(project_root: &Path, vm: &JsValue, zone: &str) {
+    let id = vm
+        .get("id")
+        .filter(|v| v.truthy())
+        .map(JsValue::to_js_string)
+        .unwrap_or_default();
+    if id.is_empty() || !project_root.join("vms").join(&id).is_dir() {
+        return;
+    }
+    let root = project_root.to_string_lossy();
+    let tz_val = JsValue::from(zone);
+    let res = vm2_slot::identity::projection::sync_slot_identity_timezone_and_preset(
+        &root,
+        vm,
+        &vm2_slot::identity::projection::PresetOpts {
+            timezone: Some(&tz_val),
+            ..Default::default()
+        },
+    );
+    if res.get("ok") != Some(&JsValue::Bool(true)) {
+        tracing::debug!(
+            vm = %id,
+            timezone = %zone,
+            reason = %res.get("reason").map(JsValue::to_js_string).unwrap_or_default(),
+            "[slot-timezone] skipped identity file sync"
+        );
     }
 }
 
@@ -1292,6 +1338,42 @@ mod tests {
             "got {:?}",
             reqs[2]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_slot_timezone_identity_files_writes_etc_and_preset_and_skips_missing_slot() {
+        let dir = std::env::temp_dir().join(format!(
+            "kin-slotexec-tz-sync-{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..10]
+        ));
+        let slot_dir = dir.join("vms").join("vm-tz-1");
+        std::fs::create_dir_all(&slot_dir).unwrap();
+        let vm = from_serde(&json!({
+            "id": "vm-tz-1",
+            "locale": "ja_JP.UTF-8",
+            "seed_policy": { "telemetry_disabled": false }
+        }));
+        sync_slot_timezone_identity_files(&dir, &vm, "Asia/Tokyo");
+
+        let fp_dir = slot_dir.join("kvm").join("fingerprint");
+        let tz_text = std::fs::read_to_string(fp_dir.join("system/etc/timezone")).unwrap();
+        assert_eq!(tz_text.trim(), "Asia/Tokyo");
+        let preset_raw = std::fs::read_to_string(
+            fp_dir.join("system/etc/claude-code/managed-settings.d/10-slot-preset.json"),
+        )
+        .unwrap();
+        let preset: Value = serde_json::from_str(&preset_raw).unwrap();
+        assert_eq!(preset["env"]["TZ"], "Asia/Tokyo");
+        // No kernel means the default ubuntu-24.04 image, which only compiles C.UTF-8.
+        assert_eq!(preset["env"]["LANG"], "C.UTF-8");
+        assert_eq!(preset["env"]["LC_ALL"], "C.UTF-8");
+
+        // Missing slot directory must be skipped cleanly without recreating vms/<id>.
+        let missing_vm = from_serde(&json!({ "id": "vm-tz-missing" }));
+        sync_slot_timezone_identity_files(&dir, &missing_vm, "America/New_York");
+        assert!(!dir.join("vms").join("vm-tz-missing").exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

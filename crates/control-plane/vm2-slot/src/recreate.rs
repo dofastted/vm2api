@@ -38,16 +38,17 @@ use crate::engine::{CragOpts, is_crag_v2, is_native_multisession_slot};
 use crate::env::SlotEnv;
 use crate::jscompat_local::json::{self as jsjson, JsValue, js_trim};
 use crate::kind::{
-    ModeOpts, RuntimeKind, is_codex_vm, is_custom_kvm_mode, is_host_runtime, is_kvm_runtime,
-    runtime_kind, str_or_empty,
+    ModeOpts, RuntimeKind, is_codex_vm, is_crag_debian13_kernel, is_custom_kvm_mode,
+    is_host_runtime, is_kvm_runtime, runtime_kind, str_or_empty,
 };
 use crate::naming::{
     CRAG_HOST_MOUNT, InspectInfo, crag_subscription_public_dir, is_sha256_image_id,
     pinned_kvm_image, slot_network_for_vm,
 };
 use crate::spec::{
-    ContainerSpec, HostFacts, ImageChoice, ImageSource, SeccompProfile,
-    crag_docker_apparmor_profile, disk_serial_ok, is_v4_custom_os_docker_slot, mac_ok, start_image,
+    CUSTOM_OS_STORE_GUEST_DIR, ContainerSpec, HostFacts, ImageChoice, ImageSource, SeccompProfile,
+    crag_docker_apparmor_profile, disk_serial_ok, is_v4_custom_os_docker_slot, mac_ok,
+    shared_store_dir, start_image,
 };
 
 /// `CODEX_SLOT_ROLE` (`vm/vm-runtime.mjs`).
@@ -70,6 +71,8 @@ pub enum RecreateReason {
     VsockSandboxMismatch,
     /// A stopped Docker slot with a host permit lacks the read-only entitlement bind.
     CragHostMountMissing,
+    /// A local custom-OS (`crag-debian13`) Docker slot lacks the read-only `/opt/kin/store` bind.
+    CustomOsStoreMountMissing,
     /// `Config.Image` differs from the image the slot should start from.
     ImageTagMismatch { have: String, want: String },
     /// The container's image ID differs from the local ID of the target tag.
@@ -103,6 +106,7 @@ impl RecreateReason {
             RecreateReason::SandboxMismatch => "sandbox_mismatch",
             RecreateReason::VsockSandboxMismatch => "vsock_sandbox_mismatch",
             RecreateReason::CragHostMountMissing => "crag_host_mount_missing",
+            RecreateReason::CustomOsStoreMountMissing => "custom_os_store_mount_missing",
             RecreateReason::ImageTagMismatch { .. } => "image_tag_mismatch",
             RecreateReason::ImageIdMismatch { .. } => "image_id_mismatch",
             RecreateReason::RuntimeMismatch { .. } => "runtime_mismatch",
@@ -214,6 +218,8 @@ pub struct RecreateCtx<'a> {
     pub accel: Option<&'a str>,
     /// custom-erofs stopped runner: CID lease outcome.
     pub cid_claim: CidClaim,
+    /// `activeCragManifestForSlot(...).capabilities` (raw) so `recreate` agrees with `spec::build_spec`.
+    pub active_crag_caps: Option<&'a JsValue>,
 }
 
 /// The decision with the reasons Rust deliberately does not act on.
@@ -541,6 +547,41 @@ pub fn crag_host_mount_matches(mounts: &JsValue, host: &HostFacts, env: &SlotEnv
     }))
 }
 
+/// Whether a local custom-OS Docker slot carries the read-only `/opt/kin/store` bind mount.
+pub fn custom_os_store_mount_matches(
+    mounts: &JsValue,
+    host: &HostFacts,
+    env: &SlotEnv,
+) -> Option<bool> {
+    let JsValue::Array(items) = mounts else {
+        return None;
+    };
+    let source = host.host_of(&shared_store_dir(host, env));
+    let mount = items.iter().find(|m| {
+        m.get("Destination").and_then(JsValue::as_str) == Some(CUSTOM_OS_STORE_GUEST_DIR)
+    });
+    Some(mount.is_some_and(|m| {
+        m.get("Type").and_then(JsValue::as_str) == Some("bind")
+            && m.get("RW") == Some(&JsValue::Bool(false))
+            && m.get("Source").and_then(JsValue::as_str) == Some(source.as_str())
+    }))
+}
+
+fn custom_os_store_mount_missing(c: &InspectedContainer, ctx: &RecreateCtx) -> bool {
+    let vm = ctx.vm;
+    if is_kvm_runtime(vm)
+        || vm.get("node_id").is_some_and(JsValue::truthy)
+        || !is_crag_debian13_kernel(&str_or_empty(vm.get("kernel")))
+        || !is_v4_custom_os_docker_slot(vm, ctx.routing, ctx.active_crag_caps, ctx.env)
+    {
+        return false;
+    }
+    c.mounts
+        .as_ref()
+        .and_then(|m| custom_os_store_mount_matches(m, ctx.host, ctx.env))
+        == Some(false)
+}
+
 fn reload_reasons(c: &InspectedContainer, ctx: &RecreateCtx) -> Vec<RecreateReason> {
     let (vm, info) = (ctx.vm, &c.info);
     let mut r = Vec::new();
@@ -564,7 +605,7 @@ fn reload_reasons(c: &InspectedContainer, ctx: &RecreateCtx) -> Vec<RecreateReas
     let probe = SandboxProbe {
         apparmor_enabled: h.apparmor_enabled,
         userns_restricted: h.userns_restricted,
-        capabilities: None,
+        capabilities: ctx.active_crag_caps,
     };
     if native_slot_sandbox_needs_recreate(info, vm, ctx.routing, h, &probe, ctx.env) {
         r.push(RecreateReason::SandboxMismatch);
@@ -576,6 +617,9 @@ fn reload_reasons(c: &InspectedContainer, ctx: &RecreateCtx) -> Vec<RecreateReas
     };
     if kvm_vsock_sandbox_needs_recreate(info, vm, h, &vprobe, ctx.env) {
         r.push(RecreateReason::VsockSandboxMismatch);
+    }
+    if custom_os_store_mount_missing(c, ctx) {
+        r.push(RecreateReason::CustomOsStoreMountMissing);
     }
     r
 }
@@ -605,7 +649,7 @@ fn start_reasons(
     let probe = SandboxProbe {
         apparmor_enabled: h.apparmor_enabled,
         userns_restricted: h.userns_restricted,
-        capabilities: None,
+        capabilities: ctx.active_crag_caps,
     };
     if native_slot_sandbox_needs_recreate(info, vm, ctx.routing, h, &probe, ctx.env) {
         r.push(RecreateReason::SandboxMismatch);
@@ -634,6 +678,9 @@ fn start_reasons(
             Some(false) => r.push(RecreateReason::CragHostMountMissing),
             Some(true) => {}
         }
+    }
+    if !info.running && custom_os_store_mount_missing(c, ctx) {
+        r.push(RecreateReason::CustomOsStoreMountMissing);
     }
     // :2057 a running container that needs no replacement is kept ("already-running").
     if info.running && r.is_empty() {
@@ -873,4 +920,200 @@ pub fn image_outdated(
     target_image_id: Option<&str>,
 ) -> bool {
     crate::naming::slot_container_image_mismatch(vm, existing_image_id, target_image_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jscompat_local::json::JsObject;
+    use crate::json_bridge::from_serde;
+    use serde_json::json;
+
+    fn debian13_docker_vm() -> JsValue {
+        from_serde(&json!({
+            "id": "vm-d13",
+            "kernel": "crag-debian13",
+            "dataplane": "crag",
+            "crag_kernel_version": "v2",
+            "runtime": { "type": "docker" },
+            "proxy": { "id": "local-direct", "mode": "local" },
+        }))
+    }
+
+    fn host_facts() -> HostFacts {
+        HostFacts {
+            project_root: "/opt/vm2api".into(),
+            cwd: "/".into(),
+            host_map: Vec::new(),
+            running_as_root: true,
+            gid: 0,
+            seccomp_dir: "/opt/vm2api/legacy/node/src/lib/vm".into(),
+            linux: true,
+            apparmor_enabled: false,
+            userns_restricted: false,
+            vhost_vsock_usable: false,
+            vsock_device: false,
+            lxcfs_files: false,
+            worker_bin: false,
+            kernel_bin: false,
+            oauth_helper: false,
+        }
+    }
+
+    fn base_info(vm: &JsValue, env: &SlotEnv, running: bool) -> InspectInfo {
+        let img = start_image(vm, env).image;
+        let seccomp = "seccomp=/opt/vm2api/legacy/node/src/lib/vm/crag-v2-seccomp.json".to_string();
+        InspectInfo {
+            name: "kin-d13".into(),
+            running,
+            restarting: false,
+            pid: if running { 1234.0 } else { 0.0 },
+            ip: None,
+            network_mode: Some(slot_network_for_vm(vm)),
+            started_at: None,
+            image: Some(img),
+            image_id: None,
+            hostname: Some("ws-d13".into()),
+            runtime: Some("docker".into()),
+            role: None,
+            restart_policy: Some("no".into()),
+            security_opts: JsValue::Array(vec![
+                JsValue::from("no-new-privileges"),
+                JsValue::from(seccomp),
+            ]),
+            init: true,
+        }
+    }
+
+    #[test]
+    fn custom_os_store_mount_missing_triggers_recreate_on_stopped_start_and_reload() {
+        let env = SlotEnv::empty();
+        let vm = debian13_docker_vm();
+        let routing = JsValue::Object(JsObject::new());
+        let host = host_facts();
+        let desired = Desired::for_vm(&vm, &env);
+
+        // 1. Stopped pre-fix container with no /opt/kin/store mount -> recreate on Start
+        let missing_stopped = InspectedContainer {
+            info: base_info(&vm, &env, false),
+            env: None,
+            mounts: Some(JsValue::Array(Vec::new())),
+        };
+        let ctx_start = RecreateCtx {
+            op: RecreateOp::Start { explicit: false },
+            vm: &vm,
+            routing: &routing,
+            env: &env,
+            host: &host,
+            kernel_socket_exists: true,
+            license_scope_host: false,
+            target_image_id: None,
+            accel: None,
+            cid_claim: CidClaim::default(),
+            active_crag_caps: None,
+        };
+        let r_start = evaluate(Some(&missing_stopped), &desired, &ctx_start).unwrap();
+        assert!(
+            r_start
+                .reasons
+                .contains(&RecreateReason::CustomOsStoreMountMissing),
+            "stopped crag-debian13 docker container missing /opt/kin/store must recreate: {:?}",
+            r_start.reasons
+        );
+
+        // 2. Running pre-fix container: Start does NOT bounce it, Reload DOES recreate it
+        let missing_running = InspectedContainer {
+            info: base_info(&vm, &env, true),
+            env: None,
+            mounts: Some(JsValue::Array(Vec::new())),
+        };
+        let r_running_start = evaluate(Some(&missing_running), &desired, &ctx_start).unwrap();
+        assert!(!r_running_start.recreate());
+
+        let ctx_reload = RecreateCtx {
+            op: RecreateOp::Reload,
+            ..ctx_start
+        };
+        let r_reload = evaluate(Some(&missing_running), &desired, &ctx_reload).unwrap();
+        assert!(
+            r_reload
+                .reasons
+                .contains(&RecreateReason::CustomOsStoreMountMissing)
+        );
+
+        // 3. Container with valid read-only /opt/kin/store bind -> no recreate
+        let valid_mount = from_serde(&json!([{
+            "Type": "bind",
+            "Source": "/opt/vm2api/store",
+            "Destination": "/opt/kin/store",
+            "RW": false,
+        }]));
+        let good = InspectedContainer {
+            info: base_info(&vm, &env, false),
+            env: None,
+            mounts: Some(valid_mount),
+        };
+        let r_good = evaluate(Some(&good), &desired, &ctx_start).unwrap();
+        assert!(
+            !r_good.recreate(),
+            "valid store mount must not recreate: {:?}",
+            r_good.reasons
+        );
+
+        // 4. Writable or wrong-source mount -> recreate
+        let rw_mount = from_serde(&json!([{
+            "Type": "bind",
+            "Source": "/opt/vm2api/store",
+            "Destination": "/opt/kin/store",
+            "RW": true,
+        }]));
+        let bad_rw = InspectedContainer {
+            info: base_info(&vm, &env, false),
+            env: None,
+            mounts: Some(rw_mount),
+        };
+        assert!(
+            evaluate(Some(&bad_rw), &desired, &ctx_start)
+                .unwrap()
+                .reasons
+                .contains(&RecreateReason::CustomOsStoreMountMissing)
+        );
+
+        // 5. Unknown mounts (None) -> conservative (do not recreate)
+        let unknown = InspectedContainer {
+            info: base_info(&vm, &env, false),
+            env: None,
+            mounts: None,
+        };
+        assert!(
+            !evaluate(Some(&unknown), &desired, &ctx_start)
+                .unwrap()
+                .recreate()
+        );
+
+        // 6. Explicit legacy CRAG capabilities without headless_claude_bridge_v1 -> spec does
+        //    not mount /opt/kin/store, so recreate must agree and avoid an infinite recreate loop.
+        let legacy_caps = from_serde(&json!(["official_full", "zero"]));
+        let ctx_legacy = RecreateCtx {
+            active_crag_caps: Some(&legacy_caps),
+            ..ctx_start
+        };
+        assert!(
+            !evaluate(Some(&missing_stopped), &desired, &ctx_legacy)
+                .unwrap()
+                .reasons
+                .contains(&RecreateReason::CustomOsStoreMountMissing)
+        );
+        let ctx_legacy_reload = RecreateCtx {
+            op: RecreateOp::Reload,
+            active_crag_caps: Some(&legacy_caps),
+            ..ctx_start
+        };
+        assert!(
+            !evaluate(Some(&missing_running), &desired, &ctx_legacy_reload)
+                .unwrap()
+                .reasons
+                .contains(&RecreateReason::CustomOsStoreMountMissing)
+        );
+    }
 }

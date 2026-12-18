@@ -492,14 +492,40 @@ pub struct LoginIdentity {
     pub from_env: bool,
 }
 
+/// The password vm2api used to ship as the factory admin credential.
+///
+/// It is public knowledge (README, `.env.example`, one-click installer), so it must never buy an
+/// admin session on an existing install either — #4459 only stopped *new* installs from being
+/// seeded with it (#4436). Recovery for an operator who is still on it is host-side and does not
+/// go through this password: set a different `VM2API_ADMIN_PASSWORD` in the 0600 `.env` and
+/// restart; startup then rotates the stored hash onto that value
+/// (see [`bootstrap_env_admin`]).
+pub const PUBLIC_DEFAULT_ADMIN_PASSWORD: &str = "123456";
+
+/// Is this the publicly known factory password?
+pub fn is_public_default_password(password: &str) -> bool {
+    timing_safe_equal_str(password, PUBLIC_DEFAULT_ADMIN_PASSWORD)
+}
+
 /// `PanelUserStore.authenticate` + `verifyPanelLogin`.
+///
+/// On top of Node's semantics: a login that only succeeds because the account still carries the
+/// public factory password is refused, whether that password lives in the DB hash or in the env
+/// admin config (#4436). The caller sees the ordinary "invalid credentials" answer — the network
+/// learns nothing about which deployments are still on the default — and the operator gets the
+/// recovery instructions from the startup log and `docs/DEPLOY.md`.
 pub async fn verify_panel_login(
     state: &PanelState,
     username: &str,
     password: &str,
     now: i64,
 ) -> Result<Option<LoginIdentity>, StoreError> {
+    let public_default = is_public_default_password(password);
     if let Some(rec) = state.users.get_by_username(username).await? {
+        if public_default && verify_password(password, Some(&rec.password_hash)) {
+            warn_public_default_blocked(username);
+            return Ok(None);
+        }
         if rec.enabled && verify_password(password, Some(&rec.password_hash)) {
             if let Some(touched) = state
                 .users
@@ -534,12 +560,39 @@ pub async fn verify_panel_login(
     {
         return Ok(None);
     }
+    if public_default {
+        warn_public_default_blocked(username);
+        return Ok(None);
+    }
     Ok(Some(LoginIdentity {
         username: admin.username.clone(),
         role: "admin".to_owned(),
         id: None,
         from_env: true,
     }))
+}
+
+/// One rate-limited log line telling the host operator how to recover; never logs the password.
+fn warn_public_default_blocked(username: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    const WINDOW_SECS: u64 = 300;
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let last = LAST.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < WINDOW_SECS && last != 0 {
+        return;
+    }
+    LAST.store(now, Ordering::Relaxed);
+    tracing::warn!(
+        user = %crate::jscompat_local::js_slice_utf16(username, 64),
+        "panel login refused: this account still uses the public factory password (#4436). \
+         Recover on the host: set a new VM2API_ADMIN_PASSWORD in the 0600 .env and restart \
+         the panel; the stored password is rotated onto it at startup."
+    );
 }
 
 /// `panelUsers.bootstrapFromEnv({ username, password })` -> the DB id of the env admin.
@@ -580,6 +633,68 @@ pub async fn bootstrap_env_admin(
         Err(e) => {
             tracing::warn!(error = %e, "env admin bootstrap failed");
             None
+        }
+    }
+}
+
+/// Host-side recovery for an install whose admin row still holds the public factory password.
+///
+/// Runs at leader startup, right after [`bootstrap_env_admin`]. When the operator has put a
+/// different (non-default, non-empty) `VM2API_ADMIN_PASSWORD` in the 0600 `.env` and restarted,
+/// the stored hash is rotated onto it, so the account that [`verify_panel_login`] now refuses
+/// becomes usable again with the operator's own password. Only someone who can write that file
+/// and restart the panel can trigger it — the old password is never the credential.
+///
+/// Nothing else is touched: a custom password, a disabled account, the role and every other
+/// column stay as they are, and an account that is not on the factory password is left alone.
+/// Returns `true` when a rotation happened.
+///
+/// `VM2API_ADMIN_USER` only names a username, so the row it resolves to is not necessarily the
+/// administrator: an ordinary account can carry that name. The rotation therefore applies only to
+/// a row whose role is `admin`, and the write re-checks both that role and the exact hash this
+/// function read ([`crate::store::UserStore::compare_and_set_password_hash`]). A password set by
+/// another session between the read and the write wins — recovery is skipped rather than
+/// clobbering it.
+pub async fn rotate_public_default_admin_password(state: &PanelState) -> bool {
+    let admin = &state.config.admin;
+    if admin.password.is_empty() || is_public_default_password(&admin.password) {
+        return false;
+    }
+    let Ok(Some(rec)) = state.users.get_by_username(&admin.username).await else {
+        return false;
+    };
+    if rec.role != "admin" {
+        tracing::warn!(
+            user = %crate::jscompat_local::js_slice_utf16(&admin.username, 64),
+            "VM2API_ADMIN_USER names a non-admin account (#4436); leaving it untouched"
+        );
+        return false;
+    }
+    if !verify_password(PUBLIC_DEFAULT_ADMIN_PASSWORD, Some(&rec.password_hash)) {
+        return false;
+    }
+    match state
+        .users
+        .compare_and_set_password_hash(
+            &rec.id,
+            &rec.password_hash,
+            &hash_password(&admin.password),
+            &iso_from_ms(state.now()),
+        )
+        .await
+    {
+        Ok(true) => {
+            tracing::warn!(
+                user = %crate::jscompat_local::js_slice_utf16(&admin.username, 64),
+                "panel admin was still on the public factory password (#4436); rotated it onto \
+                 the VM2API_ADMIN_PASSWORD from .env"
+            );
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            tracing::warn!(error = %e, "rotating the factory admin password failed");
+            false
         }
     }
 }

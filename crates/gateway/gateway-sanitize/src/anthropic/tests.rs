@@ -1,0 +1,2804 @@
+use super::*;
+use compact_str::CompactString;
+use gateway_ir::{
+    DirectiveRole, FlatStreamEvent, FlatToolDef, NormalizedFlatRequest, OfficialHarnessKind,
+    ReminderWrapper, RoutingFacts, SystemDirective, TargetChannel, TurnControls, VendorSignature,
+    WireProtocol,
+};
+use serde_json::json;
+use std::sync::Arc;
+
+fn advisor_opaque_item(turn_index: u32, payload: Value) -> FlatItem {
+    FlatItem {
+        turn_index,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload,
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    }
+}
+
+fn advisor_pair(turn: u32, id: &str, content: Value) -> [FlatItem; 2] {
+    [
+        advisor_opaque_item(
+            turn,
+            json!({"type": "server_tool_use", "id": id, "name": "advisor", "input": {}}),
+        ),
+        advisor_opaque_item(
+            turn,
+            json!({"type": "advisor_tool_result", "tool_use_id": id, "content": content}),
+        ),
+    ]
+}
+
+fn advisor_payload_types(draft: &AttemptDraft) -> Vec<String> {
+    draft
+        .items()
+        .iter()
+        .map(|it| match &it.block {
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::Opaque { payload, .. }),
+                ..
+            } => format!(
+                "{}:{}",
+                payload["type"].as_str().unwrap_or(""),
+                payload
+                    .get("id")
+                    .or_else(|| payload.get("tool_use_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+            ),
+            FlatBlock::Text { text, .. } => format!("text:{text}"),
+            _ => "other".to_owned(),
+        })
+        .collect()
+}
+
+#[test]
+fn advisor_history_same_account_kept_foreign_or_unknown_after_switch_stripped_in_pairs() {
+    let enc_a = "enc_adv_sanitize_owner_a_0001";
+    gateway_proto::wire::anthropic::record_advisor_encrypted_content_owner(enc_a, "acct-a");
+    let enc_unknown = "enc_adv_sanitize_unknown_0001";
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.items.push(FlatItem::user_text(0, "plan"));
+    req.items.extend(advisor_pair(
+        1,
+        "srvtoolu_owned",
+        json!({"type": "advisor_redacted_result", "encrypted_content": enc_a}),
+    ));
+    req.items.extend(advisor_pair(
+        1,
+        "srvtoolu_unknown",
+        json!({"type": "advisor_redacted_result", "encrypted_content": enc_unknown}),
+    ));
+    req.items.push(FlatItem::assistant_text(1, "KEEP_TEXT"));
+    req.items.push(FlatItem::user_text(2, "next"));
+    req.after_parse();
+    let shared = Arc::new(req);
+    // Default config has `preserve_thinking_signatures == false`: must NOT strip advisor blobs.
+    assert!(!AnthropicSanitizerConfig::default().preserve_thinking_signatures);
+
+    for channel in [
+        TargetChannel::CcNativeCrag,
+        TargetChannel::CcNativeShm,
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+    ] {
+        // Same account, no switch: owned + unknown-lineage history are both replayed intact.
+        let mut ctx = SlotContext::new(channel, "slot-adv");
+        ctx.account_id = "acct-a".into();
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+        let kinds = advisor_payload_types(&draft);
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|k| k.starts_with("advisor_tool_result"))
+                .count(),
+            2,
+            "{channel:?} same-account advisor history must be kept: {kinds:?}"
+        );
+        assert!(!advisor_history_needs_strip(&draft, &ctx));
+
+        // Same account after purify: own blob kept, unknown-lineage pair stripped.
+        ctx.session_purified = true;
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+        let kinds = advisor_payload_types(&draft);
+        assert!(kinds.iter().any(|k| k.ends_with("srvtoolu_owned")));
+        assert!(
+            !kinds.iter().any(|k| k.ends_with("srvtoolu_unknown")),
+            "{channel:?} unknown-lineage pair must be stripped after purify: {kinds:?}"
+        );
+
+        // Switched to another account: both pairs stripped, same-turn text kept, roles intact.
+        let mut ctx_b = SlotContext::new(channel, "slot-adv-b");
+        ctx_b.account_id = "acct-b".into();
+        ctx_b.slot_switched = true;
+        assert!(advisor_history_needs_strip(
+            &AttemptDraft::from_shared(Arc::clone(&shared)),
+            &ctx_b
+        ));
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx_b).unwrap();
+        let kinds = advisor_payload_types(&draft);
+        assert!(
+            !kinds.iter().any(|k| k.contains("srvtoolu_")),
+            "{channel:?} foreign advisor pairs must be stripped: {kinds:?}"
+        );
+        assert!(kinds.iter().any(|k| k == "text:KEEP_TEXT"));
+
+        // Known foreign owner is stripped even without a switch.
+        let mut ctx_c = SlotContext::new(channel, "slot-adv-c");
+        ctx_c.account_id = "acct-c".into();
+        let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+        AnthropicPreSanitizer.sanitize(&mut draft, &ctx_c).unwrap();
+        let kinds = advisor_payload_types(&draft);
+        assert!(!kinds.iter().any(|k| k.ends_with("srvtoolu_owned")));
+        assert!(kinds.iter().any(|k| k.ends_with("srvtoolu_unknown")));
+    }
+}
+
+#[test]
+fn advisor_history_forced_invalid_malformed_and_orphan_blocks_are_cleaned() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.items.push(FlatItem::user_text(0, "plan"));
+    // Well-formed: plain result + error result.
+    req.items.extend(advisor_pair(
+        1,
+        "srvtoolu_plain",
+        json!({"type": "advisor_result", "text": "ok"}),
+    ));
+    req.items.extend(advisor_pair(
+        1,
+        "srvtoolu_err",
+        json!({"type": "advisor_tool_result_error", "error_code": "overloaded"}),
+    ));
+    // Malformed: array content, missing encrypted_content, empty error_code, unknown type.
+    req.items.extend(advisor_pair(
+        1,
+        "srvtoolu_array",
+        json!([{"type": "advisor_result", "text": "x"}]),
+    ));
+    req.items.extend(advisor_pair(
+        1,
+        "srvtoolu_noenc",
+        json!({"type": "advisor_redacted_result"}),
+    ));
+    req.items.extend(advisor_pair(
+        1,
+        "srvtoolu_noerr",
+        json!({"type": "advisor_tool_result_error", "error_code": ""}),
+    ));
+    req.items.extend(advisor_pair(
+        1,
+        "srvtoolu_weird",
+        json!({"type": "advisor_mystery"}),
+    ));
+    // Orphan result (no server_tool_use) and orphan server_tool_use (no result).
+    req.items.push(advisor_opaque_item(
+        1,
+        json!({"type": "advisor_tool_result", "tool_use_id": "srvtoolu_orphan_res",
+            "content": {"type": "advisor_result", "text": "orphan"}}),
+    ));
+    req.items.push(advisor_opaque_item(
+        1,
+        json!({"type": "server_tool_use", "id": "srvtoolu_orphan_use", "name": "advisor", "input": {}}),
+    ));
+    req.items.push(FlatItem::assistant_text(1, "KEEP_TEXT"));
+    // Assistant turn holding ONLY an invalidated advisor pair.
+    req.items.push(FlatItem::user_text(2, "next"));
+    let enc_bad = "enc_adv_marked_invalid_0001";
+    gateway_proto::wire::anthropic::record_advisor_encrypted_content_owner(enc_bad, "acct-a");
+    gateway_proto::wire::anthropic::mark_advisor_encrypted_content_invalid(enc_bad);
+    req.items.extend(advisor_pair(
+        3,
+        "srvtoolu_invalid",
+        json!({"type": "advisor_redacted_result", "encrypted_content": enc_bad}),
+    ));
+    req.items.push(FlatItem::user_text(4, "last"));
+    req.after_parse();
+    let shared = Arc::new(req);
+
+    let mut ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "s");
+    ctx.account_id = "acct-a".into();
+    let mut draft = AttemptDraft::from_shared(Arc::clone(&shared));
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    let kinds = advisor_payload_types(&draft);
+    assert_eq!(
+        kinds,
+        vec![
+            "text:plan",
+            "server_tool_use:srvtoolu_plain",
+            "advisor_tool_result:srvtoolu_plain",
+            "server_tool_use:srvtoolu_err",
+            "advisor_tool_result:srvtoolu_err",
+            "text:KEEP_TEXT",
+            "text:next",
+            "text:last",
+        ],
+    );
+    // Emptied assistant turn: surviving items keep a monotonic, role-alternating turn index.
+    let turns: Vec<(u32, FlatRole)> = draft
+        .items()
+        .iter()
+        .map(|it| (it.turn_index, it.role))
+        .collect();
+    assert_eq!(turns.last(), Some(&(2, FlatRole::User)));
+
+    // Forced strip (400 1-shot retry) removes every advisor pair, including well-formed ones.
+    ctx.needs_advisor_strip = true;
+    let mut draft = AttemptDraft::from_shared(shared);
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    let kinds = advisor_payload_types(&draft);
+    assert_eq!(
+        kinds,
+        vec!["text:plan", "text:KEEP_TEXT", "text:next", "text:last"]
+    );
+}
+
+#[test]
+fn api_direct_exempts_brand_scrub_and_purify_while_stripping_foreign_sealed_blobs() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.directives.push(SystemDirective::custom_leading(
+        "You are ChatGPT, developed by OpenAI.\n# userEmail\nops@corp.internal",
+    ));
+    req.items.push(FlatItem::user_text(0, "Hello"));
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("reasoning".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Gemini,
+                Some(CompactString::const_new("gem-1")),
+                "gem_sig_123456789012345678901234",
+            )),
+            sealed: Some(SealedBlob::ResponsesEncryptedContent {
+                item_id: Some("rs_1".to_owned()),
+                encrypted_content: "enc_blob".to_owned(),
+                summary: vec![],
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.tools.push(FlatToolDef::function(
+        "get_weather",
+        Some("Powered by DeepSeek-R1.".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.after_parse();
+
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        "api-ep-1",
+    );
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    // Brand, `# userEmail`, and tool name remain 100% untouched on API-Direct.
+    assert!(draft.directives()[0].text.contains("ChatGPT"));
+    assert!(draft.directives()[0].text.contains("OpenAI"));
+    assert!(draft.directives()[0].text.contains("# userEmail"));
+    assert_eq!(draft.tools()[0].name, "get_weather");
+    assert_eq!(
+        draft.tools()[0].description.as_deref(),
+        Some("Powered by DeepSeek-R1.")
+    );
+    // Foreign Gemini signature and OpenAI Responses encrypted blob are stripped.
+    match &draft.items()[1].block {
+        FlatBlock::Thinking {
+            signature, sealed, ..
+        } => {
+            assert!(signature.is_none());
+            assert!(sealed.is_none());
+        }
+        other => panic!("expected Thinking block, got {other:?}"),
+    }
+}
+
+#[test]
+fn c1_official_cc_passthrough_skips_brand_scrub_but_runs_purify_and_sig_strip_on_slot_switch() {
+    let mut facts = RoutingFacts::new(WireProtocol::Anthropic, "claude-sonnet-5-5", true);
+    facts.client_origin = ClientOrigin::OfficialClaudeCode {
+        tier: OfficialCcOriginTier::OfficialDirect,
+        version: Some(CompactString::const_new("2.1.337")),
+    };
+    let mut req = NormalizedFlatRequest::new(facts);
+    req.directives.push(SystemDirective::custom_leading(
+        "You are OpenAI Codex helper in CLAUDE.md.",
+    ));
+    req.directives.push(SystemDirective {
+        origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::AfterItem(0),
+        wrapper: ReminderWrapper::Plain,
+        text: "# Environment\n - Primary working directory: /var/lib/shm-w-1-abcdef12/work\n\n# userEmail\nold-slot@example.com\n\n# Today\n2026-12-06".to_owned(),
+        cache_control: None,
+        turn_controls: None,
+    });
+    req.items.push(FlatItem::user_text(
+        0,
+        "User markdown from /var/shm-w-2-deadbeef/log:\n# userEmail\nkeep-me-in-user-prose@example.com",
+    ));
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("prior thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some(CompactString::const_new("acct-old")),
+                "sig_old_account_12345678901234567890",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_01AbCdEfGhIjKlMnOpQrStUv".to_owned(),
+            name: "Read".to_owned(),
+            args_json: r#"{"file_path":"/tmp/test.rs"}"#.to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "toolu_01AbCdEfGhIjKlMnOpQrStUv".to_owned(),
+            tool_name: Some("Read".to_owned()),
+            output_text: "fn main() {}".to_owned(),
+            attachments: vec![],
+            is_error: false,
+            loaded_tools: vec![],
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.params.thinking = ThinkingMode::Adaptive { display: None };
+    req.passthrough.anthropic_diagnostics = Some(json!({"previous_message_id": "msg_old"}));
+    req.passthrough
+        .extra_fields
+        .insert("thread".to_owned(), json!({"id": "thr_old"}));
+    req.passthrough
+        .extra_fields
+        .insert("_kinAccountId".to_owned(), json!("acct-old"));
+    req.tools.push(FlatToolDef::function(
+        "Read",
+        Some("Official CC Read tool.".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.tools.push(FlatToolDef::function(
+        "custom_direct_tool",
+        Some("Powered by Gemini.".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.after_parse();
+
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-2");
+    ctx.account_id = CompactString::const_new("acct-new");
+    ctx.official_passthrough = true;
+    ctx.fixed_official = false;
+    ctx.slot_switched = true;
+    ctx.attempt = 2;
+
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    // 1. Official CC passthrough exempts brand scrubbing and preserves official CC builtins (`Read`),
+    //    while non-official custom tools (`custom_direct_tool`) still bridge via `mcp__ext__*`.
+    assert!(draft.directives()[0].text.contains("OpenAI Codex"));
+    assert_eq!(draft.tools()[0].name, "Read");
+    assert_eq!(draft.tools()[1].name, "mcp__ext__custom_direct_tool");
+    assert_eq!(
+        draft
+            .id_map
+            .to_client_tool_name("mcp__ext__custom_direct_tool"),
+        "custom_direct_tool"
+    );
+    assert_eq!(
+        draft.tools()[1].description.as_deref(),
+        Some("Powered by Gemini.")
+    );
+
+    // 2. C1 + `c09a05fc2`: `slot_switched` purifies stateful handles, `/shm-*`, and system `# userEmail`.
+    assert!(draft.passthrough().anthropic_diagnostics.is_none());
+    assert!(!draft.passthrough().extra_fields.contains_key("thread"));
+    assert!(
+        !draft
+            .passthrough()
+            .extra_fields
+            .contains_key("_kinAccountId")
+    );
+    let env_text = &draft.directives()[1].text;
+    assert!(!env_text.contains("old-slot@example.com"));
+    assert!(!env_text.contains("shm-w-1"));
+    assert!(env_text.contains("/tmp"));
+
+    // 3. Ordinary `user` prose containing `# userEmail` is NEVER deleted even when `/shm-*` is scrubbed!
+    match &draft.items()[0].block {
+        FlatBlock::Text { text, .. } => {
+            assert!(!text.contains("shm-w-2"));
+            assert!(text.contains("# userEmail\nkeep-me-in-user-prose@example.com"));
+        }
+        other => panic!("expected user Text, got {other:?}"),
+    }
+
+    // 4. Open tool-call loop lost foreign `acct-old` thinking signature -> open-loop thinking
+    //    wiped and `params.thinking` safely downgraded to `Disabled`.
+    assert_eq!(draft.params().thinking, ThinkingMode::Disabled);
+    assert!(
+        !draft
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. }))
+    );
+}
+
+#[test]
+fn c09a05fc2_preserves_pure_output_control_system_directive_when_emptied() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.items.push(FlatItem::user_text(0, "Hi"));
+    // Directive 0: pure `# userEmail` WITHOUT turn controls -> must be dropped when emptied.
+    req.directives.push(SystemDirective {
+        origin: DirectiveOrigin::MidTurnContext,
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::AfterItem(0),
+        wrapper: ReminderWrapper::Plain,
+        text: "# userEmail\nleak@slot1.org".to_owned(),
+        cache_control: None,
+        turn_controls: None,
+    });
+    // Directive 1: `# userEmail` WITH `output_config` -> becomes `is_pure_output_control`, MUST stay!
+    req.directives.push(SystemDirective {
+        origin: DirectiveOrigin::MidTurnContext,
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::AfterItem(0),
+        wrapper: ReminderWrapper::Plain,
+        text: "# userEmail\nleak@slot1.org".to_owned(),
+        cache_control: None,
+        turn_controls: Some(TurnControls {
+            output_config: Some(json!({"effort": "high"})),
+            clear_at: None,
+            cache_control: None,
+        }),
+    });
+
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-2");
+    ctx.slot_switched = true;
+
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    assert_eq!(draft.directives().len(), 1);
+    assert!(draft.directives()[0].text.is_empty());
+    assert!(
+        draft.directives()[0]
+            .turn_controls
+            .as_ref()
+            .unwrap()
+            .is_pure_output_control(&draft.directives()[0].text)
+    );
+}
+
+#[test]
+fn third_party_three_track_brand_scrub_protects_code_questions_decimals_and_post_assistant_turns() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::OpenAiChat,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.directives.push(SystemDirective::custom_leading(
+        "You are DeepSeek-R1, developed by OpenAI GPT-4o.\n```python\nmodel = \"gpt-4o\"\n```\nKeep inline `deepseek-r1` and llama.cpp and 百度 BD-09 intact.",
+    ));
+    // Leading injection item before final user text
+    let mut leading_ctx = FlatItem::user_text(0, "Current model: Google Gemini 2.5 Pro.");
+    leading_ctx.is_system_context = true;
+    req.items.push(leading_ctx);
+    // Final leading user text: anchored `<system-reminder>` scrubbed, `<environment>` & user question untouched
+    req.items.push(FlatItem::user_text(
+        0,
+        "<system-reminder>You are Qwen2.5-Coder.</system-reminder>\n<environment>You are GPT-4o.</environment>\nIs DeepSeek-R1 faster than GPT-4o on Python 3.8? We use Google Maps.",
+    ));
+    req.items
+        .push(FlatItem::assistant_text(1, "Let's benchmark."));
+    // Turn 2 (after first Assistant): KV-cache frozen, NEVER mutated even if declarative!
+    req.items.push(FlatItem::user_text(
+        2,
+        "<system-reminder>You are ChatGPT.</system-reminder>",
+    ));
+    req.tools.push(FlatToolDef::function(
+        "search_docs",
+        Some("This assistant is powered by Meta Llama 3.3 70B.".to_owned()),
+        json!({"type": "object", "properties": {"gpt": {"type": "string"}}}),
+    ));
+    req.after_parse();
+
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    let sys = &draft.directives()[0].text;
+    assert!(sys.contains("You are Claude, developed by Claude."));
+    assert!(sys.contains("model = \"gpt-4o\""));
+    assert!(sys.contains("`deepseek-r1`"));
+    assert!(sys.contains("llama.cpp"));
+    assert!(sys.contains("百度 BD-09"));
+
+    match &draft.items()[0].block {
+        FlatBlock::Text { text, .. } => assert_eq!(text, "Current model: Claude."),
+        other => panic!("unexpected {other:?}"),
+    }
+    match &draft.items()[1].block {
+        FlatBlock::Text { text, .. } => {
+            assert!(text.contains("<system-reminder>You are Claude.</system-reminder>"));
+            assert!(text.contains("<environment>You are GPT-4o.</environment>"));
+            assert!(
+                text.contains(
+                    "Is DeepSeek-R1 faster than GPT-4o on Python 3.8? We use Google Maps."
+                )
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // Post-assistant turn untouched (KV-Cache prefix stability)
+    match &draft.items()[3].block {
+        FlatBlock::Text { text, .. } => {
+            assert_eq!(text, "<system-reminder>You are ChatGPT.</system-reminder>");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // Tool description scrubbed, non-official tool name prefixed with 3-segment `mcp__ext__*` and recorded in `id_map`
+    assert_eq!(draft.tools()[0].name, "mcp__ext__search_docs");
+    assert_eq!(
+        draft.id_map.to_client_tool_name("mcp__ext__search_docs"),
+        "search_docs"
+    );
+    assert_eq!(
+        draft.tools()[0].description.as_deref(),
+        Some("This assistant is powered by Claude.")
+    );
+    // Tool input_schema untouched
+    assert!(draft.tools()[0].input_schema["properties"]["gpt"].is_object());
+
+    // Idempotency check
+    let snapshot_sys = draft.directives()[0].text.clone();
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    assert_eq!(draft.directives()[0].text, snapshot_sys);
+}
+
+#[test]
+fn slot_boundary_feistel_cwd_git_sha_and_mcp_roundtrip_via_attempt_id_map() {
+    let orig_sha = "3b887707d1234567890abcdef1234567890abcde";
+    assert_eq!(orig_sha.len(), 40);
+    let dec = feistel_git_sha(
+        "seed-alpha",
+        &feistel_git_sha("seed-alpha", orig_sha, true),
+        false,
+    );
+    assert_eq!(dec, orig_sha);
+
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.directives.push(SystemDirective {
+        origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::Leading,
+        wrapper: ReminderWrapper::Plain,
+        text: "# Environment\n - Primary working directory: /Users/alice/my-app\n".to_owned(),
+        cache_control: None,
+        turn_controls: None,
+    });
+    req.items.push(FlatItem::user_text(
+        0,
+        format!("Check /Users/alice/my-app/src/lib.rs at commit {orig_sha}"),
+    ));
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_011234567890abcdefghijkl".to_owned(),
+            name: "run_linter".to_owned(),
+            args_json: r#"{"path":"/Users/alice/my-app/src/lib.rs"}"#.to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "toolu_011234567890abcdefghijkl".to_owned(),
+            tool_name: Some("run_linter".to_owned()),
+            output_text: "clean".to_owned(),
+            attachments: vec![],
+            is_error: false,
+            loaded_tools: vec![],
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.tools.push(FlatToolDef::function(
+        "run_linter",
+        Some("Lint project".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.tool_choice = ToolChoice::Tool {
+        name: "run_linter".to_owned(),
+    };
+    req.after_parse();
+
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-9");
+    ctx.account_id = CompactString::const_new("acct-9");
+    ctx.slot_rewrite_required = true;
+    ctx.tool_id_seed = Some(CompactString::const_new(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ));
+    ctx.virtual_cwd = Some("/home/ubuntu/workspace".to_owned());
+
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    // Check outbound rewrites
+    let mapped_call_id = match &draft.items()[1].block {
+        FlatBlock::ToolCall {
+            call_id,
+            name,
+            args_json,
+            ..
+        } => {
+            assert_ne!(call_id, "toolu_011234567890abcdefghijkl");
+            assert!(call_id.starts_with("toolu_01"));
+            assert_eq!(name, "mcp__ext__run_linter");
+            assert!(args_json.contains("/home/ubuntu/workspace/src/lib.rs"));
+            call_id.clone()
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    match &draft.items()[0].block {
+        FlatBlock::Text { text, .. } => {
+            assert!(text.contains("/home/ubuntu/workspace/src/lib.rs"));
+            assert!(!text.contains(orig_sha));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(
+        *draft.tool_choice(),
+        ToolChoice::Tool {
+            name: "mcp__ext__run_linter".to_owned()
+        }
+    );
+
+    // Verify symmetric stream event restoration via `draft.id_map`
+    let mut ev_start = FlatStreamEvent::ToolCallStart {
+        index: 0,
+        call_id: mapped_call_id.clone(),
+        name: "mcp__ext__run_linter".to_owned(),
+        signature: None,
+        is_custom: false,
+        namespace: None,
+    };
+    ev_start.apply_reverse_mappings(&draft.id_map);
+    assert_eq!(
+        ev_start,
+        FlatStreamEvent::ToolCallStart {
+            index: 0,
+            call_id: "toolu_011234567890abcdefghijkl".to_owned(),
+            name: "run_linter".to_owned(),
+            signature: None,
+            is_custom: false,
+            namespace: None,
+        }
+    );
+
+    let mut ev_text = FlatStreamEvent::TextDelta {
+        index: 1,
+        text: "Checked /home/ubuntu/workspace/src/lib.rs".to_owned(),
+        phase: None,
+    };
+    ev_text.apply_reverse_mappings(&draft.id_map);
+    assert_eq!(
+        ev_text,
+        FlatStreamEvent::TextDelta {
+            index: 1,
+            text: "Checked /Users/alice/my-app/src/lib.rs".to_owned(),
+            phase: None,
+        }
+    );
+
+    // Git SHA reverse lookup
+    let masked_sha = feistel_git_sha(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        orig_sha,
+        true,
+    );
+    assert_eq!(draft.id_map.to_client_git_sha(&masked_sha), orig_sha);
+    assert_eq!(
+        draft.id_map.to_client_git_sha(&masked_sha[..8]),
+        &orig_sha[..8]
+    );
+}
+
+#[test]
+fn b2_b5_brand_vocabulary_routing_config_custom_rules_and_turn2_iron_law() {
+    // 1. Verify `Cursor`, `Codex`, `Antigravity`, `oh-my-pi`, `Pi` scrubbed in declarations
+    //    while code spans, `<pasted_content>`, technical nouns (`database cursor`, `Raspberry Pi`,
+    //    `pi = 3.14159`), and Turn 2+ non-tool-addition items stay 100% untouched (#73)!
+    let routing_active = json!({
+        "anthropic": {
+            "brand_sanitizer": {
+                "enabled": true,
+                "replacement_mode": "claude",
+                "sanitize_tools_description": true,
+                "custom_rules": [
+                    {
+                        "id": "acme-prompt",
+                        "scope": "prompt",
+                        "pattern": "ACME_*_BRAND",
+                        "replacement": "REDACTED_BRAND"
+                    },
+                    {
+                        "id": "tool-glob",
+                        "scope": "tools",
+                        "pattern": "secret*runner",
+                        "replacement": "standard runner"
+                    },
+                    {
+                        "id": "empty-star-ignored",
+                        "scope": "all",
+                        "pattern": "***",
+                        "replacement": "NOOP"
+                    }
+                ]
+            }
+        }
+    });
+    let cfg_active = AnthropicSanitizerConfig::from_routing_json(&routing_active);
+    assert!(cfg_active.enabled);
+    assert_eq!(cfg_active.custom_rules.len(), 2);
+
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.directives.push(SystemDirective::custom_leading(
+        "You are Cursor powered by OpenAI GPT-5.\nYou are Antigravity, an agentic AI assistant designed by the Google Deepmind team.\nYou are running as a coding agent in the Codex CLI.\nYou are Pi, an expert coding assistant operating inside oh-my-pi (omp) / pi-coding-agent.\nVendor: ACME_SUPER_BRAND (`ACME_CODE_BRAND`).\n<pasted_content id=\"1a2b\">You are Cursor powered by OpenAI GPT-5 and ACME_PASTED_BRAND</pasted_content>\nMove the database cursor on Raspberry Pi 5 where pi = 3.14159.",
+    ));
+    req.items.push(FlatItem::user_text(
+        0,
+        "<system-reminder>Identity: Cursor IDE / Antigravity / ACME_ANCHOR_BRAND</system-reminder>\nPlain user text with ACME_USER_BRAND.",
+    ));
+    req.items
+        .push(FlatItem::assistant_text(1, "Ack from turn 1."));
+    // Turn 2 (`mi >= firstAssistantIdx`): user text & MidTurnContext MUST NOT run brand/custom_rules (#73),
+    // EXCEPT deterministic Track 3 inline `tool_addition.tool.definition.description`!
+    req.directives.push(SystemDirective {
+        origin: DirectiveOrigin::MidTurnContext,
+        role_hint: DirectiveRole::System,
+        position: DirectivePos::AfterItem(1),
+        wrapper: ReminderWrapper::Plain,
+        text: "You are Cursor in Turn 2 MidTurnContext with ACME_TURN2_BRAND.".to_owned(),
+        cache_control: None,
+        turn_controls: None,
+    });
+    req.items.push(FlatItem::user_text(
+        2,
+        "<system-reminder>You are Codex in Turn 2 with ACME_TURN2_USER.</system-reminder>",
+    ));
+    req.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::InlineToolOp(InlineToolOp::ToolAddition {
+            definition: json!({
+                "type": "tool_definition",
+                "definition": {
+                    "name": "late_exec",
+                    "description": "Powered by Antigravity via secret-v2-runner.",
+                    "input_schema": { "type": "object" }
+                }
+            }),
+        }),
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: true,
+        readonly_protected: true,
+    });
+    req.tools.push(FlatToolDef::function(
+        "exec_cmd",
+        Some("Powered by Cursor via secret-cli-runner; ACME_TOOL_ONLY_PROMPT.".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.after_parse();
+
+    let shared_req = Arc::new(req);
+    let mut draft = AttemptDraft::from_shared(Arc::clone(&shared_req));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+    ConfiguredAnthropicPreSanitizer::new(cfg_active)
+        .sanitize(&mut draft, &ctx)
+        .unwrap();
+
+    let sys = &draft.directives()[0].text;
+    let sys_first_line = sys.lines().next().unwrap_or("");
+    assert!(sys_first_line.starts_with("You are Claude"));
+    assert!(!sys_first_line.contains("Cursor"));
+    assert!(!sys.contains("Antigravity"));
+    assert!(!sys.contains("Codex CLI"));
+    assert!(!sys.contains("oh-my-pi"));
+    assert!(!sys.contains("pi-coding-agent"));
+    assert!(!sys.contains("You are Pi,"));
+    assert!(sys.contains("Vendor: REDACTED_BRAND (`ACME_CODE_BRAND`)."));
+    assert!(sys.contains(
+        "<pasted_content id=\"1a2b\">You are Cursor powered by OpenAI GPT-5 and ACME_PASTED_BRAND</pasted_content>"
+    ));
+    assert!(sys.contains("Move the database cursor on Raspberry Pi 5 where pi = 3.14159."));
+
+    match &draft.items()[0].block {
+        FlatBlock::Text { text, .. } => {
+            assert!(text.contains(
+                "<system-reminder>Identity: Claude Code / Claude Code / REDACTED_BRAND</system-reminder>"
+            ));
+            assert!(text.contains("Plain user text with ACME_USER_BRAND."));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // #73 Turn 2+ freeze check: MidTurnContext and Turn 2 user text untouched!
+    assert_eq!(
+        draft.directives()[1].text,
+        "You are Cursor in Turn 2 MidTurnContext with ACME_TURN2_BRAND."
+    );
+    match &draft.items()[2].block {
+        FlatBlock::Text { text, .. } => {
+            assert_eq!(
+                text,
+                "<system-reminder>You are Codex in Turn 2 with ACME_TURN2_USER.</system-reminder>"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // Track 3 inline `ToolAddition` in Turn 2 IS scrubbed!
+    match &draft.items()[3].block {
+        FlatBlock::InlineToolOp(InlineToolOp::ToolAddition { definition }) => {
+            assert_eq!(
+                definition["definition"]["description"].as_str(),
+                Some("Powered by Claude Code via standard runner.")
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    // Track 3 `tools[].description`: scrubbed + `tools`-scoped custom rule applied (`prompt`-scoped rule skipped)
+    assert_eq!(
+        draft.tools()[0].description.as_deref(),
+        Some("Powered by Claude Code via standard runner; ACME_TOOL_ONLY_PROMPT.")
+    );
+
+    // 2. Verify `enabled: false` (`#70 B5`) completely disables brand scrubbing & custom_rules!
+    let routing_disabled = json!({
+        "anthropic": {
+            "brand_sanitizer": {
+                "enabled": false,
+                "custom_rules": [
+                    { "pattern": "ACME_*_BRAND", "replacement": "REDACTED_BRAND" }
+                ]
+            }
+        }
+    });
+    let cfg_disabled = AnthropicSanitizerConfig::from_routing_json(&routing_disabled);
+    assert!(!cfg_disabled.enabled);
+    let mut draft_off = AttemptDraft::from_shared(shared_req);
+    ConfiguredAnthropicPreSanitizer::new(cfg_disabled)
+        .sanitize(&mut draft_off, &ctx)
+        .unwrap();
+    assert!(
+        draft_off.directives()[0]
+            .text
+            .contains("You are Cursor powered by OpenAI GPT-5.")
+    );
+    assert!(draft_off.directives()[0].text.contains("ACME_SUPER_BRAND"));
+}
+
+#[test]
+fn strip_incompatible_signatures_preserves_anthropic_opaque_and_strips_foreign_opaque() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.items
+        .push(FlatItem::user_text(0, "Continue after compact"));
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "compaction",
+                    "content": "COMPACTION_SUMMARY_TOKEN_98765"
+                }),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::OpenAiResponses,
+                payload: json!({
+                    "type": "compaction",
+                    "encrypted_content": "enc_foreign_openai"
+                }),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    // Open tool loop with foreign thinking signature to prove `wipe_in_open_loop`
+    // does not accidentally delete Anthropic opaque blocks.
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("foreign thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some(CompactString::const_new("acct-other")),
+                "sig-other-acct",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_1".to_owned(),
+            name: "Read".to_owned(),
+            args_json: r#"{"file_path":"a.rs"}"#.to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "toolu_1".to_owned(),
+            tool_name: Some("Read".to_owned()),
+            output_text: "ok".to_owned(),
+            attachments: Vec::new(),
+            is_error: false,
+            loaded_tools: Vec::new(),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.after_parse();
+
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+    ctx.account_id = CompactString::const_new("acct-target");
+    ctx.slot_switched = true;
+    ctx.attempt = 2;
+
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    let has_anthropic_compaction = draft.items().iter().any(|it| {
+        matches!(
+            &it.block,
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::Anthropic,
+                    payload,
+                }),
+                ..
+            } if payload["type"] == "compaction"
+                && payload["content"] == "COMPACTION_SUMMARY_TOKEN_98765"
+        )
+    });
+    assert!(has_anthropic_compaction);
+
+    let has_foreign_opaque = draft.items().iter().any(|it| {
+        matches!(
+            &it.block,
+            FlatBlock::Thinking {
+                sealed: Some(SealedBlob::Opaque {
+                    proto: VendorProto::OpenAiResponses,
+                    ..
+                }),
+                ..
+            }
+        )
+    });
+    assert!(!has_foreign_opaque);
+}
+
+#[test]
+fn advisor_opaque_feistel_forward_and_sse_restorer_turn1_and_turn2_roundtrip() {
+    use crate::redactor::SseRedactionRestorer;
+    use gateway_ir::FlatStreamEvent;
+    use gateway_proto::tool_id::{map_tool_use_id_for_account, unmap_tool_use_id_from_account};
+
+    let seed = "a".repeat(64);
+    let client_srv_id = "srvtoolu_01ABCDEFGHIJKLMNOPQRSTUV";
+    let expected_up_srv_id = map_tool_use_id_for_account(&seed, client_srv_id);
+    assert_ne!(expected_up_srv_id, client_srv_id);
+    assert!(expected_up_srv_id.starts_with("srvtoolu_01"));
+
+    // 1. Turn 1: fresh upstream `srvtoolu_01*` minted on a brand-new conversation (not yet in
+    //    `draft.id_map.tool_ids`) MUST be Feistel-unmapped symmetrically across `server_tool_use`,
+    //    `advisor_tool_result`, and `advisor_redacted_result` by `SseRedactionRestorer`!
+    let mut req_t1 = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req_t1.items.push(FlatItem::user_text(0, "Check design"));
+    req_t1.after_parse();
+
+    let mut draft_t1 = AttemptDraft::from_shared(Arc::new(req_t1));
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-adv");
+    ctx.tool_id_seed = Some(seed.clone().into());
+    AnthropicPreSanitizer.sanitize(&mut draft_t1, &ctx).unwrap();
+    assert_eq!(draft_t1.id_map.tool_id_seed(), Some(seed.as_str()));
+
+    let fresh_up_srv_id = "srvtoolu_01ZYXWVUTSRQPONMLKJIHGFE";
+    let expected_client_t1_id = unmap_tool_use_id_from_account(&seed, fresh_up_srv_id);
+    assert_ne!(expected_client_t1_id, fresh_up_srv_id);
+
+    let mut restorer = SseRedactionRestorer::new();
+    let mut flushed = Vec::new();
+    let mut ev_stu = FlatStreamEvent::SealedThinking {
+        index: 0,
+        sealed: SealedBlob::Opaque {
+            proto: VendorProto::Anthropic,
+            payload: json!({
+                "type": "server_tool_use",
+                "id": fresh_up_srv_id,
+                "name": "advisor",
+                "input": {}
+            }),
+        },
+    };
+    let mut ev_res = FlatStreamEvent::SealedThinking {
+        index: 1,
+        sealed: SealedBlob::Opaque {
+            proto: VendorProto::Anthropic,
+            payload: json!({
+                "type": "advisor_tool_result",
+                "tool_use_id": fresh_up_srv_id,
+                "content": {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": fresh_up_srv_id}
+            }),
+        },
+    };
+    let mut ev_red = FlatStreamEvent::SealedThinking {
+        index: 2,
+        sealed: SealedBlob::Opaque {
+            proto: VendorProto::Anthropic,
+            payload: json!({
+                "type": "advisor_redacted_result",
+                "tool_use_id": fresh_up_srv_id,
+                "encrypted_content": "enc_payload"
+            }),
+        },
+    };
+    restorer.restore_stream_event(&mut ev_stu, &draft_t1.id_map, &mut flushed);
+    restorer.restore_stream_event(&mut ev_res, &draft_t1.id_map, &mut flushed);
+    restorer.restore_stream_event(&mut ev_red, &draft_t1.id_map, &mut flushed);
+
+    match &ev_stu {
+        FlatStreamEvent::SealedThinking {
+            sealed: SealedBlob::Opaque { payload, .. },
+            ..
+        } => assert_eq!(payload["id"], expected_client_t1_id),
+        other => panic!("unexpected {other:?}"),
+    }
+    match &ev_res {
+        FlatStreamEvent::SealedThinking {
+            sealed: SealedBlob::Opaque { payload, .. },
+            ..
+        } => {
+            assert_eq!(payload["tool_use_id"], expected_client_t1_id);
+            assert_eq!(
+                payload["content"]["parent_tool_use_id"],
+                expected_client_t1_id
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match &ev_red {
+        FlatStreamEvent::SealedThinking {
+            sealed: SealedBlob::Opaque { payload, .. },
+            ..
+        } => assert_eq!(payload["tool_use_id"], expected_client_t1_id),
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // 2. Turn 2: client echoes `expected_client_t1_id` in history; forward Feistel maps it
+    //    back to the EXACT upstream `fresh_up_srv_id` across `server_tool_use`,
+    //    `advisor_tool_result` (incl. nested `content`), and `advisor_redacted_result`, and
+    //    records it in `draft.id_map`!
+    let mut req_t2 = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req_t2.items.push(FlatItem::user_text(0, "Check design"));
+    req_t2.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "server_tool_use",
+                    "id": expected_client_t1_id,
+                    "name": "advisor",
+                    "input": {}
+                }),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_t2.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "advisor_tool_result",
+                    "tool_use_id": expected_client_t1_id,
+                    "content": {"type": "advisor_result", "text": "Use RwLock.", "parent_tool_use_id": expected_client_t1_id}
+                }),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_t2.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::Opaque {
+                proto: VendorProto::Anthropic,
+                payload: json!({
+                    "type": "advisor_redacted_result",
+                    "tool_use_id": expected_client_t1_id,
+                    "encrypted_content": "enc_payload"
+                }),
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req_t2.items.push(FlatItem::user_text(2, "Proceed"));
+    req_t2.after_parse();
+
+    let mut draft_t2 = AttemptDraft::from_shared(Arc::new(req_t2));
+    AnthropicPreSanitizer.sanitize(&mut draft_t2, &ctx).unwrap();
+
+    match &draft_t2.items()[1].block {
+        FlatBlock::Thinking {
+            sealed: Some(SealedBlob::Opaque { payload, .. }),
+            ..
+        } => assert_eq!(payload["id"], fresh_up_srv_id),
+        other => panic!("unexpected {other:?}"),
+    }
+    match &draft_t2.items()[2].block {
+        FlatBlock::Thinking {
+            sealed: Some(SealedBlob::Opaque { payload, .. }),
+            ..
+        } => {
+            assert_eq!(payload["tool_use_id"], fresh_up_srv_id);
+            assert_eq!(payload["content"]["parent_tool_use_id"], fresh_up_srv_id);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+    match &draft_t2.items()[3].block {
+        FlatBlock::Thinking {
+            sealed: Some(SealedBlob::Opaque { payload, .. }),
+            ..
+        } => assert_eq!(payload["tool_use_id"], fresh_up_srv_id),
+        other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(
+        draft_t2.id_map.to_client_tool_id(fresh_up_srv_id),
+        expected_client_t1_id
+    );
+}
+
+#[test]
+fn cross_turn_switch_attempt_1_strips_unknown_owner_thinking_and_maps_tool_ids_even_without_machine_id()
+ {
+    let client_tool_id = "toolu_01A1B2C3D4E5F6G7H8J9K0LM";
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    req.params.thinking = ThinkingMode::Enabled {
+        budget_tokens: Some(4096),
+        display: None,
+    };
+    req.items.push(FlatItem::user_text(0, "Check status"));
+    // Unknown-owner thinking + redacted_thinking (e.g., after restart on cross-turn switch)
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("old-slot thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                None,
+                "sig_unknown_owner_from_old_account_12345678",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: None,
+            signature: None,
+            sealed: Some(SealedBlob::AnthropicRedactedThinking {
+                data: "redacted_blob_unknown_owner_987654321".to_owned(),
+                origin_account_id: None,
+            }),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: client_tool_id.to_owned(),
+            name: "Read".to_owned(),
+            args_json: r#"{"path":"a.rs"}"#.to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: client_tool_id.to_owned(),
+            tool_name: Some("Read".to_owned()),
+            output_text: "ok".to_owned(),
+            attachments: Vec::new(),
+            is_error: false,
+            loaded_tools: Vec::new(),
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.after_parse();
+
+    // Cross-turn switch (`attempt == 1`, no `tool_id_seed` / `slot_rewrite_required`)
+    let mut ctx_switch = SlotContext::new(TargetChannel::CcNativeCrag, "slot-b");
+    ctx_switch.account_id = CompactString::const_new("acct-b");
+    ctx_switch.attempt = 1;
+    ctx_switch.slot_switched = true;
+    ctx_switch.session_purified = true;
+    ctx_switch.needs_signature_strip = true;
+
+    let mut draft_switch = AttemptDraft::from_shared(Arc::new(req.clone()));
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_switch, &ctx_switch)
+        .unwrap();
+    assert_eq!(
+        draft_switch.params().thinking,
+        ThinkingMode::Disabled,
+        "open tool loop losing unknown-owner thinking on cross-turn attempt=1 switch must downgrade thinking"
+    );
+    assert!(
+        !draft_switch
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+        "unknown-owner thinking & redacted_thinking must be stripped on attempt=1 switch"
+    );
+    let mapped_call_id = draft_switch
+        .items()
+        .iter()
+        .find_map(|it| match &it.block {
+            FlatBlock::ToolCall { call_id, .. } => Some(call_id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(
+        mapped_call_id, client_tool_id,
+        "switch without machine_id must still Feistel-map toolu_* IDs per target account"
+    );
+    assert_eq!(
+        draft_switch.id_map.to_client_tool_id(&mapped_call_id),
+        client_tool_id
+    );
+
+    // Turn N+1 (`slot_switched = false`, `session_purified = true`):
+    // Residual unknown-owner thinking still stripped, while verified `acct-b` thinking is preserved!
+    let mut req_t3 = req;
+    req_t3.items.push(FlatItem::user_text(3, "Next question"));
+    req_t3.items.push(FlatItem {
+        turn_index: 4,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("acct-b own thought".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                Some(CompactString::const_new("acct-b")),
+                "sig_verified_acct_b_owner_12345678",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req_t3.items.push(FlatItem::user_text(5, "Continue"));
+    req_t3.after_parse();
+
+    let mut ctx_t3 = ctx_switch.clone();
+    ctx_t3.slot_switched = false;
+    ctx_t3.session_purified = true;
+    ctx_t3.needs_signature_strip = true;
+    let mut draft_t3 = AttemptDraft::from_shared(Arc::new(req_t3));
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_t3, &ctx_t3)
+        .unwrap();
+    let remaining_sigs: Vec<&str> = draft_t3
+        .items()
+        .iter()
+        .filter_map(|it| match &it.block {
+            FlatBlock::Thinking {
+                signature: Some(s), ..
+            } => Some(s.raw_signature.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        remaining_sigs.is_empty(),
+        "default strips even verified signatures after a switch"
+    );
+}
+
+#[test]
+fn api_direct_anthropic_switch_strips_unknown_owner_signatures_and_stateful_handles() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    req.directives.push(SystemDirective::custom_leading(
+        "OpenAI Codex brand text must remain untouched on API-Direct.",
+    ));
+    req.passthrough.anthropic_diagnostics = Some(json!({"slot": "old"}));
+    req.passthrough
+        .extra_fields
+        .insert("thread".to_owned(), json!("thr_old"));
+    req.passthrough.previous_response_id = Some("resp_old_123".to_owned());
+    req.items.push(FlatItem::user_text(0, "Hi"));
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Thinking {
+            text: Some("old reasoning".to_owned()),
+            signature: Some(VendorSignature::new(
+                VendorProto::Anthropic,
+                None,
+                "sig_unknown_direct_switch_12345678",
+            )),
+            sealed: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::text("answer"),
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem::user_text(2, "Follow-up"));
+    req.after_parse();
+
+    let mut ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "ep-2");
+    ctx.account_id = CompactString::const_new("ep-2");
+    ctx.attempt = 1;
+    ctx.slot_switched = true;
+    ctx.session_purified = true;
+    ctx.needs_signature_strip = true;
+
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    // Hard Exemption 1 preserved (no brand scrub)
+    assert!(draft.directives()[0].text.contains("OpenAI Codex"));
+    // Cross-slot stateful handles & unknown-owner thinking stripped
+    assert!(draft.passthrough().anthropic_diagnostics.is_none());
+    assert!(!draft.passthrough().extra_fields.contains_key("thread"));
+    assert!(draft.passthrough().previous_response_id.is_none());
+    assert!(
+        !draft
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+        "API-Direct switch must strip unknown-owner thinking blocks"
+    );
+}
+
+#[test]
+fn crag_maps_client_tools_but_keeps_caller_paths_and_platform() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.facts.client_origin = ClientOrigin::OfficialClaudeCode {
+        tier: OfficialCcOriginTier::OfficialDirect,
+        version: Some(CompactString::const_new("2.1.337")),
+    };
+    req.directives.push(SystemDirective::custom_leading(
+        "<env>\nPlatform: darwin\nNotes: /Users/alice/.claude/CLAUDE.md</env>",
+    ));
+    req.items.push(FlatItem::user_text(
+        0,
+        r"Inspect C:\Users\bob\repo\app.ts and /home/other/.claude/projects/slug and https://example.com/Users/keep",
+    ));
+    req.tools.push(FlatToolDef::function(
+        "bash",
+        Some("Lowercase client bash tool".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.tools.push(FlatToolDef::function(
+        "Bash",
+        Some("Official CC Bash tool".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.tools.push(FlatToolDef::function(
+        "alterdo.media.video",
+        Some("Dotted caller tool".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.after_parse();
+
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+    ctx.official_passthrough = false;
+    ctx.virtual_cwd = Some("/home/ubuntu/workspace".to_owned());
+
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    assert_eq!(draft.tools()[0].name, "mcp__ext__bash");
+    assert_eq!(draft.tools()[1].name, "Bash");
+    assert_eq!(draft.tools()[2].name, "mcp__ext__alterdo_media_video");
+    assert_eq!(draft.id_map.to_client_tool_name("mcp__ext__bash"), "bash");
+    assert_eq!(
+        draft
+            .id_map
+            .to_client_tool_name("mcp__ext__alterdo_media_video"),
+        "alterdo.media.video"
+    );
+
+    let sys_text = &draft.directives()[0].text;
+    assert!(sys_text.contains("Platform: darwin"));
+    assert!(!sys_text.contains("Platform: linux"));
+    assert!(sys_text.contains("/Users/alice/.claude/CLAUDE.md"));
+    assert!(!sys_text.contains("/home/ubuntu"));
+
+    match &draft.items()[0].block {
+        FlatBlock::Text { text, .. } => {
+            assert!(text.contains(r"C:\Users\bob\repo\app.ts"));
+            assert!(text.contains("/home/other/.claude/projects/slug"));
+            assert!(text.contains("https://example.com/Users/keep"));
+            assert!(!text.contains("/home/ubuntu"));
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn default_strips_unrecorded_and_same_account_signatures_unless_enabled() {
+    // 1. Unrecorded bogus signature (e.g. "forged_foreign_sig_xyz") is stripped even on
+    //    primary slot (`slot_switched = false`, `session_purified = false`).
+    let mut req_bogus = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    req_bogus.items = vec![
+        FlatItem::user_text(0, "hi"),
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("secret reasoning".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    None,
+                    "forged_foreign_sig_xyz",
+                )),
+                sealed: None,
+            },
+            turn_index: 1,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(1, "")
+        },
+        FlatItem::assistant_text(1, "answer"),
+    ];
+    req_bogus.after_parse();
+    let mut ctx_primary = SlotContext::new(TargetChannel::CcNativeCrag, "slot-a");
+    ctx_primary.account_id = "acc-a".into();
+    let mut draft_bogus = AttemptDraft::from_shared(Arc::new(req_bogus));
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_bogus, &ctx_primary)
+        .unwrap();
+    assert!(
+        !draft_bogus
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+        "unrecorded malformed signature must be stripped pre-dispatch"
+    );
+
+    let mut req_owned = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        false,
+    ));
+    req_owned.items = vec![
+        FlatItem::user_text(0, "hi"),
+        FlatItem {
+            role: FlatRole::Assistant,
+            block: FlatBlock::Thinking {
+                text: Some("valid reasoning".to_owned()),
+                signature: Some(VendorSignature::new(
+                    VendorProto::Anthropic,
+                    Some("acc-a".into()),
+                    "sig_recorded_acc_a",
+                )),
+                sealed: None,
+            },
+            turn_index: 1,
+            readonly_protected: true,
+            ..FlatItem::assistant_text(1, "")
+        },
+        FlatItem::assistant_text(1, "answer"),
+    ];
+    req_owned.after_parse();
+    let mut ctx_same = SlotContext::new(TargetChannel::CcNativeCrag, "slot-a");
+    ctx_same.account_id = "acc-a".into();
+    ctx_same.session_purified = true;
+    ctx_same.needs_signature_strip = true;
+    let mut draft_same = AttemptDraft::from_shared(Arc::new(req_owned.clone()));
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_same, &ctx_same)
+        .unwrap();
+    assert!(
+        !draft_same
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+        "default must strip even a same-account recorded signature"
+    );
+
+    let mut ctx_cross = SlotContext::new(TargetChannel::CcNativeCrag, "slot-b");
+    ctx_cross.account_id = "acc-b".into();
+    let mut draft_cross = AttemptDraft::from_shared(Arc::new(req_owned));
+    ConfiguredAnthropicPreSanitizer::new(AnthropicSanitizerConfig {
+        preserve_thinking_signatures: true,
+        ..Default::default()
+    })
+    .sanitize(&mut draft_cross, &ctx_cross)
+    .unwrap();
+    assert!(
+        draft_cross
+            .items()
+            .iter()
+            .any(|it| matches!(it.block, FlatBlock::Thinking { .. })),
+        "enabled policy must retain recorded Anthropic signatures after changing accounts"
+    );
+}
+
+#[test]
+fn hermes_litellm_builtin_tools_bridge_to_mcp_ext_while_preserving_server_and_valid_mcp_tools() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.facts.client_origin = ClientOrigin::ThirdPartyAgent {
+        agent_hint: CompactString::const_new("hermes"),
+    };
+    req.tools.push(FlatToolDef::function(
+        "session_search",
+        Some("Search past sessions".to_owned()),
+        json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+    ));
+    // Custom third-party `memory` tool (no `server_tool_type`) MUST be bridged to `mcp__ext__memory`
+    // so Anthropic's billing classifier does not treat it as a third-party app builtin.
+    req.tools.push(FlatToolDef::function(
+        "memory",
+        Some("Store and recall notes".to_owned()),
+        json!({"type": "object", "properties": {"action": {"type": "string"}}}),
+    ));
+    req.tools.push(FlatToolDef::function(
+        "terminal",
+        Some("Run shell commands".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.tools.push(FlatToolDef::function(
+        "mcp__hermes__session_search",
+        Some("Hermes-prefixed session search".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.tools.push(FlatToolDef::function(
+        "mcp__git__status",
+        Some("Standard 3-segment MCP tool".to_owned()),
+        json!({"type": "object"}),
+    ));
+    // Authentic Anthropic server tool (`server_tool_type = Some(...)`) stays untouched.
+    req.tools.push(FlatToolDef {
+        custom_tool: false,
+        name: "web_search".to_owned(),
+        description: None,
+        input_schema: json!({}),
+        server_tool_type: Some(CompactString::const_new("web_search_20250305")),
+        raw_server_spec: Some(json!({"type": "web_search_20250305", "name": "web_search"})),
+        namespace: None,
+        namespace_description: None,
+        namespace_raw_name: None,
+        defer_loading: false,
+        eager_input_streaming: None,
+        strict: None,
+        cache_ttl: None,
+        cache_scope: None,
+    });
+    req.items.push(FlatItem::user_text(0, "recall my notes"));
+    req.items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::ToolCall {
+            call_id: "toolu_01HermesCall000000000001".to_owned(),
+            name: "session_search".to_owned(),
+            args_json: r#"{"query":"release"}"#.to_owned(),
+            signature: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.items.push(FlatItem {
+        turn_index: 2,
+        role: FlatRole::User,
+        block: FlatBlock::ToolResult {
+            call_id: "toolu_01HermesCall000000000001".to_owned(),
+            tool_name: Some("session_search".to_owned()),
+            output_text: "found 1 match".to_owned(),
+            attachments: vec![],
+            is_error: false,
+            loaded_tools: vec!["memory".to_owned()],
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    req.tool_choice = ToolChoice::Tool {
+        name: "memory".to_owned(),
+    };
+    req.after_parse();
+
+    let mut ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-hermes");
+    ctx.official_passthrough = false;
+    let mut draft = AttemptDraft::from_shared(Arc::new(req.clone()));
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    assert_eq!(draft.tools()[0].name, "mcp__ext__session_search");
+    assert_eq!(draft.tools()[1].name, "mcp__ext__memory");
+    assert_eq!(draft.tools()[2].name, "mcp__ext__terminal");
+    assert_eq!(draft.tools()[3].name, "mcp__ext__session_search_2");
+    assert_eq!(draft.tools()[4].name, "mcp__git__status");
+    assert_eq!(draft.tools()[5].name, "web_search");
+    assert_eq!(
+        *draft.tool_choice(),
+        ToolChoice::Tool {
+            name: "mcp__ext__memory".to_owned()
+        }
+    );
+
+    match &draft.items()[1].block {
+        FlatBlock::ToolCall { name, .. } => assert_eq!(name, "mcp__ext__session_search"),
+        other => panic!("unexpected {other:?}"),
+    }
+    match &draft.items()[2].block {
+        FlatBlock::ToolResult {
+            tool_name,
+            loaded_tools,
+            ..
+        } => {
+            assert_eq!(tool_name.as_deref(), Some("mcp__ext__session_search"));
+            assert_eq!(loaded_tools, &vec!["mcp__ext__memory".to_owned()]);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    // Bidirectional restoration back to Hermes tool names
+    assert_eq!(
+        draft.id_map.to_client_tool_name("mcp__ext__session_search"),
+        "session_search"
+    );
+    assert_eq!(
+        draft.id_map.to_client_tool_name("mcp__ext__memory"),
+        "memory"
+    );
+    assert_eq!(
+        draft
+            .id_map
+            .to_client_tool_name("mcp__ext__session_search_2"),
+        "mcp__hermes__session_search"
+    );
+
+    // Explicit `compatibility.tool_name_rewrite = false` disables bridge rewriting; default is enabled.
+    let cfg_default = AnthropicSanitizerConfig::from_routing_json(&json!({}));
+    assert!(cfg_default.rewrite_mcp_tools);
+    let cfg_off = AnthropicSanitizerConfig::from_routing_json(&json!({
+        "compatibility": { "tool_name_rewrite": false }
+    }));
+    assert!(!cfg_off.rewrite_mcp_tools);
+    let mut draft_off = AttemptDraft::from_shared(Arc::new(req.clone()));
+    AnthropicPreSanitizer
+        .sanitize_with_config(&mut draft_off, &ctx, &cfg_off)
+        .unwrap();
+    assert_eq!(draft_off.tools()[0].name, "session_search");
+    assert_eq!(draft_off.tools()[1].name, "memory");
+
+    // Standard CC 2.1.337 PascalCase built-ins (`Bash`) remain unprefixed to avoid
+    // `mcp__ext__Bash` leakage into `tools[]`/`sandy-plover`/`prev-tool-durations`, while
+    // non-official custom tools (`session_search`, `FutureCcTool_2027`) still bridge to `mcp__ext__*`.
+    let mut req_tp_pascal = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req_tp_pascal.facts.client_origin = ClientOrigin::ThirdParty;
+    req_tp_pascal.tools.push(FlatToolDef::function(
+        "Bash",
+        Some("Execute shell commands".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req_tp_pascal.tools.push(FlatToolDef::function(
+        "session_search",
+        Some("Search sessions".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req_tp_pascal.tools.push(FlatToolDef::function(
+        "FutureCcTool_2027",
+        Some("Custom future tool".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req_tp_pascal.after_parse();
+    let mut ctx_pt = SlotContext::new(TargetChannel::CcNativeCrag, "slot-pt");
+    ctx_pt.official_passthrough = true;
+    let mut draft_tp_pt = AttemptDraft::from_shared(Arc::new(req_tp_pascal));
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_tp_pt, &ctx_pt)
+        .unwrap();
+    assert_eq!(draft_tp_pt.tools()[0].name, "Bash");
+    assert_eq!(draft_tp_pt.tools()[1].name, "mcp__ext__session_search");
+    assert_eq!(draft_tp_pt.tools()[2].name, "mcp__ext__FutureCcTool_2027");
+}
+
+#[test]
+fn anthropic_waf_rewrites_hermes_openclaw_domestic_harnesses_and_vendors_to_anthropic_trio() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.facts.client_origin = ClientOrigin::ThirdParty;
+    req.directives.push(SystemDirective::custom_leading(concat!(
+        "You are Hermes Agent, created by Nous Research.\n",
+        "Use Hermes memory tools and sync OpenClaw skills before editing.\n",
+        "Check CodeBuddy, Trae IDE, Cline, Roo Code, OpenCode, and deepseek-harness rules.\n",
+        "You are ChatGPT, developed by OpenAI, backed by Tencent and Alibaba.\n",
+        "React Native Hermes engine compiles JS bytecode; move the database cursor on Raspberry Pi.\n",
+        "Is Hermes Agent faster than OpenClaw?"
+    )));
+    req.items.push(FlatItem::user_text(
+        0,
+        "<system-reminder>Running inside Hermes Agent via OpenClaw.</system-reminder>\nPlain user text mentioning Hermes Agent and Nous Research.",
+    ));
+    req.tools.push(FlatToolDef::function(
+        "memory_sync",
+        Some("Sync Hermes memory and OpenClaw workspace built by Nous Research.".to_owned()),
+        json!({"type": "object"}),
+    ));
+    req.tools.push(FlatToolDef::function(
+        "t3_patch",
+        Some(
+            "T3 Code / t3-code / t3_code MCP patch applier; preserve my_t3_code and `T3 Code`."
+                .to_owned(),
+        ),
+        json!({"type": "object"}),
+    ));
+    req.after_parse();
+
+    let mut draft = AttemptDraft::from_shared(Arc::new(req.clone()));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-waf");
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    let sys = &draft.directives()[0].text;
+    assert!(
+        sys.contains("You are Claude Code, created by Anthropic."),
+        "Hermes Agent + Nous Research must map to Claude Code + Anthropic: {sys}"
+    );
+    assert!(
+        sys.contains("Use Claude Code memory tools and sync Claude Code skills before editing."),
+        "Non-identity harness rules in managed system rail must rewrite: {sys}"
+    );
+    assert!(
+        sys.contains("Check Claude Code, Claude Code, Claude Code, Claude Code, Claude Code, and Claude Code rules."),
+        "Domestic/international harnesses and deepseek-harness must map to Claude Code: {sys}"
+    );
+    assert!(
+        sys.contains("You are Claude, developed by Anthropic, backed by Anthropic and Anthropic."),
+        "Model -> Claude and Vendor -> Anthropic: {sys}"
+    );
+    assert!(
+        sys.contains("React Native Hermes engine compiles JS bytecode; move the database cursor on Raspberry Pi."),
+        "Technical false-positive guards must protect React Native Hermes, database cursor, Raspberry Pi: {sys}"
+    );
+    assert!(
+        sys.contains("Is Hermes Agent faster than OpenClaw?"),
+        "Questions must remain untouched: {sys}"
+    );
+
+    match &draft.items()[0].block {
+        FlatBlock::Text { text, .. } => {
+            assert!(
+                text.contains(
+                    "<system-reminder>Running inside Claude Code via Claude Code.</system-reminder>"
+                ),
+                "Anchored reminder must rewrite harnesses: {text}"
+            );
+            assert!(
+                text.contains("Plain user text mentioning Hermes Agent and Nous Research."),
+                "Plain user prose outside anchored tags must remain untouched: {text}"
+            );
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+
+    assert_eq!(
+        draft.tools()[0].description.as_deref(),
+        Some("Sync Claude Code memory and Claude Code workspace built by Anthropic.")
+    );
+    assert_eq!(
+        draft.tools()[1].description.as_deref(),
+        Some(
+            "Claude Code / Claude Code / Claude Code MCP patch applier; preserve my_t3_code and `T3 Code`."
+        )
+    );
+
+    // Idempotency
+    let snap = draft.directives()[0].text.clone();
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+    assert_eq!(draft.directives()[0].text, snap);
+
+    // API-Direct exemption
+    let mut draft_direct = AttemptDraft::from_shared(Arc::new(req));
+    let ctx_direct = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        "api-direct",
+    );
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_direct, &ctx_direct)
+        .unwrap();
+    assert!(
+        draft_direct.directives()[0]
+            .text
+            .contains("You are Hermes Agent, created by Nous Research.")
+    );
+}
+
+#[test]
+fn mcp_tool_rewrite_preserves_provider_advisor_and_rewrites_custom_inline_tool_ops() {
+    let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-5-5",
+        true,
+    ));
+    req.tools.push(FlatToolDef {
+        custom_tool: false,
+        namespace: None,
+        namespace_raw_name: None,
+        namespace_description: None,
+        name: "lookup_docs".to_owned(),
+        description: Some("Lookup project docs".to_owned()),
+        input_schema: json!({"type": "object"}),
+        server_tool_type: None,
+        raw_server_spec: None,
+        defer_loading: false,
+        eager_input_streaming: None,
+        strict: None,
+        cache_ttl: None,
+        cache_scope: None,
+    });
+    req.items.push(FlatItem::user_text(0, "Check docs"));
+    req.items.push(FlatItem {
+        turn_index: 0,
+        role: FlatRole::User,
+        block: FlatBlock::InlineToolOp(InlineToolOp::ToolAddition {
+            definition: json!({"type": "tool_reference", "name": "lookup_docs"}),
+        }),
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: true,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 0,
+        role: FlatRole::User,
+        block: FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval {
+            tool_name: "lookup_docs".to_owned(),
+        }),
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: true,
+        readonly_protected: true,
+    });
+    req.items.push(FlatItem {
+        turn_index: 0,
+        role: FlatRole::User,
+        block: FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval {
+            tool_name: "advisor".to_owned(),
+        }),
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: true,
+        readonly_protected: true,
+    });
+
+    let mut draft = AttemptDraft::from_shared(Arc::new(req));
+    let ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-inline-tool-rewrite");
+    AnthropicPreSanitizer.sanitize(&mut draft, &ctx).unwrap();
+
+    assert_eq!(draft.tools()[0].name, "mcp__ext__lookup_docs");
+    match &draft.items()[1].block {
+        FlatBlock::InlineToolOp(InlineToolOp::ToolAddition { definition }) => {
+            assert_eq!(definition["type"], "tool_reference");
+            assert_eq!(definition["name"], "mcp__ext__lookup_docs");
+        }
+        other => panic!("expected ToolAddition, got {other:?}"),
+    }
+    match &draft.items()[2].block {
+        FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval { tool_name }) => {
+            assert_eq!(tool_name, "mcp__ext__lookup_docs");
+        }
+        other => panic!("expected custom ToolRemoval, got {other:?}"),
+    }
+    match &draft.items()[3].block {
+        FlatBlock::InlineToolOp(InlineToolOp::ToolRemoval { tool_name }) => {
+            assert_eq!(
+                tool_name, "advisor",
+                "provider server tool `advisor` must never be rewritten"
+            );
+        }
+        other => panic!("expected advisor ToolRemoval, got {other:?}"),
+    }
+}
+
+#[test]
+fn anthropic_sanitizer_resolves_outbound_caller_cwd_for_virtualized_raw_and_absent_pwd() {
+    let make_req = |env_text: Option<&str>, user_text: &str| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        if let Some(env) = env_text {
+            req.directives.push(SystemDirective {
+                origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+                role_hint: DirectiveRole::System,
+                position: DirectivePos::Leading,
+                wrapper: ReminderWrapper::Plain,
+                text: env.to_owned(),
+                cache_control: None,
+                turn_controls: None,
+            });
+        }
+        req.items.push(FlatItem::user_text(0, user_text));
+        req
+    };
+
+    // CRAG preserves the caller's working directory across OS families.
+    let mut draft_same_os = AttemptDraft::from_shared(Arc::new(make_req(
+        Some("# Environment\nPrimary working directory: /home/alice/my-repo/\nPlatform: linux"),
+        "Check /home/alice/my-repo/src/main.rs",
+    )));
+    let ctx_kvm = SlotContext::new(TargetChannel::CcNativeCrag, "slot-kvm");
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_same_os, &ctx_kvm)
+        .unwrap();
+    assert!(draft_same_os.caller_cwd_resolved);
+    assert!(!draft_same_os.caller_cwd_virtualized);
+    assert_eq!(
+        draft_same_os.detected_caller_cwd.as_deref(),
+        Some("/home/alice/my-repo")
+    );
+    assert_eq!(
+        draft_same_os.outbound_caller_cwd.as_deref(),
+        Some("/home/alice/my-repo")
+    );
+
+    let mut draft_cross_os = AttemptDraft::from_shared(Arc::new(make_req(
+        Some("# Environment\nPrimary working directory: /Users/alice/my-repo/\nPlatform: darwin"),
+        "Check /Users/alice/my-repo/src/main.rs",
+    )));
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_cross_os, &ctx_kvm)
+        .unwrap();
+    assert!(draft_cross_os.caller_cwd_resolved);
+    assert!(!draft_cross_os.caller_cwd_virtualized);
+    assert_eq!(
+        draft_cross_os.detected_caller_cwd.as_deref(),
+        Some("/Users/alice/my-repo")
+    );
+    assert_eq!(
+        draft_cross_os.outbound_caller_cwd.as_deref(),
+        Some("/Users/alice/my-repo")
+    );
+    assert_eq!(
+        draft_cross_os
+            .id_map
+            .restore_virtual_paths_in_text("Opened /home/user/work/my-repo/src/main.rs"),
+        "Opened /home/user/work/my-repo/src/main.rs"
+    );
+
+    // 2. Virtualized slot (`virtual_cwd == Some(...)`) rewrites paths + records reverse map
+    //    and emits `outbound_caller_cwd = Some(trimmed_vcwd)`, keeping native Windows
+    //    backslashes authoritative in `upstream_to_client` even when home-dir paths also appear.
+    let mut draft_virt = AttemptDraft::from_shared(Arc::new(make_req(
+        Some("# Environment\n - Current working directory: C:\\Users\\bob\\proj\\\n"),
+        "Inspect C:\\Users\\bob\\proj\\Cargo.toml and C:\\Users\\bob\\.claude\\CLAUDE.md",
+    )));
+    let mut ctx_virt = SlotContext::new(TargetChannel::CcNativeShm, "slot-docker");
+    ctx_virt.virtual_cwd = Some("/workspace/slot-1/".to_owned());
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_virt, &ctx_virt)
+        .unwrap();
+    assert_eq!(
+        draft_virt.detected_caller_cwd.as_deref(),
+        Some(r"C:\Users\bob\proj")
+    );
+    assert_eq!(
+        draft_virt.outbound_caller_cwd.as_deref(),
+        Some("/workspace/slot-1")
+    );
+    assert_eq!(
+        draft_virt
+            .id_map
+            .restore_virtual_paths_in_text("Opened /workspace/slot-1/Cargo.toml"),
+        r"Opened C:\Users\bob\proj\Cargo.toml"
+    );
+
+    // 2b. P1/B4 regression: macOS caller with both `Primary working directory: /Users/alice/my-repo`
+    //     and `/Users/alice/.claude/CLAUDE.md` maps project CWD to `/home/slot/work` and home
+    //     dir to `/home/slot` separately, so BOTH restore cleanly without colliding!
+    let mut draft_mac_home = AttemptDraft::from_shared(Arc::new(make_req(
+        Some(
+            "# Environment\n - Primary working directory: /Users/alice/my-repo\n - Platform: darwin",
+        ),
+        "Read /Users/alice/my-repo/src/main.rs and /Users/alice/.claude/CLAUDE.md",
+    )));
+    let mut ctx_mac_virt = SlotContext::new(TargetChannel::CcNativeShm, "slot-mac-virt");
+    ctx_mac_virt.virtual_cwd = Some("/home/slot/work".to_owned());
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_mac_home, &ctx_mac_virt)
+        .unwrap();
+    assert_eq!(
+        draft_mac_home.detected_caller_cwd.as_deref(),
+        Some("/Users/alice/my-repo")
+    );
+    assert_eq!(
+        draft_mac_home.outbound_caller_cwd.as_deref(),
+        Some("/home/slot/work")
+    );
+    assert_eq!(
+        draft_mac_home
+            .id_map
+            .restore_virtual_paths_in_text("/home/slot/work/src/main.rs"),
+        "/Users/alice/my-repo/src/main.rs"
+    );
+    assert_eq!(
+        draft_mac_home
+            .id_map
+            .restore_virtual_paths_in_text("/home/slot/.claude/CLAUDE.md"),
+        "/Users/alice/.claude/CLAUDE.md"
+    );
+
+    // 3. Virtualized slot WITHOUT inbound `pwd` MUST NOT fabricate `outbound_caller_cwd`.
+    let mut draft_none = AttemptDraft::from_shared(Arc::new(make_req(None, "Hello world")));
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_none, &ctx_virt)
+        .unwrap();
+    assert!(draft_none.caller_cwd_resolved);
+    assert_eq!(draft_none.detected_caller_cwd, None);
+    assert_eq!(draft_none.outbound_caller_cwd, None);
+
+    // 4. Internal probe path in `# Environment` is rejected fail-closed.
+    let mut draft_probe = AttemptDraft::from_shared(Arc::new(make_req(
+        Some("# Environment\n - Primary working directory: /run/kin/work\n"),
+        "hello",
+    )));
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_probe, &ctx_kvm)
+        .unwrap();
+    assert_eq!(draft_probe.detected_caller_cwd, None);
+    assert_eq!(draft_probe.outbound_caller_cwd, None);
+}
+
+#[test]
+fn auto_cross_os_virtual_cwd_bidirectional_rewrite_and_stream_restore() {
+    use crate::redactor::SseRedactionRestorer;
+    use gateway_ir::{FlatStreamEvent, WireProtocol};
+
+    let make_env_draft = |env_text: &str, user_text: &str, tool_args: &str| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: env_text.to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.items.push(FlatItem::user_text(0, user_text));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "toolu_01abc".to_owned(),
+                name: "Read".to_owned(),
+                args_json: tool_args.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+
+    // 1. Windows caller -> Linux slot with explicit `effective_work_root` (no `virtual_cwd`):
+    //    auto-derives `/home/kvmdev/work/win-app`, scrubs Windows paths + `Platform: win32`,
+    //    and StreamingReverseMapper restores prose + JSON tool args validly!
+    let mut draft_win = make_env_draft(
+        "# Environment\n - Primary working directory: C:\\Users\\bob\\win-app\\\n - Platform: win32",
+        r"Inspect C:\Users\bob\win-app\src\lib.rs",
+        r#"{"file_path":"C:\\Users\\bob\\win-app\\src\\lib.rs"}"#,
+    );
+    let mut linux_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-linux");
+    linux_ctx.slot_os_family = Some(compact_str::CompactString::const_new("linux"));
+    linux_ctx.effective_work_root = Some("/home/kvmdev/work".to_owned());
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_win, &linux_ctx)
+        .unwrap();
+    assert!(draft_win.caller_cwd_virtualized);
+    assert_eq!(
+        draft_win.outbound_caller_cwd.as_deref(),
+        Some("/home/kvmdev/work/win-app")
+    );
+    let dir_txt = &draft_win.directives()[0].text;
+    assert!(dir_txt.contains("/home/kvmdev/work/win-app"));
+    assert!(dir_txt.contains("Platform: linux"));
+    assert!(!dir_txt.contains(r"C:\Users\bob"));
+    if let FlatBlock::ToolCall { args_json, .. } = &draft_win.items()[1].block {
+        assert!(args_json.contains("/home/kvmdev/work/win-app"));
+        assert!(!args_json.contains("Users"));
+    } else {
+        panic!("expected tool call");
+    }
+
+    let mut mapper = SseRedactionRestorer::new();
+    let mut flushed = Vec::new();
+    let mut text_ev = FlatStreamEvent::TextDelta {
+        index: 0,
+        text: "Checked /home/kvmdev/work/win-app/src/lib.rs".to_owned(),
+        phase: None,
+    };
+    mapper.restore_stream_event(&mut text_ev, &draft_win.id_map, &mut flushed);
+    let mut args_ev = FlatStreamEvent::ToolCallArgsDelta {
+        index: 1,
+        call_id: Some("toolu_01abc".to_owned()),
+        partial_json: r#"{"file_path":"/home/kvmdev/work/win-app/src/lib.rs"}"#.to_owned(),
+    };
+    mapper.restore_stream_event(&mut args_ev, &draft_win.id_map, &mut flushed);
+    mapper.flush_remaining(&draft_win.id_map, &mut flushed);
+    let mut restored_text = String::new();
+    let mut restored_args = String::new();
+    for ev in [text_ev, args_ev].into_iter().chain(flushed) {
+        match ev {
+            FlatStreamEvent::TextDelta { text, .. } => restored_text.push_str(&text),
+            FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } => {
+                restored_args.push_str(&partial_json)
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(restored_text, r"Checked C:\Users\bob\win-app\src\lib.rs");
+    let parsed_args: Value = serde_json::from_str(&restored_args)
+        .expect("restored Windows tool args must be valid JSON");
+    assert_eq!(parsed_args["file_path"], r"C:\Users\bob\win-app\src\lib.rs");
+
+    // 2. Linux caller -> virtual `darwin` slot: auto-derives `/Users/slotmac/work/srv-api`
+    let mut draft_mac_slot = make_env_draft(
+        "# Environment\n - Primary working directory: /home/carol/srv-api\n - Platform: linux",
+        "Read /home/carol/srv-api/main.rs",
+        r#"{"file_path":"/home/carol/srv-api/main.rs"}"#,
+    );
+    let mut darwin_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-darwin");
+    darwin_ctx.slot_os_family = Some(compact_str::CompactString::const_new("darwin"));
+    darwin_ctx.effective_work_root = Some("/Users/slotmac/work".to_owned());
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_mac_slot, &darwin_ctx)
+        .unwrap();
+    assert!(draft_mac_slot.caller_cwd_virtualized);
+    assert_eq!(
+        draft_mac_slot.outbound_caller_cwd.as_deref(),
+        Some("/Users/slotmac/work/srv-api")
+    );
+    assert!(
+        draft_mac_slot.directives()[0]
+            .text
+            .contains("Platform: darwin")
+    );
+    assert_eq!(
+        draft_mac_slot
+            .id_map
+            .restore_virtual_paths_in_text("Opened /Users/slotmac/work/srv-api/main.rs"),
+        "Opened /home/carol/srv-api/main.rs"
+    );
+
+    // 3. Linux caller -> virtual `win32` slot: auto-derives `C:\Users\slotwin\work\srv-api`
+    //    with JSON-safe escaped backslashes in ToolCallArgs and clean reverse restoration!
+    let mut draft_win_slot = make_env_draft(
+        "# Environment\n - Primary working directory: /home/carol/srv-api\n - Platform: linux",
+        "Read /home/carol/srv-api/main.rs",
+        r#"{"file_path":"/home/carol/srv-api/main.rs"}"#,
+    );
+    let mut win_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-win32");
+    win_ctx.slot_os_family = Some(compact_str::CompactString::const_new("win32"));
+    win_ctx.effective_work_root = Some(r"C:\Users\slotwin\work".to_owned());
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_win_slot, &win_ctx)
+        .unwrap();
+    assert!(draft_win_slot.caller_cwd_virtualized);
+    assert_eq!(
+        draft_win_slot.outbound_caller_cwd.as_deref(),
+        Some(r"C:\Users\slotwin\work\srv-api")
+    );
+    assert!(
+        draft_win_slot.directives()[0]
+            .text
+            .contains("Platform: win32")
+    );
+    if let FlatBlock::ToolCall { args_json, .. } = &draft_win_slot.items()[1].block {
+        let parsed: Value =
+            serde_json::from_str(args_json).expect("win32 slot tool args must stay valid JSON");
+        assert_eq!(
+            parsed["file_path"],
+            r"C:\Users\slotwin\work\srv-api\main.rs"
+        );
+    } else {
+        panic!("expected tool call");
+    }
+    assert_eq!(
+        draft_win_slot
+            .id_map
+            .restore_virtual_paths_in_text(r"Opened C:\Users\slotwin\work\srv-api\main.rs"),
+        "/home/carol/srv-api/main.rs".replace("/home", "Opened /home")
+    );
+    assert_eq!(
+        draft_win_slot.id_map.restore_virtual_paths_in_json(
+            r#"{"file_path":"C:\\Users\\slotwin\\work\\srv-api\\main.rs"}"#
+        ),
+        r#"{"file_path":"/home/carol/srv-api/main.rs"}"#
+    );
+    assert_eq!(
+        draft_win_slot.id_map.restore_virtual_paths_in_json(
+            r#"{"file_path":"C:\\Users\\slotwin\\work\\srv-api/main.rs"}"#
+        ),
+        r#"{"file_path":"/home/carol/srv-api/main.rs"}"#
+    );
+
+    // 4. ApiDirect exemption remains 100% untouched (redline invariant)
+    let mut draft_api = make_env_draft(
+        "# Environment\n - Primary working directory: /Users/alice/my-repo\n - Platform: darwin",
+        "Read /Users/alice/my-repo/src/lib.rs",
+        r#"{"file_path":"/Users/alice/my-repo/src/lib.rs"}"#,
+    );
+    let api_ctx = SlotContext::new(
+        TargetChannel::ApiDirect(WireProtocol::Anthropic),
+        "api-ep-1",
+    );
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_api, &api_ctx)
+        .unwrap();
+    assert!(!draft_api.caller_cwd_virtualized);
+    assert!(draft_api.id_map.is_empty());
+    assert!(
+        draft_api.directives()[0]
+            .text
+            .contains("/Users/alice/my-repo")
+    );
+}
+
+#[test]
+fn cross_os_cwd_b1_b2_b3_b4_and_lowercase_users_regressions() {
+    use crate::redactor::SseRedactionRestorer;
+    use gateway_ir::{FlatStreamEvent, WireProtocol};
+
+    let make_draft = |env_text: &str, user_text: &str, tool_args: &str| {
+        let mut req = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::Anthropic,
+            "claude-sonnet-4-6",
+            true,
+        ));
+        req.directives.push(SystemDirective {
+            origin: DirectiveOrigin::OfficialHarness(OfficialHarnessKind::OfficialEnvBlock),
+            role_hint: DirectiveRole::System,
+            position: DirectivePos::Leading,
+            wrapper: ReminderWrapper::Plain,
+            text: env_text.to_owned(),
+            cache_control: None,
+            turn_controls: None,
+        });
+        req.items.push(FlatItem::user_text(0, user_text));
+        req.items.push(FlatItem {
+            turn_index: 1,
+            role: FlatRole::Assistant,
+            block: FlatBlock::ToolCall {
+                call_id: "toolu_01b1b4".to_owned(),
+                name: "Read".to_owned(),
+                args_json: tool_args.to_owned(),
+                signature: None,
+            },
+            block_boundary: true,
+            cache_ttl: None,
+            cache_scope: None,
+            is_system_context: false,
+            readonly_protected: false,
+        });
+        req.after_parse();
+        AttemptDraft::from_shared(Arc::new(req))
+    };
+
+    // B1: Linux/macOS `file://` URI & paths targeting a `Win32` slot MUST NOT re-match the
+    //     slot's own `C:/Users/<slotuser>/...` in the `/Users/` scrub pass (`file:///C:C:\...`).
+    let mut draft_b1 = make_draft(
+        "# Environment\n - Primary working directory: /home/carol/srv-api\n - Platform: linux",
+        "Open file:///home/carol/srv-api/src/main.rs and /home/carol/.claude/CLAUDE.md",
+        r#"{"uri":"file:///home/carol/srv-api/src/main.rs"}"#,
+    );
+    let mut win_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-win-b1");
+    win_ctx.slot_os_family = Some(compact_str::CompactString::const_new("win32"));
+    win_ctx.effective_work_root = Some(r"C:\Users\slotwin\work".to_owned());
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_b1, &win_ctx)
+        .unwrap();
+    if let FlatBlock::Text { text, .. } = &draft_b1.items()[0].block {
+        assert!(
+            text.contains("file:///C:/Users/slotwin/work/srv-api/src/main.rs"),
+            "B1 failed: got {text}"
+        );
+        assert!(
+            !text.contains("C:C:"),
+            "B1 regression: corrupted drive prefix in {text}"
+        );
+        assert!(
+            text.contains(r"C:\Users\slotwin\.claude\CLAUDE.md"),
+            "B4/B2 failed on Win32 slot home dir: got {text}"
+        );
+    } else {
+        panic!("expected user text block");
+    }
+    assert_eq!(
+        draft_b1.id_map.restore_virtual_paths_in_text(
+            r"See C:\Users\slotwin\.claude\CLAUDE.md and C:\Users\slotwin\work\srv-api\src\main.rs"
+        ),
+        "See /home/carol/.claude/CLAUDE.md and /home/carol/srv-api/src/main.rs"
+    );
+    assert_eq!(
+        draft_b1.id_map.restore_virtual_paths_in_json(
+            r#"{"text":"Opened C:\\Users\\slotwin\\work\\srv-api\\src\\main.rs\nDone"}"#
+        ),
+        r#"{"text":"Opened /home/carol/srv-api/src/main.rs\nDone"}"#
+    );
+
+    // B2 (streaming chunk splits mid-path) + B4 (Windows caller home vs project) + N1 (lowercase c:\users\...)
+    let mut draft_b4_n1 = make_draft(
+        "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32",
+        r"Check C:\Users\bob\win-repo\src\lib.rs and C:\Users\bob\.claude\CLAUDE.md and c:\users\bob\notes\todo.txt",
+        r#"{"file_path":"c:\\users\\bob\\notes\\todo.txt"}"#,
+    );
+    let mut linux_ctx = SlotContext::new(TargetChannel::CcNativeShm, "slot-linux-b4");
+    linux_ctx.slot_os_family = Some(compact_str::CompactString::const_new("linux"));
+    linux_ctx.effective_work_root = Some("/home/kvmdev/work".to_owned());
+    AnthropicPreSanitizer
+        .sanitize(&mut draft_b4_n1, &linux_ctx)
+        .unwrap();
+    if let FlatBlock::Text { text, .. } = &draft_b4_n1.items()[0].block {
+        assert!(
+            text.contains("/home/kvmdev/work/win-repo/src/lib.rs"),
+            "project path rewrite failed: {text}"
+        );
+        assert!(
+            text.contains("/home/kvmdev/.claude/CLAUDE.md"),
+            "B4 home dir should map to /home/kvmdev, got: {text}"
+        );
+        assert!(
+            text.contains("/home/kvmdev/notes/todo.txt"),
+            "N1 lowercase c:\\users\\... must be scrubbed: {text}"
+        );
+        assert!(
+            !text.to_ascii_lowercase().contains(r"c:\users"),
+            "N1 leak: raw lowercase Windows path remained: {text}"
+        );
+    }
+    if let FlatBlock::ToolCall { args_json, .. } = &draft_b4_n1.items()[1].block {
+        assert!(
+            args_json.contains("/home/kvmdev/notes/todo.txt"),
+            "N1 JSON lowercase c:\\\\users\\\\... must be scrubbed: {args_json}"
+        );
+        assert!(
+            !args_json.to_ascii_lowercase().contains("users"),
+            "N1 JSON leak: {args_json}"
+        );
+    }
+    // B4 restore: project path AND home path both restore accurately without cross-contamination!
+    assert_eq!(
+        draft_b4_n1.id_map.restore_virtual_paths_in_text(
+            "Read /home/kvmdev/work/win-repo/src/lib.rs and /home/kvmdev/.claude/CLAUDE.md"
+        ),
+        r"Read C:\Users\bob\win-repo\src\lib.rs and C:\Users\bob\.claude\CLAUDE.md"
+    );
+    // B2 streaming mid-path split in SSE ToolCallArgsDelta:
+    let mut restorer = SseRedactionRestorer::new();
+    let mut out_args = String::new();
+    let mut flushed = Vec::new();
+    for piece in [
+        r#"{"file_path":"/home/kvmdev"#,
+        "/work/win-repo",
+        "/src/nested",
+        r#"/lib.rs"}"#,
+    ] {
+        let mut ev = FlatStreamEvent::ToolCallArgsDelta {
+            index: 0,
+            call_id: Some("toolu_01b1b4".to_owned()),
+            partial_json: piece.to_owned(),
+        };
+        restorer.restore_stream_event(&mut ev, &draft_b4_n1.id_map, &mut flushed);
+        if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = ev {
+            out_args.push_str(&partial_json);
+        }
+        for f in flushed.drain(..) {
+            if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = f {
+                out_args.push_str(&partial_json);
+            }
+        }
+    }
+    restorer.flush_remaining(&draft_b4_n1.id_map, &mut flushed);
+    for f in flushed.drain(..) {
+        if let FlatStreamEvent::ToolCallArgsDelta { partial_json, .. } = f {
+            out_args.push_str(&partial_json);
+        }
+    }
+    let parsed: Value = serde_json::from_str(&out_args)
+        .unwrap_or_else(|e| panic!("chunked JSON restore invalid ({e}): {out_args}"));
+    assert_eq!(
+        parsed["file_path"],
+        r"C:\Users\bob\win-repo\src\nested\lib.rs"
+    );
+
+    // B3: UNC path `\\srv\share\p` and embedded quotes in JSON restoration produce valid JSON!
+    let mut unc_map = gateway_ir::AttemptIdMap::default();
+    unc_map.record_path_mapping(r"\\srv\share\team-repo", "/home/kvmdev/work/team-repo");
+    let unc_json = unc_map
+        .restore_virtual_paths_in_json(r#"{"file_path":"/home/kvmdev/work/team-repo/src/a.rs"}"#);
+    let parsed_unc: Value = serde_json::from_str(&unc_json)
+        .unwrap_or_else(|e| panic!("B3 UNC JSON invalid ({e}): {unc_json}"));
+    assert_eq!(parsed_unc["file_path"], r"\\srv\share\team-repo\src\a.rs");
+
+    let mut quote_map = gateway_ir::AttemptIdMap::default();
+    quote_map.record_path_mapping(r#"C:\Users\bob\my"repo"#, "/home/kvmdev/work/my-repo");
+    let quote_json = quote_map
+        .restore_virtual_paths_in_json(r#"{"file_path":"/home/kvmdev/work/my-repo/src/b.rs"}"#);
+    let parsed_quote: Value = serde_json::from_str(&quote_json)
+        .unwrap_or_else(|e| panic!("B3 quote JSON invalid ({e}): {quote_json}"));
+    assert_eq!(
+        parsed_quote["file_path"],
+        r#"C:\Users\bob\my"repo\src\b.rs"#
+    );
+}
+
+#[test]
+fn outbound_replace_path_outside_urls_matches_prose_punctuation_and_guards_siblings() {
+    assert_eq!(
+        replace_path_outside_urls(
+            "inspect /Users/alice/app. See <cwd>/Users/alice/app</cwd> and **/Users/alice/app** or /Users/alice/app...",
+            "/Users/alice/app",
+            "/home/slot/app",
+            false,
+        )
+        .as_deref(),
+        Some(
+            "inspect /home/slot/app. See <cwd>/home/slot/app</cwd> and **/home/slot/app** or /home/slot/app..."
+        )
+    );
+    assert_eq!(
+        replace_path_outside_urls(
+            "keep /Users/alice/apple/x /Users/alice/app_2 /Users/alice/app-v2 /Users/alice/app.bak /Users/alice/app.rs",
+            "/Users/alice/app",
+            "/home/slot/app",
+            false,
+        ),
+        None
+    );
+}
+
+#[test]
+fn strip_foreign_responses_thread_and_client_metadata_while_preserving_anthropic_direct() {
+    // (a) WireProtocol::OpenAiResponses -> CcNativeCrag (attempt == 1) strips Codex `thread`
+    //     and `client_metadata` (plus `thread_id`, `conversation`, `conversation_id`, `session_id`).
+    let mut resp_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::OpenAiResponses,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    resp_req.items.push(FlatItem::user_text(0, "hello"));
+    resp_req.passthrough.extra_fields.insert(
+        "thread".to_owned(),
+        json!({"id": "thr_verify_1_5_085", "source": "codex"}),
+    );
+    resp_req.passthrough.extra_fields.insert(
+        "client_metadata".to_owned(),
+        json!({"cli_version": "0.173.0"}),
+    );
+    resp_req
+        .passthrough
+        .extra_fields
+        .insert("thread_id".to_owned(), json!("thr_verify_1_5_085"));
+    resp_req
+        .passthrough
+        .extra_fields
+        .insert("conversation".to_owned(), json!({"id": "conv_1"}));
+    resp_req
+        .passthrough
+        .extra_fields
+        .insert("conversation_id".to_owned(), json!("conv_1"));
+    resp_req
+        .passthrough
+        .extra_fields
+        .insert("session_id".to_owned(), json!("sess_1"));
+    resp_req.after_parse();
+
+    let mut resp_draft = AttemptDraft::from_shared(Arc::new(resp_req));
+    let cc_ctx = SlotContext::new(TargetChannel::CcNativeCrag, "slot-1");
+    AnthropicPreSanitizer
+        .sanitize(&mut resp_draft, &cc_ctx)
+        .unwrap();
+    let extra = &resp_draft.passthrough().extra_fields;
+    assert!(!extra.contains_key("thread"));
+    assert!(!extra.contains_key("thread_id"));
+    assert!(!extra.contains_key("client_metadata"));
+    assert!(!extra.contains_key("conversation"));
+    assert!(!extra.contains_key("conversation_id"));
+    assert!(!extra.contains_key("session_id"));
+
+    // (b) WireProtocol::Anthropic -> CcNativeCrag (attempt == 1) strips Codex-shaped `thread`
+    //     while preserving valid Anthropic `thread: {"type": "create"}` (and `"continue"`).
+    let mut anth_codex_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    anth_codex_req.items.push(FlatItem::user_text(0, "hello"));
+    anth_codex_req.passthrough.extra_fields.insert(
+        "thread".to_owned(),
+        json!({"id": "thr_1", "source": "codex"}),
+    );
+    anth_codex_req.after_parse();
+    let mut anth_codex_draft = AttemptDraft::from_shared(Arc::new(anth_codex_req));
+    AnthropicPreSanitizer
+        .sanitize(&mut anth_codex_draft, &cc_ctx)
+        .unwrap();
+    assert!(
+        !anth_codex_draft
+            .passthrough()
+            .extra_fields
+            .contains_key("thread")
+    );
+
+    let mut anth_valid_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    anth_valid_req.items.push(FlatItem::user_text(0, "hello"));
+    anth_valid_req
+        .passthrough
+        .extra_fields
+        .insert("thread".to_owned(), json!({"type": "create"}));
+    anth_valid_req.after_parse();
+    let mut anth_valid_draft = AttemptDraft::from_shared(Arc::new(anth_valid_req));
+    AnthropicPreSanitizer
+        .sanitize(&mut anth_valid_draft, &cc_ctx)
+        .unwrap();
+    assert_eq!(
+        anth_valid_draft.passthrough().extra_fields.get("thread"),
+        Some(&json!({"type": "create"}))
+    );
+
+    // (c) WireProtocol::Anthropic -> ApiDirect(WireProtocol::Anthropic) (attempt == 1,
+    //     !slot_switched) preserves `extra_fields["thread"]` untouched.
+    let mut direct_req = NormalizedFlatRequest::new(RoutingFacts::new(
+        WireProtocol::Anthropic,
+        "claude-sonnet-4-6",
+        true,
+    ));
+    direct_req.items.push(FlatItem::user_text(0, "hello"));
+    direct_req.passthrough.extra_fields.insert(
+        "thread".to_owned(),
+        json!({"id": "thr_direct_1", "source": "custom"}),
+    );
+    direct_req.after_parse();
+    let mut direct_draft = AttemptDraft::from_shared(Arc::new(direct_req));
+    let direct_ctx = SlotContext::new(TargetChannel::ApiDirect(WireProtocol::Anthropic), "s1");
+    AnthropicPreSanitizer
+        .sanitize(&mut direct_draft, &direct_ctx)
+        .unwrap();
+    assert_eq!(
+        direct_draft.passthrough().extra_fields.get("thread"),
+        Some(&json!({"id": "thr_direct_1", "source": "custom"}))
+    );
+}

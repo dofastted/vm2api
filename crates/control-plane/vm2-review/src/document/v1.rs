@@ -116,6 +116,39 @@ pub(crate) fn has_envelope(v: Option<&Value>) -> bool {
         || v.get_array("queries").is_some()
 }
 
+/// Keep Gemini function results separate from user instructions in both review schemas.
+/// Only the structured response is evidence. Do not serialize the surrounding media parts.
+pub fn append_gemini_tool_evidence(
+    doc: &mut Object,
+    inbound: Option<&Value>,
+    body: Option<&Value>,
+) {
+    let source = if has_envelope(inbound) { inbound } else { body };
+    for item in arr_at(source, "contents") {
+        for part in arr_at(Some(item), "parts") {
+            let Some(result) = part
+                .get("functionResponse")
+                .or_else(|| part.get("function_response"))
+            else {
+                continue;
+            };
+            let text = match result.get("response") {
+                Some(Value::String(text)) if !is_blank(text) => text.clone(),
+                Some(data @ (Value::Object(_) | Value::Array(_))) => json::stringify(data),
+                _ => {
+                    doc.set("tool_evidence_truncated", Value::Bool(true));
+                    continue;
+                }
+            };
+            if let Some(Value::Array(evidence)) = doc.get_mut("tool_evidence") {
+                evidence.push(Value::String(text));
+            } else {
+                doc.set("tool_evidence", strings(vec![text]));
+            }
+        }
+    }
+}
+
 /// Gemini parts → text (policy-document.mjs:50).
 pub(crate) fn gemini_parts_text(parts: Option<&Value>, omitted: &mut Omitted) -> JsString {
     let mut out: Vec<JsString> = Vec::new();
@@ -208,6 +241,20 @@ pub fn policy_document(
     body: Option<&Value>,
     include_client_instructions: bool,
 ) -> JsString {
+    build_document(inbound, body, include_client_instructions, false)
+}
+
+/// Use the existing policy document schema. Keep tool output as evidence, not user instructions.
+pub fn jev_model_document_with_tools(inbound: Option<&Value>, body: Option<&Value>) -> JsString {
+    build_document(inbound, body, true, true)
+}
+
+fn build_document(
+    inbound: Option<&Value>,
+    body: Option<&Value>,
+    include_client_instructions: bool,
+    include_tool_evidence: bool,
+) -> JsString {
     let source = if has_envelope(inbound) { inbound } else { body };
     let mut omitted = Omitted::default();
     let mut users: Vec<JsString> = Vec::new();
@@ -218,24 +265,32 @@ pub fn policy_document(
         instructions.push(system);
     }
     // OpenAI Responses `instructions` is not ported (DIFFERENCES.md D1).
-    let take = |item: &Value,
+    let take = |message: &Value,
                 omitted: &mut Omitted,
                 users: &mut Vec<JsString>,
                 references: &mut Vec<JsString>,
                 instructions: &mut Vec<JsString>| {
-        if !item.is_object_like() {
+        if !message.is_object_like() {
             return;
         }
-        let item = Some(item);
+        let item = Some(message);
         if in_set(item, "type", TOOL_TYPES)
             || crate::js::is(item, "role", "tool")
             || crate::js::is(item, "role", "function")
         {
             omitted.tool_outputs += 1;
-            let value = crate::js::nn(item, "output").or_else(|| crate::js::nn(item, "content"));
-            if let Some(Value::String(v)) = value {
-                if !is_blank(v) {
-                    references.push(v.clone());
+            if include_tool_evidence {
+                let text = tool_payload_text(message);
+                if !is_blank(&text) {
+                    references.push(text);
+                }
+            } else {
+                let value =
+                    crate::js::nn(item, "output").or_else(|| crate::js::nn(item, "content"));
+                if let Some(Value::String(v)) = value {
+                    if !is_blank(v) {
+                        references.push(v.clone());
+                    }
                 }
             }
             return;
@@ -333,7 +388,7 @@ pub fn policy_document(
     // OpenAI Responses `input` is not ported (DIFFERENCES.md D1).
     let current = users.last().cloned().unwrap_or_default();
     let adopted = if adopts_tool_reference(&current) {
-        references.last().cloned().unwrap_or_default()
+        references.pop().unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -351,6 +406,12 @@ pub fn policy_document(
     doc.set("prior_user_requests", strings(prior));
     doc.set("current_user_request", Value::String(current));
     doc.set("adopted_reference", Value::String(adopted));
+    if include_tool_evidence {
+        if !references.is_empty() {
+            doc.set("tool_evidence", strings(references));
+        }
+        append_gemini_tool_evidence(&mut doc, inbound, body);
+    }
     doc.set("omitted", Value::Object(omitted_value(&omitted)));
     json::stringify(&Value::Object(doc))
 }

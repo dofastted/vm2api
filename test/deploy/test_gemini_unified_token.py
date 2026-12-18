@@ -1,0 +1,726 @@
+"""#4392: unified consumer OAuth discovery and auth_method preservation on the Gemini host.
+
+Synthetic data only: every token value here is fabricated and matches no real account.
+No network, no real profile, no credentials.
+"""
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _load(name, rel):
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+host = _load("gemini_host_under_test", "scripts/gemini-host.py")
+# Baseline has no TOKEN_NAME_UNIFIED; name it here so pre-fix runs FAIL on behavior.
+if not hasattr(host, "TOKEN_NAME_UNIFIED"):
+    host.TOKEN_NAME_UNIFIED = f"{host.TOKEN_NAME}-unified"
+account = _load("gemini_host_account_under_test", "scripts/gemini_host_account.py")
+
+# Fabricated, structurally valid values (never real credentials).
+FAKE_ACCESS = "ya29.synthetic-access-token-for-tests"
+FAKE_REFRESH = "1//synthetic-refresh-token-for-tests"
+CONSUMER_ID = "111111111111-consumer.apps.googleusercontent.com"
+CLOUD_ID = "222222222222-cloud.apps.googleusercontent.com"
+
+
+def unified_doc():
+    return {
+        "token": {
+            "access_token": FAKE_ACCESS,
+            "refresh_token": FAKE_REFRESH,
+            "expiry": "2099-01-01T00:00:00Z",
+        },
+        "auth_method": "consumer",
+        "unified": True,
+        "id_token_email": "synthetic@example.invalid",
+    }
+
+
+def legacy_doc(access=FAKE_ACCESS):
+    return {
+        "token": {
+            "access_token": access,
+            "refresh_token": FAKE_REFRESH,
+            "expiry": "2099-01-01T00:00:00Z",
+        },
+        "auth_method": "consumer",
+    }
+
+
+# `profile_secrets` requires a root-owned profile root (uid 0, no group/other write),
+# so the discovery tests need euid 0 — e.g. `unshare -r python3 -m unittest ...`.
+NEEDS_ROOT = os.geteuid() != 0
+
+
+def token_name_of(profile, uid):
+    """Resolved token filename, tolerating hosts without the #4392 helper."""
+    helper = getattr(host, "profile_token_name", None)
+    if helper is None:
+        return host.TOKEN_NAME if host.profile_secrets(profile, uid) else None
+    return helper(profile, uid)
+
+
+class ProfileFixture:
+    """A root-owned profile tree shaped like the host expects, owned by this uid."""
+
+    def __init__(self, tmp):
+        self.uid = os.geteuid()
+        self.dir = Path(tmp) / "profile"
+        self.token_dir = self.dir / "home" / ".gemini" / "antigravity-cli"
+        self.token_dir.mkdir(parents=True)
+        os.chmod(self.dir, 0o755)
+        for part in (self.dir / "home", self.dir / "home" / ".gemini", self.token_dir):
+            os.chmod(part, 0o700)
+
+    def write(self, name, doc, mode=0o600):
+        path = self.token_dir / name
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        os.chmod(path, mode)
+        return path
+
+
+@unittest.skipIf(NEEDS_ROOT, "profile_secrets requires a root-owned profile (run under unshare -r)")
+class UnifiedTokenDiscoveryTests(unittest.TestCase):
+    """profile_secrets must accept either token filename (#4392 step 1)."""
+
+    def test_legacy_only_still_readable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = ProfileFixture(tmp)
+            fx.write(host.TOKEN_NAME, legacy_doc())
+            found = host.profile_secrets(fx.dir, fx.uid)
+            self.assertIsNotNone(found, "legacy-only profile must keep working")
+            self.assertIn(FAKE_ACCESS, found)
+            self.assertEqual(token_name_of(fx.dir, fx.uid), host.TOKEN_NAME)
+
+    def test_unified_only_is_discovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = ProfileFixture(tmp)
+            fx.write(host.TOKEN_NAME_UNIFIED, unified_doc())
+            found = host.profile_secrets(fx.dir, fx.uid)
+            self.assertIsNotNone(
+                found, "AGY's unified consumer token must be discovered (#4392)"
+            )
+            self.assertIn(FAKE_ACCESS, found)
+            self.assertIn(FAKE_REFRESH, found)
+            self.assertEqual(token_name_of(fx.dir, fx.uid), host.TOKEN_NAME_UNIFIED)
+
+    def test_both_present_prefers_legacy_for_rolling_hosts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = ProfileFixture(tmp)
+            fx.write(host.TOKEN_NAME, legacy_doc(access="ya29.synthetic-legacy-wins"))
+            fx.write(host.TOKEN_NAME_UNIFIED, unified_doc())
+            found = host.profile_secrets(fx.dir, fx.uid)
+            self.assertIn(
+                "ya29.synthetic-legacy-wins",
+                found,
+                "legacy name stays authoritative so old hosts and new panels agree",
+            )
+            self.assertEqual(token_name_of(fx.dir, fx.uid), host.TOKEN_NAME)
+
+    def test_missing_both_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = ProfileFixture(tmp)
+            self.assertIsNone(host.profile_secrets(fx.dir, fx.uid))
+
+
+@unittest.skipIf(NEEDS_ROOT, "profile_secrets requires a root-owned profile (run under unshare -r)")
+class UnifiedTokenGuardTests(unittest.TestCase):
+    """Each safety rule gets a counterexample that violates only that rule (#15)."""
+
+    def test_group_or_world_readable_token_is_rejected(self):
+        for mode in (0o640, 0o604):
+            with self.subTest(mode=oct(mode)), tempfile.TemporaryDirectory() as tmp:
+                fx = ProfileFixture(tmp)
+                fx.write(host.TOKEN_NAME_UNIFIED, unified_doc(), mode=mode)
+                self.assertIsNone(
+                    host.profile_secrets(fx.dir, fx.uid),
+                    "permission check must still fail closed on the unified name",
+                )
+
+    def test_symlinked_token_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = ProfileFixture(tmp)
+            outside = Path(tmp) / "outside.json"
+            outside.write_text(json.dumps(unified_doc()), encoding="utf-8")
+            os.chmod(outside, 0o600)
+            os.symlink(outside, fx.token_dir / host.TOKEN_NAME_UNIFIED)
+            self.assertIsNone(
+                host.profile_secrets(fx.dir, fx.uid),
+                "O_NOFOLLOW must still apply to the unified name",
+            )
+
+    def test_malformed_payloads_are_rejected_not_raised(self):
+        cases = {
+            "truncated_json": '{"token": {"access_token": "ya29.x"',
+            "token_not_object": json.dumps({"token": "not-an-object"}),
+            "missing_access_token": json.dumps({"token": {"refresh_token": FAKE_REFRESH}}),
+            "access_token_wrong_type": json.dumps({"token": {"access_token": 42}}),
+            "empty_file": "",
+            "top_level_list": json.dumps([unified_doc()]),
+        }
+        for label, payload in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                fx = ProfileFixture(tmp)
+                path = fx.token_dir / host.TOKEN_NAME_UNIFIED
+                path.write_text(payload, encoding="utf-8")
+                os.chmod(path, 0o600)
+                self.assertIsNone(host.profile_secrets(fx.dir, fx.uid), label)
+
+    def test_malformed_unified_does_not_hide_a_good_legacy_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = ProfileFixture(tmp)
+            fx.write(host.TOKEN_NAME, legacy_doc())
+            bad = fx.token_dir / host.TOKEN_NAME_UNIFIED
+            bad.write_text('{"token": {', encoding="utf-8")
+            os.chmod(bad, 0o600)
+            self.assertIsNotNone(host.profile_secrets(fx.dir, fx.uid))
+
+    def test_profile_isolation_is_per_account(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = ProfileFixture(tmp)
+            first.write(host.TOKEN_NAME_UNIFIED, unified_doc())
+            second_root = Path(tmp) / "other"
+            (second_root / "home" / ".gemini" / "antigravity-cli").mkdir(parents=True)
+            self.assertIsNone(
+                host.profile_secrets(second_root, first.uid),
+                "one account's token must never satisfy another account's profile",
+            )
+
+
+class AccountProfileFixture:
+    """A profile tree as the account module sees it (owned by this uid, no root needed)."""
+
+    def __init__(self, tmp, subdir="account-profile"):
+        self.dir = Path(tmp) / subdir
+        self.token_dir = self.dir / "home" / ".gemini" / "antigravity-cli"
+        self.token_dir.mkdir(parents=True)
+        for part in (self.dir, self.dir / "home", self.dir / "home" / ".gemini", self.token_dir):
+            os.chmod(part, 0o700)
+
+    def write(self, name, doc, mode=0o600):
+        path = self.token_dir / name
+        path.write_text(json.dumps(doc), encoding="utf-8")
+        os.chmod(path, mode)
+        return path
+
+    def read(self, name):
+        path = self.token_dir / name
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def names(self):
+        """Token files present; the refresh lock and staging dotfiles are not tokens."""
+        return sorted(p.name for p in self.token_dir.iterdir() if not p.name.startswith("."))
+
+
+ACCOUNT_TOKEN_NAME = getattr(account, "TOKEN_NAME", "antigravity-oauth-token")
+ACCOUNT_TOKEN_NAME_UNIFIED = getattr(
+    account, "TOKEN_NAME_UNIFIED", f"{ACCOUNT_TOKEN_NAME}-unified"
+)
+
+
+class AccountTokenIoTests(unittest.TestCase):
+    """`gemini_host_account.read_token` / `_write_token` must know both names too (#4392).
+
+    The merged fix taught `gemini-host.py` about the unified file, but the account
+    module — which every probe / refresh / models RPC goes through — still opened
+    only the legacy name, so a unified-only profile answered `gemini_oauth_required`.
+    """
+
+    def test_legacy_only_still_readable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = AccountProfileFixture(tmp)
+            fx.write(ACCOUNT_TOKEN_NAME, legacy_doc())
+            doc = account.read_token(fx.dir)
+            self.assertIsNotNone(doc, "legacy-only profile must keep working")
+            self.assertEqual(doc["token"]["access_token"], FAKE_ACCESS)
+
+    def test_unified_only_is_readable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = AccountProfileFixture(tmp)
+            fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, unified_doc())
+            doc = account.read_token(fx.dir)
+            self.assertIsNotNone(
+                doc, "the account module must read AGY's unified token too (#4392)"
+            )
+            self.assertEqual(doc["auth_method"], "consumer")
+            self.assertEqual(doc["token"]["refresh_token"], FAKE_REFRESH)
+
+    def test_both_present_prefers_legacy_like_the_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = AccountProfileFixture(tmp)
+            fx.write(ACCOUNT_TOKEN_NAME, legacy_doc(access="ya29.synthetic-legacy-wins"))
+            fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, unified_doc())
+            doc = account.read_token(fx.dir)
+            self.assertEqual(
+                doc["token"]["access_token"],
+                "ya29.synthetic-legacy-wins",
+                "account and host must agree on which file is authoritative",
+            )
+
+    def test_missing_both_returns_none(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = AccountProfileFixture(tmp)
+            self.assertIsNone(account.read_token(fx.dir))
+
+    def test_group_or_world_readable_token_is_rejected(self):
+        for name in (ACCOUNT_TOKEN_NAME, ACCOUNT_TOKEN_NAME_UNIFIED):
+            for mode in (0o640, 0o604):
+                with self.subTest(name=name, mode=oct(mode)), tempfile.TemporaryDirectory() as tmp:
+                    fx = AccountProfileFixture(tmp)
+                    fx.write(name, unified_doc(), mode=mode)
+                    self.assertIsNone(
+                        account.read_token(fx.dir),
+                        "the permission check must fail closed on both names",
+                    )
+
+    def test_symlinked_token_is_not_followed(self):
+        for name in (ACCOUNT_TOKEN_NAME, ACCOUNT_TOKEN_NAME_UNIFIED):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                fx = AccountProfileFixture(tmp)
+                outside = Path(tmp) / f"outside-{name}.json"
+                outside.write_text(json.dumps(unified_doc()), encoding="utf-8")
+                os.chmod(outside, 0o600)
+                os.symlink(outside, fx.token_dir / name)
+                self.assertIsNone(
+                    account.read_token(fx.dir), "O_NOFOLLOW must apply to both names"
+                )
+
+    def test_malformed_payloads_are_rejected_not_raised(self):
+        cases = {
+            "truncated_json": '{"token": {"access_token": "ya29.x"',
+            "empty_file": "",
+            "top_level_list": json.dumps([unified_doc()]),
+            "top_level_string": json.dumps("not-a-doc"),
+        }
+        for label, payload in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
+                fx = AccountProfileFixture(tmp)
+                path = fx.token_dir / ACCOUNT_TOKEN_NAME_UNIFIED
+                path.write_text(payload, encoding="utf-8")
+                os.chmod(path, 0o600)
+                self.assertIsNone(account.read_token(fx.dir), label)
+
+    def test_malformed_unified_does_not_hide_a_good_legacy_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = AccountProfileFixture(tmp)
+            fx.write(ACCOUNT_TOKEN_NAME, legacy_doc())
+            bad = fx.token_dir / ACCOUNT_TOKEN_NAME_UNIFIED
+            bad.write_text('{"token": {', encoding="utf-8")
+            os.chmod(bad, 0o600)
+            doc = account.read_token(fx.dir)
+            self.assertIsNotNone(doc)
+            self.assertEqual(doc["token"]["access_token"], FAKE_ACCESS)
+
+    def test_unified_only_write_back_reuses_the_same_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = AccountProfileFixture(tmp)
+            fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, unified_doc())
+            rotated = dict(unified_doc())
+            rotated["token"] = dict(rotated["token"], access_token="ya29.synthetic-rotated")
+            self.assertTrue(account._write_token(fx.dir, rotated))
+            self.assertEqual(
+                fx.names(),
+                [ACCOUNT_TOKEN_NAME_UNIFIED],
+                "a refresh must not leave a second, stale token file",
+            )
+            self.assertEqual(
+                fx.read(ACCOUNT_TOKEN_NAME_UNIFIED)["token"]["access_token"],
+                "ya29.synthetic-rotated",
+            )
+            self.assertEqual(
+                (fx.token_dir / ACCOUNT_TOKEN_NAME_UNIFIED).stat().st_mode & 0o777, 0o600
+            )
+
+    def test_write_back_defaults_to_the_legacy_name_on_an_empty_profile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = AccountProfileFixture(tmp)
+            self.assertTrue(account._write_token(fx.dir, legacy_doc()))
+            self.assertEqual(fx.names(), [ACCOUNT_TOKEN_NAME])
+
+    def test_write_back_keeps_the_legacy_name_when_both_exist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = AccountProfileFixture(tmp)
+            fx.write(ACCOUNT_TOKEN_NAME, legacy_doc())
+            fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, unified_doc())
+            rotated = dict(legacy_doc(access="ya29.synthetic-rotated"))
+            self.assertTrue(account._write_token(fx.dir, rotated))
+            self.assertEqual(
+                fx.read(ACCOUNT_TOKEN_NAME)["token"]["access_token"], "ya29.synthetic-rotated"
+            )
+            self.assertEqual(
+                fx.read(ACCOUNT_TOKEN_NAME_UNIFIED)["token"]["access_token"],
+                FAKE_ACCESS,
+                "the non-authoritative file is left untouched",
+            )
+
+    def test_write_is_atomic_and_leaves_no_staging_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = AccountProfileFixture(tmp)
+            fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, unified_doc())
+            account._write_token(fx.dir, unified_doc())
+            leftovers = [
+                p.name
+                for p in fx.token_dir.iterdir()
+                if p.name.startswith(f".{ACCOUNT_TOKEN_NAME}")
+            ]
+            self.assertEqual(leftovers, [], "the staging file must be renamed, never left behind")
+            self.assertEqual(fx.names(), [ACCOUNT_TOKEN_NAME_UNIFIED])
+
+    def test_write_failure_is_reported_not_raised(self):
+        """An unwritable profile answers False; the caller turns that into token_write_failed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            fx = AccountProfileFixture(tmp)
+            fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, unified_doc())
+            missing = Path(tmp) / "gone"
+            self.assertFalse(account._write_token(missing, unified_doc()))
+            if os.geteuid() != 0:  # root ignores directory permissions
+                os.chmod(fx.token_dir, 0o500)
+                try:
+                    self.assertFalse(account._write_token(fx.dir, unified_doc()))
+                finally:
+                    os.chmod(fx.token_dir, 0o700)
+
+
+class FakeRemote:
+    """Stand-in for Google: no network, no real credentials."""
+
+    def __init__(self, test, *, refreshed=None, probe=None, models_status=200, models=None):
+        self.test = test
+        self.refreshed = refreshed
+        self.probe = probe or {"state": "ok", "checked_at": 0}
+        self.models_status = models_status
+        self.models = models or {"models": {"gemini-3-pro": {}}}
+        self.refresh_calls = []
+        self.probe_calls = []
+
+    def refresh_oauth_token(self, _proxy, refresh_token, **kwargs):
+        self.refresh_calls.append((refresh_token, kwargs))
+        return self.refreshed or {"state": "error", "error": "refresh_transport_error"}
+
+    def probe_oauth_token(self, _proxy, token, **_kwargs):
+        self.probe_calls.append(token)
+        return dict(self.probe)
+
+    def fetch_models(self, *_args, **_kwargs):
+        return self.models_status, self.models
+
+
+class AccountEndpointTests(unittest.TestCase):
+    """The terminal account RPCs must work on a unified-only profile (#4392).
+
+    Synthetic profiles and a mocked remote: no network, no real account.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.fx = AccountProfileFixture(self.tmp.name)
+        self.saved = {
+            name: getattr(account, name)
+            for name in (
+                "refresh_oauth_token",
+                "probe_oauth_token",
+                "_fetch_available_models_request",
+            )
+        }
+
+    def tearDown(self):
+        for name, fn in self.saved.items():
+            setattr(account, name, fn)
+
+    def install(self, remote):
+        account.refresh_oauth_token = remote.refresh_oauth_token
+        account.probe_oauth_token = remote.probe_oauth_token
+        account._fetch_available_models_request = remote.fetch_models
+        return remote
+
+    def expired_unified(self):
+        doc = unified_doc()
+        doc["token"]["expiry"] = "2000-01-01T00:00:00Z"
+        return doc
+
+    def rotated_refresh(self):
+        return {
+            "state": "ok",
+            "token_doc": {
+                "token": {
+                    "access_token": "ya29.synthetic-rotated",
+                    "refresh_token": FAKE_REFRESH,
+                    "expiry": "2099-01-01T00:00:00Z",
+                },
+                "auth_method": "gcp",
+                "oauth_client_id": CLOUD_ID,
+                "oauth_client_key": "cloud",
+            },
+        }
+
+    def test_probe_oauth_finds_a_unified_only_profile(self):
+        self.fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, unified_doc())
+        remote = self.install(FakeRemote(self, probe={"state": "ok", "checked_at": 1}))
+        result = account.probe_oauth(None, self.fx.dir)
+        self.assertEqual(
+            result.get("state"),
+            "ok",
+            "a unified-only profile must not answer gemini_oauth_required (#4392)",
+        )
+        self.assertNotEqual(result.get("error_code"), "gemini_oauth_required")
+        self.assertEqual(len(remote.probe_calls), 1)
+        self.assertEqual(remote.probe_calls[0]["token"]["access_token"], FAKE_ACCESS)
+
+    def test_probe_oauth_still_reports_a_truly_missing_credential(self):
+        self.install(FakeRemote(self))
+        result = account.probe_oauth(None, self.fx.dir)
+        self.assertEqual(result.get("state"), "reauth_required")
+        self.assertEqual(result.get("error_code"), "gemini_oauth_required")
+
+    def test_refresh_rotates_the_unified_file_in_place(self):
+        self.fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, self.expired_unified())
+        remote = self.install(FakeRemote(self, refreshed=self.rotated_refresh()))
+        result = account.refresh_profile_oauth_token(
+            None, self.fx.dir, oauth_clients={"KIN_GEMINI_OAUTH_CLOUD_CLIENT_ID": CLOUD_ID}
+        )
+        self.assertEqual(result.get("state"), "ok")
+        self.assertTrue(result.get("refreshed"), "the expired unified token must be refreshed")
+        self.assertEqual(len(remote.refresh_calls), 1)
+        self.assertEqual(
+            self.fx.names(),
+            [ACCOUNT_TOKEN_NAME_UNIFIED],
+            "refreshing must not create a second legacy-named token file",
+        )
+        stored = self.fx.read(ACCOUNT_TOKEN_NAME_UNIFIED)
+        self.assertEqual(stored["token"]["access_token"], "ya29.synthetic-rotated")
+        self.assertEqual(
+            stored["auth_method"], "consumer", "the recorded account type must survive"
+        )
+        self.assertTrue(stored["unified"])
+
+    def test_refresh_keeps_a_legacy_profile_on_the_legacy_name(self):
+        legacy = legacy_doc()
+        legacy["token"]["expiry"] = "2000-01-01T00:00:00Z"
+        self.fx.write(ACCOUNT_TOKEN_NAME, legacy)
+        self.install(FakeRemote(self, refreshed=self.rotated_refresh()))
+        result = account.refresh_profile_oauth_token(
+            None, self.fx.dir, oauth_clients={"KIN_GEMINI_OAUTH_CLOUD_CLIENT_ID": CLOUD_ID}
+        )
+        self.assertEqual(result.get("state"), "ok")
+        self.assertEqual(self.fx.names(), [ACCOUNT_TOKEN_NAME])
+
+    def test_refresh_reports_missing_credential_on_an_empty_profile(self):
+        self.install(FakeRemote(self))
+        result = account.refresh_profile_oauth_token(None, self.fx.dir)
+        self.assertEqual(result.get("error_code"), "gemini_oauth_required")
+
+    def test_fetch_models_reads_a_unified_only_profile(self):
+        self.fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, unified_doc())
+        self.install(FakeRemote(self))
+        result = account.fetch_oauth_models(None, self.fx.dir)
+        self.assertNotEqual(
+            result.get("error_code"),
+            "gemini_oauth_required",
+            "model listing must work off the unified token (#4392)",
+        )
+        self.assertIn("gemini-3-pro", result.get("models", []))
+
+    def test_concurrent_refresh_reuses_the_token_written_by_the_winner(self):
+        """The locked re-read must pick up the other refresher's file, same name."""
+        self.fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, self.expired_unified())
+        fresh = unified_doc()
+        fresh["token"]["access_token"] = "ya29.synthetic-written-by-the-winner"
+        self.fx.write(ACCOUNT_TOKEN_NAME_UNIFIED, fresh)
+        remote = self.install(FakeRemote(self, refreshed=self.rotated_refresh()))
+        token, _res, did_refresh = account._refresh_profile_token_locked(
+            None, self.fx.dir, self.expired_unified(), stale_access_token=FAKE_ACCESS
+        )
+        self.assertFalse(did_refresh, "a token another refresher already rotated is reused as is")
+        self.assertEqual(token["token"]["access_token"], "ya29.synthetic-written-by-the-winner")
+        self.assertEqual(remote.refresh_calls, [])
+
+    def test_gcp_wif_profile_keeps_its_fields_through_a_refresh(self):
+        wif = "projects/1/locations/global/workloadIdentityPools/p/providers/v"
+        doc = {
+            "token": {
+                "access_token": FAKE_ACCESS,
+                "refresh_token": FAKE_REFRESH,
+                "expiry": "2000-01-01T00:00:00Z",
+            },
+            "auth_method": "gcp",
+            "wif_provider": wif,
+            "saved_wif_provider": wif,
+            "is_gcp_tos": True,
+        }
+        self.fx.write(ACCOUNT_TOKEN_NAME, doc)
+        refreshed = self.rotated_refresh()
+        refreshed["token_doc"]["wif_provider"] = wif
+        refreshed["token_doc"]["saved_wif_provider"] = wif
+        remote = self.install(FakeRemote(self, refreshed=refreshed))
+        result = account.refresh_profile_oauth_token(
+            None, self.fx.dir, oauth_clients={"KIN_GEMINI_OAUTH_WIF_CLIENT_ID": "wif-client"}
+        )
+        self.assertEqual(result.get("state"), "ok")
+        stored = self.fx.read(ACCOUNT_TOKEN_NAME)
+        self.assertEqual(stored["auth_method"], "gcp")
+        self.assertEqual(stored["wif_provider"], wif)
+        self.assertTrue(stored["is_gcp_tos"])
+        self.assertEqual(remote.refresh_calls[0][1].get("wif_provider"), wif)
+
+
+class AuthMethodPreservationTests(unittest.TestCase):
+    """A successful refresh must not infer or flip the account type (#4392 step 2)."""
+
+    def test_refresh_keeps_recorded_consumer_auth_method(self):
+        existing = dict(unified_doc())
+        existing["oauth_client_id"] = CONSUMER_ID
+        refreshed = {
+            "token": {"access_token": "ya29.synthetic-rotated", "refresh_token": FAKE_REFRESH},
+            # The cloud client accepted the refresh and reports its own tag.
+            "auth_method": "gcp",
+            "oauth_client_id": CLOUD_ID,
+            "oauth_client_key": "cloud",
+        }
+        merged = account._merge_refreshed_token_doc(existing, refreshed)
+        self.assertEqual(
+            merged["auth_method"],
+            "consumer",
+            "refreshing via the cloud client must not turn a consumer account into gcp",
+        )
+        self.assertTrue(merged["unified"], "unified must survive the refresh")
+        # The OAuth client identity is still recorded, just kept separate from the type.
+        self.assertEqual(merged["oauth_client_key"], "cloud")
+        self.assertEqual(merged["oauth_client_id"], CLOUD_ID)
+        self.assertEqual(merged["token"]["access_token"], "ya29.synthetic-rotated")
+
+    def test_refresh_keeps_recorded_gcp_auth_method(self):
+        existing = {"token": {"access_token": FAKE_ACCESS}, "auth_method": "gcp"}
+        refreshed = {
+            "token": {"access_token": "ya29.synthetic-rotated"},
+            "auth_method": "consumer",
+        }
+        merged = account._merge_refreshed_token_doc(existing, refreshed)
+        self.assertEqual(
+            merged["auth_method"], "gcp", "a real GCP account must not become consumer either"
+        )
+
+    def test_refresh_fills_auth_method_only_when_absent(self):
+        for existing in ({"token": {"access_token": FAKE_ACCESS}},
+                         {"token": {"access_token": FAKE_ACCESS}, "auth_method": "   "}):
+            with self.subTest(existing=existing):
+                merged = account._merge_refreshed_token_doc(
+                    dict(existing),
+                    {"token": {"access_token": "ya29.x"}, "auth_method": "gcp"},
+                )
+                self.assertEqual(merged["auth_method"], "gcp")
+
+    def test_wif_fields_still_propagate(self):
+        merged = account._merge_refreshed_token_doc(
+            {"token": {"access_token": FAKE_ACCESS}, "auth_method": "consumer"},
+            {
+                "token": {"access_token": "ya29.x"},
+                "auth_method": "gcp",
+                "wif_provider": "projects/1/locations/global/workloadIdentityPools/p/providers/v",
+                "saved_wif_provider": "projects/1/locations/global/workloadIdentityPools/p/providers/v",
+            },
+        )
+        self.assertEqual(merged["auth_method"], "consumer")
+        self.assertIn("wif_provider", merged, "WIF plumbing must stay intact")
+
+
+class ImportCredentialUnifiedTests(unittest.TestCase):
+    """The panel JSON import path must carry `unified` down to the stored token (#4392).
+
+    `gemini-host.py` rebuilds a fresh credential dict from the validated `oauth_account`
+    fields before calling the account module, so a key it does not copy is lost even
+    though both ends already understand it.
+    """
+
+    @staticmethod
+    def _host_import_keys(line_hint):
+        """Keys the host copies into the credential it hands to the account module."""
+        source = (ROOT / "scripts/gemini-host.py").read_text(encoding="utf-8")
+        start = source.index(line_hint)
+        return source[start : start + 1400]
+
+    def test_authorize_rt_branch_forwards_unified(self):
+        segment = self._host_import_keys('refresh_credential = {\n            "refresh_token": refresh,')
+        self.assertIn(
+            '"unified": unified',
+            segment,
+            "re-authorization must forward the unified marker to the account module",
+        )
+
+    def test_create_branch_forwards_unified(self):
+        segment = self._host_import_keys('refresh_credential = {\n                        "refresh_token": refresh,')
+        self.assertIn(
+            '"unified": unified',
+            segment,
+            "environment creation must forward the unified marker too",
+        )
+
+    def test_unified_marker_survives_import_and_cloud_client_refresh(self):
+        """Full synthetic chain: a unified consumer import refreshed by the cloud client."""
+        calls = []
+
+        def fake_refresh(*_a, **_k):
+            # The *cloud* client is the one that accepts this refresh and tags itself `gcp`.
+            return {
+                "state": "ok",
+                "token_doc": {
+                    "token": {"access_token": "ya29.synthetic-rotated", "refresh_token": FAKE_REFRESH},
+                    "auth_method": "gcp",
+                    "oauth_client_id": CLOUD_ID,
+                    "oauth_client_key": "cloud",
+                },
+            }
+
+        def fake_probe(_proxy, doc, **_k):
+            calls.append(doc)
+            return {"state": "ok", "checked_at": 0, "models": ["gemini-3-pro"]}
+
+        original = (account.refresh_oauth_token, account.probe_oauth_token)
+        account.refresh_oauth_token, account.probe_oauth_token = fake_refresh, fake_probe
+        try:
+            out = account.probe_oauth_refresh_import(
+                None, {"refresh_token": FAKE_REFRESH, "auth_method": "consumer", "unified": True}
+            )
+        finally:
+            account.refresh_oauth_token, account.probe_oauth_token = original
+        stored = out["token_doc"]
+        self.assertEqual(stored["auth_method"], "consumer")
+        self.assertTrue(stored["unified"], "the stored token must stay marked unified")
+        self.assertEqual(stored["oauth_client_id"], CLOUD_ID, "client identity is still recorded")
+
+    def test_bare_refresh_token_import_infers_nothing(self):
+        def fake_refresh(*_a, **_k):
+            return {
+                "state": "ok",
+                "token_doc": {
+                    "token": {"access_token": "ya29.synthetic-rotated"},
+                    "auth_method": "gcp",
+                },
+            }
+
+        original = (account.refresh_oauth_token, account.probe_oauth_token)
+        account.refresh_oauth_token = fake_refresh
+        account.probe_oauth_token = lambda *_a, **_k: {"state": "ok", "checked_at": 0}
+        try:
+            out = account.probe_oauth_refresh_import(None, {"refresh_token": FAKE_REFRESH})
+        finally:
+            account.refresh_oauth_token, account.probe_oauth_token = original
+        stored = out["token_doc"]
+        self.assertNotIn(
+            "unified", stored, "a bare refresh token must not gain an invented unified marker"
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -476,6 +476,14 @@ impl AnyUpstreamDecoder {
         }
     }
 
+    // Keep the provider echo separate from the request tier used for pricing.
+    pub fn responses_tier(&self) -> Option<CompactString> {
+        match self {
+            Self::Responses(d) => d.response_tier.clone(),
+            _ => None,
+        }
+    }
+
     pub fn upstream_service_tier(&self) -> Option<CompactString> {
         match self {
             Self::Anthropic(d) => d.upstream_service_tier().map(CompactString::from),
@@ -494,6 +502,20 @@ impl AnyUpstreamDecoder {
         match self {
             Self::Anthropic(d) => d.last_message_id(),
             _ => None,
+        }
+    }
+
+    pub fn responses_response_id(&self) -> Option<&str> {
+        match self {
+            Self::Responses(d) => d.response_id(),
+            _ => None,
+        }
+    }
+
+    pub fn responses_has_emitted_stop(&self) -> bool {
+        match self {
+            Self::Responses(d) => d.has_emitted_stop(),
+            _ => false,
         }
     }
 

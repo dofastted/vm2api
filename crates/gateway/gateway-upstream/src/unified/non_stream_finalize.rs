@@ -1,0 +1,812 @@
+//! Non-streaming response collection and post-lease-release finalization helpers.
+//!
+//! Extracted verbatim from `execute_unified_inner` Step 5 non-streaming paths. Lease commit/release,
+//! sanitizer prefix-cache confirmation, quota-read completion, and all retry/failover error branches
+//! remain directly inside `execute_unified_inner`.
+
+use super::{
+    AnyUpstreamDecoder, Arc, AttemptDiagnostics, BTreeMap, Bytes, CanonicalStreamError, CcIdentity,
+    ClientCancelDropState, ClientResponseRenderer, ClientWireOptions, CollectedFlatResponse,
+    CompactString, DebugOutboundCapture, DebugResponseCapture, ExtraBillingUsage, FailoverRunner,
+    FlatBlock, FlatStopReason, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry,
+    GeminiTurnLogAction, HeaderMap, HeaderName, HeaderValue, InboundEndpointKind, Instant,
+    MAX_UPSTREAM_JSON_BYTES, NormalizedFlatRequest, ParsedInbound, PersonaHideConfig,
+    PersonaResponseMaskConfig, ProtoCacheTtl, RenderedClientResponse, ResolvedRequestLog,
+    RiskPrincipal, SlotContext, SseCollectionDeadline, SseEventData, StatusCode, TargetChannel,
+    ToolContinuationRecord, UnifiedRawStream, UnifiedRequestContext, UnifiedUsageLogMeta, Value,
+    WireProtocol, advisor_usage_from_iterations_json, append_collected_blocks_to_items,
+    apply_persona_hide_to_flat_usage, assemble_native_anthropic_message_from_sse,
+    build_client_response_renderer, collect_response_custom_call_ids,
+    collect_response_namespaced_tools, finalize_gemini_tool_continuation,
+    finalize_native_anthropic_json, flat_stop_reason_to_log, flatten_headers_lowercase,
+    hide_persona_usage_in_place, is_valid_gemini_conversation_id, json,
+    mask_persona_response_message_in_place, mask_persona_response_text, new_upstream_sse_framer,
+    observe_sse_billing_frame, record_session_last_message_id, resolve_risk_session_id,
+    response_history_directives, session_id_for_log,
+};
+
+pub(super) struct NativeAnthropicRestoreCtx<'a> {
+    pub(super) account_id: &'a str,
+    pub(super) effective_tool_id_seed: Option<&'a str>,
+    pub(super) tool_id_restore: &'a BTreeMap<String, String>,
+    pub(super) tool_name_restore: &'a BTreeMap<String, String>,
+}
+
+pub(super) async fn collect_native_anthropic_non_stream(
+    up_stream: &mut UnifiedRawStream,
+    upstream_is_sse: bool,
+    collection: &mut SseCollectionDeadline,
+    diagnostics: &mut AttemptDiagnostics,
+    cancel_state: &mut ClientCancelDropState,
+    restore: NativeAnthropicRestoreCtx<'_>,
+) -> Result<gateway_proto::wire::anthropic::NativeAnthropicMessageResult, CanonicalStreamError> {
+    let NativeAnthropicRestoreCtx {
+        account_id,
+        effective_tool_id_seed,
+        tool_id_restore,
+        tool_name_restore,
+    } = restore;
+    if !upstream_is_sse {
+        match tokio::time::timeout_at(
+            collection.at,
+            up_stream.collect_bounded(MAX_UPSTREAM_JSON_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(bytes)) => {
+                if let Ok(body) = serde_json::from_slice::<Value>(&bytes) {
+                    diagnostics.observe_body(&body);
+                }
+                finalize_native_anthropic_json(
+                    &bytes,
+                    Some(account_id),
+                    effective_tool_id_seed,
+                    (!tool_id_restore.is_empty()).then_some(tool_id_restore),
+                    (!tool_name_restore.is_empty()).then_some(tool_name_restore),
+                )
+            }
+            Ok(Err(e)) => Err(CanonicalStreamError {
+                code: CompactString::const_new("upstream_stream_error"),
+                message: e.to_string(),
+                status: 502,
+                retryable: true,
+                is_context_length_exceeded: false,
+            }),
+            Err(_) => Err(collection.timeout()),
+        }
+    } else {
+        let mut framer = new_upstream_sse_framer();
+        let mut frames: Vec<SseEventData> = Vec::new();
+        let mut total_sse_bytes: usize = 0;
+        let mut stream_err: Option<CanonicalStreamError> = None;
+        loop {
+            match tokio::time::timeout_at(collection.at, up_stream.next_chunk()).await {
+                Ok(Some(Ok(chunk))) => {
+                    total_sse_bytes = total_sse_bytes.saturating_add(chunk.len());
+                    if total_sse_bytes > MAX_UPSTREAM_JSON_BYTES {
+                        stream_err = Some(CanonicalStreamError {
+                            code: CompactString::const_new("upstream_response_too_large"),
+                            message: format!(
+                                "upstream non-streaming SSE response exceeded {MAX_UPSTREAM_JSON_BYTES} bytes"
+                            ),
+                            status: 502,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        });
+                        break;
+                    }
+                    let batch = match framer.push_events(&chunk) {
+                        Ok(batch) => batch,
+                        Err(e) => {
+                            stream_err = Some(CanonicalStreamError {
+                                code: CompactString::const_new("upstream_response_too_large"),
+                                message: e.to_string(),
+                                status: 502,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            });
+                            break;
+                        }
+                    };
+                    collection.observe_sse(&batch);
+                    for (name, data) in &batch {
+                        diagnostics.observe_frame(name.as_deref(), data);
+                        observe_sse_billing_frame(
+                            name.as_deref(),
+                            data,
+                            &mut cancel_state.observed_usage,
+                            &mut cancel_state.extra_billing,
+                            &mut cancel_state.observed_service_tier,
+                            &mut None,
+                        );
+                    }
+                    frames.extend(batch);
+                }
+                Ok(Some(Err(e))) => {
+                    stream_err = Some(CanonicalStreamError {
+                        code: CompactString::const_new("upstream_truncated"),
+                        message: e.to_string(),
+                        status: 502,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    });
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    stream_err = Some(collection.timeout());
+                    break;
+                }
+            }
+        }
+        if let Some(err) = stream_err {
+            Err(err)
+        } else {
+            frames.extend(framer.finish_events());
+            assemble_native_anthropic_message_from_sse(
+                &frames,
+                Some(account_id),
+                effective_tool_id_seed,
+                (!tool_id_restore.is_empty()).then_some(tool_id_restore),
+                (!tool_name_restore.is_empty()).then_some(tool_name_restore),
+            )
+        }
+    }
+}
+
+pub(super) struct NativeAnthropicFinalizeArgs<'a> {
+    pub(super) ctx: &'a UnifiedRequestContext,
+    pub(super) parsed_inbound: &'a ParsedInbound,
+    pub(super) inbound_body_json: &'a Value,
+    pub(super) facts: &'a gateway_ir::RoutingFacts,
+    pub(super) slot_ctx: &'a SlotContext,
+    pub(super) node_id: &'a str,
+    pub(super) upstream_model: &'a str,
+    pub(super) target_channel: TargetChannel,
+    pub(super) is_official_aux: bool,
+    pub(super) is_auto_mode_classifier: bool,
+    pub(super) attempt_outbound_epoch: &'a str,
+    pub(super) effective_pre_session_id: &'a Option<CompactString>,
+    pub(super) effective_client_session_id: &'a Option<String>,
+    pub(super) attempt_outbound_session_id: &'a Option<String>,
+    pub(super) effective_device_id: &'a Option<CompactString>,
+    pub(super) attempt_reasoning_effort: &'a Option<String>,
+    pub(super) attempt_has_tools: bool,
+    pub(super) attempt_idx: usize,
+    pub(super) total_hops: usize,
+    pub(super) hop_started_ms: u64,
+    pub(super) attempt_queue_wait_ms: Option<i64>,
+    pub(super) attempt_scheduling_ms: Option<i64>,
+    pub(super) diagnostics: &'a AttemptDiagnostics,
+    pub(super) cc_identity: Option<&'a Arc<CcIdentity>>,
+    pub(super) up_headers: &'a HeaderMap,
+    pub(super) attempt_persona_mask: &'a Option<PersonaResponseMaskConfig>,
+    pub(super) attempt_persona_hide: &'a Option<PersonaHideConfig>,
+    pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
+    pub(super) effective_fast_mode: bool,
+    pub(super) jev_state: &'a Option<String>,
+    pub(super) started_at: Instant,
+    pub(super) deadline: Instant,
+    pub(super) inflight_token: &'a Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub(super) log_cfg: ResolvedRequestLog,
+    pub(super) attempt_outbound_capture: Option<DebugOutboundCapture>,
+}
+
+pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
+    pub(super) ctx: &'a UnifiedRequestContext,
+    pub(super) parsed_inbound: &'a ParsedInbound,
+    pub(super) inbound_body_json: &'a Value,
+    pub(super) inbound_proto: WireProtocol,
+    pub(super) facts: &'a gateway_ir::RoutingFacts,
+    pub(super) shared_flat: &'a Arc<NormalizedFlatRequest>,
+    pub(super) slot_ctx: &'a SlotContext,
+    pub(super) node_id: &'a str,
+    pub(super) upstream_model: &'a str,
+    pub(super) target_channel: TargetChannel,
+    pub(super) is_official_aux: bool,
+    pub(super) is_ephemeral_probe: bool,
+    pub(super) is_gemini_compact: bool,
+    pub(super) is_auto_mode_classifier: bool,
+    pub(super) session_id: &'a CompactString,
+    pub(super) attempt_outbound_epoch: &'a str,
+    pub(super) effective_pre_session_id: &'a Option<CompactString>,
+    pub(super) attempt_outbound_session_id: &'a Option<String>,
+    pub(super) effective_device_id: &'a Option<CompactString>,
+    pub(super) attempt_reasoning_effort: &'a Option<String>,
+    pub(super) attempt_has_tools: bool,
+    pub(super) attempt_idx: usize,
+    pub(super) total_hops: usize,
+    pub(super) hop_started_ms: u64,
+    pub(super) attempt_queue_wait_ms: Option<i64>,
+    pub(super) attempt_scheduling_ms: Option<i64>,
+    pub(super) diagnostics: &'a AttemptDiagnostics,
+    pub(super) cc_identity: Option<&'a Arc<CcIdentity>>,
+    pub(super) up_headers: &'a HeaderMap,
+    pub(super) attempt_persona_mask: &'a Option<PersonaResponseMaskConfig>,
+    pub(super) attempt_persona_hide: &'a Option<PersonaHideConfig>,
+    pub(super) session_acp: &'a Option<GeminiSessionAcp>,
+    pub(super) attempt_continuation_binding: &'a Option<GeminiToolContinuationEntry>,
+    pub(super) attempt_continuation_call_ids: &'a [String],
+    pub(super) has_trailing_tool_results: bool,
+    pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
+    pub(super) effective_fast_mode: bool,
+    pub(super) jev_state: &'a Option<String>,
+    pub(super) started_at: Instant,
+    pub(super) deadline: Instant,
+    pub(super) inflight_token: &'a Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub(super) log_cfg: ResolvedRequestLog,
+    pub(super) attempt_outbound_capture: Option<DebugOutboundCapture>,
+}
+
+impl FailoverRunner {
+    pub(super) async fn finalize_native_anthropic_non_stream_response(
+        &self,
+        mut native: gateway_proto::wire::anthropic::NativeAnthropicMessageResult,
+        cancel_state: &mut ClientCancelDropState,
+        args: NativeAnthropicFinalizeArgs<'_>,
+    ) -> RenderedClientResponse {
+        let NativeAnthropicFinalizeArgs {
+            ctx,
+            parsed_inbound,
+            inbound_body_json,
+            facts,
+            slot_ctx,
+            node_id,
+            upstream_model,
+            target_channel,
+            is_official_aux,
+            is_auto_mode_classifier,
+            attempt_outbound_epoch,
+            effective_pre_session_id,
+            effective_client_session_id,
+            attempt_outbound_session_id,
+            effective_device_id,
+            attempt_reasoning_effort,
+            attempt_has_tools,
+            attempt_idx,
+            total_hops,
+            hop_started_ms,
+            attempt_queue_wait_ms,
+            attempt_scheduling_ms,
+            diagnostics,
+            cc_identity,
+            up_headers,
+            attempt_persona_mask,
+            attempt_persona_hide,
+            effective_cache_ttl,
+            effective_fast_mode,
+            jev_state,
+            started_at,
+            deadline,
+            inflight_token,
+            log_cfg,
+            attempt_outbound_capture,
+        } = args;
+        if !is_official_aux && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens {
+            if let (Some(sk), Some(mid)) =
+                (facts.session_key.as_deref(), native.message_id.as_deref())
+            {
+                record_session_last_message_id(
+                    sk,
+                    slot_ctx.account_id.as_str(),
+                    slot_ctx.slot_id.as_str(),
+                    attempt_outbound_epoch,
+                    mid,
+                );
+            }
+        }
+        if native.stop_reason == FlatStopReason::Refusal && !is_auto_mode_classifier {
+            let risk_principal = RiskPrincipal::for_api_key(
+                &ctx.api_key,
+                resolve_risk_session_id(
+                    &ctx.headers,
+                    effective_pre_session_id.as_ref(),
+                    facts.session_key.as_deref(),
+                ),
+                effective_device_id.clone(),
+                ctx.client_ip.clone(),
+            );
+            let refusal_marker = if native
+                .stop_details_category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+            {
+                "refusal:reasoning_extraction"
+            } else {
+                "refusal"
+            };
+            let recorded_ban = self
+                .record_upstream_refusal_bounded(
+                    risk_principal,
+                    ctx.request_id.to_string(),
+                    200,
+                    None,
+                    String::new(),
+                    Some(refusal_marker),
+                    is_auto_mode_classifier,
+                    deadline,
+                    inflight_token.clone(),
+                )
+                .await;
+            if self.pre_dispatch().has_vm2_engine() {
+                let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
+                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+                self.remember_vm2_upstream_refusal_bounded(
+                    inbound_body_json.clone(),
+                    flatten_headers_lowercase(&ctx.headers),
+                    ctx.request_id.to_string(),
+                    200,
+                    None,
+                    String::new(),
+                    Some(refusal_marker),
+                    ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
+                    is_auto_mode_classifier,
+                    deadline,
+                    inflight_token.clone(),
+                )
+                .await;
+            }
+        }
+        let mut extra_billing = ExtraBillingUsage::default();
+        if native.web_search_requests > 0 {
+            extra_billing.web_search_requests = native.web_search_requests;
+        }
+        if let Some(ref iters) = native.usage_iterations {
+            let synth_usage = json!({ "iterations": iters });
+            let adv = advisor_usage_from_iterations_json(&synth_usage);
+            if !adv.is_empty() {
+                extra_billing.advisor_usage_json = serde_json::to_string(&adv).ok();
+                extra_billing.advisor_usage = adv;
+            }
+        }
+        let req_service_tier = parsed_inbound.raw_json_arc().and_then(|v| {
+            v.get("service_tier")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let eff_service_tier = native
+            .service_tier
+            .as_deref()
+            .map(str::to_owned)
+            .or(req_service_tier);
+        if cc_identity.is_some()
+            || attempt_persona_mask.is_some()
+            || attempt_persona_hide
+                .as_ref()
+                .is_some_and(PersonaHideConfig::is_active)
+        {
+            if let Ok(mut msg_val) = serde_json::from_slice::<Value>(&native.body_bytes) {
+                let mut modified =
+                    cc_identity.is_some_and(|identity| identity.restore_message(&mut msg_val));
+                if let Some(mask_cfg) = attempt_persona_mask {
+                    modified |= mask_persona_response_message_in_place(&mut msg_val, mask_cfg);
+                }
+                if let Some(hide_cfg) = attempt_persona_hide {
+                    if hide_cfg.is_active() {
+                        if let Some(u) = msg_val.get_mut("usage") {
+                            modified |= hide_persona_usage_in_place(u, hide_cfg);
+                        }
+                    }
+                }
+                if modified {
+                    if let Ok(bytes) = serde_json::to_vec(&msg_val) {
+                        native.body_bytes = Bytes::from(bytes);
+                    }
+                }
+            }
+            if let Some(hide_cfg) = attempt_persona_hide {
+                apply_persona_hide_to_flat_usage(&mut native.usage, hide_cfg);
+            }
+        }
+        let total_ms = started_at.elapsed().as_millis() as i64;
+        let mut rendered = RenderedClientResponse::json(StatusCode::OK, native.body_bytes);
+        if let Some(identity) = cc_identity {
+            identity.restore_headers(
+                up_headers,
+                diagnostics.cc_echo_headers,
+                &mut rendered.headers,
+            );
+        }
+        let response_capture = log_cfg.is_debug().then(|| {
+            DebugResponseCapture::from_bytes(
+                rendered.status.as_u16(),
+                &rendered.headers,
+                &rendered.body,
+                log_cfg.max_debug_body_chars,
+            )
+        });
+        cancel_state.mark_finalized();
+        self.record_unified_usage_and_billing(
+            ctx,
+            parsed_inbound.raw_json(),
+            &facts.requested_model,
+            upstream_model,
+            node_id,
+            &slot_ctx.account_id,
+            target_channel,
+            &native.usage,
+            &extra_billing,
+            false,
+            effective_cache_ttl,
+            effective_fast_mode,
+            eff_service_tier.as_deref(),
+            total_ms,
+            jev_state.as_deref(),
+            deadline,
+            inflight_token.clone(),
+            UnifiedUsageLogMeta {
+                overload: None,
+                client_session_id: effective_client_session_id.clone(),
+                scheduler_session_id: effective_pre_session_id.as_ref().map(|s| s.to_string()),
+                outbound_session_id: attempt_outbound_session_id.clone(),
+                inbound_device_id: effective_device_id.as_ref().map(|s| s.to_string()),
+                actual_reasoning_effort: attempt_reasoning_effort.clone(),
+                has_tools: attempt_has_tools,
+                attempt_count: attempt_idx as i32,
+                attempt_no: total_hops as i32,
+                diagnostics: diagnostics.clone(),
+                attempt_started_ms: Some(hop_started_ms),
+                queue_wait_ms: attempt_queue_wait_ms,
+                scheduling_ms: attempt_scheduling_ms,
+                stop_reason: flat_stop_reason_to_log(&native.stop_reason),
+                first_byte_ms: Some(total_ms),
+                first_token_ms: Some(total_ms),
+                generation_ms: None,
+                final_state: "verified",
+                error_code: None,
+                upstream_service_tier: native.service_tier.as_deref().map(str::to_owned),
+                log_cfg,
+                outbound_capture: attempt_outbound_capture,
+                response_capture,
+            },
+        )
+        .await;
+        rendered
+    }
+
+    pub(super) async fn finalize_collected_non_stream_response(
+        &self,
+        mut collected: CollectedFlatResponse,
+        up_service_tier: Option<CompactString>,
+        extra_billing: ExtraBillingUsage,
+        decoder: &mut AnyUpstreamDecoder,
+        cancel_state: &mut ClientCancelDropState,
+        args: CollectedNonStreamFinalizeArgs<'_>,
+    ) -> Result<RenderedClientResponse, GatewayError> {
+        let CollectedNonStreamFinalizeArgs {
+            ctx,
+            parsed_inbound,
+            inbound_body_json,
+            inbound_proto,
+            facts,
+            shared_flat,
+            slot_ctx,
+            node_id,
+            upstream_model,
+            target_channel,
+            is_official_aux,
+            is_ephemeral_probe,
+            is_gemini_compact,
+            is_auto_mode_classifier,
+            session_id,
+            attempt_outbound_epoch,
+            effective_pre_session_id,
+            attempt_outbound_session_id,
+            effective_device_id,
+            attempt_reasoning_effort,
+            attempt_has_tools,
+            attempt_idx,
+            total_hops,
+            hop_started_ms,
+            attempt_queue_wait_ms,
+            attempt_scheduling_ms,
+            diagnostics,
+            cc_identity,
+            up_headers,
+            attempt_persona_mask,
+            attempt_persona_hide,
+            session_acp,
+            attempt_continuation_binding,
+            attempt_continuation_call_ids,
+            has_trailing_tool_results,
+            effective_cache_ttl,
+            effective_fast_mode,
+            jev_state,
+            started_at,
+            deadline,
+            inflight_token,
+            log_cfg,
+            attempt_outbound_capture,
+        } = args;
+        if !is_official_aux
+            && ctx.endpoint_kind != InboundEndpointKind::AnthropicCountTokens
+            && !collected.message_id.is_empty()
+        {
+            if let Some(sk) = facts.session_key.as_deref() {
+                record_session_last_message_id(
+                    sk,
+                    slot_ctx.account_id.as_str(),
+                    slot_ctx.slot_id.as_str(),
+                    attempt_outbound_epoch,
+                    collected.message_id.as_str(),
+                );
+            }
+        }
+
+        let custom_tool_names = shared_flat.effective_custom_tool_names();
+        let namespaced_tools = shared_flat.effective_namespaced_tools();
+        if inbound_proto == WireProtocol::OpenAiResponses
+            && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact
+        {
+            let mut full_items = shared_flat.items.clone();
+            append_collected_blocks_to_items(&mut full_items, &collected.blocks);
+            let full_custom_ids = collect_response_custom_call_ids(
+                &shared_flat.passthrough.custom_tool_call_ids,
+                &custom_tool_names,
+                &collected,
+            );
+            let full_namespaced_tools =
+                collect_response_namespaced_tools(&namespaced_tools, &collected);
+            self.previous_responses().record_turn(
+                collected.message_id.clone(),
+                response_history_directives(shared_flat),
+                full_items,
+                shared_flat.tools.clone(),
+                full_custom_ids,
+                custom_tool_names.clone(),
+                full_namespaced_tools,
+                effective_pre_session_id.clone(),
+            );
+        }
+
+        if collected.stop_reason == FlatStopReason::Refusal && !is_auto_mode_classifier {
+            let risk_principal = RiskPrincipal::for_api_key(
+                &ctx.api_key,
+                resolve_risk_session_id(
+                    &ctx.headers,
+                    effective_pre_session_id.as_ref(),
+                    facts.session_key.as_deref(),
+                ),
+                effective_device_id.clone(),
+                ctx.client_ip.clone(),
+            );
+            let refusal_marker = if extra_billing
+                .stop_details_category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+                || decoder
+                    .stop_details_category()
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("reasoning_extraction"))
+            {
+                "refusal:reasoning_extraction"
+            } else {
+                "refusal"
+            };
+            let recorded_ban = self
+                .record_upstream_refusal_bounded(
+                    risk_principal,
+                    ctx.request_id.to_string(),
+                    200,
+                    None,
+                    String::new(),
+                    Some(refusal_marker),
+                    is_auto_mode_classifier,
+                    deadline,
+                    inflight_token.clone(),
+                )
+                .await;
+            if self.pre_dispatch().has_vm2_engine() {
+                let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
+                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+                self.remember_vm2_upstream_refusal_bounded(
+                    inbound_body_json.clone(),
+                    flatten_headers_lowercase(&ctx.headers),
+                    ctx.request_id.to_string(),
+                    200,
+                    None,
+                    String::new(),
+                    Some(refusal_marker),
+                    ctx.api_key.trusts_inbound_device_id() && allow_device_ban,
+                    is_auto_mode_classifier,
+                    deadline,
+                    inflight_token.clone(),
+                )
+                .await;
+            }
+        }
+
+        let req_service_tier = parsed_inbound.raw_json_arc().and_then(|v| {
+            v.get("service_tier")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        let eff_service_tier = up_service_tier
+            .as_deref()
+            .map(str::to_owned)
+            .or(req_service_tier);
+        let total_ms = started_at.elapsed().as_millis() as i64;
+        if let Some(mask_cfg) = attempt_persona_mask {
+            for block in &mut collected.blocks {
+                match block {
+                    FlatBlock::Text { text, .. } => {
+                        let (masked, changed) = mask_persona_response_text(text, mask_cfg);
+                        if changed {
+                            *text = masked;
+                        }
+                    }
+                    FlatBlock::Thinking { text: Some(t), .. } => {
+                        let (masked, changed) = mask_persona_response_text(t, mask_cfg);
+                        if changed {
+                            *t = masked;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(hide_cfg) = attempt_persona_hide {
+            apply_persona_hide_to_flat_usage(&mut collected.usage, hide_cfg);
+        }
+        let mut rendered = build_client_response_renderer(
+            &ctx.endpoint_kind,
+            ClientWireOptions {
+                service_tier: up_service_tier.as_deref(),
+                custom_tool_names: &custom_tool_names,
+                namespaced_tools: &namespaced_tools,
+                ..ClientWireOptions::default()
+            },
+        )
+        .render(&collected)
+        .map_err(|e| {
+            GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(e.to_string()))
+        })?;
+        if let Some(identity) = cc_identity {
+            identity.restore_headers(
+                up_headers,
+                diagnostics.cc_echo_headers,
+                &mut rendered.headers,
+            );
+            if let AnyUpstreamDecoder::Anthropic(dec) = decoder
+                && let Some(echo) = dec.take_cc_echo()
+                && let Ok(mut msg) = serde_json::from_slice::<Value>(&rendered.body)
+            {
+                echo.apply(&mut msg);
+                rendered.body = Bytes::from(msg.to_string());
+            }
+        }
+        let effective_outbound_session_id = decoder
+            .gemini_provider_result_meta()
+            .and_then(|m| m.conversation_id.as_deref())
+            .and_then(|s| session_id_for_log(Some(s)))
+            .or_else(|| attempt_outbound_session_id.clone());
+        if target_channel == TargetChannel::GeminiCrag && !is_ephemeral_probe && !is_gemini_compact
+        {
+            if let Some(cid) = effective_outbound_session_id
+                .as_deref()
+                .filter(|s| is_valid_gemini_conversation_id(s))
+            {
+                self.gemini_session_presets().remember_conv_id_with_acp(
+                    cid,
+                    slot_ctx.persona_preset.as_deref(),
+                    session_acp.clone(),
+                );
+            }
+        }
+        let gemini_log_action = finalize_gemini_tool_continuation(
+            self.gemini_tool_continuations(),
+            target_channel,
+            is_gemini_compact,
+            slot_ctx.account_id.as_str(),
+            ctx.request_id.as_str(),
+            Some(session_id.as_str()),
+            effective_outbound_session_id.as_deref(),
+            attempt_continuation_binding.as_ref(),
+            attempt_continuation_call_ids,
+            has_trailing_tool_results,
+            decoder.gemini_provider_result_meta(),
+            decoder.gemini_observed_tool_calls(),
+            &collected.usage,
+        );
+        match gemini_log_action {
+            GeminiTurnLogAction::Normal => {
+                let response_capture = log_cfg.is_debug().then(|| {
+                    DebugResponseCapture::from_bytes(
+                        rendered.status.as_u16(),
+                        &rendered.headers,
+                        &rendered.body,
+                        log_cfg.max_debug_body_chars,
+                    )
+                });
+                cancel_state.mark_finalized();
+                self.record_unified_usage_and_billing(
+                    ctx,
+                    parsed_inbound.raw_json(),
+                    &facts.requested_model,
+                    upstream_model,
+                    node_id,
+                    &slot_ctx.account_id,
+                    target_channel,
+                    &collected.usage,
+                    &extra_billing,
+                    false,
+                    effective_cache_ttl,
+                    effective_fast_mode,
+                    eff_service_tier.as_deref(),
+                    total_ms,
+                    jev_state.as_deref(),
+                    deadline,
+                    inflight_token.clone(),
+                    UnifiedUsageLogMeta {
+                        overload: None,
+                        client_session_id: facts.session_key.clone(),
+                        scheduler_session_id: effective_pre_session_id
+                            .as_ref()
+                            .map(|s| s.to_string()),
+                        outbound_session_id: effective_outbound_session_id,
+                        inbound_device_id: effective_device_id.as_ref().map(|s| s.to_string()),
+                        actual_reasoning_effort: attempt_reasoning_effort.clone(),
+                        has_tools: attempt_has_tools,
+                        attempt_count: attempt_idx as i32,
+                        attempt_no: total_hops as i32,
+                        diagnostics: diagnostics.clone(),
+                        attempt_started_ms: Some(hop_started_ms),
+                        queue_wait_ms: attempt_queue_wait_ms,
+                        scheduling_ms: attempt_scheduling_ms,
+                        stop_reason: flat_stop_reason_to_log(&collected.stop_reason),
+                        first_byte_ms: Some(total_ms),
+                        first_token_ms: Some(total_ms),
+                        generation_ms: None,
+                        final_state: "verified",
+                        error_code: None,
+                        upstream_service_tier: decoder
+                            .responses_tier()
+                            .or(up_service_tier)
+                            .as_deref()
+                            .map(str::to_owned),
+                        log_cfg,
+                        outbound_capture: attempt_outbound_capture,
+                        response_capture,
+                    },
+                )
+                .await;
+            }
+            GeminiTurnLogAction::MergeIntoParent {
+                parent_request_id,
+                conversation_id,
+                tools,
+            } => {
+                cancel_state.mark_finalized();
+                rendered.headers.insert(
+                    HeaderName::from_static("x-vm2api-local-tool-drain"),
+                    HeaderValue::from_static("1"),
+                );
+                if !log_cfg.is_off() {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    self.log_sink().merge_tool_continuation(
+                        &parent_request_id,
+                        total_ms,
+                        ToolContinuationRecord {
+                            request_id: ctx.request_id.to_string(),
+                            ts: crate::error::format_utc_rfc3339_ms(now_ms),
+                            duration_ms: total_ms,
+                            conversation_id,
+                            tools,
+                        },
+                    );
+                }
+            }
+            GeminiTurnLogAction::SkipLog => {
+                cancel_state.mark_finalized();
+                rendered.headers.insert(
+                    HeaderName::from_static("x-vm2api-local-tool-drain"),
+                    HeaderValue::from_static("1"),
+                );
+            }
+        }
+        Ok(rendered)
+    }
+}

@@ -38,6 +38,30 @@ export function endpointBodyPolicyRequest(
   }
 }
 
+export function endpointDeleteRequest(item: EndpointDraft) {
+  if (!item.storedId) return null
+  return {
+    method: 'DELETE' as const,
+    path: `/api/panel/api-endpoints/${encodeURIComponent(item.storedId)}`,
+    storedId: item.storedId,
+  }
+}
+
+export function removeEndpointRow(
+  rows: EndpointDraft[],
+  id: string,
+  fresh: (protocol: ApiProtocol) => EndpointDraft
+) {
+  const target = rows.find((row) => row.id === id)
+  if (!target) return rows
+  const remaining = rows.filter((row) => row.id !== id)
+  const kind = target.protocol ?? 'anthropic'
+  if (!remaining.some((row) => (row.protocol ?? 'anthropic') === kind)) {
+    remaining.push(fresh(kind))
+  }
+  return remaining
+}
+
 export function patchCachedApiEndpoint(
   payload: ApiEndpointsPayload | undefined,
   saved: ApiEndpoint | undefined

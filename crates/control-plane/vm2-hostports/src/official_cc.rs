@@ -326,7 +326,8 @@ fn vm_timezone(vm: &Value) -> String {
 }
 
 fn vm_locale(vm: &Value) -> String {
-    vm.get("locale")
+    let locale = vm
+        .get("locale")
         .filter(|v| truthy(Some(v)))
         .or_else(|| {
             vm.pointer("/fingerprint/locale")
@@ -334,7 +335,12 @@ fn vm_locale(vm: &Value) -> String {
         })
         .map(|v| str_or_empty(Some(v)))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "en_US.UTF-8".to_owned())
+        .unwrap_or_else(|| "en_US.UTF-8".to_owned());
+    // `LANG` / `LC_ALL` of a process inside the slot: a locale its guest image can load.
+    vm2_slot::kind::guest_safe_locale(
+        vm.get("kernel").and_then(Value::as_str).unwrap_or(""),
+        &locale,
+    )
 }
 
 /// `buildOfficialCcDockerArgs(...)` (`official-cc-bootstrap.mjs:961`).

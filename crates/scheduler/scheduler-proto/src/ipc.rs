@@ -135,6 +135,13 @@ pub struct NodeTelemetryUpdate {
         with = "crate::serde_patch::double_option"
     )]
     pub quota_reset_7d_at_ms: Option<Option<u64>>,
+    /// True when the quota fields of this update come from the official `/usage` probe
+    /// (an admission fact), not from a passive response-header observation. The node
+    /// state keeps such readings out of the passive `quota_samples` cache: a probe
+    /// sample merged back into `unified.headers` would look newer than the probe itself
+    /// and suppress every later probe for that window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_official_probe: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to
@@ -864,6 +871,12 @@ pub struct LiveNodeSnapshot {
     pub active_primary_sessions: u32,
     pub max_primary_sessions: u32,
     pub sessions: Vec<LiveSessionEntry>,
+    /// Requests currently waiting on THIS node's sticky session gate (a session pinned to
+    /// this node is in-flight and later turns of the same session queue behind it).
+    /// This is the node's own queue, unlike the pool-level `queue_depth` which the panel
+    /// used to project onto every member.
+    #[serde(default)]
+    pub session_queue_depth: u32,
     pub weight_tier: u16,
     pub sub_weight: u16,
     pub quota_util_5h_pct: f32,

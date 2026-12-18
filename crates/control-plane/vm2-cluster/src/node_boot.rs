@@ -123,6 +123,15 @@ pub trait NodeBootEnv: Send + Sync {
     /// `cragSlotPayload(projectRoot, { required })` → files (rel under `opt/kin/` stripped) +
     /// digest; `Ok(None)` = no package and not required.
     fn crag_payload(&self, required: bool) -> ClusterResult<Option<(Vec<BinFile>, String)>>;
+    /// Slot-aware variant of [`Self::crag_payload`] so per-slot custom-OS (`crag-debian13`) slots
+    /// allow unbundled shared-store CRAG packages even without global `KIN_OS_RUNTIME_MODE`.
+    fn crag_payload_for(
+        &self,
+        _vm: &JsValue,
+        required: bool,
+    ) -> ClusterResult<Option<(Vec<BinFile>, String)>> {
+        self.crag_payload(required)
+    }
     /// The binaries for slot-bin (missing = skipped): vm2d pushes `kin-egress` only (Node also
     /// `kin-worker`; vm2-hostports H-22).
     fn slot_binaries(&self) -> Vec<(String, Option<Vec<u8>>)>;
@@ -154,6 +163,17 @@ pub trait NodeBootEnv: Send + Sync {
             .join("kvm")
             .join("fingerprint");
         files::local_computer_files(&fp)
+    }
+    /// Local KVM `fingerprint/` assets (`hardware.json`, `qemu-smbios.args`, `system/etc/*`,
+    /// `10-slot-preset.json`) to upload before booting a remote KVM slot.
+    fn kvm_fingerprint_files(&self, vm: &JsValue) -> Vec<(String, Vec<u8>)> {
+        let fp = self
+            .project_root()
+            .join("vms")
+            .join(js_s(vm, "id"))
+            .join("kvm")
+            .join("fingerprint");
+        files::local_kvm_fingerprint_files(&fp)
     }
     /// Persist `vm.machine` (MAC / disk serial backfilled from an existing KVM container).
     fn persist_machine(&self, vm_id: &str, machine: &JsValue) {
@@ -729,7 +749,7 @@ pub async fn push_slot_binaries(
     )
     .await?;
     let required = is_kvm_runtime(vm) && !is_codex_vm(vm);
-    let payload = env.crag_payload(required)?;
+    let payload = env.crag_payload_for(vm, required)?;
     push_crag_slot(
         bs.s(),
         bs.rng,
@@ -788,7 +808,7 @@ pub async fn push_slot_files(
                     ));
                 }
                 if crag {
-                    let payload = env.crag_payload(true)?;
+                    let payload = env.crag_payload_for(vm, true)?;
                     push_crag_slot(
                         bs.s(),
                         bs.rng,
@@ -1228,6 +1248,18 @@ async fn start_inner(
         )
         .await
         .map_err(fail)?;
+        let kvm_fp = env.kvm_fingerprint_files(vm);
+        if !kvm_fp.is_empty() {
+            files::push_cluster_kvm_fingerprint(
+                bs.s(),
+                bs.rng,
+                kvm_fp,
+                &remote_dir,
+                owner_for(bs.host(), vm, env_ref),
+            )
+            .await
+            .map_err(fail)?;
+        }
     }
     reconcile_slot_credentials(bs, st, env, vm)
         .await

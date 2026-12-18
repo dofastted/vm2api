@@ -40,7 +40,8 @@
         "x-should-retry",
         "anthropic-organization-id",
         "anthropic-should-fallback",
-        "cf-ray"
+        "cf-ray",
+        "x-cc-tender-quilt"
       ],
       "response_allow_prefixes": [
         "anthropic-ratelimit-"

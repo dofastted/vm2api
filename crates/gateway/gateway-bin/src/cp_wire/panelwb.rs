@@ -13,9 +13,10 @@ use gateway_proto::spec::SpecRegistry;
 use gateway_store::GatewayStore;
 use gateway_store::observability::GatewayObservabilityStore;
 use gateway_upstream::pricing::{
-    ImageUsageInput, PriceCatalog, PriceCatalogEntry, PriceCatalogSnapshot, PricingChannelContext,
-    PricingPlatform, SETTINGS_KEY_MODELS_DEV, SETTINGS_KEY_OVERRIDES, UnifiedPricingInput,
-    advisor_usage_from_iterations_json, parse_models_dev_json, validate_price_json,
+    ImageUsageInput, ModelPriceSpec, PriceCatalog, PriceCatalogEntry, PriceCatalogSnapshot,
+    PricingChannelContext, PricingPlatform, SETTINGS_KEY_MODELS_DEV, SETTINGS_KEY_OVERRIDES,
+    UNPRICED_MODEL, UnifiedPricingInput, advisor_usage_from_iterations_json, parse_models_dev_json,
+    validate_price_json,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -407,18 +408,15 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
         if clean_key.is_empty() {
             return Err("override key is required".into());
         }
-        let platform_hint = clean_key
-            .split_once(':')
-            .and_then(|(p, _)| PricingPlatform::from_key(p))
-            .or_else(|| gateway_upstream::pricing::platform_of_model(clean_key));
+        let platform_hint = override_platform_hint(clean_key);
 
         let snap = self.prices.snapshot();
         let mut next_overrides = snap.overrides_raw.clone();
         if price.is_null() {
             next_overrides.remove(clean_key);
         } else {
-            let _validated = validate_price_json(price, platform_hint)?;
-            let mut row = price.as_object().cloned().unwrap_or_default();
+            let validated = validate_price_json(price, platform_hint)?;
+            let mut row = validated_override_object(&validated);
             row.insert("updated_at".into(), json!(now_iso()));
             next_overrides.insert(clean_key.to_owned(), Value::Object(row));
         }
@@ -454,6 +452,82 @@ impl vm2_panel::p10::PriceCatalog for PanelPrices {
         let mut sync = vm2_jobports::catalog::CatalogSync::new(apply);
         sync.url = self.models_dev_url.clone();
         sync.models_dev().await
+    }
+}
+
+fn override_platform_hint(clean_key: &str) -> Option<PricingPlatform> {
+    clean_key
+        .split_once('/')
+        .and_then(|(p, id)| {
+            PricingPlatform::from_key(p)
+                .or_else(|| gateway_upstream::pricing::platform_of_model(id))
+        })
+        .or_else(|| gateway_upstream::pricing::platform_of_model(clean_key))
+}
+
+fn validated_override_object(spec: &ModelPriceSpec) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("input".into(), json!(spec.input));
+    out.insert("output".into(), json!(spec.output));
+    out.insert("cache_read".into(), json!(spec.cache_read));
+    out.insert("cache_5m".into(), json!(spec.cache_5m));
+    out.insert("cache_1h".into(), json!(spec.cache_1h));
+    if !spec.tiers.is_empty() {
+        let tiers: Vec<Value> = spec
+            .tiers
+            .iter()
+            .map(|t| {
+                if t.unpriced {
+                    json!({ "above": t.above, "unpriced": true })
+                } else {
+                    json!({
+                        "above": t.above,
+                        "input": t.input,
+                        "output": t.output,
+                        "cache_read": t.cache_read,
+                        "cache_5m": t.cache_5m,
+                        "cache_1h": t.cache_1h,
+                    })
+                }
+            })
+            .collect();
+        out.insert("tiers".into(), Value::Array(tiers));
+    }
+    if !spec.modes.is_empty() {
+        let mut modes = Map::new();
+        for (k, v) in &spec.modes {
+            modes.insert(k.clone(), Value::Object(validated_override_object(v)));
+        }
+        out.insert("modes".into(), Value::Object(modes));
+    }
+    if let Some(ws) = spec.per_call.and_then(|pc| pc.web_search) {
+        out.insert("per_call".into(), json!({ "web_search": ws }));
+    }
+    if let Some(img) = spec.image {
+        out.insert(
+            "image".into(),
+            json!({
+                "input": img.input,
+                "output": img.output,
+                "cache_read": img.cache_read,
+            }),
+        );
+    }
+    out
+}
+
+fn parse_json_column(val: &Value) -> Option<Value> {
+    match val {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                serde_json::from_str::<Value>(trimmed).ok()
+            }
+        }
+        other => Some(other.clone()),
     }
 }
 
@@ -501,48 +575,72 @@ impl PriceEngine for GatewayPriceEngine {
                     .map(str::to_owned),
             };
         }
-        let img_in = row
-            .get("image_input_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let img_out = row
-            .get("image_output_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let img_cr = row
-            .get("image_cache_read_tokens")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        if img_in > 0 || img_out > 0 || img_cr > 0 {
+        let only =
+            row.get("protocol").and_then(Value::as_str).map(str::trim) == Some("openai.images");
+        let raw_image_usage = row.get("image_usage").filter(|v| match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        });
+        if raw_image_usage.is_some() || only {
             let img_model = row
                 .get("image_model")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let only = input.input_tokens == 0
-                && input.output_tokens == 0
-                && input.cache_read_tokens == 0
-                && input.cache_creation_tokens == 0;
-            let mut img = ImageUsageInput::from_usage_json(row, img_model, only);
-            if img.image_input_tokens.unwrap_or(0) == 0 && img_in > 0 {
-                img.image_input_tokens = Some(img_in);
-            }
-            if img.output_image_tokens.unwrap_or(0) == 0 && img_out > 0 {
-                img.output_image_tokens = Some(img_out);
-            }
-            if img.cached_input_tokens.unwrap_or(0) == 0 && img_cr > 0 {
-                img.cached_input_tokens = Some(img_cr);
-            }
-            input.image = Some(img);
+            let parsed_img = raw_image_usage
+                .and_then(parse_json_column)
+                .unwrap_or(Value::Null);
+            input.image = Some(ImageUsageInput::from_usage_json(
+                &parsed_img,
+                img_model,
+                only,
+            ));
         }
-        if let Some(adv) = row.get("advisor_usage").or_else(|| row.get("iterations")) {
-            let parsed = advisor_usage_from_iterations_json(adv);
-            if !parsed.is_empty() {
-                input.advisor_usage = parsed;
+        if let Some(raw_adv) = row.get("advisor_usage").filter(|v| !v.is_null()) {
+            if let Some(val) = parse_json_column(raw_adv) {
+                let wrapped = match val {
+                    Value::Array(_) => json!({ "advisor_usage": val }),
+                    Value::Object(_) => val,
+                    _ => Value::Null,
+                };
+                let parsed = advisor_usage_from_iterations_json(&wrapped);
+                if !parsed.is_empty() {
+                    input.advisor_usage = parsed;
+                }
+            }
+        } else if let Some(raw_iters) = row.get("iterations").filter(|v| !v.is_null()) {
+            if let Some(val) = parse_json_column(raw_iters) {
+                let wrapped = match val {
+                    Value::Array(_) => json!({ "iterations": val }),
+                    Value::Object(_) => val,
+                    _ => Value::Null,
+                };
+                let parsed = advisor_usage_from_iterations_json(&wrapped);
+                if !parsed.is_empty() {
+                    input.advisor_usage = parsed;
+                }
             }
         }
-        let cols = self.0.cost_columns_from_usage(model, &input, at_ms);
+        let mut cols = self.0.cost_columns_from_usage(model, &input, at_ms);
+        if cols.pricing_model == UNPRICED_MODEL || cols.total_cost.is_none() {
+            for key in ["upstream_model", "model", "requested_model"] {
+                let Some(candidate) = row
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != model)
+                else {
+                    continue;
+                };
+                let alt = self.0.cost_columns_from_usage(candidate, &input, at_ms);
+                if alt.pricing_model != UNPRICED_MODEL && alt.total_cost.is_some() {
+                    cols = alt;
+                    break;
+                }
+            }
+        }
         CostColumns {
             input_cost: cols.input_cost,
             output_cost: cols.output_cost,
@@ -679,6 +777,9 @@ pub async fn boot(store: &vm2_store::Store, state: &vm2_panel::PanelState) {
         vm2_jscompat::time::now_millis() as i64,
     )
     .await;
+    // Host-side recovery for #4436: an install still on the public factory password can no longer
+    // sign in, so a new VM2API_ADMIN_PASSWORD in the 0600 .env plus a restart rotates it here.
+    vm2_panel::auth::rotate_public_default_admin_password(state).await;
 }
 
 /// Per-slot active lifecycle summaries for `/api/panel/vms`.
@@ -857,4 +958,151 @@ pub async fn usage_history(store: &vm2_store::Store) -> Option<Value> {
         .ok()
         .flatten()
         .filter(Value::is_object)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: f64, b: f64) {
+        assert!((a - b).abs() < 1e-9, "expected {a} == {b}");
+    }
+
+    #[test]
+    fn override_platform_hint_splits_on_slash_for_wildcard_cache_write_defaults() {
+        assert_eq!(
+            override_platform_hint("anthropic/*"),
+            Some(PricingPlatform::Anthropic)
+        );
+        assert_eq!(
+            override_platform_hint("google/*"),
+            Some(PricingPlatform::Google)
+        );
+        assert_eq!(
+            override_platform_hint("openai/*"),
+            Some(PricingPlatform::OpenAi)
+        );
+        assert_eq!(
+            override_platform_hint("*/claude-sonnet-5"),
+            Some(PricingPlatform::Anthropic)
+        );
+        assert_eq!(
+            override_platform_hint("*/gemini-4-neon"),
+            Some(PricingPlatform::Google)
+        );
+
+        let ant = validate_price_json(
+            &json!({ "input": 4.0, "output": 20.0, "cache_read": 0.4 }),
+            override_platform_hint("anthropic/*"),
+        )
+        .unwrap();
+        let ant_obj = validated_override_object(&ant);
+        close(ant_obj["cache_5m"].as_f64().unwrap(), 5.0);
+        close(ant_obj["cache_1h"].as_f64().unwrap(), 8.0);
+
+        let goo = validate_price_json(
+            &json!({ "input": 3.0, "output": 15.0, "cache_read": 0.15 }),
+            override_platform_hint("google/*"),
+        )
+        .unwrap();
+        let goo_obj = validated_override_object(&goo);
+        close(goo_obj["cache_5m"].as_f64().unwrap(), 3.0);
+        close(goo_obj["cache_1h"].as_f64().unwrap(), 3.0);
+    }
+
+    #[test]
+    fn gateway_price_engine_parses_pg_json_strings_for_advisor_image_and_model_fallback() {
+        let cat = Arc::new(PriceCatalog::new());
+        let engine = GatewayPriceEngine(cat);
+
+        // 1. PG TEXT JSON string `advisor_usage` is parsed and priced (not zeroed)
+        let adv_json = serde_json::to_string(&json!([
+            {
+                "model": "claude-opus-5-5",
+                "iterations": 2,
+                "input_tokens": 1000,
+                "output_tokens": 100
+            }
+        ]))
+        .unwrap();
+        let adv_row = json!({
+            "upstream_model": "claude-sonnet-5",
+            "model": "claude-sonnet-5",
+            "input_tokens": 1000,
+            "output_tokens": 200,
+            "advisor_usage": adv_json,
+        });
+        let adv_cols = engine.cost_columns(&adv_row, "claude-sonnet-5", 0);
+        assert_eq!(adv_cols.pricing_model, "claude-sonnet-5");
+        let expected_adv = (1000.0 * 4.0 + 100.0 * 20.0) / 1e6;
+        close(adv_cols.advisor_cost.expect("advisor_cost"), expected_adv);
+        let expected_base = (1000.0 * 2.0 + 200.0 * 10.0) / 1e6;
+        close(
+            adv_cols.total_cost.expect("total_cost"),
+            expected_base + expected_adv,
+        );
+
+        // 2. PG TEXT JSON string `image_usage` on mixed Responses row
+        let img_json = serde_json::to_string(&json!({
+            "input_tokens": 300,
+            "output_tokens": 1000,
+            "total_tokens": 1300,
+            "input_tokens_details": {
+                "text_tokens": 100,
+                "image_tokens": 200,
+                "cached_tokens": 0
+            },
+            "output_tokens_details": {
+                "image_tokens": 1000,
+                "text_tokens": 0
+            }
+        }))
+        .unwrap();
+        let mixed_row = json!({
+            "protocol": "openai.responses",
+            "upstream_model": "gpt-6-luna",
+            "input_tokens": 1000,
+            "output_tokens": 100,
+            "image_model": "gpt-image-2.5-flare",
+            "image_usage": img_json,
+            "image_input_tokens": 300,
+            "image_output_tokens": 1000,
+        });
+        let mixed_cols = engine.cost_columns(&mixed_row, "gpt-6-luna", 0);
+        assert_eq!(mixed_cols.pricing_model, "gpt-6-luna");
+        close(mixed_cols.image_cost.expect("image_cost"), 0.0321);
+        close(
+            mixed_cols.total_cost.expect("total_cost"),
+            (1000.0 * 0.1 + 100.0 * 0.5) / 1e6 + 0.0321,
+        );
+
+        // 3. Dedicated `openai.images` row bills image alone
+        let img_only_row = json!({
+            "protocol": "openai.images",
+            "upstream_model": "gpt-image-2.5-sunburst",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "image_model": "gpt-image-2.5-sunburst",
+            "image_usage": img_json,
+            "image_input_tokens": 300,
+            "image_output_tokens": 1000,
+        });
+        let only_cols = engine.cost_columns(&img_only_row, "gpt-image-2.5-sunburst", 0);
+        assert_eq!(only_cols.pricing_model, "gpt-image-2.5-sunburst");
+        close(only_cols.input_cost.unwrap(), 0.0);
+        close(only_cols.image_cost.expect("image_cost"), 0.0321);
+        close(only_cols.total_cost.expect("total_cost"), 0.0321);
+
+        // 4. Model fallback: unpriced `upstream_model` falls back to `model` -> `requested_model`
+        let fb_row = json!({
+            "upstream_model": "custom-unpriced-vendor-id",
+            "model": "another-unpriced-alias",
+            "requested_model": "claude-sonnet-5",
+            "input_tokens": 1000,
+            "output_tokens": 200,
+        });
+        let fb_cols = engine.cost_columns(&fb_row, "custom-unpriced-vendor-id", 0);
+        assert_eq!(fb_cols.pricing_model, "claude-sonnet-5");
+        close(fb_cols.total_cost.expect("total_cost"), expected_base);
+    }
 }

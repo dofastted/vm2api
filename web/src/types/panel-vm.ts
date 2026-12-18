@@ -1,3 +1,7 @@
+import type {
+  CreateOptionDatabase,
+  CreateOptionSpec,
+} from '@/types/panel-computer-specs'
 import type { SupplierTag } from '@/features/afo/types'
 import type { GeminiEnvironment } from '@/features/import/gemini-environments'
 import type {
@@ -403,6 +407,11 @@ export type VmCreateOptions = {
   kvm: KvmProbe
   /** CRAG support for this machine only; cluster nodes use their placement preflight. */
   crag_supported: boolean
+  /** 当前用户可选的自定义规格（本人 + 管理员共享）。旧后端缺省。 */
+  custom_specs?: CreateOptionSpec[]
+  /** 当前用户可选的自有真机库（本人 + 管理员共享）。旧后端缺省。 */
+  /** 系统唯一的共享真机数据库（条目统计）；未启用时为 null。 */
+  computer_database?: CreateOptionDatabase | null
 }
 
 export type VmSmbios = {
@@ -931,7 +940,7 @@ export type Vm = {
   availability_state?: PoolAvailabilityState
   /** 是否处于受限态（unavailable 时恒为 false）。 */
   restricted?: boolean
-  /** 受限原因列表（seats_full / concurrency_full / sessions_full / rpm_full / kernel_busy / rate_limited_429 / quota_gate_reached / new_sessions_blocked / active_hours_rest）。 */
+  /** 受限原因列表（seats_full / concurrency_full / sessions_full / rpm_full / kernel_busy / rate_limited_429 / upstream_overloaded / quota_gate_reached / new_sessions_blocked / active_hours_rest）。 */
   restrict_reasons?: string[]
   /** 不可用原因列表（disabled / permanent_ban / ban_suspected / auth_dead / offline / proxy_not_ready / license_invalid / hard_fault_cooldown）。 */
   unavailable_reasons?: string[]

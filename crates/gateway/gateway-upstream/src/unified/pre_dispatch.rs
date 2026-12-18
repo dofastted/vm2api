@@ -1,0 +1,1815 @@
+//! Pre-dispatch ingress routing, cutover/policy gates, session identity, count-tokens short-circuit,
+//! pre-dispatch selection gate evaluation, pre-loop policy preparation, and Codex `file_id` ownership pinning.
+//!
+//! Extracted verbatim from `execute_unified_inner` Step 1a–1e and pre-loop policy setup. All helpers
+//! here execute prior to acquiring any scheduler lease or permit.
+
+use super::{
+    AnthropicSanitizerConfig, Arc, Bytes, CanonicalStreamError, CcIdentity, ClaudeAdmissionCheck,
+    ClaudeAdmissionOutcome, ClientCancelDropState, ClientClass, ClientOrigin, CompactString,
+    Duration, FailoverConfig, FailoverRunner, GatewayError, GeminiToolContinuationEntry,
+    GeminiTransportOverride, GeminiWafConfig, GoogleAiPlanConfig, HealthProbeConfig,
+    InboundEndpointKind, InboundGateOutcome, Instant, ModelFamily, NativeRedactor, NodeKey,
+    NodeType, OfficialCcOriginTier, OfficialCcTier, ParsedInbound, PoolBindingMode, PoolId,
+    PreDispatchBodyContext, PreDispatchDecision, PreDispatchInput, ProviderScope,
+    RenderedClientResponse, ResolvedRequestLog, StatusCode, UnifiedExecutionOutcome,
+    UnifiedRequestContext, UsageLogRow, Value, WireProtocol, blocked_client_for,
+    build_health_probe_target, build_redactor_from_routing, classify_model_family_and_virtual_pool,
+    classify_model_family_for_request, claude_code_only_from_routing,
+    decide_health_probe_intercept, derive_gemini_prefix_seed_from_json,
+    derive_gemini_stateless_session_id, derive_scoped_gemini_conversation_id,
+    detect_warmup_intercept, effective_pre_commit_deadline_ms, estimate_anthropic_large_cold,
+    estimate_calibrated_flat_input_tokens, evaluate_inbound_gates_from_parts,
+    extract_device_id_from_body, extract_inbound_parent_session_id,
+    extract_trailing_tool_result_call_ids, flatten_headers_lowercase, format_warmup_sse,
+    has_compact_header, is_count_tokens_enabled, is_gemini_scope_model, is_google_ai_plan_model,
+    is_panel_diagnostics_request, is_valid_previous_response_id, json,
+    keep_pin_on_model_gate_enabled, keepalive_pre_commit_deadline_ms, quota_group_for_model,
+    quota_reads, render_anthropic_count_tokens, render_gemini_count_tokens,
+    render_openai_chat_count_tokens, render_responses_input_tokens, render_wire_error_response,
+    request_prep::AnthropicPromptRisk, resolve_codex_inbound_model_mapping,
+    resolve_gemini_model_group, resolve_gemini_transport_override, resolve_google_ai_plan_model,
+    resolve_pinned_node_key, resolve_request_log, resolve_unified_scheduler_identity,
+    session_affinity_first_enabled, warmup_mock_message, with_no_retry_header, write_error_as,
+};
+
+pub(super) struct PreDispatchIngressState {
+    pub(super) parsed_inbound: Arc<ParsedInbound>,
+    pub(super) facts: gateway_ir::RoutingFacts,
+    pub(super) routing_snap: Arc<gateway_store::RoutingSnapshot>,
+    pub(super) log_cfg: ResolvedRequestLog,
+    pub(super) panel_diagnostics: bool,
+    pub(super) codex_mapped_model: Option<String>,
+    pub(super) model_family: ModelFamily,
+    pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
+    pub(super) gap_client: Option<Arc<crate::google_ai_plan::GoogleAiPlanClient>>,
+    pub(super) gap_config: GoogleAiPlanConfig,
+    pub(super) origin_pool_id: PoolId,
+    pub(super) effective_device_id: Option<CompactString>,
+    pub(super) machine_id: Option<CompactString>,
+    pub(super) inbound_body_json_arc: Option<Arc<Value>>,
+    pub(super) caller_identity: Option<Arc<CcIdentity>>,
+    pub(super) effective_pre_session_id: Option<CompactString>,
+    pub(super) effective_legacy_session_id: Option<CompactString>,
+    pub(super) effective_client_session_id: Option<String>,
+    pub(super) effective_session_id_source: Option<CompactString>,
+    pub(super) effective_parent_session_id: Option<CompactString>,
+    pub(super) is_ephemeral_probe: bool,
+    pub(super) has_stable_scheduler_session: bool,
+    pub(super) continuation_call_ids: Vec<String>,
+    pub(super) trailing_tool_result_count: usize,
+    pub(super) has_trailing_tool_results: bool,
+    pub(super) direct_continuation_binding: Option<GeminiToolContinuationEntry>,
+    pub(super) gemini_prefix_seed: String,
+    pub(super) gemini_owner_scope_str: Option<String>,
+    pub(super) gemini_ban_model: String,
+    pub(super) gemini_ban_session_id: Option<CompactString>,
+}
+
+pub(super) enum PreDispatchIngressOutcome {
+    ShortCircuit(UnifiedExecutionOutcome),
+    Continue(Box<PreDispatchIngressState>),
+}
+
+impl FailoverRunner {
+    pub(super) fn run_pre_dispatch_ingress(
+        &self,
+        ctx: &UnifiedRequestContext,
+        inbound_proto: WireProtocol,
+        started_at: Instant,
+        cancel_state: &mut ClientCancelDropState,
+    ) -> Result<PreDispatchIngressOutcome, GatewayError> {
+        // Step 1a: Lightweight zero-full-history `RoutingFacts` extraction. The `ParsedInbound`
+        // envelope also owns the per-request JSON DOM / normalized-IR caches so every later
+        // consumer (gates, logging, refusal memory, billing) shares a single parse.
+        let parsed_inbound = match ParsedInbound::from_raw(
+            ctx.endpoint_kind.clone(),
+            ctx.raw_body.clone(),
+            &ctx.headers,
+        ) {
+            Ok(p) => Arc::new(p),
+            Err(e) => {
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(render_wire_error_response(
+                        inbound_proto,
+                        &e,
+                    )),
+                ));
+            }
+        };
+        let get_raw_body_json = || -> Option<Arc<Value>> { parsed_inbound.raw_json_arc() };
+        let mut facts = parsed_inbound.facts.clone();
+
+        if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesWs {
+            facts.stream = true;
+        }
+
+        let routing_snap = self.fleet_store().routing();
+        let hp_cfg = HealthProbeConfig::from_routing_json(&routing_snap.raw);
+        let log_cfg = resolve_request_log(&routing_snap, &ctx.headers);
+        cancel_state.log_cfg = log_cfg;
+        cancel_state.requested_model = facts.requested_model.clone();
+        cancel_state.stream = facts.stream;
+        cancel_state.session_key = facts.session_key.clone();
+        cancel_state.parsed_inbound = Some(Arc::clone(&parsed_inbound));
+        let panel_diagnostics = is_panel_diagnostics_request(&ctx.api_key, &ctx.headers);
+
+        // Step 1b: Resolve target model family & origin pool (Fail-Closed on unknown model without bound pool).
+        let requested_pool_hdr = ctx
+            .headers
+            .get("x-vm2api-pool")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let explicit_pool = ctx.api_key.resolve_requested_pool_id(requested_pool_hdr);
+        let has_virtual_api_pool = self.engine().has_pool("__virtual_api__");
+        let key_cat = ctx.api_key.effective_category();
+
+        let can_probe_unrecognized_model = || -> bool {
+            if panel_diagnostics
+                || !hp_cfg.cache_default.enabled
+                || !hp_cfg.intercept_unofficial
+                || !ctx.api_key.allows_model(&facts.requested_model)
+            {
+                return false;
+            }
+            let Some((hp_proto, model_hint, _, _, _)) =
+                build_health_probe_target(&ctx.endpoint_kind, &ctx.path, facts.stream)
+            else {
+                return false;
+            };
+            let Some(raw_json) = get_raw_body_json() else {
+                return false;
+            };
+            let official_traffic =
+                matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
+                    .then_some(true);
+            decide_health_probe_intercept(
+                &ctx.headers,
+                &raw_json,
+                &routing_snap.raw,
+                hp_proto,
+                model_hint.as_deref(),
+                official_traffic,
+            )
+            .is_some()
+        };
+
+        let codex_mapped_model = if key_cat == "api" && has_virtual_api_pool {
+            None
+        } else {
+            match resolve_codex_inbound_model_mapping(&facts.requested_model, &routing_snap.raw) {
+                Ok(mapped) => mapped,
+                Err(err) => {
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                        UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                    ));
+                }
+            }
+        };
+        let effective_routing_model = codex_mapped_model
+            .as_deref()
+            .unwrap_or(facts.requested_model.as_str());
+
+        let (model_family, default_virtual_pool) = match classify_model_family_for_request(
+            &ctx.endpoint_kind,
+            effective_routing_model,
+            &ctx.api_key,
+            explicit_pool.as_deref(),
+            &routing_snap.raw,
+        ) {
+            Some(pair) => pair,
+            None => {
+                if explicit_pool.is_some() {
+                    (ModelFamily::Other, "__virtual_claude__")
+                } else if key_cat == "api" && has_virtual_api_pool {
+                    (ModelFamily::Other, "__virtual_api__")
+                } else if can_probe_unrecognized_model() {
+                    (ModelFamily::Other, "__virtual_claude__")
+                } else {
+                    let err = CanonicalStreamError {
+                        code: CompactString::const_new("model_not_supported"),
+                        message: format!(
+                            "Unsupported or unrecognized model `{}`",
+                            facts.requested_model
+                        ),
+                        status: 400,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    };
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                        UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                    ));
+                }
+            }
+        };
+
+        let prefer_virtual_api_pool = has_virtual_api_pool
+            && (key_cat == "api"
+                || (key_cat == "all"
+                    && ctx.api_key.is_resource_tier()
+                    && ctx
+                        .api_key
+                        .constrained_endpoint_pins()
+                        .as_ref()
+                        .is_some_and(|eps| !eps.is_empty())
+                    && if model_family == ModelFamily::Gemini {
+                        ctx.api_key
+                            .constrained_gemini_env_pins()
+                            .as_ref()
+                            .is_some_and(Vec::is_empty)
+                    } else {
+                        ctx.api_key
+                            .constrained_vm_pins()
+                            .as_ref()
+                            .is_some_and(Vec::is_empty)
+                    }));
+        let gemini_transport_override = resolve_gemini_transport_override(&ctx.path, &ctx.headers);
+        let gap_client = self.google_ai_plan_client().cloned();
+        let gap_config = gap_client
+            .as_ref()
+            .map(|c| c.current_config())
+            .unwrap_or_else(|| GoogleAiPlanConfig::from_routing_json(&routing_snap.raw));
+
+        // Standalone Google AI Plan access point (`/v1/google-ai-plan/*` or
+        // `x-vm2api-gemini-transport: google_ai_plan`) validates authz, model & client upfront and
+        // NEVER falls back to Node `.mjs` or CRAGGemini.
+        if gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly) {
+            if !panel_diagnostics && !ctx.api_key.is_master_session() {
+                if key_cat == "api" {
+                    let err = CanonicalStreamError {
+                        code: CompactString::const_new("gemini_key_required"),
+                        message:
+                            "API-only key is not authorized for Google AI Plan OAuth access point"
+                                .to_owned(),
+                        status: 403,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    };
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                        UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                    ));
+                }
+                let default_virtual = CompactString::const_new("__virtual_gemini__");
+                let (pool_binding_mode, default_pool_id, allowed_pool_ids) =
+                    ctx.api_key.resolve_scheduler_pool_scope(&default_virtual);
+                let is_pool_bound = matches!(pool_binding_mode, PoolBindingMode::StrictPool)
+                    || !allowed_pool_ids.is_empty()
+                    || ctx.api_key.has_pool_binding();
+                if let Some(req_pid) = requested_pool_hdr {
+                    if is_pool_bound
+                        && !allowed_pool_ids.iter().any(|p| p.as_str() == req_pid)
+                        && default_pool_id.as_deref() != Some(req_pid)
+                    {
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new("pool_forbidden"),
+                            message: format!("API key cannot access pool '{req_pid}'"),
+                            status: 403,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                            UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                        ));
+                    }
+                }
+                if is_pool_bound || explicit_pool.is_some() {
+                    let snap = self.engine().config_snapshot();
+                    let resolved_pid = explicit_pool.clone().or(default_pool_id);
+                    let pool_err: Option<(&'static str, String)> = match resolved_pid.as_deref() {
+                        None => Some((
+                            "pool_unavailable",
+                            "API key has strict pool binding with no allowed Gemini pool"
+                                .to_owned(),
+                        )),
+                        Some(pid) => match snap.get_pool(pid) {
+                            None => Some((
+                                "pool_unavailable",
+                                format!("Pool '{pid}' is not configured"),
+                            )),
+                            Some(pool) if !pool.enabled => {
+                                Some(("pool_disabled", format!("Pool '{pid}' is disabled")))
+                            }
+                            Some(pool)
+                                if !matches!(
+                                    pool.provider_scope,
+                                    ProviderScope::Google | ProviderScope::Mixed
+                                ) && !pool
+                                    .members
+                                    .iter()
+                                    .any(|m| m.enabled && m.node_type == NodeType::GeminiEnv) =>
+                            {
+                                Some((
+                                    "gemini_key_required",
+                                    format!(
+                                        "Pool '{pid}' does not provide Gemini / Google AI Plan access"
+                                    ),
+                                ))
+                            }
+                            Some(_) => None,
+                        },
+                    };
+                    if let Some((code, message)) = pool_err {
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new(code),
+                            message,
+                            status: 403,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                            UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                        ));
+                    }
+                }
+            }
+            if !is_google_ai_plan_model(&facts.requested_model) {
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new("model_not_available_on_google_ai_plan"),
+                    message: format!(
+                        "{} is not available on the Google AI Ultra plan. Choose another model.",
+                        facts.requested_model
+                    ),
+                    status: 400,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                ));
+            }
+            if gap_client.is_none() {
+                let err = CanonicalStreamError {
+                    code: CompactString::const_new("google_ai_plan_unavailable"),
+                    message: "Google AI Plan client is not initialized on this gateway".to_owned(),
+                    status: 503,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                ));
+            }
+        }
+
+        let origin_pool_id: PoolId = explicit_pool.clone().unwrap_or_else(|| {
+            if gemini_transport_override == Some(GeminiTransportOverride::GoogleAiPlanOnly) {
+                CompactString::const_new("__virtual_gemini__")
+            } else if prefer_virtual_api_pool {
+                CompactString::const_new("__virtual_api__")
+            } else {
+                CompactString::from(default_virtual_pool)
+            }
+        });
+
+        // Step 1c: Platform cutover gate — smoothly fall back to hosted Node `:8788` if target
+        // platform is not enabled in `KIN_RUST_DATAPLANE_PLATFORMS` (evaluated BEFORE inbound
+        // policy gates so disabled platforms transparently delegate to Node).
+        // Standalone Google AI Plan access point is strictly Rust-native and never falls back to Node.
+        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly)
+            && !ctx
+                .enabled_platforms
+                .allows_family_or_api(model_family, ctx.enabled_platforms.api)
+        {
+            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                UnifiedExecutionOutcome::FallbackToNode,
+            ));
+        }
+
+        // Step 1c0: `/v1/responses/compact` & `/responses/compact` are strictly Gemini-only.
+        // Reject non-Gemini models (`claude-*`, `gpt-*`, etc.) even on `group_type == "gemini"` keys.
+        if ctx.endpoint_kind == InboundEndpointKind::OpenAiResponsesCompact
+            && !matches!(
+                classify_model_family_and_virtual_pool(&ctx.endpoint_kind, &facts.requested_model),
+                Some((ModelFamily::Gemini, _))
+            )
+        {
+            let err = CanonicalStreamError {
+                code: CompactString::const_new("unsupported_endpoint"),
+                message: format!("{} is only supported for Gemini models", ctx.path),
+                status: 404,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+            ));
+        }
+
+        // Step 1c1: Anthropic `/v1/messages/count_tokens` feature gate (`src/server.mjs:2946`).
+        // Open by default; disabled only when `routing.compatibility.count_tokens === false`.
+        if ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens
+            && !is_count_tokens_enabled(&routing_snap.raw)
+        {
+            let err = CanonicalStreamError {
+                code: CompactString::const_new("not_found"),
+                message: format!("not found: {}", ctx.path),
+                status: 404,
+                retryable: false,
+                is_context_length_exceeded: false,
+            };
+            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+            ));
+        }
+
+        // Step 1c1b: Unbound key `group_type` platform isolation (`handle-protocol.mjs:2273` &
+        // `src/lib/gemini/routes.mjs:6881`). Pool-bound keys authorize via pool membership.
+        if !panel_diagnostics
+            && !ctx.api_key.is_master_session()
+            && explicit_pool.is_none()
+            && !ctx.api_key.has_pool_binding()
+        {
+            let key_group = ctx.api_key.effective_group_type();
+            let group_allows_family = match key_group {
+                "all" => true,
+                "anthropic" => matches!(model_family, ModelFamily::Claude | ModelFamily::Other),
+                "openai" => matches!(model_family, ModelFamily::Openai | ModelFamily::Other),
+                "gemini" => matches!(model_family, ModelFamily::Gemini | ModelFamily::Other),
+                _ => true,
+            };
+            if !group_allows_family {
+                let (code, message) = if model_family == ModelFamily::Gemini
+                    && key_cat != "api"
+                    && (gemini_transport_override
+                        == Some(GeminiTransportOverride::GoogleAiPlanOnly)
+                        || matches!(
+                            ctx.endpoint_kind,
+                            InboundEndpointKind::Gemini { .. }
+                                | InboundEndpointKind::OpenAiResponsesCompact
+                        )) {
+                    (
+                        CompactString::const_new("gemini_key_required"),
+                        "This endpoint requires a Gemini or all-access API key.".to_owned(),
+                    )
+                } else {
+                    (
+                        CompactString::const_new("key_group_mismatch"),
+                        format!("此密钥仅可调用 {key_group}"),
+                    )
+                };
+                let err = CanonicalStreamError {
+                    code,
+                    message,
+                    status: 403,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                ));
+            }
+        }
+
+        let mut effective_device_id = ctx.device_id.clone();
+        if effective_device_id.is_none() {
+            if let Some(raw_json) = get_raw_body_json() {
+                if let Some(dev) = extract_device_id_from_body(Some(raw_json.as_ref())) {
+                    effective_device_id = Some(CompactString::from(dev));
+                }
+            }
+        }
+        let mut machine_id = None;
+        if model_family == ModelFamily::Openai {
+            let identity = crate::CodexInboundIdentity::resolve(
+                &ctx.headers,
+                parsed_inbound.raw_json().unwrap_or(&Value::Null),
+                effective_device_id.as_deref(),
+            );
+            effective_device_id = identity.device_id;
+            machine_id = identity.machine_id;
+        }
+
+        // Step 1c1d: When global `health_probe.cache_default` is enabled, short-circuit probes
+        // BEFORE client/protocol routing gates (`codex`, `gemini`, `blocked_client`, `claude_code_only`)
+        // while preserving API key authz (`group_type`, `allowed_models`) and official-CC exclusions.
+        if !panel_diagnostics
+            && hp_cfg.cache_default.enabled
+            && hp_cfg.intercept_unofficial
+            && ctx.api_key.allows_model(&facts.requested_model)
+        {
+            let mut official_for_probe =
+                matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
+                    .then_some(true);
+            let mut device_for_probe = effective_device_id.clone();
+            if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages {
+                if let Some(raw_json) = parsed_inbound.raw_json().filter(|v| v.is_object()) {
+                    if let InboundGateOutcome::Allowed { verdict, .. } =
+                        evaluate_inbound_gates_from_parts(
+                            &ctx.headers,
+                            ctx.raw_body.as_ref(),
+                            raw_json,
+                            &routing_snap.raw,
+                            false,
+                            None,
+                        )
+                    {
+                        if device_for_probe.is_none() {
+                            if let Some(ref uid) = verdict.user_id {
+                                if !uid.device_id.is_empty() {
+                                    device_for_probe =
+                                        Some(CompactString::from(uid.device_id.as_str()));
+                                }
+                            }
+                        }
+                        if verdict.official {
+                            official_for_probe = Some(true);
+                        }
+                    }
+                }
+            }
+            if let Some(outcome) = self.try_short_circuit_health_probe(
+                ctx,
+                &parsed_inbound,
+                &facts,
+                log_cfg,
+                device_for_probe.as_deref(),
+                &routing_snap.raw,
+                official_for_probe,
+                started_at,
+            ) {
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(outcome));
+            }
+        }
+
+        // Step 1c1c: Enforce live `routing.codex.{enabled, protocols, convert, clients}` and
+        // `routing.gemini.{enabled, protocols}` policy gates (`handle-codex.mjs:860-904`,
+        // `codex-restriction.mjs:11-44`, `gemini/routes.mjs:7054`).
+        // Standalone Google AI Plan access point works even when CRAGGemini (`routing.gemini.enabled`) is off.
+        if gemini_transport_override != Some(GeminiTransportOverride::GoogleAiPlanOnly) {
+            if let Err(err) = crate::routing_gates::evaluate_platform_routing_gates(
+                model_family,
+                &ctx.endpoint_kind,
+                origin_pool_id.as_str(),
+                panel_diagnostics,
+                &ctx.headers,
+                &ctx.raw_body,
+                &routing_snap.raw,
+            ) {
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                ));
+            }
+        }
+
+        // Step 1c2: Inbound dual-gates (`vm2-admission`: Sub2 HMAC+nonce relay, per-pool
+        // `claude_client_policy`, `ClaudeDesktopProbe`, `BlockedClient`, `claude_code_only`)
+        // across BOTH `/v1/messages` AND `/v1/messages/count_tokens` (+ cross-protocol checks),
+        // honoring `#3141` `panelDiagnostics` master-pin bypass and Gemini-scoped key delegation!
+        let is_master_admission_key = ctx.api_key.is_master_session()
+            || ctx.api_key.role.eq_ignore_ascii_case("master")
+            || ctx.api_key.id == "__master__";
+        if matches!(
+            ctx.endpoint_kind,
+            InboundEndpointKind::AnthropicMessages | InboundEndpointKind::AnthropicCountTokens
+        ) && !panel_diagnostics
+        {
+            let is_count = ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
+            if let Some(raw_json) = parsed_inbound.raw_json().filter(|v| v.is_object()) {
+                let raw_model = raw_json.get("model").and_then(Value::as_str).unwrap_or("");
+                let vm2_admission =
+                    self.pre_dispatch()
+                        .evaluate_claude_admission(&ClaudeAdmissionCheck {
+                            headers: &ctx.headers,
+                            body: raw_json,
+                            raw_body: ctx.raw_body.as_ref(),
+                            method: ctx.method.as_str(),
+                            path: ctx.path.as_str(),
+                            routing_raw: &routing_snap.raw,
+                            is_master_key: is_master_admission_key,
+                            resolved_pool_id: Some(origin_pool_id.as_str()),
+                            is_anthropic_model: model_family == ModelFamily::Claude,
+                            is_count_tokens: is_count,
+                            panel_diagnostics,
+                            request_id: ctx.request_id.as_str(),
+                        });
+                match vm2_admission {
+                    ClaudeAdmissionOutcome::DesktopProbeAck { body } => {
+                        let rendered = RenderedClientResponse::json(
+                            StatusCode::OK,
+                            Bytes::from(serde_json::to_vec(&body).unwrap_or_default()),
+                        );
+                        self.record_inbound_gate_log(
+                            ctx,
+                            &facts,
+                            log_cfg,
+                            effective_device_id.as_deref(),
+                            started_at,
+                            raw_json,
+                            &rendered,
+                            UsageLogRow {
+                                final_state: Some("verified".to_owned()),
+                                via: Some("desktop-connection-probe".to_owned()),
+                                attempt_count: Some(0),
+                                stop_reason: Some("end_turn".to_owned()),
+                                ..UsageLogRow::default()
+                            },
+                        );
+                        return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                            UnifiedExecutionOutcome::Immediate(rendered),
+                        ));
+                    }
+                    ClaudeAdmissionOutcome::Rejected {
+                        http_status,
+                        code,
+                        message,
+                        body,
+                        final_state,
+                        relay_reject,
+                    } => {
+                        let status =
+                            StatusCode::from_u16(http_status).unwrap_or(StatusCode::FORBIDDEN);
+                        let rendered = RenderedClientResponse::json(
+                            status,
+                            Bytes::from(serde_json::to_vec(&body).unwrap_or_default()),
+                        );
+                        self.record_inbound_gate_log(
+                            ctx,
+                            &facts,
+                            log_cfg,
+                            effective_device_id.as_deref(),
+                            started_at,
+                            raw_json,
+                            &rendered,
+                            UsageLogRow {
+                                final_state: Some(final_state.to_owned()),
+                                error_code: Some(code.to_string()),
+                                error_message: Some(message),
+                                error_details: relay_reject
+                                    .map(|r| json!({ "relay_reject": r }).to_string()),
+                                ..UsageLogRow::default()
+                            },
+                        );
+                        return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                            UnifiedExecutionOutcome::Immediate(rendered),
+                        ));
+                    }
+                    ClaudeAdmissionOutcome::Allowed { client_class, .. } => {
+                        if matches!(
+                            client_class,
+                            Some(ClientClass::ClaudeCode | ClientClass::ClaudeDesktop)
+                        ) {
+                            facts.client_origin = ClientOrigin::OfficialClaudeCode {
+                                tier: OfficialCcOriginTier::OfficialDirect,
+                                version: None,
+                            };
+                        }
+                        // Authoritative admission already passed (including per-pool overrides,
+                        // Sub2 HMAC relay, and OMP). Inspect legacy classifier only for Desktop
+                        // probe ack (when policy is off) and OfficialCC tier / device metadata.
+                        match evaluate_inbound_gates_from_parts(
+                            &ctx.headers,
+                            ctx.raw_body.as_ref(),
+                            raw_json,
+                            &routing_snap.raw,
+                            is_count,
+                            None,
+                        ) {
+                            InboundGateOutcome::ClaudeDesktopProbe
+                                if model_family == ModelFamily::Claude =>
+                            {
+                                let body = Bytes::from(
+                                    serde_json::to_vec(&json!({
+                                        "id": format!("msg_probe_{}", ctx.request_id),
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "model": raw_model,
+                                        "content": [{ "type": "text", "text": "OK" }],
+                                        "stop_reason": "end_turn",
+                                        "stop_sequence": null,
+                                        "usage": { "input_tokens": 0, "output_tokens": 0 }
+                                    }))
+                                    .unwrap_or_default(),
+                                );
+                                let rendered = RenderedClientResponse::json(StatusCode::OK, body);
+                                self.record_inbound_gate_log(
+                                    ctx,
+                                    &facts,
+                                    log_cfg,
+                                    effective_device_id.as_deref(),
+                                    started_at,
+                                    raw_json,
+                                    &rendered,
+                                    UsageLogRow {
+                                        final_state: Some("verified".to_owned()),
+                                        via: Some("desktop-connection-probe".to_owned()),
+                                        attempt_count: Some(0),
+                                        stop_reason: Some("end_turn".to_owned()),
+                                        ..UsageLogRow::default()
+                                    },
+                                );
+                                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                                    UnifiedExecutionOutcome::Immediate(rendered),
+                                ));
+                            }
+                            InboundGateOutcome::Allowed { verdict, .. }
+                            | InboundGateOutcome::ClaudeCodeOnlyRejected { verdict } => {
+                                if effective_device_id.is_none() {
+                                    if let Some(ref uid) = verdict.user_id {
+                                        if !uid.device_id.is_empty() {
+                                            effective_device_id =
+                                                Some(CompactString::from(uid.device_id.as_str()));
+                                        }
+                                    }
+                                }
+                                if verdict.official {
+                                    let ir_tier = match verdict.tier {
+                                        OfficialCcTier::OfficialAuxiliary => {
+                                            OfficialCcOriginTier::OfficialAuxiliary
+                                        }
+                                        OfficialCcTier::OfficialProxied => {
+                                            OfficialCcOriginTier::OfficialProxied
+                                        }
+                                        _ => OfficialCcOriginTier::OfficialDirect,
+                                    };
+                                    facts.client_origin = ClientOrigin::OfficialClaudeCode {
+                                        tier: ir_tier,
+                                        version: None,
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    ClaudeAdmissionOutcome::NotApplicable => {
+                        match evaluate_inbound_gates_from_parts(
+                            &ctx.headers,
+                            ctx.raw_body.as_ref(),
+                            raw_json,
+                            &routing_snap.raw,
+                            is_count,
+                            None,
+                        ) {
+                            InboundGateOutcome::BlockedClient(blocked) => {
+                                let body = Bytes::from(
+                                    serde_json::to_vec(&json!({
+                                        "type": "error",
+                                        "error": {
+                                            "type": "permission_error",
+                                            "code": "blocked_client",
+                                            "message": format!("Client {} is not allowed", blocked.label),
+                                        }
+                                    }))
+                                    .unwrap_or_default(),
+                                );
+                                let rendered =
+                                    RenderedClientResponse::json(StatusCode::FORBIDDEN, body);
+                                self.record_inbound_gate_log(
+                                    ctx,
+                                    &facts,
+                                    log_cfg,
+                                    effective_device_id.as_deref(),
+                                    started_at,
+                                    raw_json,
+                                    &rendered,
+                                    UsageLogRow {
+                                        final_state: Some("client_blocked".to_owned()),
+                                        error_code: Some("client_blocked".to_owned()),
+                                        error_message: Some(format!(
+                                            "当前不支持 {} 客户端调用 Claude 模型。",
+                                            blocked.label
+                                        )),
+                                        ..UsageLogRow::default()
+                                    },
+                                );
+                                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                                    UnifiedExecutionOutcome::Immediate(rendered),
+                                ));
+                            }
+                            InboundGateOutcome::ClaudeDesktopProbe
+                                if model_family == ModelFamily::Claude =>
+                            {
+                                let body = Bytes::from(
+                                    serde_json::to_vec(&json!({
+                                        "id": format!("msg_probe_{}", ctx.request_id),
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "model": raw_model,
+                                        "content": [{ "type": "text", "text": "OK" }],
+                                        "stop_reason": "end_turn",
+                                        "stop_sequence": null,
+                                        "usage": { "input_tokens": 0, "output_tokens": 0 }
+                                    }))
+                                    .unwrap_or_default(),
+                                );
+                                let rendered = RenderedClientResponse::json(StatusCode::OK, body);
+                                self.record_inbound_gate_log(
+                                    ctx,
+                                    &facts,
+                                    log_cfg,
+                                    effective_device_id.as_deref(),
+                                    started_at,
+                                    raw_json,
+                                    &rendered,
+                                    UsageLogRow {
+                                        final_state: Some("verified".to_owned()),
+                                        via: Some("desktop-connection-probe".to_owned()),
+                                        attempt_count: Some(0),
+                                        stop_reason: Some("end_turn".to_owned()),
+                                        ..UsageLogRow::default()
+                                    },
+                                );
+                                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                                    UnifiedExecutionOutcome::Immediate(rendered),
+                                ));
+                            }
+                            InboundGateOutcome::ClaudeCodeOnlyRejected { verdict }
+                                if model_family == ModelFamily::Claude =>
+                            {
+                                let body = Bytes::from(
+                                    serde_json::to_vec(&json!({
+                                        "type": "error",
+                                        "error": {
+                                            "type": "permission_error",
+                                            "code": "claude_code_only",
+                                            "message": "Only official Claude Code clients are allowed",
+                                        }
+                                    }))
+                                    .unwrap_or_default(),
+                                );
+                                let rendered =
+                                    RenderedClientResponse::json(StatusCode::FORBIDDEN, body);
+                                self.record_inbound_gate_log(
+                                    ctx,
+                                    &facts,
+                                    log_cfg,
+                                    effective_device_id.as_deref(),
+                                    started_at,
+                                    raw_json,
+                                    &rendered,
+                                    UsageLogRow {
+                                        final_state: Some("claude_code_only".to_owned()),
+                                        error_code: Some("claude_code_only".to_owned()),
+                                        error_message: Some(
+                                            "当前仅允许官方 Claude Code 客户端调用 Claude 模型。请使用 Claude 官方客户端。"
+                                                .to_owned(),
+                                        ),
+                                        error_details: Some(
+                                            json!({ "fail_reasons": verdict.fail_reasons })
+                                                .to_string(),
+                                        ),
+                                        ..UsageLogRow::default()
+                                    },
+                                );
+                                return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                                    UnifiedExecutionOutcome::Immediate(rendered),
+                                ));
+                            }
+                            InboundGateOutcome::Allowed { verdict, .. } => {
+                                if effective_device_id.is_none() {
+                                    if let Some(ref uid) = verdict.user_id {
+                                        if !uid.device_id.is_empty() {
+                                            effective_device_id =
+                                                Some(CompactString::from(uid.device_id.as_str()));
+                                        }
+                                    }
+                                }
+                                if verdict.official {
+                                    let ir_tier = match verdict.tier {
+                                        OfficialCcTier::OfficialAuxiliary => {
+                                            OfficialCcOriginTier::OfficialAuxiliary
+                                        }
+                                        OfficialCcTier::OfficialProxied => {
+                                            OfficialCcOriginTier::OfficialProxied
+                                        }
+                                        _ => OfficialCcOriginTier::OfficialDirect,
+                                    };
+                                    facts.client_origin = ClientOrigin::OfficialClaudeCode {
+                                        tier: ir_tier,
+                                        version: None,
+                                    };
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        } else if !panel_diagnostics {
+            let raw_json_opt = get_raw_body_json();
+            let vm2_cross = self
+                .pre_dispatch()
+                .evaluate_claude_admission(&ClaudeAdmissionCheck {
+                    headers: &ctx.headers,
+                    body: raw_json_opt.as_deref().unwrap_or(&Value::Null),
+                    raw_body: ctx.raw_body.as_ref(),
+                    method: ctx.method.as_str(),
+                    path: ctx.path.as_str(),
+                    routing_raw: &routing_snap.raw,
+                    is_master_key: is_master_admission_key,
+                    resolved_pool_id: Some(origin_pool_id.as_str()),
+                    is_anthropic_model: model_family == ModelFamily::Claude,
+                    is_count_tokens: false,
+                    panel_diagnostics,
+                    request_id: ctx.request_id.as_str(),
+                });
+            match vm2_cross {
+                ClaudeAdmissionOutcome::Rejected {
+                    http_status,
+                    code,
+                    message,
+                    ..
+                } => {
+                    let err = CanonicalStreamError {
+                        code,
+                        message,
+                        status: http_status,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    };
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                        UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                    ));
+                }
+                ClaudeAdmissionOutcome::Allowed { .. }
+                | ClaudeAdmissionOutcome::DesktopProbeAck { .. } => {}
+                ClaudeAdmissionOutcome::NotApplicable => {
+                    if let Some(ref raw_json) = raw_json_opt {
+                        if let Some(blocked) = blocked_client_for(raw_json, &routing_snap.raw) {
+                            let err = CanonicalStreamError {
+                                code: CompactString::const_new("blocked_client"),
+                                message: format!("Client {} is not allowed", blocked.label),
+                                status: 403,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            };
+                            return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                                UnifiedExecutionOutcome::Immediate(write_error_as(
+                                    inbound_proto,
+                                    &err,
+                                )),
+                            ));
+                        }
+                    }
+                    if model_family == ModelFamily::Claude
+                        && claude_code_only_from_routing(&routing_snap.raw)
+                    {
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new("claude_code_only"),
+                            message: "Only official Claude Code clients are allowed".to_owned(),
+                            status: 403,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                            UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Step 1c2b: Fallback health-probe short-circuit for non-default paths.
+        if !panel_diagnostics {
+            let official_traffic =
+                matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. })
+                    .then_some(true);
+            if let Some(outcome) = self.try_short_circuit_health_probe(
+                ctx,
+                &parsed_inbound,
+                &facts,
+                log_cfg,
+                effective_device_id.as_deref(),
+                &routing_snap.raw,
+                official_traffic,
+                started_at,
+            ) {
+                return Ok(PreDispatchIngressOutcome::ShortCircuit(outcome));
+            }
+        }
+
+        // Step 1c3: Anthropic `warmup-intercept` short-circuit (`src/lib/protocol/warmup-intercept.mjs`).
+        // Answers warmup / title / haiku-ping probes before account selection without consuming a slot or quota.
+        if ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages
+            && model_family != ModelFamily::Openai
+            && !prefer_virtual_api_pool
+            && key_cat != "api"
+            && routing_snap
+                .raw
+                .get("health_probe")
+                .and_then(|hp| hp.get("intercept_warmup"))
+                .and_then(Value::as_bool)
+                != Some(false)
+        {
+            if let Some(raw_json) = get_raw_body_json() {
+                let verified_official =
+                    matches!(facts.client_origin, ClientOrigin::OfficialClaudeCode { .. });
+                if let Some(warmup_kind) = detect_warmup_intercept(&raw_json, verified_official) {
+                    let rendered = if facts.stream {
+                        let sse = format_warmup_sse(warmup_kind, &facts.requested_model);
+                        let mut headers = http::HeaderMap::new();
+                        headers.insert(
+                            http::header::CONTENT_TYPE,
+                            http::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+                        );
+                        headers.insert(
+                            http::header::CACHE_CONTROL,
+                            http::HeaderValue::from_static("no-cache"),
+                        );
+                        headers.insert(
+                            http::header::CONNECTION,
+                            http::HeaderValue::from_static("keep-alive"),
+                        );
+                        RenderedClientResponse {
+                            status: StatusCode::OK,
+                            headers,
+                            body: Bytes::from(sse.into_bytes()),
+                        }
+                    } else {
+                        let mock = warmup_mock_message(warmup_kind, &facts.requested_model);
+                        let body = Bytes::from(serde_json::to_vec(&mock).unwrap_or_default());
+                        RenderedClientResponse::json(StatusCode::OK, body)
+                    };
+                    self.record_short_circuit_usage_log(
+                        ctx,
+                        &facts,
+                        log_cfg,
+                        effective_device_id.as_deref(),
+                        "warmup-intercept",
+                        10,
+                        warmup_kind.mock_output_tokens() as i64,
+                        started_at,
+                        &raw_json,
+                        Some(&rendered),
+                    );
+                    return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                        UnifiedExecutionOutcome::Immediate(rendered),
+                    ));
+                }
+            }
+        }
+
+        // Step 1d: Unified `resolveSchedulerIdentity` across ALL protocols (Anthropic, OpenAI, Gemini)
+        // + `#3111` stateless `gemfp_<24hex>` strictly for Gemini refusal-guard ban keys +
+        // live `UnifiedInflightGuard` (`routing` phase) + zero-slot-hold `PreDispatchGate`!
+        let inbound_body_json_arc = get_raw_body_json();
+        let inbound_body_json: &Value = inbound_body_json_arc.as_deref().unwrap_or(&Value::Null);
+        let caller_identity = (ctx.endpoint_kind == InboundEndpointKind::AnthropicMessages)
+            .then(|| Arc::new(CcIdentity::capture(inbound_body_json, &ctx.headers)));
+        let inbound_parent_session_id =
+            extract_inbound_parent_session_id(&ctx.headers, inbound_body_json);
+        let is_anthropic_count_tokens =
+            ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
+        let machine_id = machine_id.or_else(|| effective_device_id.clone());
+        let sched_identity = resolve_unified_scheduler_identity(
+            ctx,
+            &facts,
+            &origin_pool_id,
+            machine_id.as_ref(),
+            inbound_body_json,
+            inbound_parent_session_id.as_ref(),
+            is_anthropic_count_tokens,
+        );
+        let mut effective_pre_session_id = sched_identity.effective_pre_session_id;
+        let effective_legacy_session_id = sched_identity.legacy_session_id;
+        let effective_client_session_id: Option<String> = sched_identity
+            .audit_session_id
+            .as_ref()
+            .map(|s| s.to_string())
+            .or_else(|| facts.session_key.clone());
+        let effective_session_id_source = sched_identity.session_id_source;
+        let effective_parent_session_id = sched_identity.parent_session_id;
+        let mut is_ephemeral_probe = sched_identity.is_ephemeral_probe;
+        let mut has_stable_scheduler_session = sched_identity.has_stable_session;
+        // Collapse `resp_1 -> resp_2 -> resp_3` `previous_response_id` chains back to the root session.
+        if effective_session_id_source.as_deref() == Some("explicit") {
+            if let Some(prev_id) = effective_pre_session_id
+                .as_deref()
+                .filter(|s| is_valid_previous_response_id(s))
+            {
+                if let Some(root_sid) = self.previous_responses().lookup_session_root(prev_id) {
+                    effective_pre_session_id = Some(root_sid);
+                }
+            }
+        }
+        // Resolve Gemini tool-continuation binding BEFORE `AcquireRequest` so tool-result
+        // turns reuse the bound sticky `session_id` and stay on the same CRAGGemini account.
+        let is_pre_gemini_compact = ctx.endpoint_kind
+            == InboundEndpointKind::OpenAiResponsesCompact
+            || has_compact_header(&ctx.headers);
+        let (continuation_call_ids, trailing_tool_result_count) =
+            if model_family == ModelFamily::Gemini && !is_pre_gemini_compact {
+                extract_trailing_tool_result_call_ids(inbound_proto, inbound_body_json)
+            } else {
+                (Vec::new(), 0)
+            };
+        let has_trailing_tool_results = trailing_tool_result_count > 0;
+        let direct_continuation_binding = if !continuation_call_ids.is_empty() {
+            self.gemini_tool_continuations()
+                .resolve_by_call_ids(&continuation_call_ids)
+        } else {
+            None
+        };
+        if let Some(ref binding) = direct_continuation_binding {
+            if let Some(ref sid) = binding.session_id {
+                if !sid.is_empty() {
+                    effective_pre_session_id = Some(sid.clone());
+                    has_stable_scheduler_session = true;
+                }
+            }
+            is_ephemeral_probe = false;
+        }
+
+        let gemini_prefix_seed = if model_family == ModelFamily::Gemini {
+            derive_gemini_prefix_seed_from_json(&ctx.raw_body)
+                .unwrap_or_else(|| facts.tail_text_8kb.clone())
+        } else {
+            String::new()
+        };
+        let gemini_owner_scope_str = ctx
+            .api_key
+            .owner_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(|o| format!("user:{o}"))
+            .or_else(|| {
+                ctx.client_ip
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let gemini_ban_model = if model_family == ModelFamily::Gemini
+            && !is_gemini_scope_model(&facts.requested_model)
+        {
+            let trimmed = facts.requested_model.trim();
+            if trimmed.to_ascii_lowercase().starts_with("claude-") {
+                format!("anti-{trimmed}")
+            } else {
+                format!("ag-{trimmed}")
+            }
+        } else {
+            facts.requested_model.clone()
+        };
+        // Keep `gemfp_<24hex>` strictly for Gemini refusal-guard ban keys (NOT `scheduler_session_id`).
+        let gemini_ban_session_id: Option<CompactString> = facts
+            .session_key
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(CompactString::from)
+            .or_else(|| {
+                if model_family == ModelFamily::Gemini {
+                    derive_gemini_stateless_session_id(
+                        (!ctx.api_key.id.is_empty()).then_some(ctx.api_key.id.as_str()),
+                        gemini_owner_scope_str.as_deref(),
+                        &gemini_ban_model,
+                        Some(ctx.raw_body.as_ref()),
+                        &facts.tail_text_8kb,
+                    )
+                    .map(CompactString::from)
+                } else {
+                    None
+                }
+            });
+        Ok(PreDispatchIngressOutcome::Continue(Box::new(
+            PreDispatchIngressState {
+                parsed_inbound,
+                facts,
+                routing_snap,
+                log_cfg,
+                panel_diagnostics,
+                codex_mapped_model,
+                model_family,
+                gemini_transport_override,
+                gap_client,
+                gap_config,
+                origin_pool_id,
+                effective_device_id,
+                machine_id,
+                inbound_body_json_arc,
+                caller_identity,
+                effective_pre_session_id,
+                effective_legacy_session_id,
+                effective_client_session_id,
+                effective_session_id_source,
+                effective_parent_session_id,
+                is_ephemeral_probe,
+                has_stable_scheduler_session,
+                continuation_call_ids,
+                trailing_tool_result_count,
+                has_trailing_tool_results,
+                direct_continuation_binding,
+                gemini_prefix_seed,
+                gemini_owner_scope_str,
+                gemini_ban_model,
+                gemini_ban_session_id,
+            },
+        )))
+    }
+
+    pub(super) fn render_local_count_tokens(
+        &self,
+        parsed_inbound: &ParsedInbound,
+        ctx: &UnifiedRequestContext,
+        inbound_proto: WireProtocol,
+        model_family: ModelFamily,
+    ) -> Result<UnifiedExecutionOutcome, GatewayError> {
+        let mut parsed = match parsed_inbound.parse_owned(&ctx.headers) {
+            Ok(r) => r,
+            Err(e) => {
+                return Ok(UnifiedExecutionOutcome::Immediate(
+                    render_wire_error_response(inbound_proto, &e),
+                ));
+            }
+        };
+        self.previous_responses().expand_and_finalize(&mut parsed);
+        let is_gemini_ct = model_family == ModelFamily::Gemini
+            || matches!(ctx.endpoint_kind, InboundEndpointKind::Gemini { .. });
+        let tokens = estimate_calibrated_flat_input_tokens(&parsed, is_gemini_ct);
+        let rendered = match ctx.endpoint_kind {
+            InboundEndpointKind::AnthropicCountTokens => render_anthropic_count_tokens(tokens),
+            InboundEndpointKind::OpenAiResponsesInputTokens => {
+                render_responses_input_tokens(tokens)
+            }
+            InboundEndpointKind::Gemini { .. } => render_gemini_count_tokens(tokens),
+            _ => render_openai_chat_count_tokens(tokens),
+        };
+        Ok(UnifiedExecutionOutcome::Immediate(rendered))
+    }
+
+    pub(super) fn resolve_codex_file_pin(
+        &self,
+        ctx: &UnifiedRequestContext,
+        inbound_body_json: &Value,
+        inbound_proto: WireProtocol,
+        model_family: ModelFamily,
+    ) -> Result<Option<NodeKey>, UnifiedExecutionOutcome> {
+        let mut file_pinned_node_key: Option<NodeKey> = None;
+        for fid in crate::codex_uds::extract_referenced_file_ids(inbound_body_json) {
+            match self
+                .codex_file_registry()
+                .lookup_checked(&fid, ctx.api_key.id.as_str())
+            {
+                crate::codex_uds::CodexFileLookupResult::NotTracked => {}
+                crate::codex_uds::CodexFileLookupResult::ForbiddenOwner => {
+                    let err = CanonicalStreamError {
+                        code: CompactString::const_new("file_access_denied"),
+                        message: format!(
+                            "Referenced file_id '{fid}' does not belong to this API key"
+                        ),
+                        status: 403,
+                        retryable: false,
+                        is_context_length_exceeded: false,
+                    };
+                    return Err(UnifiedExecutionOutcome::Immediate(write_error_as(
+                        inbound_proto,
+                        &err,
+                    )));
+                }
+                crate::codex_uds::CodexFileLookupResult::Owned(rec) => {
+                    if let Some(ref existing) = file_pinned_node_key {
+                        if *existing != rec.node_key {
+                            let err = CanonicalStreamError {
+                                code: CompactString::const_new("conflicting_file_accounts"),
+                                message: "Referenced file_ids belong to different Codex accounts and cannot be combined in one request".to_owned(),
+                                status: 400,
+                                retryable: false,
+                                is_context_length_exceeded: false,
+                            };
+                            return Err(UnifiedExecutionOutcome::Immediate(write_error_as(
+                                inbound_proto,
+                                &err,
+                            )));
+                        }
+                    } else {
+                        file_pinned_node_key = Some(rec.node_key);
+                    }
+                }
+            }
+        }
+        Ok(if model_family == ModelFamily::Openai {
+            file_pinned_node_key
+        } else {
+            None
+        })
+    }
+
+    pub(super) async fn evaluate_unified_pre_dispatch_gate(
+        &self,
+        input: PreDispatchGateInput<'_>,
+    ) -> Result<PreDispatchGateOutcome, GatewayError> {
+        let PreDispatchGateInput {
+            ctx,
+            parsed_inbound,
+            facts,
+            routing_snap,
+            inbound_proto,
+            model_family,
+            log_cfg,
+            panel_diagnostics,
+            origin_pool_id,
+            effective_pre_session_id,
+            effective_device_id,
+            gemini_ban_session_id,
+            inbound_body_json,
+            started_at,
+            ingress_started_at,
+            ingress_deadline,
+            pre_commit_keepalive,
+        } = input;
+
+        let flat_hdrs = flatten_headers_lowercase(&ctx.headers);
+        let pool_jev_profile = self
+            .engine()
+            .config_snapshot()
+            .get_pool(origin_pool_id.as_str())
+            .map(|p| p.jev_profile);
+        let is_auto_mode_classifier = gateway_proto::inbound::is_verified_auto_mode_classifier(
+            inbound_body_json,
+            facts.client_origin.is_verified_official_cc(),
+        );
+        let pre_input = PreDispatchInput {
+            request_id: ctx.request_id.clone(),
+            protocol: CompactString::from(inbound_proto.as_str()),
+            model: CompactString::from(facts.requested_model.as_str()),
+            api_key: &ctx.api_key,
+            resolved_pool_id: Some(origin_pool_id.clone()),
+            pool_jev_profile,
+            session_id: if model_family == ModelFamily::Gemini {
+                gemini_ban_session_id.cloned()
+            } else {
+                effective_pre_session_id.cloned()
+            },
+            device_id: effective_device_id.cloned(),
+            client_ip: ctx.client_ip.clone(),
+            headers: flat_hdrs,
+            messages_tail_text: facts.tail_text_8kb.clone(),
+            refusal_text: gateway_risk::refusal_user_text(inbound_body_json),
+            is_auto_mode_classifier,
+        };
+        let zero_inject = routing_snap
+            .raw
+            .pointer("/gemini/prompt_policy/preset")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.eq_ignore_ascii_case("zero"))
+            || routing_snap
+                .raw
+                .pointer("/crag_gemini/prompt_policy/preset")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.eq_ignore_ascii_case("zero"));
+        let openai_flat_ir = if self.pre_dispatch().has_vm2_engine()
+            && matches!(
+                inbound_proto,
+                WireProtocol::OpenAiChat | WireProtocol::OpenAiResponses
+            ) {
+            parsed_inbound.normalized(&ctx.headers).ok()
+        } else {
+            None
+        };
+        let pre_body_ctx = PreDispatchBodyContext {
+            inbound_json: Some(inbound_body_json),
+            raw_body: Some(ctx.raw_body.as_ref()),
+            method: ctx.method.as_str(),
+            path: ctx.path.as_str(),
+            official_client: facts.client_origin.is_verified_official_cc(),
+            zero_inject,
+            panel_diagnostics,
+            routing_raw: Some(&routing_snap.raw),
+            normalized_flat: openai_flat_ir.as_deref(),
+        };
+
+        let eff_cfg = self.config().resolve_with_routing(&routing_snap.raw);
+        let account_cap = eff_cfg.effective_account_cap();
+        let max_switches = if model_family == ModelFamily::Gemini {
+            eff_cfg.resolve_gemini_max_switches(&routing_snap.raw)
+        } else {
+            eff_cfg.max_account_switches
+        };
+        let eff_deadline_ms = if pre_commit_keepalive && facts.stream && !panel_diagnostics {
+            keepalive_pre_commit_deadline_ms(
+                &eff_cfg,
+                &routing_snap.raw,
+                model_family == ModelFamily::Gemini,
+                &ctx.raw_body,
+            )
+        } else {
+            effective_pre_commit_deadline_ms(eff_cfg.total_retry_deadline_ms, panel_diagnostics)
+        };
+        let local_deadline =
+            ingress_started_at.unwrap_or(started_at) + Duration::from_millis(eff_deadline_ms);
+        let deadline = match ingress_deadline {
+            Some(d) => d.min(local_deadline),
+            None => local_deadline,
+        };
+        let pre_dispatch_res = if Instant::now() >= deadline {
+            None
+        } else {
+            tokio::time::timeout_at(
+                tokio::time::Instant::from_std(deadline),
+                self.pre_dispatch()
+                    .evaluate_for_selection(&pre_input, &pre_body_ctx),
+            )
+            .await
+            .ok()
+        };
+        let Some(pre_dispatch_outcome) = pre_dispatch_res else {
+            let err = CanonicalStreamError {
+                code: CompactString::const_new("gateway_timeout"),
+                message: format!("upstream pre-commit deadline ({eff_deadline_ms}ms) exceeded"),
+                status: 504,
+                retryable: true,
+                is_context_length_exceeded: false,
+            };
+            return Ok(PreDispatchGateOutcome::ShortCircuit(
+                UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+            ));
+        };
+
+        let (decision, account_review) = pre_dispatch_outcome?;
+        let (jev_downgrade_pool_id, jev_state) = match decision {
+            PreDispatchDecision::Allow => (None, None),
+            PreDispatchDecision::Downgrade { pool_id, reason } => {
+                (Some(pool_id.as_pool_id().clone()), Some(reason.to_string()))
+            }
+            PreDispatchDecision::Block {
+                http_status,
+                code,
+                message,
+            } => {
+                let is_refusal_guard = code == "refusal_guard";
+                let err = CanonicalStreamError {
+                    code: code.clone(),
+                    message: message.clone(),
+                    status: http_status,
+                    retryable: false,
+                    is_context_length_exceeded: false,
+                };
+                let mut rendered = write_error_as(inbound_proto, &err);
+                if is_refusal_guard {
+                    rendered = with_no_retry_header(rendered);
+                }
+                self.record_pre_dispatch_block_log(
+                    ctx,
+                    facts,
+                    log_cfg,
+                    effective_pre_session_id.map(CompactString::as_str),
+                    effective_device_id.map(CompactString::as_str),
+                    gemini_ban_session_id.map(CompactString::as_str),
+                    started_at,
+                    inbound_body_json,
+                    &code,
+                    &message,
+                    &rendered,
+                    None,
+                );
+                return Ok(PreDispatchGateOutcome::ShortCircuit(
+                    UnifiedExecutionOutcome::Immediate(rendered),
+                ));
+            }
+        };
+
+        Ok(PreDispatchGateOutcome::Continue(Box::new(
+            PreDispatchGateReady {
+                is_auto_mode_classifier,
+                eff_cfg,
+                account_cap,
+                max_switches,
+                eff_deadline_ms,
+                local_deadline,
+                deadline,
+                jev_downgrade_pool_id,
+                jev_state,
+                account_review,
+            },
+        )))
+    }
+
+    pub(super) fn prepare_unified_loop_policy<'a>(
+        &self,
+        input: UnifiedLoopPolicyInput<'a>,
+    ) -> Result<UnifiedLoopPolicy<'a>, UnifiedExecutionOutcome> {
+        let UnifiedLoopPolicyInput {
+            ctx,
+            parsed_inbound,
+            facts,
+            routing_snap,
+            inbound_proto,
+            model_family,
+            gemini_transport_override,
+            origin_pool_id,
+            effective_routing_model,
+            effective_pre_session_id,
+            effective_session_id_source,
+            inbound_body_json,
+            panel_diagnostics,
+            is_ephemeral_probe,
+            has_stable_scheduler_session,
+            has_direct_continuation_binding,
+            account_cap,
+            max_switches,
+            eff_cfg,
+        } = input;
+
+        let (redaction_enabled, native_redactor) = build_redactor_from_routing(&routing_snap.raw);
+        let anthropic_sanitizer_cfg =
+            AnthropicSanitizerConfig::from_routing_json(&routing_snap.raw);
+        let preserve_thinking_signatures = anthropic_sanitizer_cfg.preserve_thinking_signatures;
+        let gemini_waf_cfg = GeminiWafConfig::from_routing_json(&routing_snap.raw);
+        let official_cc_passthrough_enabled = routing_snap
+            .raw
+            .get("compatibility")
+            .and_then(|c| c.get("official_cc_passthrough"))
+            .and_then(Value::as_bool)
+            == Some(true);
+        let global_persona_preset = routing_snap
+            .raw
+            .get("compatibility")
+            .and_then(|c| {
+                c.get("persona_preset")
+                    .or_else(|| c.get("crag_persona_preset"))
+            })
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let materialize_images_cfg = routing_snap
+            .raw
+            .get("compatibility")
+            .and_then(|c| c.get("materialize_remote_images"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+
+        let session_id = effective_pre_session_id
+            .cloned()
+            .unwrap_or_else(|| CompactString::from(uuid::Uuid::new_v4().to_string()));
+
+        let active_file_pin =
+            self.resolve_codex_file_pin(ctx, inbound_body_json, inbound_proto, model_family)?;
+
+        let pinned_node_key = if panel_diagnostics {
+            resolve_pinned_node_key(&ctx.headers, model_family, self.fleet_store().as_ref())
+        } else {
+            None
+        };
+        let effective_node_cap = if pinned_node_key.is_some() || active_file_pin.is_some() {
+            1
+        } else {
+            account_cap.min(max_switches.saturating_add(1))
+        };
+        let max_attempts = if pinned_node_key.is_some() || active_file_pin.is_some() {
+            1
+        } else {
+            eff_cfg.max_total_attempts.max(1)
+        };
+        let (eff_body, outer_body) =
+            gateway_proto::session_identity::unwrap_ws_response_envelope(inbound_body_json);
+        let has_previous_response_id = eff_body
+            .get("previous_response_id")
+            .or_else(|| outer_body.and_then(|o| o.get("previous_response_id")))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let codex_skip_session_gate = model_family == ModelFamily::Openai
+            && routing_snap
+                .raw
+                .get("codex")
+                .and_then(|c| c.get("skip_session_gate"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            && !has_previous_response_id;
+        let is_derived_session = matches!(
+            effective_session_id_source.map(CompactString::as_str),
+            Some("derived_first_turn" | "derived_multi_turn" | "derived_digest")
+        );
+        // Decouple derived stateless cache affinity from strict concurrency-1 FIFO serialization
+        // across Gemini, OpenAI-Codex, and Claude (unless `routing.<platform>.gate_derived_sessions`
+        // opts back in or the turn carries a stateful `previous_response_id`).
+        let gate_derived_sessions = match model_family {
+            ModelFamily::Gemini => {
+                routing_snap
+                    .raw
+                    .get("gemini")
+                    .and_then(|g| g.get("gate_derived_sessions"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            ModelFamily::Openai => {
+                routing_snap
+                    .raw
+                    .get("codex")
+                    .and_then(|c| c.get("gate_derived_sessions"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            ModelFamily::Claude => {
+                routing_snap
+                    .raw
+                    .get("claude")
+                    .and_then(|c| c.get("gate_derived_sessions"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+            }
+            ModelFamily::Other => false,
+        };
+        let derived_skip_session_gate =
+            is_derived_session && !gate_derived_sessions && !has_previous_response_id;
+
+        let keep_pin_on_model_gate = keep_pin_on_model_gate_enabled(&routing_snap.raw);
+        let session_affinity_first = session_affinity_first_enabled(&routing_snap.raw);
+        let anthropic_prompt_risk = (model_family == ModelFamily::Claude).then(|| {
+            estimate_anthropic_large_cold(
+                ctx.raw_body.len(),
+                parsed_inbound.raw_json(),
+                &routing_snap.raw,
+            )
+        });
+        let quota_turn = anthropic_prompt_risk.and_then(|risk| {
+            if ctx.endpoint_kind != InboundEndpointKind::AnthropicMessages
+                || !has_stable_scheduler_session
+                || is_ephemeral_probe
+                || panel_diagnostics
+                || ctx.api_key.id.is_empty()
+                || session_id.is_empty()
+                || risk.threshold == 0
+                || risk.full < risk.threshold
+                || routing_snap.raw.pointer("/quota/guard_large_cold") == Some(&Value::Bool(false))
+            {
+                return None;
+            }
+            quota_reads::QuotaTurn::prepare(
+                &self.quota_reads,
+                &(
+                    &ctx.api_key.owner_id,
+                    &ctx.api_key.id,
+                    origin_pool_id,
+                    routing_snap.version,
+                    self.engine().config_snapshot().config_version(),
+                    &session_id,
+                    &facts.requested_model,
+                ),
+                inbound_body_json,
+                risk.threshold,
+                self.engine().now_ms(),
+            )
+        });
+        let gemini_quota_group = if model_family == ModelFamily::Gemini {
+            quota_group_for_model(facts.requested_model.as_str())
+        } else {
+            None
+        };
+        let gemini_model_group = if model_family == ModelFamily::Gemini {
+            resolve_gemini_model_group(
+                self.fleet_store().as_ref(),
+                facts.requested_model.as_str(),
+                None,
+            )
+        } else {
+            None
+        };
+        let gap_canonical_model =
+            resolve_google_ai_plan_model(facts.requested_model.as_str()).map(|(spec, _)| spec.id);
+        let sched_model = if model_family == ModelFamily::Openai {
+            effective_routing_model
+        } else if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly) {
+            gap_canonical_model.unwrap_or(facts.requested_model.as_str())
+        } else {
+            facts.requested_model.as_str()
+        };
+
+        let scheduler_request_id = if model_family == ModelFamily::Gemini {
+            CompactString::new(uuid::Uuid::new_v4().to_string())
+        } else {
+            ctx.request_id.clone()
+        };
+        let turn_session = (model_family == ModelFamily::Gemini
+            && has_stable_scheduler_session
+            && !is_ephemeral_probe
+            && (!derived_skip_session_gate || has_direct_continuation_binding))
+            .then(|| {
+                let owner = ctx
+                    .api_key
+                    .owner_id
+                    .as_deref()
+                    .filter(|id| !id.is_empty() && *id != gateway_store::PLATFORM_OWNER_SENTINEL)
+                    .map(|id| format!("user:{id}"));
+                derive_scoped_gemini_conversation_id(
+                    owner.as_deref(),
+                    Some(origin_pool_id.as_str()),
+                    Some(if ctx.api_key.id.is_empty() {
+                        "anon"
+                    } else {
+                        ctx.api_key.id.as_str()
+                    }),
+                    "",
+                    session_id.as_str(),
+                )
+            });
+
+        Ok(UnifiedLoopPolicy {
+            redaction_enabled,
+            native_redactor,
+            anthropic_sanitizer_cfg,
+            preserve_thinking_signatures,
+            gemini_waf_cfg,
+            official_cc_passthrough_enabled,
+            global_persona_preset,
+            materialize_images_cfg,
+            session_id,
+            active_file_pin,
+            pinned_node_key,
+            effective_node_cap,
+            max_attempts,
+            has_previous_response_id,
+            codex_skip_session_gate,
+            derived_skip_session_gate,
+            keep_pin_on_model_gate,
+            session_affinity_first,
+            anthropic_prompt_risk,
+            quota_turn,
+            gemini_quota_group,
+            gemini_model_group,
+            gap_canonical_model,
+            sched_model,
+            scheduler_request_id,
+            turn_session,
+        })
+    }
+}
+
+pub(super) struct PreDispatchGateInput<'a> {
+    pub(super) ctx: &'a UnifiedRequestContext,
+    pub(super) parsed_inbound: &'a ParsedInbound,
+    pub(super) facts: &'a gateway_ir::RoutingFacts,
+    pub(super) routing_snap: &'a gateway_store::RoutingSnapshot,
+    pub(super) inbound_proto: WireProtocol,
+    pub(super) model_family: ModelFamily,
+    pub(super) log_cfg: ResolvedRequestLog,
+    pub(super) panel_diagnostics: bool,
+    pub(super) origin_pool_id: &'a PoolId,
+    pub(super) effective_pre_session_id: Option<&'a CompactString>,
+    pub(super) effective_device_id: Option<&'a CompactString>,
+    pub(super) gemini_ban_session_id: Option<&'a CompactString>,
+    pub(super) inbound_body_json: &'a Value,
+    pub(super) started_at: Instant,
+    pub(super) ingress_started_at: Option<Instant>,
+    pub(super) ingress_deadline: Option<Instant>,
+    pub(super) pre_commit_keepalive: bool,
+}
+
+pub(super) struct PreDispatchGateReady {
+    pub(super) is_auto_mode_classifier: bool,
+    pub(super) eff_cfg: FailoverConfig,
+    pub(super) account_cap: usize,
+    pub(super) max_switches: usize,
+    pub(super) eff_deadline_ms: u64,
+    pub(super) local_deadline: Instant,
+    pub(super) deadline: Instant,
+    pub(super) jev_downgrade_pool_id: Option<PoolId>,
+    pub(super) jev_state: Option<String>,
+    pub(super) account_review: Option<gateway_risk::AccountReview>,
+}
+
+pub(super) enum PreDispatchGateOutcome {
+    ShortCircuit(UnifiedExecutionOutcome),
+    Continue(Box<PreDispatchGateReady>),
+}
+
+pub(super) struct UnifiedLoopPolicyInput<'a> {
+    pub(super) ctx: &'a UnifiedRequestContext,
+    pub(super) parsed_inbound: &'a ParsedInbound,
+    pub(super) facts: &'a gateway_ir::RoutingFacts,
+    pub(super) routing_snap: &'a gateway_store::RoutingSnapshot,
+    pub(super) inbound_proto: WireProtocol,
+    pub(super) model_family: ModelFamily,
+    pub(super) gemini_transport_override: Option<GeminiTransportOverride>,
+    pub(super) origin_pool_id: &'a PoolId,
+    pub(super) effective_routing_model: &'a str,
+    pub(super) effective_pre_session_id: Option<&'a CompactString>,
+    pub(super) effective_session_id_source: Option<&'a CompactString>,
+    pub(super) inbound_body_json: &'a Value,
+    pub(super) panel_diagnostics: bool,
+    pub(super) is_ephemeral_probe: bool,
+    pub(super) has_stable_scheduler_session: bool,
+    pub(super) has_direct_continuation_binding: bool,
+    pub(super) account_cap: usize,
+    pub(super) max_switches: usize,
+    pub(super) eff_cfg: &'a FailoverConfig,
+}
+
+pub(super) struct UnifiedLoopPolicy<'a> {
+    pub(super) redaction_enabled: bool,
+    pub(super) native_redactor: NativeRedactor,
+    pub(super) anthropic_sanitizer_cfg: AnthropicSanitizerConfig,
+    pub(super) preserve_thinking_signatures: bool,
+    pub(super) gemini_waf_cfg: GeminiWafConfig,
+    pub(super) official_cc_passthrough_enabled: bool,
+    pub(super) global_persona_preset: Option<String>,
+    pub(super) materialize_images_cfg: bool,
+    pub(super) session_id: CompactString,
+    pub(super) active_file_pin: Option<NodeKey>,
+    pub(super) pinned_node_key: Option<NodeKey>,
+    pub(super) effective_node_cap: usize,
+    pub(super) max_attempts: usize,
+    pub(super) has_previous_response_id: bool,
+    pub(super) codex_skip_session_gate: bool,
+    pub(super) derived_skip_session_gate: bool,
+    pub(super) keep_pin_on_model_gate: bool,
+    pub(super) session_affinity_first: bool,
+    pub(super) anthropic_prompt_risk: Option<AnthropicPromptRisk>,
+    pub(super) quota_turn: Option<quota_reads::QuotaTurn>,
+    pub(super) gemini_quota_group: Option<CompactString>,
+    pub(super) gemini_model_group: Option<CompactString>,
+    pub(super) gap_canonical_model: Option<&'static str>,
+    pub(super) sched_model: &'a str,
+    pub(super) scheduler_request_id: CompactString,
+    pub(super) turn_session: Option<String>,
+}

@@ -91,11 +91,11 @@ impl VerifyOpts {
 // ------------------------------------------------------------------------- member digests
 
 #[derive(Clone)]
-struct MemberDigest {
+pub(crate) struct MemberDigest {
     key: String,
     size: u64,
     head: Vec<u8>,
-    digest: String,
+    pub(crate) digest: String,
 }
 
 /// `memberDigestCache`: stat signature → digest (rehash on any change of inode/size/mtime/ctime).
@@ -115,7 +115,7 @@ fn stat_key(m: &fs::Metadata) -> String {
 }
 
 impl DigestCache {
-    fn get(&self, file: &Path) -> std::io::Result<MemberDigest> {
+    pub(crate) fn get(&self, file: &Path) -> std::io::Result<MemberDigest> {
         let st = fs::symlink_metadata(file)?;
         let key = stat_key(&st);
         if let Some(hit) = self.0.lock().unwrap_or_else(|e| e.into_inner()).get(file) {
@@ -401,17 +401,25 @@ fn validate_read_only_no_follow(
         )
     })?;
     let resolved = crate::fsx::resolve(target);
-    let Ok(rel) = resolved.strip_prefix(&real_prefix) else {
-        return Err(te(
-            "shared_store_path_escape",
-            format!(
-                "target path escapes read-only store whitelist: {}",
-                target.display()
-            ),
-        ));
-    };
+    let lexical_prefix = crate::fsx::resolve(prefix);
+    let rel = resolved
+        .strip_prefix(&real_prefix)
+        .or_else(|_| resolved.strip_prefix(&lexical_prefix))
+        .map_err(|_| {
+            te(
+                "shared_store_path_escape",
+                format!(
+                    "target path escapes read-only store whitelist: {}",
+                    target.display()
+                ),
+            )
+        })?;
     let parts: Vec<_> = rel.components().collect();
-    if parts.is_empty() {
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
         return Err(te(
             "shared_store_path_escape",
             format!(
@@ -1633,5 +1641,55 @@ impl PackageTrust for FsPackageTrust {
             .ok()
             .flatten()
             .map(|r| r.join("manifest.json"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn validate_read_only_no_follow_handles_symlink_ancestor_and_rejects_escape_or_inner_symlink() {
+        let base = std::env::temp_dir().join(format!("vm2-crag-pkg-ro-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real_root = base.join("real");
+        let versions = real_root.join("store/claude/versions");
+        let ver_dir = versions.join("2.1.321");
+        fs::create_dir_all(&ver_dir).unwrap();
+        let bin = ver_dir.join("claude");
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o555)).unwrap();
+
+        // Symlink ancestor above the store (e.g., /tmp -> /private/tmp or /opt/vm2api -> /mnt/vm2api)
+        let alias_root = base.join("alias");
+        symlink(&real_root, &alias_root).unwrap();
+        let alias_versions = alias_root.join("store/claude/versions");
+        let alias_bin = alias_versions.join("2.1.321/claude");
+
+        let checked = validate_read_only_no_follow(&alias_bin, &alias_versions, true)
+            .expect("valid target under symlink ancestor must succeed");
+        assert_eq!(checked, fs::canonicalize(&bin).unwrap());
+
+        // Escape via `..` through the symlink ancestor must still be rejected.
+        let outside = real_root.join("store/claude/outside");
+        fs::write(&outside, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o555)).unwrap();
+        let escaped = alias_versions.join("../outside");
+        let esc_err = validate_read_only_no_follow(&escaped, &alias_versions, true).unwrap_err();
+        assert_eq!(esc_err.code, "shared_store_path_escape");
+
+        // Symlink inside the versions directory must still be rejected.
+        let link_bin = ver_dir.join("claude-link");
+        symlink(&bin, &link_bin).unwrap();
+        let sym_err = validate_read_only_no_follow(
+            &alias_versions.join("2.1.321/claude-link"),
+            &alias_versions,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(sym_err.code, "shared_store_symlink_rejected");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -26,13 +26,21 @@ export async function copyText(text: string) {
 const COMMITTED_FAILURE_BADGE =
   'bg-orange-100 text-orange-800 border-orange-300 dark:bg-orange-900/30 dark:text-orange-300 dark:border-orange-700'
 
+const OK_FINAL_STATES = new Set([
+  'verified',
+  'health-cache',
+  'warmup-intercept',
+  'desktop-connection-probe',
+])
+
 /**
  * Downstream already committed HTTP 2xx, but the stream ended in a failed
  * terminal — `incomplete`, or a `rejected` the gateway only learned about
  * mid-stream (a local kernel queue timeout, say). Same success/failure cut as
- * `chainItemStatus`: `verified` passes, any other recorded terminal does not.
- * An unrecorded terminal keeps the plain status colour, so older rows that
- * never stored one are not reclassified as failures.
+ * `chainItemStatus`: `verified` (plus historical local 200 short-circuits that
+ * wrote their `via` tag into `final_state`) passes, any other recorded terminal
+ * does not. An unrecorded terminal keeps the plain status colour, so older rows
+ * that never stored one are not reclassified as failures.
  */
 export function isCommittedFailure(
   statusCode: number | null,
@@ -44,7 +52,7 @@ export function isCommittedFailure(
     statusCode < 300 &&
     finalState != null &&
     finalState !== '' &&
-    finalState !== 'verified'
+    !OK_FINAL_STATES.has(finalState)
   )
 }
 
@@ -506,9 +514,13 @@ export function effectiveMultiplier(value: number | null): number | null {
     : null
 }
 
-/** fast：Anthropic speed=fast 或 OpenAI service_tier=priority。 */
+/** fast：Anthropic speed=fast 或 OpenAI service_tier=priority/fast。 */
 export function hasFastMode(row: UsageLogRow): boolean {
-  return row.speed === 'fast' || row.serviceTier === 'priority'
+  return (
+    row.speed === 'fast' ||
+    row.serviceTier === 'priority' ||
+    row.serviceTier === 'fast'
+  )
 }
 
 const MULTIPLIER_UP =
@@ -907,7 +919,9 @@ export function chainItemStatus(item: ProviderChainItem): ChainItemStatus {
   if (item.upstreamStatus != null) {
     return isSuccessStatus(item.upstreamStatus) ? 'success' : 'failure'
   }
-  if (item.terminalState === 'verified') return 'success'
+  if (item.terminalState && OK_FINAL_STATES.has(item.terminalState)) {
+    return 'success'
+  }
   if (item.terminalState) return 'failure'
   return 'pending'
 }

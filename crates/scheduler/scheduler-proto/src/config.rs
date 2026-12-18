@@ -125,6 +125,11 @@ pub struct CodexQuotaPolicy {
     pub limit_5h: f64,
     #[serde(default = "default_codex_quota_limit_7d")]
     pub limit_7d: f64,
+    /// Optional cap on the sum of in-flight leases across every Codex node sharing one upstream
+    /// account (`account_session_key` with the `openai:` prefix). `0` (the default) keeps the
+    /// cap off, so per-node capacity alone governs exactly as before.
+    #[serde(default)]
+    pub account_max_concurrency: u32,
 }
 
 fn default_codex_quota_limit_5h() -> f64 {
@@ -142,6 +147,7 @@ impl Default for CodexQuotaPolicy {
             daily_session_limit: 0,
             limit_5h: default_codex_quota_limit_5h(),
             limit_7d: default_codex_quota_limit_7d(),
+            account_max_concurrency: 0,
         }
     }
 }
@@ -363,6 +369,12 @@ pub struct AnthropicQuotaRules {
     pub large_cold_uncached_tokens: u64,
     #[serde(default)]
     pub fable_requires_max: bool,
+    /// Independent Fable weekly (7d_oi) gate: when true, a Fable window at its limit
+    /// stops dispatching Fable requests ONLY (#4073) — the shared 5h/7d gates keep
+    /// serving other models at their own levels. The Fable utilization is read from
+    /// the dedicated telemetry field, not derived from the shared windows.
+    #[serde(default)]
+    pub fable_7d_gate: bool,
     #[serde(default)]
     pub weekly_split: AnthropicWeeklySplitPolicy,
     #[serde(default)]
@@ -382,6 +394,7 @@ impl Default for AnthropicQuotaRules {
             critical_band: default_critical_band(),
             large_cold_uncached_tokens: default_large_cold_uncached_tokens(),
             fable_requires_max: false,
+            fable_7d_gate: false,
             weekly_split: AnthropicWeeklySplitPolicy::default(),
             daily_session_gate: AnthropicDailySessionGatePolicy::default(),
         }
@@ -428,6 +441,8 @@ struct AnthropicQuotaPolicyWire {
     #[serde(default)]
     fable_requires_max: Option<bool>,
     #[serde(default)]
+    fable_7d_gate: Option<bool>,
+    #[serde(default)]
     weekly_split: Option<AnthropicWeeklySplitPolicy>,
     #[serde(default)]
     daily_session_gate: Option<AnthropicDailySessionGatePolicy>,
@@ -469,6 +484,9 @@ impl<'de> Deserialize<'de> for AnthropicQuotaPolicy {
         }
         if let Some(v) = wire.fable_requires_max {
             quota.fable_requires_max = v;
+        }
+        if let Some(v) = wire.fable_7d_gate {
+            quota.fable_7d_gate = v;
         }
         if let Some(v) = wire.weekly_split {
             quota.weekly_split = v;
@@ -981,5 +999,21 @@ mod tests {
             serde_json::to_string(&ExcludeReason::CapabilityMismatch).unwrap(),
             "\"capability_mismatch\""
         );
+    }
+
+    #[test]
+    fn fable_7d_gate_is_read_from_nested_and_flat_wire_forms() {
+        use super::AnthropicQuotaPolicy;
+        let default: AnthropicQuotaPolicy = serde_json::from_str("{}").unwrap();
+        assert!(!default.quota.fable_7d_gate);
+        let nested: AnthropicQuotaPolicy =
+            serde_json::from_str(r#"{"quota":{"fable_7d_gate":true}}"#).unwrap();
+        assert!(nested.quota.fable_7d_gate);
+        let flat: AnthropicQuotaPolicy = serde_json::from_str(r#"{"fable_7d_gate":true}"#).unwrap();
+        assert!(flat.quota.fable_7d_gate);
+        let both: AnthropicQuotaPolicy =
+            serde_json::from_str(r#"{"quota":{"fable_7d_gate":false},"fable_7d_gate":true}"#)
+                .unwrap();
+        assert!(both.quota.fable_7d_gate, "flat form wins over nested");
     }
 }

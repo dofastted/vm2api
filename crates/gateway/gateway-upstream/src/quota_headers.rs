@@ -65,6 +65,105 @@ pub struct CodexRuntimePersistEvent {
     pub critical: bool,
 }
 
+/// One `anthropic-ratelimit-unified-<window>-*` reading exactly as upstream sent it: the raw
+/// utilization (ratio or percent, not rounded through the scheduler's `f32` percent), the
+/// reset header text and the status string verbatim.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnthropicQuotaWindowHeader {
+    pub utilization: Option<f64>,
+    pub reset: Option<String>,
+    pub status: Option<String>,
+}
+
+impl AnthropicQuotaWindowHeader {
+    fn read(headers: &HeaderMap, window: &str) -> Option<Self> {
+        let name = |field: &str| format!("anthropic-ratelimit-unified-{window}-{field}");
+        let text = |field: &str| {
+            header_str(headers, &name(field))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let w = Self {
+            utilization: text("utilization")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v >= 0.0),
+            reset: text("reset"),
+            status: text("status"),
+        };
+        (w.utilization.is_some() || w.reset.is_some() || w.status.is_some()).then_some(w)
+    }
+}
+
+/// Passive Anthropic unified quota snapshot emitted by the Rust dataplane after every upstream
+/// response, for write-behind into `accounts.extra.unified.headers` (Node's
+/// `accountQuota.ingestHeaders`, `account-quota.mjs:1093`). `sampled_at_ms` is stamped at
+/// ingress so late or out-of-order deliveries can never overwrite a newer stored window.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AnthropicQuotaPersistEvent {
+    pub vm_id: CompactString,
+    /// The scheduler node's `account_session_key` (the account row id) at dispatch time.
+    pub account_id: CompactString,
+    pub sampled_at_ms: u64,
+    /// The hop's request start (`checkResetWindowWrite`'s `startedAtMs`).
+    pub request_started_at_ms: u64,
+    pub http_status: u16,
+    pub five_hour: Option<AnthropicQuotaWindowHeader>,
+    pub seven_day: Option<AnthropicQuotaWindowHeader>,
+    pub seven_day_oi: Option<AnthropicQuotaWindowHeader>,
+    pub representative_claim: Option<String>,
+    pub overage_status: Option<String>,
+}
+
+impl AnthropicQuotaPersistEvent {
+    pub fn window(&self, key: &str) -> Option<&AnthropicQuotaWindowHeader> {
+        match key {
+            "5h" => self.five_hour.as_ref(),
+            "7d" => self.seven_day.as_ref(),
+            "7d_oi" => self.seven_day_oi.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// Extract the passive unified quota snapshot from an Anthropic upstream response; `None` when
+/// the response carries no `anthropic-ratelimit-unified-*` window, claim or overage header.
+pub fn extract_anthropic_quota_persist_event(
+    vm_id: &str,
+    account_id: &str,
+    status: StatusCode,
+    headers: &HeaderMap,
+    sampled_at_ms: u64,
+    request_started_at_ms: u64,
+) -> Option<AnthropicQuotaPersistEvent> {
+    let (vm_id, account_id) = (vm_id.trim(), account_id.trim());
+    if vm_id.is_empty() || account_id.is_empty() {
+        return None;
+    }
+    let text = |name: &str| {
+        header_str(headers, name)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let ev = AnthropicQuotaPersistEvent {
+        vm_id: CompactString::from(vm_id),
+        account_id: CompactString::from(account_id),
+        sampled_at_ms,
+        request_started_at_ms,
+        http_status: status.as_u16(),
+        five_hour: AnthropicQuotaWindowHeader::read(headers, "5h"),
+        seven_day: AnthropicQuotaWindowHeader::read(headers, "7d"),
+        seven_day_oi: AnthropicQuotaWindowHeader::read(headers, "7d_oi"),
+        representative_claim: text("anthropic-ratelimit-unified-representative-claim"),
+        overage_status: text("anthropic-ratelimit-unified-overage-status"),
+    };
+    (ev.five_hour.is_some()
+        || ev.seven_day.is_some()
+        || ev.seven_day_oi.is_some()
+        || ev.representative_claim.is_some()
+        || ev.overage_status.is_some())
+    .then_some(ev)
+}
+
 /// Extended passive telemetry & error classification extracted from an upstream response.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PassiveUpstreamSignals {
@@ -884,13 +983,15 @@ pub fn to_scheduler_quota_headers_with_context(
 }
 
 pub(crate) fn is_proxy_edge_403(text_lower: &str) -> bool {
+    is_edge_challenge(text_lower) || text_lower.contains("proxy") || text_lower.contains("captcha")
+}
+
+fn is_edge_challenge(text_lower: &str) -> bool {
     text_lower.contains("<html")
         || text_lower.contains("<!doctype")
         || text_lower.contains("cloudflare")
         || text_lower.contains("cf-ray")
         || text_lower.contains("just a moment")
-        || text_lower.contains("proxy")
-        || text_lower.contains("captcha")
         || text_lower.contains("turnstile")
         || text_lower.contains("challenge-platform")
 }
@@ -1111,6 +1212,13 @@ pub(crate) fn is_wording_only_ban_text(text_lower: &str) -> bool {
         && !is_structured_permanent_ban_code(text_lower)
 }
 
+pub(crate) fn is_google_location_restriction(text_lower: &str) -> bool {
+    text_lower.contains("unsupported_region")
+        || text_lower.contains("location_unsupported")
+        || text_lower.contains("location_not_supported")
+        || text_lower.contains("unsupported location")
+}
+
 pub(crate) fn extract_structured_upstream_reason(text_lower: &str) -> Option<CompactString> {
     if text_lower.contains("validation_required")
         || text_lower.contains("gemini_account_verification_required")
@@ -1129,10 +1237,7 @@ pub(crate) fn extract_structured_upstream_reason(text_lower: &str) -> Option<Com
         || text_lower.contains("account_suspended")
     {
         Some(CompactString::const_new("ACCOUNT_SUSPENDED"))
-    } else if text_lower.contains("unsupported_region")
-        || text_lower.contains("location_unsupported")
-        || text_lower.contains("unsupported location")
-    {
+    } else if is_google_location_restriction(text_lower) {
         Some(CompactString::const_new("UNSUPPORTED_REGION"))
     } else if text_lower.contains("unsupported_client") {
         Some(CompactString::const_new("UNSUPPORTED_CLIENT"))
@@ -1154,8 +1259,7 @@ fn is_google_auth_dead_403(text_lower: &str) -> bool {
         || text_lower.contains("verification_required")
         || text_lower.contains("requires verification")
         || text_lower.contains("verify your account")
-        || text_lower.contains("location_unsupported")
-        || text_lower.contains("unsupported location")
+        || is_google_location_restriction(text_lower)
         || text_lower.contains("reauth_required")
         || text_lower.contains("permission_denied")
 }
@@ -1239,7 +1343,7 @@ fn is_license_error_text(text_lower: &str) -> bool {
         || text_lower.contains("license_unconfigured")
 }
 
-fn is_overloaded_text(text_lower: &str) -> bool {
+pub(crate) fn is_overloaded_text(text_lower: &str) -> bool {
     text_lower.contains("overloaded_error") || text_lower.contains("overloaded")
 }
 
@@ -1353,10 +1457,7 @@ pub fn parse_passive_upstream_signals(
     let (auth_dead, auth_dead_reason) = if auth_dead_hit {
         let reason = if is_identity_verification_required(&text_lower) {
             CompactString::const_new("verification_required")
-        } else if text_lower.contains("location_unsupported")
-            || text_lower.contains("unsupported location")
-            || text_lower.contains("unsupported_region")
-        {
+        } else if is_google_location_restriction(&text_lower) {
             CompactString::const_new("location_unsupported")
         } else {
             CompactString::const_new("auth_dead")
@@ -1842,19 +1943,36 @@ fn is_gemini_capacity_or_rate_limit_text(text_lower: &str) -> bool {
         || text_lower.contains("too many requests")
 }
 
-fn is_gemini_auth_switch_text(text_lower: &str) -> bool {
-    text_lower.contains("gemini_account_verification_required")
-        || text_lower.contains("validation_required")
-        || text_lower.contains("verification_required")
-        || text_lower.contains("requires verification")
-        || text_lower.contains("verify your account")
-        || text_lower.contains("reauth_required")
-        || text_lower.contains("gemini_location_unsupported")
-        || text_lower.contains("user location is not supported")
+fn gemini_auth_reason(text_lower: &str) -> Option<(&'static str, Option<&'static str>)> {
+    if is_identity_verification_required(text_lower)
+        || text_lower.contains("account verification required")
+        || text_lower.contains("captcha required")
+        || text_lower.contains("captcha_required")
+        || (text_lower.contains("captcha") && text_lower.contains("verify"))
+    {
+        return Some((
+            "gemini_account_verification_required",
+            Some("VALIDATION_REQUIRED"),
+        ));
+    }
+    if is_google_location_restriction(text_lower)
+        || text_lower.contains("unsupported region")
+        || text_lower.contains("location is not supported")
+        || text_lower.contains("region is not supported")
+        || text_lower.contains("not available in your region")
+    {
+        return Some(("gemini_location_unsupported", Some("UNSUPPORTED_REGION")));
+    }
+    (text_lower.contains("reauth_required")
         || text_lower.contains("gemini_auth_failed")
+        || text_lower.contains("auth_dead")
+        || text_lower.contains("authentication_error")
+        || text_lower.contains("invalid api key")
+        || text_lower.contains("invalid x-api-key")
         || text_lower.contains("gemini_oauth_required")
         || text_lower.contains("gemini_client_unsupported")
-        || text_lower.contains("unauthenticated")
+        || text_lower.contains("unauthenticated"))
+    .then_some(("gemini_auth_failed", None))
 }
 
 fn is_gemini_maintenance_draining_text(text_lower: &str) -> bool {
@@ -1889,6 +2007,17 @@ fn is_gemini_proxy_or_transport_text(text_lower: &str) -> bool {
         || is_proxy_edge_403(text_lower)
 }
 
+// Google verification instructions may mention a CAPTCHA or ask the user to
+// disable a proxy. Only explicit transport evidence takes priority over them.
+fn is_gemini_proxy_403(text_lower: &str) -> bool {
+    is_edge_challenge(text_lower)
+        || text_lower.contains("proxy error")
+        || text_lower.contains("proxy_error")
+        || text_lower.contains("proxy_unavailable")
+        || text_lower.contains("proxy authentication required")
+        || text_lower.contains("proxy connection failed")
+}
+
 fn is_gemini_worker_or_timeout_text(text_lower: &str) -> bool {
     text_lower.contains("gemini_native_worker_unavailable")
         || text_lower.contains("gemini_native_bridge_timeout")
@@ -1914,7 +2043,7 @@ fn is_gemini_upstream_switch_text(text_lower: &str) -> bool {
 
 /// Gemini / Google-series SSOT upstream error classifier (aligns with `src/lib/gemini/error-policy.mjs`).
 /// Ensures account/quota/capacity/proxy/worker/upstream errors cool the failing account and switch
-/// accounts, while keeping refusals, context overflow, license errors, and invalid requests terminal.
+/// accounts, while keeping refusals, context overflow, host configuration errors and invalid requests terminal.
 pub fn classify_gemini_upstream_response(
     status: StatusCode,
     headers: &HeaderMap,
@@ -1927,6 +2056,19 @@ pub fn classify_gemini_upstream_response(
     let retry_after_sec =
         parse_retry_after_sec(headers, now_ms).or_else(|| parse_google_retry_after_sec(raw));
 
+    // A proxy can echo an upstream credential error in its own 403 response.
+    // Never let that text install an account lock, including on the SSE path.
+    if code == 403 && is_gemini_proxy_403(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::Transport,
+            retryable: true,
+            reason: CompactString::const_new("gemini_proxy_error"),
+            html_or_edge_403: true,
+            retry_after_sec,
+            ..Default::default()
+        };
+    }
+
     if is_gemini_refusal_text(&text_lower) {
         return UpstreamHttpClassification {
             error_class: ErrorClass::Refusal,
@@ -1936,6 +2078,18 @@ pub fn classify_gemini_upstream_response(
             refusal: true,
             reason: CompactString::const_new("gemini_content_rejected"),
             retry_after_sec: None,
+            ..Default::default()
+        };
+    }
+
+    if code == 403
+        && (text_lower.contains("license_invalid") || text_lower.contains("crag_license_denied"))
+    {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::AuthError,
+            retryable: true,
+            auth_dead: true,
+            reason: CompactString::const_new("crag_license_denied"),
             ..Default::default()
         };
     }
@@ -1982,27 +2136,19 @@ pub fn classify_gemini_upstream_response(
         };
     }
 
-    if is_gemini_auth_switch_text(&text_lower) {
-        let reason = if is_identity_verification_required(&text_lower) {
-            CompactString::const_new("gemini_account_verification_required")
-        } else if text_lower.contains("location_unsupported")
-            || text_lower.contains("unsupported location")
-            || text_lower.contains("unsupported_region")
-        {
-            CompactString::const_new("gemini_location_unsupported")
-        } else {
-            CompactString::const_new("gemini_auth_failed")
-        };
+    if let Some((reason, upstream_reason)) = gemini_auth_reason(&text_lower) {
         return UpstreamHttpClassification {
             error_class: ErrorClass::AuthError,
             retryable: true,
             retry_same_account: false,
             auth_dead: true,
             refusal: false,
-            reason,
+            reason: CompactString::const_new(reason),
             retry_after_sec,
             wording_only_ban: false,
-            upstream_reason: extract_structured_upstream_reason(&text_lower),
+            upstream_reason: upstream_reason
+                .map(CompactString::const_new)
+                .or_else(|| extract_structured_upstream_reason(&text_lower)),
             action_url: extract_google_action_url(raw),
             ..Default::default()
         };
@@ -2182,6 +2328,13 @@ pub fn classify_gemini_upstream_response(
     }
 
     let mut base = classify_upstream_http_response(status, headers, body_snippet, now_ms);
+    // The shared HTTP classifier treats PERMISSION_DENIED and Forbidden as
+    // auth_dead. On Gemini, only the explicit evidence handled above warrants
+    // reauthorization. Keep failover and let the timed penalty expire on its own.
+    if code == 403 && matches!(base.reason.as_str(), "upstream_403" | "auth_dead") {
+        base.reason = CompactString::const_new("upstream_403");
+        base.auth_dead = false;
+    }
     if base.retry_after_sec.is_none() {
         base.retry_after_sec = retry_after_sec;
     }
@@ -2281,7 +2434,30 @@ pub fn apply_upstream_response_telemetry(
     let mode = engine.credential_health_mode_for(&node_key);
     let suppress_wording_ban_lock = mode == scheduler_proto::CredentialHealthMode::Enforce
         && body_snippet.is_some_and(|b| is_wording_only_ban_text(&b.to_ascii_lowercase()));
-    let effective_auth_dead = signals.auth_dead && !suppress_wording_ban_lock;
+    let mut auth_dead_reason = signals.auth_dead.then(|| {
+        signals
+            .auth_dead_reason
+            .unwrap_or_else(|| CompactString::const_new("auth_dead"))
+    });
+    if status == StatusCode::FORBIDDEN && node_key.starts_with("gemini_env:") {
+        // Passive telemetry precedes the release report. Use the same specific
+        // evidence here so that the first observation cannot install a reauth lock.
+        let class = classify_gemini_upstream_response(status, headers, body_snippet, now_ms);
+        auth_dead_reason = match class.reason.as_str() {
+            _ if !class.auth_dead => None,
+            "gemini_auth_failed" | "crag_license_denied" => {
+                Some(CompactString::const_new("auth_dead"))
+            }
+            "gemini_account_verification_required" => {
+                Some(CompactString::const_new("verification_required"))
+            }
+            "gemini_location_unsupported" => Some(CompactString::const_new("location_unsupported")),
+            _ => auth_dead_reason,
+        };
+    }
+    if suppress_wording_ban_lock {
+        auth_dead_reason = None;
+    }
 
     let has_any = util_5h.is_some()
         || util_7d.is_some()
@@ -2289,7 +2465,7 @@ pub fn apply_upstream_response_telemetry(
         || signals.quota.quota_reset_5h_at_ms.is_some()
         || signals.quota.quota_reset_7d_at_ms.is_some()
         || signals.codex_credits.is_some()
-        || effective_auth_dead;
+        || auth_dead_reason.is_some();
 
     if !has_any {
         return None;
@@ -2297,20 +2473,8 @@ pub fn apply_upstream_response_telemetry(
 
     let upd = NodeTelemetryUpdate {
         node_key,
-        schedulable: if effective_auth_dead {
-            Some(false)
-        } else {
-            None
-        },
-        unschedulable_reason: if effective_auth_dead {
-            Some(Some(
-                signals
-                    .auth_dead_reason
-                    .unwrap_or_else(|| CompactString::const_new("auth_dead")),
-            ))
-        } else {
-            None
-        },
+        schedulable: auth_dead_reason.as_ref().map(|_| false),
+        unschedulable_reason: auth_dead_reason.map(Some),
         quota_util_5h_pct: util_5h,
         quota_util_7d_pct: util_7d,
         quota_fable_util_7d_pct: util_fable_7d,
@@ -2344,6 +2508,102 @@ pub fn apply_upstream_response_telemetry(
 mod tests {
     use super::*;
     use http::{HeaderName, HeaderValue};
+
+    fn header_map(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    /// #4016: the passive persist event keeps every unified window (5h / 7d / 7d_oi) verbatim:
+    /// raw ratios (zero included), reset header text and upstream status strings.
+    #[test]
+    fn anthropic_quota_persist_event_keeps_raw_5h_7d_and_7d_oi_windows() {
+        let h = header_map(&[
+            ("anthropic-ratelimit-unified-5h-utilization", "0"),
+            ("anthropic-ratelimit-unified-5h-reset", "1800000000"),
+            ("anthropic-ratelimit-unified-5h-status", "allowed"),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.42"),
+            ("anthropic-ratelimit-unified-7d-reset", "1800500000"),
+            ("anthropic-ratelimit-unified-7d-status", "allowed_warning"),
+            ("anthropic-ratelimit-unified-7d_oi-utilization", "0.13"),
+            ("anthropic-ratelimit-unified-7d_oi-reset", "1800600000"),
+            ("anthropic-ratelimit-unified-7d_oi-status", "allowed"),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "five_hour",
+            ),
+            ("anthropic-ratelimit-unified-overage-status", "rejected"),
+        ]);
+        let ev = extract_anthropic_quota_persist_event(
+            " vm-a ",
+            "acct-a",
+            StatusCode::OK,
+            &h,
+            1_700_000_000_123,
+            1_700_000_000_000,
+        )
+        .expect("unified headers present");
+        assert_eq!(ev.vm_id, "vm-a");
+        assert_eq!(ev.account_id, "acct-a");
+        assert_eq!(ev.sampled_at_ms, 1_700_000_000_123);
+        assert_eq!(ev.request_started_at_ms, 1_700_000_000_000);
+        assert_eq!(ev.http_status, 200);
+        assert_eq!(
+            ev.five_hour,
+            Some(AnthropicQuotaWindowHeader {
+                utilization: Some(0.0),
+                reset: Some("1800000000".into()),
+                status: Some("allowed".into()),
+            })
+        );
+        let w7 = ev.window("7d").unwrap();
+        assert_eq!(w7.utilization, Some(0.42), "no f32 percent round trip");
+        assert_eq!(w7.status.as_deref(), Some("allowed_warning"));
+        let oi = ev.window("7d_oi").unwrap();
+        assert_eq!(oi.utilization, Some(0.13));
+        assert_eq!(oi.reset.as_deref(), Some("1800600000"));
+        assert_eq!(ev.representative_claim.as_deref(), Some("five_hour"));
+        assert_eq!(ev.overage_status.as_deref(), Some("rejected"));
+    }
+
+    #[test]
+    fn anthropic_quota_persist_event_requires_unified_headers_and_identity() {
+        let none = header_map(&[("anthropic-ratelimit-requests-remaining", "10")]);
+        assert!(
+            extract_anthropic_quota_persist_event("vm", "acct", StatusCode::OK, &none, 1, 1)
+                .is_none()
+        );
+        let some = header_map(&[("anthropic-ratelimit-unified-5h-status", "rejected")]);
+        assert!(
+            extract_anthropic_quota_persist_event("", "acct", StatusCode::OK, &some, 1, 1)
+                .is_none()
+        );
+        assert!(
+            extract_anthropic_quota_persist_event("vm", " ", StatusCode::OK, &some, 1, 1).is_none()
+        );
+        let ev = extract_anthropic_quota_persist_event(
+            "vm",
+            "acct",
+            StatusCode::TOO_MANY_REQUESTS,
+            &some,
+            1,
+            1,
+        )
+        .unwrap();
+        assert_eq!(ev.http_status, 429);
+        assert_eq!(
+            ev.five_hour.unwrap().status.as_deref(),
+            Some("rejected"),
+            "status-only window still surfaces"
+        );
+        assert!(ev.seven_day.is_none());
+    }
 
     #[test]
     fn parse_retry_after_sec_supports_http_date_imf_fixdate_rfc850_and_asctime() {
@@ -2614,6 +2874,151 @@ mod tests {
             0,
         );
         assert!(!generic_409.retryable);
+    }
+
+    #[test]
+    fn gemini_generic_403_does_not_prelock_inference() {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        for body in [
+            "Forbidden",
+            "access denied",
+            "PERMISSION_DENIED",
+            "permission_error",
+            "",
+        ] {
+            let class = classify_gemini_upstream_response(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(body),
+                0,
+            );
+            assert_eq!(class.error_class, ErrorClass::AuthError);
+            assert!(!class.auth_dead && class.retryable, "{body}");
+            assert!(
+                apply_upstream_response_telemetry(
+                    &engine,
+                    "gemini_env:a".into(),
+                    StatusCode::FORBIDDEN,
+                    &HeaderMap::new(),
+                    Some(body)
+                )
+                .is_none()
+            );
+        }
+        for body in [
+            "authentication_error",
+            "gemini_auth_failed",
+            "reauth_required",
+            "license_invalid",
+            "crag_license_denied",
+        ] {
+            let class = classify_gemini_upstream_response(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(body),
+                0,
+            );
+            assert!(class.auth_dead && class.retryable, "{body}");
+        }
+    }
+
+    #[test]
+    fn gemini_review_verification_beats_incidental_proxy_and_captcha() {
+        for body in [
+            "VALIDATION_REQUIRED: verify your account with captcha",
+            "Identity verification is required. Disable your proxy.",
+            "Account verification required: complete the CAPTCHA",
+        ] {
+            let class = classify_gemini_canonical_error(403, "PERMISSION_DENIED", body);
+            assert_eq!(
+                class.reason, "gemini_account_verification_required",
+                "{body}"
+            );
+            assert_eq!(
+                class.upstream_reason.as_deref(),
+                Some("VALIDATION_REQUIRED")
+            );
+            assert!(!class.html_or_edge_403 && class.auth_dead);
+        }
+        for body in [
+            "proxy error: VALIDATION_REQUIRED",
+            "<html>captcha</html>",
+            "gemini_proxy_unavailable",
+        ] {
+            let class = classify_gemini_canonical_error(403, "PERMISSION_DENIED", body);
+            assert_eq!(class.error_class, ErrorClass::Transport);
+            assert!(class.html_or_edge_403 && !class.auth_dead);
+        }
+    }
+
+    #[test]
+    fn gemini_review_plain_region_rejection_keeps_location_reason() {
+        for body in [
+            "User location is not supported for the API use.",
+            "Unsupported region",
+            "Unsupported location",
+            "UNSUPPORTED_REGION",
+            "LOCATION_NOT_SUPPORTED",
+            "USER_LOCATION_UNSUPPORTED",
+            "This service is not available in your region.",
+        ] {
+            let class = classify_gemini_upstream_response(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(body),
+                0,
+            );
+            assert_eq!(class.reason, "gemini_location_unsupported", "{body}");
+            assert_eq!(class.upstream_reason.as_deref(), Some("UNSUPPORTED_REGION"));
+            assert!(!class.html_or_edge_403 && class.auth_dead);
+        }
+    }
+
+    #[test]
+    fn gemini_review_proxy_403_precedes_credential_text() {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        for evidence in [
+            "gemini_auth_failed",
+            "license_invalid",
+            "crag_license_denied",
+            "VALIDATION_REQUIRED",
+            "ACCOUNT_SUSPENDED",
+            "organization has been disabled",
+        ] {
+            let body = format!("proxy error: {evidence}");
+            let class = classify_gemini_upstream_response(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(&body),
+                1000,
+            );
+            assert_eq!(class.error_class, ErrorClass::Transport, "{evidence}");
+            assert!(!class.auth_dead && class.html_or_edge_403);
+            assert!(
+                apply_upstream_response_telemetry(
+                    &engine,
+                    "gemini_env:proxy".into(),
+                    StatusCode::FORBIDDEN,
+                    &HeaderMap::new(),
+                    Some(&body),
+                )
+                .is_none(),
+                "{evidence}"
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_health_invalid_license_switches_accounts() {
+        let failure = classify_gemini_upstream_response(
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            Some(r#"{"error":{"type":"license_invalid"}}"#),
+            1000,
+        );
+        assert_eq!(failure.reason, "crag_license_denied");
+        assert_eq!(failure.error_class, ErrorClass::AuthError);
+        assert!(failure.auth_dead && failure.retryable && !failure.retry_same_account);
     }
 
     #[test]

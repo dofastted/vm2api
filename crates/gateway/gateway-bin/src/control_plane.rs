@@ -195,6 +195,66 @@ impl MutationObserver for GatewayMutationObserver {
     }
 }
 
+/// Load every PG `accounts` row into the hot account book. Rows the book observed more recently
+/// keep their newer windows (`AccountQuotaBook::load`).
+async fn hydrate_account_book(store: &Vm2Store, book: &AccountQuotaBook) {
+    match store.accounts().list().await {
+        Ok(rows) => {
+            for row in rows {
+                if let Ok(Value::Object(m)) = serde_json::to_value(&row) {
+                    book.load(m);
+                }
+            }
+        }
+        Err(e) => warn!(error = %e, "[quota] account book hydrate from PG failed"),
+    }
+}
+
+/// While the Rust dataplane owns Anthropic the control plane omits dynamic quota telemetry:
+/// re-enter the persisted windows into the scheduler gate (#4016).
+fn seed_scheduler_quota(engine: &SchedulerEngine, book: &AccountQuotaBook) {
+    let seeded = crate::cp_wire::quota_feed::seed_scheduler_from_accounts(
+        engine,
+        book.accounts(),
+        now_ms() as f64,
+    );
+    info!(
+        seeded,
+        "[quota] persisted Claude windows seeded into the scheduler"
+    );
+}
+
+/// While the Rust dataplane owns Codex the control plane omits dynamic Codex quota telemetry:
+/// re-enter each slot's persisted GPT quota reading (vm.json merged with `codex_slot_runtime`).
+async fn seed_scheduler_codex_quota(engine: &SchedulerEngine, store: &Vm2Store, vms_dir: &str) {
+    let runtime_repo = store.codex_slot_runtime();
+    let mut slots = Vec::new();
+    for (_, rec) in scan_vm_records(vms_dir).0 {
+        let vm = vm_value(&rec);
+        if !vm2_schedcfg::codex::is_codex_vm(&vm) {
+            continue;
+        }
+        let id = vm.get("id").and_then(Value::as_str).unwrap_or_default();
+        let runtime = match runtime_repo.get(id).await {
+            Ok(row) => row.and_then(|r| serde_json::to_value(r).ok()),
+            Err(e) => {
+                warn!(vm_id = id, error = %e, "[quota] codex_slot_runtime read failed; seeding from vm.json");
+                None
+            }
+        };
+        slots.push((vm, runtime));
+    }
+    let seeded = crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots(
+        engine,
+        slots,
+        now_ms(),
+    );
+    info!(
+        seeded,
+        "[quota] persisted Codex readings seeded into the scheduler"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ControlPlaneRuntime
 
@@ -212,6 +272,10 @@ pub struct ControlPlaneRuntime {
     monitors: Arc<Monitors>,
     retention: Arc<Retention>,
     quota_flusher: QuotaFlusher,
+    /// #4016: re-hydrated from PG at promotion (a standby's rows date from its own boot).
+    account_quota_book: Arc<AccountQuotaBook>,
+    engine: Arc<SchedulerEngine>,
+    anthropic_dataplane: bool,
     lifecycle_flusher: LifecycleFlusher,
     cluster: Arc<ClusterManager>,
     credentials: Arc<HostCredentialsService>,
@@ -491,13 +555,7 @@ impl ControlPlaneRuntime {
         // 7. P6Runtime + AccountQuotaBook (hydrated from PG) + Usage plane + PR #4294 Codex.
         let quota_flusher = QuotaFlusher::new(vm2_store.clone());
         let account_quota_book = AccountQuotaBook::new(Some(quota_flusher.clone()));
-        if let Ok(rows) = vm2_store.accounts().list().await {
-            for row in rows {
-                if let Ok(Value::Object(m)) = serde_json::to_value(&row) {
-                    account_quota_book.load(m);
-                }
-            }
-        }
+        hydrate_account_book(&vm2_store, &account_quota_book).await;
         let codex_cred = Arc::new(GatewaySlotCredRuntime::new(
             cfg.project_root.clone(),
             Arc::clone(&vm_store),
@@ -523,6 +581,28 @@ impl ControlPlaneRuntime {
         });
         let usage_plane = p6_runtime.usage_plane();
         p6_runtime.attach_official_cc_hooks();
+
+        // 7b. #4016: passive Anthropic quota windows from the Rust dataplane → account book
+        //     (+ `QuotaFlusher` → PG) → panel `event: quota` feed (attached once the panel
+        //     exists). After a restart the persisted windows re-enter the scheduler gate.
+        let quota_feed = crate::cp_wire::quota_feed::QuotaFeed::new(Arc::new(
+            crate::cp_wire::quota_feed::RuntimeQuotaSource {
+                rt: Arc::clone(&p6_runtime),
+            },
+        ));
+        let _ = p6_runtime.quota_feed.set(Arc::clone(&quota_feed));
+        {
+            let rt = Arc::clone(&p6_runtime);
+            wired.attach_anthropic_quota_sink(Arc::new(move |ev| {
+                crate::cp_wire::quota_feed::ingest_passive(&rt, &ev);
+            }));
+        }
+        if cfg.dataplane_platforms.anthropic {
+            seed_scheduler_quota(&engine, &account_quota_book);
+        }
+        if cfg.dataplane_platforms.codex {
+            seed_scheduler_codex_quota(&engine, &vm2_store, &vm_store.vms_dir()).await;
+        }
         let _ = routing_hooks.usage_plane.set(Arc::clone(&usage_plane));
         {
             let uc = Arc::clone(&usage_plane.cache);
@@ -605,6 +685,20 @@ impl ControlPlaneRuntime {
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
         });
+        // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
+        // same `queryOpenaiQuota(rotate)` hop as `openai-quota/refresh`.
+        {
+            let cp = Arc::clone(&cp_routes_state);
+            let _ = usage_plane
+                .host
+                .codex_quota
+                .set(Arc::new(move |vm_id: String| {
+                    let cp = Arc::clone(&cp);
+                    Box::pin(async move {
+                        crate::cp_routes::vm_codex::query_openai_quota_for_slot(&cp, &vm_id).await
+                    })
+                }));
+        }
 
         // 9. Scheduler event hub, `GateRebuild` mutation observer, `LateMonitors`, and full
         //    `cp_wire::panel::build` assembly.
@@ -683,7 +777,7 @@ impl ControlPlaneRuntime {
                 routing: Arc::clone(&live_routing),
                 loopback_router,
                 api_key: master_api_key.unwrap_or_default(),
-                quota: account_quota_book,
+                quota: Arc::clone(&account_quota_book),
                 engine: Arc::clone(&engine),
                 on_resync: Arc::clone(&on_resync),
                 store: vm2_store.clone(),
@@ -736,6 +830,9 @@ impl ControlPlaneRuntime {
         }
 
         let panel_state = panel_parts.state;
+        quota_feed.attach(Arc::new(crate::cp_wire::quota_feed::PanelQuotaSink {
+            panel: panel_state.clone(),
+        }));
         panel_state
             .lifecycle
             .set_role(panel_role_from_gateway(initial_gw_role));
@@ -770,6 +867,7 @@ impl ControlPlaneRuntime {
                 gemini_plane: &gemini_plane,
                 monitors: Arc::clone(&monitors),
                 lifecycle_flusher: lifecycle_flusher.clone(),
+                quota_flusher: quota_flusher.clone(),
                 crs_mock,
             },
         );
@@ -854,6 +952,9 @@ impl ControlPlaneRuntime {
             monitors,
             retention,
             quota_flusher,
+            account_quota_book,
+            engine: Arc::clone(&engine),
+            anthropic_dataplane: cfg.dataplane_platforms.anthropic,
             lifecycle_flusher,
             cluster,
             credentials,
@@ -1044,6 +1145,12 @@ impl ControlPlaneRuntime {
         self.panel_state.lifecycle.set_role(HandoverRole::Leader);
         self.host.reload_stores().await;
         self.gemini_plane.reload_stores(&self.vm2_store).await;
+        // The old leader flushed its account rows during demote: pick them up so the first
+        // passive snapshot does not queue this standby's boot-time copy back over PG (#4016).
+        hydrate_account_book(&self.vm2_store, &self.account_quota_book).await;
+        if self.anthropic_dataplane {
+            seed_scheduler_quota(&self.engine, &self.account_quota_book);
+        }
         self.monitors.schedule.reload();
         self.cluster.set_leader(true);
         if let Err(e) = self.cluster.promote_to_leader().await {

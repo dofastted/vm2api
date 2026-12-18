@@ -93,6 +93,12 @@ pub trait IdentitySource: Send + Sync {
     ) -> Result<Option<JsObject>, StepError> {
         Ok(None)
     }
+    /// Whether [`Self::computer_pack`] can rebuild `prev`'s computer, checked before the slot is
+    /// torn down: a pinned spec / corpus copy that is missing or altered, or a kin-computer that
+    /// cannot take it, refuses the reset (409) while the slot still runs.
+    fn preflight_rebuild(&self, _prev: &JsObject) -> Result<(), StepError> {
+        Ok(())
+    }
 }
 
 /// `applyGeneratedFingerprint(prev, generated)` (identity/workstation-fingerprint.mjs:88).
@@ -116,6 +122,7 @@ pub fn apply_generated_fingerprint(prev: &JsObject, generated: &JsObject) -> JsO
         "linux_kernel",
         "timezone",
         "locale",
+        "macos_persona",
     ] {
         put(&mut next, k, generated.get(k));
     }
@@ -135,6 +142,9 @@ pub fn apply_generated_fingerprint(prev: &JsObject, generated: &JsObject) -> JsO
         if crate::kind::is_valid_slot_username(u) {
             next.set("username", u.clone());
         }
+    }
+    if generated.get("kvm_custom_user") == Some(&JsValue::Bool(true)) {
+        next.set("kvm_custom_user", true);
     }
     for k in ["guest_uid", "guest_gid"] {
         if let Some(JsValue::Number(n)) = generated.get(k) {
@@ -633,6 +643,13 @@ pub fn build_recreated_vm_record(
         "dataplane",
         "crag_kernel_version",
         "persona_preset",
+        "computer_os",
+        "target_computer_os",
+        // A slot built from a hand-filled spec / user corpus rebuilds from its pinned copy.
+        "computer_source",
+        "computer_spec_id",
+        "computer_db_id",
+        "computer_spec_snapshot",
         "node_id",
         "owner_user_id",
         "origin",
@@ -943,20 +960,77 @@ impl SlotLifecycle {
 
     /// `recreateVmFiles(projectRoot, prev, { mode })` with the recycle bin. `prepared` is the
     /// bin entry [`Self::reset_route`] made before the teardown (`None`: no `vms/<id>/`).
+    /// Returns the rebuilt record and the bin entry holding the old tree: the caller keeps it
+    /// as the backup until the slot is up again ([`Self::roll_back_reset`] on any failure).
     async fn recreate_files(
         &self,
         prev: &JsObject,
         keep: bool,
         prepared: Option<crate::trash::Prepared>,
-    ) -> Result<JsObject, StepError> {
+    ) -> Result<(JsObject, Option<crate::trash::TrashEntry>), StepError> {
         let id = str_or_empty(prev.get("id"));
         let slot_dir = Path::new(&self.deps.project_root).join("vms").join(&id);
         let entry = match prepared {
             Some(p) => Some(self.deps.trash.commit(p).map_err(|e| trash_failed(&e))?),
             None => None,
         };
+        match self
+            .rebuild_files(prev, keep, entry.as_ref(), &slot_dir)
+            .await
+        {
+            Ok(vm) => Ok((vm, entry)),
+            Err(e) => Err(self.roll_back_reset(prev, entry.as_ref(), e).await),
+        }
+    }
+
+    /// Undo a reset that failed after the teardown (rebuild, exit boot or start): whatever was
+    /// rebuilt goes, the old tree comes back from the bin entry (which is then removed) and the
+    /// old record is written back. Returns the error to answer with: `err` itself, or
+    /// `reset_rollback_failed` when the old tree or record could not be put back (the bin entry
+    /// is then kept, nothing is swallowed).
+    async fn roll_back_reset(
+        &self,
+        prev: &JsObject,
+        entry: Option<&crate::trash::TrashEntry>,
+        err: StepError,
+    ) -> StepError {
+        let id = str_or_empty(prev.get("id"));
+        let slot_dir = Path::new(&self.deps.project_root).join("vms").join(&id);
+        if let Some(entry) = entry {
+            if !self.put_back_reset_tree(&slot_dir, entry) {
+                return StepError::new(
+                    500,
+                    "reset_rollback_failed",
+                    &format!(
+                        "{}；旧槽位目录未能放回，回收站条目 {} 已保留",
+                        err.message, entry.entry
+                    ),
+                );
+            }
+        }
+        if self.read(&id).as_ref() != Some(prev) {
+            if let Err(w) = self.write(&id, prev).await {
+                return StepError::new(
+                    500,
+                    "reset_rollback_failed",
+                    &format!("{}；旧槽位记录写回失败：{}", err.message, w.message),
+                );
+            }
+        }
+        err
+    }
+
+    /// The part of [`Self::recreate_files`] after the old tree is in the bin.
+    async fn rebuild_files(
+        &self,
+        prev: &JsObject,
+        keep: bool,
+        entry: Option<&crate::trash::TrashEntry>,
+        slot_dir: &Path,
+    ) -> Result<JsObject, StepError> {
+        let id = str_or_empty(prev.get("id"));
         if keep {
-            if let Some(e) = &entry {
+            if let Some(e) = entry {
                 let old = Path::new(&self.deps.trash.trash_dir())
                     .join(&e.entry)
                     .join(SLOT_SUBDIR);
@@ -1120,6 +1194,24 @@ impl SlotLifecycle {
         Ok(vm)
     }
 
+    /// Undo a reset's move into the bin: anything the rebuild left in `vms/<id>/` goes, the old
+    /// tree comes back from the entry, and the entry is removed.
+    /// `true`: the old tree is back.
+    fn put_back_reset_tree(&self, slot_dir: &Path, entry: &crate::trash::TrashEntry) -> bool {
+        let from = Path::new(&self.deps.trash.trash_dir())
+            .join(&entry.entry)
+            .join(SLOT_SUBDIR);
+        if fs::symlink_metadata(&from).is_err() {
+            return false;
+        }
+        let _ = fs::remove_dir_all(slot_dir);
+        if fs::rename(&from, slot_dir).is_ok() {
+            let _ = fs::remove_dir_all(Path::new(&self.deps.trash.trash_dir()).join(&entry.entry));
+            return true;
+        }
+        false
+    }
+
     /// `POST /vms/:id/reset { mode }` (exclusive job).
     pub(crate) async fn reset_route(
         &self,
@@ -1140,6 +1232,11 @@ impl SlotLifecycle {
             .or_else(|| prev.get("account_uuid"))
             .filter(|v| v.truthy())
             .map(JsValue::to_js_string);
+        // A traits reset rebuilds the computer: everything that rebuild needs is checked while
+        // the slot still runs (Codex round 1 P1-5).
+        if !keep && !is_host_runtime(&prev_val) {
+            self.deps.identity.preflight_rebuild(&prev)?;
+        }
         // SLOTDEL: the bin entry for the old tree before the teardown, so a bin that cannot take
         // it (other filesystem) refuses the reset while the slot is still running.
         let slot_dir = Path::new(&self.deps.project_root).join("vms").join(id);
@@ -1164,7 +1261,7 @@ impl SlotLifecycle {
                 gone.error.as_deref().unwrap_or("destroy failed"),
             ));
         }
-        let mut vm = self.recreate_files(&prev, keep, prepared).await?;
+        let (mut vm, backup) = self.recreate_files(&prev, keep, prepared).await?;
         if !keep {
             if let Some(p) = pending_auto_stop(&prev) {
                 self.auto_close_cancelled(&prev, id, &p, "vm_reset", actor);
@@ -1208,6 +1305,8 @@ impl SlotLifecycle {
                 // The reset route's own wording (panel-routes.mjs:7678), not powerOnSlot's.
                 err.message = "No healthy SOCKS5 is available for this VM".into();
             }
+            // The old tree and record come back (Codex round 2 P1-5), then stay stopped.
+            let err = self.roll_back_reset(&prev, backup.as_ref(), err).await;
             self.note_reset_failure(id, &gone.action);
             vm = self
                 .patch(id, |r| {
@@ -1243,6 +1342,27 @@ impl SlotLifecycle {
             )
             .await;
         if !boot.ok {
+            // Whatever the start left running goes, then the old tree and record come back
+            // (Codex round 2 P1-5): a reset either completes or leaves the slot as it was.
+            let err = StepError::new(
+                500,
+                boot.code.as_deref().unwrap_or("runtime_start_failed"),
+                boot.error.as_deref().unwrap_or("runtime start failed"),
+            );
+            let undo = self.deps.runtime.destroy(&vm, false).await;
+            let err = if undo.ok {
+                self.roll_back_reset(&prev, backup.as_ref(), err).await
+            } else {
+                StepError::new(
+                    500,
+                    "reset_rollback_failed",
+                    &format!(
+                        "{}；新容器未能拆除：{}",
+                        err.message,
+                        undo.error.as_deref().unwrap_or("destroy failed")
+                    ),
+                )
+            };
             self.patch(id, |r| {
                 r.set("status", "stopped");
                 Patch::Mutated
@@ -1259,20 +1379,8 @@ impl SlotLifecycle {
             d.set("message", msg);
             self.mark_unschedulable(id, "runtime_start_failed", Some(JsValue::Object(d)))
                 .await;
-            if gone.action != "absent" {
-                self.note_reset_failure(id, &gone.action);
-                return Err(StepError::new(
-                    500,
-                    boot.code.as_deref().unwrap_or("runtime_start_failed"),
-                    boot.error.as_deref().unwrap_or("runtime start failed"),
-                ));
-            }
-            extra.set("recreated", true);
-            return Ok(Done {
-                vm: self.read(id),
-                extra,
-                status: 200,
-            });
+            self.note_reset_failure(id, &gone.action);
+            return Err(err);
         }
         self.patch(id, |r| {
             r.set("status", "running");

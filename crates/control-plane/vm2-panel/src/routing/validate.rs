@@ -252,6 +252,15 @@ pub fn websocket(body: &Value) -> VResult {
                         ));
                     }
                 }
+                "account_max_concurrency" => {
+                    let ok = matches!(int_of(Some(v)), Some(n) if (1.0..=1024.0).contains(&n));
+                    if !ok {
+                        return Err(bad(
+                            "invalid_codex_quota",
+                            "codex.quota.account_max_concurrency must be between 1 and 1024",
+                        ));
+                    }
+                }
                 "max_rpm" => {
                     let ok = matches!(int_of(Some(v)), Some(n) if (0.0..=1_000_000.0).contains(&n));
                     if !ok {
@@ -1355,6 +1364,17 @@ pub fn vm_config(patch: Js<'_>) -> Result<(), String> {
     }
     if p.contains_key("default_runtime") && !s_in(p.get("default_runtime"), &["docker", "kvm"]) {
         return inv("default_runtime", "必须是 docker 或 kvm");
+    }
+    if p.contains_key("default_computer_os")
+        && vm2_core::routing::normalize::normalize_computer_os(
+            p.get("default_computer_os").and_then(Value::as_str),
+        )
+        .is_none()
+    {
+        return inv(
+            "default_computer_os",
+            "必须是 macos、linux、windows 或 auto",
+        );
     }
     if p.contains_key("allow_tcg") && !is_bool(p.get("allow_tcg")) {
         return inv("allow_tcg", "必须是布尔值");

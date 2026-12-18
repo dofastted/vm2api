@@ -1,0 +1,764 @@
+use super::{GatewayDataPlane, localized_error_response};
+use crate::handover::HandoverCoordinator;
+use axum::http::Uri;
+use axum::http::header::{self, HeaderValue};
+use axum::response::Response;
+use compact_str::CompactString;
+use gateway_ir::WireProtocol;
+use gateway_proto::StrictOfficialUserId;
+use gateway_store::{
+    ApiKeyAuthRecord, AuthStore, ConcurrencyPermit, MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX,
+    QuotaCheckVerdict, RpmCheckResult, RpmReservation, StoreError, check_api_key_quota,
+};
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use tracing::warn;
+
+const RATE_LIMITER_MAX_BUCKETS: usize = 10_000;
+
+#[derive(Clone, Debug)]
+struct RateBucket {
+    tokens: f64,
+    last: Instant,
+}
+
+/// Global token-bucket rate limiter matching `src/lib/core/security.mjs:61-94` (`createRateLimiter`)
+/// and `src/server.mjs` (`requireAuthAsync`):
+/// - `capacity <= 0 || refill_per_sec <= 0` disables limiting.
+/// - Bounded to `10_000` buckets (sweeps refilled buckets first, then evicts oldest).
+/// - Panel sessions (`__panel:<user>__`) are always bucketed under `panel:<user>`.
+/// - Master Key (`__master__`) is unlimited unless `rate_capacity_explicit == true` (`KIN_RATE_CAP` set).
+/// - Managed API keys follow their own panel limits (quota/window/concurrency).
+#[derive(Clone, Debug)]
+pub struct GatewayRateLimiter {
+    capacity: f64,
+    refill_per_sec: f64,
+    rate_capacity_explicit: bool,
+    buckets: Arc<Mutex<HashMap<String, RateBucket>>>,
+}
+
+impl GatewayRateLimiter {
+    pub fn new(capacity: f64, refill_per_sec: f64, rate_capacity_explicit: bool) -> Self {
+        Self {
+            capacity,
+            refill_per_sec,
+            rate_capacity_explicit,
+            buckets: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.capacity.is_finite()
+            && self.refill_per_sec.is_finite()
+            && self.capacity > 0.0
+            && self.refill_per_sec > 0.0
+    }
+
+    pub fn bucket_count(&self) -> usize {
+        self.buckets.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    /// Consume 1 token for `bucket_key`; returns `Err(retry_after_sec)` when rate-limited.
+    pub fn allow(&self, bucket_key: &str) -> Result<(), u64> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(bucket) = guard.get_mut(bucket_key) {
+            let elapsed = now.saturating_duration_since(bucket.last).as_secs_f64();
+            bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            bucket.last = now;
+            if bucket.tokens < 1.0 {
+                let deficit = (1.0 - bucket.tokens).max(0.0);
+                let retry_after = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+                return Err(retry_after);
+            }
+            bucket.tokens -= 1.0;
+            return Ok(());
+        }
+
+        if guard.len() >= RATE_LIMITER_MAX_BUCKETS {
+            let cap = self.capacity;
+            let refill = self.refill_per_sec;
+            guard.retain(|_, b| {
+                let elapsed = now.saturating_duration_since(b.last).as_secs_f64();
+                b.tokens + elapsed * refill < cap
+            });
+            if guard.len() >= RATE_LIMITER_MAX_BUCKETS {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.last)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+
+        if self.capacity < 1.0 {
+            let deficit = (1.0 - self.capacity).max(0.0);
+            let retry_after = (deficit / self.refill_per_sec).ceil().max(1.0) as u64;
+            return Err(retry_after);
+        }
+        guard.insert(
+            bucket_key.to_owned(),
+            RateBucket {
+                tokens: self.capacity - 1.0,
+                last: now,
+            },
+        );
+        Ok(())
+    }
+
+    /// Apply Node `requireAuthAsync` rate-limit semantics to an authenticated key record.
+    pub fn check_authenticated(&self, api_key: &ApiKeyAuthRecord) -> Result<(), u64> {
+        if !self.is_enabled() {
+            return Ok(());
+        }
+        if api_key.id == MASTER_API_KEY_ID {
+            if self.rate_capacity_explicit {
+                let key = format!("master:{}", api_key.key_hash);
+                return self.allow(&key);
+            }
+            return Ok(());
+        }
+        if let Some(user) = api_key
+            .id
+            .strip_prefix(PANEL_SESSION_KEY_PREFIX)
+            .and_then(|s| s.strip_suffix("__"))
+        {
+            let key = format!("panel:{user}");
+            return self.allow(&key);
+        }
+        Ok(())
+    }
+}
+
+fn extract_panel_token(headers: &http::HeaderMap) -> Option<String> {
+    if let Some(v) = headers.get("x-panel-token").and_then(|v| v.to_str().ok()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+    if let Some(cookie_hdr) = headers.get(header::COOKIE).and_then(|v| v.to_str().ok()) {
+        for part in cookie_hdr.split(';') {
+            let trimmed = part.trim();
+            if let Some(val) = trimmed.strip_prefix("kin_panel_token=") {
+                let tok = val.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn extract_api_key_token_with_uri(
+    headers: &http::HeaderMap,
+    uri: Option<&Uri>,
+) -> Option<String> {
+    if let Some(panel_tok) = extract_panel_token(headers) {
+        return Some(panel_tok);
+    }
+    for hdr_name in ["x-api-key", "x-goog-api-key"] {
+        if let Some(v) = headers.get(hdr_name).and_then(|v| v.to_str().ok()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = auth.trim();
+        if let Some(rest) = trimmed
+            .strip_prefix("Bearer ")
+            .or_else(|| trimmed.strip_prefix("bearer "))
+        {
+            let token = rest.trim();
+            if !token.is_empty() {
+                return Some(token.to_owned());
+            }
+        }
+    }
+    if let Some(q) = uri.and_then(|u| u.query()) {
+        for pair in q.split('&') {
+            if let Some(val) = pair.strip_prefix("key=") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn current_time_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn extract_client_ip(headers: &http::HeaderMap) -> Option<CompactString> {
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        if let Some(first) = xff
+            .split(',')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(CompactString::from(first));
+        }
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from)
+}
+
+pub(crate) fn extract_device_id(
+    headers: &http::HeaderMap,
+    user_id: Option<&StrictOfficialUserId>,
+) -> Option<CompactString> {
+    if let Some(uid) = user_id {
+        if !uid.device_id.is_empty() {
+            return Some(CompactString::from(uid.device_id.as_str()));
+        }
+    }
+    headers
+        .get("x-device-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(CompactString::from)
+}
+
+/// Resolve `origin_pool_id` for `/v1/agent/sessions`:
+/// Only master/admin-panel sessions (`api_key.is_master_session()`) may pick an arbitrary pool via
+/// `x-vm2api-pool` when unbound; managed keys may ONLY select pools explicitly authorized in
+/// `allowed_pool_ids` / `default_pool_id`, falling back to their bound default or `__virtual_claude__`.
+pub fn resolve_origin_pool_id(
+    headers: &http::HeaderMap,
+    api_key: &ApiKeyAuthRecord,
+) -> CompactString {
+    let requested = headers
+        .get("x-vm2api-pool")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    api_key
+        .resolve_requested_pool_id(requested)
+        .unwrap_or_else(|| CompactString::const_new("__virtual_claude__"))
+}
+
+pub(crate) fn flatten_headers_lowercase(headers: &http::HeaderMap) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (k, v) in headers {
+        if let Ok(s) = v.to_str() {
+            out.insert(k.as_str().to_ascii_lowercase(), s.to_owned());
+        }
+    }
+    out
+}
+
+pub(crate) async fn authenticate_and_check_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, true)
+        .await
+        .map(|(rec, _)| rec)
+}
+
+pub(crate) async fn authenticate_and_peek_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+) -> Result<ApiKeyAuthRecord, Response> {
+    authenticate_and_gate_quota(dp, rate_limiter, headers, uri, proto, false)
+        .await
+        .map(|(rec, _)| rec)
+}
+
+pub(crate) async fn rollback_rpm_bounded(
+    dp: &GatewayDataPlane,
+    handover: &Arc<HandoverCoordinator>,
+    key_id: &str,
+    reservation: RpmReservation,
+    deadline: tokio::time::Instant,
+) {
+    let auth_store = Arc::clone(&dp.auth_store);
+    let key_id = key_id.to_owned();
+    let inflight_rb = handover.track_request();
+    let mut rb_task = tokio::spawn(async move {
+        let _inflight = inflight_rb;
+        auth_store
+            .rollback_rpm_reservation(key_id.as_str(), reservation)
+            .await;
+    });
+    let wait_until = std::cmp::min(
+        deadline,
+        tokio::time::Instant::now() + std::time::Duration::from_millis(500),
+    );
+    if tokio::time::Instant::now() < wait_until {
+        let _ = tokio::time::timeout_at(wait_until, &mut rb_task).await;
+    }
+}
+
+struct PendingRpmChargeGuard {
+    handover: Arc<HandoverCoordinator>,
+    auth_store: Arc<dyn AuthStore>,
+    key_id: CompactString,
+    task: Option<tokio::task::JoinHandle<Result<RpmCheckResult, StoreError>>>,
+}
+
+impl PendingRpmChargeGuard {
+    fn disarm(&mut self) {
+        self.task = None;
+    }
+}
+
+impl Drop for PendingRpmChargeGuard {
+    fn drop(&mut self) {
+        let Some(task) = self.task.take() else {
+            return;
+        };
+        let inflight = self.handover.track_request();
+        let auth_store = Arc::clone(&self.auth_store);
+        let key_id = self.key_id.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _inflight = inflight;
+                if let Ok(Ok(res)) = task.await {
+                    if let Some(reservation) = res.reservation_for_rollback() {
+                        auth_store
+                            .rollback_rpm_reservation(key_id.as_str(), reservation)
+                            .await;
+                    }
+                }
+            });
+        } else {
+            drop(task);
+        }
+    }
+}
+
+pub(crate) async fn authenticate_and_gate_quota(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
+    authenticate_and_gate_quota_inner(
+        dp,
+        rate_limiter,
+        headers,
+        uri,
+        proto,
+        consume_rpm,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authenticate_and_gate_quota_bounded(
+    dp: &GatewayDataPlane,
+    handover: &Arc<HandoverCoordinator>,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+    deadline: tokio::time::Instant,
+    timeout_msg: String,
+) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
+    authenticate_and_gate_quota_inner(
+        dp,
+        rate_limiter,
+        headers,
+        uri,
+        proto,
+        consume_rpm,
+        Some((handover, deadline, timeout_msg)),
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn authenticate_and_gate_quota_inner(
+    dp: &GatewayDataPlane,
+    rate_limiter: Option<&GatewayRateLimiter>,
+    headers: &http::HeaderMap,
+    uri: &Uri,
+    proto: WireProtocol,
+    consume_rpm: bool,
+    bound: Option<(&Arc<HandoverCoordinator>, tokio::time::Instant, String)>,
+    pre_verified_api_key: Option<ApiKeyAuthRecord>,
+) -> Result<(ApiKeyAuthRecord, Option<RpmReservation>), Response> {
+    if let Some((_, deadline, timeout_msg)) = &bound {
+        if tokio::time::Instant::now() >= *deadline {
+            return Err(localized_error_response(
+                proto,
+                504,
+                "gateway_timeout",
+                timeout_msg.clone(),
+            ));
+        }
+    }
+    let api_key = if let Some(rec) = pre_verified_api_key {
+        rec
+    } else {
+        let Some(raw_key) = extract_api_key_token_with_uri(headers, Some(uri)) else {
+            return Err(localized_error_response(
+                proto,
+                401,
+                "authentication_error",
+                "Missing API key",
+            ));
+        };
+
+        let auth_res = match &bound {
+            Some((_, deadline, timeout_msg)) => {
+                if tokio::time::Instant::now() >= *deadline {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg.clone(),
+                    ));
+                }
+                match tokio::time::timeout_at(
+                    *deadline,
+                    dp.auth_store.authenticate_api_key(&raw_key),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        return Err(localized_error_response(
+                            proto,
+                            504,
+                            "gateway_timeout",
+                            timeout_msg.clone(),
+                        ));
+                    }
+                }
+            }
+            None => dp.auth_store.authenticate_api_key(&raw_key).await,
+        };
+
+        match auth_res {
+            Ok(Some(rec)) => rec,
+            Ok(None) => {
+                return Err(localized_error_response(
+                    proto,
+                    401,
+                    "authentication_error",
+                    "Invalid API key",
+                ));
+            }
+            Err(e) => {
+                warn!(error = %e, "AuthStore error on unified dataplane");
+                return Err(localized_error_response(
+                    proto,
+                    503,
+                    "auth_store_unavailable",
+                    "Auth store unavailable",
+                ));
+            }
+        }
+    };
+
+    if let Some(limiter) = rate_limiter {
+        if let Err(retry_after) = limiter.check_authenticated(&api_key) {
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "gateway_rate_limit",
+                "Gateway rate limit exceeded. Retry later.",
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return Err(resp);
+        }
+    }
+
+    let now_ms = current_time_ms();
+    match check_api_key_quota(&api_key, now_ms) {
+        QuotaCheckVerdict::Allowed => {}
+        QuotaCheckVerdict::StatusDisabled { status } => {
+            return Err(localized_error_response(
+                proto,
+                403,
+                "api_key_disabled",
+                format!("API key status is {status}"),
+            ));
+        }
+        QuotaCheckVerdict::Expired { expires_at } => {
+            return Err(localized_error_response(
+                proto,
+                403,
+                "api_key_expired",
+                format!("API key expired at {expires_at}"),
+            ));
+        }
+        QuotaCheckVerdict::RequestsQuotaExhausted { limit, used } => {
+            return Err(localized_error_response(
+                proto,
+                429,
+                "api_key_quota_exhausted",
+                format!("API key request quota exhausted ({used}/{limit})"),
+            ));
+        }
+        QuotaCheckVerdict::UsdQuotaExhausted { .. } => {
+            return Err(localized_error_response(
+                proto,
+                429,
+                "quota_exhausted",
+                "API key quota exhausted",
+            ));
+        }
+        QuotaCheckVerdict::WindowExceeded {
+            window,
+            reset_at_ms,
+            ..
+        } => {
+            let retry_after = reset_at_ms.saturating_sub(now_ms).div_ceil(1_000).max(1);
+            let mut resp = localized_error_response(
+                proto,
+                429,
+                "rate_limit_exceeded",
+                format!("API key {window} spend limit exceeded"),
+            );
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(header::RETRY_AFTER, val);
+            }
+            return Err(resp);
+        }
+    }
+
+    let rpm_limit = api_key.effective_rpm();
+    let mut rpm_reservation = None;
+    if rpm_limit > 0 {
+        let rpm_check = if consume_rpm {
+            if let Some((handover, deadline, timeout_msg)) = bound {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg,
+                    ));
+                }
+                let auth_store = Arc::clone(&dp.auth_store);
+                let key_id = api_key.id.clone();
+                let rpm_task = tokio::spawn(async move {
+                    auth_store
+                        .check_and_incr_rpm(key_id.as_str(), rpm_limit, now_ms)
+                        .await
+                });
+                let mut rpm_guard = PendingRpmChargeGuard {
+                    handover: Arc::clone(handover),
+                    auth_store: Arc::clone(&dp.auth_store),
+                    key_id: api_key.id.clone(),
+                    task: Some(rpm_task),
+                };
+                match tokio::time::timeout_at(
+                    deadline,
+                    rpm_guard.task.as_mut().expect("rpm_task set"),
+                )
+                .await
+                {
+                    Ok(Ok(res)) => {
+                        rpm_guard.disarm();
+                        res
+                    }
+                    Ok(Err(join_err)) => {
+                        rpm_guard.disarm();
+                        warn!(error = %join_err, "AuthStore RPM check task failed");
+                        return Err(localized_error_response(
+                            proto,
+                            503,
+                            "rate_limiter_unavailable",
+                            "Rate limiter unavailable",
+                        ));
+                    }
+                    Err(_) => {
+                        drop(rpm_guard);
+                        return Err(localized_error_response(
+                            proto,
+                            504,
+                            "gateway_timeout",
+                            timeout_msg,
+                        ));
+                    }
+                }
+            } else {
+                dp.auth_store
+                    .check_and_incr_rpm(api_key.id.as_str(), rpm_limit, now_ms)
+                    .await
+            }
+        } else if let Some((_, deadline, timeout_msg)) = bound {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(localized_error_response(
+                    proto,
+                    504,
+                    "gateway_timeout",
+                    timeout_msg,
+                ));
+            }
+            match tokio::time::timeout_at(
+                deadline,
+                dp.auth_store
+                    .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    return Err(localized_error_response(
+                        proto,
+                        504,
+                        "gateway_timeout",
+                        timeout_msg,
+                    ));
+                }
+            }
+        } else {
+            dp.auth_store
+                .check_rpm_peek(api_key.id.as_str(), rpm_limit, now_ms)
+                .await
+        };
+        match rpm_check {
+            Ok(res) if res.allowed => {
+                if consume_rpm {
+                    rpm_reservation = res.reservation_for_rollback();
+                }
+            }
+            Ok(res) => {
+                let retry_after = res.retry_after_sec.max(1);
+                let mut resp = localized_error_response(
+                    proto,
+                    429,
+                    "api_key_rate_limit",
+                    format!("API key rate limit exceeded ({}/min)", res.limit),
+                );
+                if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                    resp.headers_mut().insert(header::RETRY_AFTER, val);
+                }
+                return Err(resp);
+            }
+            Err(e) => {
+                warn!(error = %e, "AuthStore RPM check error");
+                return Err(localized_error_response(
+                    proto,
+                    503,
+                    "rate_limiter_unavailable",
+                    "Rate limiter unavailable",
+                ));
+            }
+        }
+    }
+
+    Ok((api_key, rpm_reservation))
+}
+
+pub(crate) async fn acquire_key_and_user_conc_or_429(
+    dp: &GatewayDataPlane,
+    api_key: &ApiKeyAuthRecord,
+    proto: WireProtocol,
+) -> Result<ConcurrencyPermit, Response> {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(3_000);
+    loop {
+        match dp
+            .auth_store
+            .acquire_key_and_user_concurrency(
+                api_key.id.as_str(),
+                api_key.max_concurrency.unwrap_or(0),
+                api_key.owner_id.as_deref(),
+                api_key.effective_owner_max_concurrency(),
+            )
+            .await
+        {
+            Ok(permit) => return Ok(permit),
+            Err(StoreError::ConcurrencyLimitExceeded { max, .. }) => {
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    continue;
+                }
+                let mut resp = localized_error_response(
+                    proto,
+                    429,
+                    "concurrency_limit_exceeded",
+                    format!("API key max concurrency ({max}) exceeded"),
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return Err(resp);
+            }
+            Err(StoreError::UserConcurrencyLimitExceeded { max, .. }) => {
+                if tokio::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    continue;
+                }
+                let mut resp = localized_error_response(
+                    proto,
+                    429,
+                    "user_concurrency_limit",
+                    format!("User max concurrency ({max}) exceeded"),
+                );
+                resp.headers_mut()
+                    .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+                return Err(resp);
+            }
+            Err(e) => {
+                warn!(error = %e, "AuthStore concurrency check error");
+                return Err(localized_error_response(
+                    proto,
+                    503,
+                    "concurrency_limiter_unavailable",
+                    "Concurrency limiter unavailable",
+                ));
+            }
+        }
+    }
+}
+
+pub(crate) fn is_model_allowed_by_key(allowed_models: &[CompactString], requested: &str) -> bool {
+    if allowed_models.is_empty() || requested.trim().is_empty() {
+        return true;
+    }
+    let req_lower = requested.trim().to_ascii_lowercase();
+    allowed_models.iter().any(|pattern| {
+        let pat = pattern.trim().to_ascii_lowercase();
+        if pat == "*" || pat == req_lower {
+            true
+        } else if let Some(prefix) = pat.strip_suffix('*') {
+            req_lower.starts_with(prefix)
+        } else {
+            false
+        }
+    })
+}

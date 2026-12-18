@@ -3704,22 +3704,37 @@ async function panelBillingStatsAsync(requestLog, accountQuota, vms, snap = null
   return null
 }
 
+const SYNTHETIC_LIFECYCLE_SOURCES = new Set(['backfill', 'traffic_auto_open'])
+
 function applyLifetimeUsage(vm, index) {
   const lc = vm.credential_lifecycle
   const key = vm.has_token ? (isCodexVm(vm) ? openaiUsageAccountId(vm.org_uuid) : vm.account_uuid) : null
   const row = key ? index.get(key) : null
-  const lcHasUsage =
-    lc && (Number(lc.requests || 0) > 0 || Number(lc.total_cost || 0) > 0 || Number(lc.total_tokens || 0) > 0)
-  const archiveHasUsage = row && (Number(row.total_cost || 0) > 0 || Number(row.total_tokens || 0) > 0)
-  if (lc && (lcHasUsage || !archiveHasUsage)) {
+  const archiveCost = Number(row?.total_cost || 0)
+  const archiveTokens = Number(row?.total_tokens || 0)
+  const archiveHasCost = archiveCost > 0
+  const archiveHasUsage = archiveHasCost || archiveTokens > 0
+  const lcCost = Number(lc?.total_cost || 0)
+  const lcTokens = Number(lc?.total_tokens || 0)
+  const lcRequests = Number(lc?.requests || 0)
+  const lcLoadSource = typeof lc?.load_source === 'string' ? lc.load_source.trim().toLowerCase() : ''
+  const lcIsSynthetic = SYNTHETIC_LIFECYCLE_SOURCES.has(lcLoadSource)
+  // A zero-cost lifecycle (e.g. only failed/0-cost requests) must never shadow positive archived
+  // account spend. Synthetic lifecycles created mid-history (`backfill` / `traffic_auto_open`) also
+  // must not shadow larger archived spend on the same bound account.
+  const lcCanOverrideArchive =
+    lc &&
+    (archiveHasCost ? lcCost > 0 : lcCost > 0 || lcTokens > 0) &&
+    !(lcIsSynthetic && (archiveCost > lcCost || (archiveCost === lcCost && archiveTokens > lcTokens)))
+  if (lc && (!archiveHasUsage || lcCanOverrideArchive)) {
     vm.lifetime_usage = {
-      cost: Number(lc.total_cost || 0),
-      tokens: Number(lc.total_tokens || 0),
-      requests: Number(lc.requests || 0),
+      cost: lcCost,
+      tokens: lcTokens,
+      requests: lcRequests,
     }
     return
   }
-  vm.lifetime_usage = { cost: Number(row?.total_cost || 0), tokens: Number(row?.total_tokens || 0) }
+  vm.lifetime_usage = { cost: archiveCost, tokens: archiveTokens }
 }
 
 function stampVmBilling(vms, billing, accounts) {

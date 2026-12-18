@@ -252,6 +252,8 @@ impl AtomicNodeFast {
         NodeMetricsSnapshot {
             in_flight: (in_f as u32).saturating_add(ext as u32),
             max_concurrency: eff_max,
+            account_in_flight: 0,
+            account_max_concurrency: 0,
             active_sessions,
             occupied_seats,
             oldest_idle_held_ms: self.oldest_idle_held_ms.load(Ordering::Acquire),
@@ -295,6 +297,11 @@ pub struct NodeMutable {
     /// `hard_fault_cooldown`; non-`DataPlane` telemetry cannot flip `schedulable` back to `true`
     /// (only `DataPlane` or `/internal/v1/admin/unrest` may clear it).
     pub dataplane_locked_unschedulable: bool,
+    /// Repeated writes of the same reason must invalidate an in-flight success verdict.
+    pub credential_lock_generation: u64,
+    /// An operator stop can precede or follow a concurrent inference rejection.
+    /// Keep its reason independently while the data plane owns the displayed lock.
+    pub gemini_operator_stop: Option<CompactString>,
     pub active_hours_ok: bool,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
@@ -370,6 +377,9 @@ pub struct NodeMutable {
     pub node_cooldown_reason: Option<CompactString>,
     pub node_cooldown_step: u32,
     pub consecutive_failures: u32,
+    /// Consecutive 429/529 failures the pool-wide anti-avalanche guard downgraded to a soft sink
+    /// because this node was the last dispatchable one in its pool. Reset on healthy recovery.
+    pub anti_avalanche_soft_sinks: u32,
     pub model_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub model_group_cooldowns: HashMap<CompactString, ModelCooldownEntry>,
     pub probe_in_flight: bool,
@@ -427,6 +437,8 @@ impl Default for NodeMutable {
             schedulable: true,
             unschedulable_reason: None,
             dataplane_locked_unschedulable: false,
+            credential_lock_generation: 0,
+            gemini_operator_stop: None,
             active_hours_ok: true,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
@@ -486,6 +498,7 @@ impl Default for NodeMutable {
             node_cooldown_reason: None,
             node_cooldown_step: 0,
             consecutive_failures: 0,
+            anti_avalanche_soft_sinks: 0,
             model_cooldowns: HashMap::new(),
             model_group_cooldowns: HashMap::new(),
             probe_in_flight: false,
@@ -501,6 +514,27 @@ impl Default for NodeMutable {
 }
 
 impl NodeMutable {
+    /// Clearing a credential restriction must leave a separate operator stop in force.
+    pub(crate) fn clear_credential_lock(&mut self) {
+        self.dataplane_locked_unschedulable = false;
+        self.schedulable = self.gemini_operator_stop.is_none();
+        self.unschedulable_reason = self.gemini_operator_stop.clone();
+    }
+
+    /// Only telemetry latches observed before the verdict can recover on success.
+    pub(crate) fn recover_gemini_inference_lock(&mut self, generation: u64) {
+        if self.credential_lock_generation == generation
+            && self.dataplane_locked_unschedulable
+            && !self.permanent_unschedulable
+            && matches!(
+                self.unschedulable_reason.as_deref(),
+                Some("auth_dead" | "auth_error")
+            )
+        {
+            self.clear_credential_lock();
+        }
+    }
+
     /// Start (or restart) the fixed 30s transient ban; any earlier hold / probe is superseded.
     pub fn apply_transient_ban(&mut self, cause: TransientBanCause, now_ms: u64) {
         self.transient_ban_until_ms = now_ms.saturating_add(TRANSIENT_BAN_MS).max(1);
@@ -828,6 +862,34 @@ impl NodeMutable {
         let prev_eff_sched = self.effective_schedulable();
         let prev_eff_lic = self.effective_crag_license_ok();
 
+        if source != TelemetrySource::DataPlane && upd.node_key.starts_with("gemini_env:") {
+            if upd.schedulable == Some(true) {
+                self.gemini_operator_stop = None;
+            } else if upd.schedulable == Some(false) {
+                let reason = upd
+                    .unschedulable_reason
+                    .as_ref()
+                    .and_then(|r| r.as_deref())
+                    .unwrap_or("schedulable_false");
+                if matches!(
+                    reason,
+                    "manual_off"
+                        | "manual_disabled"
+                        | "schedulable_false"
+                        | "disabled"
+                        | "account_suspended"
+                        | "account_tos_disabled"
+                ) || reason.contains("ban")
+                {
+                    self.gemini_operator_stop = Some(reason.into());
+                }
+            }
+        }
+
+        // A telemetry refresh cannot replace an explicit Reauth with a recoverable latch.
+        let reauth_locked = self.dataplane_locked_unschedulable
+            && self.unschedulable_reason.as_deref() == Some("reauth_required")
+            && upd.node_key.starts_with("gemini_env:");
         if control_plane_only {
             // Only lock out ControlPlane `schedulable=true` writes when the Rust DataPlane itself
             // set the hard-unschedulable lock. A ControlPlane-written auth reason such as
@@ -848,7 +910,7 @@ impl NodeMutable {
                     self.unschedulable_reason = reason.clone();
                 }
             }
-        } else {
+        } else if !reauth_locked {
             if let Some(v) = upd.schedulable {
                 if v && !self.schedulable {
                     became_freer = true;
@@ -866,6 +928,11 @@ impl NodeMutable {
                 } else if upd.schedulable == Some(true) {
                     self.dataplane_locked_unschedulable = false;
                 }
+            }
+            if self.dataplane_locked_unschedulable
+                && (upd.schedulable == Some(false) || upd.unschedulable_reason.is_some())
+            {
+                self.credential_lock_generation = self.credential_lock_generation.wrapping_add(1);
             }
         }
 
@@ -1368,6 +1435,8 @@ impl NodeMutable {
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
             max_concurrency: self.effective_max_concurrency(cap),
+            account_in_flight: 0,
+            account_max_concurrency: 0,
             active_sessions: self.active_sessions.len() as u32,
             occupied_seats: self.occupied_seat_count_at(now_ms),
             oldest_idle_held_ms: self.oldest_idle_held_last_seen_ms(now_ms),
@@ -1390,6 +1459,8 @@ impl NodeMutable {
         NodeMetricsSnapshot {
             in_flight: self.effective_in_flight(),
             max_concurrency: self.effective_max_concurrency(cap),
+            account_in_flight: 0,
+            account_max_concurrency: 0,
             active_sessions: self.active_sessions.len() as u32,
             occupied_seats,
             oldest_idle_held_ms,
@@ -1461,7 +1532,11 @@ impl NodeRuntimeState {
         let freer = st.apply_telemetry_scoped_at(upd, control_plane_only, source, now_ms);
         // Only timestamp the response at ingress. The same headers can be replayed
         // at lease release, after a later official query has already completed.
+        // Official probe batches are admission facts, not traffic observations: keep them
+        // out of the passive sample cache (they would merge back into `unified.headers`,
+        // look newer than the probe itself, and suppress every later probe).
         if source == TelemetrySource::DataPlane
+            && !upd.quota_official_probe.unwrap_or(false)
             && let Some(account) = account
         {
             if st.quota_sample_account.as_ref() != Some(account) {
@@ -1534,6 +1609,11 @@ impl NodeRuntimeState {
 pub struct NodeMetricsSnapshot {
     pub in_flight: u32,
     pub max_concurrency: u32,
+    /// In-flight leases across every node sharing this node's upstream account, and the
+    /// configured `codex.quota.account_max_concurrency`. Both are `0` when the cap is off or
+    /// the node is not aggregated, which keeps every existing metric consumer unchanged.
+    pub account_in_flight: u32,
+    pub account_max_concurrency: u32,
     pub active_sessions: u32,
     pub occupied_seats: u32,
     pub oldest_idle_held_ms: u64,
@@ -1557,12 +1637,39 @@ impl NodeMetricsSnapshot {
         self.quota_util_5h_pct.max(self.quota_util_7d_pct)
     }
 
+    /// True when the shared upstream account is at `codex.quota.account_max_concurrency`.
+    /// `account_max_concurrency == 0` means the cap is off.
+    #[inline]
+    pub fn account_saturated(&self) -> bool {
+        self.account_max_concurrency > 0 && self.account_in_flight >= self.account_max_concurrency
+    }
+
+    /// True when this node cannot take one more concurrent request because of its own
+    /// concurrency cap or the shared account cap.
+    #[inline]
+    pub fn concurrency_saturated(&self) -> bool {
+        self.max_concurrency == 0
+            || self.in_flight >= self.max_concurrency
+            || self.account_saturated()
+    }
+
+    /// Same snapshot with every concurrency counter cleared: what the node would look like
+    /// with nothing in flight (used to ask "would waiting help?").
+    #[inline]
+    pub fn idle_copy(&self) -> Self {
+        let mut idle = *self;
+        idle.in_flight = 0;
+        idle.account_in_flight = 0;
+        idle
+    }
+
     #[inline]
     pub fn has_free_slot(&self) -> bool {
         !self.kernel_busy
             && !self.kernel_slots_full
             && self.max_concurrency > 0
             && self.in_flight < self.max_concurrency
+            && !self.account_saturated()
             && (self.max_sessions == 0 || self.active_sessions < self.max_sessions)
             && (self.max_primary_sessions == 0
                 || self.active_primary_sessions < self.max_primary_sessions)
@@ -1583,7 +1690,10 @@ impl NodeMetricsSnapshot {
         if self.kernel_busy || self.kernel_slots_full {
             out.push(RestrictReason::KernelBusy);
         }
-        if self.max_concurrency == 0 || self.in_flight >= self.max_concurrency {
+        if self.max_concurrency == 0
+            || self.in_flight >= self.max_concurrency
+            || self.account_saturated()
+        {
             out.push(RestrictReason::ConcurrencyFull);
         }
         if self.max_sessions > 0 && self.active_sessions >= self.max_sessions {
@@ -1746,6 +1856,8 @@ mod saturation_split_tests {
             NodeMetricsSnapshot {
                 in_flight: self.in_flight,
                 max_concurrency: self.max_concurrency,
+                account_in_flight: 0,
+                account_max_concurrency: 0,
                 active_sessions: self.active_sessions,
                 occupied_seats: self.active_sessions,
                 oldest_idle_held_ms: 0,

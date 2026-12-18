@@ -13,7 +13,9 @@
 use vm2_jscompat::json::{Object, Value};
 use vm2_jscompat::string::{JsString, collapse_space, eq_str, slice_head, trim, w};
 use vm2_review::distill::{DistillCtx, DistillVerdict, detect_distill, is_openai_platform_model};
-use vm2_review::document::{jev_document, jev_model_document, read_policy_document};
+use vm2_review::document::{
+    jev_document, jev_model_document, jev_model_document_with_tools, read_policy_document,
+};
 use vm2_review::hard::match_compiled;
 use vm2_review::jev::errors::{GateError, policy_block_error, review_incomplete_error};
 use vm2_review::jev::scope::{jev_account_in_scope, jev_scope_configured, jev_scope_waits};
@@ -664,6 +666,9 @@ pub fn prepare(
     // S9 inputs.
     let model_doc = match &ectx.document_override {
         Some(doc) => doc.clone(),
+        None if cfg.jev.typesafe_long_context => {
+            jev_model_document_with_tools(Some(policy_source), body)
+        }
         None => jev_model_document(Some(policy_source), body),
     };
     let windowed = ectx

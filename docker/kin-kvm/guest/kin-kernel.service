@@ -12,6 +12,8 @@ User=kincli
 # Guest setup owns /run/kin-guest so kernel stops cannot remove slot.env.
 EnvironmentFile=-/run/kin-guest/slot.env
 Environment=HOME=/home/kincli
+Environment=SHELL=/bin/bash
+Environment=TERM=xterm-256color
 Environment=CLAUDE_CONFIG_DIR=/home/kincli/.claude
 Environment=KIN_SUBMIT_WAIT_MS=30000
 ExecStart=/usr/local/sbin/kin-kernel-start

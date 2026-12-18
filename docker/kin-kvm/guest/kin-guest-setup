@@ -38,30 +38,69 @@ load_env() {
   . "$seed/guest.env"
 }
 
+resolve_slot_user() {
+  cand="${KIN_SLOT_USER:-kincli}"
+  case "$cand" in
+    *[!a-z0-9_-]*|''|-*|_*|*-|*_|*--*)
+      SLOT_USER=kincli
+      ;;
+    *)
+      if [ "${#cand}" -ge 3 ] && [ "${#cand}" -le 16 ]; then
+        SLOT_USER=$cand
+      else
+        SLOT_USER=kincli
+      fi
+      ;;
+  esac
+  SLOT_HOME="/home/${SLOT_USER}"
+}
+
 ensure_user() {
-  gname=kincli
+  gname=$SLOT_USER
   if getent group "$KIN_KVM_GID" >/dev/null 2>&1; then
     gname=$(getent group "$KIN_KVM_GID" | cut -d: -f1)
-  elif getent group kincli >/dev/null 2>&1; then
-    groupmod -g "$KIN_KVM_GID" kincli
-    gname=kincli
+  elif getent group "$SLOT_USER" >/dev/null 2>&1; then
+    groupmod -g "$KIN_KVM_GID" "$SLOT_USER"
+    gname=$SLOT_USER
   else
-    groupadd -g "$KIN_KVM_GID" kincli
-    gname=kincli
+    groupadd -g "$KIN_KVM_GID" "$SLOT_USER"
+    gname=$SLOT_USER
   fi
 
-  if getent passwd kincli >/dev/null 2>&1; then
-    usermod -u "$KIN_KVM_UID" -g "$KIN_KVM_GID" -d /home/kincli -s /bin/bash kincli
+  if getent passwd "$SLOT_USER" >/dev/null 2>&1; then
+    usermod -u "$KIN_KVM_UID" -g "$KIN_KVM_GID" -d "$SLOT_HOME" -s /bin/bash "$SLOT_USER"
   elif getent passwd "$KIN_KVM_UID" >/dev/null 2>&1; then
     existing=$(getent passwd "$KIN_KVM_UID" | cut -d: -f1)
-    if [ "$existing" != kincli ]; then
-      die "uid $KIN_KVM_UID already used by $existing"
+    if [ "$existing" != "$SLOT_USER" ]; then
+      # Backward-compatible upgrade when an existing guest overlay has kincli at KIN_KVM_UID.
+      if [ "$existing" = kincli ]; then
+        usermod -l "$SLOT_USER" -d "$SLOT_HOME" -s /bin/bash kincli
+      else
+        die "uid $KIN_KVM_UID already used by $existing"
+      fi
     fi
   else
-    # -M: home is the 9p mount, do not populate /etc/skel
-    useradd -u "$KIN_KVM_UID" -g "$KIN_KVM_GID" -d /home/kincli -M -s /bin/bash kincli
+    # -M: home is the 9p mount; dotfiles are seeded idempotently after mount_9p below.
+    useradd -u "$KIN_KVM_UID" -g "$KIN_KVM_GID" -d "$SLOT_HOME" -M -s /bin/bash "$SLOT_USER"
   fi
   KIN_KVM_GNAME=$gname
+}
+
+seed_home_dotfiles() {
+  [ -d "$SLOT_HOME" ] || return 0
+  for _dot in .bashrc .profile .bash_logout; do
+    if [ ! -e "$SLOT_HOME/$_dot" ]; then
+      if [ -f "/etc/skel/$_dot" ]; then
+        cp "/etc/skel/$_dot" "$SLOT_HOME/$_dot" 2>/dev/null || true
+      elif [ "$_dot" = ".profile" ]; then
+        printf 'export PATH="$HOME/.local/bin:$PATH"\n' > "$SLOT_HOME/$_dot" 2>/dev/null || true
+      elif [ "$_dot" = ".bashrc" ]; then
+        printf '# ~/.bashrc\ncase $- in\n  *i*) ;;\n  *) return ;;\nesac\nexport PS1="\\u@\\h:\\w\\$ "\n' > "$SLOT_HOME/$_dot" 2>/dev/null || true
+      fi
+      chown "${KIN_KVM_UID}:${KIN_KVM_GID}" "$SLOT_HOME/$_dot" 2>/dev/null || true
+      chmod 0644 "$SLOT_HOME/$_dot" 2>/dev/null || true
+    fi
+  done
 }
 
 load_9p() {
@@ -127,15 +166,42 @@ apply_identity() {
     fi
   fi
 
-  if [ -n "${TZ:-}" ] && [ -f "/usr/share/zoneinfo/$TZ" ]; then
+  if [ -n "${seed:-}" ] && [ -f "$seed/etc-override/os-release" ] && [ ! -L "$seed/etc-override/os-release" ]; then
+    cp "$seed/etc-override/os-release" /etc/os-release 2>/dev/null || true
+    chmod 0644 /etc/os-release 2>/dev/null || true
+  fi
+
+  if [ -n "${seed:-}" ] && [ -f "$seed/etc-override/timezone" ] && [ ! -L "$seed/etc-override/timezone" ]; then
+    _ov_tz=$(tr -d '\r\n' < "$seed/etc-override/timezone" 2>/dev/null || true)
+    if [ -n "$_ov_tz" ] && [ -z "${TZ:-}" ]; then
+      TZ=$_ov_tz
+    fi
+  fi
+
+  if [ -n "${seed:-}" ] && [ -f "$seed/etc-override/localtime" ] && [ ! -L "$seed/etc-override/localtime" ]; then
+    rm -f /etc/localtime
+    cp "$seed/etc-override/localtime" /etc/localtime 2>/dev/null || true
+    chmod 0644 /etc/localtime 2>/dev/null || true
+    if [ -n "${TZ:-}" ]; then
+      echo "$TZ" > /etc/timezone 2>/dev/null || true
+    elif [ -f "$seed/etc-override/timezone" ]; then
+      cp "$seed/etc-override/timezone" /etc/timezone 2>/dev/null || true
+    fi
+  elif [ -n "${TZ:-}" ] && [ -f "/usr/share/zoneinfo/$TZ" ]; then
     ln -sfn "/usr/share/zoneinfo/$TZ" /etc/localtime
     echo "$TZ" > /etc/timezone 2>/dev/null || true
   fi
 
-  if [ -n "${LANG:-}" ]; then
-    printf 'LANG=%s\n' "$LANG" > /etc/locale.conf
-    printf 'LANG=%s\n' "$LANG" > /etc/default/locale
+  if [ -n "${seed:-}" ] && [ -f "$seed/managed-settings.d/10-slot-preset.json" ] && [ ! -L "$seed/managed-settings.d/10-slot-preset.json" ]; then
+    mkdir -p /etc/claude-code/managed-settings.d
+    cp "$seed/managed-settings.d/10-slot-preset.json" /etc/claude-code/managed-settings.d/10-slot-preset.json 2>/dev/null || true
+    chmod 0644 /etc/claude-code/managed-settings.d/10-slot-preset.json 2>/dev/null || true
   fi
+
+  _eff_lang=${LANG:-en_US.UTF-8}
+  _eff_lc_all=${LC_ALL:-$_eff_lang}
+  printf 'LANG=%s\nLC_ALL=%s\n' "$_eff_lang" "$_eff_lc_all" > /etc/locale.conf
+  printf 'LANG=%s\nLC_ALL=%s\n' "$_eff_lang" "$_eff_lc_all" > /etc/default/locale
 }
 
 apply_resolv() {
@@ -151,12 +217,21 @@ apply_resolv() {
 }
 
 write_slot_env() {
+  _eff_lang=${LANG:-en_US.UTF-8}
+  _eff_lc_all=${LC_ALL:-$_eff_lang}
+  _eff_term=${TERM:-xterm-256color}
+  _eff_shell=${SHELL:-/bin/bash}
   mkdir -p /run/kin-guest /etc/systemd/system/kin-kernel.service.d
   cat > /run/kin-guest/slot.env <<EOF
-HOME=/home/kincli
-CLAUDE_CONFIG_DIR=/home/kincli/.claude
+HOME=${SLOT_HOME}
+USER=${SLOT_USER}
+LOGNAME=${SLOT_USER}
+SHELL=${_eff_shell}
+TERM=${_eff_term}
+CLAUDE_CONFIG_DIR=${SLOT_HOME}/.claude
 TZ=${TZ:-UTC}
-LANG=${LANG:-C.UTF-8}
+LANG=${_eff_lang}
+LC_ALL=${_eff_lc_all}
 KIN_VM_ID=${KIN_VM_ID:-}
 KIN_VM_NAME=${KIN_VM_NAME:-}
 KIN_VM_OS=${KIN_VM_OS:-}
@@ -165,11 +240,18 @@ EOF
   if [ -n "${KIN_KERNEL_CPU_CEILING:-}" ]; then
     printf 'KIN_KERNEL_CPU_CEILING=%s\n' "$KIN_KERNEL_CPU_CEILING" >> /run/kin-guest/slot.env
   fi
-  chown kincli:"$KIN_KVM_GID" /run/kin-guest /run/kin-guest/slot.env 2>/dev/null || true
+  chown "${SLOT_USER}:${KIN_KVM_GID}" /run/kin-guest /run/kin-guest/slot.env 2>/dev/null || true
   chmod 0770 /run/kin-guest
   cat > /etc/systemd/system/kin-kernel.service.d/slot.conf <<EOF
 [Service]
+User=${SLOT_USER}
 Group=${KIN_KVM_GID}
+Environment=HOME=${SLOT_HOME}
+Environment=USER=${SLOT_USER}
+Environment=LOGNAME=${SLOT_USER}
+Environment=SHELL=${_eff_shell}
+Environment=TERM=${_eff_term}
+Environment=CLAUDE_CONFIG_DIR=${SLOT_HOME}/.claude
 EOF
   systemctl daemon-reload 2>/dev/null || true
 }
@@ -192,25 +274,27 @@ load_env
 
 relax_selinux
 mkdir -p /run/sshd
+resolve_slot_user
 ensure_user
 load_9p
 
 if has_share home; then
   # cache=mmap writeback wedges fchmod/stat during atomic .claude.json saves (#1877).
-  mount_9p kinhome /home/kincli none
+  mount_9p kinhome "$SLOT_HOME" none
 fi
 if has_share claude; then
-  mkdir -p /home/kincli/.claude
-  mount_9p kinclaude /home/kincli/.claude none
+  mkdir -p "$SLOT_HOME/.claude"
+  mount_9p kinclaude "$SLOT_HOME/.claude" none
 fi
 if has_share run; then
   mount_9p kinrun /run/kin none
 fi
 mount_9p kinpayload /opt/kin-payload loose
 
+seed_home_dotfiles
 link_payload
 apply_identity
 apply_resolv
 write_slot_env
 python3 /usr/local/sbin/kin-crag-apparmor
-log "ready uid=$KIN_KVM_UID gid=$KIN_KVM_GID host=${KIN_KVM_HOSTNAME:-} shares=${KIN_KVM_SHARES:-}"
+log "ready user=$SLOT_USER uid=$KIN_KVM_UID gid=$KIN_KVM_GID host=${KIN_KVM_HOSTNAME:-} shares=${KIN_KVM_SHARES:-}"

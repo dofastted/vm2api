@@ -52,6 +52,54 @@ const proxyUrl = 'socks5h://fixture:private@192.0.2.11:1080'
 const runId = '0123456789abcdef0123456789abcdef'
 const model = 'gemini-4-neon'
 
+test('Gemini review failed unrest keeps local restrictions and reports failure', async () => {
+  const audit = []
+  let writes = 0
+  const scheduler = createGeminiScheduler({
+    logger: { info: (event) => audit.push(event) },
+    slotPrefs: { clearUnschedulable: () => writes++ },
+    schedulerRuntime: {
+      unrestNode: async () => { throw new Error('unavailable') },
+      enqueueTelemetry: () => writes++,
+    },
+  })
+  assert.equal((await scheduler.clearRestriction('gemini-test')).cleared, false)
+  assert.equal(writes, 0)
+  assert.deepEqual(audit, [{ envId: 'gemini-test', reason: 'unrest_failed' }])
+})
+
+test('Gemini health metadata preserves inference locks and audits explicit recovery', async () => {
+  const envId = 'gemini-test'
+  const node = { node_key: `gemini_env:${envId}`, schedulable: false, unschedulable_reason: 'auth_dead' }
+  const calls = []
+  const audit = []
+  const scheduler = createGeminiScheduler({
+    callHost: async () => ({}),
+    logger: { info: (event) => audit.push(event) },
+    schedulerRuntime: {
+      fetchAuthoritativeLiveSnapshot: async () => ({ ok: true, snapshot: { nodes: [node] } }),
+      unrestNode: async (...args) => calls.push(args),
+    },
+  })
+  for (const state of ['ok', 'partial']) {
+    scheduler.syncAccountQuotaState(envId, { state })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(calls.length, 0)
+    node.schedulable = true
+    node.unschedulable_reason = null
+    node.node_cooldown_reason = 'auth_error'
+    node.cooldown_left_ms = 30000
+  }
+  await scheduler.clearRestriction(envId, { credentialReplaced: true })
+  assert.equal(calls[0][1].credentialReplaced, true)
+  await scheduler.clearRestriction(envId, { clearBan: true })
+  assert.equal(calls[1][1].clearBan, true)
+  assert.deepEqual(
+    audit,
+    ['auth_dead', 'auth_error', 'credential_replaced', 'manual_unlock'].map((reason) => ({ envId, reason })),
+  )
+})
+
 test('Gemini, Anthropic and OpenAI text inputs produce the same native turn envelope', () => {
   const model = 'gemini-3.1-pro'
   const requestId = 'turn-01'

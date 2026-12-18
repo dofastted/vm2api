@@ -411,6 +411,39 @@ pub fn build_codex_usage_view(input: Js<'_>, now: f64) -> Value {
     })
 }
 
+/// `codexUnifiedForUsageProbe(viewOrExtra)` (codex-usage.mjs:238): the account-shaped `unified` the
+/// usage-probe monitor's due check reads for a Codex slot (its quota lives on the slot file, not
+/// in the accounts repo): the 5h / 7d reset boundaries plus the sample clock as `last_probe.at`.
+pub fn codex_unified_for_usage_probe(view_or_extra: Js<'_>, now: f64) -> Value {
+    let built;
+    let view = match view_or_extra {
+        Some(v @ Value::Object(m)) if matches!(m.get("windows"), Some(Value::Array(_))) => v,
+        other => {
+            built = build_codex_usage_view(other, now);
+            &built
+        }
+    };
+    let rows = match prop(Some(view), "windows") {
+        Some(Value::Array(a)) => a.as_slice(),
+        _ => &[],
+    };
+    let sampled = path(Some(view), &["snapshot", "updated_at"])
+        .filter(|v| truthy(Some(v)))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let window = |id: &str| {
+        rows.iter()
+            .find(|w| to_js_string(prop(Some(w), "id")) == id)
+            .and_then(|w| prop(Some(w), "reset_at"))
+            .filter(|r| truthy(Some(r)))
+            .map_or(Value::Null, |r| json!({ "reset": r }))
+    };
+    json!({
+        "headers": { "sampled_at": sampled, "5h": window("5h"), "7d": window("7d") },
+        "last_probe": if truthy(Some(&sampled)) { json!({ "at": sampled }) } else { Value::Null },
+    })
+}
+
 // ------------------------------------------------------------------ codex-runtime-store.mjs
 
 /// `toIso(ms)` (codex-runtime-store.mjs:65).

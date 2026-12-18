@@ -389,28 +389,24 @@ fn is_obj(v: Option<&JsValue>) -> bool {
     matches!(v, Some(JsValue::Object(_) | JsValue::Array(_)))
 }
 
-const TELEMETRY_KILL_ENV_KEYS: [&str; 2] = ["DISABLE_TELEMETRY", "DO_NOT_TRACK"];
-const CLOUD_PROVIDER_OFF_KEYS: [&str; 2] = ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"];
-const LEGACY_SCRIPT_ENV_KEYS: [&str; 10] = [
+const TELEMETRY_KILL_ENV_KEYS: [&str; 3] = [
     "DISABLE_TELEMETRY",
     "DO_NOT_TRACK",
     "CLAUDE_CODE_DISABLE_TELEMETRY",
-    "CLAUDE_CODE_USE_BEDROCK",
-    "CLAUDE_CODE_USE_VERTEX",
-    NONESSENTIAL_TRAFFIC_ENV_KEY,
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_API_KEY",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_UNIX_SOCKET",
 ];
 
 /// `buildSlotSettingsEnv(pol, { timezone, locale, extra, disableNonessentialTraffic })`.
+///
+/// Self-Probe invariant: NEVER inject or preserve any key in
+/// `vm2_slot::identity::projection::FORBIDDEN_PRESET_ENV_KEYS` inside `~/.claude/settings.json`
+/// (Claude Code merges user settings into `process.env` unconditionally, so forbidden keys
+/// pollute `official_cc`, panel PTY, and CRAG telemetry companion processes).
 pub fn build_slot_settings_env(
     pol: &JsObject,
     timezone: Option<&JsValue>,
     locale: Option<&JsValue>,
     extra: Option<&JsValue>,
-    disable_nonessential: bool,
+    _disable_nonessential: bool,
 ) -> JsObject {
     let mut env = JsObject::new();
     if is_obj(extra) {
@@ -419,7 +415,10 @@ pub fn build_slot_settings_env(
     if is_obj(pol.get("extra_env")) {
         spread(&mut env, pol.get("extra_env"));
     }
-    for k in LEGACY_SCRIPT_ENV_KEYS {
+    for k in TELEMETRY_KILL_ENV_KEYS {
+        env.remove(k);
+    }
+    for k in vm2_slot::identity::projection::FORBIDDEN_PRESET_ENV_KEYS {
         env.remove(k);
     }
     if let Some(tz) = timezone.filter(|v| v.truthy()) {
@@ -432,34 +431,15 @@ pub fn build_slot_settings_env(
     let enabled = is_telemetry_enabled(pol);
     if !enabled {
         env.set("DO_NOT_TRACK", "1");
+        env.set("DISABLE_TELEMETRY", "1");
     } else {
-        env.remove("DO_NOT_TRACK");
-    }
-    // applyRequiredSeedEnv
-    if enabled {
         for k in TELEMETRY_KILL_ENV_KEYS {
             env.remove(k);
         }
-    } else {
-        env.set("DISABLE_TELEMETRY", "1");
     }
-    if disable_nonessential {
-        env.set(NONESSENTIAL_TRAFFIC_ENV_KEY, "1");
-    } else {
-        env.remove(NONESSENTIAL_TRAFFIC_ENV_KEY);
-    }
-    for k in CLOUD_PROVIDER_OFF_KEYS {
+    // Re-enforce Self-Probe redline after all mutations.
+    for k in vm2_slot::identity::projection::FORBIDDEN_PRESET_ENV_KEYS {
         env.remove(k);
-    }
-    for k in CLOUD_PROVIDER_OFF_KEYS {
-        env.set(k, "0");
-    }
-    env.set("CLAUDE_CODE_GATEWAY_HINT_HEADERS", "1");
-    if env
-        .get("CLAUDE_CODE_ATTRIBUTION_HEADER")
-        .is_none_or(JsValue::is_null)
-    {
-        env.set("CLAUDE_CODE_ATTRIBUTION_HEADER", "0");
     }
     env
 }
@@ -639,19 +619,28 @@ pub fn write_slot_seed_files(
         spread(&mut e, over_env);
         Some(JsValue::Object(e))
     };
+    // Claude Code merges these into its process env: `LANG` / `LC_ALL` carry the locale the
+    // guest image can load, `kin-seed.json` below keeps the slot's locale tag.
+    let env_locale = JsValue::from(vm2_slot::kind::guest_safe_locale(
+        &vm2_slot::kind::str_or_empty(vm.get("kernel")),
+        &locale.to_js_string(),
+    ));
     let mut env = build_slot_settings_env(
         &pol,
         timezone.as_ref(),
-        Some(&locale),
+        Some(&env_locale),
         extra.as_ref(),
         suppress,
     );
     if opts.crag_native_telemetry {
-        if is_telemetry_enabled(&pol) && !suppress {
-            env.remove(NONESSENTIAL_TRAFFIC_ENV_KEY);
-        } else if !is_telemetry_enabled(&pol) {
+        if is_telemetry_enabled(&pol) {
+            env.remove("CLAUDE_CODE_DISABLE_TELEMETRY");
+        } else {
             env.set("CLAUDE_CODE_DISABLE_TELEMETRY", "1");
         }
+    }
+    for k in vm2_slot::identity::projection::FORBIDDEN_PRESET_ENV_KEYS {
+        env.remove(k);
     }
     settings.set("env", env);
     settings.set(
@@ -1009,4 +998,109 @@ pub async fn initialize_for(
     };
     let host = hosts.host_for(vm)?;
     initialize_slot_seed_files(&cx, vm, host.as_ref(), opts).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm2_slot::identity::projection::FORBIDDEN_PRESET_ENV_KEYS;
+
+    /// `settings.json` `env.LANG` / `env.LC_ALL` (merged into Claude Code's process env)
+    /// carry a locale the guest image compiles; `kin-seed.json` keeps the slot's locale tag.
+    #[test]
+    fn write_slot_seed_files_settings_locale_is_guest_safe() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-seed-locale-{}-{}",
+            std::process::id(),
+            vm2_slot::util::random_hex(4).unwrap()
+        ));
+        let root = tmp.to_string_lossy().to_string();
+        let env = SlotEnv::default();
+        let clock = vm2_slot::util::FixedClock(1_770_000_000_000);
+        let cx = SeedCtx {
+            project_root: &root,
+            env: &env,
+            clock: &clock,
+        };
+        for (kernel, want) in [("debian-12", "C.UTF-8"), ("crag-debian13", "en_US.UTF-8")] {
+            let vm = JsObject::new()
+                .with("id", format!("vm-seed-{kernel}"))
+                .with("kernel", kernel)
+                .with("locale", "en_US.UTF-8");
+            let res = write_slot_seed_files(
+                &cx,
+                &vm,
+                None,
+                &WriteOpts {
+                    existing_settings: Some(JsValue::Object(JsObject::new())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let senv = res.get("settings").and_then(|s| s.get("env")).unwrap();
+            assert_eq!(senv.get("LANG"), Some(&JsValue::from(want)), "{kernel}");
+            assert_eq!(senv.get("LC_ALL"), Some(&JsValue::from(want)), "{kernel}");
+            assert_eq!(
+                res.get("kin_seed").and_then(|s| s.get("locale")),
+                Some(&JsValue::from("en_US.UTF-8")),
+                "{kernel}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_slot_settings_env_strips_all_forbidden_self_probe_keys() {
+        let mut pol = JsObject::new();
+        pol.set("telemetry_disabled", false);
+        let mut pol_extra = JsObject::new();
+        let mut prev_extra = JsObject::new();
+        for key in FORBIDDEN_PRESET_ENV_KEYS {
+            pol_extra.set(key, "1");
+            prev_extra.set(key, "0");
+        }
+        prev_extra.set("CUSTOM_SAFE_FLAG", "yes");
+        pol.set("extra_env", JsValue::Object(pol_extra));
+
+        let env = build_slot_settings_env(
+            &pol,
+            Some(&JsValue::from("America/New_York")),
+            Some(&JsValue::from("en_US.UTF-8")),
+            Some(&JsValue::Object(prev_extra)),
+            true,
+        );
+        for key in FORBIDDEN_PRESET_ENV_KEYS {
+            assert!(
+                env.get(key).is_none(),
+                "forbidden Self-Probe key `{key}` must never be written to ~/.claude/settings.json"
+            );
+        }
+        assert_eq!(env.get("TZ"), Some(&JsValue::from("America/New_York")));
+        assert_eq!(env.get("LANG"), Some(&JsValue::from("en_US.UTF-8")));
+        assert_eq!(env.get("LC_ALL"), Some(&JsValue::from("en_US.UTF-8")));
+        assert_eq!(env.get("CUSTOM_SAFE_FLAG"), Some(&JsValue::from("yes")));
+        assert!(env.get("DISABLE_TELEMETRY").is_none());
+        assert!(env.get("DO_NOT_TRACK").is_none());
+    }
+
+    #[test]
+    fn build_slot_settings_env_sets_only_allowed_telemetry_kill_keys_when_disabled() {
+        let mut pol = JsObject::new();
+        pol.set("telemetry_disabled", true);
+        let env = build_slot_settings_env(
+            &pol,
+            Some(&JsValue::from("Asia/Tokyo")),
+            Some(&JsValue::from("ja_JP.UTF-8")),
+            None,
+            true,
+        );
+        assert_eq!(env.get("DISABLE_TELEMETRY"), Some(&JsValue::from("1")));
+        assert_eq!(env.get("DO_NOT_TRACK"), Some(&JsValue::from("1")));
+        for key in FORBIDDEN_PRESET_ENV_KEYS {
+            assert!(
+                env.get(key).is_none(),
+                "forbidden key `{key}` must stay absent when telemetry is disabled"
+            );
+        }
+    }
 }

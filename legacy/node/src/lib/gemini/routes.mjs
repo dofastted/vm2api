@@ -3666,8 +3666,22 @@ export function createGeminiPanelHandler({
   getSchedulerRuntime = null,
   sendCachedJson: injectedSendCachedJson = null,
   inventorySwrMs = null,
+  logger = console,
   now = Date.now,
 }) {
+  // A host mutation may already have committed. Report scheduler failures even
+  // on cleanup and background paths where replaying the host operation is unsafe.
+  async function clearSchedulerRestriction(envId, options) {
+    try {
+      const result = await geminiScheduler?.clearRestriction?.(envId, options)
+      if (result?.cleared !== false) return true
+    } catch {
+      // Keep exception details out of the audit record.
+    }
+    logger.warn({ envId, reason: 'unrest_failed' })
+    return false
+  }
+
   const sendCachedJson =
     typeof injectedSendCachedJson === 'function' ? injectedSendCachedJson : createSendCachedJson({ json })
   // Per-handler short SWR inventory cache + per-env metadata fingerprint cache so steady-state
@@ -3802,12 +3816,13 @@ export function createGeminiPanelHandler({
       run.deadline = now() + PANEL_TEST_RUN_TTL_MS
       if (!run.cancelled && run.state === 'completed') {
         const recoveryWork = (async () => {
+          const prevUnsched = slotPrefs.resolved?.(envId)?.unschedulable ?? null
+          if (!(await clearSchedulerRestriction(envId, { clearBan: true }))) return
           try {
             await callHost('clear-eligibility', { id: envId, verified: true }).catch(() => null)
           } catch {}
           try {
             const prefSnap = slotPrefs.get?.(envId) ?? slotPrefs.resolved(envId) ?? null
-            const prevUnsched = slotPrefs.resolved(envId)?.unschedulable ?? null
             const hadAutoStopCompleted = prefSnap?.auto_stop?.state === 'completed'
             cancelPendingGeminiAutoStop(envId, {
               actor: 'system',
@@ -3820,9 +3835,6 @@ export function createGeminiPanelHandler({
             if (prefSnap?.schedulable === false && (prevUnsched || hadAutoStopCompleted)) {
               slotPrefs.patch(envId, { schedulable: true, unschedulable: null })
             }
-          } catch {}
-          try {
-            await geminiScheduler?.clearRestriction?.(envId, { clearBan: true })
           } catch {}
           try {
             const healthRt =
@@ -4406,7 +4418,7 @@ export function createGeminiPanelHandler({
       ownerUserId,
       clear: true,
     })
-    slotPrefs.clearUnschedulable(id)
+    if (await clearSchedulerRestriction(id, { credentialReplaced: true })) slotPrefs.clearUnschedulable(id)
     syncGeminiSlotAndLifecycle(completed, {
       loaded: true,
       ownerUserId,
@@ -4414,7 +4426,6 @@ export function createGeminiPanelHandler({
       actor: 'terminal',
     })
     syncDiscoveredAgySlotModels(completed)
-    await geminiScheduler?.clearRestriction?.(id)
     const healthTermAuth =
       (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : getSchedulerRuntime) || null
     void healthTermAuth
@@ -4537,6 +4548,7 @@ export function createGeminiPanelHandler({
     const ok = (data) => json(res, 200, { ok: true, data })
     const fail = (status, code, message = code, extra = null) =>
       json(res, status, { ok: false, error: { code, message, ...(extra || {}) } })
+    const unrestFailed = () => fail(503, 'gemini_unrest_failed', '调度器解除限制失败')
     res.setHeader('Cache-Control', 'no-store')
     // kin-gateway serves Google AI Plan panel routes before they reach Node. Without the gateway
     // (default install), report the transport as unsupported so the panel hides it instead of 404ing.
@@ -6338,7 +6350,7 @@ export function createGeminiPanelHandler({
               geminiOwnersRepo?.remove?.(created.id)
               slotPrefs.remove(created.id)
               supplierTagStore?.remove?.('gemini', created.id)
-              await geminiScheduler?.clearRestriction?.(created.id)
+              await clearSchedulerRestriction(created.id)
             }
             if (releaseAttempted && cragSubscription?.ensureEnvironmentSeat) {
               // Re-read host state: the pre-release snapshot still has a valid
@@ -6354,7 +6366,7 @@ export function createGeminiPanelHandler({
           geminiOwnersRepo?.remove?.(id)
           slotPrefs.remove(id)
           supplierTagStore?.remove?.('gemini', id)
-          await geminiScheduler?.clearRestriction?.(id)
+          await clearSchedulerRestriction(id)
         }
         slotPrefs.patch(created.id, carry)
         if (method === 'oauth' && cragSubscription?.ensureEnvironmentSeat) {
@@ -6403,7 +6415,7 @@ export function createGeminiPanelHandler({
             })
           } catch {}
         } else {
-          await geminiScheduler?.clearRestriction?.(id)
+          await clearSchedulerRestriction(id, { credentialReplaced: true })
           syncGeminiSlotAndLifecycle(created, {
             loaded: true,
             fallbackEmail: importedEmail,
@@ -6618,6 +6630,7 @@ export function createGeminiPanelHandler({
         const body = await readBody(req, 4096).catch(() => ({}))
         const clearBan = Boolean(body?.clear_ban)
         const actor = actorFromReq(req)
+        if (!(await clearSchedulerRestriction(id, { clearBan }))) return unrestFailed()
         cancelPendingGeminiAutoStop(id, {
           actor,
           reason: 'manual_recover',
@@ -6627,7 +6640,6 @@ export function createGeminiPanelHandler({
         try {
           await callHost('clear-eligibility', { id, verified: false })
         } catch {}
-        await geminiScheduler?.clearRestriction?.(id, { clearBan })
         try {
           const slotId = canonicalSlotId(id, 'gemini')
           if (
@@ -7002,13 +7014,16 @@ export function createGeminiPanelHandler({
             })
           } catch {}
         }
-        slotPrefs.clearUnschedulable(id)
-        try {
-          await callHost('clear-eligibility', { id, verified: false })
-        } catch {}
-        await geminiScheduler?.clearRestriction?.(id)
+        const cleared = await clearSchedulerRestriction(id)
+        if (cleared) {
+          slotPrefs.clearUnschedulable(id)
+          try {
+            await callHost('clear-eligibility', { id, verified: false })
+          } catch {}
+        }
         geminiScheduler?.invalidateCatalogCache?.()
         await triggerSchedulerSync('gemini_proxy')
+        if (!cleared) return unrestFailed()
         return ok(toEnvView(result, { id, proxyId, ownerUserId: envOwner }))
       }
       if (req.method === 'POST' && action === 'proxy/probe') {
@@ -7164,7 +7179,7 @@ export function createGeminiPanelHandler({
           })
           slotRegistry?.markSlotInactive?.(id, 'gemini')
         } catch {}
-        await geminiScheduler?.clearRestriction?.(id)
+        await clearSchedulerRestriction(id)
         geminiScheduler?.invalidateCatalogCache?.()
         await triggerSchedulerSync('gemini_delete')
         return ok({
@@ -7218,8 +7233,8 @@ export function createGeminiPanelHandler({
           prevUnsched?.reason && CONFIRMED_BAN_UNSCHEDULABLE_REASONS.has(prevUnsched.reason),
         )
         if (!isConfirmedBan) {
+          if (!(await clearSchedulerRestriction(id))) return unrestFailed()
           if (prevUnsched) slotPrefs.clearUnschedulable(id)
-          await geminiScheduler?.clearRestriction?.(id)
         }
         if (enabledEnv?.auth_state === 'authorized' && !isConfirmedBan && enabledEnv.proxy_id) {
           try {
@@ -7590,7 +7605,7 @@ export function createGeminiPanelHandler({
           ownerUserId,
           clear: true,
         })
-        slotPrefs.clearUnschedulable(id)
+        if (await clearSchedulerRestriction(id, { credentialReplaced: true })) slotPrefs.clearUnschedulable(id)
         syncGeminiSlotAndLifecycle(completed, {
           loaded: true,
           fallbackEmail: normalizedImport.principal_email || null,
@@ -7600,7 +7615,6 @@ export function createGeminiPanelHandler({
           actor: authActor,
         })
         syncDiscoveredAgySlotModels(completed)
-        await geminiScheduler?.clearRestriction?.(id)
         const healthRtReauth =
           (typeof getSchedulerRuntime === 'function' ? getSchedulerRuntime() : getSchedulerRuntime) || null
         void healthRtReauth

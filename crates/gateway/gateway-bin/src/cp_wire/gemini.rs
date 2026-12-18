@@ -521,6 +521,14 @@ impl SchedulerView for DispatchSchedulerView {
         self.unrest_env(env_id, false).await;
     }
 
+    async fn credential_replaced(&self, env_id: &str) {
+        self.engine.unrest(UnrestRequest {
+            node_key: NodeKey::from(format!("gemini_env:{env_id}")),
+            credential_replaced: true,
+            ..Default::default()
+        });
+    }
+
     async fn unrest_env(&self, env_id: &str, clear_ban: bool) {
         let node_key = format!("gemini_env:{env_id}");
         let _ = self.engine.unrest(UnrestRequest {
@@ -2220,6 +2228,7 @@ mod tests {
             active_primary_sessions: 0,
             max_primary_sessions: 0,
             sessions: Vec::new(),
+            session_queue_depth: 0,
             weight_tier: 5,
             sub_weight: 0,
             quota_util_5h_pct: 0.0,
@@ -2315,5 +2324,34 @@ mod tests {
         assert_eq!(qs["state"], json!("available"));
         assert_eq!(qs["model_count"], json!(1));
         assert_eq!(qs["available_count"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn gemini_review_replacement_deletes_existing_refresh_lock() {
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        let view = DispatchSchedulerView {
+            engine: engine.clone(),
+            on_resync: Arc::new(|_| {}),
+        };
+        let response = engine.observe_health(scheduler_proto::HealthObserveRequest {
+            node_key: "gemini_env:replaced".into(),
+            source: "kernel_health".into(),
+            http_status: Some(403),
+            error_code: Some("reauth_required".into()),
+            ..Default::default()
+        });
+        assert_eq!(response.accepted, 1);
+        view.credential_replaced("replaced").await;
+        let batch = engine
+            .drain_persistence(scheduler_proto::DrainRequest::default())
+            .unwrap();
+        assert_eq!(
+            batch.credential_health_deletes.len(),
+            1,
+            "old credential must not replay"
+        );
+        assert!(batch.credential_health_upserts.is_empty());
     }
 }

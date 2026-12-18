@@ -1,10 +1,15 @@
 use crate::api_direct::{ApiDirectClient, UpstreamTlsMode};
+use crate::codex_rate_limits::{CodexRateLimitTap, FrameQuotaCell};
 use crate::codex_uds::CodexUdsClient;
 use crate::crag_uds::CragUdsClient;
 use crate::craggemini_client::CragGeminiClient;
 use crate::google_ai_plan::GoogleAiPlanClient;
 use crate::pricing::PriceCatalog;
-use crate::quota_headers::{CodexRuntimePersistEvent, extract_codex_runtime_persist_event};
+use crate::quota_headers::{
+    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent, apply_upstream_response_telemetry,
+    extract_anthropic_quota_persist_event, extract_codex_runtime_persist_event,
+    to_scheduler_quota_headers_with_context,
+};
 use bytes::Bytes;
 use compact_str::CompactString;
 use dashmap::DashMap;
@@ -46,6 +51,10 @@ const MAX_STICKY_BETA_ACCOUNTS: usize = 4096;
 /// `vm2-core` routing normalize): a Gemini turn without an explicit pool value waits 180s for its
 /// first byte, not the generic 600s `failover.first_byte_timeout_ms`.
 pub const GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS: u64 = 180_000;
+/// Default bounded drain window after sending an upstream graceful interrupt on client cancel (5s).
+pub const DEFAULT_CANCEL_DRAIN_TIMEOUT_MS: u64 = 5_000;
+/// Hard ceiling for graceful interrupt drain timeout (5s).
+pub const CANCEL_DRAIN_TIMEOUT_MAX_MS: u64 = 5_000;
 
 #[derive(Debug)]
 pub struct GatewayStreamResponse {
@@ -53,6 +62,8 @@ pub struct GatewayStreamResponse {
     pub headers: HeaderMap,
     pub body_rx: mpsc::Receiver<Bytes>,
     pub selected_node: Option<NodeKey>,
+    /// Graceful turn-interrupt signal shared with the background stream pump.
+    pub cancel_token: Option<crate::codex_ws::CancelToken>,
 }
 
 /// Failover & streaming orchestration configuration (aligned 1:1 with `failover-runner.mjs`).
@@ -79,6 +90,8 @@ pub struct FailoverConfig {
     pub signature_repair: bool,
     pub home_slot_busy_retry_ms: u64,
     pub home_slot_busy_max_wait_ms: u64,
+    /// Bounded timeout (ms, capped at 5s) to drain upstream terminal usage after client cancel.
+    pub cancel_drain_timeout_ms: u64,
 }
 
 impl Default for FailoverConfig {
@@ -104,6 +117,7 @@ impl Default for FailoverConfig {
             signature_repair: false,
             home_slot_busy_retry_ms: 2_000,
             home_slot_busy_max_wait_ms: 0,
+            cancel_drain_timeout_ms: DEFAULT_CANCEL_DRAIN_TIMEOUT_MS,
         }
     }
 }
@@ -210,6 +224,9 @@ impl FailoverConfig {
         {
             out.home_slot_busy_max_wait_ms = n;
         }
+        if let Some(n) = fo.get("cancel_drain_timeout_ms").and_then(json_nonneg_u64) {
+            out.cancel_drain_timeout_ms = n.min(CANCEL_DRAIN_TIMEOUT_MAX_MS);
+        }
         out
     }
 
@@ -278,6 +295,10 @@ impl FailoverConfig {
 /// Non-blocking callback receiving parsed Codex response runtime snapshots for async PG write-behind.
 pub type CodexRuntimePersistHook = Arc<dyn Fn(CodexRuntimePersistEvent) + Send + Sync>;
 
+/// Non-blocking callback receiving passive Anthropic unified quota snapshots for write-behind into
+/// `accounts.extra` (#4016). Must never block the response path.
+pub type AnthropicQuotaPersistHook = Arc<dyn Fn(AnthropicQuotaPersistEvent) + Send + Sync>;
+
 /// Outcome of an in-request ABI 1 per-slot Codex OAuth 401 refresh attempt.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CodexAccessRefreshOutcome {
@@ -324,6 +345,7 @@ pub struct FailoverRunner {
     codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
     codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
     codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
+    anthropic_quota_persist_hook: Option<AnthropicQuotaPersistHook>,
     codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
     config: FailoverConfig,
 }
@@ -406,6 +428,7 @@ impl FailoverRunner {
             codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
             codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
             codex_runtime_persist_hook: None,
+            anthropic_quota_persist_hook: None,
             codex_per_slot_refresh_hook: None,
             config,
         }
@@ -434,6 +457,11 @@ impl FailoverRunner {
         self
     }
 
+    pub fn with_anthropic_quota_persist_hook(mut self, hook: AnthropicQuotaPersistHook) -> Self {
+        self.anthropic_quota_persist_hook = Some(hook);
+        self
+    }
+
     pub fn with_codex_per_slot_refresh_hook(mut self, hook: CodexPerSlotRefreshHook) -> Self {
         self.codex_per_slot_refresh_hook = Some(hook);
         self
@@ -455,6 +483,80 @@ impl FailoverRunner {
         if let Some(ev) =
             extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
         {
+            hook(ev);
+        }
+    }
+
+    /// Build the passive in-stream rate-limit observer for one Codex attempt (#4496).
+    ///
+    /// Every `codex.rate_limits` frame immediately feeds the turn's merged reading to the
+    /// scheduler (`DataPlane` telemetry, so quota gates and cooldown revalidation see it even if
+    /// the client disconnects before release) and to `codex_slot_runtime`, and stores it in the
+    /// returned cell for the attempt's lease release to overlay on the response-header reading.
+    pub fn codex_rate_limit_tap(
+        &self,
+        node_key: NodeKey,
+        vm_id: &str,
+    ) -> (CodexRateLimitTap, FrameQuotaCell) {
+        let cell: FrameQuotaCell = Arc::default();
+        let engine = Arc::clone(&self.engine);
+        let hook = self.codex_runtime_persist_hook.clone();
+        let vm_id = vm_id.to_owned();
+        let sink = Arc::clone(&cell);
+        let tap = CodexRateLimitTap::new(Box::new(move |headers: &HeaderMap| {
+            let now_ms = engine.now_ms();
+            let _ = apply_upstream_response_telemetry(
+                &engine,
+                node_key.clone(),
+                StatusCode::OK,
+                headers,
+                None,
+            );
+            if let Some(hook) = hook.as_ref()
+                && let Some(ev) = extract_codex_runtime_persist_event(
+                    &vm_id,
+                    StatusCode::OK,
+                    headers,
+                    None,
+                    now_ms,
+                )
+            {
+                hook(ev);
+            }
+            *sink.lock() = to_scheduler_quota_headers_with_context(headers, None, now_ms);
+        }));
+        (tap, cell)
+    }
+
+    /// Emit the passive `anthropic-ratelimit-unified-*` snapshot of an Anthropic upstream response
+    /// to the non-blocking `accounts.extra` write-behind (#4016). The account is the node's
+    /// configured `account_session_key` at dispatch time (the scheduler's passive sample key);
+    /// nodes without one fall back to the slot id like `resolveAccountSessionKey`.
+    pub fn record_anthropic_quota_response(
+        &self,
+        node_key: &str,
+        vm_id: &str,
+        status: StatusCode,
+        headers: &HeaderMap,
+        request_started_at_ms: u64,
+    ) {
+        let Some(ref hook) = self.anthropic_quota_persist_hook else {
+            return;
+        };
+        let snapshot = self.engine.config_snapshot();
+        let account = snapshot
+            .get_node(node_key)
+            .and_then(|n| n.account_session_key.as_deref())
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or(vm_id);
+        if let Some(ev) = extract_anthropic_quota_persist_event(
+            vm_id,
+            account,
+            status,
+            headers,
+            self.engine.now_ms(),
+            request_started_at_ms,
+        ) {
             hook(ev);
         }
     }

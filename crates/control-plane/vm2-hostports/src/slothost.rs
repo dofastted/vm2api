@@ -67,32 +67,20 @@ fn read_shared_store_claude_version(project_root: &str, env: &SlotEnv) -> String
     let store_root = if !explicit.is_empty() {
         explicit
     } else if !project_root.is_empty() {
-        jspath::join(&[project_root, "share", "os", "shared-store"])
+        jspath::join(&[project_root, "store"])
     } else {
         return String::new();
     };
     let link = std::path::Path::new(&store_root)
         .join("claude")
         .join("current");
-    let Ok(target) = std::fs::read_link(link) else {
-        return String::new();
-    };
-    let raw = target.to_string_lossy().replace('\\', "/");
-    let Some(rest) = raw.strip_prefix("versions/") else {
-        return String::new();
-    };
-    let Some(ver) = rest.strip_suffix("/claude") else {
-        return String::new();
-    };
-    if !ver.is_empty()
-        && ver
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-    {
-        ver.to_owned()
-    } else {
-        String::new()
-    }
+    vm2_crag::shared_store::read_shared_store_claude_symlink(&link)
+        .and_then(|rel| {
+            rel.strip_prefix("versions/")
+                .and_then(|rest| rest.strip_suffix("/claude"))
+                .map(str::to_owned)
+        })
+        .unwrap_or_default()
 }
 
 fn resolve_host_shared_store_dir(project_root: &str, env: &SlotEnv) -> String {
@@ -103,7 +91,7 @@ fn resolve_host_shared_store_dir(project_root: &str, env: &SlotEnv) -> String {
     if project_root.is_empty() {
         return String::new();
     }
-    jspath::join(&[project_root, "share", "os", "shared-store"])
+    jspath::join(&[project_root, "store"])
 }
 
 /// `resolveActiveCragClaude(projectRoot, vm, { bakedKernel })`.
@@ -158,11 +146,32 @@ pub fn resolve_active_crag_claude(
             .map(JsValue::Object)
         });
     let from_manifest = vm2_slot::kernel_config::resolve_manifest_claude_path(manifest.as_ref());
-    // A custom-OS slot (read-only EROFS root, e.g. `crag-debian13` KVM) mounts its Claude from
-    // the shared store wherever it runs; on a cluster node there is no `/opt/kin-live` inside
-    // the guest. Only the store *version* lookup is local: the control plane's
-    // share/os/shared-store is not a node's store.
-    let custom_os = vm2_slot::kind::is_custom_os_slot(&v, &ModeOpts::default(), env);
+    let unbundled = manifest
+        .as_ref()
+        .and_then(|m| m.get("officialClaude"))
+        .and_then(|o| o.get("bundled"))
+        == Some(&JsValue::Bool(false));
+    // Local custom-OS slots (Docker or KVM), cluster-node custom-OS KVM (EROFS) guests (which
+    // have no `/opt/kin-live` inside the guest), and unbundled CRAG slots resolve Claude from
+    // the read-only shared store `/opt/kin/store/claude/current`.
+    // Cluster-node Docker slots with a bundled CRAG package mount `slot-bin` at `/opt/kin-live`
+    // (pushed on every boot by `push_slot_binaries`) and resolve `/opt/kin-live/crag-v2/...`
+    // directly without requiring a manually provisioned node `/store/claude/current`.
+    // Local bundled Docker slots whose explicit `manifest.capabilities` omit
+    // `headless_claude_bridge_v1` (legacy V3 CRAG) do not get `/opt/kin/store` mounted by
+    // `spec::is_v4_custom_os_docker_slot`, so keep them on `<slotHome>/.kin/crag-v2/...`.
+    let manifest_caps = manifest.as_ref().and_then(|m| m.get("capabilities"));
+    let explicit_non_v4_docker = !baked_kernel
+        && !vm2_slot::kind::is_kvm_runtime(&v)
+        && !unbundled
+        && matches!(manifest_caps, Some(JsValue::Array(a)) if !a.is_empty())
+        && !vm2_slot::engine::is_headless_bridge_slot(
+            Some(&v),
+            &vm2_slot::engine::CragOpts::caps(manifest_caps),
+        );
+    let custom_os = vm2_slot::kind::is_custom_os_slot(&v, &ModeOpts::default(), env)
+        && (!baked_kernel || vm2_slot::kind::is_kvm_runtime(&v) || unbundled)
+        && !explicit_non_v4_docker;
     let store_version = if custom_os && !baked_kernel {
         read_shared_store_claude_version(project_root, env)
     } else {
@@ -299,13 +308,9 @@ mod tests {
 
     #[test]
     fn node_crag_debian13_kvm_ignores_control_plane_shared_store_version() {
-        // The control plane's own share/os/shared-store is not the node's store.
+        // The control plane's own <project>/store is not the node's store.
         let (_, root) = fixture();
-        let store = root
-            .join("share")
-            .join("os")
-            .join("shared-store")
-            .join("claude");
+        let store = root.join("store").join("claude");
         std::fs::create_dir_all(&store).unwrap();
         std::os::unix::fs::symlink("versions/9.9.9/claude", store.join("current")).unwrap();
         let r = resolve_active_crag_claude(
@@ -319,6 +324,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(r.bin, "/opt/kin/store/claude/current");
         assert_eq!(r.version, DEFAULT_CRAG_CLAUDE_VERSION);
+        assert_eq!(r.host_bin, "");
+    }
+
+    #[test]
+    fn local_crag_debian13_docker_uses_shared_store_under_project_store() {
+        let (_, root) = fixture();
+        let store_claude = root.join("store").join("claude");
+        std::fs::create_dir_all(&store_claude).unwrap();
+        std::os::unix::fs::symlink("versions/2.1.321/claude", store_claude.join("current"))
+            .unwrap();
+        let vm = json!({
+            "id": "vm-7",
+            "kernel": "crag-debian13",
+            "runtime_type": "docker",
+            "runtime": { "type": "docker" },
+        });
+        let r = resolve_active_crag_claude(
+            &root.to_string_lossy(),
+            &vm,
+            false,
+            DEFAULT_CRAG_CLAUDE_VERSION,
+            "x64",
+            &SlotEnv::empty(),
+        );
+        let expected_host_bin = root
+            .join("store")
+            .join("claude")
+            .join("versions")
+            .join("2.1.321")
+            .join("claude")
+            .to_string_lossy()
+            .into_owned();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(r.bin, "/opt/kin/store/claude/current");
+        assert_eq!(r.version, "2.1.321");
+        assert_eq!(r.host_bin, expected_host_bin);
+        assert!(r.custom_os);
+        assert!(!r.baked_kernel);
+    }
+
+    #[test]
+    fn node_crag_debian13_docker_bundled_uses_baked_live_dir() {
+        let vm = json!({
+            "id": "vm-7",
+            "node_id": "node-1",
+            "kernel": "crag-debian13",
+            "runtime_type": "docker",
+            "runtime": { "type": "docker" },
+        });
+        let r = resolve(&vm, true);
+        assert_eq!(
+            r.bin,
+            format!("/opt/kin-live/crag-v2/claude-code-{DEFAULT_CRAG_CLAUDE_VERSION}/claude")
+        );
+        assert!(!r.custom_os);
+        assert!(r.baked_kernel);
+        assert_eq!(r.host_bin, "");
+    }
+
+    #[test]
+    fn node_crag_debian13_docker_unbundled_uses_shared_store_claude() {
+        let vm = json!({
+            "id": "vm-7",
+            "node_id": "node-1",
+            "kernel": "crag-debian13",
+            "runtime_type": "docker",
+            "runtime": { "type": "docker" },
+            "kernel_installation": {
+                "manifest": {
+                    "officialClaude": {
+                        "version": "2.1.321",
+                        "bundled": false,
+                        "path": "claude-code-2.1.321/claude",
+                    }
+                }
+            }
+        });
+        let r = resolve(&vm, true);
+        assert_eq!(r.bin, "/opt/kin/store/claude/current");
+        assert_eq!(r.version, "2.1.321");
+        assert!(r.custom_os);
+        assert!(r.baked_kernel);
         assert_eq!(r.host_bin, "");
     }
 
@@ -388,5 +475,61 @@ mod tests {
         });
         let (env, _) = fixture();
         assert_eq!(exec_user(&vm, &env), "1001:1001");
+    }
+
+    #[test]
+    fn shared_store_claude_version_rejects_traversal_and_non_semver_symlink() {
+        let (_, root) = fixture();
+        let store_claude = root.join("store").join("claude");
+        std::fs::create_dir_all(&store_claude).unwrap();
+        std::os::unix::fs::symlink("versions/../claude", store_claude.join("current")).unwrap();
+        let vm = json!({
+            "id": "vm-7",
+            "kernel": "crag-debian13",
+            "runtime_type": "docker",
+            "runtime": { "type": "docker" },
+        });
+        let r = resolve_active_crag_claude(
+            &root.to_string_lossy(),
+            &vm,
+            false,
+            DEFAULT_CRAG_CLAUDE_VERSION,
+            "x64",
+            &SlotEnv::empty(),
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(r.version, DEFAULT_CRAG_CLAUDE_VERSION);
+        assert!(
+            !r.host_bin.contains("/../"),
+            "traversal symlink must never leak into host_bin: {}",
+            r.host_bin
+        );
+    }
+
+    #[test]
+    fn local_crag_debian13_docker_with_legacy_caps_without_headless_bridge_uses_slot_home() {
+        let vm = json!({
+            "id": "vm-7",
+            "kernel": "crag-debian13",
+            "runtime_type": "docker",
+            "runtime": { "type": "docker" },
+            "fingerprint": { "username": "fthomas10" },
+            "kernel_installation": {
+                "manifest": {
+                    "capabilities": ["official_full", "zero"],
+                    "officialClaude": {
+                        "version": "2.1.321",
+                        "bundled": true,
+                        "path": "claude-code-2.1.321/claude",
+                    }
+                }
+            }
+        });
+        let r = resolve(&vm, false);
+        assert!(!r.custom_os);
+        assert_eq!(
+            r.bin,
+            "/home/fthomas10/.kin/crag-v2/claude-code-2.1.321/claude"
+        );
     }
 }

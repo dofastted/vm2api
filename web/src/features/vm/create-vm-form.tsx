@@ -7,7 +7,12 @@ import {
 } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type { PreflightCheck } from '@/types/panel-cluster'
-import type { VmRoutingConfig } from '@/types/panel-routing'
+import type {
+  ComputerSource,
+  CreateOptionDatabase,
+  CreateOptionSpec,
+} from '@/types/panel-computer-specs'
+import type { ComputerOsOption, VmRoutingConfig } from '@/types/panel-routing'
 import type { RuntimeType } from '@/types/panel-vm'
 import { ChevronRight } from 'lucide-react'
 import { toast } from 'sonner'
@@ -36,6 +41,13 @@ import { PlatformChip } from '@/components/platform-chip'
 import { meQueryOptions } from '@/features/auth/queries'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import {
+  COMPUTER_SOURCE_OPTIONS,
+  claudeComputerFields,
+  computerSourceBlockedReason,
+  createLocaleField,
+  databaseCountForOs,
+} from '@/features/specs/custom-spec-model'
+import {
   CreateExitField,
   useCreateExit,
   type CreateExit,
@@ -43,14 +55,17 @@ import {
 import {
   CRAG_DEBIAN13_SLOT_NOTICE,
   KERNELS,
+  VM_COMPUTER_OS_OPTIONS,
   VM_CREATE_AFTER,
   VM_LOCALES,
   VM_REGION_AUTO,
   VM_REGIONS,
+  computerOsLabel,
   isCragDebian13Kernel,
   kernelProfile,
 } from '@/features/vm/create-options'
 import {
+  DEFAULT_COMPUTER_OS,
   TCG_WARNING,
   VM_DISK_GB_MAX,
   VM_DISK_GB_MIN,
@@ -172,6 +187,19 @@ export interface CreateVmDraft {
   setRegion: (next: string) => void
   locale: string
   setLocale: (next: string) => void
+  /** 模拟计算机系统（仅 Claude 槽提交）。 */
+  computerOs: ComputerOsOption
+  setComputerOs: (next: ComputerOsOption) => void
+  /** 规格来源（仅 Claude 槽提交；builtin 时不发任何新字段）。 */
+  computerSource: ComputerSource
+  setComputerSource: (next: ComputerSource) => void
+  computerSpecId: string
+  setComputerSpecId: (next: string) => void
+  customSpecs: CreateOptionSpec[]
+  /** 系统唯一的共享真机数据库（条目统计）。 */
+  computerDatabase: CreateOptionDatabase | null
+  /** 已选来源但缺选项 / 系统不匹配 / 远端节点：提交按钮禁用的原因。 */
+  computerSourceBlocked: string | null
   runtimeType: RuntimeType
   setRuntime: (next: RuntimeType) => void
   memory: string
@@ -208,6 +236,7 @@ export function resolveCreateVmDefaults(input: {
   kernelOverride: string | null
   regionOverride: string | null
   localeOverride: string | null
+  computerOsOverride?: ComputerOsOption | null
   cragDisabledReason: string | null
 }): {
   platform: Platform
@@ -215,6 +244,7 @@ export function resolveCreateVmDefaults(input: {
   dataplane: CreateVmDataplane
   region: string
   locale: string
+  computerOs: ComputerOsOption
   cragOsSelected: boolean
   cragOsDisabledReason: string | null
 } {
@@ -239,12 +269,17 @@ export function resolveCreateVmDefaults(input: {
       : 'wrap'
   const region = input.regionOverride ?? input.vmCfg.default_region
   const locale = input.localeOverride ?? input.vmCfg.default_locale
+  const computerOs =
+    input.computerOsOverride ??
+    input.vmCfg.default_computer_os ??
+    DEFAULT_COMPUTER_OS
   return {
     platform,
     kernel,
     dataplane,
     region,
     locale,
+    computerOs,
     cragOsSelected,
     cragOsDisabledReason,
   }
@@ -302,9 +337,14 @@ export function useCreateVmDraft({
   const [after, setAfter] = useState<string>(pinnedAfter || 'start')
   const [regionOverride, setRegionOverride] = useState<string | null>(null)
   const [localeOverride, setLocaleOverride] = useState<string | null>(null)
+  const [computerOsOverride, setComputerOsOverride] =
+    useState<ComputerOsOption | null>(null)
   const [runtimeOverride, setRuntimeOverride] = useState<RuntimeType | null>(
     null
   )
+  const [computerSource, setComputerSource] =
+    useState<ComputerSource>('builtin')
+  const [computerSpecId, setComputerSpecId] = useState('')
   const [memoryOverride, setMemoryOverride] = useState<string | null>(null)
   const [vcpusOverride, setVcpusOverride] = useState<number | null>(null)
   const [diskOverride, setDiskOverride] = useState<number | null>(null)
@@ -342,6 +382,7 @@ export function useCreateVmDraft({
     kernelOverride,
     regionOverride,
     localeOverride,
+    computerOsOverride,
     cragDisabledReason: disabledReason,
   })
   const {
@@ -349,6 +390,7 @@ export function useCreateVmDraft({
     dataplane,
     region,
     locale,
+    computerOs,
     cragOsSelected,
     cragOsDisabledReason,
   } = resolved
@@ -398,6 +440,26 @@ export function useCreateVmDraft({
     !placement.nodeId &&
     kvmAvail.status === 'loading'
   const exit = useCreateExit(platform === 'openai' ? '' : placement.nodeId)
+  const customSpecs = createOptions.data?.custom_specs ?? []
+  const computerDatabase = createOptions.data?.computer_database ?? null
+  const pickedSpec =
+    computerSource === 'custom_spec'
+      ? customSpecs.find((s) => s.id === computerSpecId)
+      : undefined
+  // 指定自定义规格时，规格自己的系统说了算。
+  const submitComputerOs: ComputerOsOption = pickedSpec?.os ?? computerOs
+  const computerSourceBlocked =
+    platform !== 'anthropic' || computerSource === 'builtin'
+      ? null
+      : placement.nodeId
+        ? '自定义规格 / 共享真机数据库只能在本机建槽'
+        : computerSourceBlockedReason({
+            source: computerSource,
+            specId: computerSpecId,
+            specs: customSpecs,
+            database: computerDatabase,
+            computerOs,
+          })
   const wantsExit = after !== 'idle'
   const [desktop, setDesktop] = useState(false)
   // 桌面伴生仅管理员可开（后端同口径），且只对 Claude 容器槽有意义。
@@ -428,14 +490,27 @@ export function useCreateVmDraft({
             id,
             ...(typedName ? { name: typedName } : {}),
             kernel: effectiveKernel,
-            locale,
+            // 自定义规格且没手选语言：不发，让规格预设生效（后端：手选 > 预设 > 默认）。
+            ...createLocaleField({
+              source: platform === 'anthropic' ? computerSource : 'builtin',
+              localeOverride,
+              locale,
+            }),
             // 「自动」是纯 UI 哨兵值，不发给后端。
             region: region === VM_REGION_AUTO ? undefined : region,
             // 并发、权重不在创建时定：后端按设置里的全局默认（Claude / OpenAI 各自）填。
             ...deriveAfter(after),
             platform,
             family: platform === 'openai' ? 'codex' : 'claude',
-            ...(platform === 'anthropic' ? { dataplane } : {}),
+            ...(platform === 'anthropic'
+              ? claudeComputerFields({
+                  dataplane,
+                  computerOs,
+                  source: computerSource,
+                  specId: computerSpecId,
+                  specs: customSpecs,
+                })
+              : {}),
             ...(nodeId ? { node_id: nodeId } : {}),
             ...(wantsExit && exit.proxyId ? { proxy_id: exit.proxyId } : {}),
             ...(desktopAllowed && desktop ? { desktop: true } : {}),
@@ -508,6 +583,15 @@ export function useCreateVmDraft({
     setRegion: (next: string) => setRegionOverride(next),
     locale,
     setLocale: (next: string) => setLocaleOverride(next),
+    computerOs: submitComputerOs,
+    setComputerOs: (next: ComputerOsOption) => setComputerOsOverride(next),
+    computerSource,
+    setComputerSource,
+    computerSpecId,
+    setComputerSpecId,
+    customSpecs,
+    computerDatabase,
+    computerSourceBlocked,
     runtimeType,
     setRuntime: (next: RuntimeType) => setRuntimeOverride(next),
     memory,
@@ -532,7 +616,9 @@ export function useCreateVmDraft({
     create,
     blocked: isHostCodex
       ? false
-      : (platform !== 'openai' && placement.blocked) || kvmPending,
+      : (platform !== 'openai' && placement.blocked) ||
+        kvmPending ||
+        computerSourceBlocked !== null,
     placementChecks:
       platform === 'openai' ? [] : preflightChecksFromError(create.error),
   }
@@ -634,6 +720,9 @@ export function draftSpecRows(d: CreateVmDraft): SpecRow[] {
         ? `${kernelProfile(d.kernel)?.name || d.kernel}（占用 CRAG 槽位）`
         : kernelProfile(d.kernel)?.name || d.kernel,
     },
+    ...(d.platform === 'anthropic'
+      ? [{ label: '模拟计算机', value: computerOsLabel(d.computerOs) }]
+      : []),
     {
       label: '规格',
       value: machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb),
@@ -934,6 +1023,31 @@ export function CreateVmForm({
             ) : null}
           </Section>
 
+          {d.platform === 'anthropic' ? (
+            <Section
+              title='模拟计算机系统'
+              hint='槽位的机器以哪种真机身份出现，创建后固定；自动按槽位均衡落到三种系统之一。'
+            >
+              <Segmented
+                label='模拟计算机系统'
+                value={d.computerOs}
+                onChange={d.setComputerOs}
+                options={VM_COMPUTER_OS_OPTIONS.map(([value, label]) => ({
+                  value,
+                  label,
+                }))}
+              />
+              {d.computerSource === 'custom_spec' && d.computerSpecId ? (
+                <p className='text-xs text-muted-foreground'>
+                  已指定自定义规格，系统按规格固定为{' '}
+                  {computerOsLabel(d.computerOs)}。
+                </p>
+              ) : null}
+            </Section>
+          ) : null}
+
+          {d.platform === 'anthropic' ? <ComputerSourceSection d={d} /> : null}
+
           <Section
             title='规格'
             summary={machineLine(d.runtimeType, d.memory, d.vcpus, d.diskGb)}
@@ -1152,6 +1266,101 @@ export function CreateVmForm({
         </Button>
       </div>
     </div>
+  )
+}
+
+export function ComputerSourceSection({ d }: { d: CreateVmDraft }) {
+  const isSpec = d.computerSource === 'custom_spec'
+  const usesDb =
+    d.computerSource === 'user_db' || d.computerSource === 'merged_prefer_user'
+  const dbCount = databaseCountForOs(d.computerDatabase, d.computerOs)
+  const dbLine = d.computerDatabase
+    ? `共享真机数据库：macOS ${d.computerDatabase.distribution.macos} 条 · PC ${d.computerDatabase.distribution.pc} 条` +
+      (d.computerOs === 'auto' ? '' : `（当前系统可用 ${dbCount} 条）`)
+    : '本机未启用共享真机数据库'
+  return (
+    <Section
+      title='规格来源'
+      hint='机器身份从哪份真机规格里抽：内置真机池，或全员共享的真机数据库 / 自定义规格。创建时固定一份副本到槽位。'
+      action={
+        <Link
+          to='/specs'
+          className='text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline'
+        >
+          管理共享规格
+        </Link>
+      }
+    >
+      <div className='flex flex-wrap items-end gap-x-6 gap-y-3'>
+        <div className='space-y-1.5'>
+          <Label htmlFor='vm-computer-source'>来源</Label>
+          <Select
+            value={d.computerSource}
+            onValueChange={(v) => d.setComputerSource(v as ComputerSource)}
+          >
+            <SelectTrigger
+              id='vm-computer-source'
+              aria-label='规格来源'
+              className='w-60'
+            >
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {COMPUTER_SOURCE_OPTIONS.map(([value, label]) => (
+                <SelectItem key={value} value={value}>
+                  {label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+        {isSpec && d.customSpecs.length ? (
+          <div className='space-y-1.5'>
+            <Label htmlFor='vm-computer-spec'>自定义规格</Label>
+            <Select
+              value={d.computerSpecId || undefined}
+              onValueChange={d.setComputerSpecId}
+            >
+              <SelectTrigger
+                id='vm-computer-spec'
+                aria-label='自定义规格'
+                className='w-64'
+              >
+                <SelectValue placeholder='请选择' />
+              </SelectTrigger>
+              <SelectContent>
+                {d.customSpecs.map((s) => (
+                  <SelectItem key={s.id} value={s.id}>
+                    {s.name} · {computerOsLabel(s.os)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+        ) : null}
+      </div>
+      {usesDb ? (
+        <p className='text-xs text-muted-foreground tabular-nums'>
+          {dbLine}
+          {d.computerSource === 'merged_prefer_user' && dbCount === 0
+            ? '；当前系统没有共享模板，将回落内置真机池。'
+            : ''}
+        </p>
+      ) : null}
+      {isSpec && !d.customSpecs.length ? (
+        <p className='text-xs text-muted-foreground'>
+          还没有自定义规格，先到{' '}
+          <Link to='/specs' className='underline underline-offset-4'>
+            规格页
+          </Link>{' '}
+          添加。
+        </p>
+      ) : d.computerSourceBlocked ? (
+        <p className='text-xs text-[color:var(--status-caution)]'>
+          {d.computerSourceBlocked}
+        </p>
+      ) : null}
+    </Section>
   )
 }
 

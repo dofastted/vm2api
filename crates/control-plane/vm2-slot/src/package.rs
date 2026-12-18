@@ -1268,6 +1268,7 @@ fn codex_account_meta(vm: &JsObject, accounts: &[JsObject]) -> Option<JsObject> 
 /// `Err((status, code, message))` like Node's `fail(...)`.
 pub fn export_vm_package(
     project_root: &str,
+    env: &crate::env::SlotEnv,
     vm: &JsObject,
     proxies: &dyn PackageProxies,
     now_ms: i64,
@@ -1416,7 +1417,22 @@ pub fn export_vm_package(
     let proxy_v = proxy
         .map(JsValue::Object)
         .or_else(|| vm.get("proxy").cloned());
-    Ok(build_vm_package_full(
+    // A custom spec / shared-database slot carries its pinned copy (validated again on import),
+    // so it rebuilds from the same source elsewhere (Codex round 1 P2-7). Builtin: unchanged.
+    let computer_spec = if is_codex {
+        None
+    } else {
+        crate::identity::custom_spec::export_slot_source(project_root, env, &vm_val).map_err(
+            |e| {
+                (
+                    e.status,
+                    e.code,
+                    "槽位的自定义规格 / 真机库固定副本缺失或已损坏，无法导出",
+                )
+            },
+        )?
+    };
+    let mut doc = build_vm_package_full(
         vm,
         proxy_v.as_ref(),
         label.as_deref(),
@@ -1424,7 +1440,11 @@ pub fn export_vm_package(
         &codex_accounts,
         environment,
         now_ms,
-    ))
+    );
+    if let (Some(cs), Some(JsValue::Object(sec))) = (computer_spec, doc.get_mut("vm")) {
+        sec.set("computer_spec", from_serde(&cs));
+    }
+    Ok(doc)
 }
 
 /// `buildVmPackage({ vm, proxy, proxyLabel, claudeCred, environment, stateless: true, version: 2, now })`.
@@ -1549,6 +1569,17 @@ fn build_vm_package_full(
         },
     };
     sec.set("inference_engine", engine);
+    // The slot's computer system choice (Claude slots created with one); slots
+    // created before it existed export neither key, as before.
+    if !is_codex {
+        for k in ["computer_os", "target_computer_os"] {
+            if let Some(os) =
+                crate::machine_spec::normalize_computer_os(vm.get(k).and_then(JsValue::as_str))
+            {
+                sec.set(k, os);
+            }
+        }
+    }
     sec.set(
         "dataplane",
         crate::engine::normalize_kernel_dataplane(vm.get("dataplane"), true),

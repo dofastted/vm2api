@@ -28,10 +28,11 @@ use gateway_store::{
     spawn_redis_invalidation_subscriber, spawn_redis_reconnect_supervisor,
 };
 use gateway_upstream::{
-    AgentSessionClient, ApiDirectClient, ClusterDirectDialer, ClusterDirectLinkConfig,
-    CodexAccessRefreshOutcome, CodexPerSlotRefreshHook, CodexRuntimePersistEvent,
-    CodexRuntimePersistHook, CodexUdsClient, CragGeminiClient, CragUdsClient, FailoverRunner,
-    GoogleAiPlanClient, GoogleAiPlanStore, PriceCatalog,
+    AgentSessionClient, AnthropicQuotaPersistEvent, AnthropicQuotaPersistHook, ApiDirectClient,
+    ClusterDirectDialer, ClusterDirectLinkConfig, CodexAccessRefreshOutcome,
+    CodexPerSlotRefreshHook, CodexRuntimePersistEvent, CodexRuntimePersistHook, CodexUdsClient,
+    CragGeminiClient, CragUdsClient, FailoverRunner, GoogleAiPlanClient, GoogleAiPlanStore,
+    PriceCatalog,
 };
 use parking_lot::Mutex;
 use scheduler_core::SchedulerEngine;
@@ -1675,6 +1676,25 @@ const CODEX_PER_SLOT_ROTATION_COALESCE_MS: u64 = 15_000;
 
 pub type CodexRuntimeTopologyTrigger = Arc<dyn Fn(&[&str]) + Send + Sync>;
 
+/// Control-plane consumer of passive Anthropic unified quota snapshots (#4016), attached once the
+/// in-process Rust control plane exists. Without it (Node control plane, or none) the snapshots
+/// only feed the scheduler engine, as before.
+pub type AnthropicQuotaSink = Arc<dyn Fn(AnthropicQuotaPersistEvent) + Send + Sync>;
+
+const ANTHROPIC_QUOTA_QUEUE_CAPACITY: usize = 4096;
+
+/// The dataplane hook: never blocks the response path; a full queue drops the snapshot (the next
+/// response of the slot carries a fresher one).
+pub(crate) fn build_anthropic_quota_persist_hook(
+    tx: tokio::sync::mpsc::Sender<AnthropicQuotaPersistEvent>,
+) -> AnthropicQuotaPersistHook {
+    Arc::new(move |ev: AnthropicQuotaPersistEvent| {
+        if let Err(err) = tx.try_send(ev) {
+            debug!(error = %err, "anthropic quota write-behind channel full or closed; dropping snapshot");
+        }
+    })
+}
+
 pub(crate) fn merge_codex_runtime_event(
     target: &mut CodexRuntimePersistEvent,
     incoming: CodexRuntimePersistEvent,
@@ -2267,6 +2287,7 @@ pub struct WiredGatewayRuntime {
     rust_topology_controller: Option<RustTopologyController>,
     topology_resync_wake: Option<Arc<Notify>>,
     codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>>,
+    anthropic_quota_sink: Arc<OnceLock<AnthropicQuotaSink>>,
     shutdown_tx: watch::Sender<bool>,
     bg_tasks: Vec<(&'static str, tokio::task::JoinHandle<()>)>,
     task_names: Vec<&'static str>,
@@ -2416,6 +2437,11 @@ impl WiredGatewayRuntime {
         ));
         let codex_runtime_topology_trigger: Arc<OnceLock<CodexRuntimeTopologyTrigger>> =
             Arc::new(OnceLock::new());
+        let (anthropic_quota_tx, mut anthropic_quota_rx) = tokio::sync::mpsc::channel::<
+            AnthropicQuotaPersistEvent,
+        >(ANTHROPIC_QUOTA_QUEUE_CAPACITY);
+        let anthropic_quota_persist_hook = build_anthropic_quota_persist_hook(anthropic_quota_tx);
+        let anthropic_quota_sink: Arc<OnceLock<AnthropicQuotaSink>> = Arc::new(OnceLock::new());
 
         let mut failover_builder = FailoverRunner::new(
             Arc::clone(&engine),
@@ -2432,6 +2458,7 @@ impl WiredGatewayRuntime {
         .with_price_catalog(Arc::clone(&price_catalog))
         .with_observability(store.observability.clone())
         .with_codex_runtime_persist_hook(codex_runtime_persist_hook)
+        .with_anthropic_quota_persist_hook(anthropic_quota_persist_hook)
         .with_codex_per_slot_refresh_hook(codex_per_slot_refresher.as_hook());
         if let Some(ref gap_cli) = google_ai_plan_client {
             failover_builder = failover_builder.with_google_ai_plan_client(Arc::clone(gap_cli));
@@ -2581,6 +2608,33 @@ impl WiredGatewayRuntime {
             });
             bg_tasks.push(("scheduler_persistence_flusher", handle));
             task_names.push("scheduler_persistence_flusher");
+        }
+
+        // 1b'. Passive Anthropic unified quota snapshots → control-plane account book (#4016).
+        //      Events are applied in arrival order; the book's per-window timestamp guard keeps
+        //      late or out-of-order snapshots from replacing newer windows.
+        {
+            let sink = Arc::clone(&anthropic_quota_sink);
+            let mut rx = shutdown_tx.subscribe();
+            let handle = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                break;
+                            }
+                        }
+                        maybe_ev = anthropic_quota_rx.recv() => {
+                            let Some(ev) = maybe_ev else { break };
+                            if let Some(apply) = sink.get() {
+                                apply(ev);
+                            }
+                        }
+                    }
+                }
+            });
+            bg_tasks.push(("anthropic_quota_write_behind", handle));
+            task_names.push("anthropic_quota_write_behind");
         }
 
         // 1c. Async throttled PG write-behind for Codex runtime headers (`P1-1`).
@@ -2848,6 +2902,7 @@ impl WiredGatewayRuntime {
             rust_topology_controller,
             topology_resync_wake,
             codex_runtime_topology_trigger,
+            anthropic_quota_sink,
             shutdown_tx,
             bg_tasks,
             task_names,
@@ -2900,6 +2955,11 @@ impl WiredGatewayRuntime {
     /// can fire throttled `codex_slot_runtime` cache invalidation + topology resync (`P1-1`).
     pub fn attach_codex_runtime_topology_trigger(&self, trigger: CodexRuntimeTopologyTrigger) {
         let _ = self.codex_runtime_topology_trigger.set(trigger);
+    }
+
+    /// Attach the control-plane consumer of passive Anthropic quota snapshots (#4016).
+    pub fn attach_anthropic_quota_sink(&self, sink: AnthropicQuotaSink) {
+        let _ = self.anthropic_quota_sink.set(sink);
     }
 
     /// Manually flush scheduler persistence deltas and sideband observability buffers immediately.
@@ -3117,6 +3177,31 @@ mod tests {
                 target
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn day_key_follows_reset_timezone_across_local_and_utc_midnight() {
+        // 2026-12-17T16:00:00Z is 2026-12-18 00:00 in Asia/Shanghai.
+        const LOCAL_MIDNIGHT: u64 = 1_797_523_200_000;
+        const UTC_MIDNIGHT: u64 = LOCAL_MIDNIGHT + 8 * 3_600_000;
+        let cases = [
+            (LOCAL_MIDNIGHT - 1_000, "2026-12-17", "2026-12-17"),
+            (LOCAL_MIDNIGHT, "2026-12-18", "2026-12-17"),
+            // 02:00 local: Node already writes 2026-12-18; UTC is still the day before.
+            (LOCAL_MIDNIGHT + 2 * 3_600_000, "2026-12-18", "2026-12-17"),
+            (UTC_MIDNIGHT - 1_000, "2026-12-18", "2026-12-17"),
+            (UTC_MIDNIGHT, "2026-12-18", "2026-12-18"),
+        ];
+        for (now, local, utc) in cases {
+            assert_eq!(resolve_day_key_in_tz(now, "Asia/Shanghai"), local, "{now}");
+            assert_eq!(
+                resolve_day_key_in_tz(now, " Asia/Shanghai "),
+                local,
+                "{now}"
+            );
+            assert_eq!(resolve_day_key_in_tz(now, "UTC"), utc, "{now}");
+            assert_eq!(resolve_day_key_in_tz(now, ""), utc, "{now}");
         }
     }
 
@@ -3536,6 +3621,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #4496: a WebSocket turn's stale handshake reading followed by its in-stream
+    /// `codex.rate_limits` frames must leave the `codex_slot_runtime` row on the frame reading,
+    /// keep window fields the partial frame lacks, and refresh `usage_updated_at`.
+    #[test]
+    fn codex_slot_runtime_row_takes_in_stream_frame_reading_over_stale_headers() {
+        use gateway_upstream::codex_rate_limits::parse_codex_rate_limit_frame;
+        use gateway_upstream::quota_headers::extract_codex_runtime_persist_event;
+        use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+
+        let t0 = 1_900_000_000_000u64;
+        let mut stale = HeaderMap::new();
+        for (k, v) in [
+            ("x-codex-secondary-used-percent", "90"),
+            ("x-codex-secondary-window-minutes", "300"),
+            ("x-codex-primary-used-percent", "100"),
+            ("x-codex-primary-window-minutes", "10080"),
+        ] {
+            stale.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        let header_ev =
+            extract_codex_runtime_persist_event("vm-ws", StatusCode::OK, &stale, None, t0).unwrap();
+        // The tap reports the merged turn reading after each frame.
+        let mut turn = parse_codex_rate_limit_frame(
+            None,
+            r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":41,"window_minutes":10080,"reset_at":1900600000},"secondary":{"used_percent":20,"window_minutes":300,"reset_at":1900018000}}}"#,
+        )
+        .unwrap();
+        let frame_ev_1 = extract_codex_runtime_persist_event(
+            "vm-ws",
+            StatusCode::OK,
+            &turn.to_headers(),
+            None,
+            t0 + 100,
+        )
+        .unwrap();
+        turn.merge(
+            parse_codex_rate_limit_frame(
+                None,
+                r#"{"type":"codex.rate_limits","rate_limits":{"secondary":{"used_percent":22}}}"#,
+            )
+            .unwrap(),
+        );
+        let frame_ev_2 = extract_codex_runtime_persist_event(
+            "vm-ws",
+            StatusCode::OK,
+            &turn.to_headers(),
+            None,
+            t0 + 200,
+        )
+        .unwrap();
+
+        // Same write-behind batch: events merge in arrival order before the row is written.
+        let mut pending = header_ev;
+        merge_codex_runtime_event(&mut pending, frame_ev_1);
+        merge_codex_runtime_event(&mut pending, frame_ev_2);
+        let existing = vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+            vm_id: "vm-ws".into(),
+            used_5h_pct: Some(90.0),
+            used_7d_pct: Some(100.0),
+            usage_updated_at: Some("2030-01-01T00:00:00.000Z".into()),
+            extra: serde_json::json!({}),
+            updated_at: "2030-01-01T00:00:00.000Z".into(),
+            ..Default::default()
+        };
+        let (row, _) = apply_codex_runtime_event_to_record(Some(existing), &pending);
+        assert_eq!(row.used_5h_pct, Some(22.0));
+        assert_eq!(row.used_7d_pct, Some(41.0));
+        assert_eq!(
+            row.reset_5h_at.as_deref(),
+            Some(vm2_store::jscompat_local::iso_from_ms(1_900_018_000_000).as_str())
+        );
+        assert_eq!(
+            row.reset_7d_at.as_deref(),
+            Some(vm2_store::jscompat_local::iso_from_ms(1_900_600_000_000).as_str())
+        );
+        let observed = vm2_store::jscompat_local::iso_from_ms((t0 + 200) as i64);
+        assert_eq!(row.usage_updated_at.as_deref(), Some(observed.as_str()));
+        assert_eq!(
+            row.extra["codex_secondary_used_percent"],
+            serde_json::json!(22.0)
+        );
+        assert_eq!(
+            row.extra["codex_secondary_window_minutes"],
+            serde_json::json!(300)
+        );
+        assert_eq!(
+            row.extra["codex_primary_used_percent"],
+            serde_json::json!(41.0)
+        );
     }
 
     #[test]

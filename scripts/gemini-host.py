@@ -136,6 +136,12 @@ TERMINAL_READ = 16384
 TERMINAL_INPUT = 1024
 ATTEMPT = re.compile(r"[a-f0-9]{32}\Z")
 TOKEN_NAME = "antigravity-oauth-token"
+# AGY >= 1.5.2x writes unified consumer OAuth to `antigravity-oauth-token-unified`
+# while older builds (and our own imports) use the legacy name. Terminal login must
+# discover either, so a panel image never goes blind against a host that writes the
+# other name. Legacy stays first: hosts that still only read TOKEN_NAME keep working.
+TOKEN_NAME_UNIFIED = f"{TOKEN_NAME}-unified"
+TOKEN_NAMES = (TOKEN_NAME, TOKEN_NAME_UNIFIED)
 ACCESS_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{1,4096}={0,2}\Z")
 CLI_SETTINGS = {
     "toolPermission": "strict",
@@ -2350,7 +2356,12 @@ def _safe_error_action_url(value):
     if not re.fullmatch(r"/[A-Za-z0-9._~/-]+", parts.path) or _SAFE_ERROR_SECRET_RE.search(candidate):
         return None
     if parts.query and not all(
-        re.fullmatch(r"(?:plt|sarp|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+", item)
+        re.fullmatch(
+            r"(?:(?:plt|sarp|scc|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+"
+            r"|authuser"
+            r"|continue=https://developers\.google\.com/gemini-code-assist/auth/[A-Za-z0-9._~/-]+)",
+            item,
+        )
         for item in parts.query.split("&")
     ):
         return None
@@ -3461,8 +3472,57 @@ def _host_resolv_conf():
     return fallback
 
 
-def profile_secrets(profile, uid, *, include_raw=False):
-    """Open only beneath a root-owned profile, without traversing symlinks."""
+def _read_token_doc_in_dir_fd(dir_fd, name, uid):
+    """Read one token file by name under an already-validated directory fd."""
+    token_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    with os.fdopen(token_fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != uid
+            or info.st_mode & 0o077
+            or info.st_nlink != 1
+            or not 0 < info.st_size <= 16384
+        ):
+            return None
+        raw = stream.read(16385)
+    value = json.loads(raw) if len(raw) <= 16384 else None
+    credential = value.get("token") if isinstance(value, dict) else None
+    if not isinstance(credential, dict):
+        return None
+    access = credential.get("access_token")
+    if not isinstance(access, str) or not ACCESS_TOKEN.fullmatch(access):
+        return None
+    secrets = tuple(
+        item
+        for item in (
+            access,
+            credential.get("refresh_token"),
+            credential.get("id_token"),
+        )
+        if isinstance(item, str) and 1 <= len(item) <= 16384 and item.isascii()
+    )
+    return secrets, raw
+
+
+def profile_token_name(profile, uid, *, names=TOKEN_NAMES, default=TOKEN_NAME):
+    """Name of the token file already present in a profile, else `default`.
+
+    Writing refreshed bytes back under the name we read avoids leaving a second,
+    stale token file that AGY might pick instead (#4392).
+    """
+    for name in names:
+        if profile_secrets(profile, uid, names=(name,)) is not None:
+            return name
+    return default
+
+
+def profile_secrets(profile, uid, *, include_raw=False, names=TOKEN_NAMES):
+    """Open only beneath a root-owned profile, without traversing symlinks.
+
+    Accepts either the legacy token file or AGY's unified consumer file (#4392);
+    the first readable, well-formed name in `names` wins.
+    """
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     fd = None
     try:
@@ -3477,36 +3537,17 @@ def profile_secrets(profile, uid, *, include_raw=False):
             info = os.fstat(fd)
             if info.st_uid != uid or info.st_mode & 0o077:
                 return None
-        token_fd = os.open(
-            TOKEN_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd
-        )
-        with os.fdopen(token_fd, "rb") as stream:
-            info = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != uid
-                or info.st_mode & 0o077
-                or info.st_nlink != 1
-                or not 0 < info.st_size <= 16384
-            ):
-                return None
-            raw = stream.read(16385)
-        value = json.loads(raw) if len(raw) <= 16384 else None
-        credential = value.get("token") if isinstance(value, dict) else None
-        if not isinstance(credential, dict):
+        found = None
+        for name in names:
+            try:
+                found = _read_token_doc_in_dir_fd(fd, name, uid)
+            except FileNotFoundError:
+                continue
+            if found is not None:
+                break
+        if found is None:
             return None
-        access = credential.get("access_token")
-        if not isinstance(access, str) or not ACCESS_TOKEN.fullmatch(access):
-            return None
-        secrets = tuple(
-            value
-            for value in (
-                access,
-                credential.get("refresh_token"),
-                credential.get("id_token"),
-            )
-            if isinstance(value, str) and 1 <= len(value) <= 16384 and value.isascii()
-        )
+        secrets, raw = found
         return (secrets, raw) if include_raw else secrets
     except (OSError, ValueError, RecursionError):
         return None
@@ -7324,6 +7365,7 @@ class Host:
         self.state_file = self.directory / "environments.json"
         self.policy_file = self.directory / "runtime-policy.json"
         self.lock = threading.RLock()
+        self._admission_lock = threading.Lock()
         self._spawner = _Spawner()
         self.terminals = {}
         self.runs = {}
@@ -7346,6 +7388,7 @@ class Host:
         self.active_infers = {}
         self.last_inference = {}
         self._maintenance_draining = False
+        self._admission_change = None
         self._active_ops = 0
         self.runtime_policy = self._load_runtime_policy()
         self.network_scope = os.stat("/proc/self/ns/net").st_ino
@@ -7613,12 +7656,16 @@ class Host:
         if shard is None and session is None:
             return False
         profile_dir = self.directory / identifier / profile_name
-        token_bytes = _read_guest_profile_file(
-            profile_dir,
-            (TOKEN_NAME,),
-            src_uid,
-            max_bytes=16384,
-        )
+        token_bytes = None
+        for name in TOKEN_NAMES:
+            token_bytes = _read_guest_profile_file(
+                profile_dir,
+                (name,),
+                src_uid,
+                max_bytes=16384,
+            )
+            if isinstance(token_bytes, (bytes, bytearray)) and token_bytes:
+                break
         if not isinstance(token_bytes, (bytes, bytearray)) or not token_bytes:
             return False
         token_bytes = bytes(token_bytes)
@@ -9530,6 +9577,57 @@ class Host:
         self._schedule_warm_locked(identifier, force=True)
         return True
 
+    def _extract_validation_url_from_cli_logs(self, env):
+        if not isinstance(env, dict):
+            return None
+        env_id = env.get("id")
+        profile_name = env.get("profile")
+        if not isinstance(env_id, str) or not env_id or not isinstance(profile_name, str) or not profile_name:
+            return None
+        log_dir = self.directory / env_id / profile_name / "home" / ".gemini" / "antigravity-cli" / "log"
+        try:
+            dir_stat = log_dir.lstat()
+            if not stat.S_ISDIR(dir_stat.st_mode):
+                return None
+            candidates = []
+            for entry in log_dir.iterdir():
+                if not entry.name.startswith("cli-") or not entry.name.endswith(".log"):
+                    continue
+                try:
+                    info = entry.lstat()
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    candidates.append((info.st_mtime_ns, entry))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            for _, log_path in candidates[:2]:
+                fd = None
+                try:
+                    fd = os.open(log_path, os.O_RDONLY | os.O_NOFOLLOW)
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    size = info.st_size
+                    if size <= 0:
+                        continue
+                    tail_bytes = min(size, 65536)
+                    if size > tail_bytes:
+                        os.lseek(fd, size - tail_bytes, os.SEEK_SET)
+                    raw = os.read(fd, tail_bytes).decode("utf-8", "replace")
+                except OSError:
+                    continue
+                finally:
+                    if fd is not None:
+                        os.close(fd)
+                matches = re.findall(r'"validation_url"\s*:\s*"([^"\\]+)"', raw)
+                for candidate in reversed(matches):
+                    safe = _safe_error_action_url(candidate)
+                    if safe:
+                        return safe
+        except OSError:
+            return None
+        return None
+
     def _clear_eligibility_verified_on_failure_locked(
         self,
         identifier,
@@ -9563,6 +9661,8 @@ class Host:
         if error_code == "gemini_account_suspended" and not safe_reason:
             safe_reason = "ACCOUNT_SUSPENDED"
         safe_url = _safe_error_action_url(validation_url)
+        if safe_url is None and error_code == "gemini_account_verification_required":
+            safe_url = self._extract_validation_url_from_cli_logs(env)
         account.pop("eligibility_verified_at", None)
         account["eligibility"] = mapped
         account["error_code"] = error_code
@@ -10069,8 +10169,9 @@ class Host:
         if current and current[1] == new_bytes:
             return False
         token_dir = profile_dir / "home" / ".gemini" / "antigravity-cli"
-        target = token_dir / TOKEN_NAME
-        staging = token_dir / f".{TOKEN_NAME}.{secrets.token_hex(8)}"
+        token_name = profile_token_name(profile_dir, uid)
+        target = token_dir / token_name
+        staging = token_dir / f".{token_name}.{secrets.token_hex(8)}"
         try:
             with os.fdopen(
                 os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb"
@@ -10636,8 +10737,11 @@ class Host:
             updated = {**updated, "business_evidence_generation": secrets.token_hex(16)}
         private_json(self.state_file, {**self.environments, env["id"]: updated})
         self.last_inference.pop(env["id"], None)
-        env.clear()
-        env.update(updated)
+        # Keep the object identity used by live workers. Admission must see
+        # either version, never the empty mapping between these two operations.
+        with self._admission_lock:
+            env.clear()
+            env.update(updated)
 
     def _sync_account_meta_into_computer_profile(self, env, *, fallback_account=None):
         cp = env.get("computer_profile")
@@ -11533,20 +11637,23 @@ class Host:
         except native_module().NativeFailure as err:
             timed_out = time.monotonic() >= deadline
             code = "gemini_inference_timeout" if timed_out else err.code
+            resolved_validation_url = _safe_error_action_url(err.validation_url)
+            if resolved_validation_url is None and code == "gemini_account_verification_required":
+                resolved_validation_url = self._extract_validation_url_from_cli_logs(env)
             self.finish_inference(
                 evidence,
                 "failed",
                 code,
                 detail=err.message,
                 upstream_reason=err.upstream_reason,
-                validation_url=err.validation_url,
+                validation_url=resolved_validation_url,
             )
             return {
                 "ok": False,
                 "error_code": code if code in ONBOARDING_ERROR_CODES else "gemini_inference_failed",
                 "error_message": err.message,
                 "upstream_reason": err.upstream_reason,
-                "validation_url": err.validation_url,
+                "validation_url": resolved_validation_url,
                 "model": model,
                 "_evidence": (evidence, proxy_digest),
             }
@@ -13882,6 +13989,7 @@ class Host:
         oauth_client_id = imported.get("oauth_client_id")
         is_gcp_tos = imported.get("is_gcp_tos")
         tos_accepted = imported.get("tos_accepted")
+        unified = imported.get("unified")
         imported_project_id = imported.get("project_id")
         imported_email = imported.get("email")
         imported_principal_email = imported.get("principal_email")
@@ -13908,6 +14016,8 @@ class Host:
         if is_gcp_tos is not None and type(is_gcp_tos) is not bool:
             raise Failure(400, "gemini_oauth_import_invalid")
         if tos_accepted is not None and type(tos_accepted) is not bool:
+            raise Failure(400, "gemini_oauth_import_invalid")
+        if unified is not None and type(unified) is not bool:
             raise Failure(400, "gemini_oauth_import_invalid")
         if imported_project_id is not None and (
             not isinstance(imported_project_id, str)
@@ -13939,6 +14049,7 @@ class Host:
             **({"oauth_client_id": oauth_client_id.strip()} if oauth_client_id else {}),
             **({"is_gcp_tos": is_gcp_tos} if is_gcp_tos is not None else {}),
             **({"tos_accepted": tos_accepted} if tos_accepted is not None else {}),
+            **({"unified": unified} if unified is not None else {}),
             **({"project_id": imported_project_id.strip()} if imported_project_id else {}),
             **(
                 {"principal_email": (imported_principal_email or imported_email).strip()}
@@ -14091,10 +14202,7 @@ class Host:
 
     def request(self, operation, body):
         if operation == "infer-admit":
-            with self.lock:
-                self._reject_if_maintenance_draining()
-                self._check_admission_locked(self.environments.get(body.get("id")))
-                return {"allowed": True}
+            return self._infer_admit(body.get("id"))
         if operation == "infer-target":
             return self._resolve_infer_target(body)
         if operation == "usage-probe":
@@ -14131,7 +14239,39 @@ class Host:
             if env_to_warm is not None:
                 self._prewarm_license_cache_unlocked([env_to_warm], allow_swr=False)
         with self.lock:
-            return self._locked_request(operation, body)
+            # These operations can stop a worker before changing auth_state. Writers
+            # are serialized here, so only the affected environment needs a fence.
+            if operation not in ("logout", "delete", "disable", "authorize-rt", "onboarding-reset", "license-clear", "proxy-bind"):
+                return self._locked_request(operation, body)
+            with self._admission_lock:
+                self._admission_change = body.get("id")
+            try:
+                return self._locked_request(operation, body)
+            finally:
+                with self._admission_lock:
+                    self._admission_change = None
+
+    def _infer_admit(self, identifier):
+        # Cleanup can spend 500 ms per worker in health I/O under the global lock.
+        # Sample only the live gates. Reject a concurrent environment replacement or
+        # onboarding reset instead of caching an authorization across requests.
+        started = time.monotonic()
+        try:
+            if not isinstance(identifier, str):
+                raise Failure(409, "gemini_environment_conflict")
+            with self._admission_lock:
+                self._reject_if_maintenance_draining()
+                if self._admission_change == identifier:
+                    raise Failure(409, "gemini_operation_busy")
+                env = self.environments.get(identifier)
+                self._check_admission_locked(env)
+                if self.environments.get(identifier) is not env:
+                    raise Failure(409, "gemini_environment_conflict")
+            return {"allowed": True}
+        finally:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if elapsed_ms >= 100:
+                print(f"Gemini host op=infer-admit reason=slow_admission elapsed_ms={elapsed_ms}", file=sys.stderr)
 
     def _reject_if_maintenance_draining(self):
         if getattr(self, "_maintenance_draining", False):
@@ -14167,7 +14307,8 @@ class Host:
         }
 
     def _maintenance_drain(self, active=True):
-        self._maintenance_draining = bool(active)
+        with self._admission_lock:
+            self._maintenance_draining = bool(active)
         stopped_idle = 0
         if self._maintenance_draining:
             active_infers_map = getattr(self, "active_infers", {}) or {}
@@ -14200,7 +14341,8 @@ class Host:
         }
 
     def _maintenance_interrupt(self):
-        self._maintenance_draining = True
+        with self._admission_lock:
+            self._maintenance_draining = True
         interrupted_infers = 0
         interrupted_runs = 0
         interrupted_terminals = 0
@@ -14455,6 +14597,7 @@ class Host:
                 oauth_client_id = imported.get("oauth_client_id")
                 is_gcp_tos = imported.get("is_gcp_tos")
                 tos_accepted = imported.get("tos_accepted")
+                unified = imported.get("unified")
                 imported_project_id = imported.get("project_id")
                 imported_email = imported.get("email")
                 imported_principal_email = imported.get("principal_email")
@@ -14482,6 +14625,8 @@ class Host:
                 if is_gcp_tos is not None and type(is_gcp_tos) is not bool:
                     raise Failure(400, "gemini_oauth_import_invalid")
                 if tos_accepted is not None and type(tos_accepted) is not bool:
+                    raise Failure(400, "gemini_oauth_import_invalid")
+                if unified is not None and type(unified) is not bool:
                     raise Failure(400, "gemini_oauth_import_invalid")
                 if imported_project_id is not None and (
                     not isinstance(imported_project_id, str)
@@ -14526,6 +14671,7 @@ class Host:
                         **({"oauth_client_id": oauth_client_id.strip()} if oauth_client_id else {}),
                         **({"is_gcp_tos": is_gcp_tos} if is_gcp_tos is not None else {}),
                         **({"tos_accepted": tos_accepted} if tos_accepted is not None else {}),
+                        **({"unified": unified} if unified is not None else {}),
                         **({"project_id": imported_project_id.strip()} if imported_project_id else {}),
                         **({"email": imported_email.strip()} if imported_email else {}),
                         **({"principal_email": imported_principal_email.strip()} if imported_principal_email else {}),
@@ -15821,7 +15967,9 @@ class Host:
             else:
                 safe_msg = None
             upstream_reason = None if diagnostic is not None else getattr(error, "upstream_reason", None)
-            validation_url = None if diagnostic is not None else getattr(error, "validation_url", None)
+            validation_url = None if diagnostic is not None else _safe_error_action_url(getattr(error, "validation_url", None))
+            if validation_url is None and code == "gemini_account_verification_required":
+                validation_url = self._extract_validation_url_from_cli_logs(ctx.get("env"))
             limit = None if diagnostic is not None else getattr(error, "limit", None)
             actual = None if diagnostic is not None else getattr(error, "actual", None)
             if code in (

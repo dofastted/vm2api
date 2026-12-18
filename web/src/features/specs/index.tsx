@@ -29,13 +29,16 @@ import { PlatformChip } from '@/components/platform-chip'
 import { QueryGate } from '@/components/query-gate'
 import { SettingRow } from '@/components/setting-row'
 import { StatusMark } from '@/components/status-mark'
+import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { SaveBar } from '@/features/settings/save-bar'
 import {
   CRAG_DEBIAN13_SLOT_NOTICE,
   KERNELS,
+  VM_COMPUTER_OS_OPTIONS,
   VM_LOCALES,
   VM_REGIONS,
+  computerOsLabel,
   isCragDebian13Kernel,
   kernelProfile,
 } from '@/features/vm/create-options'
@@ -48,6 +51,7 @@ import {
   VM_MEMORY_LABELS,
   VM_MEMORY_OPTIONS,
   VM_VCPU_OPTIONS,
+  DEFAULT_COMPUTER_OS,
   isCpuModel,
   isMemoryOption,
   normalizeVmConfig,
@@ -55,6 +59,8 @@ import {
   type VmMemoryOption,
 } from '@/features/vm/machine-spec'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
+import { ComputerDatabaseManager } from './computer-database-manager'
+import { CustomSpecManager } from './custom-spec-manager'
 
 /*
 THESIS: 规格 is the factory sheet every new slot is stamped from; the guest's own view of its hardware proves it.
@@ -176,6 +182,14 @@ function SlotDefaultsReadout({ cfg }: { cfg: VmRoutingConfig }) {
         ? `宿主机免镜像（容器回退：${kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel}）`
         : kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel,
     ],
+    ...(cfg.default_platform === 'anthropic'
+      ? [
+          ['模拟计算机', computerOsLabel(cfg.default_computer_os)] as [
+            string,
+            string,
+          ],
+        ]
+      : []),
     ['区域', regionLabel(cfg.default_region)],
     ['语言', localeLabel(cfg.default_locale)],
   ]
@@ -226,7 +240,7 @@ function GuestReadout({ cfg }: { cfg: VmRoutingConfig }) {
   )
 }
 
-export function SpecsPage() {
+function AdminDefaults() {
   const routing = useQuery(routingQueryOptions())
   const options = useQuery(vmCreateOptionsQueryOptions())
   const qc = useQueryClient()
@@ -306,13 +320,11 @@ export function SpecsPage() {
     cfg.default_platform === 'openai'
       ? 'GPT'
       : `Claude · ${cfg.default_dataplane === 'crag' ? 'CRAG' : 'cli-node'}`
-  const systemEnvSummary = `${kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel} · ${regionLabel(cfg.default_region)} · ${cfg.default_locale.replace('.UTF-8', '')}`
+  const computerOs = cfg.default_computer_os ?? DEFAULT_COMPUTER_OS
+  const systemEnvSummary = `${kernelProfile(cfg.default_kernel)?.name || cfg.default_kernel} · ${computerOsLabel(computerOs)} · ${regionLabel(cfg.default_region)} · ${cfg.default_locale.replace('.UTF-8', '')}`
 
   return (
-    <PageHeader
-      title={VIEW_TITLES.specs}
-      description='新建与导入槽位的默认平台、形态、系统、环境与硬件。创建时可逐槽覆盖；已建的槽不受影响。'
-    >
+    <>
       <QueryGate
         loading={routing.isLoading}
         error={routing.error}
@@ -427,11 +439,12 @@ export function SpecsPage() {
               forceOpen={
                 !!(
                   errors.default_kernel ||
+                  errors.default_computer_os ||
                   errors.default_region ||
                   errors.default_locale
                 )
               }
-              desc='新建与导入页默认预选的客体系统、区域标签与系统语言（LANG）；时区仍由出口地理探测自动写入。'
+              desc='新建与导入页默认预选的客体系统、模拟计算机系统、区域标签与系统语言（LANG）；时区仍由出口地理探测自动写入。'
             >
               <div className='space-y-4'>
                 <div className='space-y-2'>
@@ -473,6 +486,23 @@ export function SpecsPage() {
                   <FieldError text={errors.default_kernel} />
                 </div>
                 <div className='divide-y border-t pt-1'>
+                  <SettingRow
+                    label='模拟计算机系统'
+                    desc='Claude 槽位的机器以哪种真机身份出现：macOS 为 Apple 真机，自动按槽位均衡落到三种系统之一。已建的槽不受影响。'
+                  >
+                    <div className='space-y-1'>
+                      <Segmented
+                        label='默认模拟计算机系统'
+                        value={computerOs}
+                        onChange={(next) => set({ default_computer_os: next })}
+                        options={VM_COMPUTER_OS_OPTIONS.map(([id, label]) => ({
+                          value: id,
+                          label,
+                        }))}
+                      />
+                      <FieldError text={errors.default_computer_os} />
+                    </div>
+                  </SettingRow>
                   <SettingRow
                     label='区域'
                     desc='写进槽位的地区标签，不影响出口选择。'
@@ -734,6 +764,67 @@ export function SpecsPage() {
           onDiscard={() => setDraft(server ? { ...server } : {})}
         />
       ) : null}
+    </>
+  )
+}
+
+function SpecSection({
+  title,
+  desc,
+  children,
+}: {
+  title: string
+  desc: string
+  children: ReactNode
+}) {
+  return (
+    <section className='max-w-6xl space-y-3 border-t pt-6'>
+      <div className='space-y-0.5'>
+        <h3 className='text-sm font-medium'>{title}</h3>
+        <p className='text-xs text-muted-foreground'>{desc}</p>
+      </div>
+      {children}
+    </section>
+  )
+}
+
+/**
+ * 规格页（全部已登录成员可见）。管理员：全局默认（routing.vm）+ 共享自定义规格 + 共享真机数据库；
+ * 非管理员（user / super）：只有两个共享区，不请求管理员专属的 /api/panel/routing。
+ */
+export function SpecsPage() {
+  const me = useQuery(meQueryOptions())
+  const isAdmin = me.data?.role === 'admin'
+  return (
+    <PageHeader
+      title={VIEW_TITLES.specs}
+      description={
+        isAdmin
+          ? '新建与导入槽位的默认平台、形态、系统、环境与硬件，以及全员共享的自定义规格与真机数据库。'
+          : '全员共享的自定义规格与真机数据库：任何成员填写或导入后，所有人建槽时都能在「规格来源」里选用。'
+      }
+    >
+      <QueryGate
+        loading={me.isLoading}
+        error={me.error}
+        skeleton={<SectionSkeleton titleWidth='w-24' rows={6} />}
+      >
+        <div className='space-y-8'>
+          {isAdmin ? <AdminDefaults /> : null}
+          <SpecSection
+            title='自定义规格（全员共享）'
+            desc='手动填写一台真机的公开硬件规格。序列号、UUID、MAC 后三字节等由每个槽独立随机派生。'
+          >
+            <CustomSpecManager />
+          </SpecSection>
+          <SpecSection
+            title='共享真机数据库'
+            desc='系统唯一的一份真机库，按 macOS / PC 分类保存脱敏后的模板，所有成员共同维护。'
+          >
+            <ComputerDatabaseManager />
+          </SpecSection>
+        </div>
+      </QueryGate>
     </PageHeader>
   )
 }

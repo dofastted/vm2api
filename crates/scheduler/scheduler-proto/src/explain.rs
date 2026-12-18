@@ -126,6 +126,13 @@ pub struct OrderEntry {
     pub sub_bucket: u8,
     pub in_flight: u32,
     pub max_conc: u32,
+    /// In-flight leases across every node sharing this node's upstream account
+    /// (`codex.quota.account_max_concurrency`). Both are `0` when the cap is off or the node
+    /// is not aggregated.
+    #[serde(default)]
+    pub account_in_flight: u32,
+    #[serde(default)]
+    pub account_max_conc: u32,
     pub active_sessions: u32,
     pub max_sessions: u32,
     pub sunk: bool,
@@ -232,6 +239,9 @@ pub struct DecisionExplain {
     /// Present only when the request waited in a pool admission queue (R9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue_kind: Option<QueueKind>,
+    /// Wall time spent waiting for a pool ticket, excluding SessionGate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_queue_wait_ms: Option<u64>,
     /// Selected node's quality EWMA; absent when it has no sample (R9).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<QualityExplain>,
@@ -300,6 +310,7 @@ impl DecisionExplain {
             slot_switch: None,
             sticky_escape: None,
             queue_kind: None,
+            pool_queue_wait_ms: None,
             quality: None,
             probe_budget_used: 0,
         }

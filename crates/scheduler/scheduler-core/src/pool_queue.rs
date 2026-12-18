@@ -52,6 +52,8 @@ pub struct ReservedSlot {
     pub session_key: ScopedSessionKey,
     pub parent_session_key: Option<ScopedSessionKey>,
     pub daily_account_key: Option<CompactString>,
+    /// Shared upstream account key reserved in `AccountConcurrency` for this slot.
+    pub account_key: Option<CompactString>,
     pub reserved_at_ms: u64,
 }
 

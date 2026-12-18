@@ -3804,6 +3804,34 @@ async fn credential_health_states_persist_drain_and_load_roundtrip() {
     let after_del = store.load_credential_health_states(80_000).await.unwrap();
     assert!(after_del.is_empty());
 
+    let client = pg.pool.get().await.unwrap();
+    client
+        .batch_execute(
+            "ALTER TABLE scheduler_credential_health_states RENAME TO health_awaiting_migration",
+        )
+        .await
+        .unwrap();
+    assert!(
+        store.persist_drain_batch(&batch).await.is_err(),
+        "must not ACK undurable health upserts"
+    );
+    assert!(
+        store.persist_drain_batch(&del_batch).await.is_err(),
+        "must not ACK undurable health deletes"
+    );
+    client
+        .batch_execute(
+            "ALTER TABLE health_awaiting_migration RENAME TO scheduler_credential_health_states",
+        )
+        .await
+        .unwrap();
+    drop(client);
+    assert_eq!(store.persist_drain_batch(&batch).await.unwrap(), 2);
+    assert_eq!(
+        store.load_credential_health_states(80_000).await.unwrap(),
+        vec![dto_ban]
+    );
+
     drop(store);
     pg.cleanup().await;
 }

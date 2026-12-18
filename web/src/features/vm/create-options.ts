@@ -1,3 +1,5 @@
+import type { ComputerOsOption } from '@/types/panel-routing'
+
 export const KERNELS = [
   {
     id: 'ubuntu-24.04',
@@ -134,6 +136,21 @@ export function resolveTimezonePickerState(
   const showCustom = custom || (!preset && !!value)
   const selectValue = showCustom ? VM_TIMEZONE_CUSTOM : preset ? value : ''
   return { selectValue, showCustom }
+}
+
+/** 「模拟计算机系统」：Claude 槽位的机器以哪种真机身份出现。 */
+export const VM_COMPUTER_OS_OPTIONS: [ComputerOsOption, string][] = [
+  ['macos', 'macOS (Apple 真机)'],
+  ['linux', 'Linux (PC)'],
+  ['windows', 'Windows (PC)'],
+  ['auto', '自动 (3-OS 均衡)'],
+]
+
+export function computerOsLabel(value: string | undefined): string {
+  return (
+    VM_COMPUTER_OS_OPTIONS.find(([id]) => id === value)?.[1] ??
+    VM_COMPUTER_OS_OPTIONS[0][1]
+  )
 }
 
 export const VM_LOCALES: [string, string][] = [

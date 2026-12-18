@@ -12,6 +12,7 @@
 //! | [`unified`] | identity/unified-identity.mjs (Gemini: sanitize, read, collect, materialize), slot-computer.mjs:573 `syncComputerSystemTimezone` |
 //! | [`native`] | identity/unified-identity.mjs (Gemini: `createUnifiedComputerIdentity`, `syncUnifiedIdentityNetwork`, `deriveDeviceIdentifiers`), slot-computer.mjs:166 `computerWritesIdentity` |
 //! | [`projection`] | slot-computer.mjs:343-505, 537-690 (`10-slot-preset.json`, timezone/localtime, Docker `runtime-etc/{passwd,group}`) |
+//! | [`custom_spec`] | (Rust only) `/specs` hand-filled specs, user computer databases, slot-pinned `kin-computer` input |
 //! | [`source`] | the production `IdentitySource` / `CreateEnv` / `PackageIdentity` identity |
 //!
 //! Every random draw goes through [`crate::machine_spec::MachineRandom`]
@@ -19,6 +20,7 @@
 //! so the golden tests replay the exact values a seeded Node run drew.
 
 pub mod computer;
+pub mod custom_spec;
 pub mod native;
 pub mod profile;
 pub mod projection;
@@ -64,6 +66,8 @@ pub fn rotated_machine_profile(
         reseed_nonce: reseed_nonce.to_string(),
         fallback_seed: format!("{id}:{reseed_nonce}"),
         pepper: pepper.to_string(),
+        // A slot built as a chosen computer system keeps that system across resets.
+        os_family: profile::record_computer_os_family(prev).to_string(),
         three_os: three_os_opt_in(&JsValue::Object(flags), env),
         timezone_hint: profile::string_or_empty(Some(timezone)),
         locale: profile::string_or_empty(locale),
