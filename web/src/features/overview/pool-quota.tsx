@@ -5,6 +5,10 @@ import { fmtCountdown, fmtUsd } from '@/lib/format'
 import { poolQuota, type PoolWindow } from '@/lib/pool-quota'
 import { useNow } from '@/hooks/use-now'
 import { PanelCard } from '@/features/overview/panel-card'
+import {
+  credExpiryDeadlines,
+  useDeadlineCountdown,
+} from '@/features/overview/use-deadline-countdown'
 
 /**
  * 单凭证竖条：高度 = 已用比例，颜色走 `statusColorForPct` 三档阈值
@@ -156,7 +160,12 @@ function WindowCell({
  * 竖条一凭证一段、按已用降序——风险集中在最左侧，值班扫一眼即得。
  */
 export function PoolQuota({ vms }: { vms: Vm[] }) {
-  const { windows, eligible, withToken } = useMemo(() => poolQuota(vms), [vms])
+  const credDeadlines = useMemo(() => credExpiryDeadlines(vms), [vms])
+  const { passed: credEpoch } = useDeadlineCountdown(credDeadlines)
+  const { windows, eligible, withToken } = useMemo(() => {
+    void credEpoch
+    return poolQuota(vms)
+  }, [vms, credEpoch])
   const now = useNow()
   // 首帧后再放开高度，让分段条从 0 涨到实际用量；数据刷新时同一 transition 平滑跟随。
   const [live, setLive] = useState(false)

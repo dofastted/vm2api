@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
@@ -38,6 +38,10 @@ import { OverviewSkeleton } from '@/features/overview/overview-skeleton'
 import { PoolQuota } from '@/features/overview/pool-quota'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { TrafficOps } from '@/features/overview/traffic-ops'
+import {
+  credExpiryDeadlines,
+  useDeadlineCountdown,
+} from '@/features/overview/use-deadline-countdown'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 
 type AlertTone = 'caution' | 'warn' | 'bad'
@@ -89,6 +93,8 @@ export function OverviewPage() {
   const vms: Vm[] = d.vms ?? EMPTY_VMS
   const summary = (d.summary || {}) as Record<string, unknown>
   const gstat = (d.gateway_stats || {}) as Record<string, unknown>
+  const credDeadlines = useMemo(() => credExpiryDeadlines(vms), [vms])
+  const { passed: credEpoch } = useDeadlineCountdown(credDeadlines)
   const {
     running,
     withToken,
@@ -98,6 +104,7 @@ export function OverviewPage() {
     score,
     fableCooldownDeadlines,
   } = useMemo(() => {
+    void credEpoch
     let running = 0
     let withToken = 0
     let available = 0
@@ -120,26 +127,8 @@ export function OverviewPage() {
       score: healthScore(vms),
       fableCooldownDeadlines: deadlines,
     }
-  }, [vms])
-  const [, setCooldownTick] = useState(0)
-  const now = Date.now()
-  let fableCool = 0
-  let nextCooldownExpiry = Number.POSITIVE_INFINITY
-  for (const until of fableCooldownDeadlines) {
-    if (until > now) {
-      fableCool += 1
-      if (until < nextCooldownExpiry) nextCooldownExpiry = until
-    }
-  }
-  useEffect(() => {
-    if (!Number.isFinite(nextCooldownExpiry)) return
-    const delay = Math.min(
-      Math.max(nextCooldownExpiry - Date.now(), 1),
-      2_147_483_647
-    )
-    const id = setTimeout(() => setCooldownTick((n) => n + 1), delay)
-    return () => clearTimeout(id)
-  }, [nextCooldownExpiry])
+  }, [vms, credEpoch])
+  const { active: fableCool } = useDeadlineCountdown(fableCooldownDeadlines)
   const tokensIn = Number(summary.tokens_in ?? 0)
   const tokensOut = Number(summary.tokens_out ?? 0)
   const reqs = Number(summary.requests ?? 0)
@@ -154,10 +143,10 @@ export function OverviewPage() {
         : EMPTY_VMS,
     [isAdmin, gemini.data]
   )
-  const poolCounts = useMemo(
-    () => mainPoolCounts([...vms, ...geminiSlots]),
-    [vms, geminiSlots]
-  )
+  const poolCounts = useMemo(() => {
+    void credEpoch
+    return mainPoolCounts([...vms, ...geminiSlots])
+  }, [vms, geminiSlots, credEpoch])
   const cacheHitRate = summary.cache_hit_rate as number | null | undefined
   const cachePct =
     cacheHitRate != null
