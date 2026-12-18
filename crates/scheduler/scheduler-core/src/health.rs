@@ -329,15 +329,19 @@ pub fn apply_quota_headers(node_rt: &NodeRuntimeState, headers: &QuotaHeaders) {
     let mut st = node_rt.inner.lock();
     if let Some(p5) = headers.quota_util_5h_pct {
         st.quota_util_5h_pct = p5.clamp(0.0, 100.0);
+        st.quota_5h_fallback_expires_at_ms = None;
     }
     if let Some(p7) = headers.quota_util_7d_pct {
         st.quota_util_7d_pct = p7.clamp(0.0, 100.0);
+        st.quota_7d_fallback_expires_at_ms = None;
     }
     if let Some(r5) = headers.reset_5h_at_ms.filter(|&ts| ts > 0) {
         st.quota_reset_5h_at_ms = Some(r5);
+        st.quota_5h_fallback_expires_at_ms = None;
     }
     if let Some(r7) = headers.reset_7d_at_ms.filter(|&ts| ts > 0) {
         st.quota_reset_7d_at_ms = Some(r7);
+        st.quota_7d_fallback_expires_at_ms = None;
     }
     st.sync_fast(&node_rt.fast);
 }
@@ -368,10 +372,10 @@ pub fn earliest_wakeup_for_node(node_rt: &NodeRuntimeState, now_ms: u64) -> Opti
     for mc in st.model_group_cooldowns.values() {
         consider(mc.until_ms);
     }
-    if let Some(r5) = st.quota_reset_5h_at_ms {
+    if let Some(r5) = st.effective_quota_5h_reset_at_ms() {
         consider(r5);
     }
-    if let Some(r7) = st.quota_reset_7d_at_ms {
+    if let Some(r7) = st.effective_quota_7d_reset_at_ms() {
         consider(r7);
     }
     for q in st.model_group_quotas.values() {

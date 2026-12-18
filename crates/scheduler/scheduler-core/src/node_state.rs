@@ -308,6 +308,10 @@ pub struct NodeMutable {
     pub quota_fable_util_7d_pct: f32,
     pub quota_reset_5h_at_ms: Option<u64>,
     pub quota_reset_7d_at_ms: Option<u64>,
+    /// Bounded fallback expiry for a rejected 5h/7d reading that lacked a real upstream window
+    /// reset timestamp (#4590). Never replaces a real future `quota_reset_*_at_ms`.
+    pub quota_5h_fallback_expires_at_ms: Option<u64>,
+    pub quota_7d_fallback_expires_at_ms: Option<u64>,
     pub quota_sample_account: Option<CompactString>,
     pub quota_samples: [Option<QuotaSample>; 2],
     pub host_memory_pressure: bool,
@@ -445,6 +449,8 @@ impl Default for NodeMutable {
             quota_fable_util_7d_pct: 0.0,
             quota_reset_5h_at_ms: None,
             quota_reset_7d_at_ms: None,
+            quota_5h_fallback_expires_at_ms: None,
+            quota_7d_fallback_expires_at_ms: None,
             quota_sample_account: None,
             quota_samples: [None; 2],
             host_memory_pressure: false,
@@ -948,12 +954,14 @@ impl NodeMutable {
                     became_freer = true;
                 }
                 self.quota_util_5h_pct = v.clamp(0.0, 100.0);
+                self.quota_5h_fallback_expires_at_ms = None;
             }
             if let Some(v) = upd.quota_util_7d_pct {
                 if v < self.quota_util_7d_pct {
                     became_freer = true;
                 }
                 self.quota_util_7d_pct = v.clamp(0.0, 100.0);
+                self.quota_7d_fallback_expires_at_ms = None;
             }
             if let Some(v) = upd.quota_fable_util_7d_pct {
                 if v < self.quota_fable_util_7d_pct {
@@ -963,9 +971,27 @@ impl NodeMutable {
             }
             if let Some(v) = &upd.quota_reset_5h_at_ms {
                 self.quota_reset_5h_at_ms = *v;
+                if v.is_some() {
+                    self.quota_5h_fallback_expires_at_ms = None;
+                }
             }
             if let Some(v) = &upd.quota_reset_7d_at_ms {
                 self.quota_reset_7d_at_ms = *v;
+                if v.is_some() {
+                    self.quota_7d_fallback_expires_at_ms = None;
+                }
+            }
+            if let Some(exp) = upd.quota_5h_fallback_expires_at_ms.filter(|&e| e > 0)
+                && !self.quota_reset_5h_at_ms.is_some_and(|r| r > now_ms)
+            {
+                self.quota_reset_5h_at_ms = None;
+                self.quota_5h_fallback_expires_at_ms = Some(exp);
+            }
+            if let Some(exp) = upd.quota_7d_fallback_expires_at_ms.filter(|&e| e > 0)
+                && !self.quota_reset_7d_at_ms.is_some_and(|r| r > now_ms)
+            {
+                self.quota_reset_7d_at_ms = None;
+                self.quota_7d_fallback_expires_at_ms = Some(exp);
             }
         }
         if let Some(v) = upd.host_memory_pressure {
@@ -1344,10 +1370,22 @@ impl NodeMutable {
         }
     }
 
+    pub fn effective_quota_5h_reset_at_ms(&self) -> Option<u64> {
+        self.quota_reset_5h_at_ms
+            .filter(|&r| r > 0)
+            .or_else(|| self.quota_5h_fallback_expires_at_ms.filter(|&e| e > 0))
+    }
+
+    pub fn effective_quota_7d_reset_at_ms(&self) -> Option<u64> {
+        self.quota_reset_7d_at_ms
+            .filter(|&r| r > 0)
+            .or_else(|| self.quota_7d_fallback_expires_at_ms.filter(|&e| e > 0))
+    }
+
     pub fn effective_quota_5h_pct(&self, now_ms: u64) -> f32 {
         if self
-            .quota_reset_5h_at_ms
-            .is_some_and(|reset| reset > 0 && reset <= now_ms)
+            .effective_quota_5h_reset_at_ms()
+            .is_some_and(|reset| reset <= now_ms)
         {
             0.0
         } else {
@@ -1357,8 +1395,8 @@ impl NodeMutable {
 
     pub fn effective_quota_7d_pct(&self, now_ms: u64) -> f32 {
         if self
-            .quota_reset_7d_at_ms
-            .is_some_and(|reset| reset > 0 && reset <= now_ms)
+            .effective_quota_7d_reset_at_ms()
+            .is_some_and(|reset| reset <= now_ms)
         {
             0.0
         } else {
@@ -1382,9 +1420,12 @@ impl NodeMutable {
 
     pub fn compute_soonest_reset_at(&self, now_ms: u64) -> Option<u64> {
         let mut best: Option<u64> = None;
-        for ts in [self.quota_reset_5h_at_ms, self.quota_reset_7d_at_ms]
-            .into_iter()
-            .flatten()
+        for ts in [
+            self.effective_quota_5h_reset_at_ms(),
+            self.effective_quota_7d_reset_at_ms(),
+        ]
+        .into_iter()
+        .flatten()
         {
             if ts > now_ms {
                 best = Some(match best {

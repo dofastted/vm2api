@@ -756,13 +756,13 @@ fn evaluate_anthropic_gates(
             block_5h,
             u5,
             lim_5h,
-            st.and_then(|s| s.quota_reset_5h_at_ms),
+            st.and_then(|s| s.effective_quota_5h_reset_at_ms()),
         ),
         (
             block_7d,
             u7,
             lim_7d,
-            st.and_then(|s| s.quota_reset_7d_at_ms),
+            st.and_then(|s| s.effective_quota_7d_reset_at_ms()),
         ),
     ] {
         if enabled {
@@ -1510,12 +1510,12 @@ pub fn classify_node_with_state(
                 cls.dispatchable_now = false;
                 if let Some(st) = st_opt {
                     if block5 && metrics.quota_util_5h_pct >= lim5 {
-                        if let Some(r5) = st.quota_reset_5h_at_ms {
+                        if let Some(r5) = st.effective_quota_5h_reset_at_ms() {
                             cls.note_until(r5, now_ms);
                         }
                     }
                     if block7 && metrics.quota_util_7d_pct >= lim7 {
-                        if let Some(r7) = st.quota_reset_7d_at_ms {
+                        if let Some(r7) = st.effective_quota_7d_reset_at_ms() {
                             cls.note_until(r7, now_ms);
                         }
                     }
@@ -1548,10 +1548,16 @@ pub fn classify_node_with_state(
                             effective_codex_limits(node, st_opt, &snap.raw.codex_quota);
                         let start = (snap.raw.codex_quota.new_session_ratio * 100.0) as f32;
                         if block5 && metrics.quota_util_5h_pct >= start {
-                            cls.note_until(st.quota_reset_5h_at_ms.unwrap_or(0), now_ms);
+                            cls.note_until(
+                                st.effective_quota_5h_reset_at_ms().unwrap_or(0),
+                                now_ms,
+                            );
                         }
                         if block7 && metrics.quota_util_7d_pct >= start {
-                            cls.note_until(st.quota_reset_7d_at_ms.unwrap_or(0), now_ms);
+                            cls.note_until(
+                                st.effective_quota_7d_reset_at_ms().unwrap_or(0),
+                                now_ms,
+                            );
                         }
                     }
                 }

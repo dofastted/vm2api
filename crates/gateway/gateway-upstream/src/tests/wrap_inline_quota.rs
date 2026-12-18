@@ -885,3 +885,232 @@ async fn wrap_native_non_stream_and_non_2xx_preserve_fable_scope_and_retry_after
         server.abort();
     }
 }
+
+/// Round 3 P1: on a cold-started slot with `anthropic_quota` gating enabled (`block_on_5h=true`,
+/// `block_on_7d=true`, matching `config/routing.json`), a `5h=rejected` reading WITHOUT a `5h-reset`
+/// header (plus `7d=allowed` 6-day reset and `retry-after: 60`) must gate the slot during the 60s
+/// Retry-After window, then expire once the clock advances past 60s so the slot can acquire again
+/// (never permanently bricked at 100%). Conversely, a real upstream `5h-reset` must be preserved.
+#[tokio::test]
+async fn wrap_cold_slot_rejected_5h_without_reset_recovers_after_retry_after_under_anthropic_quota_gate()
+ {
+    let t0_ms: u64 = 1_900_000_000_000;
+    let t0_sec = t0_ms / 1000;
+    let six_day_reset_sec = t0_sec + 6 * 86_400;
+    let clock = Arc::new(scheduler_core::ManualClock::new(t0_ms));
+
+    let frame = format!(
+        "event: response_headers\ndata: {}\n\n",
+        json!({"type":"response_headers","headers":{
+            "anthropic-ratelimit-unified-5h-status": "rejected",
+            "anthropic-ratelimit-unified-7d-status": "allowed",
+            "anthropic-ratelimit-unified-7d-utilization": "0.20",
+            "anthropic-ratelimit-unified-7d-reset": six_day_reset_sec.to_string(),
+            "anthropic-ratelimit-unified-status": "rejected",
+            "retry-after": "60",
+        }})
+    );
+    let error = "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"rate limited\",\"status\":429}}\n\n";
+
+    let sock = unique_uds_path("wrap-cold-5h-noreset");
+    let listener = UnixListener::bind(&sock.0).unwrap();
+    let body = format!("{frame}{error}");
+    let server =
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let svc =
+                        service_fn(move |req: Request<Incoming>| {
+                            let body = body.clone();
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "text/event-stream")
+                                        .body(StreamBody::new(futures_util::stream::iter(vec![
+                                            Ok::<_, Infallible>(Frame::data(Bytes::from(body))),
+                                        ])))
+                                        .unwrap(),
+                                )
+                            }
+                        });
+                    let _ = hyper_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+    let token = PathBuf::from("/virtual/vm1/internal.token");
+    let mut fleet = MockFleetStore::default();
+    fleet.tokens.insert(token.clone(), Arc::from("tok-vm1"));
+    fleet.vms.insert(
+        "vm1".into(),
+        Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm1"),
+            node_key: CompactString::const_new("claude_vm:vm1"),
+            account_id: Some(CompactString::const_new("acc-1")),
+            dataplane: "wrap".into(),
+            kernel_socket: Some(sock.0.clone()),
+            worker_token_file: Some(token),
+            ..Default::default()
+        }),
+    );
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(fleet);
+
+    let engine = Arc::new(SchedulerEngine::with_clock(
+        EngineOptions::default(),
+        clock.clone(),
+    ));
+    let key = CompactString::const_new("claude_vm:vm1");
+    let snap = ConfigSnapshot {
+        config_version: 1,
+        nodes: vec![BackendNodeConfig {
+            node_key: key.clone(),
+            node_type: NodeType::ClaudeVm,
+            node_id: CompactString::const_new("vm1"),
+            provider: Provider::Anthropic,
+            protocol: None,
+            owner_id: None,
+            plan_tier: None,
+            weight_tier_mode: WeightTierMode::Manual,
+            weight_tier: 1,
+            auto_weight_tier: None,
+            sub_weight: 10,
+            supported_models: vec![],
+            capacity: NodeCapacityConfig {
+                max_concurrency: 2,
+                ..Default::default()
+            },
+            enabled: true,
+            temp_unschedulable_until_ms: None,
+            temp_unschedulable_reason: None,
+            quota_override: None,
+            model_allowlist: vec![],
+            active_hours_window: None,
+            account_session_key: None,
+            has_spendable_credits: None,
+            codex_credits_expires_at_ms: None,
+            codex_credits_balance: None,
+        }],
+        pools: vec![PoolConfig {
+            id: CompactString::const_new("__virtual_claude__"),
+            members: vec![PoolMemberConfig {
+                node_key: key,
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm1"),
+                enabled: true,
+                member_role: MemberRole::Active,
+                weight_tier_override: None,
+                sub_weight_override: None,
+                prompt_mask_override: None,
+                member_order: 1,
+            }],
+            queue_wait_ms: 0,
+            recovery_wait_ms: 0,
+            ..Default::default()
+        }],
+        anthropic_quota: Some(scheduler_proto::AnthropicQuotaPolicy::default()),
+        ..Default::default()
+    };
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-1"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: snap,
+        active_sticky_bindings: vec![],
+        active_penalties: vec![],
+        initial_telemetry: vec![],
+        sticky_reset_watermarks: vec![],
+        ..Default::default()
+    });
+    engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+
+    let runner = FailoverRunner::new(
+        Arc::clone(&engine),
+        Arc::new(MockAuthStore::default()),
+        Arc::clone(&fleet),
+        Arc::new(MockLogSink::default()),
+        Arc::new(NoopPreDispatchGate),
+        Arc::new(CragUdsClient::new(
+            PathBuf::from("/virtual"),
+            fleet,
+            Arc::new(StaticLicenseVerifier(CragLicenseVerdict::Allowed)),
+        )),
+        Arc::new(ApiDirectClient::default()),
+    );
+
+    let raw = json!({"model":"claude-sonnet-4-6","stream":true,"max_tokens":128_000,
+        "messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"sess-cold-5h"}});
+    let mut headers = HeaderMap::new();
+    headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
+    let ctx = sample_unified_ctx("req-cold-5h", Bytes::from(raw.to_string()), headers);
+    let _ = runner.execute_unified(ctx).await.unwrap();
+    wait_until_zero_leases(&engine, 2_000).await;
+
+    // Immediately after rejection (within the 60s window), 5h is 100% and 7d keeps its real reset.
+    let during = live_vm1(&engine);
+    assert!(
+        (during.quota_util_5h_pct - 100.0).abs() < 0.01,
+        "{during:?}"
+    );
+    assert_eq!(during.quota_reset_7d_at_ms, Some(six_day_reset_sec * 1000));
+
+    // Advance clock past the 60s Retry-After window: slot must clear the synthetic 100% hold and
+    // acquire cleanly under active `anthropic_quota` gating (no permanent bricking).
+    clock.advance_ms(61_000);
+    let after = live_vm1(&engine);
+    assert!(
+        after.quota_util_5h_pct < 1.0,
+        "no-reset rejected 5h reading must expire after Retry-After window, got {after:?}"
+    );
+    let acq: scheduler_proto::AcquireRequest = serde_json::from_value(json!({
+        "request_id": "req-cold-5h-after",
+        "origin_pool_id": "__virtual_claude__",
+        "api_key_scope": { "api_key_id": "ak_1", "allowed_pool_ids": ["__virtual_claude__"] },
+        "model": "claude-sonnet-4-6",
+        "session_id": "sess-cold-5h-after",
+        "skip_session_gate": true
+    }))
+    .unwrap();
+    let lease = engine
+        .acquire(acq)
+        .await
+        .expect("cold slot must acquire again once 60s Retry-After window elapses");
+    assert_eq!(lease.selected_node.node_key.as_str(), "claude_vm:vm1");
+    engine.release(scheduler_proto::ReleaseRequest {
+        lease_id: lease.lease_id,
+        outcome: scheduler_proto::ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+
+    // Conversely, when upstream supplies a REAL 5h reset 2 hours away alongside `retry-after: 60`,
+    // advancing 61s must NOT clear the real 5h quota gate.
+    let real_5h_reset_sec = (engine.now_ms() / 1000) + 7_200;
+    let mut real_hdrs = HeaderMap::new();
+    real_hdrs.insert(
+        "anthropic-ratelimit-unified-5h-status",
+        HeaderValue::from_static("rejected"),
+    );
+    real_hdrs.insert(
+        "anthropic-ratelimit-unified-5h-reset",
+        HeaderValue::from_str(&real_5h_reset_sec.to_string()).unwrap(),
+    );
+    real_hdrs.insert("retry-after", HeaderValue::from_static("60"));
+    let _ = crate::quota_headers::apply_upstream_response_telemetry(
+        &engine,
+        CompactString::const_new("claude_vm:vm1"),
+        StatusCode::TOO_MANY_REQUESTS,
+        &real_hdrs,
+        None,
+    );
+    clock.advance_ms(61_000);
+    let still_gated = live_vm1(&engine);
+    assert!(
+        (still_gated.quota_util_5h_pct - 100.0).abs() < 0.01,
+        "real upstream 5h reset must remain strictly enforced past Retry-After: {still_gated:?}"
+    );
+    server.abort();
+}
