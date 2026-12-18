@@ -3703,14 +3703,6 @@ fn is_canonical_base64(payload: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/')
 }
 
-#[allow(dead_code)]
-fn sealed_thinking_to_responses_item(
-    text: Option<&str>,
-    sealed: Option<&SealedBlob>,
-) -> Option<Value> {
-    sealed_thinking_to_responses_item_for_slot(text, sealed, None)
-}
-
 fn sealed_thinking_to_responses_item_for_slot(
     text: Option<&str>,
     sealed: Option<&SealedBlob>,
