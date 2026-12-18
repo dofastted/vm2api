@@ -1,10 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import {
-  keepPreviousData,
-  queryOptions,
-  useQuery,
-  useQueryClient,
-} from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import type {
   AutoStopSummary,
@@ -99,6 +94,7 @@ import {
   ensureGeminiOAuthImport,
   fetchGeminiCredentialJson,
   geminiBatchProxyIds,
+  geminiInventoryOptions,
   geminiProxyHasSeat,
   geminiProxyOptionLabel,
   geminiProxyOptions,
@@ -1449,37 +1445,7 @@ function GeminiTerminal({
   )
 }
 
-const TRANSIENT_GEMINI_INVENTORY_ERRORS = new Set([
-  'gemini_host_timeout',
-  'gemini_host_socket_refused',
-  'gemini_host_socket_missing',
-])
-
-export function geminiInventoryOptions() {
-  return queryOptions({
-    queryKey: QUERY_KEY,
-    queryFn: ({ signal }) => api<GeminiInventory>(ROOT, { signal }),
-    placeholderData: keepPreviousData,
-    retry: false,
-    refetchInterval: (query) => {
-      const inventory = query.state.data
-      if (query.state.status === 'error') return 5000
-      if (!inventory?.available) {
-        return inventory?.host_error &&
-          TRANSIENT_GEMINI_INVENTORY_ERRORS.has(inventory.host_error)
-          ? 5000
-          : false
-      }
-      return inventory.environments.some(
-        (environment) =>
-          environment.auth_state === 'authorizing' ||
-          environment.last_inference?.state === 'running'
-      )
-        ? 1500
-        : 5000
-    },
-  })
-}
+export { geminiInventoryOptions }
 
 function GeminiDetails({
   environment,

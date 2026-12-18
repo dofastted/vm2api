@@ -17,7 +17,7 @@ import { api, isApiError } from '@/lib/api'
 import { apiBase, sessionToken } from '@/lib/session'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { geminiInventoryOptions } from '@/features/import/gemini-operations'
 import {
   compareGeminiVersions,
   GEMINI_INSTALL_COMMAND,
@@ -117,7 +117,7 @@ export function useArtifactAccess(enabled = true) {
     queryKey: ARTIFACT_ACCESS_QUERY_KEY,
     queryFn: () => api<Access>('/api/panel/artifacts'),
     enabled,
-    staleTime: 0,
+    staleTime: 30_000,
     refetchInterval: enabled ? 30_000 : false,
     retry: false,
   })

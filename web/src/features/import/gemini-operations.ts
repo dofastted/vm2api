@@ -1,4 +1,5 @@
 import {
+  keepPreviousData,
   queryOptions,
   useIsMutating,
   useMutation,
@@ -13,6 +14,38 @@ import type { GeminiEnvironment, GeminiInventory } from './gemini-environments'
 export const GEMINI_ROOT = '/api/panel/gemini'
 export const GEMINI_INVENTORY_KEY = ['panel', 'gemini-environments'] as const
 const mutationFilter = { mutationKey: ['panel', 'gemini-operation'] }
+
+const TRANSIENT_GEMINI_INVENTORY_ERRORS = new Set([
+  'gemini_host_timeout',
+  'gemini_host_socket_refused',
+  'gemini_host_socket_missing',
+])
+
+export function geminiInventoryOptions() {
+  return queryOptions({
+    queryKey: GEMINI_INVENTORY_KEY,
+    queryFn: ({ signal }) => api<GeminiInventory>(GEMINI_ROOT, { signal }),
+    placeholderData: keepPreviousData,
+    retry: false,
+    refetchInterval: (query) => {
+      const inventory = query.state.data
+      if (query.state.status === 'error') return 5000
+      if (!inventory?.available) {
+        return inventory?.host_error &&
+          TRANSIENT_GEMINI_INVENTORY_ERRORS.has(inventory.host_error)
+          ? 5000
+          : false
+      }
+      return inventory.environments.some(
+        (environment) =>
+          environment.auth_state === 'authorizing' ||
+          environment.last_inference?.state === 'running'
+      )
+        ? 1500
+        : 5000
+    },
+  })
+}
 
 export function geminiResource(id: string) {
   return `${GEMINI_ROOT}/environments/${encodeURIComponent(id)}`

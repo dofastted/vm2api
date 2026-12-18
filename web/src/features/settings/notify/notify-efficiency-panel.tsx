@@ -50,6 +50,18 @@ function fmtUsd(v: number | undefined): string {
   return Number.isFinite(n) ? `$${n.toFixed(2)}` : '$0.00'
 }
 
+function NotifyEfficiencyChartPlaceholder({ label }: { label: string }) {
+  return (
+    <div
+      role='status'
+      aria-busy='true'
+      aria-label={label}
+      data-slot='skeleton'
+      className='h-[252px] rounded-md bg-muted/50'
+    />
+  )
+}
+
 export function NotifyEfficiencyPanel({
   range,
   onRangeChange,
@@ -151,11 +163,11 @@ export function NotifyEfficiencyPanel({
           </CardHeader>
           <CardContent>
             {isLoading ? (
-              <div className='h-[252px] animate-pulse rounded-md bg-muted/50' />
+              <NotifyEfficiencyChartPlaceholder label='正在加载推送与降噪拦截趋势' />
             ) : (
               <Suspense
                 fallback={
-                  <div className='h-[252px] animate-pulse rounded-md bg-muted/50' />
+                  <NotifyEfficiencyChartPlaceholder label='正在加载推送与降噪拦截趋势图表' />
                 }
               >
                 <NotifyEfficiencyChart series={efficiency?.series || []} />
@@ -178,11 +190,17 @@ export function NotifyEfficiencyPanel({
           </CardHeader>
           <CardContent className='space-y-3'>
             {isLoading ? (
-              <div className='space-y-2.5'>
+              <div
+                role='status'
+                aria-busy='true'
+                aria-label='正在加载拦截原因分布'
+                className='space-y-2.5'
+              >
                 {[1, 2, 3, 4].map((i) => (
                   <div
                     key={i}
-                    className='h-8 animate-pulse rounded bg-muted/50'
+                    data-slot='skeleton'
+                    className='h-8 rounded bg-muted/50'
                   />
                 ))}
               </div>
