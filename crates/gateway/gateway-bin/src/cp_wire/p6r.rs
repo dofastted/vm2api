@@ -1760,6 +1760,7 @@ impl vm2_slot::package_import::PackageIdentity for PackageRest {
         _locale: &JsValue,
         _runtime: &str,
         _computer_os: Option<&str>,
+        _source: Option<&JsObject>,
     ) -> Result<JsObject, vm2_slot::package_import::PkgError> {
         Err(vm2_slot::package_import::PkgError {
             status: 500,

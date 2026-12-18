@@ -14,7 +14,10 @@ import {
   canImportDatabase,
   claudeComputerFields,
   computerSourceBlockedReason,
+  createLocaleField,
   databaseImportBody,
+  importPreviewKey,
+  previewStillCurrent,
   emptySpecDraft,
   specDraftErrors,
   specPayload,
@@ -350,5 +353,156 @@ describe('create form source selection', () => {
         computerOs: 'macos',
       })
     ).toMatch(/规格」页/)
+  })
+})
+
+describe('Codex round 1 P2-2: form rules match the backend', () => {
+  it('x64 chips must name an Intel Core iN / Xeon W part', () => {
+    const x64 = {
+      arch: 'x64',
+      model_identifier: 'MacBookPro16,1',
+      model_name: 'MacBook Pro',
+      cores_total: '8',
+      cores_perf: '8',
+      cores_eff: '0',
+    }
+    expect(
+      specDraftErrors(macDraft({ ...x64, chip_brand: 'Intel Core i9' }))
+    ).toHaveProperty('hardware.chip_brand')
+    expect(
+      specDraftErrors(
+        macDraft({
+          ...x64,
+          chip_brand: 'Intel(R) Core(TM) i9-9880H CPU @ 2.30GHz',
+        })
+      )
+    ).not.toHaveProperty('hardware.chip_brand')
+  })
+
+  it('a macOS version outside the bundled pool needs a matching build', () => {
+    expect(specDraftErrors(macDraft({ macos_version: '15.6' }))).toHaveProperty(
+      'hardware.macos_build'
+    )
+    expect(
+      specDraftErrors(macDraft({ macos_version: '15.6', macos_build: '23G84' }))
+    ).toHaveProperty('hardware.macos_build')
+    expect(
+      specDraftErrors(
+        macDraft({ macos_version: '13.6', macos_build: '22G120' })
+      )
+    ).toHaveProperty('hardware.macos_version')
+    expect(
+      specDraftErrors(macDraft({ macos_version: '15.6', macos_build: '24G84' }))
+    ).toEqual({})
+    // A bundled release keeps its own build.
+    expect(specDraftErrors(macDraft({ macos_version: '15.7.3' }))).toEqual({})
+    expect(
+      specDraftErrors(
+        macDraft({ macos_version: '15.7.3', macos_build: '24G84' })
+      )
+    ).toHaveProperty('hardware.macos_build')
+  })
+
+  it('PC threads alone are checked against the 6-core default', () => {
+    const pc: SpecDraft = {
+      ...emptySpecDraft('linux'),
+      name: 'Box',
+      hardware: {
+        manufacturer: 'Dell Inc.',
+        product_name: 'OptiPlex 7090',
+        cpu_model: 'Intel(R) Core(TM) i7-10700 CPU @ 2.90GHz',
+        ram_gb: '16',
+        threads: '4',
+      },
+    }
+    expect(specDraftErrors(pc)).toHaveProperty('hardware.threads')
+    expect(
+      specDraftErrors({ ...pc, hardware: { ...pc.hardware, threads: '6' } })
+    ).not.toHaveProperty('hardware.threads')
+    expect(
+      specDraftErrors({
+        ...pc,
+        hardware: { ...pc.hardware, threads: '4', cores: '4' },
+      })
+    ).not.toHaveProperty('hardware.threads')
+  })
+})
+
+describe('Codex round 1 P2-4: the spec preset is not overridden by defaults', () => {
+  it('a custom spec without a picked locale leaves it to the preset', () => {
+    expect(
+      createLocaleField({
+        source: 'custom_spec',
+        localeOverride: null,
+        locale: 'en_US.UTF-8',
+      })
+    ).toEqual({})
+    expect(
+      createLocaleField({
+        source: 'custom_spec',
+        localeOverride: 'ja_JP.UTF-8',
+        locale: 'ja_JP.UTF-8',
+      })
+    ).toEqual({ locale: 'ja_JP.UTF-8' })
+    // builtin / database sources: exactly as before.
+    for (const source of ['builtin', 'user_db'] as const) {
+      expect(
+        createLocaleField({
+          source,
+          localeOverride: null,
+          locale: 'zh_CN.UTF-8',
+        })
+      ).toEqual({ locale: 'zh_CN.UTF-8' })
+    }
+  })
+})
+
+describe('Codex round 1 P2-8: a dry run only counts for what it checked', () => {
+  it('a stale or out-of-order preview cannot be confirmed', () => {
+    const key = importPreviewKey('[{"a":1}]', 'append')
+    expect(importPreviewKey('[{"a":1}]', 'append')).toBe(key)
+    expect(importPreviewKey('[{"a":2}]', 'append')).not.toBe(key)
+    expect(importPreviewKey('[{"a":1}]', 'replace')).not.toBe(key)
+    // A response answers the request it was sent for, and only the newest one counts.
+    expect(
+      previewStillCurrent({ requestId: 2, latestId: 2, key, currentKey: key })
+    ).toBe(true)
+    expect(
+      previewStillCurrent({ requestId: 1, latestId: 2, key, currentKey: key })
+    ).toBe(false)
+    expect(
+      previewStillCurrent({
+        requestId: 2,
+        latestId: 2,
+        key,
+        currentKey: importPreviewKey('[{"a":1}]', 'replace'),
+      })
+    ).toBe(false)
+  })
+})
+
+describe('Codex round 1 P2-9: the picked spec must still exist', () => {
+  it('a spec deleted since it was picked blocks the submit', () => {
+    const specs = [
+      { id: 'cs_0123456789abcdef', name: 'Dell', os: 'windows' as const },
+    ]
+    expect(
+      computerSourceBlockedReason({
+        source: 'custom_spec',
+        specId: 'cs_ffffffffffffffff',
+        specs,
+        database: null,
+        computerOs: 'macos',
+      })
+    ).toMatch(/重新选择/)
+    expect(
+      computerSourceBlockedReason({
+        source: 'custom_spec',
+        specId: 'cs_0123456789abcdef',
+        specs,
+        database: null,
+        computerOs: 'macos',
+      })
+    ).toBeNull()
   })
 })

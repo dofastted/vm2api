@@ -508,6 +508,8 @@ pub struct PackageSpec {
     /// The package's top-level `exported_at` (epoch ms), when present and parseable. SAFEFIX M3:
     /// a same-account write-back is refused when the slot's credential was written after it.
     pub exported_at_ms: Option<i64>,
+    /// `vm.computer_spec` (custom spec / shared-database slots), re-validated; `None` = builtin.
+    pub computer_source: Option<crate::identity::custom_spec::PackagedSource>,
 }
 
 fn parse_policy(raw: Option<&JsValue>) -> Result<JsObject, PkgError> {
@@ -1552,6 +1554,32 @@ pub fn parse_vm_package(
         .get("exported_at")
         .and_then(JsValue::as_str)
         .and_then(vm2_oauth::js::date_parse);
+    // Nothing of an exported spec / corpus is trusted: the `/specs` intake runs again.
+    let computer_source = match vm.get("computer_spec") {
+        None | Some(JsValue::Null) => None,
+        Some(_) if platform != "anthropic" => {
+            return Err(fail("invalid_package", "GPT (Codex) 槽位不带自定义规格"));
+        }
+        Some(cs) => {
+            let parsed = crate::identity::custom_spec::parse_packaged_source(&to_serde(cs))
+                .map_err(|e| PkgError {
+                    status: e.status,
+                    code: e.code.into(),
+                    message: e.message,
+                })?;
+            let named = v
+                .get("target_computer_os")
+                .and_then(JsValue::as_str)
+                .filter(|t| *t != "auto");
+            if named.is_some_and(|t| t != parsed.os) {
+                return Err(fail(
+                    "invalid_package",
+                    "computer_spec 的系统与 target_computer_os 不一致",
+                ));
+            }
+            Some(parsed)
+        }
+    };
     Ok(PackageSpec {
         id,
         stateless,
@@ -1561,6 +1589,7 @@ pub fn parse_vm_package(
         environment,
         credential,
         exported_at_ms,
+        computer_source,
     })
 }
 
@@ -2441,7 +2470,9 @@ fn newer_on_disk_error(why: &str) -> PkgError {
 /// Identity steps of a commit (S2 identity package).
 pub trait PackageIdentity: Send + Sync {
     /// `assignComputerFingerprint(...)` for a new slot without imported identity;
-    /// `computer_os` = the concrete system the package names (`None` = older package).
+    /// `computer_os` = the concrete system the package names (`None` = older package);
+    /// `source` = `{computer_source, computer_spec_snapshot}` of a package's pinned spec.
+    #[allow(clippy::too_many_arguments)]
     fn computer_pack(
         &self,
         id: &str,
@@ -2450,7 +2481,12 @@ pub trait PackageIdentity: Send + Sync {
         locale: &JsValue,
         runtime: &str,
         computer_os: Option<&str>,
+        source: Option<&JsObject>,
     ) -> Result<JsObject, PkgError>;
+    /// The `/specs` store a package's `computer_spec` is pinned into (`None`: not on this host).
+    fn computer_specs(&self) -> Option<crate::identity::custom_spec::ComputerSpecStore> {
+        None
+    }
     /// `resolveMachineSpec({ config: normalizeVmConfig(), runtime })`.
     fn machine_spec(&self, runtime: &str) -> JsObject;
     /// `restoreSlotMachineProfile(imported, hints, { fallbackSeed })` (`None` = invalid).
@@ -2485,6 +2521,20 @@ pub trait PackageIdentity: Send + Sync {
     }
     /// `lifecycleTracker.recordEvent` / `onCredentialLoaded` (Node object shapes).
     fn lifecycle(&self, event: JsObject);
+}
+
+/// Removes the pinned copy an import made unless the commit succeeded.
+struct PinDrop {
+    store: Option<crate::identity::custom_spec::ComputerSpecStore>,
+    id: String,
+}
+
+impl Drop for PinDrop {
+    fn drop(&mut self) {
+        if let Some(s) = &self.store {
+            s.unpin_slot(&self.id);
+        }
+    }
 }
 
 /// Commit options (`commitVmPackage`'s arguments the routes pass).
@@ -2690,11 +2740,16 @@ impl PackageCommit<'_> {
         // create does): the package's `target_computer_os`, else its `computer_os`, `auto`
         // resolved by the slot's 3-OS draw; the record then carries both, like a create. Older
         // packages name none and keep a Linux computer; an imported identity keeps its own.
+        let packaged = spec
+            .computer_source
+            .clone()
+            .filter(|_| create && !pkg_is_codex && !host_codex_create);
         let pkg_computer_os: Option<&'static str> = if fresh_identity && !pkg_is_codex {
             let named = |k: &str| {
                 crate::machine_spec::normalize_computer_os(spec.vm.get(k).and_then(JsValue::as_str))
             };
             let target = match (named("target_computer_os"), named("computer_os")) {
+                _ if packaged.is_some() => packaged.as_ref().map(|p| p.os),
                 (Some(t), _) => Some(t),
                 (None, Some("auto")) => Some(crate::lifecycle::create::auto_computer_os(&id)),
                 (None, c) => c,
@@ -2711,6 +2766,58 @@ impl PackageCommit<'_> {
         let mut prev_raw: Option<String> = None;
         let mut vm: JsObject;
         let mut created_files = false;
+        // The packaged source is pinned for the new slot before its computer is built from it;
+        // a failure later on removes the copy again.
+        let mut pinned: Option<(crate::identity::custom_spec::ComputerSpecStore, JsValue)> = None;
+        if let Some(p) = &packaged {
+            let store = self.identity.computer_specs().ok_or_else(|| PkgError {
+                status: 503,
+                ..fail(
+                    "computer_source_unavailable",
+                    "本机未启用自定义规格 / 共享真机数据库",
+                )
+            })?;
+            let snap = store
+                .pin_for_slot(&id, p.source, &p.doc, p.os, &now_iso)
+                .map_err(|e| PkgError {
+                    status: e.status,
+                    code: e.code.into(),
+                    message: e.message,
+                })?;
+            pinned = Some((store, from_serde(&snap)));
+        }
+        // The package's own theme, else the spec preset's (never the `dark` fallback over it).
+        let packaged_theme: Option<String> = packaged.as_ref().and_then(|p| {
+            spec.vm
+                .get("seed_policy")
+                .and_then(|sp| sp.get("theme"))
+                .and_then(JsValue::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    p.doc
+                        .get("preset")
+                        .and_then(|pr| pr.get("theme"))
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_string)
+                })
+        });
+        let mut source_probe: Option<JsObject> = None;
+        if let (Some(p), Some((_, snap))) = (&packaged, &pinned) {
+            let mut probe = JsObject::new()
+                .with("computer_source", p.source.as_str())
+                .with("computer_spec_snapshot", snap.clone());
+            if let Some(t) = &packaged_theme {
+                probe.set("seed_policy", JsObject::new().with("theme", t.as_str()));
+            }
+            source_probe = Some(probe);
+        }
+        // Any return before the commit succeeds drops the pinned copy again.
+        let mut pin_guard = PinDrop {
+            store: pinned
+                .as_ref()
+                .map(|(s, _)| crate::identity::custom_spec::ComputerSpecStore::new(s.root())),
+            id: id.clone(),
+        };
         if create {
             let generated = if imported_identity || host_codex_create {
                 None
@@ -2719,14 +2826,18 @@ impl PackageCommit<'_> {
                     .filter(|v| v.truthy())
                     .map(JsValue::to_js_string)
                     .unwrap_or_else(|| DEFAULT_KERNEL.into());
-                Some(self.identity.computer_pack(
+                match self.identity.computer_pack(
                     &id,
                     &k,
                     spec.vm.get("timezone").unwrap_or(&JsValue::Null),
                     spec.vm.get("locale").unwrap_or(&JsValue::Null),
                     &create_runtime,
                     pkg_computer_os,
-                )?)
+                    source_probe.as_ref(),
+                ) {
+                    Ok(g) => Some(g),
+                    Err(e) => return Err(e),
+                }
             };
             created_files = generated.is_some();
             let machine = if host_codex_create {
@@ -3020,6 +3131,21 @@ impl PackageCommit<'_> {
         }
         apply_traits(&mut vm, &spec, &now_iso);
         apply_account_meta(&mut vm, &spec);
+        // The new slot names its source like a create does.
+        if let (Some(p), Some((_, snap))) = (&packaged, &pinned) {
+            vm.set("computer_source", p.source.as_str());
+            match p.source {
+                crate::identity::custom_spec::ComputerSource::CustomSpec => vm.set(
+                    "computer_spec_id",
+                    p.doc
+                        .get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(""),
+                ),
+                _ => vm.set("computer_db_id", crate::identity::custom_spec::SHARED_DB_ID),
+            }
+            vm.set("computer_spec_snapshot", snap.clone());
+        }
         // A new computer built as a chosen system gets its profile now, like a create: the
         // first boot already sees that system (older packages name none: unchanged).
         if fresh_identity
@@ -3035,6 +3161,12 @@ impl PackageCommit<'_> {
                 "seed_policy",
                 crate::lifecycle::create::standard_seed_policy(true),
             );
+        }
+        if let Some(t) = &packaged_theme {
+            // Persisted: a reset rebuilds with the theme the computer was built with.
+            if let Some(JsValue::Object(sp)) = vm.get_mut("seed_policy") {
+                sp.set("theme", t.as_str());
+            }
         }
         if create {
             apply_schedule(&mut vm, &spec, false, self.now_ms);
@@ -3408,6 +3540,7 @@ impl PackageCommit<'_> {
         })();
         match result {
             Ok(c) => {
+                pin_guard.store = None;
                 if let Some(b) = fp_backup {
                     let _ = fs::remove_dir_all(b);
                 }
@@ -3734,6 +3867,7 @@ mod codex_credential_writer_tests {
             _: &JsValue,
             _: &str,
             _: Option<&str>,
+            _: Option<&JsObject>,
         ) -> Result<JsObject, PkgError> {
             unreachable!()
         }
@@ -4021,135 +4155,132 @@ mod computer_system_import_tests {
         }
     }
 
+    use crate::identity::computer::ComputerTool;
+    use crate::identity::source::{FixedPepper, IdentityPackage, SlotIdentity};
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    /// A `kin-computer` stand-in: records each argv, writes a container computer (and a
+    /// persona for `--os macos`).
+    #[derive(Default)]
+    struct Tool(Mutex<Vec<Vec<String>>>, Option<BTreeSet<String>>);
+    impl ComputerTool for Tool {
+        fn bin(&self) -> String {
+            "/opt/kin/bin/kin-computer".into()
+        }
+        fn exists(&self) -> bool {
+            true
+        }
+        fn create_flags(&self) -> Option<BTreeSet<String>> {
+            self.1.clone()
+        }
+        fn run(&self, argv: &[String], _: u64) -> Result<(), String> {
+            self.0.lock().unwrap().push(argv.to_vec());
+            let arg = |f: &str| {
+                let i = argv.iter().position(|a| a == f)?;
+                argv.get(i + 1).map(String::as_str)
+            };
+            let out = Path::new(arg("--out").unwrap());
+            let put = |rel: &str, body: &str| {
+                let p = out.join(rel);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, body).unwrap();
+            };
+            put("system/etc/hostname", "pc-a1\n");
+            put(
+                "system/etc/machine-id",
+                "0123456789abcdef0123456789abcdef\n",
+            );
+            put("system/hardware/mac", "aa:bb:cc:dd:ee:01\n");
+            fs::create_dir_all(out.join("system/dmi/id")).unwrap();
+            if arg("--os") == Some("macos") {
+                put(
+                    "macos_persona.json",
+                    r#"{"macos_product_version":"14.5","darwin_kernel_release":"23.5.0","model_identifier":"MacBookPro16,1"}"#,
+                );
+            }
+            Ok(())
+        }
+    }
+    struct Exit;
+    impl PackageExit for Exit {
+        fn exists(&self, _: &str) -> bool {
+            unreachable!()
+        }
+        fn find_socks_owner(&self, _: &JsObject) -> Option<Option<String>> {
+            unreachable!()
+        }
+        fn attach_socks(
+            &self,
+            _: &str,
+            _: &JsObject,
+            _: Option<&str>,
+        ) -> Result<(String, bool), (String, String)> {
+            unreachable!()
+        }
+        fn attach_local(&self, _: &str) -> Result<String, (String, String)> {
+            unreachable!()
+        }
+        fn attach_override(&self, _: &str, _: &str) -> Result<String, (String, String)> {
+            unreachable!()
+        }
+        fn attach_allocate(&self, _: &str, _: Option<&str>) -> Result<String, (String, String)> {
+            unreachable!()
+        }
+        fn detach(&self, _: &str) {}
+        fn rollback_create(&self, _: &str, _: Option<&str>) {}
+    }
+    /// The host half of the identity package (no kernel, home or registry here).
+    struct Rest;
+    impl PackageIdentity for Rest {
+        fn computer_pack(
+            &self,
+            _: &str,
+            _: &str,
+            _: &JsValue,
+            _: &JsValue,
+            _: &str,
+            _: Option<&str>,
+            _: Option<&JsObject>,
+        ) -> Result<JsObject, PkgError> {
+            unreachable!("the identity half builds the computer")
+        }
+        fn machine_spec(&self, _: &str) -> JsObject {
+            unreachable!()
+        }
+        fn restore_machine_profile(
+            &self,
+            _: &JsObject,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: Option<&str>,
+            _: &str,
+        ) -> Option<JsObject> {
+            unreachable!()
+        }
+        fn project_profile(&self, _: &JsObject, _: &JsObject) -> JsObject {
+            unreachable!()
+        }
+        fn ensure_profile(&self, _: &mut JsObject, _: Option<&str>, _: Option<&str>) {
+            unreachable!()
+        }
+        fn kernel_supports_profile(&self, _: &JsObject) -> bool {
+            false
+        }
+        fn sync_claude_profile(&self, _: &JsObject, _: bool) {}
+        fn seed_fresh_home(&self, _: &JsObject) {}
+        fn ensure_slot(&self, _: &str, _: Option<&str>) -> Option<(String, f64)> {
+            None
+        }
+        fn lifecycle(&self, _: JsObject) {}
+    }
+
     /// Round-2 P2-2: a package without identity files that names `computer_os` builds a new
     /// slot as that system, through the full commit: the computer is created with `--os
     /// macos` (persona stamped on the record) and the profile is `darwin` from the start. An
     /// older package (no `computer_os`) still gets a Linux computer and no profile.
     #[test]
     fn identityless_package_builds_the_named_computer_system() {
-        use crate::identity::computer::ComputerTool;
-        use crate::identity::source::{FixedPepper, IdentityPackage, SlotIdentity};
-        use std::collections::BTreeSet;
-        use std::sync::{Arc, Mutex};
-
-        /// A `kin-computer` stand-in: records each argv, writes a container computer (and a
-        /// persona for `--os macos`).
-        #[derive(Default)]
-        struct Tool(Mutex<Vec<Vec<String>>>);
-        impl ComputerTool for Tool {
-            fn bin(&self) -> String {
-                "/opt/kin/bin/kin-computer".into()
-            }
-            fn exists(&self) -> bool {
-                true
-            }
-            fn create_flags(&self) -> Option<BTreeSet<String>> {
-                None
-            }
-            fn run(&self, argv: &[String], _: u64) -> Result<(), String> {
-                self.0.lock().unwrap().push(argv.to_vec());
-                let arg = |f: &str| {
-                    let i = argv.iter().position(|a| a == f)?;
-                    argv.get(i + 1).map(String::as_str)
-                };
-                let out = Path::new(arg("--out").unwrap());
-                let put = |rel: &str, body: &str| {
-                    let p = out.join(rel);
-                    fs::create_dir_all(p.parent().unwrap()).unwrap();
-                    fs::write(p, body).unwrap();
-                };
-                put("system/etc/hostname", "pc-a1\n");
-                put(
-                    "system/etc/machine-id",
-                    "0123456789abcdef0123456789abcdef\n",
-                );
-                put("system/hardware/mac", "aa:bb:cc:dd:ee:01\n");
-                fs::create_dir_all(out.join("system/dmi/id")).unwrap();
-                if arg("--os") == Some("macos") {
-                    put(
-                        "macos_persona.json",
-                        r#"{"macos_product_version":"14.5","darwin_kernel_release":"23.5.0","model_identifier":"MacBookPro16,1"}"#,
-                    );
-                }
-                Ok(())
-            }
-        }
-        struct Exit;
-        impl PackageExit for Exit {
-            fn exists(&self, _: &str) -> bool {
-                unreachable!()
-            }
-            fn find_socks_owner(&self, _: &JsObject) -> Option<Option<String>> {
-                unreachable!()
-            }
-            fn attach_socks(
-                &self,
-                _: &str,
-                _: &JsObject,
-                _: Option<&str>,
-            ) -> Result<(String, bool), (String, String)> {
-                unreachable!()
-            }
-            fn attach_local(&self, _: &str) -> Result<String, (String, String)> {
-                unreachable!()
-            }
-            fn attach_override(&self, _: &str, _: &str) -> Result<String, (String, String)> {
-                unreachable!()
-            }
-            fn attach_allocate(
-                &self,
-                _: &str,
-                _: Option<&str>,
-            ) -> Result<String, (String, String)> {
-                unreachable!()
-            }
-            fn detach(&self, _: &str) {}
-            fn rollback_create(&self, _: &str, _: Option<&str>) {}
-        }
-        /// The host half of the identity package (no kernel, home or registry here).
-        struct Rest;
-        impl PackageIdentity for Rest {
-            fn computer_pack(
-                &self,
-                _: &str,
-                _: &str,
-                _: &JsValue,
-                _: &JsValue,
-                _: &str,
-                _: Option<&str>,
-            ) -> Result<JsObject, PkgError> {
-                unreachable!("the identity half builds the computer")
-            }
-            fn machine_spec(&self, _: &str) -> JsObject {
-                unreachable!()
-            }
-            fn restore_machine_profile(
-                &self,
-                _: &JsObject,
-                _: Option<&str>,
-                _: Option<&str>,
-                _: Option<&str>,
-                _: &str,
-            ) -> Option<JsObject> {
-                unreachable!()
-            }
-            fn project_profile(&self, _: &JsObject, _: &JsObject) -> JsObject {
-                unreachable!()
-            }
-            fn ensure_profile(&self, _: &mut JsObject, _: Option<&str>, _: Option<&str>) {
-                unreachable!()
-            }
-            fn kernel_supports_profile(&self, _: &JsObject) -> bool {
-                false
-            }
-            fn sync_claude_profile(&self, _: &JsObject, _: bool) {}
-            fn seed_fresh_home(&self, _: &JsObject) {}
-            fn ensure_slot(&self, _: &str, _: Option<&str>) -> Option<(String, f64)> {
-                None
-            }
-            fn lifecycle(&self, _: JsObject) {}
-        }
-
         let import = |os: Option<&str>, environment: Option<JsObject>| {
             let root = scratch("named-os");
             fs::create_dir_all(root.join("vms")).unwrap();
@@ -4284,5 +4415,246 @@ mod computer_system_import_tests {
             kept.get("fingerprint").and_then(|f| f.get("hostname")),
             Some(&JsValue::from("mbp-imported"))
         );
+    }
+
+    struct NoProxies;
+    impl crate::package::PackageProxies for NoProxies {
+        fn with_auth(&self, _: &str) -> Option<JsObject> {
+            None
+        }
+        fn label_of(&self, _: &str) -> Option<String> {
+            None
+        }
+    }
+
+    /// Codex round 1 P2-7: a custom-source slot's package carries its validated snapshot (no
+    /// paths); the import re-validates it, pins it for the new slot and builds from it. A
+    /// binary without the flags, a tampered copy or a secret in the content are refused.
+    #[test]
+    fn custom_source_packages_carry_and_repin_their_snapshot() {
+        use crate::env::SlotEnv;
+        use crate::identity::custom_spec::{
+            ComputerSource, ComputerSpecStore, computer_specs_root,
+        };
+        const CUSTOM: [&str; 4] = [
+            "--spec-file",
+            "--macos-corpus",
+            "--pc-corpus",
+            "--corpus-mode",
+        ];
+        let now = "2026-01-01T00:00:00.000Z";
+        let env = SlotEnv::empty();
+        let src = scratch("pkg-src");
+        fs::create_dir_all(src.join("vms")).unwrap();
+        let src_str = src.to_string_lossy().to_string();
+        let store = ComputerSpecStore::new(computer_specs_root(&src_str, &env));
+        let (spec, _) = store
+            .create_spec(
+                Some("u"),
+                &serde_json::json!({ "name": "Air", "os": "macos", "hardware": {
+                    "model_identifier": "Mac14,2", "model_name": "MacBook Air", "arch": "arm64",
+                    "chip_brand": "Apple M2", "cores_total": 8, "cores_perf": 4, "cores_eff": 4,
+                    "ram_gb": 16 }, "preset": { "locale": "zh_CN.UTF-8", "theme": "light" } }),
+                now,
+            )
+            .unwrap();
+        let snap = store
+            .pin_for_slot("vm-a-07", ComputerSource::CustomSpec, &spec, "macos", now)
+            .unwrap();
+        let vm = JsObject::new()
+            .with("id", "vm-a-07")
+            .with("platform", "anthropic")
+            .with("kernel", DEFAULT_KERNEL)
+            .with("runtime", JsObject::new().with("type", "docker"))
+            .with("computer_os", "macos")
+            .with("target_computer_os", "macos")
+            .with("computer_source", "custom_spec")
+            .with("computer_spec_id", spec["id"].as_str().unwrap())
+            .with("computer_spec_snapshot", from_serde(&snap))
+            // As a create from that spec persisted it.
+            .with("seed_policy", JsObject::new().with("theme", "light"));
+
+        // Export: the content, no host path.
+        let pkg = crate::package::export_vm_package(&src_str, &env, &vm, &NoProxies, 0).unwrap();
+        let cs = pkg
+            .get("vm")
+            .and_then(|v| v.get("computer_spec"))
+            .cloned()
+            .expect("computer_spec exported");
+        assert_eq!(
+            cs.get("source").and_then(JsValue::as_str),
+            Some("custom_spec")
+        );
+        assert_eq!(
+            cs.get("content")
+                .and_then(|c| c.get("model_identifier"))
+                .and_then(JsValue::as_str),
+            Some("Mac14,2")
+        );
+        let text = jsjson::stringify(&JsValue::Object(pkg.clone()));
+        assert!(
+            !text.contains(&src_str),
+            "a host path leaked into the package"
+        );
+
+        // A tampered pinned copy refuses the export (never a package that rebuilds builtin).
+        let pin = store.slot_dir("vm-a-07").unwrap().join("spec.json");
+        let good = fs::read(&pin).unwrap();
+        fs::write(&pin, b"{}").unwrap();
+        let e = crate::package::export_vm_package(&src_str, &env, &vm, &NoProxies, 0).unwrap_err();
+        assert_eq!((e.0, e.1), (409, "computer_spec_snapshot_missing"));
+        fs::write(&pin, &good).unwrap();
+
+        // Import on another host.
+        let import = |pkg: &JsObject, flags: &[&str]| {
+            let root = scratch("pkg-dst");
+            fs::create_dir_all(root.join("vms")).unwrap();
+            let root_str = root.to_string_lossy().to_string();
+            let tool = Arc::new(Tool(
+                Mutex::default(),
+                Some(
+                    crate::identity::computer::tests::tests_flags()
+                        .iter()
+                        .chain(flags)
+                        .map(|f| f.to_string())
+                        .collect(),
+                ),
+            ));
+            let identity = IdentityPackage {
+                identity: Arc::new(SlotIdentity::new(
+                    root_str.clone(),
+                    tool.clone(),
+                    Arc::new(crate::machine_spec::SystemRandom),
+                    SlotEnv::empty(),
+                    Arc::new(FixedPepper("pepper".into())),
+                    Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+                )),
+                rest: Arc::new(Rest),
+            };
+            let store = crate::vm_file::VmStore::new(
+                root_str.clone(),
+                Arc::new(crate::util::FixedClock(1_700_000_000_000)),
+            );
+            let out =
+                parse_vm_package(&JsValue::Object(pkg.clone()), false, true, 0).and_then(|spec| {
+                    PackageCommit {
+                        project_root: &root_str,
+                        store: &store,
+                        exit: &Exit,
+                        identity: &identity,
+                        credentials: &UnlockedPackageCredentials,
+                        now_ms: 1_700_000_000_000,
+                    }
+                    .commit(&spec, None, &CommitOpts::default(), &|_| true)
+                });
+            let runs = tool.0.lock().unwrap().clone();
+            (out, runs, root_str)
+        };
+        let (out, runs, dst) = import(&pkg, &CUSTOM);
+        let saved = out.unwrap().vm;
+        assert_eq!(
+            saved.get("computer_source").and_then(JsValue::as_str),
+            Some("custom_spec")
+        );
+        let id = saved
+            .get("id")
+            .and_then(JsValue::as_str)
+            .unwrap()
+            .to_string();
+        let dst_pin = ComputerSpecStore::new(computer_specs_root(&dst, &env))
+            .slot_dir(&id)
+            .unwrap()
+            .join("spec.json");
+        let digest = {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(fs::read(&dst_pin).unwrap()))
+        };
+        assert_eq!(
+            saved
+                .get("computer_spec_snapshot")
+                .and_then(|s| s.get("sha256"))
+                .and_then(JsValue::as_str),
+            Some(digest.as_str())
+        );
+        let argv = &runs[0];
+        let at = argv
+            .iter()
+            .position(|a| a == "--spec-file")
+            .expect("--spec-file");
+        assert_eq!(argv[at + 1], dst_pin.to_string_lossy());
+        // The spec's preset theme (the package names none) is built and kept, not `dark`.
+        let th = argv.iter().position(|a| a == "--theme").expect("--theme");
+        assert_eq!(argv[th + 1], "light");
+        assert_eq!(
+            saved
+                .get("seed_policy")
+                .and_then(|p| p.get("theme"))
+                .and_then(JsValue::as_str),
+            Some("light")
+        );
+        let _ = fs::remove_dir_all(&dst);
+
+        // A hand-made package without seed_policy: the spec preset's theme, not `dark`.
+        let mut bare = pkg.clone();
+        if let Some(JsValue::Object(v)) = bare.get_mut("vm") {
+            v.remove("seed_policy");
+        }
+        let (out, runs, dst) = import(&bare, &CUSTOM);
+        let saved = out.unwrap().vm;
+        let th = runs[0]
+            .iter()
+            .position(|a| a == "--theme")
+            .expect("--theme");
+        assert_eq!(runs[0][th + 1], "light");
+        assert_eq!(
+            saved
+                .get("seed_policy")
+                .and_then(|p| p.get("theme"))
+                .and_then(JsValue::as_str),
+            Some("light")
+        );
+        let _ = fs::remove_dir_all(&dst);
+
+        // A binary without the flags: refused, nothing left behind.
+        let (out, runs, dst) = import(&pkg, &[]);
+        assert_eq!(
+            out.unwrap_err().code,
+            "kin_computer_custom_corpus_unsupported"
+        );
+        assert!(runs.is_empty());
+        assert!(
+            fs::read_dir(format!("{dst}/vms"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .all(|e| e.file_name().to_string_lossy().starts_with('.')),
+            "a refused import left a slot behind"
+        );
+        assert!(
+            fs::read_dir(format!("{dst}/data/computer-specs/slots"))
+                .map_or(true, |mut d| d.next().is_none()),
+            "a refused import left a pinned copy"
+        );
+        let _ = fs::remove_dir_all(&dst);
+
+        // The content is re-validated: a secret is refused before anything is written.
+        let mut bad = pkg.clone();
+        if let Some(JsValue::Object(v)) = bad.get_mut("vm") {
+            if let Some(JsValue::Object(c)) = v.get_mut("computer_spec") {
+                if let Some(JsValue::Object(k)) = c.get_mut("content") {
+                    k.set("model_name", "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAA");
+                }
+            }
+        }
+        let e = parse_vm_package(&JsValue::Object(bad), false, true, 0).unwrap_err();
+        assert_eq!(e.code, "secret_detected");
+        // An older package (no computer_spec) imports as builtin, as before.
+        let mut old = pkg.clone();
+        if let Some(JsValue::Object(v)) = old.get_mut("vm") {
+            v.remove("computer_spec");
+        }
+        let (out, _, dst) = import(&old, &CUSTOM);
+        assert!(!out.unwrap().vm.contains_key("computer_source"));
+        let _ = fs::remove_dir_all(&dst);
+        let _ = fs::remove_dir_all(&src);
     }
 }
