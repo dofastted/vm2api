@@ -218,7 +218,7 @@ export function ActiveSessionsList({
   onSelectSession: (sessionId: string) => void
 }) {
   const [open, setOpen] = useState(() => readInitialOpen(defaultOpen))
-  const { data, isLoading } = useQuery(
+  const { data, isLoading, isError, error } = useQuery(
     activeSessionsQueryOptions(autoRefreshEnabled)
   )
   const sessions = conversationsFirst(data?.sessions ?? [])
@@ -256,11 +256,17 @@ export function ActiveSessionsList({
           <div className='flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1'>
             <Activity className='size-3.5 shrink-0 text-primary' />
             <span className='font-medium text-foreground'>活跃 Session</span>
-            <span className='text-xs text-muted-foreground tabular-nums'>
-              {sessionCount} 个 Session
-              {oneOffCount ? ` + ${oneOffCount} 个一次性` : ''}，{minutes}{' '}
-              分钟内
-            </span>
+            {isError && !data ? (
+              <span className='text-xs text-destructive'>
+                活跃 Session 加载失败
+              </span>
+            ) : (
+              <span className='text-xs text-muted-foreground tabular-nums'>
+                {sessionCount} 个 Session
+                {oneOffCount ? ` + ${oneOffCount} 个一次性` : ''}，{minutes}{' '}
+                分钟内
+              </span>
+            )}
             {inProgressCount > 0 ? (
               <span className='inline-flex items-center gap-1 rounded-full border border-sky-300 bg-sky-100 px-1.5 py-0.5 text-[10px] leading-none font-medium text-sky-700 dark:border-sky-700 dark:bg-sky-900/30 dark:text-sky-300'>
                 <span className='h-1.5 w-1.5 rounded-full bg-sky-500' />
@@ -288,6 +294,15 @@ export function ActiveSessionsList({
             >
               <Loader2 className='mr-2 h-4 w-4 animate-spin' />
               加载中...
+            </div>
+          ) : isError && !sessions.length ? (
+            <div
+              className='flex min-h-[88px] items-center justify-center px-3 text-sm text-destructive sm:h-[var(--sessions-max-h)]'
+              style={{ '--sessions-max-h': maxHeight } as CSSProperties}
+            >
+              {error instanceof Error && error.message
+                ? `活跃 Session 加载失败：${error.message}`
+                : '活跃 Session 加载失败'}
             </div>
           ) : !sessions.length ? (
             <div
