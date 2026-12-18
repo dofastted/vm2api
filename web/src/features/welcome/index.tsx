@@ -51,7 +51,7 @@ export function WelcomePage() {
   return (
     <div className='welcome-theme min-h-svh overflow-x-hidden bg-background text-foreground'>
       <WelcomeTopBar signedIn={signedIn} username={username} />
-      <main>
+      <main id='main-content' tabIndex={-1} className='outline-none'>
         <WelcomeHero signedIn={signedIn} baseUrl={base} />
         {signedIn && onboarding.data ? (
           <>

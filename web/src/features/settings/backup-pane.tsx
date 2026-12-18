@@ -53,6 +53,7 @@ function backupKindLabel(kind?: string): string {
 }
 
 function ScheduleIntField({
+  id,
   ariaLabel,
   value,
   min,
@@ -61,6 +62,7 @@ function ScheduleIntField({
   disabled,
   onChange,
 }: {
+  id?: string
   ariaLabel: string
   value: number
   min: number
@@ -72,6 +74,7 @@ function ScheduleIntField({
   const [text, setText] = useState<string | null>(null)
   return (
     <Input
+      id={id}
       className='w-28 tabular-nums'
       type='number'
       aria-label={ariaLabel}
@@ -94,6 +97,7 @@ function ScheduleIntField({
     />
   )
 }
+ScheduleIntField.settingRowControl = true
 
 export function BackupPane() {
   const qc = useQueryClient()

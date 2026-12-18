@@ -69,14 +69,20 @@ function Button({
       ) : (
         <>
           {loading ? (
-            <span className='absolute inset-0 flex items-center justify-center'>
+            <span className='pointer-events-none absolute inset-0 flex items-center justify-center'>
               <Loader2
                 className='size-4 animate-spin motion-reduce:animate-none'
                 aria-hidden='true'
               />
             </span>
           ) : null}
-          <span className={cn('contents', loading && 'invisible')}>
+          <span
+            className={
+              loading
+                ? 'inline-flex items-center justify-center gap-2 opacity-0'
+                : 'contents'
+            }
+          >
             {children}
           </span>
         </>

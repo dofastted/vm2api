@@ -169,7 +169,11 @@ export function LoginPage() {
         <ThemeSwitch />
       </header>
 
-      <main className='relative flex flex-1 items-center justify-center px-6 pb-20'>
+      <main
+        id='main-content'
+        tabIndex={-1}
+        className='relative flex flex-1 items-center justify-center px-6 pb-20 outline-none'
+      >
         <div className='welcome-fade-up w-full max-w-[22rem]'>
           <h1 className='text-xl font-semibold tracking-tight'>
             {needsCode ? '两步验证' : '登录控制台'}

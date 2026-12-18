@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react'
 import { cn } from '@/lib/utils'
 import {
   AlertDialog,
@@ -44,6 +45,21 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
     handleConfirm,
   } = props
 
+  const contentRef = useRef<HTMLDivElement>(null)
+  const restoreFocusRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    if (!open || !isLoading) return
+    const content = contentRef.current
+    if (
+      content &&
+      typeof document !== 'undefined' &&
+      !content.contains(document.activeElement)
+    ) {
+      content.focus({ preventScroll: true })
+    }
+  }, [open, isLoading])
+
   const handleOpenChange = (nextOpen: boolean) => {
     if (isLoading && !nextOpen) return
     onOpenChange(nextOpen)
@@ -52,7 +68,32 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
   return (
     <AlertDialog open={open} onOpenChange={handleOpenChange}>
       <AlertDialogContent
-        className={cn(className && className)}
+        ref={contentRef}
+        tabIndex={-1}
+        className={cn('outline-none', className)}
+        onOpenAutoFocus={(event) => {
+          if (typeof document !== 'undefined') {
+            const active = document.activeElement
+            restoreFocusRef.current =
+              active instanceof HTMLElement &&
+              active !== document.body &&
+              !contentRef.current?.contains(active)
+                ? active
+                : null
+          }
+          if (isLoading) {
+            event.preventDefault()
+            contentRef.current?.focus({ preventScroll: true })
+          }
+        }}
+        onCloseAutoFocus={(event) => {
+          event.preventDefault()
+          const target = restoreFocusRef.current
+          restoreFocusRef.current = null
+          if (target && target !== document.body && target.isConnected) {
+            target.focus({ preventScroll: true })
+          }
+        }}
         onEscapeKeyDown={(event) => {
           if (isLoading) event.preventDefault()
         }}

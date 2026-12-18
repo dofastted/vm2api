@@ -60,6 +60,7 @@ export function CragPreviewPage() {
   const latestSeq = useRef<number | undefined>(undefined)
 
   useEffect(() => {
+    document.title = 'CRAG 订阅预览 · vm2api'
     const root = document.documentElement
     const originalThemes = ['light', 'dark'].filter((theme) =>
       root.classList.contains(theme)
@@ -121,7 +122,12 @@ export function CragPreviewPage() {
 
   if (!message)
     return (
-      <main className='grid min-h-svh place-items-center p-6 text-sm text-muted-foreground'>
+      <main
+        id='main-content'
+        tabIndex={-1}
+        className='grid min-h-svh place-items-center p-6 text-sm text-muted-foreground outline-none'
+      >
+        <h1 className='sr-only'>CRAG 订阅预览</h1>
         等待后台推送草稿…
       </main>
     )
@@ -499,8 +505,10 @@ export function PreviewCanvas({
 
   return (
     <main
+      id='main-content'
+      tabIndex={-1}
       data-product={activeProduct}
-      className='min-h-svh bg-muted/40 text-foreground'
+      className='min-h-svh bg-muted/40 text-foreground outline-none'
     >
       <div className='mx-auto max-w-6xl space-y-5 px-4 py-5 sm:px-6 sm:py-7'>
         <div
@@ -515,9 +523,9 @@ export function PreviewCanvas({
 
         <header className='flex flex-wrap items-start justify-between gap-3'>
           <div className='min-w-0'>
-            <h2 className='text-2xl font-bold tracking-tight sm:text-3xl'>
+            <h1 className='text-2xl font-bold tracking-tight sm:text-3xl'>
               {copy('title')}
-            </h2>
+            </h1>
             <p className='mt-1.5 max-w-prose text-sm leading-6 text-muted-foreground'>
               {copy('description')}
             </p>

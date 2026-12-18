@@ -1,13 +1,19 @@
-import type { ReactNode } from 'react'
+import {
+  Children,
+  isValidElement,
+  type ReactElement,
+  type ReactNode,
+} from 'react'
 import type { MeResponse } from '@/types/panel-auth'
 import { readdirSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { NO_AUTOFILL_TOKEN } from '@/lib/autofill'
-import { copyText } from '@/lib/clipboard'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Select, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { CopyButton, CopyChip } from '@/components/copy-chip'
@@ -22,6 +28,55 @@ import { CommandMenu } from './command-menu'
 import { ConfigDrawer } from './config-drawer'
 import { ProfileDropdown } from './profile-dropdown'
 
+const hookState = vi.hoisted(() => ({
+  enabled: false,
+  values: [] as unknown[],
+  refs: [] as Array<{ current: unknown }>,
+  effects: [] as Array<() => void | (() => void)>,
+  cursor: 0,
+  refCursor: 0,
+}))
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: ((initial: unknown) => {
+      if (!hookState.enabled) {
+        return actual.useState(initial)
+      }
+      const index = hookState.cursor++
+      if (index >= hookState.values.length) {
+        hookState.values[index] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        hookState.values[index],
+        (next: unknown) => {
+          hookState.values[index] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(hookState.values[index])
+              : next
+        },
+      ]
+    }) as typeof actual.useState,
+    useRef: ((initial: unknown) => {
+      if (!hookState.enabled) {
+        return actual.useRef(initial)
+      }
+      const index = hookState.refCursor++
+      hookState.refs[index] ??= { current: initial }
+      return hookState.refs[index]
+    }) as typeof actual.useRef,
+    useEffect: ((effect: () => void | (() => void), deps?: unknown[]) => {
+      if (!hookState.enabled) {
+        return actual.useEffect(effect, deps)
+      }
+      hookState.effects.push(effect)
+    }) as typeof actual.useEffect,
+  }
+})
+
 const mockAuthState: { user: string; me: MeResponse | null } = {
   user: 'admin',
   me: null,
@@ -35,6 +90,12 @@ const mockAlertDialogState = vi.hoisted(() => ({
   onOpenChange: undefined as ((open: boolean) => void) | undefined,
   onEscapeKeyDown: undefined as
     ((event: { preventDefault: () => void }) => void) | undefined,
+  onOpenAutoFocus: undefined as
+    ((event: { preventDefault: () => void }) => void) | undefined,
+  onCloseAutoFocus: undefined as
+    ((event: { preventDefault: () => void }) => void) | undefined,
+  contentRef: undefined as unknown,
+  tabIndex: undefined as number | undefined,
 }))
 
 vi.mock('@/stores/auth-store', () => ({
@@ -80,11 +141,23 @@ vi.mock('@radix-ui/react-alert-dialog', () => ({
   Content: ({
     children,
     onEscapeKeyDown,
+    onOpenAutoFocus,
+    onCloseAutoFocus,
+    tabIndex,
+    ref,
   }: {
     children: ReactNode
     onEscapeKeyDown?: (event: { preventDefault: () => void }) => void
+    onOpenAutoFocus?: (event: { preventDefault: () => void }) => void
+    onCloseAutoFocus?: (event: { preventDefault: () => void }) => void
+    tabIndex?: number
+    ref?: unknown
   }) => {
     mockAlertDialogState.onEscapeKeyDown = onEscapeKeyDown
+    mockAlertDialogState.onOpenAutoFocus = onOpenAutoFocus
+    mockAlertDialogState.onCloseAutoFocus = onCloseAutoFocus
+    mockAlertDialogState.tabIndex = tabIndex
+    mockAlertDialogState.contentRef = ref
     return <div data-slot='alert-dialog-content'>{children}</div>
   },
   Title: ({ children }: { children: ReactNode }) => <h2>{children}</h2>,
@@ -250,13 +323,47 @@ vi.mock('@/context/direction-provider', () => ({
 }))
 
 afterEach(() => {
+  hookState.enabled = false
+  hookState.values.length = 0
+  hookState.refs.length = 0
+  hookState.effects.length = 0
+  hookState.cursor = 0
+  hookState.refCursor = 0
   mockAuthState.user = 'admin'
   mockAuthState.me = null
   mockRouterState.href = '/overview'
   mockAlertDialogState.onOpenChange = undefined
   mockAlertDialogState.onEscapeKeyDown = undefined
+  mockAlertDialogState.onOpenAutoFocus = undefined
+  mockAlertDialogState.onCloseAutoFocus = undefined
+  mockAlertDialogState.contentRef = undefined
+  mockAlertDialogState.tabIndex = undefined
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
+
+function findElement(
+  node: ReactNode,
+  predicate: (el: ReactElement<Record<string, unknown>>) => boolean
+): ReactElement<Record<string, unknown>> | null {
+  if (!isValidElement(node)) {
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const match = findElement(item, predicate)
+        if (match) return match
+      }
+    }
+    return null
+  }
+  const el = node as ReactElement<Record<string, unknown>>
+  if (predicate(el)) return el
+  const children = el.props.children as ReactNode
+  for (const child of Children.toArray(children)) {
+    const match = findElement(child, predicate)
+    if (match) return match
+  }
+  return null
+}
 
 describe('P2-02: ProfileDropdown and CommandMenu RBAC filtering', () => {
   it('hides settings, about/update, and users entries in ProfileDropdown for non-admin roles', () => {
@@ -268,6 +375,8 @@ describe('P2-02: ProfileDropdown and CommandMenu RBAC filtering', () => {
     }
     const html = renderToStaticMarkup(<ProfileDropdown />)
     expect(html).toContain('aria-label="账号菜单"')
+    expect(html).toContain('pointer-coarse:after:min-h-11')
+    expect(html).toContain('pointer-coarse:after:min-w-11')
     expect(html).toContain('alice')
     expect(html).toContain('账号安全')
     expect(html).not.toContain('>设置<')
@@ -433,8 +542,19 @@ describe('web-ux foundation primitives', () => {
     expect(html).toContain('删除密钥')
   })
 
-  it('localizes ConfirmDialog defaults to Chinese and locks dismissal while isLoading', () => {
+  it('localizes ConfirmDialog defaults to Chinese, keeps accessible name while loading, and manages focus', () => {
     const onOpenChange = vi.fn()
+    const triggerFocus = vi.fn()
+    const fakeTrigger = {
+      isConnected: true,
+      focus: triggerFocus,
+    } as unknown as HTMLElement
+    vi.stubGlobal('HTMLElement', Object)
+    vi.stubGlobal('document', {
+      body: {},
+      activeElement: fakeTrigger,
+    })
+
     const idleHtml = renderToStaticMarkup(
       <ConfirmDialog
         open
@@ -448,6 +568,11 @@ describe('web-ux foundation primitives', () => {
     expect(idleHtml).toContain('<span class="contents">确认</span></button>')
     expect(idleHtml).not.toContain('Cancel')
     expect(idleHtml).not.toContain('Continue')
+    expect(mockAlertDialogState.tabIndex).toBe(-1)
+
+    const openEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onOpenAutoFocus?.(openEvent)
+    expect(openEvent.preventDefault).not.toHaveBeenCalled()
 
     const idleEsc = { preventDefault: vi.fn() }
     mockAlertDialogState.onEscapeKeyDown?.(idleEsc)
@@ -455,21 +580,44 @@ describe('web-ux foundation primitives', () => {
     mockAlertDialogState.onOpenChange?.(false)
     expect(onOpenChange).toHaveBeenCalledWith(false)
 
+    const closeEvent = { preventDefault: vi.fn() }
+    mockAlertDialogState.onCloseAutoFocus?.(closeEvent)
+    expect(closeEvent.preventDefault).toHaveBeenCalledTimes(1)
+    expect(triggerFocus).toHaveBeenCalledWith({ preventScroll: true })
+
     onOpenChange.mockClear()
-    const loadingHtml = renderToStaticMarkup(
-      <ConfirmDialog
-        open
-        isLoading
-        destructive
-        onOpenChange={onOpenChange}
-        title='删除密钥'
-        desc='删除后立即失效。'
-        handleConfirm={() => undefined}
-      />
-    )
+    hookState.enabled = true
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    hookState.effects.length = 0
+    const loadingEl = ConfirmDialog({
+      open: true,
+      isLoading: true,
+      destructive: true,
+      confirmText: '删除当前密钥',
+      onOpenChange,
+      title: '删除密钥',
+      desc: '删除后立即失效。',
+      handleConfirm: () => undefined,
+    })
+    const loadingHtml = renderToStaticMarkup(loadingEl)
     expect(loadingHtml).toContain('aria-busy="true"')
     expect(loadingHtml).toContain('disabled="">取消</button>')
     expect(loadingHtml).toContain('animate-spin')
+    expect(loadingHtml).toContain('opacity-0">删除当前密钥</span>')
+    expect(loadingHtml).not.toContain('invisible')
+
+    const contentFocus = vi.fn()
+    const contentRefObj = mockAlertDialogState.contentRef as {
+      current: unknown
+    }
+    contentRefObj.current = {
+      contains: () => false,
+      focus: contentFocus,
+    }
+    for (const effect of hookState.effects) effect()
+    expect(contentFocus).toHaveBeenCalledWith({ preventScroll: true })
+
     const loadingEsc = { preventDefault: vi.fn() }
     mockAlertDialogState.onEscapeKeyDown?.(loadingEsc)
     expect(loadingEsc.preventDefault).toHaveBeenCalledTimes(1)
@@ -522,7 +670,7 @@ describe('web-ux foundation primitives', () => {
     expect(navHtml).toContain('<a href="/overview">')
   })
 
-  it('links SettingRow Label htmlFor to control id automatically and preserves explicit ids', () => {
+  it('links SettingRow Label htmlFor to direct controls, SelectTrigger, and explicit id while avoiding dangling for', () => {
     const autoHtml = renderToStaticMarkup(
       <SettingRow label='自动关联'>
         <Input />
@@ -533,8 +681,32 @@ describe('web-ux foundation primitives', () => {
     expect(labelFor).toBeTruthy()
     expect(inputId).toBe(labelFor)
 
+    const customIdHtml = renderToStaticMarkup(
+      <SettingRow label='自定义 ID' id='custom'>
+        <Input />
+      </SettingRow>
+    )
+    expect(customIdHtml).toContain('for="custom"')
+    expect(customIdHtml).toContain('id="custom"')
+
+    const selectHtml = renderToStaticMarkup(
+      <SettingRow label='记录模式'>
+        <Select value='normal' onValueChange={() => undefined}>
+          <SelectTrigger>
+            <SelectValue />
+          </SelectTrigger>
+        </Select>
+      </SettingRow>
+    )
+    const selectFor = selectHtml.match(/<label[^>]*for="([^"]+)"/)?.[1]
+    const triggerId = selectHtml.match(
+      /<button[^>]*role="combobox"[^>]*id="([^"]+)"|<button[^>]*id="([^"]+)"[^>]*role="combobox"/
+    )
+    expect(selectFor).toBeTruthy()
+    expect(triggerId?.[1] ?? triggerId?.[2]).toBe(selectFor)
+
     const existingHtml = renderToStaticMarkup(
-      <SettingRow label='保留已有 ID'>
+      <SettingRow label='保留已有 ID' id='ignored'>
         <Input id='keep-me' />
       </SettingRow>
     )
@@ -550,11 +722,29 @@ describe('web-ux foundation primitives', () => {
     )
     expect(explicitHtml).toContain('for="wrapped-input"')
     expect(explicitHtml).not.toMatch(/<div[^>]*id="/)
+
+    const nonControlHtml = renderToStaticMarkup(
+      <div>
+        <SettingRow label='只读展示'>
+          <span>未启用</span>
+        </SettingRow>
+        <SettingRow label='多控件组'>
+          <div>
+            <Input aria-label='一' />
+            <Input aria-label='二' />
+          </div>
+        </SettingRow>
+      </div>
+    )
+    expect(nonControlHtml).not.toMatch(/<label[^>]*for="/)
   })
 
-  it('localizes ThemeSwitch sr-only label and menu options to Chinese', () => {
+  it('localizes ThemeSwitch aria-label, keyboard tooltip, coarse hit area, and menu options to Chinese', () => {
     const html = renderToStaticMarkup(<ThemeSwitch />)
-    expect(html).toContain('切换主题')
+    expect(html).toContain('aria-label="切换主题"')
+    expect(html).toContain('pointer-coarse:after:min-h-11')
+    expect(html).toContain('pointer-coarse:after:min-w-11')
+    expect(html).not.toContain('scale-95')
     expect(html).toContain('浅色')
     expect(html).toContain('深色')
     expect(html).toContain('跟随系统')
@@ -562,17 +752,56 @@ describe('web-ux foundation primitives', () => {
     expect(html).not.toContain('Light')
     expect(html).not.toContain('Dark')
     expect(html).not.toContain('System')
+
+    hookState.enabled = true
+    const renderSwitch = () => {
+      hookState.cursor = 0
+      hookState.refCursor = 0
+      return ThemeSwitch()
+    }
+    const initialTree = renderSwitch()
+    expect(
+      findElement(initialTree, (el) => el.props.role === 'tooltip')
+    ).toBeNull()
+    const triggerBtn = findElement(
+      initialTree,
+      (el) => el.props['aria-label'] === '切换主题'
+    )
+    expect(triggerBtn).not.toBeNull()
+    ;(triggerBtn!.props.onFocus as () => void)()
+    const focusedTree = renderSwitch()
+    const tooltip = findElement(
+      focusedTree,
+      (el) => el.props.role === 'tooltip'
+    )
+    expect(tooltip).not.toBeNull()
+    expect(tooltip!.props.children).toBe('切换主题')
+    ;(
+      findElement(focusedTree, (el) => el.props['aria-label'] === '切换主题')!
+        .props.onKeyDown as (e: { key: string }) => void
+    )({ key: 'Escape' })
+    expect(
+      findElement(renderSwitch(), (el) => el.props.role === 'tooltip')
+    ).toBeNull()
   })
 
-  it('renders CopyChip/CopyButton and returns false from copyText when clipboard fails', async () => {
+  it('expands CopyChip/CopyButton hit area, shows keyboard tooltip, and toasts error on click failure', async () => {
     const chipHtml = renderToStaticMarkup(<CopyChip text='sk-test' />)
     const btnHtml = renderToStaticMarkup(
       <CopyButton text='echo hi' label='复制命令' />
     )
     expect(chipHtml).toContain('sk-test')
+    expect(chipHtml).toContain('pointer-coarse:after:min-h-11')
     expect(btnHtml).toContain('aria-label="复制命令"')
+    expect(btnHtml).toContain('pointer-coarse:after:min-h-11')
 
-    vi.stubGlobal('window', { isSecureContext: true })
+    const errorSpy = vi.spyOn(toast, 'error').mockImplementation(() => '')
+    const successSpy = vi.spyOn(toast, 'success').mockImplementation(() => '')
+    vi.stubGlobal('window', {
+      isSecureContext: true,
+      setTimeout: vi.fn(),
+      clearTimeout: vi.fn(),
+    })
     vi.stubGlobal('navigator', {
       clipboard: {
         writeText: vi.fn().mockRejectedValue(new Error('denied')),
@@ -592,6 +821,41 @@ describe('web-ux foundation primitives', () => {
       }),
       execCommand: () => false,
     })
-    await expect(copyText('secret')).resolves.toBe(false)
+
+    hookState.enabled = true
+    hookState.values.length = 0
+    hookState.refs.length = 0
+    hookState.cursor = 0
+    hookState.refCursor = 0
+    const chipEl = CopyChip({ text: 'sk-test' })
+    const chipBtn = findElement(chipEl, (el) => el.type === 'button')
+    ;(chipBtn!.props.onClick as () => void)()
+    await vi.waitFor(() => {
+      expect(errorSpy).toHaveBeenCalledWith('复制失败，请手动复制')
+    })
+    expect(successSpy).not.toHaveBeenCalled()
+
+    errorSpy.mockClear()
+    hookState.values.length = 0
+    hookState.refs.length = 0
+    const renderCopyBtn = () => {
+      hookState.cursor = 0
+      hookState.refCursor = 0
+      return CopyButton({ text: 'echo hi', label: '复制命令' })
+    }
+    const copyTree = renderCopyBtn()
+    const copyBtn = findElement(copyTree, (el) => el.type === 'button')
+    ;(copyBtn!.props.onFocus as () => void)()
+    const tipTree = renderCopyBtn()
+    const tip = findElement(tipTree, (el) => el.props.role === 'tooltip')
+    expect(tip?.props.children).toBe('复制命令')
+    ;(
+      findElement(tipTree, (el) => el.type === 'button')!.props
+        .onClick as () => void
+    )()
+    await vi.waitFor(() => {
+      expect(errorSpy).toHaveBeenCalledWith('复制失败，请手动复制')
+    })
+    expect(successSpy).not.toHaveBeenCalled()
   })
 })
