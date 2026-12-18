@@ -1,4 +1,5 @@
 import {
+  QueryCache,
   QueryClient,
   QueryClientProvider,
   QueryObserver,
@@ -568,6 +569,105 @@ describe('Overview manual refresh with FleetActions', () => {
       expect(mockQueryState.toastSuccess).toHaveBeenCalledWith('探测完成 1/1')
     })
     expect(geminiCount).toBe(1)
+
+    dashSub()
+    geminiSub()
+  })
+
+  it('does not show refresh success toast when Gemini inventory refetch fails on admin refresh', async () => {
+    stubSession()
+    mockQueryState.useRealQuery = true
+
+    let dashCount = 0
+    let geminiCount = 0
+    const cacheErrors: unknown[] = []
+    const fetchMock = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('/api/panel/dashboard')) {
+        dashCount += 1
+        return Promise.resolve(
+          jsonResponse({
+            vms: [],
+            summary: { active_vm: `dash-${dashCount}` },
+            ops: {},
+          })
+        )
+      }
+      if (url.includes('/api/panel/gemini')) {
+        geminiCount += 1
+        if (geminiCount === 1) {
+          return Promise.resolve(
+            jsonResponse({ available: true, environments: [sampleGeminiEnv] })
+          )
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ message: 'gemini down' }), {
+            status: 500,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        )
+      }
+      return Promise.resolve(jsonResponse({}))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { staleTime: 30_000 } },
+      queryCache: new QueryCache({
+        onError: (error) => {
+          cacheErrors.push(error)
+        },
+      }),
+    })
+    client.setQueryData(['panel', 'me'], {
+      user: 'root',
+      role: 'admin',
+      views: ['overview', 'vm'],
+    })
+
+    renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <FleetActions onRefresh={(qc) => refreshOverviewGemini(qc, true)} />
+        <OverviewPage />
+      </QueryClientProvider>
+    )
+
+    const dashSub = new QueryObserver(
+      client,
+      mockQueryState.dashOptions!
+    ).subscribe(() => {})
+    const geminiSub = new QueryObserver(
+      client,
+      mockQueryState.geminiOptions!
+    ).subscribe(() => {})
+
+    await vi.waitFor(() => {
+      expect(dashCount).toBe(1)
+      expect(geminiCount).toBe(1)
+      expect(client.getQueryState(GEMINI_INVENTORY_KEY)?.status).toBe('success')
+    })
+
+    expect(mockQueryState.refreshClick).toBeTypeOf('function')
+    mockQueryState.refreshClick!()
+
+    await vi.waitFor(() => {
+      expect(dashCount).toBe(2)
+      expect(geminiCount).toBe(2)
+      expect(cacheErrors).toHaveLength(1)
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+
+    expect(mockQueryState.toastSuccess).not.toHaveBeenCalled()
+    const retainedHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <OverviewPage />
+      </QueryClientProvider>
+    )
+    const retainedGoogleIdx = retainedHtml.indexOf('Google')
+    expect(retainedGoogleIdx).toBeGreaterThan(-1)
+    expect(
+      retainedHtml.slice(retainedGoogleIdx, retainedGoogleIdx + 240)
+    ).toContain('可用 1')
 
     dashSub()
     geminiSub()
