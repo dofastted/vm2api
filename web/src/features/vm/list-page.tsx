@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react'
+import { Suspense, lazy, useCallback, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -51,7 +51,6 @@ import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { GeminiMaintenanceLink } from '@/features/settings/gemini-maintenance-link'
 import { planDeleteActiveVm } from '@/features/vm/active-vm'
-import { CreateVmDialog } from '@/features/vm/create-vm-dialog'
 import {
   DeleteActiveVmHint,
   NodeGoneDeleteOption,
@@ -104,6 +103,12 @@ import {
   type VmSortKey,
 } from '@/features/vm/vm-table'
 import { resetNotice } from './reset-start-copy'
+
+const CreateVmDialog = lazy(() =>
+  import('@/features/vm/create-vm-dialog').then((m) => ({
+    default: m.CreateVmDialog,
+  }))
+)
 
 const SORT_CHIPS = [
   ['slot', '编号顺序'],
@@ -365,6 +370,8 @@ export function VmListPage() {
   const [forceDelete, setForceDelete] = useState(false)
   const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
+  const [createOpened, setCreateOpened] = useState(false)
+  if (createOpen && !createOpened) setCreateOpened(true)
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
@@ -1128,7 +1135,11 @@ export function VmListPage() {
           })
         }}
       />
-      <CreateVmDialog open={createOpen} onOpenChange={setCreateOpen} />
+      {createOpened ? (
+        <Suspense fallback={null}>
+          <CreateVmDialog open={createOpen} onOpenChange={setCreateOpen} />
+        </Suspense>
+      ) : null}
     </>
   )
 
