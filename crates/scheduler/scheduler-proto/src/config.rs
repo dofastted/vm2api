@@ -105,7 +105,7 @@ fn default_session_ttl_seconds() -> u64 {
 }
 
 fn default_unbound_idle_first_window_seconds() -> u64 {
-    3_600 // 1 hour
+    300 // 5 minutes
 }
 fn default_prompt_preset() -> CompactString {
     CompactString::const_new("official_full")

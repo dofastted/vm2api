@@ -6,6 +6,11 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
+import {
   type ProxyRegionFilter,
   REGION_ANY,
   type RegionGroup,
@@ -58,20 +63,24 @@ export function ProxyRegionRail({
         {collapsed ? null : (
           <h3 className='text-xs font-medium text-muted-foreground'>地区</h3>
         )}
-        <button
-          type='button'
-          onClick={toggle}
-          aria-expanded={!collapsed}
-          aria-label={toggleLabel}
-          title={toggleLabel}
-          className='grid size-7 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground'
-        >
-          {collapsed ? (
-            <PanelLeftOpen className='size-4' aria-hidden='true' />
-          ) : (
-            <PanelLeftClose className='size-4' aria-hidden='true' />
-          )}
-        </button>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type='button'
+              onClick={toggle}
+              aria-expanded={!collapsed}
+              aria-label={toggleLabel}
+              className='relative grid size-7 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+            >
+              {collapsed ? (
+                <PanelLeftOpen className='size-4' aria-hidden='true' />
+              ) : (
+                <PanelLeftClose className='size-4' aria-hidden='true' />
+              )}
+            </button>
+          </TooltipTrigger>
+          <TooltipContent>{toggleLabel}</TooltipContent>
+        </Tooltip>
       </div>
       <ul className='-mx-1 flex gap-1 overflow-x-auto px-1 pb-1 sm:flex-wrap sm:overflow-visible 2xl:mx-0 2xl:flex-col 2xl:flex-nowrap 2xl:gap-px 2xl:px-0 2xl:pb-0'>
         <li className='shrink-0 2xl:hidden'>

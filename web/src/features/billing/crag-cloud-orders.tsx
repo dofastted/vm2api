@@ -1,11 +1,23 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Check, Copy, RefreshCw } from 'lucide-react'
 import { api, isApiError } from '@/lib/api'
+import { copyText as copyToClipboard } from '@/lib/clipboard'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { geminiInventoryOptions } from '@/features/import/gemini-environments'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import { dateTime } from '@/features/vm/crag-runtime-counts'
 import {
   cragHostMigrateErrors,
   cragSubscriptionErrors,
@@ -20,13 +32,7 @@ import {
   type CragHostStatus,
   type GeminiHostStatus,
 } from '@/features/vm/queries'
-import { yuan } from './crag-catalog'
-import { paymentLabels, type PaymentMethod } from './crag-commerce'
-
-const dateTime = new Intl.DateTimeFormat('zh-CN', {
-  dateStyle: 'medium',
-  timeStyle: 'short',
-})
+import { paymentLabels, yuan, type PaymentMethod } from './crag-plan-content'
 
 function formatSeconds(seconds?: number | null) {
   if (!seconds) return '—'
@@ -128,11 +134,16 @@ export function CragCloudOrdersPanel({
       ),
     retry: false,
   })
+  const migrateFormId = useId()
+  const fromHostInputId = useId()
+  const migrateProofInputId = useId()
   const [copiedId, setCopiedId] = useState<string>()
+  const [copyFailedId, setCopyFailedId] = useState<string>()
   const [migrateOpen, setMigrateOpen] = useState(false)
   const [fromHostId, setFromHostId] = useState('')
   const [migrateProof, setMigrateProof] = useState('')
   const [migrating, setMigrating] = useState(false)
+  const [migrateError, setMigrateError] = useState('')
   const [notice, setNotice] = useState<{ text: string; error?: boolean }>()
   const [renewTarget, setRenewTarget] = useState<CragCloudOrder>()
   const [renewQuote, setRenewQuote] = useState<LockedRenewalQuote>()
@@ -161,18 +172,21 @@ export function CragCloudOrdersPanel({
     trimmedFrom.toLowerCase() !== hostId &&
     validMigrationProof(trimmedProof)
 
-  async function copyText(id: string, value: string) {
-    try {
-      await navigator.clipboard?.writeText(value)
+  async function handleCopyText(id: string, value: string) {
+    const ok = await copyToClipboard(value)
+    if (ok) {
+      setCopyFailedId(undefined)
       setCopiedId(id)
-    } catch {
-      // Fallback: values remain select-all.
+    } else {
+      setCopiedId(undefined)
+      setCopyFailedId(id)
     }
   }
 
   async function submitMigration() {
     if (!canMigrate || migrating) return
     setMigrating(true)
+    setMigrateError('')
     setNotice(undefined)
     try {
       const result = await api<{
@@ -196,6 +210,7 @@ export function CragCloudOrdersPanel({
       setMigrateOpen(false)
       setFromHostId('')
       setMigrateProof('')
+      setMigrateError('')
       if (isGemini) {
         if (result.status) {
           qc.setQueryData(
@@ -204,7 +219,7 @@ export function CragCloudOrdersPanel({
           )
         }
         await qc.invalidateQueries({
-          queryKey: geminiInventoryOptions().queryKey,
+          queryKey: GEMINI_INVENTORY_KEY,
         })
       } else {
         if (result.status) {
@@ -227,15 +242,13 @@ export function CragCloudOrdersPanel({
         text: `已迁移 ${result.migrated_vouchers} 张兑换券与 ${result.migrated_orders} 笔历史订单到当前宿主机，原宿主机已自动解绑。`,
       })
     } catch (error) {
-      setNotice({
-        text:
-          (isApiError(error) &&
-            (cragHostMigrateErrors[error.code] ||
-              cragSubscriptionErrors[error.code] ||
-              error.message)) ||
-          '迁移失败，请核对原宿主机 ID 后重试。',
-        error: true,
-      })
+      setMigrateError(
+        (isApiError(error) &&
+          (cragHostMigrateErrors[error.code] ||
+            cragSubscriptionErrors[error.code] ||
+            error.message)) ||
+          '迁移失败，请核对原宿主机 ID 后重试。'
+      )
     } finally {
       setMigrating(false)
     }
@@ -296,12 +309,13 @@ export function CragCloudOrdersPanel({
           <Button
             type='button'
             size='sm'
-            variant='outline'
+            variant='destructive-outline'
             className='h-8 text-xs'
             disabled={busy || migrating}
             onClick={() => {
               setFromHostId('')
               setMigrateProof('')
+              setMigrateError('')
               setMigrateOpen(true)
             }}
           >
@@ -312,9 +326,11 @@ export function CragCloudOrdersPanel({
             size='sm'
             variant='ghost'
             className='h-8 text-xs'
+            loading={ordersQuery.isFetching}
             disabled={ordersQuery.isFetching || migrating}
             onClick={() => void ordersQuery.refetch()}
           >
+            <RefreshCw className='size-3.5' aria-hidden='true' />
             刷新云端记录
           </Button>
         </div>
@@ -333,10 +349,20 @@ export function CragCloudOrdersPanel({
               type='button'
               size='sm'
               variant='ghost'
+              aria-label={`复制宿主机 ID ${hostId}`}
               className='h-6 px-1.5 text-[11px]'
-              onClick={() => void copyText('host_id', hostId)}
+              onClick={() => void handleCopyText('host_id', hostId)}
             >
-              {copiedId === 'host_id' ? '已复制' : '复制'}
+              {copiedId === 'host_id' ? (
+                <Check className='size-3' aria-hidden='true' />
+              ) : (
+                <Copy className='size-3' aria-hidden='true' />
+              )}
+              {copyFailedId === 'host_id'
+                ? '复制失败'
+                : copiedId === 'host_id'
+                  ? '已复制'
+                  : '复制'}
             </Button>
           </div>
           {vouchers.length > 0 ? (
@@ -454,12 +480,22 @@ export function CragCloudOrdersPanel({
                           type='button'
                           size='sm'
                           variant='ghost'
-                          className='h-5 px-1.5 text-[11px]'
+                          aria-label={`复制订单号 ${order.order_id}`}
+                          className='h-6 px-1.5 text-[11px]'
                           onClick={() =>
-                            void copyText(order.order_id, order.order_id)
+                            void handleCopyText(order.order_id, order.order_id)
                           }
                         >
-                          {copiedId === order.order_id ? '已复制' : '复制'}
+                          {copiedId === order.order_id ? (
+                            <Check className='size-3' aria-hidden='true' />
+                          ) : (
+                            <Copy className='size-3' aria-hidden='true' />
+                          )}
+                          {copyFailedId === order.order_id
+                            ? '复制失败'
+                            : copiedId === order.order_id
+                              ? '已复制'
+                              : '复制'}
                         </Button>
                       </span>
                       {order.renewed_from_order_id ? (
@@ -540,14 +576,18 @@ export function CragCloudOrdersPanel({
       <ConfirmDialog
         open={migrateOpen}
         onOpenChange={(open) => {
-          if (!open && !migrating) setMigrateOpen(false)
+          if (!open && !migrating) {
+            setMigrateOpen(false)
+            setMigrateError('')
+          }
         }}
+        destructive
         isLoading={migrating}
         disabled={!canMigrate}
         title='迁移宿主机 ID'
         confirmText='一键迁移到本机'
         cancelBtnText='取消'
-        handleConfirm={() => void submitMigration()}
+        form={migrateFormId}
         desc={
           <div className='space-y-2 text-sm'>
             <p>
@@ -561,47 +601,90 @@ export function CragCloudOrdersPanel({
           </div>
         }
       >
-        <div className='space-y-2'>
-          <Input
-            value={fromHostId}
-            onChange={(event) => setFromHostId(event.target.value)}
-            placeholder='原宿主机 ID（64 位十六进制）或设备 UUID'
-            autoComplete='off'
-            spellCheck={false}
-            aria-label='原宿主机 ID'
-          />
-          <Input
-            value={migrateProof}
-            onChange={(event) => setMigrateProof(event.target.value)}
-            placeholder='归属验证：原宿主机任一订单号或 CRAGR1 兑换码'
-            autoComplete='off'
-            spellCheck={false}
-            aria-label='归属验证凭证'
-          />
-        </div>
+        <form
+          id={migrateFormId}
+          autoComplete='off'
+          className='space-y-3'
+          onSubmit={(event) => {
+            event.preventDefault()
+            void submitMigration()
+          }}
+        >
+          <div className='space-y-1.5'>
+            <Label htmlFor={fromHostInputId}>原宿主机 ID</Label>
+            <Input
+              id={fromHostInputId}
+              value={fromHostId}
+              onChange={(event) => {
+                setFromHostId(event.target.value)
+                if (migrateError) setMigrateError('')
+              }}
+              placeholder='原宿主机 ID（64 位十六进制）或设备 UUID'
+              autoComplete='off'
+              spellCheck={false}
+              aria-invalid={Boolean(migrateError)}
+              aria-describedby={
+                migrateError ? `${migrateFormId}-error` : undefined
+              }
+            />
+          </div>
+          <div className='space-y-1.5'>
+            <Label htmlFor={migrateProofInputId}>归属验证凭证</Label>
+            <Input
+              id={migrateProofInputId}
+              value={migrateProof}
+              onChange={(event) => {
+                setMigrateProof(event.target.value)
+                if (migrateError) setMigrateError('')
+              }}
+              placeholder='归属验证：原宿主机任一订单号或 CRAGR1 兑换码'
+              autoComplete='off'
+              spellCheck={false}
+              aria-invalid={Boolean(migrateError)}
+              aria-describedby={
+                migrateError ? `${migrateFormId}-error` : undefined
+              }
+            />
+          </div>
+          {migrateError ? (
+            <p
+              id={`${migrateFormId}-error`}
+              role='alert'
+              className='text-xs text-destructive'
+            >
+              {migrateError}
+            </p>
+          ) : null}
+        </form>
       </ConfirmDialog>
 
-      <ConfirmDialog
+      <Dialog
         open={!!renewTarget}
         onOpenChange={(open) => {
-          if (!open && !busy) {
+          if (!open && !busy && !renewLoading) {
             setRenewTarget(undefined)
             setRenewQuote(undefined)
             setRenewError('')
           }
         }}
-        isLoading={busy || renewLoading}
-        disabled
-        title='一键原价续费'
-        confirmText='请在下方选择付款方式'
-        cancelBtnText='关闭'
-        handleConfirm={() => {}}
-        desc={
-          renewTarget ? (
+      >
+        <DialogContent
+          showCloseButton={!busy && !renewLoading}
+          onEscapeKeyDown={(event) => {
+            if (busy || renewLoading) event.preventDefault()
+          }}
+          onPointerDownOutside={(event) => {
+            if (busy || renewLoading) event.preventDefault()
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>一键原价续费</DialogTitle>
+            <DialogDescription>
+              按原订单购买时的实付价格锁定续费，不受后续套餐涨价或下架影响；仅顺延该订单有效期，不额外增加槽位。
+            </DialogDescription>
+          </DialogHeader>
+          {renewTarget ? (
             <div className='space-y-2 text-sm'>
-              <p>
-                按原订单购买时的实付价格锁定续费，不受后续套餐涨价或下架影响；仅顺延该订单有效期，不额外增加槽位。
-              </p>
               <dl className='grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-md border bg-muted/30 p-2.5 text-xs tabular-nums'>
                 <dt className='text-muted-foreground'>原订单号</dt>
                 <dd className='font-mono break-all'>{renewTarget.order_id}</dd>
@@ -617,41 +700,53 @@ export function CragCloudOrdersPanel({
                 <dd>{formatSeconds(orderEffectiveExpiry(renewTarget))}</dd>
               </dl>
               {renewLoading ? (
-                <p className='text-xs text-muted-foreground'>
+                <p role='status' className='text-xs text-muted-foreground'>
                   正在向授权服务确认原价锁单…
                 </p>
               ) : renewError ? (
                 <p role='alert' className='text-xs text-destructive'>
                   {renewError}
                 </p>
-              ) : renewQuote ? (
-                <div className='flex flex-wrap gap-2 pt-1'>
-                  {channels.map((channel, index) => (
-                    <Button
-                      key={channel}
-                      type='button'
-                      size='sm'
-                      variant={index === 0 ? 'default' : 'outline'}
-                      disabled={busy}
-                      onClick={() => {
-                        const targetId = renewTarget.order_id
-                        const lockedPrice = renewQuote.amount_minor
-                        setRenewTarget(undefined)
-                        setRenewQuote(undefined)
-                        onRenewOrder(targetId, lockedPrice, channel)
-                      }}
-                    >
-                      {paymentLabels[channel]} · {yuan(renewQuote.amount_minor)}
-                    </Button>
-                  ))}
-                </div>
               ) : null}
             </div>
-          ) : (
-            ''
-          )
-        }
-      />
+          ) : null}
+          <DialogFooter className='flex-wrap gap-2'>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              disabled={busy || renewLoading}
+              onClick={() => {
+                setRenewTarget(undefined)
+                setRenewQuote(undefined)
+                setRenewError('')
+              }}
+            >
+              关闭
+            </Button>
+            {renewTarget && renewQuote
+              ? channels.map((channel, index) => (
+                  <Button
+                    key={channel}
+                    type='button'
+                    size='sm'
+                    variant={index === 0 ? 'default' : 'outline'}
+                    disabled={busy || renewLoading}
+                    onClick={() => {
+                      const targetId = renewTarget.order_id
+                      const lockedPrice = renewQuote.amount_minor
+                      setRenewTarget(undefined)
+                      setRenewQuote(undefined)
+                      onRenewOrder(targetId, lockedPrice, channel)
+                    }}
+                  >
+                    {paymentLabels[channel]} · {yuan(renewQuote.amount_minor)}
+                  </Button>
+                ))
+              : null}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </section>
   )
 }

@@ -152,6 +152,78 @@ fn record_message_signature_owners(msg: &Value, origin_account_id: Option<&str>)
     }
 }
 
+fn restore_json_strings_in_place(val: &mut Value, id_map: &gateway_ir::AttemptIdMap) -> bool {
+    match val {
+        Value::String(s) => {
+            let restored = id_map.restore_virtual_paths_in_text(s);
+            let restored = id_map.restore_git_shas_in_text(&restored);
+            if restored != *s {
+                *s = restored;
+                true
+            } else {
+                false
+            }
+        }
+        Value::Array(arr) => {
+            let mut changed = false;
+            for item in arr {
+                changed |= restore_json_strings_in_place(item, id_map);
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            for v in map.values_mut() {
+                changed |= restore_json_strings_in_place(v, id_map);
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+fn restore_text_paths_in_message(msg: &mut Value, id_map: &gateway_ir::AttemptIdMap) -> bool {
+    let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+        return false;
+    };
+    let mut changed = false;
+    for blk in blocks {
+        let Some(obj) = blk.as_object_mut() else {
+            continue;
+        };
+        let btype = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        match btype {
+            "text" => {
+                if let Some(Value::String(s)) = obj.get_mut("text") {
+                    let restored = id_map.restore_virtual_paths_in_text(s);
+                    let restored = id_map.restore_git_shas_in_text(&restored);
+                    if restored != *s {
+                        *s = restored;
+                        changed = true;
+                    }
+                }
+            }
+            "thinking" => {
+                if let Some(Value::String(s)) = obj.get_mut("thinking") {
+                    let restored = id_map.restore_virtual_paths_in_text(s);
+                    let restored = id_map.restore_git_shas_in_text(&restored);
+                    if restored != *s {
+                        *s = restored;
+                        changed = true;
+                    }
+                }
+            }
+            "tool_use" => {
+                if let Some(input) = obj.get_mut("input") {
+                    changed |= restore_json_strings_in_place(input, id_map);
+                }
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
 fn build_native_message_result(
     mut message: Value,
     raw_bytes_if_unchanged: Option<&[u8]>,
@@ -159,6 +231,7 @@ fn build_native_message_result(
     tool_id_seed: Option<&str>,
     tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
     tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
+    text_path_restore: Option<&gateway_ir::AttemptIdMap>,
 ) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
     if message.get("type").and_then(Value::as_str) == Some("error") {
         let err_obj = message
@@ -198,6 +271,9 @@ fn build_native_message_result(
     if tool_id_seed.is_some() || tool_id_restore.is_some_and(|m| !m.is_empty()) {
         modified |=
             crate::tool_id::restore_tool_ids_in_event(&mut message, tool_id_seed, tool_id_restore);
+    }
+    if let Some(id_map) = text_path_restore.filter(|m| m.has_text_path_rewrites()) {
+        modified |= restore_text_paths_in_message(&mut message, id_map);
     }
 
     record_message_signature_owners(&message, origin_account_id);
@@ -278,6 +354,26 @@ pub fn finalize_native_anthropic_json(
     tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
     tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
+    finalize_native_anthropic_json_with_id_map(
+        raw_bytes,
+        origin_account_id,
+        tool_id_seed,
+        tool_id_restore,
+        tool_name_restore,
+        None,
+    )
+}
+
+/// Same as [`finalize_native_anthropic_json`] plus targeted virtual-path / Git-SHA restoration
+/// on `text`, `thinking`, and `tool_use.input` strings without dropping any native Anthropic fields.
+pub fn finalize_native_anthropic_json_with_id_map(
+    raw_bytes: &[u8],
+    origin_account_id: Option<&str>,
+    tool_id_seed: Option<&str>,
+    tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
+    tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
+    text_path_restore: Option<&gateway_ir::AttemptIdMap>,
+) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
     let message: Value = serde_json::from_slice(raw_bytes).map_err(|e| CanonicalStreamError {
         code: CompactString::const_new("upstream_decode_error"),
         message: format!("invalid upstream Anthropic JSON: {e}"),
@@ -301,6 +397,7 @@ pub fn finalize_native_anthropic_json(
         tool_id_seed,
         tool_id_restore,
         tool_name_restore,
+        text_path_restore,
     )
 }
 
@@ -315,6 +412,27 @@ pub fn assemble_native_anthropic_message_from_sse(
     tool_id_seed: Option<&str>,
     tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
     tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
+    assemble_native_anthropic_message_from_sse_with_id_map(
+        frames,
+        origin_account_id,
+        tool_id_seed,
+        tool_id_restore,
+        tool_name_restore,
+        None,
+    )
+}
+
+/// Same as [`assemble_native_anthropic_message_from_sse`] plus targeted virtual-path / Git-SHA
+/// restoration on `text`, `thinking`, and reassembled `tool_use.input` strings without dropping
+/// any native Anthropic fields.
+pub fn assemble_native_anthropic_message_from_sse_with_id_map(
+    frames: &[(Option<String>, String)],
+    origin_account_id: Option<&str>,
+    tool_id_seed: Option<&str>,
+    tool_id_restore: Option<&std::collections::BTreeMap<String, String>>,
+    tool_name_restore: Option<&std::collections::BTreeMap<String, String>>,
+    text_path_restore: Option<&gateway_ir::AttemptIdMap>,
 ) -> Result<NativeAnthropicMessageResult, CanonicalStreamError> {
     let mut message: Option<Map<String, Value>> = None;
     let mut blocks: std::collections::BTreeMap<usize, Value> = std::collections::BTreeMap::new();
@@ -611,5 +729,6 @@ pub fn assemble_native_anthropic_message_from_sse(
         tool_id_seed,
         tool_id_restore,
         tool_name_restore,
+        text_path_restore,
     )
 }

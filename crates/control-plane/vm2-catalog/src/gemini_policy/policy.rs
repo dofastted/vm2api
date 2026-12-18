@@ -59,6 +59,7 @@ static CLAUDE_46_RE: LazyJsRegex = js_re!(r"^claude-(?:sonnet|opus)-(?:4-[6-9]|[
 static OPUS_45_RE: LazyJsRegex = js_re!(r"^claude-opus-4-5", "i");
 static FLASH_RE: LazyJsRegex = js_re!(r"flash", "i");
 static HYDROGEN_NEON_RE: LazyJsRegex = js_re!(r"(?:hydrogen|neon)", "i");
+static HELIUM_RE: LazyJsRegex = js_re!(r"helium", "i");
 static GEMINI3_FLASH_RE: LazyJsRegex = js_re!(r"^gemini-3(?:\.1)?-flash", "i");
 
 /// One policy row, reduced to what the builder reads.
@@ -225,6 +226,7 @@ impl ModelPolicy {
         let lmh: &[&str] = &["low", "medium", "high"];
         let lmhx: &[&str] = &["low", "medium", "high", "xhigh"];
         let mlmh: &[&str] = &["minimal", "low", "medium", "high"];
+        let mlmhx: &[&str] = &["minimal", "low", "medium", "high", "xhigh"];
         let base = |efforts: &'static [&'static str]| Extra {
             enabled: true,
             aliases: &[],
@@ -237,6 +239,18 @@ impl ModelPolicy {
         let mut rows = vec![
             entry("gemini-4-neon", &base(lmhx)),
             entry("gemini-4-argon", &base(lmh)),
+            entry(
+                "gemini-helium",
+                &Extra {
+                    enabled: true,
+                    aliases: &["gemini-4-helium"],
+                    supports_thinking: None,
+                    supports_effort: None,
+                    thinking_mode: None,
+                    supported_efforts: mlmhx,
+                    default_effort: None,
+                },
+            ),
             entry("gemini-4-hydrogen", &base(lmhx)),
             entry("gemini-4-carbon", &base(lmh)),
             entry("gemini-3.8-flash", &base(lmh)),
@@ -709,7 +723,9 @@ pub fn infer_default_google_efforts(base_id: &str, mode: &str) -> Vec<String> {
         "none" => &[],
         "budget" if FLASH_RE.test(&lower) => &["minimal", "low", "medium", "high"],
         "budget" => &["low", "medium", "high"],
-        _ if HYDROGEN_NEON_RE.test(&lower) => &["low", "medium", "high", "xhigh"],
+        _ if HELIUM_RE.test(&lower) || HYDROGEN_NEON_RE.test(&lower) => {
+            &["low", "medium", "high", "xhigh"]
+        }
         _ if GEMINI3_FLASH_RE.test(&lower) => &["minimal", "low", "medium", "high"],
         _ => &["low", "medium", "high"],
     };
@@ -766,6 +782,7 @@ pub fn thinking_profile(
                 None => {
                     supports_gemini_model_thinking(&base)
                         && (generation >= 3
+                            || HELIUM_RE.test(&lower)
                             || GEMINI_25_RE.test(&lower)
                             || lower.contains("thinking"))
                 }

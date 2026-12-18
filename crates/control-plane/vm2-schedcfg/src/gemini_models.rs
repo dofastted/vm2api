@@ -24,6 +24,7 @@ const ANTIGRAVITY_CLAUDE_PREFIX: &str = "anti-";
 const GEMINI_MODEL_ALIASES: &[(&str, &str)] = &[
     ("nano-banana-3", "gemini-nano-banana-3"),
     ("nano-banana-2", "gemini-3.1-flash-image"),
+    ("gemini-4-helium", "gemini-helium"),
 ];
 
 const GOOGLE: &str = "google";

@@ -447,7 +447,9 @@ pub(super) async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates(
         let body1_str = serde_json::to_string(&bodies[1]).unwrap();
         assert!(body1_str.contains("CLEAN_CORP"));
         assert!(!body1_str.contains("ACME_SECRET"));
-        assert!(body1_str.contains("/Users/alice/myproj"));
+        // CRAG ignores the explicit `virtual_cwd` and virtualizes the cross-OS `pwd` (#4560).
+        assert!(body1_str.contains("/home/user/work/myproj"));
+        assert!(!body1_str.contains("/Users/alice/myproj"));
         assert!(!body1_str.contains("/workspace/slot-vm1"));
     }
 

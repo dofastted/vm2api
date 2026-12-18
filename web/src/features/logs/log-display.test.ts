@@ -382,6 +382,17 @@ describe('display helpers', () => {
     expect(
       isGeminiTierEquivalentModel('gemini-4-neon-ultra', 'gemini-4-neon-high')
     ).toBe(false)
+
+    // gemini-4-helium alias matches canonical gemini-helium across tiers and casing.
+    expect(
+      isGeminiTierEquivalentModel('gemini-4-helium', 'gemini-helium')
+    ).toBe(true)
+    expect(
+      isGeminiTierEquivalentModel('gemini-4-Helium-high', 'gemini-helium')
+    ).toBe(true)
+    expect(
+      isGeminiTierEquivalentModel('gemini-4-helium-high', 'gemini-helium-low')
+    ).toBe(false)
   })
 
   it('resolves requested/actual thinking effort mapping, legacy fallback, and badge styling', () => {

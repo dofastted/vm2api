@@ -960,18 +960,25 @@ pub async fn codex_kernel_health(
     codex_kernel_health_with_runtime_socket(sup, vm_id, None).await
 }
 
-/// Like [`codex_kernel_health`], also inspecting `vm.runtime.codex_kernel_socket` so an aliased
-/// shared socket is rejected as a per-slot fallback.
+/// Like [`codex_kernel_health`], resolving the slot's explicit socket in the same precedence as
+/// inference (`vm.kernel_socket` -> `vm.runtime.codex_kernel_socket`) so an aliased shared socket
+/// is rejected as a per-slot fallback and custom per-slot sockets are probed directly.
 pub async fn codex_kernel_health_for_vm(
     sup: &crate::codex_supervisor::CodexKernelSupervisor,
     vm: &Value,
 ) -> Value {
     let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("").trim();
     let runtime_socket = vm
-        .pointer("/runtime/codex_kernel_socket")
+        .get("kernel_socket")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or_else(|| {
+            vm.pointer("/runtime/codex_kernel_socket")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .map(Path::new);
     codex_kernel_health_with_runtime_socket(sup, vm_id, runtime_socket).await
 }
@@ -985,7 +992,8 @@ async fn codex_kernel_health_with_runtime_socket(
         .diagnose_kernel_with_runtime_socket(vm_id, runtime_socket)
         .await;
     let h = d.health;
-    let ok = crate::codex_supervisor::is_healthy_health_response(&h)
+    let ok = d.healthy
+        && crate::codex_supervisor::is_healthy_health_response(&h)
         && (d.serving_mode != crate::codex_supervisor::CodexKernelMode::PerSlot
             || crate::codex_supervisor::is_healthy_per_slot_response(&h, vm_id));
     let err_msg = h.error.clone().or_else(|| {

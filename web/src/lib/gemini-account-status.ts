@@ -858,6 +858,8 @@ export function defaultGeminiTestModel(models: readonly string[]): string {
   return (
     foldedPool.find((id) => id === 'gemini-4-neon') ??
     foldedPool.find((id) => id.startsWith('gemini-4-neon')) ??
+    foldedPool.find((id) => id === 'gemini-helium') ??
+    foldedPool.find((id) => id.startsWith('gemini-helium')) ??
     foldedPool.find((id) => id.startsWith('gemini-4-')) ??
     foldedPool.find((id) => id === 'gemini-3.8-flash') ??
     foldedPool.find((id) => id.startsWith('gemini-3.8-flash')) ??

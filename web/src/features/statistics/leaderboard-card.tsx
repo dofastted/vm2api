@@ -9,6 +9,7 @@ import { cn } from '@/lib/utils'
 import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import { BentoCard } from './bento'
 import { leaderboardQueryOptions } from './queries'
+import { COARSE_TAP } from './stats-format'
 
 type Accent = 'primary' | 'purple' | 'blue'
 
@@ -107,42 +108,49 @@ export function LeaderboardCard({
         : data,
   })
   const entries = board.data?.entries ?? []
+  const err = Boolean(board.error && !board.data)
   const maxCost = Math.max(0, ...entries.map((e) => e.totalCost))
 
   return (
     <BentoCard className={cn('min-h-[280px]', className)}>
       <div className='mb-3 flex items-center justify-between'>
-        <h4 className='text-sm font-semibold'>{title}</h4>
+        <h2 className='text-sm font-semibold'>{title}</h2>
         {onViewAll ? (
           <button
             type='button'
             onClick={onViewAll}
-            className='flex cursor-pointer items-center gap-0.5 text-xs font-medium text-primary transition-colors hover:text-primary/80'
+            className={cn(
+              COARSE_TAP,
+              'flex min-h-6 cursor-pointer items-center gap-0.5 rounded px-1 text-xs font-medium text-primary transition-colors hover:text-primary/80'
+            )}
           >
             <span>查看排行榜</span>
-            <ChevronRight className='h-3 w-3' />
+            <ChevronRight className='h-3 w-3' aria-hidden='true' />
           </button>
         ) : null}
       </div>
 
       <div className='flex flex-1 flex-col gap-1'>
         {board.isLoading ? (
-          Array.from({ length: MAX_ITEMS }).map((_, idx) => (
-            <div key={idx} className='flex items-center gap-3 p-2'>
-              <div className='h-7 w-7 animate-pulse rounded-md bg-muted/50' />
-              <div className='flex-1 space-y-2'>
-                <div className='h-3 w-3/4 animate-pulse rounded bg-muted/50' />
-                <div className='h-1.5 animate-pulse rounded bg-muted/50' />
-              </div>
-            </div>
-          ))
-        ) : board.error && !board.data ? (
-          <div className='flex flex-1 items-center justify-center text-sm text-destructive'>
-            获取排行榜数据失败
+          <div
+            role='status'
+            aria-busy='true'
+            aria-label='加载排行榜'
+            aria-live='polite'
+          >
+            <div
+              aria-hidden='true'
+              className='h-36 animate-pulse rounded bg-muted/50'
+            />
           </div>
-        ) : entries.length === 0 ? (
-          <div className='flex flex-1 items-center justify-center text-sm text-muted-foreground'>
-            今日暂无数据
+        ) : err || entries.length === 0 ? (
+          <div
+            className={cn(
+              'flex flex-1 items-center justify-center text-sm',
+              err ? 'text-destructive' : 'text-muted-foreground'
+            )}
+          >
+            {err ? '获取排行榜数据失败' : '今日暂无数据'}
           </div>
         ) : (
           entries.slice(0, MAX_ITEMS).map((entry, idx) => {

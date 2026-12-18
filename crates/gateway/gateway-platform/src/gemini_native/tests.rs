@@ -3506,3 +3506,55 @@ fn gemini_decoder_extracts_cache_write_tokens_camel_and_snake_case() {
     assert_eq!(usage_snake2.input_tokens, Some(600));
     assert_eq!(usage_snake2.cache_creation_input_tokens, Some(95));
 }
+
+#[test]
+fn gemini_helium_and_alias_normalize_and_preserve_minimal_and_xhigh() {
+    assert_eq!(
+        normalize_gemini_model_and_effort("gemini-4-Helium"),
+        ("gemini-helium".to_owned(), None)
+    );
+    assert_eq!(
+        normalize_gemini_model_and_effort("models/gemini-4-Helium(xhigh)"),
+        ("gemini-helium".to_owned(), Some("xhigh".to_owned()))
+    );
+    assert_eq!(
+        normalize_gemini_model_and_effort("gemini-Helium-High"),
+        ("gemini-helium-high".to_owned(), None)
+    );
+    assert_eq!(
+        normalize_gemini_model_and_effort("gemini-4-Helium-minimal"),
+        ("gemini-helium-minimal".to_owned(), None)
+    );
+
+    let crag_ctx = SlotContext::new(TargetChannel::GeminiCrag, "acct-helium");
+    for (raw_model, level, expected_level) in [
+        ("gemini-4-Helium", "xhigh", "xhigh"),
+        ("gemini-Helium", "minimal", "minimal"),
+        ("gemini-helium", "high", "high"),
+    ] {
+        let mut flat = NormalizedFlatRequest::new(RoutingFacts::new(
+            WireProtocol::OpenAiResponses,
+            raw_model,
+            false,
+        ));
+        flat.params.thinking = ThinkingMode::Level {
+            level: CompactString::const_new(level),
+        };
+        flat.items.push(FlatItem::user_text(0, "hi"));
+        flat.after_parse();
+        let out = GeminiNativeBuilder::default()
+            .fill(&AttemptDraft::from_shared(Arc::new(flat)), &crag_ctx)
+            .unwrap();
+        let val = serde_json::to_value(&out.payload).unwrap();
+        assert_eq!(val["model"], "gemini-helium");
+        assert_eq!(
+            val["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            expected_level
+        );
+        assert!(
+            val["generationConfig"]["thinkingConfig"]
+                .get("thinkingBudget")
+                .is_none()
+        );
+    }
+}

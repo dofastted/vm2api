@@ -135,6 +135,22 @@ pub struct NodeTelemetryUpdate {
         with = "crate::serde_patch::double_option"
     )]
     pub quota_reset_7d_at_ms: Option<Option<u64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::serde_patch::double_option"
+    )]
+    pub quota_reset_fable_7d_at_ms: Option<Option<u64>>,
+    /// Bounded scheduling expiry for a rejected 5h/7d/7d_oi reading that lacked a real upstream
+    /// window reset timestamp (#4590). Applied only when no valid future `quota_reset_*_at_ms`
+    /// exists so real upstream window resets (and `Auto7dReset` weight tiers) are strictly
+    /// preserved while a cold-started or restarted slot cannot remain permanently bricked at 100%.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_5h_fallback_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_7d_fallback_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_fable_7d_fallback_expires_at_ms: Option<u64>,
     /// True when the quota fields of this update come from the official `/usage` probe
     /// (an admission fact), not from a passive response-header observation. The node
     /// state keeps such readings out of the passive `quota_samples` cache: a probe
@@ -191,6 +207,10 @@ pub struct NodeTelemetryUpdate {
     pub kernel_ready_slots_ttl_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_capabilities: Option<BTreeMap<String, bool>>,
+    /// Atomic additive runtime-capability delta merged under the node lock: inserts `cap -> true`
+    /// only when absent, never overwriting explicit `false` entries or concurrently pushed caps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_capabilities_add: Option<BTreeMap<String, bool>>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
