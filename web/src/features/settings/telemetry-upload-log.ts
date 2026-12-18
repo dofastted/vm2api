@@ -1,5 +1,3 @@
-import { z } from 'zod'
-
 /** Safe per-VM native upload counts/status, without payloads or credentials. */
 export type UploadEntry = {
   at: number
@@ -18,26 +16,57 @@ export type UploadSummary = {
   last: number | null
 }
 
-const auditSchema = z.object({
-  at: z.iso.datetime(),
-  ok: z.boolean(),
-  events: z.number().int().min(0).max(1000),
-  error: z
-    .string()
-    .regex(/^[a-z][a-z0-9_]{0,63}$/)
-    .nullable(),
-})
+const ISO_DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?Z$/
+const ERROR_CODE_RE = /^[a-z][a-z0-9_]{0,63}$/
+
+function isIsoDatetime(value: unknown): value is string {
+  if (typeof value !== 'string') return false
+  const m = ISO_DATETIME_RE.exec(value)
+  if (!m) return false
+  const [year, month, day, hour, minute, second] = m.slice(1).map(Number)
+  const d = new Date(Date.UTC(year, month - 1, day, hour, minute, second))
+  return (
+    d.getUTCFullYear() === year &&
+    d.getUTCMonth() === month - 1 &&
+    d.getUTCDate() === day &&
+    d.getUTCHours() === hour &&
+    d.getUTCMinutes() === minute &&
+    d.getUTCSeconds() === second
+  )
+}
+
+function parseAuditRecord(raw: unknown) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const r = raw as Record<string, unknown>
+  if (!isIsoDatetime(r.at) || typeof r.ok !== 'boolean') return null
+  if (
+    typeof r.events !== 'number' ||
+    !Number.isInteger(r.events) ||
+    r.events < 0 ||
+    r.events > 1000
+  ) {
+    return null
+  }
+  if (
+    r.error !== null &&
+    (typeof r.error !== 'string' || !ERROR_CODE_RE.test(r.error))
+  ) {
+    return null
+  }
+  return { at: r.at, ok: r.ok, events: r.events, error: r.error }
+}
 
 export function parseUploadLine(raw: string): UploadEntry | null {
   try {
-    const value = auditSchema.safeParse(JSON.parse(raw))
-    if (!value.success) return null
+    const data = parseAuditRecord(JSON.parse(raw))
+    if (!data) return null
     return {
-      at: Date.parse(value.data.at),
-      events: value.data.events,
-      ok: value.data.ok,
-      error: value.data.error,
-      raw: JSON.stringify(value.data),
+      at: Date.parse(data.at),
+      events: data.events,
+      ok: data.ok,
+      error: data.error,
+      raw: JSON.stringify(data),
     }
   } catch {
     return null

@@ -360,5 +360,32 @@ describe('native policy acknowledgment', () => {
     expect(parsed).not.toBeNull()
     expect(parsed?.events).toBe(5)
     expect(parsed?.ok).toBe(true)
+    expect(JSON.parse(parsed!.raw)).toEqual({
+      at: '2026-12-05T19:10:00.123Z',
+      ok: true,
+      events: 5,
+      error: null,
+    })
+
+    for (const bad of [
+      { at: '2026-12-05T19:10:00+08:00', ok: true, events: 1, error: null },
+      { at: '2026-12-05T19:10:00', ok: true, events: 1, error: null },
+      { at: '2026-02-30T00:00:00Z', ok: true, events: 1, error: null },
+      { at: '2026-12-05T19:10:00Z', ok: true, events: 1001, error: null },
+      { at: '2026-12-05T19:10:00Z', ok: true, events: 1.5, error: null },
+      { at: '2026-12-05T19:10:00Z', ok: false, events: 0, error: 'BAD_ERR' },
+    ]) {
+      expect(parseUploadLine(JSON.stringify(bad))).toBeNull()
+    }
+    expect(
+      parseUploadLine(
+        JSON.stringify({
+          at: '2026-12-05T19:10:00Z',
+          ok: false,
+          events: 0,
+          error: 'rate_limit_429',
+        })
+      )?.error
+    ).toBe('rate_limit_429')
   })
 })
