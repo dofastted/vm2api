@@ -7,6 +7,7 @@ import {
 } from '@tanstack/react-query'
 import { Route as OverviewRoute } from '@/routes/_authenticated/overview'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { toast } from 'sonner'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LS_TOKEN } from '@/lib/session'
 import { OverviewPage } from './index'
@@ -103,11 +104,12 @@ describe('/overview route loader', () => {
     })
   }
 
-  function runOverviewLoader(queryClient: QueryClient) {
+  function runOverviewLoader(queryClient: QueryClient, preload = false) {
     const loader = OverviewRoute.options.loader as unknown as (arg: {
       context: { queryClient: QueryClient }
+      preload: boolean
     }) => Promise<unknown>
-    return loader({ context: { queryClient } })
+    return loader({ context: { queryClient }, preload })
   }
 
   it('skips dashboard prefetch when session is absent or role lacks overview view', async () => {
@@ -272,5 +274,118 @@ describe('/overview route loader', () => {
     )
     expect(failedHtml2).toContain('加载失败')
     unsubscribe2()
+
+    // 场景 3：悬停预取（preload=true）503 静默失败后，紧接着点击触发导航 loader（preload=false）
+    // 应共享同一轮失败预算（仍为 2 次请求）、进入页面时仅提示 1 次，且支持手动刷新/超时恢复。
+    fetchMock.mockClear()
+    const toastSpy = vi.spyOn(toast, 'error').mockImplementation(() => '')
+    const notifyCalls: unknown[] = []
+    const preloadClient = new QueryClient({
+      defaultOptions: {
+        queries: {
+          retry: (failureCount) => failureCount < 1,
+          retryDelay: 0,
+          staleTime: 30_000,
+        },
+      },
+      queryCache: new QueryCache({
+        onError: (err, query) => {
+          if (query.meta?.silent) return
+          notifyCalls.push(err)
+          toast.error(err instanceof Error ? err.message : '请求失败')
+        },
+      }),
+    })
+    preloadClient.setQueryData(['panel', 'me'], {
+      user: 'ops',
+      role: 'super',
+      views: ['overview', 'vm'],
+    })
+
+    try {
+      runOverviewLoader(preloadClient, true)
+      await preloadClient
+        .getQueryCache()
+        .find({ queryKey: ['panel', 'dashboard'] })
+        ?.promise?.catch(() => undefined)
+
+      // 悬停阶段仍在原页面，静默处理预取 503，不弹全局错误。
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(notifyCalls).toHaveLength(0)
+      expect(toastSpy).not.toHaveBeenCalled()
+
+      // 紧接着点击触发实际导航 loader 与页面挂载，不重发第二轮请求，补发一次进入页错误提示。
+      runOverviewLoader(preloadClient, false)
+      renderToStaticMarkup(
+        <QueryClientProvider client={preloadClient}>
+          <OverviewPage />
+        </QueryClientProvider>
+      )
+      const observer3 = new QueryObserver(
+        preloadClient,
+        overviewState.dashOptions!
+      )
+      const unsubscribe3 = observer3.subscribe(() => {})
+      await Promise.resolve()
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(toastSpy).toHaveBeenCalledTimes(1)
+      const failedHtml3 = renderToStaticMarkup(
+        <QueryClientProvider client={preloadClient}>
+          <OverviewPage />
+        </QueryClientProvider>
+      )
+      expect(failedHtml3).toContain('加载失败')
+
+      // 再次触发导航 loader 不会重复弹错或重发。
+      runOverviewLoader(preloadClient, false)
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(toastSpy).toHaveBeenCalledTimes(1)
+
+      // 超过错误冷却窗口后再次导航可自动重试恢复。
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 31_000)
+      fetchMock.mockImplementationOnce(
+        async () =>
+          new Response(JSON.stringify({ vms: [], summary: {}, ops: {} }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+      )
+      runOverviewLoader(preloadClient, false)
+      await preloadClient
+        .getQueryCache()
+        .find({ queryKey: ['panel', 'dashboard'] })
+        ?.promise?.catch(() => undefined)
+      nowSpy.mockRestore()
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+      const cooldownRecoveredHtml = renderToStaticMarkup(
+        <QueryClientProvider client={preloadClient}>
+          <OverviewPage />
+        </QueryClientProvider>
+      )
+      expect(cooldownRecoveredHtml).not.toContain('加载失败')
+
+      // 手动刷新（invalidateQueries）也可立即触发重取并更新。
+      fetchMock.mockImplementationOnce(
+        async () =>
+          new Response(JSON.stringify({ vms: [], summary: {}, ops: {} }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+      )
+      await preloadClient.invalidateQueries({
+        queryKey: ['panel', 'dashboard'],
+      })
+      expect(fetchMock).toHaveBeenCalledTimes(4)
+      const recoveredHtml = renderToStaticMarkup(
+        <QueryClientProvider client={preloadClient}>
+          <OverviewPage />
+        </QueryClientProvider>
+      )
+      expect(recoveredHtml).not.toContain('加载失败')
+      unsubscribe3()
+    } finally {
+      toastSpy.mockRestore()
+    }
   })
 })
