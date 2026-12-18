@@ -294,13 +294,16 @@ fn telemetry_runtime_for_vm(vm: &Value) -> Option<Value> {
 }
 
 /// The error code of a `kin-codex-kernel` answer: `{"error":{"code":...}}` (0.5.9 `ErrorBody`),
-/// falling back to a top-level `code`.
+/// falling back to a top-level `code` or string `error`.
 pub fn kernel_error_code(resp: &CodexUdsJsonResponse) -> Option<String> {
     let json = resp.json.as_ref()?;
     json.get("error")
         .and_then(|e| e.get("code"))
         .or_else(|| json.get("code"))
+        .or_else(|| json.get("error").filter(|e| e.is_string()))
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
 }
 

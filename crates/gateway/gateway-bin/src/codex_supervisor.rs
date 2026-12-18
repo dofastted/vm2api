@@ -224,6 +224,130 @@ pub struct CodexProbeResult {
     pub error: Option<String>,
 }
 
+/// [`CodexKernelSupervisor::diagnose_kernel`]: the kernel that answered for a slot.
+#[derive(Clone, Debug)]
+pub struct CodexKernelDiagnosis {
+    /// The kernel actually serving the slot (may differ from the configured mode after an ABI 1
+    /// fallback).
+    pub serving_mode: CodexKernelMode,
+    /// That kernel's health answer (shared account health, or per-slot `/internal/health`).
+    pub health: CodexUdsJsonResponse,
+    /// Shared mode only: the shared daemon's `404` code when it does not know the account.
+    pub shared_account_missing: Option<String>,
+    /// True when the slot is untracked and no live per-slot listener is running (expected on-demand
+    /// idle state rather than a fault).
+    pub idle: bool,
+    /// Which kernel mode currently tracks this slot in the supervisor, if any.
+    pub tracked_owner: Option<CodexKernelMode>,
+}
+
+/// True when `candidate` resolves to the same Unix socket as `shared` (exact path, canonical
+/// symlink target, `(dev, ino)` identity, or the shared daemon socket basename).
+pub fn sockets_alias(candidate: &Path, shared: &Path) -> bool {
+    if candidate == shared {
+        return true;
+    }
+    if candidate
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n == "codex-shared-kernel.sock")
+    {
+        return true;
+    }
+    if let Ok(canon_cand) = fs::canonicalize(candidate) {
+        if canon_cand
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n == "codex-shared-kernel.sock")
+        {
+            return true;
+        }
+        if let Ok(canon_shared) = fs::canonicalize(shared) {
+            if canon_cand == canon_shared {
+                return true;
+            }
+        }
+    }
+    if let (Ok(ma), Ok(mb)) = (fs::metadata(candidate), fs::metadata(shared)) {
+        if (ma.dev(), ma.ino()) == (mb.dev(), mb.ino()) {
+            return true;
+        }
+    }
+    false
+}
+
+/// True when a `/internal/health` JSON object identifies an ABI 2 shared daemon rather than an
+/// independent ABI 1 per-slot kernel.
+pub fn is_shared_daemon_health_json(obj: &Map<String, Value>) -> bool {
+    if obj
+        .get("abi")
+        .or_else(|| obj.get("abi_version"))
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v >= 2)
+    {
+        return true;
+    }
+    if obj.get("mode").and_then(Value::as_str) == Some("shared") {
+        return true;
+    }
+    if obj.get("registry_state").is_some_and(|v| !v.is_null()) {
+        return true;
+    }
+    if obj.get("accounts").is_some_and(|v| !v.is_null()) {
+        return true;
+    }
+    match obj.get("capabilities") {
+        Some(Value::Array(arr)) => arr.iter().any(|v| {
+            matches!(
+                v.as_str(),
+                Some("multi_account" | "shared_host" | "shared_host_v2")
+            )
+        }),
+        Some(Value::Object(map)) => ["multi_account", "shared_host", "shared_host_v2"]
+            .iter()
+            .any(|k| map.get(*k) == Some(&Value::Bool(true))),
+        _ => false,
+    }
+}
+
+/// Strict health check for diagnosis & recovery: requires genuine HTTP 200 AND valid JSON object
+/// with explicit `ok === true`.
+pub fn is_healthy_health_response(resp: &CodexUdsJsonResponse) -> bool {
+    resp.status == 200
+        && resp.ok
+        && resp
+            .json
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("ok"))
+            == Some(&Value::Bool(true))
+}
+
+/// Strict health check for an independent per-slot kernel: requires [`is_healthy_health_response`],
+/// rejects shared-daemon `/health` payloads, and validates `vm_id` when reported.
+pub fn is_healthy_per_slot_response(resp: &CodexUdsJsonResponse, vm_id: &str) -> bool {
+    if !is_healthy_health_response(resp) {
+        return false;
+    }
+    let Some(obj) = resp.json.as_ref().and_then(Value::as_object) else {
+        return false;
+    };
+    if is_shared_daemon_health_json(obj) {
+        return false;
+    }
+    if let Some(reported) = obj
+        .get("vm_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if reported != vm_id.trim() {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Clone, Debug)]
 pub struct ReconcileOutcome {
     pub ok: bool,
@@ -526,28 +650,176 @@ impl CodexKernelSupervisor {
 
     /// `GET /internal/v1/accounts/:ref/health` on shared daemon, or `/internal/health` on per-slot.
     pub async fn account_health(&self, vm_id: &str) -> CodexUdsJsonResponse {
-        let shared = self.shared_paths();
-        if self.mode == CodexKernelMode::Shared && shared.sock_path.exists() {
-            let tok = read_codex_token_file(&shared.token_path);
-            let encoded = encode_path_segment(vm_id);
-            let path = format!("/internal/v1/accounts/{encoded}/health");
-            let resp = codex_uds_json_request(
-                &shared.sock_path,
-                Method::GET,
-                &path,
-                tok.as_deref(),
-                None,
-                Duration::from_millis(HEALTH_TIMEOUT_MS),
-            )
-            .await;
-            if resp.status > 0 {
-                return resp;
-            }
+        if let Some(resp) = self.shared_account_health(vm_id).await {
+            return resp;
         }
+        self.per_slot_health(vm_id).await
+    }
+
+    /// The shared daemon's answer for `vm_id` (`None`: not shared mode, no shared socket, or the
+    /// daemon did not answer at all).
+    async fn shared_account_health(&self, vm_id: &str) -> Option<CodexUdsJsonResponse> {
+        let shared = self.shared_paths();
+        if self.mode != CodexKernelMode::Shared || !shared.sock_path.exists() {
+            return None;
+        }
+        let tok = read_codex_token_file(&shared.token_path);
+        let encoded = encode_path_segment(vm_id);
+        let path = format!("/internal/v1/accounts/{encoded}/health");
+        let resp = codex_uds_json_request(
+            &shared.sock_path,
+            Method::GET,
+            &path,
+            tok.as_deref(),
+            None,
+            Duration::from_millis(HEALTH_TIMEOUT_MS),
+        )
+        .await;
+        (resp.status > 0).then_some(resp)
+    }
+
+    /// `/internal/health` of the slot's per-slot socket. Read-only: reads the token, never creates
+    /// it, and never unlinks a stale socket.
+    async fn per_slot_health(&self, vm_id: &str) -> CodexUdsJsonResponse {
         let ps = self.per_slot_paths(vm_id);
         let tok = read_codex_token_file(&ps.token_path);
         self.health_socket(&ps.sock_path, tok.as_deref(), HEALTH_TIMEOUT_MS)
             .await
+    }
+
+    /// Which live kernel mode currently tracks `vm_id` in this supervisor (`PerSlot`, `Shared`, or
+    /// `None` if untracked). Read-only (uses non-blocking `try_wait` to detect exited children).
+    pub fn slot_owner(&self, vm_id: &str) -> Option<CodexKernelMode> {
+        let id = vm_id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        {
+            let mut per_slot = self.per_slot.lock();
+            if let Some(managed) = per_slot.get_mut(id) {
+                let alive = match managed.child.as_mut() {
+                    Some(child) => matches!(child.try_wait(), Ok(None)),
+                    None => pid_alive(managed.pid),
+                };
+                if alive {
+                    return Some(CodexKernelMode::PerSlot);
+                }
+            }
+        }
+        if self.account_generations.lock().contains_key(id) {
+            return Some(CodexKernelMode::Shared);
+        }
+        None
+    }
+
+    /// True when this supervisor tracks either a live per-slot child or a shared registration for
+    /// `vm_id`.
+    pub fn is_slot_tracked(&self, vm_id: &str) -> bool {
+        self.slot_owner(vm_id).is_some()
+    }
+
+    /// Diagnosis probe (#4550): which kernel actually serves `vm_id`, and its health. In shared
+    /// mode an account the shared daemon does not know (`404`) may still be served by a per-slot
+    /// kernel ([`Self::ensure_codex_kernel`] falls back to ABI 1); a live one is probed and
+    /// reported as `PerSlot` with `shared_account_missing`. Read-only: never starts a kernel,
+    /// registers an account, writes a token or unlinks a socket.
+    pub async fn diagnose_kernel(&self, vm_id: &str) -> CodexKernelDiagnosis {
+        self.diagnose_kernel_with_runtime_socket(vm_id, None).await
+    }
+
+    /// Like [`Self::diagnose_kernel`], additionally rejecting per-slot fallback when the slot
+    /// record's `runtime.codex_kernel_socket` aliases the shared daemon socket.
+    pub async fn diagnose_kernel_with_runtime_socket(
+        &self,
+        vm_id: &str,
+        runtime_socket: Option<&Path>,
+    ) -> CodexKernelDiagnosis {
+        let owner = self.slot_owner(vm_id);
+        let shared_paths = self.shared_paths();
+        let ps_paths = self.per_slot_paths(vm_id);
+        let aliased = runtime_socket.is_some_and(|p| sockets_alias(p, &shared_paths.sock_path))
+            || sockets_alias(&ps_paths.sock_path, &shared_paths.sock_path);
+
+        if let Some(shared) = self.shared_account_health(vm_id).await {
+            if shared.status != 404 {
+                return CodexKernelDiagnosis {
+                    serving_mode: CodexKernelMode::Shared,
+                    health: shared,
+                    shared_account_missing: None,
+                    idle: false,
+                    tracked_owner: owner,
+                };
+            }
+            let missing =
+                kernel_error_code(&shared).unwrap_or_else(|| "account_not_found".to_owned());
+            // Never probe or accept a per-slot fallback when the slot is explicitly owned by the
+            // shared daemon or its socket path aliases the shared daemon socket.
+            if owner == Some(CodexKernelMode::Shared) || aliased {
+                return CodexKernelDiagnosis {
+                    serving_mode: CodexKernelMode::Shared,
+                    health: shared,
+                    shared_account_missing: Some(missing),
+                    idle: false,
+                    tracked_owner: owner,
+                };
+            }
+            if !ps_paths.sock_path.exists() {
+                return CodexKernelDiagnosis {
+                    serving_mode: CodexKernelMode::Shared,
+                    health: shared,
+                    shared_account_missing: Some(missing),
+                    idle: owner.is_none(),
+                    tracked_owner: owner,
+                };
+            }
+            let per_slot = self.per_slot_health(vm_id).await;
+            if is_healthy_per_slot_response(&per_slot, vm_id) {
+                return CodexKernelDiagnosis {
+                    serving_mode: CodexKernelMode::PerSlot,
+                    health: per_slot,
+                    shared_account_missing: Some(missing),
+                    idle: false,
+                    tracked_owner: owner,
+                };
+            }
+            let idle = owner.is_none() && per_slot.is_not_listening();
+            return CodexKernelDiagnosis {
+                serving_mode: CodexKernelMode::Shared,
+                health: shared,
+                shared_account_missing: Some(missing),
+                idle,
+                tracked_owner: owner,
+            };
+        }
+
+        if owner == Some(CodexKernelMode::Shared) || aliased {
+            return CodexKernelDiagnosis {
+                serving_mode: self.mode,
+                health: CodexUdsJsonResponse::transport_err(
+                    "per-slot socket aliases shared daemon or slot is shared-owned",
+                ),
+                shared_account_missing: None,
+                idle: false,
+                tracked_owner: owner,
+            };
+        }
+        let per_slot = self.per_slot_health(vm_id).await;
+        let per_slot_ok = is_healthy_per_slot_response(&per_slot, vm_id);
+        let idle = !per_slot_ok
+            && self.mode == CodexKernelMode::PerSlot
+            && per_slot.is_not_listening()
+            && owner.is_none();
+        CodexKernelDiagnosis {
+            serving_mode: if per_slot_ok {
+                CodexKernelMode::PerSlot
+            } else {
+                self.mode
+            },
+            health: per_slot,
+            shared_account_missing: None,
+            idle,
+            tracked_owner: owner,
+        }
     }
 
     /// The live `env_generation` of `vm_id` in the shared daemon (`GET /internal/v1/accounts`),
@@ -2504,6 +2776,394 @@ mod handover_tests {
         assert!(!result.recycled_shared);
         assert!(supervisor.stats.reconcile_runs.load(Ordering::Relaxed) > 0);
         fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod diagnose_kernel_tests {
+    //! #4550: shared mode, the shared daemon answers `404` for an account that a per-slot kernel
+    //! still serves. [`CodexKernelSupervisor::diagnose_kernel`] must report the serving kernel
+    //! and stay read-only.
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    /// Serves `reply(first request line)` on `sock` until dropped; counts connections.
+    fn serve(
+        sock: &Path,
+        reply: impl Fn(&str) -> (u16, &'static str) + Send + Sync + 'static,
+    ) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = UnixListener::bind(sock).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = reply(req.lines().next().unwrap_or(""));
+                let resp = format!(
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+        (hits, task)
+    }
+
+    struct Fixture {
+        root: PathBuf,
+        sup: CodexKernelSupervisor,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            // Short root: macOS `sun_path` is ~104 bytes.
+            let root = std::env::temp_dir()
+                .join(format!("dk{}", &Uuid::new_v4().simple().to_string()[..8]));
+            let mut sup = CodexKernelSupervisor::new(root.clone());
+            sup.mode = CodexKernelMode::Shared;
+            let shared = sup.shared_paths();
+            fs::create_dir_all(&shared.run_dir).unwrap();
+            fs::write(&shared.token_path, "tok-shared").unwrap();
+            fs::create_dir_all(sup.per_slot_paths("vm-a").run_dir).unwrap();
+            Self { root, sup }
+        }
+
+        fn shared(
+            &self,
+            account: (u16, &'static str),
+        ) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            serve(&self.sup.shared_paths().sock_path, move |line| {
+                if line.starts_with("GET /internal/v1/accounts/vm-a/health ") {
+                    account
+                } else {
+                    (200, r#"{"ok":true,"abi":2,"registry_state":"ready"}"#)
+                }
+            })
+        }
+
+        fn per_slot(
+            &self,
+            reply: (u16, &'static str),
+        ) -> (Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+            serve(&self.sup.per_slot_paths("vm-a").sock_path, move |_| reply)
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    const READY: &str =
+        r#"{"ok":true,"ref":"vm-a","state":"ready","credential":"ok","proxy_ok":true}"#;
+    const UNKNOWN: &str = r#"{"ok":false,"code":"account_unknown"}"#;
+    const PER_SLOT_OK: &str = r#"{"ok":true,"abi":1,"proxy_ok":true}"#;
+
+    #[tokio::test]
+    async fn registered_shared_account_never_probes_the_per_slot_socket() {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        for (account, healthy) in [
+            ((200, READY), true),
+            (
+                (200, r#"{"ok":false,"state":"failing","proxy_ok":false}"#),
+                false,
+            ),
+        ] {
+            let (shared_hits, shared_task) = fx.shared(account);
+            let (per_slot_hits, per_slot_task) = fx.per_slot((200, PER_SLOT_OK));
+            let d = fx.sup.diagnose_kernel("vm-a").await;
+            assert_eq!(d.serving_mode, CodexKernelMode::Shared);
+            assert_eq!(d.health.status, 200);
+            assert_eq!(
+                d.health.json.as_ref().and_then(|j| j.get("ok")) == Some(&Value::Bool(true)),
+                healthy
+            );
+            assert!(d.shared_account_missing.is_none());
+            assert_eq!(shared_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                per_slot_hits.load(Ordering::SeqCst),
+                0,
+                "#3858: no per-slot probe"
+            );
+            shared_task.abort();
+            per_slot_task.abort();
+            let _ = fs::remove_file(fx.sup.shared_paths().sock_path);
+            let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_404_with_a_live_per_slot_kernel_reports_the_per_slot_kernel() {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        let (_s, shared_task) = fx.shared((404, UNKNOWN));
+        let (per_slot_hits, per_slot_task) = fx.per_slot((200, PER_SLOT_OK));
+        let d = fx.sup.diagnose_kernel("vm-a").await;
+        assert_eq!(d.serving_mode, CodexKernelMode::PerSlot);
+        assert_eq!(d.health.status, 200);
+        assert!(d.health.ok);
+        assert_eq!(d.shared_account_missing.as_deref(), Some("account_unknown"));
+        assert_eq!(per_slot_hits.load(Ordering::SeqCst), 1);
+        // The old probe reports the shared 404 as-is (the #4550 false `down`).
+        assert_eq!(fx.sup.account_health("vm-a").await.status, 404);
+        shared_task.abort();
+        per_slot_task.abort();
+    }
+
+    /// End to end through the diagnose fact and check: the exact #4550 combination (shared daemon
+    /// up, account `404 account_unknown`, per-slot kernel `200`) is a warning, not a failure.
+    #[tokio::test]
+    async fn issue_4550_repro_is_not_a_kernel_failure() {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        let (_s, shared_task) = fx.shared((404, UNKNOWN));
+        let (_p, per_slot_task) = fx.per_slot((200, PER_SLOT_OK));
+        let fact = crate::cp_wire::diagnose::codex_kernel_health(&fx.sup, "vm-a").await;
+        let c = crate::cp_wire::diagnose::kernel_check("codex", true, &fact, false);
+        assert_eq!(c["status"], "warn", "{c}");
+        assert_eq!(c["code"], "codex_kernel_per_slot_fallback");
+        assert_eq!(c["detail"]["mode"], "per-slot");
+        assert_eq!(c["detail"]["configured_mode"], "shared");
+        assert_eq!(c["detail"]["shared_account"], "account_unknown");
+        per_slot_task.abort();
+
+        // Same shared answer, no per-slot kernel left:
+        // - Untracked slot -> idle warning (on-demand).
+        // - Tracked slot -> error (`codex_kernel_unhealthy`).
+        let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
+        let idle_fact = crate::cp_wire::diagnose::codex_kernel_health(&fx.sup, "vm-a").await;
+        let idle_check = crate::cp_wire::diagnose::kernel_check("codex", true, &idle_fact, false);
+        assert_eq!(idle_check["status"], "warn", "{idle_check}");
+        assert_eq!(idle_check["code"], "codex_kernel_idle");
+
+        fx.sup.account_generations.lock().insert("vm-a".into(), 1);
+        let fact = crate::cp_wire::diagnose::codex_kernel_health(&fx.sup, "vm-a").await;
+        let c = crate::cp_wire::diagnose::kernel_check("codex", true, &fact, false);
+        assert_eq!(c["status"], "error", "{c}");
+        assert_eq!(c["code"], "codex_kernel_unhealthy");
+        assert_eq!(fact["mode"], "shared");
+        assert_eq!(fact["status"], 404);
+        shared_task.abort();
+    }
+
+    #[tokio::test]
+    async fn shared_404_without_a_live_per_slot_kernel_stays_a_shared_failure() {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        let (_s, shared_task) = fx.shared((404, UNKNOWN));
+        let ps = fx.sup.per_slot_paths("vm-a");
+
+        // No per-slot socket at all.
+        let d = fx.sup.diagnose_kernel("vm-a").await;
+        assert_eq!(d.serving_mode, CodexKernelMode::Shared);
+        assert_eq!(d.health.status, 404);
+        assert!(!d.health.ok);
+        assert_eq!(d.shared_account_missing.as_deref(), Some("account_unknown"));
+
+        // A stale socket path nobody listens on: still a failure, and diagnosis leaves it (and the
+        // missing token) alone — no unlink, no token creation.
+        fs::write(&ps.sock_path, b"").unwrap();
+        let d = fx.sup.diagnose_kernel("vm-a").await;
+        assert_eq!(d.serving_mode, CodexKernelMode::Shared);
+        assert_eq!(d.health.status, 404);
+        assert!(
+            ps.sock_path.exists(),
+            "diagnosis must not unlink the socket"
+        );
+        assert!(!ps.token_path.exists(), "diagnosis must not create a token");
+        fs::remove_file(&ps.sock_path).unwrap();
+
+        // A per-slot kernel that answers but is unhealthy.
+        let (per_slot_hits, per_slot_task) = fx.per_slot((503, r#"{"ok":false}"#));
+        let d = fx.sup.diagnose_kernel("vm-a").await;
+        assert_eq!(d.serving_mode, CodexKernelMode::Shared);
+        assert_eq!(d.health.status, 404);
+        assert_eq!(per_slot_hits.load(Ordering::SeqCst), 1);
+        per_slot_task.abort();
+        shared_task.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_1_rejects_shared_owner_socket_alias_and_shared_abi2_health() {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        let (_s, shared_task) = fx.shared((
+            404,
+            r#"{"error":{"code":"account_unknown","message":"unknown account vm-a","type":"kin_error"}}"#,
+        ));
+
+        // 1. Tracked shared owner must not probe or accept per-slot fallback.
+        fx.sup.account_generations.lock().insert("vm-a".into(), 1);
+        let (per_slot_hits, per_slot_task) = fx.per_slot((200, PER_SLOT_OK));
+        let d = fx.sup.diagnose_kernel("vm-a").await;
+        assert_eq!(d.serving_mode, CodexKernelMode::Shared);
+        assert_eq!(d.health.status, 404);
+        assert_eq!(
+            per_slot_hits.load(Ordering::SeqCst),
+            0,
+            "shared owner must not probe per-slot socket"
+        );
+        per_slot_task.abort();
+        let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
+        fx.sup.account_generations.lock().clear();
+
+        // 2. runtime.codex_kernel_socket aliased to shared socket must be rejected even when
+        //    a separate per-slot listener exists.
+        let (per_slot_hits, per_slot_task) = fx.per_slot((200, PER_SLOT_OK));
+        let aliased_vm = json!({
+            "id": "vm-a",
+            "runtime": {
+                "type": "host",
+                "codex_kernel_socket": fx.sup.shared_paths().sock_path.to_string_lossy(),
+            }
+        });
+        let fact = crate::cp_wire::diagnose::codex_kernel_health_for_vm(&fx.sup, &aliased_vm).await;
+        assert_eq!(
+            fact["ok"], false,
+            "aliased runtime socket must fail: {fact}"
+        );
+        assert_eq!(fact["mode"], "shared");
+        assert_ne!(fact["idle"], true, "aliased runtime socket is not idle");
+        let (slotexec_ok, slotexec_st, slotexec_code) =
+            crate::cp_wire::slotexec::codex_kernel_slotexec_check(&fact);
+        assert!(!slotexec_ok);
+        assert_eq!(slotexec_st, "error");
+        assert_eq!(slotexec_code, Some("codex_kernel_unhealthy"));
+        assert_eq!(per_slot_hits.load(Ordering::SeqCst), 0);
+        per_slot_task.abort();
+        let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
+
+        // 3. Symlink at per-slot socket pointing to shared socket must be rejected.
+        std::os::unix::fs::symlink(
+            fx.sup.shared_paths().sock_path,
+            fx.sup.per_slot_paths("vm-a").sock_path,
+        )
+        .unwrap();
+        let d = fx.sup.diagnose_kernel("vm-a").await;
+        assert_eq!(d.serving_mode, CodexKernelMode::Shared);
+        assert_eq!(d.health.status, 404);
+        let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
+
+        // 3. Per-slot listener answering shared ABI 2 health or wrong vm_id must be rejected.
+        for (label, body) in [
+            (
+                "shared abi 2 response",
+                r#"{"ok":true,"abi":2,"registry_state":"ready","accounts":{"total":0}}"#,
+            ),
+            (
+                "mismatched vm_id",
+                r#"{"ok":true,"abi":1,"vm_id":"vm-other"}"#,
+            ),
+        ] {
+            let (_h, task) = fx.per_slot((200, body));
+            let d = fx.sup.diagnose_kernel("vm-a").await;
+            assert_eq!(d.serving_mode, CodexKernelMode::Shared, "{label}");
+            assert_eq!(d.health.status, 404, "{label}");
+            task.abort();
+            let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
+        }
+
+        shared_task.abort();
+    }
+
+    #[tokio::test]
+    async fn p1_2_rejects_503_ok_true_204_and_200_invalid_or_empty_json() {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        let (_s, shared_task) = fx.shared((404, UNKNOWN));
+
+        for (label, reply) in [
+            ("503 with ok:true", (503, r#"{"ok":true,"abi":1}"#)),
+            ("204 empty body", (204, "")),
+            ("200 invalid json", (200, "<html>not-json</html>")),
+            ("200 empty body", (200, "")),
+            ("200 missing ok", (200, r#"{"abi":1,"proxy_ok":true}"#)),
+        ] {
+            let (_h, task) = fx.per_slot(reply);
+            let d = fx.sup.diagnose_kernel("vm-a").await;
+            assert_eq!(d.serving_mode, CodexKernelMode::Shared, "{label}");
+            assert_eq!(d.health.status, 404, "{label}");
+            let fact = crate::cp_wire::diagnose::codex_kernel_health(&fx.sup, "vm-a").await;
+            assert_eq!(fact["ok"], false, "{label}: {fact}");
+            let (slotexec_ok, slotexec_st, slotexec_code) =
+                crate::cp_wire::slotexec::codex_kernel_slotexec_check(&fact);
+            assert!(
+                !slotexec_ok,
+                "{label}: slotexec recovery diagnosis must reject unhealthy kernel"
+            );
+            assert_eq!(slotexec_st, "error", "{label}");
+            assert_eq!(slotexec_code, Some("codex_kernel_unhealthy"), "{label}");
+            task.abort();
+            let _ = fs::remove_file(fx.sup.per_slot_paths("vm-a").sock_path);
+        }
+
+        shared_task.abort();
+    }
+
+    #[tokio::test]
+    async fn p2_1_untracked_credentialed_slot_with_shared_404_and_no_listener_is_idle() {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        let (_s, shared_task) = fx.shared((
+            404,
+            r#"{"error":{"code":"account_unknown","message":"unknown account vm-a","type":"kin_error"}}"#,
+        ));
+
+        // Untracked + no per-slot listener -> idle (warn), NOT error, and NOT no-credential skip.
+        let fact = crate::cp_wire::diagnose::codex_kernel_health(&fx.sup, "vm-a").await;
+        assert_eq!(fact["idle"], true, "{fact}");
+        let cred_check = crate::cp_wire::diagnose::kernel_check("codex", true, &fact, false);
+        assert_eq!(cred_check["status"], "warn", "{cred_check}");
+        assert_eq!(cred_check["code"], "codex_kernel_idle", "{cred_check}");
+        let no_cred_check = crate::cp_wire::diagnose::kernel_check("codex", false, &fact, false);
+        assert_eq!(no_cred_check["status"], "skip", "{no_cred_check}");
+
+        // Once tracked by shared supervisor, the same 404 with no per-slot listener IS an error.
+        fx.sup.account_generations.lock().insert("vm-a".into(), 1);
+        let tracked_fact = crate::cp_wire::diagnose::codex_kernel_health(&fx.sup, "vm-a").await;
+        assert_ne!(tracked_fact["idle"], true, "{tracked_fact}");
+        let err_check = crate::cp_wire::diagnose::kernel_check("codex", true, &tracked_fact, false);
+        assert_eq!(err_check["status"], "error", "{err_check}");
+        assert_eq!(err_check["code"], "codex_kernel_unhealthy", "{err_check}");
+
+        shared_task.abort();
+    }
+
+    #[tokio::test]
+    async fn p2_2_preserves_error_code_for_both_nested_059_and_top_level_shapes() {
+        let _gate = TEST_FORK_LISTENER_GATE.write().await;
+        let fx = Fixture::new();
+        let (_p, per_slot_task) = fx.per_slot((200, PER_SLOT_OK));
+
+        for (label, body) in [
+            (
+                "0.5.9 nested error.code",
+                r#"{"error":{"code":"account_unknown","message":"unknown account vm-a","type":"kin_error"}}"#,
+            ),
+            ("top-level code", r#"{"ok":false,"code":"account_unknown"}"#),
+        ] {
+            let (_s, shared_task) = fx.shared((404, body));
+            let d = fx.sup.diagnose_kernel("vm-a").await;
+            assert_eq!(d.serving_mode, CodexKernelMode::PerSlot, "{label}");
+            assert_eq!(
+                d.shared_account_missing.as_deref(),
+                Some("account_unknown"),
+                "{label}"
+            );
+            let fact = crate::cp_wire::diagnose::codex_kernel_health(&fx.sup, "vm-a").await;
+            assert_eq!(fact["shared_account"], "account_unknown", "{label}");
+            shared_task.abort();
+            let _ = fs::remove_file(fx.sup.shared_paths().sock_path);
+        }
+
+        per_slot_task.abort();
     }
 }
 

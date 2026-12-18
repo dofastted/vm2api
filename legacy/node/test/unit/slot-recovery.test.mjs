@@ -1576,7 +1576,8 @@ test('shared Codex kernel diagnosis probes shared socket + account health withou
       ['proxy_ok=false', { status: 200, body: { ...healthyBody, proxy_ok: false } }],
       ['credential=missing', { status: 200, body: { ...healthyBody, credential: 'missing' } }],
       ['state=draining', { status: 200, body: { ...healthyBody, state: 'draining' } }],
-      ['http 500 without health fields', { status: 500, body: { code: 'internal' } }, /账号探测失败（http_500）/],
+      ['http 500 with top-level code', { status: 500, body: { code: 'internal' } }, /账号探测失败（internal）/],
+      ['http 500 without error code', { status: 500, body: {} }, /账号探测失败（http_500）/],
     ]) {
       accountHealthHandler = () => reply
       const diag = await diagnoseSlotServices(vm, { projectRoot: root, probes: baseProbes })
@@ -1622,4 +1623,459 @@ test('shared Codex kernel diagnosis probes shared socket + account health withou
   assert.equal(staleDiag.ok, false)
   assert.equal(staleDiag.checks.find((c) => c.id === 'kernel').code, 'codex_kernel_down')
   assert.match(staleDiag.checks.find((c) => c.id === 'kernel').message, /^Codex 共享内核(无应答|探测失败)/)
+})
+
+test('shared mode: account 404 but the slot is served by a healthy per-slot kernel is not codex_kernel_down (#4550)', async () => {
+  const vm = {
+    id: 'vm-example',
+    status: 'running',
+    platform: 'openai',
+    family: 'codex',
+    runtime: { type: 'host' },
+    codex: { has_access: true, has_refresh: true },
+    proxy: { id: 'px-example', kind: 'local' },
+    schedulable: true,
+  }
+  const root = project([vm])
+  const readyAccount = { ok: true, status: 200, state: 'ready', credential: 'ok', proxy_ok: true }
+  const unknownAccount = { ok: false, status: 404, code: 'account_unknown' }
+  const run = async ({ mode = 'shared', tracked = true, account = unknownAccount, perSlot } = {}) => {
+    const calls = { codexHealth: [], accountHealth: 0 }
+    const probes = {
+      ...healthyProbes(),
+      codexMode: () => mode,
+      sharedCodexInfo: () => ({ abi: 2, running: true, socketPath: 'mock.sock' }),
+      codexTracked: () => tracked,
+      codexSharedHealth: async () => ({ ok: true, status: 200, abi: 2, registry_state: 'ready' }),
+      codexSharedAccountHealth: async () => {
+        calls.accountHealth++
+        return account
+      },
+      codexHealth: async (exec) => {
+        calls.codexHealth.push(exec)
+        if (perSlot === null) throw new Error('probe failed')
+        return perSlot ?? { ok: true, status: 200, abi: 1, proxy_ok: true }
+      },
+      computerProfile: () => ({ device: { installation_id: 'fixture' } }),
+    }
+    const d = await diagnoseSlotServices(vm, { projectRoot: root, probes })
+    return { d, kernel: d.checks.find((c) => c.id === 'kernel'), calls }
+  }
+
+  // Exact repro from #4550: shared daemon up, account 404, per-slot kernel healthy.
+  for (const mode of ['shared', 'per-slot']) {
+    const { d, kernel, calls } = await run({ mode })
+    assert.notEqual(kernel.code, 'codex_kernel_down', mode)
+    assert.notEqual(kernel.status, 'error', mode)
+    assert.equal(d.first_failure, null, mode)
+    assert.equal(calls.codexHealth.length, 1, `${mode}: per-slot kernel probed exactly once`)
+    assert.equal(calls.codexHealth[0].vmId, vm.id, mode)
+  }
+
+  // 1. Shared account registered and healthy -> ok, the per-slot socket is never probed (#3858).
+  {
+    const { d, kernel, calls } = await run({ account: readyAccount })
+    assert.equal(kernel.status, 'ok')
+    assert.equal(kernel.code, null)
+    assert.equal(kernel.detail.mode, 'shared')
+    assert.equal(d.ok, true)
+    assert.equal(calls.codexHealth.length, 0)
+  }
+
+  // 2. Shared account registered but unhealthy -> codex_kernel_down, no per-slot probe.
+  {
+    const { kernel, calls } = await run({ account: { ...readyAccount, ok: false, state: 'failing', proxy_ok: false } })
+    assert.equal(kernel.status, 'error')
+    assert.equal(kernel.code, 'codex_kernel_down')
+    assert.equal(kernel.detail.mode, 'shared')
+    assert.equal(calls.codexHealth.length, 0)
+  }
+
+  // 3. Shared account 404 + per-slot kernel serving and healthy -> warn with the actual mode and the
+  //    missing shared registration, never codex_kernel_down.
+  {
+    const { d, kernel, calls } = await run()
+    assert.equal(kernel.status, 'warn')
+    assert.equal(kernel.code, 'codex_kernel_per_slot_fallback')
+    assert.equal(kernel.detail.mode, 'per-slot')
+    assert.equal(kernel.detail.configured_mode, 'shared')
+    assert.equal(kernel.detail.shared_account, 'account_unknown')
+    assert.equal(kernel.detail.status, 200)
+    assert.match(kernel.message, /独立内核/)
+    assert.match(kernel.message, /共享内核/)
+    assert.equal(d.ok, true)
+    assert.equal(d.first_failure, null)
+    assert.equal(calls.codexHealth.length, 1)
+  }
+
+  // 4. Shared account 404 + tracked but no live per-slot kernel -> codex_kernel_down (shared detail kept).
+  for (const [label, perSlot] of [
+    ['nothing listening', { ok: false, status: 0, code: 'ENOENT' }],
+    ['stale socket', { ok: false, status: 0, code: 'ECONNREFUSED' }],
+    ['hung per-slot kernel', { ok: false, status: 0, code: 'worker_timeout' }],
+    ['per-slot answers non-200', { ok: false, status: 503 }],
+    ['per-slot answers 503 with a version', { ok: false, status: 503, worker_version: '0.5.9' }],
+    ['per-slot answers 200 but ok=false', { ok: false, status: 200 }],
+    ['per-slot probe throws', null],
+  ]) {
+    const { d, kernel, calls } = await run({ perSlot })
+    assert.equal(kernel.status, 'error', label)
+    assert.equal(kernel.code, 'codex_kernel_down', label)
+    assert.equal(kernel.detail.mode, 'shared', label)
+    assert.equal(kernel.detail.status, 404, label)
+    assert.equal(kernel.detail.error_code, 'account_unknown', label)
+    assert.equal(d.first_failure, 'kernel', label)
+    assert.equal(calls.codexHealth.length, 1, label)
+  }
+
+  // 5. Untracked + shared account 404 -> codex_kernel_idle, nothing else probed.
+  {
+    const { d, kernel, calls } = await run({ tracked: false })
+    assert.equal(kernel.status, 'warn')
+    assert.equal(kernel.code, 'codex_kernel_idle')
+    assert.equal(d.ok, true)
+    assert.equal(calls.codexHealth.length, 0)
+  }
+})
+
+test('shared-mode per-slot fallback diagnosis stays read-only against real sockets (#4550)', async () => {
+  const http = await import('node:http')
+  const vm = {
+    id: 'vm-cx4550',
+    status: 'running',
+    platform: 'openai',
+    family: 'codex',
+    runtime: { type: 'host' },
+    codex: { has_access: true, has_refresh: true },
+    proxy: SOCKS,
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sr4550-'))
+  fs.mkdirSync(path.join(root, 'vms'))
+  fs.writeFileSync(path.join(root, 'vms', `${vm.id}.json`), JSON.stringify(vm))
+  const sharedRunDir = path.join(root, 'vms', 'run')
+  const slotRunDir = path.join(root, 'vms', vm.id, 'run')
+  fs.mkdirSync(sharedRunDir, { recursive: true })
+  fs.mkdirSync(slotRunDir, { recursive: true })
+  fs.writeFileSync(path.join(sharedRunDir, 'codex-shared-kernel.token'), 'shared-test-token\n')
+  const sharedSock = path.join(sharedRunDir, 'codex-shared-kernel.sock')
+  const slotSock = path.join(slotRunDir, 'codex-kernel.sock')
+  const seen = { shared: [], perSlot: [] }
+  const json = (res, status, body) => {
+    res.writeHead(status, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(body))
+  }
+  const shared = http.createServer((req, res) => {
+    seen.shared.push(`${req.method} ${req.url}`)
+    if (req.url === '/internal/health') return json(res, 200, { ok: true, abi: 2, registry_state: 'ready' })
+    return json(res, 404, { ok: false, code: 'account_unknown' })
+  })
+  const perSlot = http.createServer((req, res) => {
+    seen.perSlot.push(`${req.method} ${req.url}`)
+    json(res, 200, { ok: true, abi: 1, proxy_ok: true, worker_version: '0.5.9' })
+  })
+  await new Promise((resolve) => shared.listen(sharedSock, resolve))
+  await new Promise((resolve) => perSlot.listen(slotSock, resolve))
+  const snapshot = () => fs.readdirSync(root, { recursive: true }).sort()
+  try {
+    const before = snapshot()
+    // Real codexHealth / codexSharedHealth / codexSharedAccountHealth: only the mode and tracking are stubbed.
+    const { codexHealth: _real, ...base } = healthyProbes()
+    const d = await diagnoseSlotServices(vm, {
+      projectRoot: root,
+      probes: {
+        ...base,
+        codexMode: () => 'shared',
+        sharedCodexInfo: () => ({ mode: 'shared', running: true, abi: 2, socketPath: null, tokenPath: null }),
+        codexTracked: () => true,
+        computerProfile: () => ({ device: { installation_id: 'fixture' } }),
+      },
+    })
+    const kernel = d.checks.find((c) => c.id === 'kernel')
+    assert.equal(kernel.code, 'codex_kernel_per_slot_fallback')
+    assert.equal(kernel.detail.mode, 'per-slot')
+    assert.equal(d.first_failure, null)
+    // Only GETs, only health endpoints: no registration, no kernel start, no file written or removed.
+    assert.ok(
+      seen.shared.every((r) => r.startsWith('GET ')),
+      seen.shared.join(', '),
+    )
+    assert.ok(
+      seen.perSlot.length >= 1 && seen.perSlot.every((r) => r === 'GET /internal/health'),
+      seen.perSlot.join(', '),
+    )
+    assert.deepEqual(snapshot(), before)
+  } finally {
+    await new Promise((resolve) => shared.close(resolve))
+    await new Promise((resolve) => perSlot.close(resolve))
+  }
+})
+
+test('P1-1: per-slot fallback rejects shared owner, aliased socket, symlink, and ABI 2 health (#4550)', async () => {
+  const http = await import('node:http')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sr4550-p11-'))
+  const sharedRunDir = path.join(root, 'vms', 'run')
+  const slotRunDir = path.join(root, 'vms', 'vm-alias', 'run')
+  fs.mkdirSync(sharedRunDir, { recursive: true })
+  fs.mkdirSync(slotRunDir, { recursive: true })
+  fs.writeFileSync(path.join(sharedRunDir, 'codex-shared-kernel.token'), 'shared-test-token\n')
+  const sharedSock = path.join(sharedRunDir, 'codex-shared-kernel.sock')
+  const slotSock = path.join(slotRunDir, 'codex-kernel.sock')
+
+  let sharedHealthHits = 0
+  const sendJson = (res, status, body) => {
+    res.writeHead(status, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(body))
+  }
+  const shared = http.createServer((req, res) => {
+    if (req.url === '/internal/health') {
+      sharedHealthHits += 1
+      return sendJson(res, 200, {
+        ok: true,
+        abi: 2,
+        registry_state: 'ready',
+        accounts: { total: 0, ready: 0, failing: 0 },
+      })
+    }
+    return sendJson(res, 404, { error: { code: 'account_unknown', message: 'unknown account vm-alias' } })
+  })
+  await new Promise((resolve) => shared.listen(sharedSock, resolve))
+
+  const baseVm = {
+    id: 'vm-alias',
+    status: 'running',
+    platform: 'openai',
+    family: 'codex',
+    runtime: { type: 'host' },
+    codex: { has_access: true, has_refresh: true },
+    proxy: SOCKS,
+  }
+  const { codexHealth: _real, ...baseProbes } = healthyProbes()
+  const makeProbes = (owner) => ({
+    ...baseProbes,
+    codexMode: () => 'shared',
+    sharedCodexInfo: () => ({ mode: 'shared', running: true, abi: 2, socketPath: sharedSock, tokenPath: null }),
+    codexTracked: () => true,
+    codexOwner: () => owner,
+    computerProfile: () => ({ device: { installation_id: 'fixture' } }),
+  })
+
+  try {
+    // 1. owner=shared + runtime.codex_kernel_socket aliased to sharedSock must not probe shared as per-slot.
+    const aliasedVm = { ...baseVm, runtime: { type: 'host', codex_kernel_socket: sharedSock } }
+    sharedHealthHits = 0
+    const d1 = await diagnoseSlotServices(aliasedVm, { projectRoot: root, probes: makeProbes('shared') })
+    const k1 = d1.checks.find((c) => c.id === 'kernel')
+    assert.equal(d1.ok, false)
+    assert.equal(d1.first_failure, 'kernel')
+    assert.equal(k1.status, 'error')
+    assert.equal(k1.code, 'codex_kernel_down')
+    assert.equal(k1.detail.mode, 'shared')
+    assert.equal(k1.detail.error_code, 'account_unknown')
+    assert.equal(sharedHealthHits, 1, 'only the shared daemon health probe may hit sharedSock')
+
+    // 2. Even with owner=per-slot, runtime.codex_kernel_socket aliased to sharedSock must be rejected.
+    sharedHealthHits = 0
+    const d2 = await diagnoseSlotServices(aliasedVm, { projectRoot: root, probes: makeProbes('per-slot') })
+    const k2 = d2.checks.find((c) => c.id === 'kernel')
+    assert.equal(d2.ok, false)
+    assert.equal(k2.status, 'error')
+    assert.equal(k2.code, 'codex_kernel_down')
+    assert.equal(sharedHealthHits, 1)
+
+    // 3. Symlink at per-slot socket path pointing to sharedSock must be rejected.
+    fs.symlinkSync(sharedSock, slotSock)
+    sharedHealthHits = 0
+    const d3 = await diagnoseSlotServices(baseVm, { projectRoot: root, probes: makeProbes('per-slot') })
+    const k3 = d3.checks.find((c) => c.id === 'kernel')
+    assert.equal(d3.ok, false)
+    assert.equal(k3.status, 'error')
+    assert.equal(k3.code, 'codex_kernel_down')
+    assert.equal(sharedHealthHits, 1)
+    fs.unlinkSync(slotSock)
+
+    // 4. Separate per-slot listener returning shared-daemon ABI 2 health or mismatched vm_id must be rejected.
+    for (const [label, body] of [
+      ['shared abi 2 health', { ok: true, abi: 2, registry_state: 'ready', accounts: { total: 1 } }],
+      ['mismatched vm_id', { ok: true, abi: 1, vm_id: 'vm-other' }],
+    ]) {
+      const imposter = http.createServer((_req, res) => sendJson(res, 200, body))
+      await new Promise((resolve) => imposter.listen(slotSock, resolve))
+      try {
+        const d4 = await diagnoseSlotServices(baseVm, { projectRoot: root, probes: makeProbes('per-slot') })
+        const k4 = d4.checks.find((c) => c.id === 'kernel')
+        assert.equal(d4.ok, false, label)
+        assert.equal(k4.status, 'error', label)
+        assert.equal(k4.code, 'codex_kernel_down', label)
+      } finally {
+        await new Promise((resolve) => imposter.close(resolve))
+        fs.rmSync(slotSock, { force: true })
+      }
+    }
+  } finally {
+    await new Promise((resolve) => shared.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('P1-2: 503 ok:true, 204, and 200 invalid/empty JSON fail health and block recover reset (#4550)', async () => {
+  const http = await import('node:http')
+  const vm = {
+    id: 'vm-bad-health',
+    status: 'running',
+    platform: 'openai',
+    family: 'codex',
+    runtime: { type: 'host' },
+    codex: { has_access: true, has_refresh: true },
+    proxy: SOCKS,
+    schedulable: false,
+    unschedulable: { reason: 'runtime_start_failed' },
+  }
+  const root = project([vm])
+  const sharedRunDir = path.join(root, 'vms', 'run')
+  const slotRunDir = path.join(root, 'vms', vm.id, 'run')
+  fs.mkdirSync(sharedRunDir, { recursive: true })
+  fs.mkdirSync(slotRunDir, { recursive: true })
+  fs.writeFileSync(path.join(sharedRunDir, 'codex-shared-kernel.token'), 'shared-tok\n')
+  const sharedSock = path.join(sharedRunDir, 'codex-shared-kernel.sock')
+  const slotSock = path.join(slotRunDir, 'codex-kernel.sock')
+
+  let perSlotReply = { status: 503, body: JSON.stringify({ ok: true, abi: 1 }) }
+  const shared = http.createServer((req, res) => {
+    res.writeHead(req.url === '/internal/health' ? 200 : 404, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify(
+        req.url === '/internal/health'
+          ? { ok: true, abi: 2, registry_state: 'ready' }
+          : { error: { code: 'account_unknown', message: 'unknown account' } },
+      ),
+    )
+  })
+  const perSlot = http.createServer((_req, res) => {
+    res.writeHead(perSlotReply.status, { 'content-type': 'application/json' })
+    res.end(perSlotReply.body)
+  })
+  await new Promise((resolve) => shared.listen(sharedSock, resolve))
+  await new Promise((resolve) => perSlot.listen(slotSock, resolve))
+
+  const { codexHealth: _real, ...baseProbes } = healthyProbes()
+  const probesFor = (mode) => ({
+    ...baseProbes,
+    codexMode: () => mode,
+    sharedCodexInfo: () => ({ mode: 'shared', running: true, abi: 2, socketPath: sharedSock, tokenPath: null }),
+    codexTracked: () => true,
+    codexOwner: () => 'per-slot',
+    computerProfile: () => ({ device: { installation_id: 'fixture' } }),
+  })
+
+  try {
+    for (const [label, reply] of [
+      ['503 with ok:true', { status: 503, body: JSON.stringify({ ok: true, abi: 1 }) }],
+      ['204 empty body', { status: 204, body: '' }],
+      ['200 invalid json', { status: 200, body: '<html>bad gateway</html>' }],
+      ['200 empty body', { status: 200, body: '' }],
+      ['200 missing ok:true', { status: 200, body: JSON.stringify({ abi: 1, proxy_ok: true }) }],
+    ]) {
+      perSlotReply = reply
+      for (const mode of ['shared', 'per-slot']) {
+        const d = await diagnoseSlotServices(vm, { projectRoot: root, probes: probesFor(mode) })
+        const k = d.checks.find((c) => c.id === 'kernel')
+        assert.equal(d.ok, false, `${mode} ${label}`)
+        assert.equal(k.status, 'error', `${mode} ${label}`)
+        assert.equal(k.code, 'codex_kernel_down', `${mode} ${label}`)
+      }
+    }
+
+    // Recovery must NOT reset watchdog or clear unschedulable when per-slot returns 503 + ok:true.
+    perSlotReply = { status: 503, body: JSON.stringify({ ok: true, abi: 1 }) }
+    const { events, watchdog } = recorder()
+    const rec = await recoverSlot({
+      projectRoot: root,
+      id: vm.id,
+      proxyPool: {},
+      watchdog,
+      ops: {
+        stopSlot: async () => ({ ok: true, action: 'stopped' }),
+        powerOn: async () => ({ ok: true, boot: { ok: true, host: true, kernel: { ok: true } } }),
+        diagnose: (current) => diagnoseSlotServices(current, { projectRoot: root, probes: probesFor('shared') }),
+        settleMs: 0,
+      },
+    })
+    assert.equal(rec.ok, true)
+    assert.equal(rec.report.ok, false, 'unhealthy 503 ok:true must fail recovery diagnosis')
+    assert.equal(
+      events.some((e) => e.startsWith('reset:')),
+      false,
+      'watchdog must not be reset on unhealthy per-slot kernel',
+    )
+    const after = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vm.id}.json`), 'utf8'))
+    assert.equal(after.unschedulable?.reason, 'runtime_start_failed', 'unschedulable must remain set')
+  } finally {
+    await new Promise((resolve) => shared.close(resolve))
+    await new Promise((resolve) => perSlot.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('P2-2: shared 404 preserves top-level code and 0.5.9 nested error.code (#4550)', async () => {
+  const http = await import('node:http')
+  const vm = {
+    id: 'vm-errcode',
+    status: 'running',
+    platform: 'openai',
+    family: 'codex',
+    runtime: { type: 'host' },
+    codex: { has_access: true, has_refresh: true },
+    proxy: SOCKS,
+  }
+  const root = project([vm])
+  const sharedRunDir = path.join(root, 'vms', 'run')
+  const slotRunDir = path.join(root, 'vms', vm.id, 'run')
+  fs.mkdirSync(sharedRunDir, { recursive: true })
+  fs.mkdirSync(slotRunDir, { recursive: true })
+  fs.writeFileSync(path.join(sharedRunDir, 'codex-shared-kernel.token'), 'shared-tok\n')
+  const sharedSock = path.join(sharedRunDir, 'codex-shared-kernel.sock')
+  const slotSock = path.join(slotRunDir, 'codex-kernel.sock')
+
+  let notFoundBody = { ok: false, code: 'account_unknown' }
+  const shared = http.createServer((req, res) => {
+    res.writeHead(req.url === '/internal/health' ? 200 : 404, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify(
+        req.url === '/internal/health' ? { ok: true, abi: 2, registry_state: 'ready' } : notFoundBody,
+      ),
+    )
+  })
+  const perSlot = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, abi: 1, vm_id: vm.id, proxy_ok: true }))
+  })
+  await new Promise((resolve) => shared.listen(sharedSock, resolve))
+  await new Promise((resolve) => perSlot.listen(slotSock, resolve))
+
+  const { codexHealth: _real, ...baseProbes } = healthyProbes()
+  const probes = {
+    ...baseProbes,
+    codexMode: () => 'shared',
+    sharedCodexInfo: () => ({ mode: 'shared', running: true, abi: 2, socketPath: sharedSock, tokenPath: null }),
+    codexTracked: () => true,
+    codexOwner: () => 'per-slot',
+    computerProfile: () => ({ device: { installation_id: 'fixture' } }),
+  }
+
+  try {
+    for (const [label, body] of [
+      ['top-level code', { ok: false, code: 'account_unknown' }],
+      ['0.5.9 nested error.code', { error: { code: 'account_unknown', message: 'unknown account vm-errcode' } }],
+    ]) {
+      notFoundBody = body
+      const d = await diagnoseSlotServices(vm, { projectRoot: root, probes })
+      const k = d.checks.find((c) => c.id === 'kernel')
+      assert.equal(k.code, 'codex_kernel_per_slot_fallback', label)
+      assert.equal(k.detail.shared_account, 'account_unknown', `${label}: must not collapse to http_404`)
+    }
+  } finally {
+    await new Promise((resolve) => shared.close(resolve))
+    await new Promise((resolve) => perSlot.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
 })

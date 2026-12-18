@@ -2728,15 +2728,14 @@ export async function workerHealth(exec, { timeoutMs = 3000, signal, requireInte
     })
     const body = parseJson(await readAll(response, 1024 * 1024))
     const status = response.statusCode || 0
-    const ok = status === 200 && body?.ok === true
-    const health = { ok, status, ...body }
+    const bodyObj = body && typeof body === 'object' && !Array.isArray(body) ? body : null
+    const ok = status === 200 && bodyObj?.ok === true
+    const health = { ...(bodyObj || {}), ok, status }
     // Transport metadata is client-owned, never supplied by the response body.
     delete health.internalTokenAuthenticated
     if (requireInternalToken) {
-      health.ok = ok
-      health.status = status
       // CRAG v3.0.8 includes effective_config only on token-authenticated internal health.
-      const effectiveConfig = body?.effective_config
+      const effectiveConfig = bodyObj?.effective_config
       const crag =
         health.runtime_variant === 'crag-v2' ||
         (health.runtime_variant == null && health.dataplane === 'crag' && health.kernel_version === 'v2')
