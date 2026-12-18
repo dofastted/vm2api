@@ -528,7 +528,84 @@ describe('Chrome autofill suppression outside auth', () => {
     expect(allowAutofillFiles).toEqual(['auth/login-page.tsx'])
     expect(formsWithoutOff).toEqual([])
   })
+
+  it('forbids autoFocus inside ConfirmDialog children in account/two-factor-pane.tsx (autoFocus lets Radix skip onOpenAutoFocus, breaking returnFocusRef)', () => {
+    const featuresRoot = path.resolve(import.meta.dirname, '../features')
+    const files = collectTsxFiles(featuresRoot)
+    const confirmAutoFocusFiles: string[] = []
+    let checkedTwoFactorPane = false
+
+    for (const file of files) {
+      const rel = path.relative(featuresRoot, file).replace(/\\/g, '/')
+      if (rel !== 'account/two-factor-pane.tsx') continue
+      const source = readFileSync(file, 'utf8')
+      const childrenBlocks = collectConfirmDialogChildren(source)
+      if (childrenBlocks.length > 0) checkedTwoFactorPane = true
+      if (childrenBlocks.some((block) => /\bautoFocus\b/.test(block))) {
+        confirmAutoFocusFiles.push(rel)
+      }
+    }
+
+    expect(checkedTwoFactorPane).toBe(true)
+    expect(confirmAutoFocusFiles).toEqual([])
+  })
 })
+
+function collectConfirmDialogChildren(source: string): string[] {
+  const blocks: string[] = []
+  let cursor = 0
+  while (cursor < source.length) {
+    const start = source.indexOf('<ConfirmDialog', cursor)
+    if (start < 0) break
+    const afterTag = source[start + '<ConfirmDialog'.length]
+    if (afterTag && !/[\s>/]/.test(afterTag)) {
+      cursor = start + '<ConfirmDialog'.length
+      continue
+    }
+    let i = start + '<ConfirmDialog'.length
+    let braceDepth = 0
+    let quote: string | null = null
+    let tagEnd = -1
+    let selfClosing = false
+    while (i < source.length) {
+      const ch = source[i]!
+      if (quote) {
+        if (ch === '\\') {
+          i += 2
+          continue
+        }
+        if (ch === quote) quote = null
+      } else if (ch === "'" || ch === '"' || ch === '`') {
+        quote = ch
+      } else if (ch === '{') {
+        braceDepth++
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1)
+      } else if (braceDepth === 0) {
+        if (source.slice(i, i + 2) === '/>') {
+          tagEnd = i + 2
+          selfClosing = true
+          break
+        }
+        if (ch === '>') {
+          tagEnd = i + 1
+          break
+        }
+      }
+      i++
+    }
+    if (tagEnd < 0) break
+    if (selfClosing) {
+      cursor = tagEnd
+      continue
+    }
+    const closeIdx = source.indexOf('</ConfirmDialog>', tagEnd)
+    if (closeIdx < 0) break
+    blocks.push(source.slice(tagEnd, closeIdx))
+    cursor = closeIdx + '</ConfirmDialog>'.length
+  }
+  return blocks
+}
 
 describe('web-ux foundation primitives', () => {
   it('adds destructive-outline button variant with destructive semantic classes and standard focus ring', () => {

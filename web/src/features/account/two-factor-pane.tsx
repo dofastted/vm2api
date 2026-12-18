@@ -593,7 +593,6 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
               id='twofa-confirm-password'
               type='password'
               autoComplete='current-password'
-              autoFocus
               aria-invalid={Boolean(formError)}
               aria-describedby={
                 formError
