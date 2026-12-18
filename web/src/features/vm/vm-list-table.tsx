@@ -1245,6 +1245,11 @@ function ProdCell({
   split = false,
   showSlotCode = true,
   theme = 'default',
+  expanded = false,
+  detailId,
+  selectable = false,
+  onPrimaryAction,
+  onPrimaryShiftEnter,
 }: {
   vm: Vm
   now: number
@@ -1254,6 +1259,11 @@ function ProdCell({
   split?: boolean
   showSlotCode?: boolean
   theme?: VmPageTheme
+  expanded?: boolean
+  detailId?: string
+  selectable?: boolean
+  onPrimaryAction?: (e: MouseEvent<HTMLButtonElement>) => void
+  onPrimaryShiftEnter?: () => void
 }) {
   const truncatePrimary = customWidth || mobile
   const email = slotRawEmail(vm)
@@ -1291,53 +1301,66 @@ function ProdCell({
           {plan}
         </span>
       ) : null}
-      {email ? (
-        <>
-          <span
-            className={cn(
-              'font-semibold',
-              truncatePrimary ? 'min-w-0 flex-1 truncate' : 'shrink-0'
-            )}
-            title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
-          >
-            {email}
-          </span>
-          {!mobile && customName ? (
-            <span
-              className={cn(
-                'text-[11px] text-muted-foreground',
-                customWidth ? 'min-w-0 shrink truncate' : 'shrink-0'
-              )}
-              title={vm.gemini ? `${customName} · ${vm.id}` : primaryTitle}
-            >
-              {customName}
-            </span>
-          ) : null}
-        </>
-      ) : (
+      <button
+        type='button'
+        data-vm-row-trigger
+        aria-expanded={selectable ? undefined : expanded}
+        aria-controls={selectable ? undefined : detailId}
+        onClick={onPrimaryAction}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' && e.shiftKey && onPrimaryShiftEnter) {
+            e.preventDefault()
+            onPrimaryShiftEnter()
+          }
+        }}
+        className={cn(
+          'flex min-h-6 cursor-pointer items-center text-left hover:underline focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11',
+          truncatePrimary
+            ? cn('min-w-0', (email || mobile || vm.gemini) && 'flex-1')
+            : 'shrink-0'
+        )}
+        title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
+      >
         <span
           className={cn(
-            isUnboundPrimary
+            !email && isUnboundPrimary
               ? 'font-medium text-muted-foreground'
               : 'font-semibold',
             truncatePrimary
-              ? cn('min-w-0 truncate', (mobile || vm.gemini) && 'flex-1')
+              ? cn(
+                  'min-w-0 truncate',
+                  (email || mobile || vm.gemini) && 'flex-1'
+                )
               : 'shrink-0'
           )}
-          title={vm.gemini ? primaryTitle || vm.id : primaryTitle}
         >
-          {fallbackPrimary}
+          {email || fallbackPrimary}
         </span>
-      )}
-      {/* 多枚次要徽章在浮层内横滚，避免被槽位格裁掉或撑宽首列；窄屏（<md）走展开明细或「次要信息常显」。 */}
+      </button>
+      {email && customName ? (
+        <span
+          className={cn(
+            'text-[11px] text-muted-foreground',
+            mobile
+              ? 'max-w-[3.5rem] shrink-0 truncate'
+              : customWidth
+                ? 'min-w-0 shrink truncate'
+                : 'shrink-0'
+          )}
+          title={vm.gemini ? `${customName} · ${vm.id}` : primaryTitle}
+        >
+          {customName}
+        </span>
+      ) : null}
+      {/* 多枚次要徽章在行尾流式预留空间并可横滚，避免压盖长邮箱或被裁切；窄屏（<md）走展开明细或「次要信息常显」。 */}
       {!split && !mobile ? (
         <span
           data-unpinned-exit-overlay
           className={cn(
-            'pointer-events-none absolute top-1/2 right-1.5 z-[3] flex max-w-[calc(100%-12px)] -translate-y-1/2 items-center gap-1.5 overflow-x-auto rounded-md bg-[var(--row-bg)] pl-2 shadow-[-10px_0_10px_-2px_var(--row-bg)]',
+            'ml-auto flex max-w-[55%] shrink-0 items-center gap-1.5 overflow-x-auto pl-2',
             'opacity-0 transition-opacity duration-150 motion-reduce:transition-none',
-            'group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100 group-aria-expanded:pointer-events-auto group-aria-expanded:opacity-100',
-            'pointer-coarse:pointer-events-auto pointer-coarse:static pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:bg-transparent pointer-coarse:pl-1 pointer-coarse:opacity-100 pointer-coarse:shadow-none',
+            'group-focus-within:opacity-100 group-hover:opacity-100 group-aria-expanded:opacity-100',
+            'pointer-coarse:pl-1 pointer-coarse:opacity-100',
             !customWidth && 'pointer-coarse:max-w-none'
           )}
         >
@@ -1886,7 +1909,7 @@ function ColResizer({
       aria-label='拖拽调整该列宽度，双击或按 Home 键恢复默认'
       aria-valuemin={DATA_COL_MIN_WIDTH}
       aria-valuemax={DATA_COL_MAX_WIDTH}
-      aria-valuenow={width}
+      aria-valuenow={width ?? DATA_COL_MIN_WIDTH}
       tabIndex={0}
       data-col-resizer={id}
       draggable={false}
@@ -2159,36 +2182,55 @@ export function VmTable({
       return next
     })
   const toggle = (id: string) => setOpen(id, !expanded.has(id))
-  const onRowClick = (e: MouseEvent<HTMLDivElement>, vm: Vm) => {
-    if ((e.target as HTMLElement).closest(ROW_INTERACTIVE)) return
-    if (String(window.getSelection?.() ?? '')) return
+  const runRowAction = (e: { shiftKey?: boolean }, vm: Vm) => {
+    if (
+      typeof window !== 'undefined' &&
+      String(window.getSelection?.() ?? '')
+    ) {
+      return
+    }
     if (selection) {
-      selection.onToggle(vm.id, e.shiftKey)
+      selection.onToggle(vm.id, Boolean(e.shiftKey))
       return
     }
     toggle(vm.id)
   }
-  const onRowKey = (e: KeyboardEvent<HTMLDivElement>, vm: Vm) => {
-    if (e.target !== e.currentTarget) return
-    if (e.key === 'Enter' && e.shiftKey) {
+  const onRowClick = (e: MouseEvent<HTMLElement>, vm: Vm) => {
+    if ((e.target as HTMLElement).closest(ROW_INTERACTIVE)) return
+    runRowAction(e, vm)
+  }
+  const onRowKeyDown = (e: KeyboardEvent<HTMLElement>, vm: Vm) => {
+    const target = e.target as HTMLElement
+    if (
+      target.closest(
+        '[role="menu"],[role="dialog"],[role="alertdialog"],[role="listbox"]'
+      )
+    ) {
+      return
+    }
+    if (e.key === 'Escape' && expanded.has(vm.id)) {
       e.preventDefault()
-      actions.openDetail(vm)
-    } else if (selection && e.key === ' ') {
-      e.preventDefault()
-      selection.onToggle(vm.id, e.shiftKey)
-    } else if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault()
-      toggle(vm.id)
-    } else if (e.key === 'Escape') {
       setOpen(vm.id, false)
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      const list = [
-        ...(e.currentTarget
-          .closest('[data-vm-table]')
-          ?.querySelectorAll<HTMLElement>('[data-vm-row]') ?? []),
-      ]
-      const next =
-        list[list.indexOf(e.currentTarget) + (e.key === 'ArrowDown' ? 1 : -1)]
+      ;(
+        e.currentTarget.querySelector(
+          '[data-vm-row-trigger]'
+        ) as HTMLElement | null
+      )?.focus()
+      return
+    }
+    if (
+      (e.key === 'ArrowDown' || e.key === 'ArrowUp') &&
+      target.hasAttribute('data-vm-row-trigger')
+    ) {
+      const table = e.currentTarget.closest('[role="table"]')
+      const triggers = table
+        ? Array.from(
+            table.querySelectorAll<HTMLElement>('[data-vm-row-trigger]')
+          )
+        : []
+      const idx = triggers.indexOf(target)
+      if (idx < 0) return
+      const next = triggers[idx + (e.key === 'ArrowDown' ? 1 : -1)]
       if (next) {
         e.preventDefault()
         next.focus()
@@ -2196,7 +2238,7 @@ export function VmTable({
     }
   }
 
-  const stickyLeft = 'relative bg-[var(--row-bg)] md:sticky md:z-[2]'
+  const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
   // 账号、出口单独成列只在「次要信息常显」时；不常显时不占槽位格宽度。
   const accountCol = pinSec
   const visibleCols = visibleColOrder(colOrder, accountCol).map((id) =>
@@ -2337,7 +2379,7 @@ export function VmTable({
                 role='columnheader'
                 className={cn(
                   stickyLeft,
-                  'flex items-center justify-center md:left-0'
+                  'left-0 flex items-center justify-center'
                 )}
               >
                 <Checkbox
@@ -2355,10 +2397,7 @@ export function VmTable({
             ) : null}
             <div
               role='columnheader'
-              className={cn(
-                stickyLeft,
-                selection ? 'md:left-[34px]' : 'md:left-0'
-              )}
+              className={cn(stickyLeft, selection ? 'left-[34px]' : 'left-0')}
             >
               <span className='sr-only'>详情页</span>
             </div>
@@ -2367,7 +2406,7 @@ export function VmTable({
               role='columnheader'
               className={cn(
                 stickyLeft,
-                selection ? 'md:left-[68px]' : 'md:left-[34px]',
+                selection ? 'left-[68px]' : 'left-[34px]',
                 'flex items-center justify-between border-r border-[color:var(--hairline)]',
                 isMobile ? 'px-1.5' : 'pr-3 pl-2'
               )}
@@ -2380,7 +2419,7 @@ export function VmTable({
                   aria-label='拖拽调整首列宽度，双击或按 Home 键恢复完整显示'
                   aria-valuemin={FIRST_COL_MIN_WIDTH}
                   aria-valuemax={FIRST_COL_MAX_WIDTH}
-                  aria-valuenow={firstColWidth ?? undefined}
+                  aria-valuenow={firstColWidth ?? FIRST_COL_DEFAULT_MIN}
                   tabIndex={0}
                   data-col-resizer='first'
                   title='拖拽调整首列宽度；双击或按 Home 恢复完整显示'
@@ -2548,12 +2587,16 @@ export function VmTable({
               <Fragment key={sec.key}>
                 {sec.head ? (
                   <div
+                    role='row'
                     className={cn(
-                      'col-span-full border-b',
+                      'col-span-full grid grid-cols-subgrid border-b',
                       isOps ? 'bg-[color:var(--ops-group-bg)]' : 'bg-muted/50'
                     )}
                   >
-                    <div className='sticky left-0 flex min-h-8 max-w-[calc(100vw-2rem)] flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1 text-[11.5px] text-muted-foreground md:h-8 md:w-max md:max-w-none md:flex-nowrap md:gap-4 md:py-0 md:whitespace-nowrap'>
+                    <div
+                      role='cell'
+                      className='sticky left-0 col-span-full flex min-h-8 max-w-[calc(100vw-2rem)] flex-wrap items-center gap-x-3 gap-y-1 px-2.5 py-1 text-[11.5px] text-muted-foreground md:h-8 md:w-max md:max-w-none md:flex-nowrap md:gap-4 md:py-0 md:whitespace-nowrap'
+                    >
                       <button
                         type='button'
                         aria-expanded={!isCol}
@@ -2631,9 +2674,6 @@ export function VmTable({
                       const open = expanded.has(vm.id)
                       const selected =
                         selection?.selectedIds.has(vm.id) ?? false
-                      const label = vm.gemini
-                        ? poolStatus(vm).text
-                        : scheduleStateLabel(vm)
                       const dim = vmManuallyOff(vm)
                       const detailId = `vm-row-detail-${vm.id}`
                       const max = claudeTier(vm).key === 'max'
@@ -2646,16 +2686,12 @@ export function VmTable({
                           <div
                             data-vm-row
                             role='row'
-                            tabIndex={0}
                             aria-expanded={open}
                             aria-selected={selection ? selected : undefined}
-                            aria-label={
-                              selection
-                                ? `${vm.id}，${label}。点击或按空格切换勾选`
-                                : `${vm.id}，${label}。Enter 展开明细，Shift+Enter 打开详情`
-                            }
+                            onClick={(e) => onRowClick(e, vm)}
+                            onKeyDown={(e) => onRowKeyDown(e, vm)}
                             className={cn(
-                              'group relative col-span-full grid cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] outline-none [--row-bg:var(--card)] focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:border-2 focus-visible:after:border-ring',
+                              'group relative col-span-full grid cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] [--row-bg:var(--card)]',
                               isOps ? 'h-[32px]' : 'h-[38px]',
                               isOps
                                 ? 'hover:[--row-bg:var(--ops-row-hover)]'
@@ -2667,29 +2703,22 @@ export function VmTable({
                               selected &&
                                 '[--row-bg:color-mix(in_oklab,var(--primary)_12%,var(--card))]'
                             )}
-                            onClick={(e) => onRowClick(e, vm)}
-                            onKeyDown={(e) => onRowKey(e, vm)}
                           >
                             {selection ? (
                               <div
                                 role='cell'
                                 className={cn(
                                   stickyLeft,
-                                  'flex items-center justify-center md:left-0',
+                                  'left-0 flex items-center justify-center',
                                   max &&
                                     'shadow-[inset_2px_0_0_var(--tier-max-border)]',
                                   vm.gemini &&
                                     'shadow-[inset_2px_0_0_var(--tier-gemini-border)]'
                                 )}
-                                onClick={(e) => {
-                                  e.stopPropagation()
-                                  selection.onToggle(vm.id, e.shiftKey)
-                                }}
                               >
                                 <Checkbox
                                   checked={selected}
                                   aria-label={`选择 ${vm.name || vm.id}`}
-                                  tabIndex={-1}
                                   onClick={(e) => {
                                     e.stopPropagation()
                                     selection.onToggle(vm.id, e.shiftKey)
@@ -2702,8 +2731,8 @@ export function VmTable({
                               className={cn(
                                 stickyLeft,
                                 selection
-                                  ? 'flex items-center justify-center md:left-[34px]'
-                                  : 'flex items-center justify-center md:left-0',
+                                  ? 'left-[34px] flex items-center justify-center'
+                                  : 'left-0 flex items-center justify-center',
                                 !selection &&
                                   max &&
                                   'shadow-[inset_2px_0_0_var(--tier-max-border)]',
@@ -2717,10 +2746,7 @@ export function VmTable({
                                 size='icon'
                                 variant='ghost'
                                 className={cn(
-                                  'size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-w-7',
-                                  isOps
-                                    ? 'pointer-coarse:after:min-h-8'
-                                    : 'pointer-coarse:after:min-h-9'
+                                  'size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
                                 )}
                                 title='打开详情页（Shift+Enter）'
                                 aria-label={`打开 ${vm.id} 详情页`}
@@ -2733,7 +2759,7 @@ export function VmTable({
                               role='cell'
                               className={cn(
                                 stickyLeft,
-                                selection ? 'md:left-[68px]' : 'md:left-[34px]',
+                                selection ? 'left-[68px]' : 'left-[34px]',
                                 'flex min-w-0 items-center overflow-hidden border-r border-[color:var(--hairline)] whitespace-nowrap',
                                 isMobile ? 'gap-1 px-1.5' : 'gap-1.5 px-2',
                                 dim && 'opacity-50'
@@ -2747,6 +2773,13 @@ export function VmTable({
                                 split={accountCol}
                                 showSlotCode={showSlotCode}
                                 theme={theme}
+                                expanded={open}
+                                detailId={detailId}
+                                selectable={Boolean(selection)}
+                                onPrimaryAction={(e) => runRowAction(e, vm)}
+                                onPrimaryShiftEnter={() =>
+                                  actions.openDetail(vm)
+                                }
                               />
                             </div>
                             {visibleCols.map((c) => (
@@ -2777,12 +2810,7 @@ export function VmTable({
                                 type='button'
                                 size='icon'
                                 variant='ghost'
-                                className={cn(
-                                  'size-6 text-muted-foreground pointer-coarse:after:min-w-7',
-                                  isOps
-                                    ? 'pointer-coarse:after:min-h-8'
-                                    : 'pointer-coarse:after:min-h-9'
-                                )}
+                                className='size-6 text-muted-foreground pointer-coarse:after:right-0 pointer-coarse:after:left-auto pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:translate-x-0'
                                 aria-expanded={open}
                                 aria-controls={detailId}
                                 aria-label={`${open ? '收起' : '展开'} ${vm.id} 明细`}
@@ -2799,18 +2827,14 @@ export function VmTable({
                               <span className={SEC}>
                                 <VmActionMenu
                                   vm={vm}
-                                  className={cn(
-                                    'pointer-coarse:size-7 pointer-coarse:after:min-w-7',
-                                    isOps
-                                      ? 'pointer-coarse:after:min-h-8'
-                                      : 'pointer-coarse:after:min-h-9'
-                                  )}
+                                  className='pointer-coarse:after:left-0 pointer-coarse:after:translate-x-0'
                                 />
                               </span>
                             </div>
                           </div>
                           {open ? (
                             <div
+                              role='row'
                               className={cn(
                                 'col-span-full',
                                 isOps
@@ -2818,7 +2842,10 @@ export function VmTable({
                                   : 'bg-muted/40'
                               )}
                             >
-                              <div className='sticky left-0 max-w-[calc(100vw-2rem)] md:static md:max-w-none'>
+                              <div
+                                role='cell'
+                                className='sticky left-0 max-w-[calc(100vw-2rem)] md:static md:max-w-none'
+                              >
                                 <VmRowDetail
                                   id={detailId}
                                   vm={vm}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import type { Vm } from '@/types/panel-vm'
 import { AlertTriangle, CheckCircle2, CircleSlash, XCircle } from 'lucide-react'
@@ -14,6 +14,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { SlotIdentity } from '@/components/platform-chip'
@@ -102,10 +103,18 @@ export function VmBatchDialog({
   const [progress, setProgress] = useState<VmBatchProgress | null>(null)
   const stopRef = useRef(false)
   const snapshotRef = useRef<Vm[]>([])
+  const [confirmSnapshot, setConfirmSnapshot] = useState<{
+    eligible: Vm[]
+    skipped: Array<{ vm: Vm; reason: string }>
+  }>({ eligible: [], skipped: [] })
+  const confirmInputId = useId()
 
-  // 每次打开新批量弹窗时重置本地交互状态并固定目标快照（避免轮询导致执行中目标列表漂移）。
+  // 每次打开新批量弹窗时重置本地交互状态并固定目标快照（避免轮询导致确认期间目标列表漂移）。
   useEffect(() => {
     if (!action) return
+    const locked = partitionBatchTargets(action, selectedVms)
+    setConfirmSnapshot(locked)
+    snapshotRef.current = locked.eligible
     setPhase('confirm')
     setResetMode('keep')
     setConfirmInput('')
@@ -113,18 +122,12 @@ export function VmBatchDialog({
     setStopRequested(false)
     setProgress(null)
     stopRef.current = false
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- 仅在批量动作弹窗打开时锁定目标快照
   }, [action])
 
-  const partition = useMemo(
-    () =>
-      action
-        ? partitionBatchTargets(action, selectedVms)
-        : { eligible: [], skipped: [] },
-    [action, selectedVms]
-  )
   const eligible =
-    phase === 'confirm' ? partition.eligible : snapshotRef.current
-  const skipped = phase === 'confirm' ? partition.skipped : []
+    phase === 'confirm' ? confirmSnapshot.eligible : snapshotRef.current
+  const skipped = phase === 'confirm' ? confirmSnapshot.skipped : []
 
   const hasRemoteDeleteTargets =
     action === 'delete' && eligible.some((vm) => !vm.gemini && !!vm.node_id)
@@ -163,7 +166,9 @@ export function VmBatchDialog({
   const confirmReady =
     !blocked && matchesBatchConfirmPhrase(action, eligible.length, confirmInput)
   const isDestructive =
-    meta.destructive || (action === 'reset' && resetMode === 'traits')
+    meta.destructive ||
+    action === 'recover' ||
+    (action === 'reset' && resetMode === 'traits')
 
   const invalidateAfterBatch = async (targets: readonly Vm[]) => {
     const hasGemini = targets.some((vm) => Boolean(vm.gemini))
@@ -199,7 +204,7 @@ export function VmBatchDialog({
 
   const startBatch = async () => {
     if (!confirmReady || phase !== 'confirm') return
-    const targets = partition.eligible.slice()
+    const targets = confirmSnapshot.eligible.slice()
     snapshotRef.current = targets
     stopRef.current = false
     setStopRequested(false)
@@ -396,15 +401,18 @@ export function VmBatchDialog({
 
             {phrase ? (
               <div className='space-y-1.5'>
-                <p className='text-xs text-muted-foreground'>
+                <Label
+                  htmlFor={confirmInputId}
+                  className='text-xs font-normal text-muted-foreground'
+                >
                   请输入{' '}
                   <code className='rounded bg-muted px-1.5 py-0.5 font-mono font-semibold text-foreground'>
                     {phrase}
                   </code>{' '}
                   以确认：
-                </p>
+                </Label>
                 <Input
-                  autoFocus
+                  id={confirmInputId}
                   autoComplete='off'
                   spellCheck={false}
                   placeholder={phrase}
@@ -424,8 +432,11 @@ export function VmBatchDialog({
 
         {phase === 'running' && progress ? (
           <div className='space-y-3 py-2'>
-            <Progress value={pct} />
-            <div className='flex items-center justify-between text-xs tabular-nums'>
+            <Progress value={pct} aria-label={`${meta.title}进度`} />
+            <div
+              role='status'
+              className='flex items-center justify-between text-xs tabular-nums'
+            >
               <span className='text-muted-foreground'>
                 进度 {progress.completed} / {progress.total}
                 {progress.currentId ? (
@@ -461,7 +472,10 @@ export function VmBatchDialog({
 
         {phase === 'summary' && progress && counts ? (
           <div className='space-y-3'>
-            <div className='flex flex-wrap gap-3 rounded-md border bg-muted/30 px-3 py-2 text-xs tabular-nums'>
+            <div
+              role='status'
+              className='flex flex-wrap gap-3 rounded-md border bg-muted/30 px-3 py-2 text-xs tabular-nums'
+            >
               <span className='inline-flex items-center gap-1 text-[color:var(--status-ok)]'>
                 <CheckCircle2 className='size-3.5' />
                 成功 {counts.succeeded}

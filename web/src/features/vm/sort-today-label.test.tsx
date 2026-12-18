@@ -695,9 +695,222 @@ describe('VM today sort wording and query convergence', () => {
   })
 })
 
-describe('OfficialCcCard cross-tab progress tracking', () => {
-  const defaultIsServer = environmentManager.isServer()
+const defaultIsServer = environmentManager.isServer()
 
+async function setupStatefulQueryHarness(opts?: {
+  retry?: boolean | number | ((failureCount: number, error: Error) => boolean)
+}) {
+  vi.resetModules()
+  const states: unknown[] = []
+  const refs: Array<{ current: unknown }> = []
+  const memos: Array<{ value: unknown; deps?: readonly unknown[] }> = []
+  const effects: Array<{
+    deps?: readonly unknown[]
+    cleanup?: (() => void) | void
+    fn: () => void | (() => void)
+  }> = []
+  const stores: Array<{
+    sub?: unknown
+    unsub?: (() => void) | void
+  }> = []
+  let cursor = { s: 0, r: 0, m: 0, e: 0, u: 0 }
+  let rerenderRequested = false
+  const sameDeps = (prev?: readonly unknown[], next?: readonly unknown[]) =>
+    !!prev &&
+    !!next &&
+    prev.length === next.length &&
+    prev.every((v, i) => Object.is(v, next[i]))
+
+  const actualReact = await vi.importActual<typeof import('react')>('react')
+  const seenQueryOpts: Array<{
+    queryKey?: readonly unknown[]
+    enabled?: boolean
+    subscribed?: boolean
+    refetchInterval?: unknown
+  }> = []
+  let hookImpls: {
+    useRef: <T>(v: T) => { current: T }
+    useEffect: (
+      fn: () => void | (() => void),
+      deps?: readonly unknown[]
+    ) => void
+    useSyncExternalStore: <T>(
+      sub: (cb: () => void) => () => void,
+      snap: () => T
+    ) => T
+  } = null!
+  const reactHooks = {
+    ...actualReact,
+    useState: (initial: unknown) => {
+      const idx = cursor.s++
+      if (idx >= states.length) {
+        states[idx] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      const setter = (next: unknown) => {
+        const prev = states[idx]
+        const resolved =
+          typeof next === 'function'
+            ? (next as (p: unknown) => unknown)(prev)
+            : next
+        if (!Object.is(prev, resolved)) {
+          states[idx] = resolved
+          rerenderRequested = true
+        }
+      }
+      return [states[idx], setter] as const
+    },
+    useRef: <T,>(initial: T) => {
+      const idx = cursor.r++
+      if (idx >= refs.length) refs[idx] = { current: initial }
+      return refs[idx] as { current: T }
+    },
+    useMemo: (factory: () => unknown, deps?: readonly unknown[]) => {
+      const idx = cursor.m++
+      const prev = memos[idx]
+      if (prev && sameDeps(prev.deps, deps)) return prev.value
+      const value = factory()
+      memos[idx] = { value, deps }
+      return value
+    },
+    useCallback: (fn: unknown, deps?: readonly unknown[]) => {
+      const idx = cursor.m++
+      const prev = memos[idx]
+      if (prev && sameDeps(prev.deps, deps)) return prev.value
+      memos[idx] = { value: fn, deps }
+      return fn
+    },
+    useEffect: (fn: () => void | (() => void), deps?: readonly unknown[]) => {
+      const idx = cursor.e++
+      const prev = effects[idx]
+      if (!prev || !sameDeps(prev.deps, deps)) {
+        effects[idx] = { ...prev, deps, fn }
+      }
+    },
+    useSyncExternalStore: <T,>(
+      subscribe: (cb: () => void) => () => void,
+      getSnapshot: () => T
+    ) => {
+      const idx = cursor.u++
+      const slot = (stores[idx] ??= {})
+      if (slot.sub !== subscribe) {
+        slot.unsub?.()
+        slot.sub = subscribe
+        slot.unsub = subscribe(() => {
+          rerenderRequested = true
+        })
+      }
+      return getSnapshot()
+    },
+  }
+  hookImpls = reactHooks
+  vi.doMock('react', () => reactHooks)
+
+  const actualApi =
+    await vi.importActual<typeof import('@/lib/api')>('@/lib/api')
+  const apiMock = vi.fn()
+  vi.doMock('@/lib/api', () => ({ ...actualApi, api: apiMock }))
+  const toastMock = {
+    success: vi.fn(),
+    error: vi.fn(),
+    info: vi.fn(),
+    warning: vi.fn(),
+  }
+  vi.doMock('sonner', () => ({ toast: toastMock }))
+
+  const actualRQ = await vi.importActual<
+    typeof import('@tanstack/react-query')
+  >('@tanstack/react-query')
+  const client = new actualRQ.QueryClient({
+    defaultOptions: { queries: { retry: opts?.retry ?? false } },
+  })
+  vi.doMock('@tanstack/react-query', () => ({
+    ...actualRQ,
+    useQueryClient: () => client,
+    useQuery: ((opts: {
+      queryKey?: readonly unknown[]
+      enabled?: boolean
+      subscribed?: boolean
+      refetchInterval?: unknown
+    }) => {
+      seenQueryOpts.push(opts)
+      const defaulted = client.defaultQueryOptions(opts as never)
+      const observerRef = hookImpls.useRef<InstanceType<
+        typeof actualRQ.QueryObserver<unknown, Error>
+      > | null>(null)
+      const observer = (observerRef.current ??= new actualRQ.QueryObserver<
+        unknown,
+        Error
+      >(client, defaulted))
+      const subscribe = reactHooks.useCallback(
+        (cb: () => void) =>
+          opts.subscribed === false ? () => {} : observer.subscribe(cb),
+        [observer, opts.subscribed === false]
+      ) as (cb: () => void) => () => void
+      hookImpls.useEffect(() => {
+        observer.setOptions(defaulted)
+      })
+      return hookImpls.useSyncExternalStore(subscribe, () =>
+        observer.getOptimisticResult(defaulted)
+      )
+    }) as typeof actualRQ.useQuery,
+    useMutation: ((opts: Record<string, unknown>) => {
+      const observerRef = hookImpls.useRef<InstanceType<
+        typeof actualRQ.MutationObserver
+      > | null>(null)
+      const observer = (observerRef.current ??= new actualRQ.MutationObserver(
+        client,
+        opts as never
+      ))
+      observer.setOptions(opts as never)
+      const subscribe = reactHooks.useCallback(
+        (cb: () => void) => observer.subscribe(cb),
+        [observer]
+      ) as (cb: () => void) => () => void
+      const result = hookImpls.useSyncExternalStore(subscribe, () =>
+        observer.getCurrentResult()
+      )
+      return {
+        ...result,
+        mutate: (vars: unknown) => {
+          void observer.mutate(vars as never).catch(() => {})
+        },
+      }
+    }) as unknown as typeof actualRQ.useMutation,
+  }))
+
+  const ranEffects = new WeakSet<object>()
+  const render = <P,>(component: (props: P) => ReactNode, props: P) => {
+    cursor = { s: 0, r: 0, m: 0, e: 0, u: 0 }
+    rerenderRequested = false
+    const tree = component(props) as ReactElement
+    for (const eff of effects) {
+      if (!ranEffects.has(eff)) {
+        ranEffects.add(eff)
+        eff.cleanup?.()
+        eff.cleanup = eff.fn()
+      }
+    }
+    return tree
+  }
+
+  const unmount = () => {
+    for (const slot of stores) slot.unsub?.()
+    for (const eff of effects) eff.cleanup?.()
+  }
+
+  return {
+    client,
+    apiMock,
+    toastMock,
+    seenQueryOpts,
+    render,
+    isRerenderRequested: () => rerenderRequested,
+    unmount,
+  }
+}
+
+describe('OfficialCcCard cross-tab progress tracking', () => {
   afterEach(() => {
     environmentManager.setIsServer(() => defaultIsServer)
     vi.useRealTimers()
@@ -708,221 +921,6 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
     vi.doUnmock('sonner')
     vi.doUnmock('@/lib/api')
   })
-
-  async function setupStatefulQueryHarness(opts?: {
-    retry?: boolean | number | ((failureCount: number, error: Error) => boolean)
-  }) {
-    vi.resetModules()
-    const states: unknown[] = []
-    const refs: Array<{ current: unknown }> = []
-    const memos: Array<{ value: unknown; deps?: readonly unknown[] }> = []
-    const effects: Array<{
-      deps?: readonly unknown[]
-      cleanup?: (() => void) | void
-      fn: () => void | (() => void)
-    }> = []
-    const stores: Array<{
-      sub?: unknown
-      unsub?: (() => void) | void
-    }> = []
-    let cursor = { s: 0, r: 0, m: 0, e: 0, u: 0 }
-    let rerenderRequested = false
-    const sameDeps = (prev?: readonly unknown[], next?: readonly unknown[]) =>
-      !!prev &&
-      !!next &&
-      prev.length === next.length &&
-      prev.every((v, i) => Object.is(v, next[i]))
-
-    const actualReact = await vi.importActual<typeof import('react')>('react')
-    const seenQueryOpts: Array<{
-      queryKey?: readonly unknown[]
-      enabled?: boolean
-      subscribed?: boolean
-      refetchInterval?: unknown
-    }> = []
-    let hookImpls: {
-      useRef: <T>(v: T) => { current: T }
-      useEffect: (
-        fn: () => void | (() => void),
-        deps?: readonly unknown[]
-      ) => void
-      useSyncExternalStore: <T>(
-        sub: (cb: () => void) => () => void,
-        snap: () => T
-      ) => T
-    } = null!
-    const reactHooks = {
-      ...actualReact,
-      useState: (initial: unknown) => {
-        const idx = cursor.s++
-        if (idx >= states.length) {
-          states[idx] =
-            typeof initial === 'function'
-              ? (initial as () => unknown)()
-              : initial
-        }
-        const setter = (next: unknown) => {
-          const prev = states[idx]
-          const resolved =
-            typeof next === 'function'
-              ? (next as (p: unknown) => unknown)(prev)
-              : next
-          if (!Object.is(prev, resolved)) {
-            states[idx] = resolved
-            rerenderRequested = true
-          }
-        }
-        return [states[idx], setter] as const
-      },
-      useRef: <T,>(initial: T) => {
-        const idx = cursor.r++
-        if (idx >= refs.length) refs[idx] = { current: initial }
-        return refs[idx] as { current: T }
-      },
-      useMemo: (factory: () => unknown, deps?: readonly unknown[]) => {
-        const idx = cursor.m++
-        const prev = memos[idx]
-        if (prev && sameDeps(prev.deps, deps)) return prev.value
-        const value = factory()
-        memos[idx] = { value, deps }
-        return value
-      },
-      useCallback: (fn: unknown, deps?: readonly unknown[]) => {
-        const idx = cursor.m++
-        const prev = memos[idx]
-        if (prev && sameDeps(prev.deps, deps)) return prev.value
-        memos[idx] = { value: fn, deps }
-        return fn
-      },
-      useEffect: (fn: () => void | (() => void), deps?: readonly unknown[]) => {
-        const idx = cursor.e++
-        const prev = effects[idx]
-        if (!prev || !sameDeps(prev.deps, deps)) {
-          effects[idx] = { ...prev, deps, fn }
-        }
-      },
-      useSyncExternalStore: <T,>(
-        subscribe: (cb: () => void) => () => void,
-        getSnapshot: () => T
-      ) => {
-        const idx = cursor.u++
-        const slot = (stores[idx] ??= {})
-        if (slot.sub !== subscribe) {
-          slot.unsub?.()
-          slot.sub = subscribe
-          slot.unsub = subscribe(() => {
-            rerenderRequested = true
-          })
-        }
-        return getSnapshot()
-      },
-    }
-    hookImpls = reactHooks
-    vi.doMock('react', () => reactHooks)
-
-    const actualApi =
-      await vi.importActual<typeof import('@/lib/api')>('@/lib/api')
-    const apiMock = vi.fn()
-    vi.doMock('@/lib/api', () => ({ ...actualApi, api: apiMock }))
-    const toastMock = {
-      success: vi.fn(),
-      error: vi.fn(),
-      info: vi.fn(),
-      warning: vi.fn(),
-    }
-    vi.doMock('sonner', () => ({ toast: toastMock }))
-
-    const actualRQ = await vi.importActual<
-      typeof import('@tanstack/react-query')
-    >('@tanstack/react-query')
-    const client = new actualRQ.QueryClient({
-      defaultOptions: { queries: { retry: opts?.retry ?? false } },
-    })
-    vi.doMock('@tanstack/react-query', () => ({
-      ...actualRQ,
-      useQueryClient: () => client,
-      useQuery: ((opts: {
-        queryKey?: readonly unknown[]
-        enabled?: boolean
-        subscribed?: boolean
-        refetchInterval?: unknown
-      }) => {
-        seenQueryOpts.push(opts)
-        const defaulted = client.defaultQueryOptions(opts as never)
-        const observerRef = hookImpls.useRef<InstanceType<
-          typeof actualRQ.QueryObserver<unknown, Error>
-        > | null>(null)
-        const observer = (observerRef.current ??= new actualRQ.QueryObserver<
-          unknown,
-          Error
-        >(client, defaulted))
-        const subscribe = reactHooks.useCallback(
-          (cb: () => void) =>
-            opts.subscribed === false ? () => {} : observer.subscribe(cb),
-          [observer, opts.subscribed === false]
-        ) as (cb: () => void) => () => void
-        hookImpls.useEffect(() => {
-          observer.setOptions(defaulted)
-        })
-        return hookImpls.useSyncExternalStore(subscribe, () =>
-          observer.getOptimisticResult(defaulted)
-        )
-      }) as typeof actualRQ.useQuery,
-      useMutation: ((opts: Record<string, unknown>) => {
-        const observerRef = hookImpls.useRef<InstanceType<
-          typeof actualRQ.MutationObserver
-        > | null>(null)
-        const observer = (observerRef.current ??= new actualRQ.MutationObserver(
-          client,
-          opts as never
-        ))
-        observer.setOptions(opts as never)
-        const subscribe = reactHooks.useCallback(
-          (cb: () => void) => observer.subscribe(cb),
-          [observer]
-        ) as (cb: () => void) => () => void
-        const result = hookImpls.useSyncExternalStore(subscribe, () =>
-          observer.getCurrentResult()
-        )
-        return {
-          ...result,
-          mutate: (vars: unknown) => {
-            void observer.mutate(vars as never).catch(() => {})
-          },
-        }
-      }) as unknown as typeof actualRQ.useMutation,
-    }))
-
-    const ranEffects = new WeakSet<object>()
-    const render = <P,>(component: (props: P) => ReactNode, props: P) => {
-      cursor = { s: 0, r: 0, m: 0, e: 0, u: 0 }
-      rerenderRequested = false
-      const tree = component(props) as ReactElement
-      for (const eff of effects) {
-        if (!ranEffects.has(eff)) {
-          ranEffects.add(eff)
-          eff.cleanup?.()
-          eff.cleanup = eff.fn()
-        }
-      }
-      return tree
-    }
-
-    const unmount = () => {
-      for (const slot of stores) slot.unsub?.()
-      for (const eff of effects) eff.cleanup?.()
-    }
-
-    return {
-      client,
-      apiMock,
-      toastMock,
-      seenQueryOpts,
-      render,
-      isRerenderRequested: () => rerenderRequested,
-      unmount,
-    }
-  }
 
   async function setupStatefulOfficialCcCard(opts?: {
     retry?: boolean | number | ((failureCount: number, error: Error) => boolean)
@@ -1514,6 +1512,180 @@ describe('OfficialCcCard cross-tab progress tracking', () => {
       expect(body.proxy_id).toBeUndefined()
     } finally {
       h.unmount()
+    }
+  })
+})
+
+describe('VM destructive action confirmations', () => {
+  afterEach(() => {
+    environmentManager.setIsServer(() => defaultIsServer)
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.resetModules()
+    vi.doUnmock('react')
+    vi.doUnmock('@tanstack/react-query')
+    vi.doUnmock('sonner')
+    vi.doUnmock('@/lib/api')
+  })
+
+  it('guards unbind proxy, circuit reset, and recover-state behind ConfirmDialog and destructive-outline triggers', async () => {
+    const findElements = (
+      node: ReactNode,
+      pred: (el: ReactElement<Record<string, unknown>>) => boolean
+    ): ReactElement<Record<string, unknown>>[] => {
+      const out: ReactElement<Record<string, unknown>>[] = []
+      const walk = (n: ReactNode) => {
+        if (!n || typeof n !== 'object') return
+        if (Array.isArray(n)) {
+          n.forEach(walk)
+          return
+        }
+        const el = n as ReactElement<Record<string, unknown>>
+        if (pred(el)) out.push(el)
+        if (el.props?.children) walk(el.props.children as ReactNode)
+      }
+      walk(node)
+      return out
+    }
+
+    {
+      const h = await setupStatefulQueryHarness()
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      const { ConfirmDialog } = await import('@/components/confirm-dialog')
+      const { Button } = await import('@/components/ui/button')
+      const { VmProxyTab } = await import('./detail-proxy-tab')
+      try {
+        const onUnbind = vi.fn(async () => true)
+        const proxyProps = {
+          vm: { id: 'vm-01', proxy_id: 'px-1' } as never,
+          proxy: { id: 'px-1', host: '1.2.3.4', port: 1080, ok: true } as never,
+          boundId: 'px-1',
+          free: [],
+          pool: [],
+          bindId: '',
+          canManage: true,
+          busy: () => false,
+          onBindIdChange: () => {},
+          onUnbind,
+          onAllocate: () => {},
+          onBind: () => {},
+          onProbe: () => {},
+          onGeo: () => {},
+        }
+        let proxyTree = h.render(VmProxyTab, proxyProps)
+        const unbindBtn = findElements(
+          proxyTree,
+          (el) =>
+            el.type === Button &&
+            el.props.variant === 'destructive-outline' &&
+            JSON.stringify(el.props.children).includes('解绑代理')
+        )[0]
+        expect(unbindBtn).toBeDefined()
+        ;(unbindBtn.props.onClick as () => void)()
+        expect(onUnbind).not.toHaveBeenCalled()
+        proxyTree = h.render(VmProxyTab, proxyProps)
+        const proxyDialog = findElements(
+          proxyTree,
+          (el) => el.type === ConfirmDialog && el.props.open === true
+        )[0]
+        expect(proxyDialog).toBeDefined()
+        await (proxyDialog.props.handleConfirm as () => Promise<void>)()
+        expect(onUnbind).toHaveBeenCalledTimes(1)
+      } finally {
+        h.unmount()
+      }
+    }
+
+    {
+      const h = await setupStatefulQueryHarness()
+      h.apiMock.mockResolvedValue({ ok: true })
+      const { ConfirmDialog } = await import('@/components/confirm-dialog')
+      const { Button } = await import('@/components/ui/button')
+      const { CircuitField } = await import('./detail-circuit-field')
+      try {
+        const circuitProps = {
+          vm: {
+            id: 'vm-01',
+            circuit: { state: 'open', failures: 3, threshold: 3 },
+          } as never,
+          now: Date.now(),
+        }
+        let circuitTree = h.render(CircuitField, circuitProps)
+        const resetBtn = findElements(
+          circuitTree,
+          (el) =>
+            el.type === Button &&
+            el.props.variant === 'destructive-outline' &&
+            JSON.stringify(el.props.children).includes('重置熔断')
+        )[0]
+        expect(resetBtn).toBeDefined()
+        ;(resetBtn.props.onClick as () => void)()
+        expect(h.apiMock).not.toHaveBeenCalled()
+        circuitTree = h.render(CircuitField, circuitProps)
+        const circuitDialog = findElements(
+          circuitTree,
+          (el) => el.type === ConfirmDialog && el.props.open === true
+        )[0]
+        expect(circuitDialog).toBeDefined()
+        ;(circuitDialog.props.handleConfirm as () => void)()
+        await new Promise((r) => setTimeout(r, 0))
+        expect(h.apiMock).toHaveBeenCalledWith(
+          '/api/panel/vms/vm-01/circuit/reset',
+          expect.objectContaining({ method: 'POST' })
+        )
+      } finally {
+        h.unmount()
+      }
+    }
+
+    {
+      const h = await setupStatefulQueryHarness()
+      h.client.setQueryData(['panel', 'me'], { role: 'admin' })
+      h.apiMock.mockResolvedValue({ ok: true })
+      const { ConfirmDialog } = await import('@/components/confirm-dialog')
+      const { VmActionsProvider } = await import('./vm-actions-provider')
+      try {
+        const slot = {
+          id: 'vm-01',
+          name: 'slot-1',
+          cooldown_until: Date.now() + 60_000,
+        }
+        let providerTree = h.render(VmActionsProvider, {
+          slots: [slot],
+          children: null,
+        })
+        h.apiMock.mockClear()
+        const ctxValue = (
+          providerTree as ReactElement<{
+            value: { recover: (vm: typeof slot) => void }
+          }>
+        ).props.value
+        ctxValue.recover(slot)
+        expect(h.apiMock).not.toHaveBeenCalledWith(
+          '/api/panel/vms/vm-01/cooldown/clear',
+          expect.anything()
+        )
+        providerTree = h.render(VmActionsProvider, {
+          slots: [slot],
+          children: null,
+        })
+        const recoverDialog = findElements(
+          providerTree,
+          (el) =>
+            el.type === ConfirmDialog &&
+            el.props.open === true &&
+            String(el.props.title).includes('清除冷却')
+        )[0]
+        expect(recoverDialog).toBeDefined()
+        ;(recoverDialog.props.handleConfirm as () => void)()
+        await new Promise((r) => setTimeout(r, 0))
+        expect(h.apiMock).toHaveBeenCalledWith(
+          '/api/panel/vms/vm-01/cooldown/clear',
+          expect.objectContaining({ method: 'POST' })
+        )
+      } finally {
+        h.unmount()
+      }
     }
   })
 })

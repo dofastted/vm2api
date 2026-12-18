@@ -18,20 +18,10 @@ import { copyText } from '@/lib/clipboard'
 import { fmtAgo, fmtBytes, fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isCodexVm, isHostRuntimeVm } from '@/lib/vm-kind'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from '@/components/ui/alert-dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   classifyGeoSource,
   formatGeminiGeoLocation,
@@ -154,7 +144,7 @@ function CodexPhysicalFeaturesCard({
   vm: Vm
   proxy?: VmProxySnap | null
   resetting?: boolean
-  onResetFingerprint?: () => void
+  onResetFingerprint?: () => Promise<boolean> | void
 }) {
   const [resetDialogOpen, setResetDialogOpen] = useState(false)
   const profile = vm.computer_profile ?? null
@@ -218,46 +208,33 @@ function CodexPhysicalFeaturesCard({
           ) : null}
         </div>
         {onResetFingerprint ? (
-          <AlertDialog open={resetDialogOpen} onOpenChange={setResetDialogOpen}>
-            <AlertDialogTrigger asChild>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                className='h-7 gap-1 px-2.5 text-xs'
-                loading={resetting}
-                disabled={resetting}
-              >
-                <RotateCcw className='size-3' />
-                重置硬件指纹
-              </Button>
-            </AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>确认重置硬件指纹？</AlertDialogTitle>
-                <AlertDialogDescription>
-                  将为 Codex 槽位「{vm.name || vm.id}」重新生成一套全新的原生{' '}
-                  {platformLabel} ({machineArch}) 电脑特征（hostname、MAC
-                  地址、系统发行版与硬件标识）及新的
-                  installation_id，并同步到宿主机 Codex 内核；已绑定的 OAuth
-                  凭证、出口代理与统计保持不变。
-                </AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel disabled={resetting}>取消</AlertDialogCancel>
-                <AlertDialogAction
-                  disabled={resetting}
-                  onClick={(event) => {
-                    event.preventDefault()
-                    setResetDialogOpen(false)
-                    onResetFingerprint()
-                  }}
-                >
-                  {resetting ? '重置中…' : '确认重置'}
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
+          <>
+            <Button
+              type='button'
+              size='sm'
+              variant='destructive-outline'
+              className='h-7 gap-1 px-2.5 text-xs'
+              loading={resetting}
+              onClick={() => setResetDialogOpen(true)}
+            >
+              <RotateCcw className='size-3' />
+              重置硬件指纹
+            </Button>
+            <ConfirmDialog
+              open={resetDialogOpen}
+              onOpenChange={setResetDialogOpen}
+              title='确认重置硬件指纹？'
+              desc={`将为 Codex 槽位「${vm.name || vm.id}」重新生成一套全新的原生 ${platformLabel} (${machineArch}) 电脑特征（hostname、MAC 地址、系统发行版与硬件标识）及新的 installation_id，并同步到宿主机 Codex 内核；已绑定的 OAuth 凭证、出口代理与统计保持不变。`}
+              confirmText='确认重置'
+              destructive
+              isLoading={resetting}
+              handleConfirm={() => {
+                void Promise.resolve(onResetFingerprint()).then(
+                  (ok) => ok !== false && setResetDialogOpen(false)
+                )
+              }}
+            />
+          </>
         ) : null}
       </CardHeader>
       <CardContent className='space-y-3 pt-1'>
@@ -441,7 +418,7 @@ export function VmPhysicalFeaturesCard({
   collecting?: boolean
   resetting?: boolean
   onCollect: () => void
-  onResetFingerprint?: () => void
+  onResetFingerprint?: () => Promise<boolean> | void
 }) {
   if (isCodexVm(vm)) {
     return (

@@ -1,3 +1,4 @@
+import type { RefObject } from 'react'
 import {
   Dialog,
   DialogContent,
@@ -15,15 +16,24 @@ export function CreateVmDialog({
   open,
   onOpenChange,
   nodeId,
+  returnFocusRef,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   /** 预选放在哪台机器（集群页「在这台机器上新建槽」）；空 = 本机。 */
   nodeId?: string
+  returnFocusRef?: RefObject<HTMLButtonElement | null>
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'>
+      <DialogContent
+        className='max-h-[90vh] overflow-y-auto sm:max-w-2xl'
+        onCloseAutoFocus={(e) => {
+          if (!returnFocusRef?.current) return
+          e.preventDefault()
+          returnFocusRef.current.focus()
+        }}
+      >
         <DialogHeader>
           <DialogTitle>创建槽位</DialogTitle>
           <DialogDescription>

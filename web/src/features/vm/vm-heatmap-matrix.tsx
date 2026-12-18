@@ -71,6 +71,11 @@ import { useNow } from '@/hooks/use-now'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
+import {
   GeminiCreditsBadge,
   GeminiHeatQuotaRow,
 } from '@/features/vm/gemini-account-quota'
@@ -95,8 +100,8 @@ import { VmRowDetail } from '@/features/vm/vm-row-detail'
 import { schedulingPriorityTextClass } from '@/features/vm/vm-type-visual'
 import { windowTiming } from '@/features/vm/window-timing'
 
-const CARD_INTERACTIVE =
-  'button, a, input, select, textarea, label, [role="switch"], [role="checkbox"], [role="menuitem"], [data-row-stop]'
+const HEAT_ICON_BTN =
+  'relative z-[1] inline-grid size-6 shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:size-8 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
 
 const SLOT_HEIGHT: Record<SlotState, string> = {
   ok: '55%',
@@ -387,7 +392,7 @@ function HeatCard({
   selection?: VmBatchSelection
   onToggle: () => void
   onOpenDetail: () => void
-  onCardKeyDown: (e: KeyboardEvent<HTMLDivElement>) => void
+  onCardKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => void
 }) {
   const vm = m.vm
   const label = scheduleStateLabel(vm)
@@ -469,8 +474,7 @@ function HeatCard({
           ? 'vm-heat-card-off'
           : ''
 
-  const onCardClick = (e: MouseEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest(CARD_INTERACTIVE)) return
+  const onCardClick = (e: MouseEvent<HTMLButtonElement>) => {
     if (String(window.getSelection?.() ?? '')) return
     if (selection) {
       selection.onToggle(vm.id, e.shiftKey)
@@ -488,16 +492,8 @@ function HeatCard({
   return (
     <div
       data-vm-heat-card={vm.id}
-      role='group'
-      tabIndex={0}
-      aria-expanded={open}
-      aria-selected={selection ? selected : undefined}
-      aria-label={`${m.displayName}，${style.zh}${reason ? `，${reason}` : ''}`}
-      onClick={onCardClick}
-      onKeyDown={onCardKeyDown}
       className={cn(
-        'vm-heat-card group relative grid cursor-pointer content-start gap-y-1 px-2 pt-[5px] pb-[6px] pl-[11px] text-[12px] outline-none',
-        'focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:rounded-[inherit] focus-visible:after:border-2 focus-visible:after:border-ring',
+        'vm-heat-card group relative grid content-start gap-y-1 px-2 pt-[5px] pb-[6px] pl-[11px] text-[12px]',
         isMax && 'vm-heat-card-max',
         isGemini && 'vm-heat-card-gemini',
         cardStatusCls,
@@ -505,20 +501,23 @@ function HeatCard({
           '[--row-bg:color-mix(in_oklab,var(--primary)_14%,var(--card))]'
       )}
     >
+      <button
+        type='button'
+        data-vm-heat-card-trigger={vm.id}
+        aria-expanded={selection ? undefined : open}
+        aria-pressed={selection ? selected : undefined}
+        aria-label={`${m.displayName}，${style.zh}${reason ? `，${reason}` : ''}`}
+        onClick={onCardClick}
+        onKeyDown={onCardKeyDown}
+        className='absolute inset-0 z-0 cursor-pointer rounded-[inherit] outline-none focus-visible:after:pointer-events-none focus-visible:after:absolute focus-visible:after:inset-0 focus-visible:after:z-[4] focus-visible:after:rounded-[inherit] focus-visible:after:border-2 focus-visible:after:border-ring'
+      />
       {/* k1: 详情按钮 / 勾选 + 状态图标 + 槽位名 + 套餐/内核/Credits + 全周期总消耗 + 展开/菜单 */}
       <div className='flex min-h-5 min-w-0 flex-wrap items-center gap-x-[3px] gap-y-1 sm:h-5 sm:flex-nowrap sm:whitespace-nowrap pointer-coarse:min-h-8'>
         {selection ? (
-          <span
-            className='-ml-1 inline-flex size-[22px] shrink-0 items-center justify-center pointer-coarse:ml-0 pointer-coarse:size-8'
-            onClick={(e) => {
-              e.stopPropagation()
-              selection.onToggle(vm.id, e.shiftKey)
-            }}
-          >
+          <span className='relative z-[1] -ml-1 inline-flex size-6 shrink-0 items-center justify-center pointer-coarse:ml-0 pointer-coarse:size-8'>
             <Checkbox
               checked={selected}
               aria-label={`选择 ${m.displayName}`}
-              tabIndex={-1}
               onClick={(e) => {
                 e.stopPropagation()
                 selection.onToggle(vm.id, e.shiftKey)
@@ -526,15 +525,19 @@ function HeatCard({
             />
           </span>
         ) : (
-          <button
-            type='button'
-            onClick={onOpenDetail}
-            aria-label={`打开 ${m.displayName} 详情页`}
-            title='打开详情页（Shift+Enter）'
-            className='relative -ml-[5px] inline-grid size-[22px] shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:ml-0 pointer-coarse:size-8 pointer-coarse:after:absolute pointer-coarse:after:-inset-1'
-          >
-            <ExternalLink className='size-3.5' />
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type='button'
+                onClick={onOpenDetail}
+                aria-label={`打开 ${m.displayName} 详情页`}
+                className={cn(HEAT_ICON_BTN, '-ml-[5px] pointer-coarse:ml-0')}
+              >
+                <ExternalLink className='size-3.5' />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent>打开详情页（Shift+Enter）</TooltipContent>
+          </Tooltip>
         )}
         <span
           className={cn(
@@ -611,23 +614,32 @@ function HeatCard({
         >
           {fmtUsd(m.spend, 2)}
         </b>
-        <button
-          type='button'
-          aria-expanded={open}
-          aria-controls={detailId}
-          aria-label={`${open ? '收起' : '展开'} ${m.displayName} 明细`}
-          title='展开明细（Enter）'
-          onClick={onToggle}
-          className='relative inline-grid size-[22px] shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:size-8 pointer-coarse:after:absolute pointer-coarse:after:-inset-1'
-        >
-          <ChevronDown
-            className={cn(
-              'size-3.5 transition-transform duration-150 motion-reduce:transition-none',
-              open && 'rotate-180'
-            )}
-          />
-        </button>
-        <VmActionMenu vm={vm} className='pointer-coarse:size-8' />
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type='button'
+              aria-expanded={open}
+              aria-controls={detailId}
+              aria-label={`${open ? '收起' : '展开'} ${m.displayName} 明细`}
+              onClick={onToggle}
+              className={HEAT_ICON_BTN}
+            >
+              <ChevronDown
+                className={cn(
+                  'size-3.5 transition-transform duration-150 motion-reduce:transition-none',
+                  open && 'rotate-180'
+                )}
+              />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent>
+            {open ? '收起明细（Enter）' : '展开明细（Enter）'}
+          </TooltipContent>
+        </Tooltip>
+        <VmActionMenu
+          vm={vm}
+          className='relative z-[1] pointer-coarse:size-8'
+        />
       </div>
 
       {/* k2: 48 格 24h 健康时间线（铺满宽度）+ 成功率 + ok/req */}
@@ -696,7 +708,10 @@ function HeatCard({
 
       {/* k4: 调度开关 + 优先级 + 原因/代理 + 微缩数字（今/席/排/飞） */}
       <div className='flex min-h-4 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 text-[11px] sm:h-4 sm:flex-nowrap sm:whitespace-nowrap pointer-coarse:min-h-7'>
-        <SchedulableSwitch {...vmSchedulableProps(vm)} />
+        <SchedulableSwitch
+          {...vmSchedulableProps(vm)}
+          className='relative z-[1]'
+        />
         <span
           className={cn(
             'shrink-0 rounded-[3px] px-1 font-mono text-[10.5px] leading-[1.45] font-bold tabular-nums',
@@ -744,7 +759,7 @@ function HeatCard({
                   target='_blank'
                   rel='noopener noreferrer'
                   onClick={(e) => e.stopPropagation()}
-                  className='inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
+                  className='relative z-[1] inline-flex items-center gap-0.5 underline underline-offset-2 hover:opacity-80'
                 >
                   {googleBadge.urlLabel}
                   <ExternalLink className='size-2.5 shrink-0' aria-hidden />
@@ -948,7 +963,7 @@ export function VmHeatmapMatrix({
     })).filter((s) => s.items.length > 0)
   }, [cards, grouped])
 
-  const onCardKeyDown = (e: KeyboardEvent<HTMLDivElement>, vm: Vm) => {
+  const onCardKeyDown = (e: KeyboardEvent<HTMLButtonElement>, vm: Vm) => {
     if (e.target !== e.currentTarget) return
     if (e.key === 'Enter' && e.shiftKey) {
       e.preventDefault()
@@ -958,11 +973,6 @@ export function VmHeatmapMatrix({
     if (selection && e.key === ' ') {
       e.preventDefault()
       selection.onToggle(vm.id, e.shiftKey)
-      return
-    }
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault()
-      toggle(vm.id)
       return
     }
     if (e.key === 'Escape') {
@@ -977,30 +987,32 @@ export function VmHeatmapMatrix({
     ) {
       const container = e.currentTarget.closest('[data-vm-heatmap-matrix]')
       const allCards = [
-        ...(container?.querySelectorAll<HTMLElement>('[data-vm-heat-card]') ??
-          []),
+        ...(container?.querySelectorAll<HTMLElement>(
+          '[data-vm-heat-card-trigger]'
+        ) ?? []),
       ]
       const i = allCards.indexOf(e.currentTarget)
       if (i < 0) return
-      e.preventDefault()
+      let target: HTMLElement | undefined
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-        const x = e.currentTarget.offsetLeft
+        const curRect = e.currentTarget.getBoundingClientRect()
         const dir = e.key === 'ArrowDown' ? 1 : -1
-        const cand = allCards.filter(
-          (el) =>
-            el.offsetLeft === x &&
-            (dir > 0
-              ? el.offsetTop > e.currentTarget.offsetTop
-              : el.offsetTop < e.currentTarget.offsetTop)
-        )
-        const target = dir > 0 ? cand[0] : cand[cand.length - 1]
-        if (target) {
-          target.focus()
-          return
-        }
+        const cand = allCards.filter((el) => {
+          const r = el.getBoundingClientRect()
+          return (
+            Math.abs(r.left - curRect.left) <= 16 &&
+            (dir > 0 ? r.top > curRect.top + 4 : r.top < curRect.top - 4)
+          )
+        })
+        target = dir > 0 ? cand[0] : cand[cand.length - 1]
+      } else {
+        const step = e.key === 'ArrowRight' ? 1 : -1
+        target = allCards[i + step]
       }
-      const step = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? 1 : -1
-      allCards[i + step]?.focus()
+      if (target) {
+        e.preventDefault()
+        target.focus()
+      }
     }
   }
 
@@ -1076,10 +1088,7 @@ export function VmHeatmapMatrix({
             </button>
           )
         })}
-        <div
-          aria-label='图例'
-          className='ml-auto hidden flex-wrap items-center gap-3 text-[11px] text-muted-foreground lg:flex'
-        >
+        <div className='ml-auto hidden flex-wrap items-center gap-3 text-[11px] text-muted-foreground lg:flex'>
           <span className='inline-flex items-end gap-1'>
             <i
               className='inline-block h-[7px] w-1.5'

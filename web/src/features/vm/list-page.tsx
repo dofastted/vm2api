@@ -4,6 +4,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -383,6 +384,7 @@ export function VmListPage() {
   const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
   const [createOpened, setCreateOpened] = useState(false)
+  const createBtnRef = useRef<HTMLButtonElement>(null)
   if (createOpen && !createOpened) setCreateOpened(true)
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
@@ -613,6 +615,7 @@ export function VmListPage() {
       ) : null}
       {canCreate ? (
         <Button
+          ref={createBtnRef}
           size={isOpsTheme ? 'sm' : 'default'}
           onClick={() => setCreateOpen(true)}
         >
@@ -658,7 +661,8 @@ export function VmListPage() {
             onFilter={setFilter}
           />
         )}
-        <div
+        <search
+          aria-label='筛选与视图工具栏'
           className={cn(
             'flex flex-wrap items-center gap-2',
             isOpsTheme ? 'mb-2.5' : 'mb-4'
@@ -682,6 +686,7 @@ export function VmListPage() {
             data-1p-ignore
             data-lpignore='true'
             data-bwignore
+            aria-label='搜索槽位'
             placeholder='搜索编号 / 邮箱 / 名称 / 供应商 / 代理'
             value={q}
             onChange={(e) => setQ(e.target.value)}
@@ -890,7 +895,7 @@ export function VmListPage() {
               </>
             )}
           </div>
-        </div>
+        </search>
         {canBatch && batchMode ? (
           <VmBatchBar
             visibleVms={list}
@@ -1030,7 +1035,6 @@ export function VmListPage() {
           ]}
         />
         <Input
-          autoFocus
           autoComplete='off'
           spellCheck={false}
           placeholder={resetTarget?.id}
@@ -1104,7 +1108,6 @@ export function VmListPage() {
           onCheckedChange={setForceDelete}
         />
         <Input
-          autoFocus
           autoComplete='off'
           spellCheck={false}
           placeholder={deleteTarget?.id}
@@ -1148,8 +1151,30 @@ export function VmListPage() {
         }}
       />
       {createOpened ? (
-        <Suspense fallback={null}>
-          <CreateVmDialog open={createOpen} onOpenChange={setCreateOpen} />
+        <Suspense
+          fallback={
+            createOpen ? (
+              <div
+                role='dialog'
+                aria-modal='true'
+                aria-label='创建槽位'
+                className='fixed inset-0 z-50 grid place-items-center bg-black/50'
+              >
+                <div
+                  role='status'
+                  className='rounded-lg border bg-card px-5 py-3 text-sm shadow'
+                >
+                  正在加载创建表单…
+                </div>
+              </div>
+            ) : null
+          }
+        >
+          <CreateVmDialog
+            open={createOpen}
+            onOpenChange={setCreateOpen}
+            returnFocusRef={createBtnRef}
+          />
         </Suspense>
       ) : null}
     </>

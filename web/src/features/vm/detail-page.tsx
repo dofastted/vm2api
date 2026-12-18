@@ -262,8 +262,12 @@ export function VmDetailBody({
     select: (m) => (m.state.variables as VmJob | undefined)?.key ?? '',
   })
   const busy = (key: string) => pendingKeys.includes(key)
-  const runJob = (j: VmJob) => {
-    if (!busy(j.key)) job.mutate(j)
+  const runJob = (j: VmJob): Promise<boolean> => {
+    if (busy(j.key)) return Promise.resolve(false)
+    return job.mutateAsync(j).then(
+      () => true,
+      () => false
+    )
   }
   const act = (path: string, body?: unknown) =>
     runJob({
@@ -879,7 +883,6 @@ export function VmDetailBody({
             ]}
           />
           <Input
-            autoFocus
             autoComplete='off'
             spellCheck={false}
             placeholder={id}

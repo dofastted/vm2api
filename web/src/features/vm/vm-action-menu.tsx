@@ -32,6 +32,11 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { meQueryOptions } from '@/features/auth/queries'
 import {
   GEMINI_INVENTORY_KEY,
@@ -92,6 +97,29 @@ export function VmActionMenu({
       : '当前没有冷却或熔断')
   const admin = me.data?.role === 'admin'
   const perms = useVmPerms()
+  const moreTrigger = (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <DropdownMenuTrigger asChild>
+          <Button
+            type='button'
+            size='icon'
+            variant='ghost'
+            className={cn(
+              'relative size-7 text-muted-foreground pointer-coarse:size-9 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11',
+              className
+            )}
+            aria-label={`更多操作 ${vm.gemini ? vm.name || vm.id : vm.id}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <MoreHorizontal className='size-4' />
+          </Button>
+        </DropdownMenuTrigger>
+      </TooltipTrigger>
+      <TooltipContent>更多操作</TooltipContent>
+    </Tooltip>
+  )
+
   if (vm.gemini) {
     const env = vm.gemini
     const canUsage =
@@ -107,21 +135,7 @@ export function VmActionMenu({
     return (
       <>
         <DropdownMenu>
-          <DropdownMenuTrigger asChild>
-            <Button
-              type='button'
-              size='icon'
-              variant='ghost'
-              className={cn(
-                'relative size-7 text-muted-foreground pointer-coarse:size-9',
-                className
-              )}
-              aria-label={`更多操作 ${vm.name || vm.id}`}
-              onClick={(e) => e.stopPropagation()}
-            >
-              <MoreHorizontal className='size-4' />
-            </Button>
-          </DropdownMenuTrigger>
+          {moreTrigger}
           <DropdownMenuContent
             align='end'
             className='w-44'
@@ -225,17 +239,6 @@ export function VmActionMenu({
               </DropdownMenuItem>
             ) : null}
             <DropdownMenuSeparator />
-            <DropdownMenuItem
-              disabled={!restricted || actions.recoveringId === vm.id}
-              title={restrictedHint}
-              onSelect={() => actions.recover(vm)}
-            >
-              <RotateCcw />
-              恢复状态
-            </DropdownMenuItem>
-            {actions.disableGemini || actions.enableGemini || actions.remove ? (
-              <DropdownMenuSeparator />
-            ) : null}
             {actions.enableGemini && env.auth_state === 'disabled' ? (
               <DropdownMenuItem
                 disabled={actions.enablingId === vm.id}
@@ -245,8 +248,18 @@ export function VmActionMenu({
                 启用
               </DropdownMenuItem>
             ) : null}
+            <DropdownMenuItem
+              variant='destructive'
+              disabled={!restricted || actions.recoveringId === vm.id}
+              title={restrictedHint}
+              onSelect={() => actions.recover(vm)}
+            >
+              <RotateCcw />
+              恢复状态
+            </DropdownMenuItem>
             {actions.disableGemini ? (
               <DropdownMenuItem
+                variant='destructive'
                 disabled={
                   env.auth_state === 'disabled' || actions.disablingId === vm.id
                 }
@@ -281,20 +294,7 @@ export function VmActionMenu({
   return (
     <>
       <DropdownMenu>
-        <DropdownMenuTrigger asChild>
-          <Button
-            size='icon'
-            variant='ghost'
-            className={cn(
-              'relative size-7 text-muted-foreground pointer-coarse:size-9',
-              className
-            )}
-            aria-label={`更多操作 ${vm.id}`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            <MoreHorizontal className='size-4' />
-          </Button>
-        </DropdownMenuTrigger>
+        {moreTrigger}
         <DropdownMenuContent
           align='end'
           className='w-44'
@@ -385,8 +385,18 @@ export function VmActionMenu({
               {isActiveVmPointer(vm) ? '取消活跃' : '设为活跃'}
             </DropdownMenuItem>
           ) : null}
+          {perms.power ? (
+            <>
+              <DropdownMenuSeparator />
+              <DropdownMenuItem onSelect={() => actions.openRecovery(vm)}>
+                <LifeBuoy />
+                恢复服务
+              </DropdownMenuItem>
+            </>
+          ) : null}
           <DropdownMenuSeparator />
           <DropdownMenuItem
+            variant='destructive'
             disabled={!restricted || actions.recoveringId === vm.id}
             title={restrictedHint}
             onSelect={() => actions.recover(vm)}
@@ -394,15 +404,11 @@ export function VmActionMenu({
             <RotateCcw />
             恢复状态
           </DropdownMenuItem>
-          {perms.power ? (
-            <DropdownMenuItem onSelect={() => actions.openRecovery(vm)}>
-              <LifeBuoy />
-              恢复服务
-            </DropdownMenuItem>
-          ) : null}
-          {actions.reset || actions.remove ? <DropdownMenuSeparator /> : null}
           {actions.reset ? (
-            <DropdownMenuItem onSelect={() => actions.reset?.(vm)}>
+            <DropdownMenuItem
+              variant='destructive'
+              onSelect={() => actions.reset?.(vm)}
+            >
               <RotateCcw />
               重置实例
             </DropdownMenuItem>

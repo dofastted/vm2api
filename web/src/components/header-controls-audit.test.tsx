@@ -530,7 +530,7 @@ describe('Chrome autofill suppression outside auth', () => {
     expect(formsWithoutOff).toEqual([])
   })
 
-  it('forbids autoFocus JSX attributes inside ConfirmDialog children in account/two-factor-pane.tsx (autoFocus lets Radix skip onOpenAutoFocus, breaking returnFocusRef)', () => {
+  it('forbids autoFocus JSX attributes inside ConfirmDialog children across all features (autoFocus lets Radix skip onOpenAutoFocus, breaking returnFocusRef)', () => {
     // 正反例校验：仅识别 ConfirmDialog 后代 JSX 属性，不误报注释与文本文案
     expect(
       hasAutoFocusAttrInsideConfirmDialog(
@@ -548,20 +548,19 @@ describe('Chrome autofill suppression outside auth', () => {
     const featuresRoot = path.resolve(import.meta.dirname, '../features')
     const files = collectTsxFiles(featuresRoot)
     const confirmAutoFocusFiles: string[] = []
-    let checkedTwoFactorPane = false
+    let checkedConfirmDialogs = 0
 
     for (const file of files) {
       const rel = path.relative(featuresRoot, file).replace(/\\/g, '/')
-      if (rel !== 'account/two-factor-pane.tsx') continue
       const source = readFileSync(file, 'utf8')
       const scan = hasAutoFocusAttrInsideConfirmDialog(source, rel)
-      if (scan.hasConfirmDialogElement) checkedTwoFactorPane = true
+      if (scan.hasConfirmDialogElement) checkedConfirmDialogs += 1
       if (scan.hasConfirmDialogAutoFocus) {
         confirmAutoFocusFiles.push(rel)
       }
     }
 
-    expect(checkedTwoFactorPane).toBe(true)
+    expect(checkedConfirmDialogs).toBeGreaterThan(0)
     expect(confirmAutoFocusFiles).toEqual([])
   })
 })

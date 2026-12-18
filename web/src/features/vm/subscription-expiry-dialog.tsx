@@ -37,6 +37,39 @@ const PRESETS: ReadonlyArray<[string, number]> = [
   ['+1 年', 365],
 ]
 
+function ClearManualExpiry({
+  isPending,
+  onClear,
+}: {
+  isPending: boolean
+  onClear: () => void
+}) {
+  const [confirmClear, setConfirmClear] = useState(false)
+  return (
+    <div className='flex items-center gap-1.5'>
+      <Button
+        variant={confirmClear ? 'destructive' : 'destructive-outline'}
+        size='sm'
+        disabled={isPending}
+        loading={confirmClear && isPending}
+        onClick={() => (confirmClear ? onClear() : setConfirmClear(true))}
+      >
+        {confirmClear ? '确认清除' : '清除手工日期'}
+      </Button>
+      {confirmClear ? (
+        <Button
+          variant='outline'
+          size='sm'
+          disabled={isPending}
+          onClick={() => setConfirmClear(false)}
+        >
+          取消
+        </Button>
+      ) : null}
+    </div>
+  )
+}
+
 export function SubscriptionExpiryDialog({
   vm,
   open,
@@ -116,9 +149,18 @@ export function SubscriptionExpiryDialog({
     setDateValue(shiftCalendarDate(anchor, days))
   }
 
+  const stop = (e: Event) => isPending && e.preventDefault()
+
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='sm:max-w-md'>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => (next || !isPending) && onOpenChange(next)}
+    >
+      <DialogContent
+        className='sm:max-w-md'
+        onEscapeKeyDown={stop}
+        onPointerDownOutside={stop}
+      >
         <DialogHeader>
           <DialogTitle>设置订阅到期时间</DialogTitle>
           <DialogDescription>
@@ -172,21 +214,16 @@ export function SubscriptionExpiryDialog({
         </div>
         <DialogFooter className='gap-2 sm:justify-between'>
           {hasManual ? (
-            <Button
-              type='button'
-              variant='destructive'
-              size='sm'
-              disabled={isPending}
-              onClick={() => saveExpiry(null)}
-            >
-              清除手工日期
-            </Button>
+            <ClearManualExpiry
+              key={vmId}
+              isPending={isPending}
+              onClear={() => saveExpiry(null)}
+            />
           ) : (
             <span />
           )}
           <div className='flex items-center gap-2'>
             <Button
-              type='button'
               variant='outline'
               size='sm'
               disabled={isPending}
@@ -195,9 +232,9 @@ export function SubscriptionExpiryDialog({
               取消
             </Button>
             <Button
-              type='button'
               size='sm'
               disabled={isPending || !trimmedDate}
+              loading={isPending}
               onClick={() => saveExpiry(trimmedDate)}
             >
               保存

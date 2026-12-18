@@ -103,6 +103,7 @@ export function VmActionsProvider({
   const [supplierTagId, setSupplierTagId] = useState<string | null>(null)
   const [subExpiryId, setSubExpiryId] = useState<string | null>(null)
   const [reclaimTarget, setReclaimTarget] = useState<Vm | null>(null)
+  const [recoverTarget, setRecoverTarget] = useState<Vm | null>(null)
   const items = hasExternalSlots ? slots : list.data?.items
   const byId = (id: string | null) =>
     (id && items?.find((vm) => vm.id === id)) || null
@@ -220,6 +221,7 @@ export function VmActionsProvider({
     mutationFn: (vm: Vm) => clearVmRestriction(vm),
     onSuccess: async (_data, vm) => {
       toast.success('已清除冷却 / 熔断并刷新状态')
+      setRecoverTarget(null)
       await invalidate(vm)
     },
     onError: (error: Error) => toast.error(error.message),
@@ -304,6 +306,7 @@ export function VmActionsProvider({
     else setReauthId(vm.id)
   }, [])
   const openRecovery = useCallback((vm: Vm) => setRecoveryId(vm.id), [])
+  const requestRecover = useCallback((vm: Vm) => setRecoverTarget(vm), [])
   const openAssignOwner = useCallback((vm: Vm) => setAssignId(vm.id), [])
   const reclaimOwner = useCallback((vm: Vm) => setReclaimTarget(vm), [])
   const openSupplierTag = useCallback((vm: Vm) => setSupplierTagId(vm.id), [])
@@ -325,7 +328,7 @@ export function VmActionsProvider({
       ...(isAdmin ? { downloadGeminiJson } : {}),
       disableGemini,
       enableGemini,
-      recover: recoverState,
+      recover: requestRecover,
       refreshingId,
       pullingModelsId,
       downloadingJsonId,
@@ -359,7 +362,7 @@ export function VmActionsProvider({
       downloadGeminiJson,
       disableGemini,
       enableGemini,
-      recoverState,
+      requestRecover,
       refreshingId,
       pullingModelsId,
       downloadingJsonId,
@@ -466,6 +469,20 @@ export function VmActionsProvider({
         vm={byId(recoveryId)}
         open={recoveryId != null}
         onOpenChange={(open) => !open && setRecoveryId(null)}
+      />
+      <ConfirmDialog
+        open={recoverTarget != null}
+        onOpenChange={(open) => !open && setRecoverTarget(null)}
+        title='清除冷却 / 熔断'
+        desc={
+          recoverTarget
+            ? `将清除 ${recoverTarget.id} 当前冷却、熔断或限制并刷新状态，槽位将重新参与调度。`
+            : ''
+        }
+        confirmText='确认清除'
+        destructive
+        isLoading={recoverPending}
+        handleConfirm={() => recoverTarget && recoverState(recoverTarget)}
       />
       {isAdmin ? (
         <>

@@ -331,6 +331,7 @@ export function SeedPolicyCard({
             {editableEnvKeys.map((key) => (
               <label
                 key={key}
+                htmlFor={`s-${key}`}
                 className='grid items-center gap-2 px-4 py-2 sm:grid-cols-[minmax(0,1fr)_minmax(8rem,16rem)]'
               >
                 <span className='inline-flex min-w-0 items-center gap-2 font-mono text-xs font-medium break-all'>
@@ -345,21 +346,26 @@ export function SeedPolicyCard({
                   {key}
                 </span>
                 <Input
-                  aria-label={key}
+                  id={`s-${key}`}
                   value={draft.env[key] ?? ''}
                   disabled={editDisabled}
                   spellCheck={false}
                   onChange={(event) =>
-                    patch({ env: { ...draft.env, [key]: event.target.value } })
+                    patch({
+                      env: { ...draft.env, [key]: event.target.value },
+                    })
                   }
                   className='h-8 font-mono text-xs'
                 />
               </label>
             ))}
-            <label className='grid items-center gap-2 px-4 py-2 sm:grid-cols-[minmax(0,1fr)_minmax(8rem,16rem)]'>
+            <label
+              htmlFor='s-th'
+              className='grid items-center gap-2 px-4 py-2 sm:grid-cols-[minmax(0,1fr)_minmax(8rem,16rem)]'
+            >
               <span className='font-mono text-xs font-medium'>theme</span>
               <Input
-                aria-label='theme'
+                id='s-th'
                 value={draft.theme}
                 disabled={editDisabled}
                 spellCheck={false}
@@ -436,15 +442,13 @@ export function SeedPolicyCard({
       </section>
 
       <aside className='min-w-0 rounded-xl border bg-card'>
-        <div
-          className='flex items-center gap-3 border-b px-4 py-3'
-          role='status'
-          aria-live='polite'
-        >
+        <div className='flex items-center gap-3 border-b px-4 py-3'>
           <Lamp tone={live.tone} />
           <div className='min-w-0'>
             <p className='text-sm font-semibold'>VM 原生遥测</p>
-            <p className='text-xs text-muted-foreground'>{live.label}</p>
+            <p role='status' className='text-xs text-muted-foreground'>
+              {live.label}
+            </p>
             <p className='mt-1 text-xs text-muted-foreground'>
               已保存策略：
               {live.desired === true

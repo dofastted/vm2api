@@ -255,36 +255,33 @@ export function FleetPulse({
           </span>
         }
       >
-        <div className='flex h-[46px] items-end gap-1.5'>
+        <div
+          role='group'
+          aria-label='7 天窗口余量分布'
+          className='flex h-[46px] items-end gap-1.5'
+        >
           {HEADROOM_BUCKETS.map((bucket, i) => (
-            <Tooltip key={bucket.label}>
-              <TooltipTrigger asChild>
-                <button
-                  type='button'
-                  aria-label={`余量 ${bucket.label}–${Number(bucket.label) + 20}% ${pulse.headroom[i]} 台`}
-                  className='flex h-full flex-1 cursor-default flex-col justify-end gap-1'
-                >
-                  <span className='text-center text-[10px] leading-none text-muted-foreground tabular-nums'>
-                    {pulse.headroom[i] || ''}
-                  </span>
-                  <span
-                    className='w-full rounded-[3px] motion-safe:transition-[height] motion-safe:duration-500 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)]'
-                    style={{
-                      height: pulse.headroom[i]
-                        ? `${Math.max(8, (pulse.headroom[i] / headroomMax) * 100)}%`
-                        : '2px',
-                      backgroundColor: pulse.headroom[i]
-                        ? bucket.color
-                        : 'var(--track)',
-                    }}
-                  />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent>
-                余量 {bucket.label}–{Number(bucket.label) + 20}% ·{' '}
-                {pulse.headroom[i]} 台
-              </TooltipContent>
-            </Tooltip>
+            <div
+              key={bucket.label}
+              aria-label={`余量 ${bucket.label}–${Number(bucket.label) + 20}% ${pulse.headroom[i]} 台`}
+              title={`余量 ${bucket.label}–${Number(bucket.label) + 20}% · ${pulse.headroom[i]} 台`}
+              className='flex h-full flex-1 flex-col justify-end gap-1'
+            >
+              <span className='text-center text-[10px] leading-none text-muted-foreground tabular-nums'>
+                {pulse.headroom[i] || ''}
+              </span>
+              <span
+                className='w-full rounded-[3px]'
+                style={{
+                  height: pulse.headroom[i]
+                    ? `${Math.max(8, (pulse.headroom[i] / headroomMax) * 100)}%`
+                    : '2px',
+                  backgroundColor: pulse.headroom[i]
+                    ? bucket.color
+                    : 'var(--track)',
+                }}
+              />
+            </div>
           ))}
         </div>
         <div className='flex justify-between font-mono text-[10px] leading-none text-muted-foreground tabular-nums'>

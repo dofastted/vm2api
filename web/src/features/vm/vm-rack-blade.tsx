@@ -1,10 +1,4 @@
-import {
-  memo,
-  type CSSProperties,
-  type KeyboardEvent,
-  type MouseEvent,
-  type ReactNode,
-} from 'react'
+import { memo, type CSSProperties, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
@@ -120,19 +114,6 @@ export const BLADE_STATE_CLASS: Record<BladeState, string> = {
   vacant: 'bg-transparent shadow-[inset_0_0_0_1px_var(--border)]',
 }
 
-export function useOpenOnKey(vm: Vm) {
-  const actions = useVmActions()
-  return {
-    onClick: () => actions.openDetail(vm),
-    onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
-      if (e.target !== e.currentTarget) return
-      if (e.key !== 'Enter' && e.key !== ' ') return
-      e.preventDefault()
-      actions.openDetail(vm)
-    },
-  }
-}
-
 /** 底栏右侧：调度开关 + 扩展菜单。点击不冒泡到卡片。 */
 export function BladeControls({
   vm,
@@ -144,7 +125,7 @@ export function BladeControls({
   return (
     <div
       className={cn(
-        'ms-auto flex shrink-0 items-center gap-0.5 pointer-coarse:gap-1.5',
+        'relative z-[1] ms-auto flex shrink-0 items-center gap-0.5 pointer-coarse:gap-1.5',
         className
       )}
       onClick={(e) => e.stopPropagation()}
@@ -360,6 +341,7 @@ function Callout({
       <b className='font-semibold'>{title}</b>
       {children}
       <div
+        className='relative z-[1]'
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => e.stopPropagation()}
       >
@@ -382,7 +364,7 @@ function CalloutAction({
     <button
       type='button'
       onClick={onClick}
-      className='inline-flex h-[26px] items-center gap-1.5 rounded-md border border-current px-2.5 text-xs transition-colors hover:bg-[color:color-mix(in_oklch,currentColor_12%,transparent)] pointer-coarse:h-9 pointer-coarse:px-3 [&_svg]:size-3'
+      className='relative inline-flex h-[26px] items-center gap-1.5 rounded-md border border-current px-2.5 text-xs transition-colors hover:bg-[color:color-mix(in_oklch,currentColor_12%,transparent)] pointer-coarse:h-9 pointer-coarse:px-3 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 [&_svg]:size-3'
     >
       {icon}
       {children}
@@ -638,7 +620,7 @@ function BladeUsage({
 function QuotaRow({ vm, now }: { vm: Vm; now: number }) {
   return (
     <div
-      className='-ms-1.5'
+      className='relative z-[1] -ms-1.5'
       onClick={(e) => e.stopPropagation()}
       onKeyDown={(e) => e.stopPropagation()}
     >
@@ -666,7 +648,6 @@ export const VmBlade = memo(function VmBlade({
   selected?: boolean
   onToggleSelect?: (shiftKey: boolean) => void
 }) {
-  const open = useOpenOnKey(vm)
   const actions = useVmActions()
   const me = useQuery(meQueryOptions())
   const isAfoMode =
@@ -676,33 +657,11 @@ export const VmBlade = memo(function VmBlade({
   const isOps = theme === 'ops'
   const restricted = isRestrictedSchedule(vm)
   const restrictedLabel = restrictionBadgeText(vm)
-  const cardInteract = onToggleSelect
-    ? {
-        onClick: (e: MouseEvent<HTMLElement>) => {
-          e.preventDefault()
-          onToggleSelect(e.shiftKey)
-        },
-        onKeyDown: (e: KeyboardEvent<HTMLElement>) => {
-          if (e.target !== e.currentTarget) return
-          if (e.key !== 'Enter' && e.key !== ' ') return
-          e.preventDefault()
-          onToggleSelect(e.shiftKey)
-        },
-      }
-    : open
   return (
     <article
-      role='button'
-      tabIndex={0}
-      aria-label={
-        onToggleSelect
-          ? `${selected ? '取消勾选' : '勾选'} ${vm.id}`
-          : `查看 ${vm.id} 详情`
-      }
-      aria-pressed={onToggleSelect ? selected : undefined}
       style={tierStyle(vm)}
       className={cn(
-        'relative grid min-w-0 cursor-pointer grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_1fr_auto] transition-[background-color,box-shadow,border-color] duration-150 ease-out focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring',
+        'relative grid min-w-0 grid-cols-[minmax(0,1fr)] grid-rows-[auto_auto_1fr_auto] transition-[background-color,box-shadow,border-color] duration-150 ease-out',
         "before:absolute before:top-3 before:left-0 before:h-[18px] before:w-[3px] before:rounded-r-[2px] before:bg-[color:var(--tc,transparent)] before:content-['']",
         isOps
           ? 'rounded-[8px] border border-border bg-card hover:bg-[color:var(--ops-row-hover)]'
@@ -717,8 +676,21 @@ export const VmBlade = memo(function VmBlade({
         vmManuallyOff(vm) && 'opacity-80',
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
-      {...cardInteract}
     >
+      <button
+        type='button'
+        aria-label={
+          onToggleSelect
+            ? `${selected ? '取消勾选' : '勾选'} ${vm.id}`
+            : `查看 ${vm.id} 详情`
+        }
+        aria-pressed={onToggleSelect ? selected : undefined}
+        onClick={(e) => {
+          if (onToggleSelect) onToggleSelect(e.shiftKey)
+          else actions.openDetail(vm)
+        }}
+        className='absolute inset-0 z-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring'
+      />
       <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'>
         <div
           className={cn(
@@ -734,14 +706,9 @@ export const VmBlade = memo(function VmBlade({
           />
         </div>
         {onToggleSelect ? (
-          <span
-            className='shrink-0 self-start pt-0.5'
-            onClick={(e) => e.stopPropagation()}
-            onKeyDown={(e) => e.stopPropagation()}
-          >
+          <span className='relative z-[1] shrink-0 self-start pt-0.5'>
             <Checkbox
               checked={selected}
-              tabIndex={-1}
               aria-label={`选择 ${vm.name || vm.id}`}
               onClick={(e) => {
                 e.stopPropagation()
@@ -756,6 +723,7 @@ export const VmBlade = memo(function VmBlade({
           <SupplierBadge
             vm={vm}
             showUntagged={isAfoMode}
+            className='relative z-[1]'
             onClick={
               actions.openSupplierTag
                 ? () => actions.openSupplierTag?.(vm)
@@ -780,7 +748,10 @@ export const VmBlade = memo(function VmBlade({
         ) : null}
       </div>
       <div className='flex min-w-0 flex-wrap items-center gap-1.5'>
-        <ProxyChip vm={vm} className='min-w-0 justify-self-start' />
+        <ProxyChip
+          vm={vm}
+          className='relative z-[1] min-w-0 justify-self-start'
+        />
         {vm.gemini?.account?.project_id ? (
           <GeminiProjectChip
             projectId={vm.gemini.account.project_id}
