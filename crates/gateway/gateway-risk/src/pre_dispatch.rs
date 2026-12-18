@@ -595,6 +595,51 @@ fn pass_intercept_json(by: &str) -> String {
     format!(r#"{{"kind":"pass","by":"{by}","keyword":"","rule":""}}"#)
 }
 
+fn resolve_vm2_gate_decision(
+    decision: &vm2_gate::decision::Decision,
+    jev_profile: JevProfile,
+    risk_audit: Option<&serde_json::Value>,
+) -> (PreDispatchDecision, Option<String>) {
+    if decision.is_block() {
+        let downgrade_pool = risk_audit
+            .and_then(|v| v.get("downgrade_pool"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if jev_profile == JevProfile::DowngradeOnly && decision.is_jev_violation() {
+            if let Some(pool) = downgrade_pool {
+                let cat = decision.category.as_deref().unwrap_or("safety");
+                return (
+                    PreDispatchDecision::Downgrade {
+                        pool_id: TrustedDowngradePoolId::new(PoolId::from(pool)),
+                        reason: CompactString::new(format!("jev:{cat}")),
+                    },
+                    None,
+                );
+            }
+        }
+        let (http_status, code, message) = Vm2RiskEngine::extract_block_parts(decision);
+        return (
+            PreDispatchDecision::Block {
+                http_status,
+                code,
+                message,
+            },
+            decision
+                .intercept
+                .as_deref()
+                .map(vm2_jscompat::string::lossy),
+        );
+    }
+    (
+        PreDispatchDecision::Allow,
+        decision
+            .intercept
+            .as_deref()
+            .map(vm2_jscompat::string::lossy),
+    )
+}
+
 fn incomplete_review() -> PreDispatchDecision {
     PreDispatchDecision::Block {
         http_status: 400,
@@ -2838,35 +2883,10 @@ impl UnifiedPreDispatchGate {
                 )
                 .await;
             *deferred = review;
-            *intercept_out = outcome
-                .decision
-                .intercept
-                .as_deref()
-                .map(vm2_jscompat::string::lossy);
-            if outcome.is_block() {
-                let downgrade_pool = risk_audit
-                    .and_then(|v| v.get("downgrade_pool"))
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if jev_profile == JevProfile::DowngradeOnly && outcome.decision.is_jev_violation() {
-                    if let Some(pool) = downgrade_pool {
-                        let cat = outcome.decision.category.as_deref().unwrap_or("safety");
-                        return Ok(PreDispatchDecision::Downgrade {
-                            pool_id: TrustedDowngradePoolId::new(PoolId::from(pool)),
-                            reason: CompactString::new(format!("jev:{cat}")),
-                        });
-                    }
-                }
-                let (http_status, code, message) =
-                    Vm2RiskEngine::extract_block_parts(&outcome.decision);
-                return Ok(PreDispatchDecision::Block {
-                    http_status,
-                    code,
-                    message,
-                });
-            }
-            return Ok(PreDispatchDecision::Allow);
+            let (decision, intercept) =
+                resolve_vm2_gate_decision(&outcome.decision, jev_profile, risk_audit);
+            *intercept_out = intercept;
+            return Ok(decision);
         }
 
         // Stage 3b: Claude Code's built-in `auto_mode_classifier` security-monitor side-request
