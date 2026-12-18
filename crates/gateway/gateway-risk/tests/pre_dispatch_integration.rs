@@ -370,3 +370,70 @@ async fn stage5_jev_fail_open_and_fail_closed_and_bypass_trusted() {
         PreDispatchDecision::Allow
     );
 }
+
+#[tokio::test]
+async fn evaluate_for_selection_populates_pass_intercept_attribution() {
+    let key = default_key();
+    let input = make_input(&key, "claude-sonnet-4-6", "explain rust ownership");
+    let body_ctx = gateway_risk::PreDispatchBodyContext {
+        inbound_json: None,
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: true,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+
+    // JEV allow -> {"kind":"pass","by":"jev","keyword":"","rule":""}
+    let snap = RefusalPolicySnapshot {
+        jev_config: serde_json::json!({ "enabled": true, "fail_open": true }),
+        ..RefusalPolicySnapshot::default()
+    };
+    let gate_allow = UnifiedPreDispatchGate::with_classifier(
+        Arc::new(IntegrationRiskStore {
+            snapshot: Arc::new(snap.clone()),
+            ban: None,
+            ban_calls: Arc::new(AtomicUsize::new(0)),
+            violation_calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        Arc::new(StubClassifier {
+            result: Ok(JevClassification::safe(Some(0.05), Some(0.95))),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let out = gate_allow
+        .evaluate_for_selection(&input, &body_ctx)
+        .await
+        .unwrap();
+    assert_eq!(out.decision, PreDispatchDecision::Allow);
+    assert_eq!(
+        out.intercept.as_deref(),
+        Some(r#"{"kind":"pass","by":"jev","keyword":"","rule":""}"#)
+    );
+
+    // JEV fail-open -> {"kind":"pass","by":"fail-open","keyword":"","rule":""}
+    let gate_fail_open = UnifiedPreDispatchGate::with_classifier(
+        Arc::new(IntegrationRiskStore {
+            snapshot: Arc::new(snap),
+            ban: None,
+            ban_calls: Arc::new(AtomicUsize::new(0)),
+            violation_calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        Arc::new(StubClassifier {
+            result: Err("upstream timeout".to_owned()),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let out_fo = gate_fail_open
+        .evaluate_for_selection(&input, &body_ctx)
+        .await
+        .unwrap();
+    assert_eq!(out_fo.decision, PreDispatchDecision::Allow);
+    assert_eq!(
+        out_fo.intercept.as_deref(),
+        Some(r#"{"kind":"pass","by":"fail-open","keyword":"","rule":""}"#)
+    );
+}

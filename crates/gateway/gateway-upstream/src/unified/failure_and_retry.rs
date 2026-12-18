@@ -917,6 +917,24 @@ fn merge_observed_sse_event_json(
     observed_extra_billing.merge_from_json(val);
 }
 
+/// `decide_us` includes SessionGate residence and pool capacity/recovery waits.
+/// Keep the logged split exclusive so `wait_ms = queue_wait_ms + scheduling_ms`;
+/// `scheduling_ms` captures remaining scheduling overhead outside `queue_wait_ms`.
+pub(super) fn scheduler_attempt_timings(
+    decide_us: u64,
+    queue_wait_ms: u64,
+) -> (Option<i64>, Option<i64>) {
+    let total_ms = (decide_us.saturating_add(500) / 1000).min(i64::MAX as u64);
+    let queue_ms = queue_wait_ms.min(total_ms);
+    (Some(queue_ms as i64), Some((total_ms - queue_ms) as i64))
+}
+
+pub(super) fn scheduler_wait_ms(queue_ms: Option<i64>, scheduling_ms: Option<i64>) -> Option<i64> {
+    queue_ms
+        .zip(scheduling_ms)
+        .map(|(queue, scheduling)| queue.saturating_add(scheduling))
+}
+
 pub(super) struct UnifiedAttemptLogCtx<'a> {
     pub(super) cooldown_until: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     pub(super) log_sink: &'a Arc<dyn LogSink>,
@@ -979,6 +997,7 @@ pub(super) fn emit_unified_pre_commit_attempt(
         downstream_committed: Some(0),
         terminal_state: Some(terminal_state.to_owned()),
         latency_ms: Some(hop_ms as i64),
+        wait_ms: scheduler_wait_ms(ctx.queue_wait_ms, ctx.scheduling_ms),
         queue_wait_ms: ctx.queue_wait_ms,
         scheduling_ms: ctx.scheduling_ms,
         error_code: Some(pending.canonical.code.to_string()),
@@ -1293,6 +1312,7 @@ pub(super) struct LastAttemptLogSnapshot {
     pub(super) outbound_capture: Option<DebugOutboundCapture>,
     pub(super) error_details: Option<String>,
     pub(super) refusal: bool,
+    pub(super) intercept: Option<String>,
 }
 
 pub(super) fn pending_from_pre_commit_sse_error(
