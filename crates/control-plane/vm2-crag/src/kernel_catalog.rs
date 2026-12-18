@@ -27,9 +27,16 @@ pub struct PinnedRelease {
 /// `CRAG_PINNED_RELEASES` (admin/kernel-catalog.mjs:72-446), generated from the Node array.
 pub const CRAG_PINNED_RELEASES: &[PinnedRelease] = &[
     PinnedRelease {
+        tag: "payload-2026.12.18-crag-6.0.34",
+        label: Some("6.0.34（推荐）macOS 槽位对 Claude Code 和遥测按 macOS 呈现，修复语言环境告警"),
+        size: 204591824,
+        manifest_sha256: "5d627c7f4bdae520bbdcd65e3cee118c99c2bcd9fadfc0108fd4380393c0fdc7",
+        sha256: "ff2c2a64d6166eacd11c9a4b81ae64075331b656b9114b037a7afd8ff3a4fa85",
+    },
+    PinnedRelease {
         tag: "payload-2026.12.18-crag-6.0.33",
         label: Some(
-            "6.0.33（推荐）保留记忆与槽位一致的环境信息，加强 Claude Code 环境隔离，支持不缓存请求",
+            "6.0.33 保留记忆与槽位一致的环境信息，加强 Claude Code 环境隔离，支持不缓存请求",
         ),
         size: 204534772,
         manifest_sha256: "c7b59918717498d10ca7b107b0c37fd223133e068f308a163d9b8b9b4db07ba9",

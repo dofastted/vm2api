@@ -108,7 +108,7 @@ impl RoutingHooks for ProcessRoutingHooks {
 
     fn usage_probe(&self, cfg: &Value) {
         if let Some(u) = self.usage_plane.get() {
-            u.monitor().set_config(Some(cfg), true);
+            apply_usage_probe_config(&u.monitor(), cfg);
         }
     }
 
@@ -905,5 +905,59 @@ impl RestoreHot {
             Err(e) => tracing::warn!(error = %e, "[backup-restore] routing reload failed"),
         }
         rebuild_gate(&self.gateway_store, &self.risk_engine).await;
+    }
+}
+
+/// A routing save's `usage_probe` reaches the monitor as config only. The leader job
+/// `usage-probe-monitor` (`cp_wire::jobs::register_usage_probe`) owns the periodic pass and
+/// re-reads routing every tick; restarting the monitor's own timer here would add a second
+/// driver that runs on every node, leader or not (Node runs the monitor in the leader block
+/// only), and keeps running after this node is demoted.
+fn apply_usage_probe_config(
+    monitor: &vm2_oauth::usage_monitor::UsageProbeMonitor,
+    cfg: &Value,
+) -> vm2_oauth::usage_monitor::UsageProbeConfig {
+    monitor.set_config(Some(cfg), false)
+}
+
+#[cfg(test)]
+mod usage_probe_hook_tests {
+    use super::*;
+    use vm2_oauth::usage_monitor::{UsageMonitorHost, UsageProbeMonitor};
+
+    struct NoSlots;
+
+    #[async_trait]
+    impl UsageMonitorHost for NoSlots {
+        fn list_vms(&self) -> Vec<Value> {
+            Vec::new()
+        }
+        fn account_for_vm(&self, _: &Value) -> Option<Value> {
+            None
+        }
+        fn is_active(&self, _: &Value, _: Option<&Value>) -> bool {
+            false
+        }
+        fn reconcile(&self, _: &Value, _: Option<&Value>) {}
+        async fn probe_one(&self, _: &Value) -> Value {
+            json!({ "ok": true })
+        }
+        fn ipv6_enabled(&self) -> bool {
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn routing_save_updates_usage_probe_config_without_a_second_timer() {
+        let monitor = UsageProbeMonitor::new(Arc::new(NoSlots), None, None);
+        let cfg = json!({ "enabled": true, "interval_sec": 45, "stale_sec": 120 });
+        let applied = apply_usage_probe_config(&monitor, &cfg);
+        assert!(applied.enabled);
+        assert_eq!(monitor.config().interval_sec, 45);
+        assert_eq!(monitor.config().stale_sec, 120);
+        assert!(
+            !monitor.running(),
+            "the leader job owns the periodic pass; the routing hook must not start a timer"
+        );
     }
 }

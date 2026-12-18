@@ -777,8 +777,8 @@ impl SchedulerPersistenceStore {
                             &[],
                         )
                         .await
-                        .map(|r| r.get::<_, bool>(0))
-                        .unwrap_or(false);
+                        .map_err(|e| StoreError::Database(e.to_string()))?
+                        .get::<_, bool>(0);
                     if has_health_table {
                         if !health_upserts.is_empty() {
                             let node_types: Vec<String> = health_upserts
@@ -910,6 +910,12 @@ impl SchedulerPersistenceStore {
                             .await
                             .map_err(|e| StoreError::Database(e.to_string()))?;
                         }
+                    } else {
+                        // ACK covers the whole transaction. Leave every delta pending
+                        // until migration makes both health upserts and deletes durable.
+                        return Err(StoreError::Database(
+                            "scheduler_credential_health_states migration pending".into(),
+                        ));
                     }
                 }
 

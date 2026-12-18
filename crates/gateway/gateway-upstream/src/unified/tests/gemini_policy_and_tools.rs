@@ -1685,6 +1685,31 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
 }
 
 pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks_node() {
+    let denied = PendingAttemptFailure::from_gemini_canonical(
+        CanonicalStreamError {
+            code: "PERMISSION_DENIED".into(),
+            message: "access denied".into(),
+            status: 403,
+            retryable: false,
+            is_context_length_exceeded: false,
+        },
+        None,
+        None,
+    );
+    let http = classify_gemini_upstream_response(
+        StatusCode::FORBIDDEN,
+        &http::HeaderMap::new(),
+        Some(r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"access denied"}}"#),
+        0,
+    );
+    assert_eq!(http.error_class, ErrorClass::AuthError);
+    assert_eq!(http.reason, "upstream_403");
+    assert!(!http.auth_dead && !denied.auth_dead);
+    assert_eq!(
+        denied.to_failure_report(None).error_signature.as_deref(),
+        Some(http.reason.as_str())
+    );
+    assert_eq!(denied.canonical.code, "PERMISSION_DENIED");
     let g1 = scheduler_proto::BackendNodeConfig {
         node_key: CompactString::const_new("gemini_env:g_sse"),
         node_type: NodeType::GeminiEnv,
@@ -1728,6 +1753,33 @@ pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks
     });
     eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
 
+    for (body, reason) in [
+        (
+            "PERMISSION_DENIED: User location is not supported for the API use.",
+            "location_unsupported",
+        ),
+        (
+            "VALIDATION_REQUIRED: verify your account with captcha",
+            "verification_required",
+        ),
+    ] {
+        apply_upstream_response_telemetry(
+            &eng,
+            "gemini_env:g_sse".into(),
+            StatusCode::FORBIDDEN,
+            &HeaderMap::new(),
+            Some(body),
+        );
+        assert_eq!(
+            eng.live_snapshot().nodes[0].unschedulable_reason.as_deref(),
+            Some(reason)
+        );
+        eng.unrest(scheduler_proto::UnrestRequest {
+            node_key: "gemini_env:g_sse".into(),
+            ..Default::default()
+        });
+    }
+
     let pending = PendingAttemptFailure::from_gemini_canonical(
         CanonicalStreamError {
             code: CompactString::const_new("gemini_account_verification_required"),
@@ -1736,6 +1788,7 @@ pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks
             retryable: true,
             is_context_length_exceeded: false,
         },
+        None,
         None,
     );
     assert!(pending.auth_dead);
@@ -1879,6 +1932,13 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum DenialWire {
+        Http,
+        BeforeText,
+        AfterText,
+    }
+
     #[derive(Clone, Copy)]
     enum SlotAMode {
         Ok,
@@ -1887,6 +1947,11 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         Empty200Eof,
         CompactOverflowOver(usize),
         AdmissionUnavailable,
+        EnvironmentConflict,
+        PermissionDenied {
+            wire: DenialWire,
+            reason: Option<&'static str>,
+        },
     }
 
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -1929,14 +1994,20 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                         let body_bytes = raw.len();
                         if path == "/infer-admit" {
                             let admit_a: Value = serde_json::from_slice(&raw).unwrap_or_default();
-                            if matches!(mode, SlotAMode::AdmissionUnavailable)
-                                && admit_a["id"]
-                                    .as_str()
-                                    .is_some_and(|id| id.starts_with("genv-a"))
+                            if matches!(
+                                mode,
+                                SlotAMode::AdmissionUnavailable | SlotAMode::EnvironmentConflict
+                            ) && admit_a["id"]
+                                .as_str()
+                                .is_some_and(|id| id.starts_with("genv-a"))
                             {
                                 hits_ref.lock().unwrap().push(path);
                                 return Ok(http::Response::builder()
-                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .status(if matches!(mode, SlotAMode::EnvironmentConflict) {
+                                        StatusCode::CONFLICT
+                                    } else {
+                                        StatusCode::SERVICE_UNAVAILABLE
+                                    })
                                     .header("content-type", "application/json")
                                     .body(http_body_util::Full::new(Bytes::from_static(b"{}")))
                                     .unwrap());
@@ -1963,6 +2034,38 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                         }
                         if path.contains("/genv-a") {
                             match mode {
+                                SlotAMode::PermissionDenied { wire, reason } => {
+                                    let status = if reason == Some("UNAUTHENTICATED") {
+                                        StatusCode::UNAUTHORIZED
+                                    } else {
+                                        StatusCode::FORBIDDEN
+                                    };
+                                    let mut body = json!({"error": {
+                                        "code": status.as_u16(), "status": if status == StatusCode::UNAUTHORIZED { "UNAUTHENTICATED" } else { "PERMISSION_DENIED" }, "message": "access denied"
+                                    }});
+                                    if let Some(reason) = reason {
+                                        body["error"]["details"] = json!([{"reason": reason}]);
+                                    }
+                                    if matches!(wire, DenialWire::Http) {
+                                        return Ok(http::Response::builder()
+                                            .status(status)
+                                            .header("content-type", "application/json")
+                                            .body(http_body_util::Full::new(Bytes::from(
+                                                body.to_string(),
+                                            )))
+                                            .unwrap());
+                                    }
+                                    let mut sse = String::new();
+                                    if matches!(wire, DenialWire::AfterText) {
+                                        sse.push_str("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}]}}\n\n");
+                                    }
+                                    sse.push_str(&format!("data: {body}\n\n"));
+                                    return Ok(http::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "text/event-stream")
+                                        .body(http_body_util::Full::new(Bytes::from(sse)))
+                                        .unwrap());
+                                }
                                 SlotAMode::FirstByteTimeout504 => {
                                     return Ok(http::Response::builder()
                                         .status(StatusCode::GATEWAY_TIMEOUT)
@@ -1999,7 +2102,8 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                                 }
                                 SlotAMode::CompactOverflowOver(_)
                                 | SlotAMode::Ok
-                                | SlotAMode::AdmissionUnavailable => {}
+                                | SlotAMode::AdmissionUnavailable
+                                | SlotAMode::EnvironmentConflict => {}
                             }
                         }
                         Ok(http::Response::builder()
@@ -2086,9 +2190,9 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         api_key: false,
         resources: vec![crate::gemini_turn::digest(&format!("proxy:{proxy}"))],
     };
+    let clock = Arc::new(ManualClock::new(100_000));
     let build_runner = |bindings: BTreeMap<NodeKey, scheduler_proto::GeminiTurnBinding>,
                         include_b: bool| {
-        let clock = Arc::new(ManualClock::new(100_000));
         let engine = Arc::new(SchedulerEngine::with_clock(
             EngineOptions::default(),
             Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
@@ -2432,6 +2536,137 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         assert!(ban.0 == 0 && ban.1.is_none(), "{ban:?}");
     }
 
+    for wire in [
+        DenialWire::Http,
+        DenialWire::BeforeText,
+        DenialWire::AfterText,
+    ] {
+        let after_text = matches!(wire, DenialWire::AfterText);
+        for (reason, expected) in [
+            (Some("UNSUPPORTED_REGION"), "location_unsupported"),
+            (Some("LOCATION_NOT_SUPPORTED"), "location_unsupported"),
+            (Some("VALIDATION_REQUIRED"), "verify_account"),
+            (Some("ACCOUNT_SUSPENDED"), "account_banned"),
+            (Some("TOS_VIOLATION"), "account_banned"),
+            (Some("gemini_auth_failed"), "reauth"),
+            (Some("reauth_required"), "reauth"),
+            (Some("license_invalid"), "reauth"),
+            (Some("crag_license_denied"), "reauth"),
+            (Some("UNAUTHENTICATED"), "reauth"),
+            (None, ""),
+        ] {
+            *slot_a_mode.lock().unwrap() = SlotAMode::PermissionDenied { wire, reason };
+            let mut bindings = BTreeMap::new();
+            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+            bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+            let (runner, engine, _, _, attempts) = build_runner(bindings, reason.is_some());
+            engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+            let out = runner
+                .execute_unified(make_gem_req(
+                    "denied",
+                    "sess-denied",
+                    !matches!(wire, DenialWire::Http),
+                ))
+                .await
+                .unwrap();
+            if let UnifiedExecutionOutcome::Stream(mut stream) = out {
+                while stream.body_rx.recv().await.is_some() {}
+            }
+            let batch = engine
+                .drain_persistence(scheduler_proto::DrainRequest::default())
+                .unwrap();
+            let codes: Vec<_> = batch
+                .credential_health_upserts
+                .iter()
+                .filter(|row| row.node_key == "gemini_env:genv-a")
+                .map(|row| row.code.to_string())
+                .collect();
+            assert_eq!(
+                attempts.lock().unwrap()[0].downstream_committed,
+                Some(i32::from(after_text)),
+                "{wire:?} {reason:?}"
+            );
+            let live = engine.live_snapshot();
+            let node = live
+                .nodes
+                .iter()
+                .find(|node| node.node_key == "gemini_env:genv-a")
+                .unwrap();
+            if let Some(reason) = reason {
+                assert_eq!(codes, [expected], "{wire:?} {reason}");
+                if expected == "reauth" {
+                    assert!(!node.schedulable, "{wire:?} {reason}");
+                    assert_eq!(
+                        node.unschedulable_reason.as_deref(),
+                        Some("reauth_required")
+                    );
+                }
+                continue;
+            }
+            assert!(
+                codes.is_empty(),
+                "{wire:?} unexpected credential lock: {codes:?}"
+            );
+            assert!(
+                node.schedulable && node.unschedulable_reason.is_none(),
+                "{wire:?}"
+            );
+            assert!(
+                batch
+                    .penalty_upserts
+                    .iter()
+                    .any(|row| row.node_key == "gemini_env:genv-a"
+                        && row.reason == "auth_error"
+                        && !row.permanent
+                        && row.cooldown_until_ms >= row.updated_at_ms + 120_000)
+            );
+            let until = engine.node_health_snapshot("gemini_env:genv-a").0;
+            assert_eq!(
+                attempts.lock().unwrap()[0].cooldown_until,
+                Some(until as i64),
+                "{wire:?}"
+            );
+            clock.advance_ms(until - engine.now_ms() + 1);
+            *slot_a_mode.lock().unwrap() = SlotAMode::Ok;
+            let out = runner
+                .execute_unified(make_gem_req("auto-recover", "sess-next", false))
+                .await
+                .unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = out else {
+                panic!("expected non-stream response");
+            };
+            assert_eq!(resp.status, StatusCode::OK, "{wire:?}");
+        }
+    }
+
+    // The switch must log the cooldown applied by the scheduler before it acquires genv-b.
+    {
+        *slot_a_mode.lock().unwrap() = SlotAMode::EnvironmentConflict;
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _, _, attempts) = build_runner(bindings, true);
+        let out = runner
+            .execute_unified(make_gem_req("conflict", "sess-conflict", false))
+            .await
+            .unwrap();
+        assert!(
+            matches!(out, UnifiedExecutionOutcome::Immediate(resp) if resp.status == StatusCode::OK)
+        );
+        let until = engine.node_health_snapshot("gemini_env:genv-a").0;
+        assert!(until > engine.now_ms());
+        assert!(
+            attempts
+                .lock()
+                .unwrap()
+                .iter()
+                .any(
+                    |row| row.error_code.as_deref() == Some("gemini_environment_conflict")
+                        && row.cooldown_until == Some(until as i64)
+                )
+        );
+    }
+
     // 2d) A host that cannot answer the admission check is no verdict on the account: the
     //     request moves on to genv-b (stream and non-stream) and genv-a stays healthy.
     {
@@ -2583,7 +2818,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         body_lens.lock().unwrap().clear();
         let mut bindings = BTreeMap::new();
         bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
-        let (runner, _engine, _gemini_client, _usage, _attempts) = build_runner(bindings, false);
+        let (runner, _engine, _gemini_client, _usage, attempts) = build_runner(bindings, false);
         let mut contents = vec![json!({
             "role": "user",
             "parts": [{ "text": "Opening task: fix auth module" }]
@@ -2637,6 +2872,12 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
             observed_lens.len() >= 2
                 && observed_lens.last().unwrap() < observed_lens.first().unwrap(),
             "gateway reactive compact retry must shrink body across attempts: {observed_lens:?}"
+        );
+        let rows = attempts.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].queue_wait_ms.is_some(),
+            "unlogged trim consumed the lease wait"
         );
     }
 

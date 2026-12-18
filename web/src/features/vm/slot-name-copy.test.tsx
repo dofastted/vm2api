@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Tabs } from '@/components/ui/tabs'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import { CodexKernelHealthFields } from './codex-kernel-health-card'
@@ -16,6 +16,11 @@ import {
 import { VmOpsTab } from './detail-ops-tab'
 import { VmPhysicalFeaturesCard } from './physical-features-card'
 import { RuntimeChip } from './runtime-chip'
+
+// The Claude form links to /specs from its 规格来源 section.
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({ children }: { children: React.ReactNode }) => children,
+}))
 
 const draft = {
   name: '测试槽',
@@ -50,6 +55,35 @@ const draft = {
 }
 
 describe('slot name wording', () => {
+  it('offers the computer source selector on Claude slots, defaulting to builtin', () => {
+    const html = renderToStaticMarkup(
+      <CreateVmForm
+        draft={
+          {
+            ...draft,
+            computerSource: 'user_db',
+            computerOs: 'macos',
+            computerDatabase: {
+              id: 'shared',
+              name: '共享真机数据库',
+              entries: 3,
+              kinds: ['pc'],
+              distribution: { macos: 0, pc: 3 },
+            },
+            computerSourceBlocked: '共享真机数据库还没有 macOS 机型模板',
+          } as never
+        }
+        variant='dialog'
+      />
+    )
+    expect(html).toContain('规格来源')
+    expect(html).toContain(
+      '共享真机数据库：macOS 0 条 · PC 3 条（当前系统可用 0 条）'
+    )
+    expect(html).toContain('共享真机数据库还没有 macOS 机型模板')
+    expect(html).toContain('管理共享规格')
+  })
+
   it('keeps the display-name explanation visible', () => {
     const html = renderToStaticMarkup(
       <CreateVmForm draft={draft as never} variant='dialog' />

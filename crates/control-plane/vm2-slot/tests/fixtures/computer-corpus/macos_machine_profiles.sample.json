@@ -1,0 +1,184 @@
+{
+ "schema_version": 2,
+ "note": "Sanitized Apple model templates: public model specs only. No serial, MLB, hardware UUID, provisioning UDID or MAC of any real machine. Per-slot identifiers are derived from vm_id with HMAC-SHA256.",
+ "arch_weights": {
+  "arm64": 85,
+  "x64": 15
+ },
+ "apple_ouis": [
+  "00:1b:63",
+  "14:7d:da",
+  "3c:22:fb"
+ ],
+ "macos_versions": [
+  {
+   "product_version": "15.8.2",
+   "build_version": "24H232",
+   "marketing": "Sequoia",
+   "darwin_release": "24.6.0",
+   "xnu": "xnu-11417.140.69.713.47~2",
+   "kernel_date": "Sun Oct 11 23:36:58 PDT 2026",
+   "ios_support_version": "18.8",
+   "copyright": "1983-2026 Apple Inc.",
+   "firmware_arm64": "20457.41.3",
+   "os_loader_arm64": "11881.140.96",
+   "firmware_x64": "2103.160.2.0.0 (iBridge: 23.16.16068.0.0,0)",
+   "os_loader_x64": "583~900",
+   "ibridge": "23.16.16068.0.0,0",
+   "weight": 6
+  },
+  {
+   "product_version": "15.7.3",
+   "build_version": "24G419",
+   "marketing": "Sequoia",
+   "darwin_release": "24.6.0",
+   "xnu": "xnu-11417.140.69.705.2~1",
+   "kernel_date": "Wed Nov  5 21:30:23 PST 2025",
+   "ios_support_version": "18.7",
+   "copyright": "1983-2025 Apple Inc.",
+   "firmware_arm64": "13822.61.10",
+   "os_loader_arm64": "11881.140.96",
+   "firmware_x64": "2094.40.1.0.0 (iBridge: 23.16.12048.0.0,0)",
+   "os_loader_x64": "583~900",
+   "ibridge": "23.16.12048.0.0,0",
+   "weight": 2
+  }
+ ],
+ "profiles": [
+  {
+   "model_identifier": "Mac14,2",
+   "arch": "arm64",
+   "model_name": "MacBook Air",
+   "marketing_name": "MacBook Air (M2, 2022)",
+   "board_id": "J413AP",
+   "target_type": "J413",
+   "soc": "T8112",
+   "chip_id": "8112",
+   "kernel_soc": "T8112",
+   "chip_brand": "Apple M2",
+   "cores": {
+    "total": 8,
+    "perf": 4,
+    "eff": 4
+   },
+   "threads": 8,
+   "gpu_cores": 10,
+   "ram_options_gb": [
+    8,
+    16,
+    24
+   ],
+   "memory_type": "LPDDR5",
+   "memory_vendors": [
+    "Hynix",
+    "Samsung",
+    "Micron"
+   ],
+   "ssd_models": [
+    "APPLE SSD AP0256Z",
+    "APPLE SSD AP0512Z",
+    "APPLE SSD AP1024Z"
+   ],
+   "ssd_revision": "2914.80.",
+   "display": {
+    "name": "Color LCD",
+    "type": "Built-in Liquid Retina Display",
+    "resolution": "2560 x 1664 Retina"
+   },
+   "battery": true,
+   "en0": "wifi",
+   "min_macos": "12.4",
+   "boot_rom_version": "20457.41.3",
+   "smc_version": "20457.41.3",
+   "plant_codes": [
+    "C02",
+    "FVF",
+    "H4W"
+   ],
+   "mlb_board_codes": [
+    "Q3N1",
+    "Q3N2",
+    "Q3N4"
+   ],
+   "mfg_years": [
+    2022,
+    2024
+   ]
+  },
+  {
+   "model_identifier": "Macmini8,1",
+   "arch": "x64",
+   "model_name": "Mac mini",
+   "marketing_name": "Mac mini (2018)",
+   "board_id": "Mac-7BA5B2DFE22DDD8C",
+   "target_type": "Mac",
+   "bridge_model": "J174AP",
+   "chip_brand": "Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz",
+   "cpu_name": "6-Core Intel Core i7",
+   "cpu_speed": "3.2 GHz",
+   "cpu_family": 6,
+   "cpu_model": 158,
+   "cpu_stepping": 10,
+   "cpu_max_mhz": 4600,
+   "cpu_cur_mhz": 3200,
+   "l2_per_core_kb": 256,
+   "l3_mb": 12,
+   "socket": "U3E1",
+   "cores": {
+    "total": 6,
+    "perf": 6,
+    "eff": 0
+   },
+   "threads": 12,
+   "gpu": {
+    "name": "Intel UHD Graphics 630",
+    "vram": "1536 MB",
+    "vendor": "Intel",
+    "device_id": "0x3e9b"
+   },
+   "ram_options_gb": [
+    8,
+    16,
+    32,
+    64
+   ],
+   "memory_type": "DDR4",
+   "memory_speed": "2667 MHz",
+   "dimm_slots": 2,
+   "dimm_parts": {
+    "Samsung": "M471A2K43CB1-CTD",
+    "Micron": "8ATF1G64HZ-2G6E1"
+   },
+   "ssd_models": [
+    "APPLE SSD AP0256M",
+    "APPLE SSD AP0512M",
+    "APPLE SSD AP1024M"
+   ],
+   "ssd_revision": "1381.140.1",
+   "display": null,
+   "battery": false,
+   "en0": "ethernet",
+   "min_macos": "10.14",
+   "boot_rom_version": "2103.160.2.0.0 (iBridge: 23.16.16068.0.0,0)",
+   "smc_version": "23.16.16068.0.0,0",
+   "plant_codes": [
+    "C07",
+    "F5K"
+   ],
+   "ssn_config_codes": [
+    "JYVX",
+    "JYW0",
+    "JYW1"
+   ],
+   "mlb_board_codes": [
+    "KGYG",
+    "KGYL",
+    "KGYM"
+   ],
+   "mfg_years": [
+    2018,
+    2022
+   ]
+  }
+ ]
+}

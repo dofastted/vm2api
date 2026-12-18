@@ -112,6 +112,101 @@ pub trait ProbeHost: Send + Sync {
     fn exec(&self, vm: &Value) -> ProbeExec;
     /// `Date.now()`.
     fn now_ms(&self) -> i64;
+    /// `isCodexVm(vm)` (vm/vm-kind.mjs `normalizeVmKind(vm).kind === 'codex'`).
+    fn is_codex_vm(&self, vm: &Value) -> bool;
+    /// `queryOpenaiQuota({ projectRoot, vmId, rotate: true, policy, userAgent })` → `{ ok: true, quota,
+    /// windows, credits, reset_credits, fetched_at, ... }` or `{ ok: false, status, error, message }`.
+    async fn query_openai_quota(&self, id: &str) -> Value;
+    /// `accountQuota.recordLastProbe(id, { ok, source, at, error?, status? })`.
+    fn record_last_probe(&self, id: &str, probe: &Value);
+}
+
+/// `buildProbeOne`'s Codex branch (panel-api.mjs:1739-1785): the GPT slot's quota comes from the
+/// ChatGPT `wham/usage` hop, the outcome lands on the account row's `last_probe` either way, and a
+/// failure answers `gptQuotaFail(result)`.
+async fn build_codex_probe_one(host: &dyn ProbeHost, id: &str) -> Value {
+    let result = host.query_openai_quota(id).await;
+    let ok = truthy(result.get("ok"));
+    let at = js::or(&[result.get("fetched_at")])
+        .filter(|v| truthy(Some(v)))
+        .cloned()
+        .unwrap_or_else(|| json!(js::iso_from_ms(host.now_ms())));
+    let mut probe = json!({ "ok": ok, "source": "vm-oauth-usage", "at": at });
+    if !ok {
+        probe["error"] = js::or(&[result.get("message"), result.get("error")])
+            .filter(|v| truthy(Some(v)))
+            .cloned()
+            .unwrap_or_else(|| json!("GPT quota probe failed"));
+        probe["status"] = result
+            .get("status")
+            .filter(|v| truthy(Some(v)))
+            .cloned()
+            .unwrap_or(Value::Null);
+    }
+    host.record_last_probe(id, &probe);
+    if !ok {
+        return gpt_quota_fail(&result);
+    }
+    let q = result.get("quota");
+    let qv = |k: &str| js::get(q, k).cloned().unwrap_or(Value::Null);
+    let q_or_null = |k: &str| {
+        js::get(q, k)
+            .filter(|v| truthy(Some(v)))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    let or_null = |k: &str| {
+        result
+            .get(k)
+            .filter(|v| truthy(Some(v)))
+            .cloned()
+            .unwrap_or(Value::Null)
+    };
+    json!({
+        "ok": true,
+        "data": {
+            "vm_id": id,
+            "account_uuid": null,
+            "source": "openai-wham-usage",
+            "via": "socks5",
+            "five_hour": {
+                "utilization": qv("utilization_5h"),
+                "resets_at": q_or_null("reset_5h"),
+                "status": q_or_null("status_5h"),
+            },
+            "seven_day": {
+                "utilization": qv("utilization_7d"),
+                "resets_at": q_or_null("reset_7d"),
+                "status": q_or_null("status_7d"),
+            },
+            "quota": result.get("quota").cloned().unwrap_or(Value::Null),
+            "reset_credits": or_null("reset_credits"),
+            "credits": or_null("credits"),
+            "windows": result.get("windows").filter(|v| truthy(Some(v))).cloned().unwrap_or_else(|| json!([])),
+            "probed_at": at,
+            "ok": true,
+        }
+    })
+}
+
+/// `gptQuotaFail(result)` (panel-api.mjs:1500).
+fn gpt_quota_fail(result: &Value) -> Value {
+    let st = js::to_number(result.get("status"));
+    let status = if st.is_finite() && st > 0.0 {
+        st as u16
+    } else {
+        400
+    };
+    let ty = if status == 404 {
+        "not_found_error"
+    } else if status >= 500 || status == 429 {
+        "upstream_error"
+    } else {
+        "invalid_request_error"
+    };
+    let code = s(result.get("error")).unwrap_or_else(|| "openai_quota_failed".into());
+    let message = s(result.get("message")).unwrap_or_else(|| "GPT 额度查询失败".into());
+    fail(status, ty, &code, &message)
 }
 
 /// `fail(makeError({ type, code, message, status }))`.
@@ -354,6 +449,9 @@ pub async fn build_probe_one(
             &format!("VM '{id}' not found"),
         );
     };
+    if host.is_codex_vm(&vm) {
+        return build_codex_probe_one(host, id).await;
+    }
     if !has_claude_credential(&vm) {
         return fail(
             400,
@@ -879,6 +977,9 @@ impl ActiveUsageQuery {
         let Some(vm) = vm else {
             return answer(404, "vm_not_found", "槽位不存在");
         };
+        if host.is_codex_vm(vm) {
+            return answer(400, "unsupported_platform", "请使用 GPT 额度查询");
+        }
         if !has_claude_credential(vm) {
             return answer(400, "no_oauth_token", "请先导入账号凭证");
         }
@@ -907,10 +1008,16 @@ impl ActiveUsageQuery {
             }
         };
         if let Some(tx) = leader {
-            let me = Arc::clone(self);
+            let guard = FlightGuard {
+                owner: Arc::clone(self),
+                key: key.clone(),
+            };
             let vm = vm.clone();
-            let key2 = key.clone();
             tokio::spawn(async move {
+                // `finally { flights.delete(key) }`: the guard drops the key even when the run
+                // unwinds, so one failed run never leaves every later query of the slot joined to
+                // a flight that will not answer.
+                let _guard = guard;
                 let out = run_active(
                     &*host,
                     &*ports,
@@ -921,16 +1028,30 @@ impl ActiveUsageQuery {
                     force_reconcile,
                 )
                 .await;
-                me.flights.lock().remove(&key2);
+                drop(_guard);
                 let _ = tx.send(Some(out));
             });
         }
         let mut rx = rx;
         let got = rx.wait_for(Option::is_some).await.map(|v| v.clone());
-        match got {
-            Ok(v) => v.unwrap_or(Value::Null),
-            Err(_) => rx.borrow().clone().unwrap_or(Value::Null),
-        }
+        let out = match got {
+            Ok(v) => v,
+            Err(_) => rx.borrow().clone(),
+        };
+        // The run ended without an answer (it unwound): Node's `catch` around the probe.
+        out.unwrap_or_else(|| answer(502, "usage_query_failed", "官方额度查询失败，请稍后重试"))
+    }
+}
+
+/// Removes an [`ActiveUsageQuery`] flight key when the run that owns it ends, however it ends.
+struct FlightGuard {
+    owner: Arc<ActiveUsageQuery>,
+    key: String,
+}
+
+impl Drop for FlightGuard {
+    fn drop(&mut self) {
+        self.owner.flights.lock().remove(&self.key);
     }
 }
 
@@ -1071,3 +1192,7 @@ pub async fn resolve_usage_windows(
         "oauth-usage".into(),
     )
 }
+
+#[cfg(test)]
+#[path = "probe_one_tests.rs"]
+mod tests;

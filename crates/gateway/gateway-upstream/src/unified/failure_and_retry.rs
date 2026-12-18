@@ -20,6 +20,8 @@ pub(super) const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
 /// 503 immediately.
 ///
 /// Returns `Some((error_class, hard_exclude_node))`:
+/// - `gemini_environment_conflict`: the scheduler briefly excludes this stale environment
+///   and unbinds the failed session without revoking the credential.
 /// - `gemini_operation_busy` / `gemini_turn_state_unavailable` / `gemini_admission_unavailable`:
 ///   `ErrorClass::KernelBusy` (zero node health penalty; excludes this node for the remainder of
 ///   the request and switches to another eligible account).
@@ -49,7 +51,8 @@ pub(super) fn classify_retryable_gemini_turn_blocked(
     }
     match code {
         "gemini_maintenance_draining" => Some((ErrorClass::KernelBusy, false)),
-        "gemini_operation_busy"
+        "gemini_environment_conflict"
+        | "gemini_operation_busy"
         | "gemini_turn_state_unavailable"
         | "gemini_admission_unavailable" => Some((ErrorClass::KernelBusy, true)),
         "gemini_submission_uncertain"
@@ -121,7 +124,7 @@ pub(super) fn is_codex_account_model_unsupported(
 pub(super) struct PendingAttemptFailure {
     pub(super) canonical: CanonicalStreamError,
     pub(super) error_class: ErrorClass,
-    pub(super) scheduler_signature: Option<&'static str>,
+    pub(super) scheduler_signature: Option<CompactString>,
     pub(super) retry_after_sec: Option<u64>,
     pub(super) quota_headers: Option<QuotaHeaders>,
     pub(super) cooldown_scope: Option<CompactString>,
@@ -197,9 +200,7 @@ impl PendingAttemptFailure {
             }
         };
         let is_verify = crate::quota_headers::is_identity_verification_required(&combined);
-        let is_loc = combined.contains("location_unsupported")
-            || combined.contains("unsupported location")
-            || combined.contains("unsupported_region");
+        let is_loc = crate::quota_headers::is_google_location_restriction(&combined);
         let auth_dead = is_verify
             || is_loc
             || (matches!(
@@ -244,12 +245,23 @@ impl PendingAttemptFailure {
     pub(super) fn from_gemini_canonical(
         mut canonical: CanonicalStreamError,
         quota_headers: Option<QuotaHeaders>,
+        error_json: Option<&str>,
     ) -> Self {
-        let class = classify_gemini_canonical_error(
-            canonical.status,
-            canonical.code.as_str(),
-            canonical.message.as_str(),
-        );
+        // PERMISSION_DENIED can carry the only account evidence in details[].reason.
+        // Classify the frame like HTTP without copying its JSON into the wire message.
+        let class = match (canonical.status, error_json) {
+            (403, Some(raw)) => crate::quota_headers::classify_gemini_upstream_response(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(raw),
+                0,
+            ),
+            _ => classify_gemini_canonical_error(
+                canonical.status,
+                canonical.code.as_str(),
+                canonical.message.as_str(),
+            ),
+        };
         if class.error_class == ErrorClass::ContextTooLong {
             canonical.is_context_length_exceeded = true;
         }
@@ -276,7 +288,9 @@ impl PendingAttemptFailure {
         Self {
             canonical,
             error_class: class.error_class,
-            scheduler_signature: None,
+            // Preserve the original wire code for diagnostics. The scheduler
+            // consumes the same normalized signature as the HTTP path.
+            scheduler_signature: Some(class.reason),
             retry_after_sec: class.retry_after_sec,
             quota_headers,
             cooldown_scope: None,
@@ -342,7 +356,8 @@ impl PendingAttemptFailure {
             && self.canonical.code == "timeout_error"
             && self.canonical.message == "request timed out: first_output"
         {
-            self.scheduler_signature = Some(scheduler_core::health::FIRST_BYTE_TIMEOUT_SIGNATURE);
+            self.scheduler_signature =
+                Some(scheduler_core::health::FIRST_BYTE_TIMEOUT_SIGNATURE.into());
         }
         self
     }
@@ -355,7 +370,7 @@ impl PendingAttemptFailure {
         if is_codex_account_model_unsupported(channel, &self.canonical) {
             self.canonical.retryable = true;
             self.scheduler_signature =
-                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
+                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE.into());
         }
         self
     }
@@ -366,6 +381,7 @@ impl PendingAttemptFailure {
             error_class: self.error_class,
             error_signature: Some(
                 self.scheduler_signature
+                    .as_deref()
                     .unwrap_or(self.canonical.code.as_str())
                     .to_owned(),
             ),
@@ -480,8 +496,30 @@ pub(super) fn selection_notes(
     (!notes.is_empty()).then(|| Value::Array(notes).to_string())
 }
 
+/// Keep the scheduler identity through streaming. Logged slot IDs and public
+/// model aliases may differ from the keys used for cooldowns.
+#[derive(Clone, Debug)]
+pub(super) struct AttemptCooldownScope {
+    pub(super) node_key: NodeKey,
+    pub(super) model: CompactString,
+    pub(super) model_group: Option<CompactString>,
+    pub(super) quota_group: Option<CompactString>,
+}
+
+impl AttemptCooldownScope {
+    pub(super) fn lookup(&self, engine: &SchedulerEngine) -> Option<u64> {
+        engine.attempt_cooldown_until(
+            &self.node_key,
+            &self.model,
+            self.model_group.as_deref(),
+            self.quota_group.as_deref(),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
+    pub(super) cooldown_scope: Option<AttemptCooldownScope>,
     pub(super) cc_echo_headers: CcEchoHeaders,
     pub(super) selection_reason: String,
     pub(super) selection_notes_json: Option<String>,
@@ -558,10 +596,9 @@ impl AttemptDiagnostics {
     }
 
     pub(super) fn observe_headers(&mut self, headers: &HeaderMap) {
-        self.fallback_id = headers
-            .get("request-id")
-            .and_then(|v| v.to_str().ok())
-            .and_then(correlation_id);
+        self.fallback_id = ["request-id", "x-request-id"]
+            .into_iter()
+            .find_map(|name| correlation_id(headers.get(name)?.to_str().ok()?));
         if let Some(raw) = headers
             .get("x-kin-provider-result")
             .filter(|v| v.len() <= 16 * 1024)
@@ -757,98 +794,130 @@ impl RawAttemptTelemetry {
         if self.oversized {
             return;
         }
-        let has_event_prefix = self.frame.starts_with(b"event:");
-        let has_data_prefix = self.frame.starts_with(b"data:");
-        if !has_event_prefix && !has_data_prefix {
+        let has_data_line = self
+            .frame
+            .split(|&b| b == b'\n')
+            .any(|line| line.starts_with(b"data:"));
+        if !has_data_line {
             return;
         }
         let Some((name, data)) = parse_sse_frame_event(&self.frame) else {
             return;
         };
-        if has_event_prefix {
+        if name.is_some() {
             diagnostics.observe_frame(name.as_deref(), &data);
         }
-        let should_parse_billing =
-            matches!(name.as_deref(), Some("message_start" | "message_delta"))
-                || data.contains("\"usage\"")
-                || data.contains("web_search_requests")
-                || data.contains("iterations")
-                || data.contains("image_gen")
-                || data.contains("stop_details");
-        if should_parse_billing {
-            if let Ok(val) = serde_json::from_str::<Value>(&data) {
-                self.merge_observed_event_json(&val);
-            }
-        }
-    }
-
-    fn merge_observed_event_json(&mut self, val: &Value) {
-        fn merge_u64(slot: &mut Option<u64>, incoming: u64) {
-            if incoming > 0 || slot.unwrap_or(0) == 0 {
-                *slot = Some(incoming);
-            }
-        }
-        if let Some(sr) = val
-            .get("delta")
-            .and_then(|d| d.get("stop_reason"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.observed_stop_reason = Some(sr.to_owned());
-        }
-        let usage_obj = val
-            .get("usage")
-            .or_else(|| val.get("message").and_then(|m| m.get("usage")))
-            .or_else(|| val.get("response").and_then(|r| r.get("usage")));
-        if let Some(u) = usage_obj {
-            if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
-                merge_u64(&mut self.observed_usage.input_tokens, v);
-            }
-            if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
-                merge_u64(&mut self.observed_usage.output_tokens, v);
-            }
-            if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
-                merge_u64(&mut self.observed_usage.cache_read_input_tokens, v);
-            }
-            if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
-                merge_u64(&mut self.observed_usage.cache_creation_input_tokens, v);
-            }
-            if let Some(cc) = u.get("cache_creation").and_then(Value::as_object) {
-                if let Some(v) = cc.get("ephemeral_5m_input_tokens").and_then(Value::as_u64) {
-                    if v > 0 || self.observed_usage.cache_creation_5m_tokens.is_none() {
-                        self.observed_usage.cache_creation_5m_tokens = Some(v);
-                    }
-                }
-                if let Some(v) = cc.get("ephemeral_1h_input_tokens").and_then(Value::as_u64) {
-                    if v > 0 || self.observed_usage.cache_creation_1h_tokens.is_none() {
-                        self.observed_usage.cache_creation_1h_tokens = Some(v);
-                    }
-                }
-            }
-            if let Some(st) = u
-                .get("service_tier")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                self.observed_service_tier = Some(st.to_owned());
-            }
-        }
-        if let Some(st) = val
-            .get("response")
-            .and_then(|r| r.get("service_tier"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.observed_service_tier = Some(st.to_owned());
-        }
-        self.observed_extra_billing.merge_from_json(val);
+        observe_sse_billing_frame(
+            name.as_deref(),
+            &data,
+            &mut self.observed_usage,
+            &mut self.observed_extra_billing,
+            &mut self.observed_service_tier,
+            &mut self.observed_stop_reason,
+        );
     }
 }
 
+pub(super) fn observe_sse_billing_frame(
+    name: Option<&str>,
+    data: &str,
+    observed_usage: &mut FlatUsage,
+    observed_extra_billing: &mut ExtraBillingUsage,
+    observed_service_tier: &mut Option<String>,
+    observed_stop_reason: &mut Option<String>,
+) {
+    let should_parse_billing = matches!(name, Some("message_start" | "message_delta"))
+        || data.contains("\"usage\"")
+        || data.contains("web_search_requests")
+        || data.contains("iterations")
+        || data.contains("image_gen")
+        || data.contains("stop_details");
+    if should_parse_billing {
+        if let Ok(val) = serde_json::from_str::<Value>(data) {
+            merge_observed_sse_event_json(
+                &val,
+                observed_usage,
+                observed_extra_billing,
+                observed_service_tier,
+                observed_stop_reason,
+            );
+        }
+    }
+}
+
+fn merge_observed_sse_event_json(
+    val: &Value,
+    observed_usage: &mut FlatUsage,
+    observed_extra_billing: &mut ExtraBillingUsage,
+    observed_service_tier: &mut Option<String>,
+    observed_stop_reason: &mut Option<String>,
+) {
+    fn merge_u64(slot: &mut Option<u64>, incoming: u64) {
+        if incoming > 0 || slot.unwrap_or(0) == 0 {
+            *slot = Some(incoming);
+        }
+    }
+    if let Some(sr) = val
+        .get("delta")
+        .and_then(|d| d.get("stop_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        *observed_stop_reason = Some(sr.to_owned());
+    }
+    let usage_obj = val
+        .get("usage")
+        .or_else(|| val.get("message").and_then(|m| m.get("usage")))
+        .or_else(|| val.get("response").and_then(|r| r.get("usage")));
+    if let Some(u) = usage_obj {
+        if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
+            merge_u64(&mut observed_usage.input_tokens, v);
+        }
+        if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
+            merge_u64(&mut observed_usage.output_tokens, v);
+        }
+        if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            merge_u64(&mut observed_usage.cache_read_input_tokens, v);
+        }
+        if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+            merge_u64(&mut observed_usage.cache_creation_input_tokens, v);
+        }
+        if let Some(cc) = u.get("cache_creation").and_then(Value::as_object) {
+            if let Some(v) = cc.get("ephemeral_5m_input_tokens").and_then(Value::as_u64) {
+                if v > 0 || observed_usage.cache_creation_5m_tokens.is_none() {
+                    observed_usage.cache_creation_5m_tokens = Some(v);
+                }
+            }
+            if let Some(v) = cc.get("ephemeral_1h_input_tokens").and_then(Value::as_u64) {
+                if v > 0 || observed_usage.cache_creation_1h_tokens.is_none() {
+                    observed_usage.cache_creation_1h_tokens = Some(v);
+                }
+            }
+        }
+        if let Some(st) = u
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *observed_service_tier = Some(st.to_owned());
+        }
+    }
+    if let Some(st) = val
+        .get("response")
+        .and_then(|r| r.get("service_tier"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        *observed_service_tier = Some(st.to_owned());
+    }
+    observed_extra_billing.merge_from_json(val);
+}
+
 pub(super) struct UnifiedAttemptLogCtx<'a> {
+    pub(super) cooldown_until: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
     pub(super) log_sink: &'a Arc<dyn LogSink>,
     pub(super) log_enabled: bool,
     pub(super) request_id: &'a str,
@@ -873,6 +942,7 @@ pub(super) fn emit_unified_pre_commit_attempt(
     hop_ms: u64,
     pending: &PendingAttemptFailure,
     action: &UnifiedAttemptFailureAction,
+    switch_guard: Option<&mut LeaseGuard>,
 ) {
     if !ctx.log_enabled && ctx.overload.is_none() {
         return;
@@ -892,7 +962,7 @@ pub(super) fn emit_unified_pre_commit_attempt(
         .as_deref()
         .or(ctx.upstream_type.as_deref())
         .unwrap_or(pending.canonical.code.as_str());
-    let row = RequestAttemptRow {
+    let mut row = RequestAttemptRow {
         request_id: ctx.request_id.to_owned(),
         attempt_no: attempt_no.max(1),
         vm_id: Some(ctx.vm_id.to_owned()),
@@ -919,6 +989,25 @@ pub(super) fn emit_unified_pre_commit_attempt(
         )),
         ..ctx.diagnostics.row()
     };
+    if let Some(guard) = switch_guard {
+        let lookup = Arc::clone(&ctx.cooldown_until);
+        let sink = Arc::clone(ctx.log_sink);
+        let logging = ctx.log_enabled;
+        let overload = ctx.overload.clone();
+        let body = ctx.upstream_body.clone();
+        guard.after_attribution = Some(Box::new(move || {
+            row.cooldown_until = lookup().and_then(|ms| i64::try_from(ms).ok());
+            codex_overload::enqueue_attempt(
+                sink.as_ref(),
+                row,
+                logging,
+                overload.as_ref(),
+                body.as_deref(),
+            );
+        }));
+        return;
+    }
+    row.cooldown_until = (ctx.cooldown_until)().and_then(|ms| i64::try_from(ms).ok());
     codex_overload::enqueue_attempt(
         ctx.log_sink.as_ref(),
         row,
@@ -941,6 +1030,7 @@ pub(super) async fn resolve_unified_pre_commit_failure(
     max_attempts: usize,
     distinct_nodes_count: usize,
     effective_node_cap: usize,
+    account_model_unsupported_nodes: &mut usize,
     started_at: Instant,
     deadline: Instant,
     eff_cfg: &FailoverConfig,
@@ -950,6 +1040,18 @@ pub(super) async fn resolve_unified_pre_commit_failure(
     inbound_proto: WireProtocol,
     attempt_log: Option<&UnifiedAttemptLogCtx<'_>>,
 ) -> UnifiedAttemptFailureAction {
+    // How many distinct nodes already answered this request with the Codex account-level
+    // "model not supported" wording. Counted here so every call site shares one ledger.
+    let is_account_model_unsupported = pending.scheduler_signature.as_deref()
+        == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
+    let prior_account_model_unsupported_nodes = if is_account_model_unsupported {
+        *account_model_unsupported_nodes
+    } else {
+        0
+    };
+    if is_account_model_unsupported {
+        *account_model_unsupported_nodes += 1;
+    }
     let action = resolve_unified_pre_commit_failure_inner(
         pending,
         is_home_node,
@@ -962,6 +1064,7 @@ pub(super) async fn resolve_unified_pre_commit_failure(
         max_attempts,
         distinct_nodes_count,
         effective_node_cap,
+        prior_account_model_unsupported_nodes,
         started_at,
         deadline,
         eff_cfg,
@@ -972,7 +1075,20 @@ pub(super) async fn resolve_unified_pre_commit_failure(
     )
     .await;
     if let Some(log_ctx) = attempt_log {
-        emit_unified_pre_commit_attempt(log_ctx, total_hops as i32, hop_ms, pending, &action);
+        let switch_guard = match action {
+            UnifiedAttemptFailureAction::SwitchToNextNode => {
+                active_lease.as_mut().map(|(guard, _)| guard)
+            }
+            _ => None,
+        };
+        emit_unified_pre_commit_attempt(
+            log_ctx,
+            total_hops as i32,
+            hop_ms,
+            pending,
+            &action,
+            switch_guard,
+        );
     }
     action
 }
@@ -1179,6 +1295,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     max_attempts: usize,
     distinct_nodes_count: usize,
     effective_node_cap: usize,
+    prior_account_model_unsupported_nodes: usize,
     started_at: Instant,
     deadline: Instant,
     eff_cfg: &FailoverConfig,
@@ -1188,14 +1305,15 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     inbound_proto: WireProtocol,
 ) -> UnifiedAttemptFailureAction {
     let now = Instant::now();
+    let account_model_unsupported = pending.scheduler_signature.as_deref()
+        == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
     // Break `keep_session_home` lock immediately on account-side failures (429 / QuotaExhausted /
     // AuthError / PermanentBan) and `model_not_found`, while retaining home wait/retry on
     // `KernelBusy` (529) and transient `5xx`. A Codex account-level "model not supported" 400
     // breaks it too: the home node cannot serve this model, so the retry must leave it.
     let break_home_lock = is_account_side_failure_class(pending.error_class)
         || pending.canonical.code.as_str() == "model_not_found"
-        || pending.scheduler_signature
-            == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
+        || account_model_unsupported;
     if is_home_node && !break_home_lock {
         if !pending.canonical.retryable {
             release_active_lease_with_failure(active_lease, pending, exit_id);
@@ -1265,7 +1383,18 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         ));
     }
 
-    if pending.canonical.retryable && distinct_nodes_count < effective_node_cap && now < deadline {
+    // #4504 follow-up: the wording is identical when NO account can serve the model (retired or
+    // bare model id). One distinct account saying so still switches (a revoked seat or a free
+    // account); a second distinct account answering the same stops the failover, so the client
+    // gets its 400 immediately instead of re-uploading the full prompt to the rest of the pool
+    // and cooling healthy slots for a model nobody has.
+    let stop_account_model_fanout =
+        account_model_unsupported && prior_account_model_unsupported_nodes >= 1;
+    if !stop_account_model_fanout
+        && pending.canonical.retryable
+        && distinct_nodes_count < effective_node_cap
+        && now < deadline
+    {
         return UnifiedAttemptFailureAction::SwitchToNextNode;
     }
 

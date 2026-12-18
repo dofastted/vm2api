@@ -64,6 +64,8 @@ pub const DEFAULT_WS_IDLE_TTL_MS: u64 = 240_000;
 pub const DEFAULT_WS_MAX_AGE_MS: u64 = 3_300_000;
 /// Default stream read idle timeout (300 seconds).
 pub const DEFAULT_WS_STREAM_IDLE_MS: u64 = 300_000;
+/// Default graceful drain timeout after sending `response.cancel` on direct WS (5 seconds).
+pub const DEFAULT_WS_CANCEL_DRAIN_MS: u64 = 5_000;
 
 /// Session transport recovery defaults (`codex-proxy-rs/session_transport.rs`).
 pub const WEBSOCKET_COOLDOWN: Duration = Duration::from_secs(5 * 60);
@@ -275,6 +277,7 @@ pub struct WsPoolConfig {
     pub idle_ttl: Duration,
     pub max_age: Duration,
     pub stream_idle_timeout: Duration,
+    pub cancel_drain_timeout: Duration,
     pub max_connecting: usize,
     pub max_idle: usize,
     pub ws_max_retries: u32,
@@ -289,6 +292,7 @@ impl Default for WsPoolConfig {
             idle_ttl: Duration::from_millis(DEFAULT_WS_IDLE_TTL_MS),
             max_age: Duration::from_millis(DEFAULT_WS_MAX_AGE_MS),
             stream_idle_timeout: Duration::from_millis(DEFAULT_WS_STREAM_IDLE_MS),
+            cancel_drain_timeout: Duration::from_millis(DEFAULT_WS_CANCEL_DRAIN_MS),
             max_connecting: 64,
             max_idle: 256,
             ws_max_retries: 0,
@@ -1180,7 +1184,6 @@ impl CodexDirectWsHttpTransport {
                         .http_fallback_total
                         .fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(
-                        pool_key = %pool_key,
                         reason = %err,
                         "codex ws pre-send fallback to http sse"
                     );
@@ -1231,11 +1234,17 @@ impl CodexDirectWsHttpTransport {
         let ws_url = responses_ws_url(base_url).map_err(|e| (UpstreamSendState::NotSent, e))?;
         let ws_headers =
             assemble_codex_outbound_headers(envelope, access_token, chatgpt_account_id, true);
+        // A socket keeps the installation sent at upgrade, even after a slot is reconfigured.
+        let installation = ws_headers
+            .iter()
+            .find_map(|(key, value)| (key == "x-codex-installation-id").then_some(value.as_str()))
+            .unwrap_or_default();
+        let socket_key = format!("{pool_key}\0{installation}");
         let budget = portable.then_some(self.pool.config().fast_path_budget);
 
         let acquired = match self
             .pool
-            .acquire_or_connect(pool_key, &ws_url, &ws_headers, budget, cancel.as_ref())
+            .acquire_or_connect(&socket_key, &ws_url, &ws_headers, budget, cancel.as_ref())
             .await
         {
             Ok(FastPathAcquire::Ready { socket, reused }) => (socket, reused),
@@ -1305,6 +1314,15 @@ impl CodexDirectWsHttpTransport {
         self.recovery.websocket_succeeded(pool_key);
 
         let mut resp_headers = socket.resp_headers.clone();
+        if reused {
+            // The handshake's quota headers describe the account when the socket opened, not this
+            // turn: replaying them would overwrite fresher readings (#4496). This turn's reading
+            // arrives in-stream as a `codex.rate_limits` frame instead.
+            crate::codex_rate_limits::strip_codex_quota_headers(&mut resp_headers);
+            resp_headers.remove("x-request-id");
+            resp_headers.remove("request-id");
+            resp_headers.remove("x-kin-provider-result");
+        }
         resp_headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream"),
@@ -1316,13 +1334,14 @@ impl CodexDirectWsHttpTransport {
 
         let (tx, rx) = mpsc::channel::<Result<Bytes, UpstreamStreamError>>(64);
         let pool = self.pool.clone();
-        let pool_key_owned = pool_key.to_owned();
         let metrics = Arc::clone(&self.metrics);
         let idle_timeout = if stream_idle_timeout.is_zero() {
             self.pool.config().stream_idle_timeout
         } else {
             stream_idle_timeout
         };
+
+        let cancel_drain_timeout = self.pool.config().cancel_drain_timeout;
 
         tokio::spawn(async move {
             let cancelled = async {
@@ -1332,17 +1351,40 @@ impl CodexDirectWsHttpTransport {
                 }
             };
             tokio::pin!(cancelled);
+            let mut cancel_sent = false;
+            let mut cancel_deadline: Option<TokioInstant> = None;
             loop {
                 let next_msg = tokio::select! {
                     biased;
-                    () = &mut cancelled => break,
-                    res = timeout(idle_timeout, socket.client.read_message()) => res,
+                    () = &mut cancelled, if !cancel_sent => {
+                        cancel_sent = true;
+                        metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
+                        let _ = timeout(
+                            Duration::from_millis(300),
+                            socket.client.send_text(r#"{"type":"response.cancel"}"#),
+                        )
+                        .await;
+                        if tx.is_closed() || cancel_drain_timeout.is_zero() {
+                            break;
+                        }
+                        cancel_deadline = Some(TokioInstant::now() + cancel_drain_timeout);
+                        continue;
+                    }
                     () = tx.closed() => break,
+                    res = async {
+                        match cancel_deadline {
+                            Some(at) => timeout_at(at, socket.client.read_message()).await,
+                            None => timeout(idle_timeout, socket.client.read_message()).await,
+                        }
+                    } => res,
                 };
 
                 let msg = match next_msg {
                     Ok(Ok(m)) => m,
                     Ok(Err(err)) => {
+                        if cancel_sent {
+                            break;
+                        }
                         metrics.post_send_errors.fetch_add(1, Ordering::Relaxed);
                         socket.client.send_close().await;
                         let _ = tx
@@ -1354,6 +1396,9 @@ impl CodexDirectWsHttpTransport {
                         return;
                     }
                     Err(_) => {
+                        if cancel_sent {
+                            break;
+                        }
                         metrics.post_send_errors.fetch_add(1, Ordering::Relaxed);
                         socket.client.send_close().await;
                         let _ = tx
@@ -1392,13 +1437,17 @@ impl CodexDirectWsHttpTransport {
                         };
                         let sent = tx.send(Ok(Bytes::from(sse_frame))).await;
                         if is_terminal {
-                            if matches!(
-                                ev_type.as_deref(),
-                                Some(
-                                    "response.completed" | "response.done" | "response.incomplete"
+                            if !cancel_sent
+                                && matches!(
+                                    ev_type.as_deref(),
+                                    Some(
+                                        "response.completed"
+                                            | "response.done"
+                                            | "response.incomplete"
+                                    )
                                 )
-                            ) {
-                                pool.park_idle(pool_key_owned, socket).await;
+                            {
+                                pool.park_idle(socket_key, socket).await;
                             } else {
                                 socket.client.send_close().await;
                             }
@@ -1427,12 +1476,14 @@ impl CodexDirectWsHttpTransport {
             }
 
             // The unified stream drops its receiver even when dispatch had no token.
-            metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
-            let _ = timeout(
-                Duration::from_millis(300),
-                socket.client.send_text(r#"{"type":"response.cancel"}"#),
-            )
-            .await;
+            if !cancel_sent {
+                metrics.cancelled_total.fetch_add(1, Ordering::Relaxed);
+                let _ = timeout(
+                    Duration::from_millis(300),
+                    socket.client.send_text(r#"{"type":"response.cancel"}"#),
+                )
+                .await;
+            }
             socket.client.send_close().await;
             let _ = tx.try_send(Err(UpstreamStreamError::new(
                 UpstreamTransportKind::StreamReset,
@@ -1965,6 +2016,11 @@ mod tests {
             assert!(
                 req_text
                     .to_ascii_lowercase()
+                    .contains("x-codex-installation-id: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+            );
+            assert!(
+                req_text
+                    .to_ascii_lowercase()
                     .contains(&format!("openai-beta: {WEBSOCKET_BETA}")),
                 "missing openai-beta in WS handshake: {req_text}"
             );
@@ -1979,7 +2035,7 @@ mod tests {
                 .unwrap();
             let accept = compute_ws_accept(&key);
             let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nx-request-id: upgrade-1\r\nx-codex-primary-used-percent: 12\r\nx-codex-credits-has-credits: true\r\nx-codex-turn-state: opening\r\n\r\n"
             );
             sock.write_all(resp.as_bytes()).await.unwrap();
             for turn in 1..=2 {
@@ -2019,7 +2075,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r1.headers.get("x-codex-transport").unwrap(), "ws-new");
+        assert_eq!(
+            r1.headers.get("x-codex-primary-used-percent").unwrap(),
+            "12"
+        );
+        assert_eq!(
+            r1.headers.get("x-codex-credits-has-credits").unwrap(),
+            "true"
+        );
         let b1 = r1.body.collect_bounded(65536).await.unwrap();
+        assert_eq!(r1.headers["x-request-id"], "upgrade-1");
         assert!(String::from_utf8_lossy(&b1).contains("turn-1"));
 
         // Yield briefly so reader task parks the socket back into idle pool.
@@ -2038,6 +2103,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r2.headers.get("x-codex-transport").unwrap(), "ws-reused");
+        assert!(!r2.headers.contains_key("x-request-id"));
+        // #4496: a reused socket must not replay the handshake's stale quota reading.
+        assert!(r2.headers.get("x-codex-primary-used-percent").is_none());
+        assert!(r2.headers.get("x-codex-credits-has-credits").is_none());
+        assert_eq!(r2.headers.get("x-codex-turn-state").unwrap(), "opening");
         let b2 = r2.body.collect_bounded(65536).await.unwrap();
         assert!(String::from_utf8_lossy(&b2).contains("turn-2"));
         ws_server.await.unwrap();
@@ -2056,6 +2126,10 @@ mod tests {
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
                 let head = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("x-codex-installation-id: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+                );
                 if head.starts_with("GET ") {
                     let _ = sock
                         .write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -2376,5 +2450,110 @@ mod tests {
                 .get("x-codex-turn-state")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn codex_ws_cancel_token_drains_terminal_incomplete_usage_frame() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cancel_seen = Arc::new(AtomicU64::new(0));
+        let cancel_seen_srv = Arc::clone(&cancel_seen);
+
+        let srv = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 8192];
+            let Ok(n) = sock.read(&mut buf).await else {
+                return;
+            };
+            let req_str = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let key = req_str
+                .lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("sec-websocket-key")
+                        .then(|| v.trim().to_owned())
+                })
+                .unwrap();
+            let accept = compute_ws_accept(&key);
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+            );
+            if sock.write_all(resp.as_bytes()).await.is_err() {
+                return;
+            }
+            while let Some((op, payload)) = read_server_ws_frame(&mut sock).await {
+                if op == OP_CLOSE {
+                    break;
+                }
+                if op == OP_TEXT {
+                    let txt = String::from_utf8_lossy(&payload);
+                    if txt.contains("response.cancel") {
+                        cancel_seen_srv.fetch_add(1, Ordering::Relaxed);
+                        write_server_ws_text(
+                            &mut sock,
+                            r#"{"type":"response.incomplete","response":{"id":"resp_ws_cancel_1","status":"incomplete","incomplete_details":{"reason":"interrupted"},"output":[],"usage":{"input_tokens":80,"output_tokens":27,"total_tokens":107}}}"#,
+                        )
+                        .await;
+                        break;
+                    }
+                    if txt.contains("response.create") {
+                        write_server_ws_text(
+                            &mut sock,
+                            r#"{"type":"response.created","response":{"id":"resp_ws_cancel_1","model":"gpt-5.4","status":"in_progress"}}"#,
+                        )
+                        .await;
+                        write_server_ws_text(
+                            &mut sock,
+                            r#"{"type":"response.output_text.delta","output_index":0,"delta":"partial output"}"#,
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+
+        let transport = CodexDirectWsHttpTransport::new(WsPoolConfig::default());
+        let base = format!("http://{addr}");
+        let env = sample_envelope("sess-ws-cancel-drain");
+        let cancel = CancelToken::new();
+        let mut resp = transport
+            .dispatch_responses_envelope(
+                &base,
+                Some("tok-1"),
+                Some("acct-ws-cancel"),
+                &env,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Some(cancel.clone()),
+            )
+            .await
+            .unwrap();
+
+        let created = resp.body.next_chunk().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&created).contains("response.created"));
+        let delta = resp.body.next_chunk().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&delta).contains("partial output"));
+
+        // Trigger graceful cancel: upstream replies with `response.incomplete` + real usage.
+        cancel.cancel();
+
+        let mut drained = String::new();
+        while let Some(chunk) = resp.body.next_chunk().await {
+            let bytes = chunk.expect("graceful cancel drain should not yield StreamReset error");
+            drained.push_str(&String::from_utf8_lossy(&bytes));
+        }
+
+        assert_eq!(cancel_seen.load(Ordering::Relaxed), 1);
+        assert!(
+            drained.contains("response.incomplete") && drained.contains("\"output_tokens\":27"),
+            "expected terminal response.incomplete with usage after cancel, got: {drained}"
+        );
+        srv.abort();
     }
 }

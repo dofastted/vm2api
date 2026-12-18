@@ -297,6 +297,11 @@ pub struct NodeMutable {
     /// `hard_fault_cooldown`; non-`DataPlane` telemetry cannot flip `schedulable` back to `true`
     /// (only `DataPlane` or `/internal/v1/admin/unrest` may clear it).
     pub dataplane_locked_unschedulable: bool,
+    /// Repeated writes of the same reason must invalidate an in-flight success verdict.
+    pub credential_lock_generation: u64,
+    /// An operator stop can precede or follow a concurrent inference rejection.
+    /// Keep its reason independently while the data plane owns the displayed lock.
+    pub gemini_operator_stop: Option<CompactString>,
     pub active_hours_ok: bool,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
@@ -432,6 +437,8 @@ impl Default for NodeMutable {
             schedulable: true,
             unschedulable_reason: None,
             dataplane_locked_unschedulable: false,
+            credential_lock_generation: 0,
+            gemini_operator_stop: None,
             active_hours_ok: true,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
@@ -507,6 +514,27 @@ impl Default for NodeMutable {
 }
 
 impl NodeMutable {
+    /// Clearing a credential restriction must leave a separate operator stop in force.
+    pub(crate) fn clear_credential_lock(&mut self) {
+        self.dataplane_locked_unschedulable = false;
+        self.schedulable = self.gemini_operator_stop.is_none();
+        self.unschedulable_reason = self.gemini_operator_stop.clone();
+    }
+
+    /// Only telemetry latches observed before the verdict can recover on success.
+    pub(crate) fn recover_gemini_inference_lock(&mut self, generation: u64) {
+        if self.credential_lock_generation == generation
+            && self.dataplane_locked_unschedulable
+            && !self.permanent_unschedulable
+            && matches!(
+                self.unschedulable_reason.as_deref(),
+                Some("auth_dead" | "auth_error")
+            )
+        {
+            self.clear_credential_lock();
+        }
+    }
+
     /// Start (or restart) the fixed 30s transient ban; any earlier hold / probe is superseded.
     pub fn apply_transient_ban(&mut self, cause: TransientBanCause, now_ms: u64) {
         self.transient_ban_until_ms = now_ms.saturating_add(TRANSIENT_BAN_MS).max(1);
@@ -834,6 +862,34 @@ impl NodeMutable {
         let prev_eff_sched = self.effective_schedulable();
         let prev_eff_lic = self.effective_crag_license_ok();
 
+        if source != TelemetrySource::DataPlane && upd.node_key.starts_with("gemini_env:") {
+            if upd.schedulable == Some(true) {
+                self.gemini_operator_stop = None;
+            } else if upd.schedulable == Some(false) {
+                let reason = upd
+                    .unschedulable_reason
+                    .as_ref()
+                    .and_then(|r| r.as_deref())
+                    .unwrap_or("schedulable_false");
+                if matches!(
+                    reason,
+                    "manual_off"
+                        | "manual_disabled"
+                        | "schedulable_false"
+                        | "disabled"
+                        | "account_suspended"
+                        | "account_tos_disabled"
+                ) || reason.contains("ban")
+                {
+                    self.gemini_operator_stop = Some(reason.into());
+                }
+            }
+        }
+
+        // A telemetry refresh cannot replace an explicit Reauth with a recoverable latch.
+        let reauth_locked = self.dataplane_locked_unschedulable
+            && self.unschedulable_reason.as_deref() == Some("reauth_required")
+            && upd.node_key.starts_with("gemini_env:");
         if control_plane_only {
             // Only lock out ControlPlane `schedulable=true` writes when the Rust DataPlane itself
             // set the hard-unschedulable lock. A ControlPlane-written auth reason such as
@@ -854,7 +910,7 @@ impl NodeMutable {
                     self.unschedulable_reason = reason.clone();
                 }
             }
-        } else {
+        } else if !reauth_locked {
             if let Some(v) = upd.schedulable {
                 if v && !self.schedulable {
                     became_freer = true;
@@ -872,6 +928,11 @@ impl NodeMutable {
                 } else if upd.schedulable == Some(true) {
                     self.dataplane_locked_unschedulable = false;
                 }
+            }
+            if self.dataplane_locked_unschedulable
+                && (upd.schedulable == Some(false) || upd.unschedulable_reason.is_some())
+            {
+                self.credential_lock_generation = self.credential_lock_generation.wrapping_add(1);
             }
         }
 

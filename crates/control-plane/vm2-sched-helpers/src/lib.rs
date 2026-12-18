@@ -2,10 +2,11 @@
 //! vm2-slot, vm2-slotjobs, vm2-oauth and vm2-dataplane, lifted out so those crates are not
 //! dependencies of the scheduler topology builder.
 //!
-//! 0 DB: functions take values and return values. The only filesystem-shaped inputs go through
-//! injected readers ([`slot::kernel_config::ManifestFs`], [`panel::tz::ZoneSource`]); the slot
-//! environment is an explicit [`slot::env::SlotEnv`] value. The one I/O tool is
-//! [`dataplane::uds`], the kernel UDS HTTP client (the caller owns the socket path).
+//! 0 DB: functions take values and return values. The slot manifest lookup goes through an
+//! injected reader ([`slot::kernel_config::ManifestFs`]); the slot environment is an explicit
+//! [`slot::env::SlotEnv`] value. The I/O tools are [`dataplane::uds`], the kernel UDS HTTP client
+//! (the caller owns the socket path), and [`panel::tz::zone`], which reads (and caches) the system
+//! TZif file of a canonical zone id from `/usr/share/zoneinfo`.
 //!
 //! | module | lifted from |
 //! |---|---|

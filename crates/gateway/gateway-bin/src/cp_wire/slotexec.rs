@@ -1365,8 +1365,9 @@ mod tests {
         .unwrap();
         let preset: Value = serde_json::from_str(&preset_raw).unwrap();
         assert_eq!(preset["env"]["TZ"], "Asia/Tokyo");
-        assert_eq!(preset["env"]["LANG"], "ja_JP.UTF-8");
-        assert_eq!(preset["env"]["LC_ALL"], "ja_JP.UTF-8");
+        // No kernel means the default ubuntu-24.04 image, which only compiles C.UTF-8.
+        assert_eq!(preset["env"]["LANG"], "C.UTF-8");
+        assert_eq!(preset["env"]["LC_ALL"], "C.UTF-8");
 
         // Missing slot directory must be skipped cleanly without recreating vms/<id>.
         let missing_vm = from_serde(&json!({ "id": "vm-tz-missing" }));

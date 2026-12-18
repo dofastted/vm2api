@@ -1,0 +1,1180 @@
+//! Model catalog endpoints (`GET /v1/models`, `/models`, `/v1beta/models`, and single-model `GET`).
+
+use super::percent_decode;
+use crate::proxy::{
+    GatewayDataPlane, GatewayHttpState, authenticate_and_peek_quota, localized_error_response,
+};
+use axum::Json;
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use compact_str::CompactString;
+use gateway_ir::WireProtocol;
+use gateway_store::ApiKeyAuthRecord;
+use scheduler_proto::{NodeType, PoolBindingMode, PoolConfig};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+// ============================================================================
+// Models Catalog (`GET /v1/models`, `/models`, `/v1beta/models`, single-model)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ModelsEndpointRoute {
+    ListOpenAi { v1: bool },
+    ListGeminiV1Beta,
+    ListGeminiSessions,
+    Single { v1beta: bool },
+}
+
+pub fn parse_models_route(path: &str) -> Option<(ModelsEndpointRoute, Option<String>)> {
+    match path {
+        "/v1/models" => Some((ModelsEndpointRoute::ListOpenAi { v1: true }, None)),
+        "/models" => Some((ModelsEndpointRoute::ListOpenAi { v1: false }, None)),
+        "/v1beta/models" => Some((ModelsEndpointRoute::ListGeminiV1Beta, None)),
+        "/v1/gemini/sessions" => Some((ModelsEndpointRoute::ListGeminiSessions, None)),
+        _ => {
+            if let Some(rest) = path.strip_prefix("/v1beta/models/") {
+                if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
+                    return Some((
+                        ModelsEndpointRoute::Single { v1beta: true },
+                        Some(percent_decode(rest)),
+                    ));
+                }
+            }
+            if let Some(rest) = path.strip_prefix("/v1/models/") {
+                if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
+                    return Some((
+                        ModelsEndpointRoute::Single { v1beta: false },
+                        Some(percent_decode(rest)),
+                    ));
+                }
+            }
+            if let Some(rest) = path.strip_prefix("/models/") {
+                if !rest.is_empty() && !rest.contains('/') && !rest.contains(':') {
+                    return Some((
+                        ModelsEndpointRoute::Single { v1beta: false },
+                        Some(percent_decode(rest)),
+                    ));
+                }
+            }
+            None
+        }
+    }
+}
+
+fn default_claude_seed_models() -> Vec<Value> {
+    type ClaudeSeedEntry<'a> = (
+        &'a str,
+        &'a str,
+        &'a str,
+        u64,
+        u64,
+        bool,
+        bool,
+        &'a [&'a str],
+    );
+    let entries: &[ClaudeSeedEntry<'_>] = &[
+        (
+            "auto",
+            "Auto",
+            "auto",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-haiku-4-5-20251001",
+            "Haiku 4.5",
+            "haiku",
+            200000,
+            64000,
+            true,
+            false,
+            &[],
+        ),
+        (
+            "claude-haiku-4-5",
+            "Haiku 4.5 (alias id)",
+            "haiku",
+            200000,
+            64000,
+            true,
+            false,
+            &[],
+        ),
+        (
+            "claude-haiku-5-5",
+            "Haiku 5.5",
+            "haiku",
+            200000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high"],
+        ),
+        (
+            "claude-sonnet-4-5-20250929",
+            "Sonnet 4.5",
+            "sonnet",
+            200000,
+            64000,
+            true,
+            false,
+            &[],
+        ),
+        (
+            "claude-sonnet-4-6",
+            "Sonnet 4.6",
+            "sonnet",
+            1000000,
+            64000,
+            true,
+            true,
+            &["low", "medium", "high"],
+        ),
+        (
+            "claude-opus-4-6",
+            "Opus 4.6",
+            "opus",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high"],
+        ),
+        (
+            "claude-opus-4-7",
+            "Opus 4.7",
+            "opus",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-opus-4-8",
+            "Opus 4.8",
+            "opus",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-sonnet-5",
+            "Sonnet 5",
+            "sonnet",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-sonnet-5-5",
+            "Sonnet 5.5",
+            "sonnet",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-opus-5",
+            "Opus 5",
+            "opus",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-opus-5-5",
+            "Opus 5.5",
+            "opus",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-fable-5",
+            "Fable 5",
+            "fable",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-fable-5-1",
+            "Fable 5.1",
+            "fable",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-fable-5-2",
+            "Fable 5.2",
+            "fable",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "claude-mythos-5-2",
+            "Mythos 5.2",
+            "mythos",
+            1000000,
+            128000,
+            true,
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+    ];
+
+    entries
+        .iter()
+        .map(
+            |(id, display_name, family, max_in, max_out, thinking, effort, efforts)| {
+                let has_effort = *effort && !efforts.is_empty();
+                let has = |k: &str| has_effort && efforts.contains(&k);
+                let xhigh = has("xhigh") || has("max");
+                json!({
+                    "id": id,
+                    "object": "model",
+                    "type": "model",
+                    "display_name": display_name,
+                    "owned_by": "anthropic",
+                    "family": family,
+                    "enabled": true,
+                    "source": "model-policy",
+                    "max_input_tokens": max_in,
+                    "max_tokens": max_out,
+                    "capabilities": {
+                        "context_window": max_in,
+                        "supports_1m": *max_in >= 1_000_000,
+                        "thinking": {
+                            "supported": thinking,
+                            "types": {
+                                "adaptive": { "supported": effort },
+                                "enabled": { "supported": thinking },
+                            }
+                        },
+                        "effort": {
+                            "supported": has_effort,
+                            "low": { "supported": has("low") },
+                            "medium": { "supported": has("medium") },
+                            "high": { "supported": has("high") },
+                            "xhigh": { "supported": xhigh },
+                            "max": { "supported": xhigh },
+                        }
+                    }
+                })
+            },
+        )
+        .collect()
+}
+
+#[cfg(test)]
+pub(super) fn default_gpt_seed_models() -> Vec<Value> {
+    let seed = crate::cp_routes::codex_catalog::seed_gpt_policy();
+    let (mut public_models, image_models) = build_gpt_public_and_image_models(&seed, &[]);
+    public_models.extend(image_models);
+    public_models
+}
+
+fn default_gemini_seed_models() -> Vec<Value> {
+    let entries: &[(&str, &str, bool, &[&str])] = &[
+        (
+            "gemini-4-neon",
+            "Gemini 4 Neon",
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "gemini-4-argon",
+            "Gemini 4 Argon",
+            true,
+            &["low", "medium", "high"],
+        ),
+        (
+            "gemini-4-hydrogen",
+            "Gemini 4 Hydrogen",
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "gemini-4-carbon",
+            "Gemini 4 Carbon",
+            true,
+            &["low", "medium", "high"],
+        ),
+        (
+            "gemini-3.5-flash-lite",
+            "Gemini 3.5 Flash-Lite",
+            true,
+            &["minimal", "low", "medium", "high"],
+        ),
+        (
+            "gemini-3.8-flash",
+            "Gemini 3.8 Flash",
+            true,
+            &["low", "medium", "high"],
+        ),
+        (
+            "gemini-3.7-flash",
+            "Gemini 3.7 Flash",
+            true,
+            &["low", "medium", "high"],
+        ),
+        (
+            "gemini-3.6-flash",
+            "Gemini 3.6 Flash",
+            true,
+            &["low", "medium", "high"],
+        ),
+        (
+            "gemini-3.1-pro",
+            "Gemini 3.1 Pro",
+            true,
+            &["low", "medium", "high"],
+        ),
+        ("gemini-3.1-flash-image", "Nano Banana 2", false, &[]),
+        (
+            "anti-claude-opus-4-6",
+            "Claude Opus 4.6",
+            true,
+            &["low", "medium", "high", "xhigh"],
+        ),
+        (
+            "anti-claude-sonnet-4-6",
+            "Claude Sonnet 4.6",
+            true,
+            &["low", "medium", "high"],
+        ),
+        ("anti-claude-haiku-4-5", "Claude Haiku 4.5", true, &[]),
+        (
+            "ag-gpt-oss-120b-medium",
+            "GPT-OSS 120B (Medium)",
+            true,
+            &["low", "medium", "high"],
+        ),
+    ];
+    entries
+        .iter()
+        .map(|(id, display_name, thinking, efforts)| {
+            let owned_by = if id.starts_with("anti-claude-") {
+                "anthropic"
+            } else if id.starts_with("ag-gpt-") {
+                "openai"
+            } else {
+                "google"
+            };
+            let has_effort = *thinking && !efforts.is_empty();
+            let has = |k: &str| has_effort && efforts.contains(&k);
+            let xhigh = has("xhigh") || has("max");
+            json!({
+                "id": id,
+                "object": "model",
+                "type": "model",
+                "display_name": display_name,
+                "owned_by": owned_by,
+                "family": if id.starts_with("anti-") || id.starts_with("ag-") { "antigravity" } else { "gemini" },
+                "enabled": true,
+                "source": "gemini-model-policy",
+                "capabilities": {
+                    "supports_thinking": thinking,
+                    "supports_effort": has_effort,
+                    "supported_efforts": efforts,
+                    "thinking": {
+                        "supported": thinking,
+                        "types": {
+                            "adaptive": { "supported": thinking },
+                            "enabled": { "supported": thinking },
+                        }
+                    },
+                    "effort": {
+                        "supported": has_effort,
+                        "low": { "supported": has("low") },
+                        "medium": { "supported": has("medium") },
+                        "high": { "supported": has("high") },
+                        "xhigh": { "supported": xhigh },
+                        "max": { "supported": xhigh },
+                    }
+                }
+            })
+        })
+        .collect()
+}
+
+fn models_from_policy_setting(
+    setting: &Value,
+    default_owned_by: &str,
+    default_family: &str,
+    source_name: &str,
+) -> Vec<Value> {
+    let Some(models_obj) = setting.get("models").and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(i64, Value)> = Vec::new();
+    for (id, cfg) in models_obj {
+        let Some(cfg_obj) = cfg.as_object() else {
+            continue;
+        };
+        if cfg_obj.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let eff_id_owned: Option<String> = if source_name == "gemini-model-policy" {
+            if let Some(suffix) = id.strip_prefix("ag-claude-") {
+                let migrated = format!("anti-claude-{suffix}");
+                if models_obj.contains_key(&migrated) {
+                    continue;
+                }
+                Some(migrated)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let eff_id = eff_id_owned.as_deref().unwrap_or(id.as_str());
+        let family = cfg_obj
+            .get("family")
+            .and_then(Value::as_str)
+            .unwrap_or(default_family);
+        let owned_by = if eff_id.starts_with("anti-claude-") || family == "claude" {
+            "anthropic"
+        } else if family == "codex" || eff_id.starts_with("ag-gpt-") || family == "openai" {
+            "openai"
+        } else if family == "gemini" || eff_id.starts_with("gemini-") {
+            "google"
+        } else {
+            default_owned_by
+        };
+        let display_name = cfg_obj
+            .get("display_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(eff_id);
+        let sort = cfg_obj.get("sort").and_then(Value::as_i64).unwrap_or(100);
+        let mut item = json!({
+            "id": eff_id,
+            "object": "model",
+            "type": "model",
+            "display_name": display_name,
+            "owned_by": owned_by,
+            "family": family,
+            "enabled": true,
+            "source": source_name,
+        });
+        if let Some(caps) = cfg_obj.get("capabilities").filter(|v| v.is_object()) {
+            item.as_object_mut()
+                .unwrap()
+                .insert("capabilities".to_owned(), caps.clone());
+        }
+        rows.push((sort, item));
+    }
+    rows.sort_by_key(|(s, _)| *s);
+    rows.into_iter().map(|(_, v)| v).collect()
+}
+
+fn google_model_entry(item: &Value) -> Value {
+    let id = item.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    let caps = item
+        .get("capabilities")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let thinking_supported = caps
+        .get("thinking")
+        .and_then(|t| t.get("supported"))
+        .and_then(Value::as_bool)
+        .or_else(|| caps.get("supports_thinking").and_then(Value::as_bool))
+        .unwrap_or(!id.contains("image"));
+    let supported_levels: Vec<String> = if thinking_supported {
+        caps.get("supported_efforts")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec!["low".to_owned(), "medium".to_owned(), "high".to_owned()])
+    } else {
+        Vec::new()
+    };
+    let default_level = if !thinking_supported {
+        "off".to_owned()
+    } else if supported_levels.iter().any(|s| s == "medium") {
+        "medium".to_owned()
+    } else {
+        supported_levels
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "medium".to_owned())
+    };
+    let mut obj = json!({
+        "name": format!("models/{id}"),
+        "baseModelId": id,
+        "displayName": item.get("display_name").and_then(Value::as_str).unwrap_or(id),
+        "supportedGenerationMethods": ["generateContent", "streamGenerateContent"],
+        "thinking": thinking_supported,
+        "supportedThinkingLevels": supported_levels,
+        "defaultThinkingLevel": default_level,
+        "capabilities": caps,
+    });
+    if let Some(m) = obj.as_object_mut() {
+        if let Some(in_tok) = item
+            .get("max_input_tokens")
+            .or_else(|| {
+                item.get("capabilities")
+                    .and_then(|c| c.get("context_window"))
+            })
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+        {
+            m.insert("inputTokenLimit".to_owned(), Value::from(in_tok));
+        }
+        if let Some(out_tok) = item
+            .get("max_tokens")
+            .and_then(Value::as_u64)
+            .filter(|&n| n > 0)
+        {
+            m.insert("outputTokenLimit".to_owned(), Value::from(out_tok));
+        }
+    }
+    obj
+}
+
+fn model_allowed_by_pattern_list(patterns: &[CompactString], model_id: &str) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    let clean = model_id
+        .trim()
+        .strip_prefix("models/")
+        .unwrap_or(model_id.trim());
+    let bare = clean.strip_suffix("[1m]").unwrap_or(clean);
+    let lower = bare.to_ascii_lowercase();
+    patterns.iter().any(|pat| {
+        let p = pat.trim().to_ascii_lowercase();
+        if p == "*" {
+            return true;
+        }
+        if let Some(prefix) = p.strip_suffix('*') {
+            return lower.starts_with(prefix);
+        }
+        lower == p
+    })
+}
+
+fn node_serves_model(node: &scheduler_proto::BackendNodeConfig, model_id: &str) -> bool {
+    if !node.enabled {
+        return false;
+    }
+    if !node.model_allowlist.is_empty()
+        && !model_allowed_by_pattern_list(&node.model_allowlist, model_id)
+    {
+        return false;
+    }
+    if !node.supported_models.is_empty()
+        && !model_allowed_by_pattern_list(&node.supported_models, model_id)
+    {
+        return false;
+    }
+    let lower = model_id.to_ascii_lowercase();
+    match node.node_type {
+        NodeType::ClaudeVm => lower == "auto" || lower.starts_with("claude-"),
+        NodeType::CodexVm => {
+            lower.starts_with("gpt-")
+                || lower.starts_with("codex-")
+                || lower.starts_with("o1")
+                || lower.starts_with("o3")
+                || lower.starts_with("o4")
+        }
+        NodeType::GeminiEnv => {
+            lower.starts_with("gemini-")
+                || lower.starts_with("anti-claude-")
+                || (lower.starts_with("ag-") && !lower.starts_with("ag-claude-"))
+                || lower.starts_with("nano-banana-")
+        }
+        NodeType::ApiEndpoint => {
+            let bare = lower
+                .split('/')
+                .rfind(|s| !s.is_empty())
+                .unwrap_or(lower.as_str());
+            let proto = node.protocol.as_deref().unwrap_or("anthropic");
+            if proto.eq_ignore_ascii_case("anthropic") {
+                bare == "auto" || bare.starts_with("claude-")
+            } else if proto.eq_ignore_ascii_case("openai") {
+                bare.starts_with("gpt-") || bare.starts_with("codex-")
+            } else if proto.eq_ignore_ascii_case("gemini") {
+                bare.starts_with("gemini-")
+                    || bare.starts_with("anti-claude-")
+                    || (bare.starts_with("ag-") && !bare.starts_with("ag-claude-"))
+                    || bare.starts_with("nano-banana-")
+            } else {
+                true
+            }
+        }
+    }
+}
+
+pub(super) fn resolve_pool_for_models_or_usage<'a>(
+    api_key: &ApiKeyAuthRecord,
+    headers: &HeaderMap,
+    pools: &'a [PoolConfig],
+) -> Result<(bool, Option<&'a PoolConfig>), (u16, &'static str, String)> {
+    let requested = headers
+        .get("x-vm2api-pool")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (binding_mode, default_pool, allowed_pools) =
+        api_key.resolve_scheduler_pool_scope(&CompactString::const_new("__virtual_claude__"));
+    let strict = matches!(binding_mode, PoolBindingMode::StrictPool);
+    let wanted_id = if let Some(req_id) = requested {
+        if strict && !allowed_pools.iter().any(|p| p.as_str() == req_id) {
+            return Err((
+                403,
+                "pool_forbidden",
+                format!("API key cannot access pool '{req_id}'"),
+            ));
+        }
+        Some(req_id)
+    } else if strict {
+        default_pool.as_deref()
+    } else {
+        None
+    };
+
+    let Some(pid) = wanted_id else {
+        return Ok((false, None));
+    };
+    let Some(pool) = pools.iter().find(|p| p.id.as_str() == pid) else {
+        return Err((
+            403,
+            "pool_unavailable",
+            format!("Pool '{pid}' is not configured"),
+        ));
+    };
+    if !pool.enabled {
+        return Err((403, "pool_disabled", format!("Pool '{pid}' is disabled")));
+    }
+    Ok((true, Some(pool)))
+}
+
+fn trim_api_base_url(url: &str) -> String {
+    let mut s = url.trim().trim_end_matches('/').to_owned();
+    let lower = s.to_ascii_lowercase();
+    if lower.ends_with("/v1beta") {
+        s.truncate(s.len() - "/v1beta".len());
+    } else if lower.ends_with("/v1") {
+        s.truncate(s.len() - "/v1".len());
+    }
+    s
+}
+
+fn is_official_claude_endpoint(ep: &gateway_store::ApiEndpointRecord) -> bool {
+    trim_api_base_url(&ep.base_url).eq_ignore_ascii_case("https://api.anthropic.com")
+}
+
+fn is_official_openai_endpoint(ep: &gateway_store::ApiEndpointRecord) -> bool {
+    trim_api_base_url(&ep.base_url).eq_ignore_ascii_case("https://api.openai.com")
+}
+
+fn is_official_gemini_endpoint(ep: &gateway_store::ApiEndpointRecord) -> bool {
+    trim_api_base_url(&ep.base_url)
+        .eq_ignore_ascii_case("https://generativelanguage.googleapis.com")
+}
+
+/// Build `(gpt_public_models, gpt_image_models)` from a `gpt_model_policy` document:
+/// - `gpt_public_models`: enabled GPT models + generated `<id>-fast` aliases (excluding collisions
+///   with actual policy ids or `codex.model_mappings` keys);
+/// - `gpt_image_models`: enabled `gpt-image-2*` tool models.
+pub(super) fn build_gpt_public_and_image_models(
+    gpt_doc: &Value,
+    mapping_keys: &[String],
+) -> (Vec<Value>, Vec<Value>) {
+    let mut public_models =
+        models_from_policy_setting(gpt_doc, "openai", "codex", "gpt-model-policy");
+    if public_models.is_empty() {
+        let seed = crate::cp_routes::codex_catalog::seed_gpt_policy();
+        public_models = models_from_policy_setting(&seed, "openai", "codex", "gpt-model-policy");
+    }
+    public_models.extend(crate::cp_routes::codex_catalog::list_gpt_fast_aliases(
+        gpt_doc,
+        mapping_keys,
+    ));
+    let image_models: Vec<Value> = crate::cp_routes::codex_catalog::list_image_tool_models(gpt_doc)
+        .into_iter()
+        .filter(|img| img.get("enabled").and_then(Value::as_bool) == Some(true))
+        .map(|img| {
+            json!({
+                "id": img.get("id").cloned().unwrap_or(Value::Null),
+                "object": "model",
+                "type": "model",
+                "display_name": img.get("display_name").cloned().unwrap_or(Value::Null),
+                "owned_by": "openai",
+                "family": "gpt-image",
+                "enabled": true,
+                "source": "gpt-model-policy",
+            })
+        })
+        .collect();
+    (public_models, image_models)
+}
+
+/// Mirrors `modelIdsForEndpoint(ep, { forcePrefix })` (`legacy/node/src/lib/pool/api-scheduler.mjs:60-98`):
+/// - Emits `<alias>` (unless `force_prefix && !prefix.is_empty()`) and `<prefix>/<alias>` (when `prefix` is non-empty);
+/// - Expands full Claude / GPT / Gemini public model catalogs ONLY for official endpoints, never for
+///   third-party endpoints sharing the same wire protocol.
+pub(super) fn model_ids_for_api_endpoint(
+    ep: &gateway_store::ApiEndpointRecord,
+    claude_models: &[Value],
+    gpt_public_models: &[Value],
+    gemini_models: &[Value],
+    force_prefix: bool,
+) -> Vec<String> {
+    let prefix = ep.prefix.as_deref().map(str::trim).unwrap_or("");
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut add = |raw: &str| {
+        let alias = raw.trim();
+        if alias.is_empty() {
+            return;
+        }
+        if !force_prefix || prefix.is_empty() {
+            let k = alias.to_ascii_lowercase();
+            if seen.insert(k) {
+                ids.push(alias.to_owned());
+            }
+        }
+        if !prefix.is_empty() {
+            let pref = format!("{prefix}/{alias}");
+            let k = pref.to_ascii_lowercase();
+            if seen.insert(k) {
+                ids.push(pref);
+            }
+        }
+    };
+
+    for alias in ep.model_aliases.keys() {
+        add(alias);
+    }
+    for alias in ep.model_map.keys() {
+        add(alias);
+    }
+    if is_official_claude_endpoint(ep) {
+        for m in claude_models {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                add(id);
+            }
+        }
+    } else if is_official_openai_endpoint(ep) {
+        for m in gpt_public_models {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                add(id);
+            }
+        }
+    } else if is_official_gemini_endpoint(ep) {
+        for m in gemini_models {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                add(id);
+            }
+        }
+    }
+    ids
+}
+
+/// Mirrors `ApiScheduler.catalog(...)` (`legacy/node/src/lib/pool/api-scheduler.mjs:272-291`).
+pub(super) fn build_api_endpoints_catalog(
+    endpoints: &[Arc<gateway_store::ApiEndpointRecord>],
+    group_type: &str,
+    allowed_endpoint_ids: Option<&[CompactString]>,
+    claude_models: &[Value],
+    gpt_public_models: &[Value],
+    gemini_models: &[Value],
+    force_prefix: bool,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for ep in endpoints {
+        if !ep.enabled {
+            continue;
+        }
+        if let Some(pins) = allowed_endpoint_ids {
+            let matched = pins.iter().any(|p| {
+                let raw = p.as_str().trim();
+                let bare = raw.split_once(':').map(|(_, id)| id).unwrap_or(raw);
+                ep.id.as_str() == bare || ep.node_key.as_str() == raw
+            });
+            if !matched {
+                continue;
+            }
+        }
+        let ep_proto = ep.protocol.to_ascii_lowercase();
+        let proto_matches_group = match group_type {
+            "anthropic" => ep_proto == "anthropic",
+            "openai" => ep_proto == "openai",
+            "gemini" => ep_proto == "gemini",
+            _ => true,
+        };
+        if !proto_matches_group {
+            continue;
+        }
+        let owned_by = if ep_proto == "openai" {
+            "openai"
+        } else if ep_proto == "gemini" {
+            "google"
+        } else {
+            "anthropic"
+        };
+        for id in model_ids_for_api_endpoint(
+            ep,
+            claude_models,
+            gpt_public_models,
+            gemini_models,
+            force_prefix,
+        ) {
+            let key = id.to_ascii_lowercase();
+            if seen.insert(key) {
+                out.push(json!({
+                    "id": id,
+                    "object": "model",
+                    "type": "model",
+                    "display_name": id,
+                    "owned_by": owned_by,
+                    "family": ep_proto,
+                    "enabled": true,
+                    "source": "api-endpoint",
+                }));
+            }
+        }
+    }
+    out
+}
+
+pub async fn handle_models_route(
+    state: &GatewayHttpState,
+    dp: &GatewayDataPlane,
+    route: ModelsEndpointRoute,
+    single_model: Option<String>,
+    headers: &HeaderMap,
+    uri: &Uri,
+) -> Response {
+    let err_proto = match route {
+        ModelsEndpointRoute::ListGeminiV1Beta | ModelsEndpointRoute::Single { v1beta: true } => {
+            WireProtocol::Gemini
+        }
+        ModelsEndpointRoute::ListOpenAi { .. }
+        | ModelsEndpointRoute::ListGeminiSessions
+        | ModelsEndpointRoute::Single { v1beta: false } => WireProtocol::OpenAiChat,
+    };
+    let is_gemini_sessions = matches!(route, ModelsEndpointRoute::ListGeminiSessions);
+    let api_key =
+        match authenticate_and_peek_quota(dp, state.rate_limiter.as_ref(), headers, uri, err_proto)
+            .await
+        {
+            Ok(k) => k,
+            Err(resp) => return resp,
+        };
+
+    let snap = dp.engine.config_snapshot();
+    let is_v1beta = matches!(
+        route,
+        ModelsEndpointRoute::ListGeminiV1Beta | ModelsEndpointRoute::Single { v1beta: true }
+    );
+    let (pool_bound, bound_pool) =
+        match resolve_pool_for_models_or_usage(&api_key, headers, &snap.raw.pools) {
+            Ok(v) => v,
+            Err((status, code, message)) => {
+                if is_v1beta {
+                    return (
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN),
+                        Json(json!({
+                            "error": {
+                                "code": status,
+                                "status": "PERMISSION_DENIED",
+                                "message": message,
+                                "details": [{
+                                    "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                                    "reason": code,
+                                }],
+                            }
+                        })),
+                    )
+                        .into_response();
+                }
+                return localized_error_response(err_proto, status, code, message);
+            }
+        };
+
+    // `GET /v1/gemini/sessions` requires a Gemini or all-access key (or a bound pool with Gemini envs),
+    // matching `src/lib/gemini/routes.mjs:8469-8496`.
+    if is_gemini_sessions {
+        let group = api_key.effective_group_type();
+        let pool_grants_gemini = pool_bound
+            && bound_pool.is_some_and(|p| {
+                p.members
+                    .iter()
+                    .any(|m| m.enabled && m.node_key.as_str().starts_with("gemini_env:"))
+            });
+        if !api_key.is_master_session()
+            && group != "gemini"
+            && group != "all"
+            && !pool_grants_gemini
+        {
+            let mut resp = (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": {
+                        "type": "permission_error",
+                        "code": "gemini_key_required",
+                        "message": "This endpoint requires a Gemini or all-access API key.",
+                    }
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                http::header::CACHE_CONTROL,
+                http::header::HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        }
+    }
+
+    let (claude_setting, gpt_setting, gemini_setting) = tokio::join!(
+        dp.auth_store.read_setting_json("model_policy"),
+        dp.auth_store.read_setting_json("gpt_model_policy"),
+        dp.auth_store.read_setting_json("gemini_model_policy"),
+    );
+
+    let routing_snap = dp.fleet_store.routing();
+    let codex_mapping_keys =
+        crate::cp_routes::codex_catalog::extract_codex_mapping_keys(&routing_snap.raw);
+    let api_force_prefix = routing_snap
+        .raw
+        .pointer("/api/force_prefix")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            routing_snap
+                .raw
+                .pointer("/api_direct/force_prefix")
+                .and_then(Value::as_bool)
+        })
+        .unwrap_or(false);
+
+    let claude_models = claude_setting
+        .ok()
+        .flatten()
+        .map(|v| models_from_policy_setting(&v, "anthropic", "claude", "model-policy"))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(default_claude_seed_models);
+    let gpt_doc = gpt_setting
+        .ok()
+        .flatten()
+        .filter(|v| v.get("models").is_some_and(Value::is_object))
+        .unwrap_or_else(crate::cp_routes::codex_catalog::seed_gpt_policy);
+    let (gpt_public_models, gpt_image_models) =
+        build_gpt_public_and_image_models(&gpt_doc, &codex_mapping_keys);
+    let gemini_models = gemini_setting
+        .ok()
+        .flatten()
+        .map(|v| models_from_policy_setting(&v, "google", "gemini", "gemini-model-policy"))
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(default_gemini_seed_models);
+
+    let group_type = api_key.effective_group_type();
+    let afo_buyer_scope = dp.fleet_store.afo_runtime().resolve_buyer_scope(
+        &api_key,
+        &dp.fleet_store.list_vms(),
+        &dp.fleet_store.list_api_endpoints(),
+    );
+    let effective_category = afo_buyer_scope
+        .as_ref()
+        .map(|scope| scope.category)
+        .unwrap_or_else(|| api_key.effective_category());
+    let endpoint_pins = api_key.constrained_endpoint_pins();
+    let api_catalog = |group| {
+        let mut endpoints = dp.fleet_store.list_api_endpoints();
+        if let Some(scope) = &afo_buyer_scope {
+            endpoints.retain(|ep| scope.allows_endpoint(ep.id.as_str(), ep.node_key.as_str()));
+        }
+        build_api_endpoints_catalog(
+            &endpoints,
+            group,
+            endpoint_pins.as_deref(),
+            &claude_models,
+            &gpt_public_models,
+            &gemini_models,
+            api_force_prefix,
+        )
+    };
+
+    let mut catalog: Vec<Value> = Vec::new();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut push_unique = |item: Value| {
+        if let Some(id) = item.get("id").and_then(Value::as_str) {
+            let key = id.to_ascii_lowercase();
+            if !key.is_empty() && seen_ids.insert(key) {
+                catalog.push(item);
+            }
+        }
+    };
+
+    let allow_gemini = afo_buyer_scope
+        .as_ref()
+        .is_none_or(|scope| !scope.allowed_gemini_envs.is_empty());
+    if is_gemini_sessions {
+        gemini_models.iter().cloned().for_each(&mut push_unique);
+    } else if effective_category == "api" {
+        api_catalog(group_type)
+            .into_iter()
+            .for_each(&mut push_unique);
+    } else if is_v1beta || group_type == "gemini" {
+        if allow_gemini {
+            gemini_models.iter().cloned().for_each(&mut push_unique);
+        }
+        if effective_category == "all" && afo_buyer_scope.is_some() {
+            api_catalog("gemini").into_iter().for_each(&mut push_unique);
+        }
+    } else {
+        let has_vm_family = |prefix| {
+            afo_buyer_scope.as_ref().is_none_or(|scope| {
+                scope
+                    .allowed_vm_node_keys
+                    .iter()
+                    .any(|nk| nk.starts_with(prefix))
+            })
+        };
+        if group_type != "anthropic" && has_vm_family("codex_vm:") {
+            gpt_public_models
+                .iter()
+                .chain(&gpt_image_models)
+                .cloned()
+                .for_each(&mut push_unique);
+        }
+        if group_type != "openai" && has_vm_family("claude_vm:") {
+            claude_models.iter().cloned().for_each(&mut push_unique);
+        }
+        if group_type == "all" && allow_gemini {
+            gemini_models.iter().cloned().for_each(&mut push_unique);
+        }
+        if effective_category == "all" {
+            api_catalog(group_type)
+                .into_iter()
+                .for_each(&mut push_unique);
+        }
+    }
+
+    // 1. Key `allowed_models` filter (`filterModelCatalogForKey`)
+    if !api_key.is_master_session() && !api_key.allowed_models.is_empty() {
+        catalog.retain(|item| {
+            item.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| model_allowed_by_pattern_list(&api_key.allowed_models, id))
+        });
+    }
+
+    // 2. Pool-bound member model filtering (`filterModelsForPoolAccess`)
+    if pool_bound {
+        if let Some(pool) = bound_pool {
+            let member_nodes: Vec<&scheduler_proto::BackendNodeConfig> = pool
+                .members
+                .iter()
+                .filter(|m| m.enabled)
+                .filter_map(|m| snap.raw.nodes.iter().find(|n| n.node_key == m.node_key))
+                .collect();
+            if member_nodes.is_empty() {
+                catalog.clear();
+            } else {
+                catalog.retain(|item| {
+                    item.get("id").and_then(Value::as_str).is_some_and(|id| {
+                        (pool.allowed_models.is_empty()
+                            || scheduler_core::admission::model_matches_pool_allowlist(
+                                &pool.allowed_models,
+                                id,
+                            ))
+                            && member_nodes.iter().any(|node| node_serves_model(node, id))
+                    })
+                });
+            }
+        }
+    }
+
+    if let Some(target_id) = single_model {
+        let want = target_id
+            .trim()
+            .strip_prefix("models/")
+            .unwrap_or(target_id.trim())
+            .to_ascii_lowercase();
+        let hit = catalog.into_iter().find(|m| {
+            m.get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.eq_ignore_ascii_case(&want))
+        });
+        let Some(model_obj) = hit else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({
+                    "error": {
+                        "type": "not_found_error",
+                        "code": "model_not_found",
+                        "message": format!("Model not found: {target_id}"),
+                    }
+                })),
+            )
+                .into_response();
+        };
+        let body = if is_v1beta {
+            google_model_entry(&model_obj)
+        } else {
+            model_obj
+        };
+        return (StatusCode::OK, Json(body)).into_response();
+    }
+
+    if is_v1beta {
+        let models: Vec<Value> = catalog.iter().map(google_model_entry).collect();
+        return (StatusCode::OK, Json(json!({ "models": models }))).into_response();
+    }
+
+    let mut resp = (
+        StatusCode::OK,
+        Json(if is_gemini_sessions {
+            json!({
+                "object": "list",
+                "data": catalog,
+            })
+        } else {
+            json!({
+                "object": "list",
+                "data": catalog,
+                "source": "model-policy",
+            })
+        }),
+    )
+        .into_response();
+    if is_gemini_sessions {
+        resp.headers_mut().insert(
+            http::header::CACHE_CONTROL,
+            http::header::HeaderValue::from_static("no-store"),
+        );
+    }
+    resp
+}
