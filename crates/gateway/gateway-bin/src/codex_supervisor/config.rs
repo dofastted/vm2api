@@ -1,0 +1,605 @@
+use super::{
+    DEFAULT_BREAKER_COOLDOWN_MS, DEFAULT_MAX_REQUEST_BYTES, DEFAULT_SHARED_MAX_ACCOUNTS,
+    atomic_write_file,
+};
+use gateway_upstream::codex_uds::{CodexUdsJsonResponse, is_codex_per_slot_mode};
+use serde_json::{Map, Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexKernelMode {
+    Shared,
+    PerSlot,
+}
+
+impl CodexKernelMode {
+    pub fn from_env() -> Self {
+        if is_codex_per_slot_mode() {
+            Self::PerSlot
+        } else {
+            Self::Shared
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::PerSlot => "per-slot",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SharedCodexKernelPaths {
+    pub run_dir: PathBuf,
+    pub sock_path: PathBuf,
+    pub cfg_path: PathBuf,
+    pub token_path: PathBuf,
+    pub bin_marker_path: PathBuf,
+    pub log_path: PathBuf,
+}
+
+impl SharedCodexKernelPaths {
+    pub fn for_project(project_root: &Path) -> Self {
+        let run_dir = project_root.join("vms").join("run");
+        Self {
+            sock_path: run_dir.join("codex-shared-kernel.sock"),
+            cfg_path: run_dir.join("codex-shared-kernel.json"),
+            token_path: run_dir.join("codex-shared-kernel.token"),
+            bin_marker_path: run_dir.join("codex-shared-kernel.bin"),
+            log_path: run_dir.join("codex-shared-kernel.log"),
+            run_dir,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PerSlotCodexKernelPaths {
+    pub vm_dir: PathBuf,
+    pub run_dir: PathBuf,
+    pub sock_path: PathBuf,
+    pub cfg_path: PathBuf,
+    pub limit_path: PathBuf,
+    pub bin_marker_path: PathBuf,
+    pub token_path: PathBuf,
+    pub cred_path: PathBuf,
+    pub installation_id_path: PathBuf,
+    pub log_path: PathBuf,
+}
+
+impl PerSlotCodexKernelPaths {
+    pub fn for_slot(project_root: &Path, vm_id: &str) -> Self {
+        let vm_dir = project_root.join("vms").join(vm_id);
+        let run_dir = vm_dir.join("run");
+        Self {
+            sock_path: run_dir.join("codex-kernel.sock"),
+            cfg_path: run_dir.join("codex-kernel.json"),
+            limit_path: run_dir.join("codex-kernel.limit"),
+            bin_marker_path: run_dir.join("codex-kernel.bin"),
+            token_path: run_dir.join("internal.token"),
+            cred_path: vm_dir.join("codex-credentials.json"),
+            installation_id_path: run_dir.join("codex-installation-id"),
+            log_path: run_dir.join("codex-kernel.log"),
+            vm_dir,
+            run_dir,
+        }
+    }
+}
+
+pub(super) fn looks_like_uuid(value: &str) -> bool {
+    let mut groups = value.split('-');
+    let lens = [8usize, 4, 4, 4, 12];
+    for expected in lens {
+        let Some(group) = groups.next() else {
+            return false;
+        };
+        if group.len() != expected || !group.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    groups.next().is_none()
+}
+
+fn resolve_device_id(vm: &Value, path: &Path, preferred_id: Option<&str>) -> String {
+    if let Some(pref) = preferred_id.map(str::trim).filter(|s| looks_like_uuid(s)) {
+        return pref.to_owned();
+    }
+    if let Ok(raw) = fs::read_to_string(path) {
+        let trimmed = raw.trim();
+        if looks_like_uuid(trimmed) {
+            return trimmed.to_owned();
+        }
+    }
+    let vm_candidate = vm
+        .get("codex")
+        .and_then(|c| c.get("installation_id"))
+        .or_else(|| vm.get("device_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| looks_like_uuid(s))
+        .map(str::to_owned);
+    let id = vm_candidate.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let _ = atomic_write_file(path, format!("{id}\n").as_bytes(), 0o600);
+    id
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct CodexResolvedIdentity {
+    pub(super) device_id: String,
+    pub(super) client_environment: Option<Value>,
+    pub(super) telemetry_runtime: Option<Value>,
+}
+
+/// Resolve Codex slot identity (`device_id`, `client_environment`, `telemetry_runtime`)
+/// from `<project_root>/data/computers/<vm_id>/computer-profile.json` via `vm2-slot` SSOT
+/// (`codex-kernel-supervisor.mjs:resolveCodexIdentity`).
+pub(super) fn resolve_codex_identity(
+    project_root: &Path,
+    vm: &Value,
+    installation_id_path: &Path,
+) -> CodexResolvedIdentity {
+    let vm_id = vm.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    if !vm_id.is_empty() {
+        let comp_dir = project_root.join("data").join("computers").join(vm_id);
+        let comp_dir_s = comp_dir.to_string_lossy().to_string();
+        if let Some(profile) = vm2_slot::identity::unified::read_computer_profile(&comp_dir_s) {
+            let existing_id = fs::read_to_string(installation_id_path)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let profile_js = vm2_slot::jscompat_local::json::JsValue::Object(profile.clone());
+            let fallback_js = existing_id.as_deref().map(|eid| {
+                let mut o = vm2_slot::jscompat_local::json::JsObject::new();
+                o.set("installationId", eid);
+                vm2_slot::jscompat_local::json::JsValue::Object(o)
+            });
+            let derived = vm2_slot::identity::native::derive_codex_identity_from_computer_profile(
+                Some(&profile_js),
+                fallback_js.as_ref(),
+            );
+            let derived_serde = vm2_slot::json_bridge::to_serde(
+                &vm2_slot::jscompat_local::json::JsValue::Object(derived),
+            );
+            let preferred_id = derived_serde
+                .get("deviceId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| looks_like_uuid(s));
+            let device_id = resolve_device_id(vm, installation_id_path, preferred_id);
+            let profile_serde = vm2_slot::json_bridge::to_serde(&profile_js);
+            let mut client_env = derived_serde.get("clientEnvironment").cloned();
+            if let Some(explicit) = profile_serde
+                .get("codex")
+                .and_then(|c| c.get("client_environment"))
+                .and_then(Value::as_object)
+            {
+                let mut merged = client_env
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if let Some(os_rel) = explicit.get("os_release").and_then(Value::as_object) {
+                    let mut cur_os = merged
+                        .get("os_release")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for k in ["id", "version_id"] {
+                        if let Some(v) = os_rel
+                            .get(k)
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            cur_os.insert(k.into(), json!(v));
+                        }
+                    }
+                    merged.insert("os_release".into(), Value::Object(cur_os));
+                }
+                for k in ["machine", "term", "term_program", "term_program_version"] {
+                    if let Some(v) = explicit
+                        .get(k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        merged.insert(k.into(), json!(v));
+                    }
+                }
+                client_env = Some(Value::Object(merged));
+            }
+            let telemetry_runtime = derived_serde
+                .get("telemetryRuntime")
+                .filter(|v| v.is_object())
+                .cloned()
+                .or_else(|| telemetry_runtime_for_vm(vm));
+            return CodexResolvedIdentity {
+                device_id,
+                client_environment: client_env.filter(|v| v.is_object()),
+                telemetry_runtime,
+            };
+        }
+    }
+    CodexResolvedIdentity {
+        device_id: resolve_device_id(vm, installation_id_path, None),
+        client_environment: None,
+        telemetry_runtime: telemetry_runtime_for_vm(vm),
+    }
+}
+
+pub(super) fn max_request_bytes_for_routing(routing: &Value) -> u64 {
+    let bytes =
+        vm2_core::config::max_request_bytes(Some(routing), DEFAULT_MAX_REQUEST_BYTES as f64);
+    if bytes.is_finite() && bytes > 0.0 {
+        bytes as u64
+    } else {
+        DEFAULT_MAX_REQUEST_BYTES
+    }
+}
+
+pub(super) fn codex_upstream_transport(routing: &Value) -> &'static str {
+    let root = routing
+        .get("routing")
+        .filter(|v| v.is_object())
+        .unwrap_or(routing);
+    let ws_off = root
+        .get("websocket")
+        .and_then(|w| w.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let codex_ws_off = root
+        .get("codex")
+        .and_then(|c| c.get("websocket"))
+        .and_then(|w| w.get("enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let explicit_http = root
+        .get("codex")
+        .and_then(|c| c.get("upstream_transport"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("http"));
+    if ws_off || codex_ws_off || explicit_http {
+        "http"
+    } else {
+        "prefer_websocket"
+    }
+}
+
+fn telemetry_runtime_for_vm(vm: &Value) -> Option<Value> {
+    let rt = vm.get("runtime")?.as_object()?;
+    let collected = rt.get("identity_collected_at")?;
+    if collected.is_null() || collected == &Value::Bool(false) || collected.as_str() == Some("") {
+        return None;
+    }
+    let os = rt
+        .get("guest_platform")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let version = rt
+        .get("guest_os_version")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let arch = rt
+        .get("guest_arch")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    Some(json!({
+        "runtime_os": os,
+        "runtime_os_version": version,
+        "runtime_arch": arch,
+    }))
+}
+
+/// The error code of a `kin-codex-kernel` answer: `{"error":{"code":...}}` (0.5.9 `ErrorBody`),
+/// falling back to a top-level `code`.
+pub fn kernel_error_code(resp: &CodexUdsJsonResponse) -> Option<String> {
+    let json = resp.json.as_ref()?;
+    json.get("error")
+        .and_then(|e| e.get("code"))
+        .or_else(|| json.get("code"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+fn kernel_error_message(resp: &CodexUdsJsonResponse) -> String {
+    resp.json
+        .as_ref()
+        .and_then(|j| {
+            j.get("error")
+                .and_then(|e| e.get("message"))
+                .or_else(|| j.get("error").filter(|e| e.is_string()))
+                .or_else(|| j.get("message"))
+        })
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| resp.error.clone())
+        .unwrap_or_else(|| format!("codex kernel HTTP {}", resp.status))
+}
+
+/// A failed `kin-codex-kernel` account command (credential import / forced refresh).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodexKernelOpError {
+    /// Kernel HTTP status; `0` = transport failure (result unknown).
+    pub status: u16,
+    pub code: String,
+    pub message: String,
+}
+
+impl CodexKernelOpError {
+    pub(super) fn new(status: u16, code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    pub(super) fn from_resp(resp: &CodexUdsJsonResponse, fallback: &str) -> Self {
+        Self {
+            status: resp.status,
+            code: kernel_error_code(resp).unwrap_or_else(|| {
+                if resp.status == 0 {
+                    "codex_kernel_unreachable".to_owned()
+                } else {
+                    fallback.to_owned()
+                }
+            }),
+            message: kernel_error_message(resp),
+        }
+    }
+}
+
+impl std::fmt::Display for CodexKernelOpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (HTTP {}): {}", self.code, self.status, self.message)
+    }
+}
+
+/// `CredentialAck` of `PUT /internal/v1/accounts/{ref}/credential`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CredentialPushAck {
+    pub env_generation: u64,
+    pub credential_generation: u64,
+}
+
+/// `RefreshAck` of `POST /internal/v1/accounts/{ref}/ops/refresh` (no token is returned).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefreshPushAck {
+    pub env_generation: u64,
+    pub credential_generation: u64,
+    /// Unix milliseconds of the new access token, when the kernel could read it.
+    pub expires_at: Option<u64>,
+}
+
+/// `credential.expires_at` for `CredentialPut`: the kernel only takes integer Unix milliseconds
+/// (`crates/credentials/src/stored.rs` `import`); seconds are scaled, ISO strings parsed, anything
+/// else dropped (the kernel then derives it from the JWT `exp`).
+pub fn normalize_credential_expires_at_ms(raw: Option<&Value>) -> Option<u64> {
+    let scale = |n: f64| -> Option<u64> {
+        (n.is_finite() && n > 0.0).then_some(if n > 1e11 {
+            n as u64
+        } else {
+            (n * 1000.0) as u64
+        })
+    };
+    match raw? {
+        Value::Number(n) => scale(n.as_f64()?),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return None;
+            }
+            if let Ok(n) = t.parse::<f64>() {
+                return scale(n);
+            }
+            vm2_core::jscompat_local::time::date_parse(t)
+                .filter(|ms| ms.is_finite() && *ms > 0.0)
+                .map(|ms| ms as u64)
+        }
+        _ => None,
+    }
+}
+
+/// Build the `CredentialPut.credential` map (the kernel's `accounts[0]`) from a flat account row:
+/// token / identity fields only, `expires_at` as integer milliseconds.
+pub fn credential_put_payload(account: &Map<String, Value>) -> Map<String, Value> {
+    const KEYS: [&str; 9] = [
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "chatgpt_account_id",
+        "email",
+        "account_id",
+        "chatgpt_plan_type",
+        "chatgpt_subscription_active_until",
+        "id",
+    ];
+    let mut out = Map::new();
+    for k in KEYS {
+        if let Some(v) = account.get(k).filter(|v| match v {
+            Value::String(s) => !s.trim().is_empty(),
+            Value::Null => false,
+            _ => true,
+        }) {
+            out.insert(k.to_owned(), v.clone());
+        }
+    }
+    if let Some(ms) = normalize_credential_expires_at_ms(account.get("expires_at")) {
+        out.insert("expires_at".to_owned(), json!(ms));
+    }
+    out
+}
+
+/// Slot statuses that do not keep a registration in the shared daemon (`HARD_DOWN_CODEX`,
+/// `src/server.mjs` startup reconcile).
+const HARD_DOWN_CODEX: [&str; 4] = ["stopped", "dead", "error", "disabled"];
+
+/// Local (non-node) Codex slot records under `<project_root>/vms`, optionally without the
+/// hard-down ones (startup / registry-empty reconcile, `server.mjs:3761`).
+pub fn local_codex_vm_records(project_root: &Path, include_down: bool) -> Vec<Value> {
+    let dir = project_root.join("vms");
+    vm2_slot::vm_file::scan_vm_records(&dir.to_string_lossy())
+        .0
+        .into_iter()
+        .filter_map(|(_, vm)| {
+            let js = vm2_slot::jscompat_local::json::JsValue::Object(vm);
+            if !vm2_slot::kind::is_codex_vm(&js) {
+                return None;
+            }
+            let val = vm2_slot::json_bridge::to_serde(&js);
+            let remote = val
+                .get("node_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            let status = val
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let down = HARD_DOWN_CODEX.contains(&status.as_str());
+            (!remote && (include_down || !down)).then_some(val)
+        })
+        .collect()
+}
+
+/// Deployment proxy behind a host-local egress slot (`localEgressProxyUrl`): the kernel runs
+/// with ambient proxy variables stripped (`codex_kernel_env`), so the slot's exit must be passed
+/// explicitly as its `proxy_url`.
+pub(super) fn local_egress_proxy_url_from(lookup: impl Fn(&str) -> Option<String>) -> String {
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Some(v) = lookup(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+        {
+            return match v.get(..9) {
+                Some(head) if head.eq_ignore_ascii_case("socks5://") => {
+                    format!("socks5h://{}", &v[9..])
+                }
+                _ => v,
+            };
+        }
+    }
+    String::new()
+}
+
+/// `resolveSlotProxy` for a local Codex slot: `(proxy_url, proxy_required)`.
+///
+/// A host-local egress binding exits through the deployment proxy and requires it when one is
+/// configured; a bound proxy is the slot's exit and is always required (fail closed instead of
+/// going direct). No binding at all registers a direct account — callers unbinding a running
+/// slot remove its account instead (`rebind_exit`).
+pub fn resolve_slot_proxy(vm: &Value) -> (String, bool) {
+    let local_exit = crate::cp_routes::vm_codex::is_local_egress_proxy(vm.get("proxy"));
+    if local_exit && vm2_hostports::host::node_id(vm).is_none() {
+        let url = local_egress_proxy_url_from(|k| std::env::var(k).ok());
+        let required = !url.is_empty();
+        return (url, required);
+    }
+    let url = crate::cp_routes::vm_codex::host_proxy_url_for_vm(vm).unwrap_or_default();
+    let required = !url.is_empty();
+    (url, required)
+}
+
+pub fn default_codex_ws_limits_json(routing: Option<&Value>) -> Value {
+    let mut map = Map::new();
+    map.insert("global_connecting".into(), json!(0u64));
+    map.insert("proxy_connecting".into(), json!(0u64));
+    map.insert("proxy_retries_per_second".into(), json!(8u64));
+    map.insert("proxy_connections".into(), json!(0u64));
+    map.insert("fallback_after_ms".into(), json!(800u64));
+    map.insert("read_idle_ms".into(), json!(300_000u64));
+    map.insert("max_age_ms".into(), json!(3_300_000u64));
+    map.insert("idle_ttl_ms".into(), json!(240_000u64));
+    map.insert("idle_limit".into(), json!(0u64));
+    if let Some(overrides) = routing
+        .and_then(|r| r.get("codex"))
+        .and_then(|c| c.get("ws_limits"))
+        .and_then(Value::as_object)
+    {
+        for key in [
+            "global_connecting",
+            "proxy_connecting",
+            "proxy_retries_per_second",
+            "proxy_connections",
+            "fallback_after_ms",
+            "read_idle_ms",
+            "max_age_ms",
+            "idle_ttl_ms",
+            "idle_limit",
+        ] {
+            if let Some(v) = overrides.get(key).and_then(Value::as_u64) {
+                map.insert(key.into(), json!(v));
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+pub fn default_codex_ingress_limits_json(routing: Option<&Value>) -> Value {
+    let mut map = Map::new();
+    map.insert("requests".into(), json!(128u64));
+    map.insert("body_mib".into(), json!(256u64));
+    map.insert("images".into(), json!(4u64));
+    if let Some(overrides) = routing
+        .and_then(|r| r.get("codex"))
+        .and_then(|c| c.get("ingress_limits"))
+        .and_then(Value::as_object)
+    {
+        for key in ["requests", "body_mib", "images"] {
+            if let Some(v) = overrides.get(key).and_then(Value::as_u64) {
+                map.insert(key.into(), json!(v));
+            }
+        }
+    }
+    Value::Object(map)
+}
+
+/// `SharedConfig`. `oauth_token_url` is the contract-test token endpoint (Node `oauthTokenUrl`);
+/// the kernel honours it only with `test_endpoints` on, which also forces it here.
+pub(super) fn build_shared_kernel_config_doc(
+    sock_path: &Path,
+    token: &str,
+    oauth_token_url: Option<&str>,
+) -> Value {
+    build_shared_kernel_config_doc_with_routing(sock_path, token, oauth_token_url, None)
+}
+
+pub fn build_shared_kernel_config_doc_with_routing(
+    sock_path: &Path,
+    token: &str,
+    oauth_token_url: Option<&str>,
+    routing: Option<&Value>,
+) -> Value {
+    let test_endpoints = oauth_token_url.is_some()
+        || std::env::var("KIN_CODEX_TEST_ENDPOINTS").ok().as_deref() == Some("1");
+    let mut doc = json!({
+        "socket_path": sock_path.to_string_lossy(),
+        "internal_token": token,
+        "max_accounts": DEFAULT_SHARED_MAX_ACCOUNTS,
+        "breaker_cooldown_ms": DEFAULT_BREAKER_COOLDOWN_MS,
+        "ws_limits": default_codex_ws_limits_json(routing),
+        "ingress_limits": default_codex_ingress_limits_json(routing),
+        "test_endpoints": test_endpoints,
+    });
+    if let Some(url) = oauth_token_url {
+        doc["oauth_token_url"] = json!(url);
+    }
+    doc
+}
+
+/// Build clean environment for `kin-codex-kernel` (strips ambient proxy env vars so outbound
+/// egress strictly follows per-account `proxy_url` / direct config).
+pub fn codex_kernel_env() -> Vec<(String, String)> {
+    std::env::vars()
+        .filter(|(k, _)| {
+            !matches!(
+                k.to_ascii_lowercase().as_str(),
+                "http_proxy" | "https_proxy" | "all_proxy" | "no_proxy"
+            )
+        })
+        .collect()
+}
