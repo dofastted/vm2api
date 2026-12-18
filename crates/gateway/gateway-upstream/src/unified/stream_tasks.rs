@@ -692,6 +692,299 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) jev_state_clone: Option<String>,
     pub(super) codex_receipt: Option<CodexReceipt>,
     pub(super) stream_outbound_capture: Option<DebugOutboundCapture>,
+    pub(super) client_cancel: Option<crate::codex_ws::CancelToken>,
+    pub(super) codex_graceful_interrupt: Option<CodexGracefulInterrupt>,
+}
+
+pub(super) enum CodexInterruptTransport {
+    /// `kin-codex-kernel` UDS / cluster-direct: call `POST /internal/v1/interrupt`
+    /// with `{request_id, response_id}`, falling back to best-effort `/internal/v1/cancel` on timeout.
+    KernelUds {
+        client: Arc<crate::codex_uds::CodexUdsClient>,
+        vm: Arc<VmRuntimeRecord>,
+        /// False when kernel explicitly advertised `x-tap-interrupt: unavailable`.
+        interrupt_advertised: bool,
+    },
+    /// Direct WS (`CodexDirectWsHttpTransport` over WS): trigger `CancelToken` so `codex_ws.rs`
+    /// sends `{"type":"response.cancel"}` and drains until terminal frame or timeout.
+    DirectWs {
+        upstream_cancel: crate::codex_ws::CancelToken,
+    },
+}
+
+pub(super) struct CodexGracefulInterrupt {
+    pub(super) transport: CodexInterruptTransport,
+    pub(super) drain_timeout: std::time::Duration,
+}
+
+struct CodexCancelDrainCtx<'a> {
+    up_stream: &'a mut Option<UnifiedRawStream>,
+    codex_interrupt: &'a mut Option<CodexGracefulInterrupt>,
+    request_id: &'a str,
+    upstream_is_sse: bool,
+    framer: &'a mut Utf8SseFrameDecoder,
+    decoder: &'a mut AnyUpstreamDecoder,
+    encoder: &'a mut dyn ClientStreamEncoder,
+    restorer: &'a mut SseRedactionRestorer,
+    client_output_limiter: &'a mut Option<ClientOutputLimiter>,
+    usage: &'a mut FlatUsage,
+    collector: &'a mut Option<FlatResultCollector>,
+    saw_error_event: &'a mut bool,
+    saw_refusal: &'a mut bool,
+    observed_stop_reason: &'a mut Option<String>,
+    stream_error_code: &'a mut Option<CompactString>,
+    first_token_ms: &'a mut Option<i64>,
+    started_at: Instant,
+    id_map: &'a AttemptIdMap,
+    mask_state: &'a mut GenericStreamMaskState,
+    extra_billing: &'a mut ExtraBillingUsage,
+    stream_diagnostics: &'a mut AttemptDiagnostics,
+    debug_resp_tap: &'a mut Option<DebugResponseCapture>,
+    tx: &'a mpsc::Sender<Bytes>,
+    lease_heartbeat: &'a mut tokio::time::Interval,
+    hb_engine: &'a SchedulerEngine,
+    lease_id: &'a CompactString,
+}
+
+async fn drain_codex_on_cancel(ctx: CodexCancelDrainCtx<'_>, mut forward_to_downstream: bool) {
+    let Some(codex_int) = ctx.codex_interrupt.take() else {
+        ctx.up_stream.take();
+        return;
+    };
+    if !ctx.upstream_is_sse
+        || ctx.up_stream.is_none()
+        || ctx.decoder.responses_has_emitted_stop()
+        || *ctx.saw_error_event
+        || codex_int.drain_timeout.is_zero()
+    {
+        ctx.up_stream.take();
+        return;
+    }
+
+    let mut interrupt_fut: Option<
+        std::pin::Pin<
+            Box<dyn std::future::Future<Output = crate::codex_uds::CodexInterruptOutcome> + Send>,
+        >,
+    > = None;
+    let mut fallback_cancel: Option<(Arc<crate::codex_uds::CodexUdsClient>, Arc<VmRuntimeRecord>)> =
+        None;
+
+    match codex_int.transport {
+        CodexInterruptTransport::KernelUds {
+            client,
+            vm,
+            interrupt_advertised,
+        } => {
+            if !interrupt_advertised {
+                ctx.up_stream.take();
+                return;
+            }
+            let Some(resp_id) = ctx.decoder.responses_response_id().map(str::to_owned) else {
+                ctx.up_stream.take();
+                return;
+            };
+            let client_int = Arc::clone(&client);
+            let vm_int = Arc::clone(&vm);
+            let req_id_owned = ctx.request_id.to_owned();
+            let int_timeout = codex_int.drain_timeout;
+            // Drive `/internal/v1/interrupt` concurrently with draining `up_stream` below:
+            // `kin-codex-kernel`'s `Turn::next_controlled()` is polled by the UDS response body,
+            // so concurrent draining prevents backpressure deadlock while forwarding the interrupt.
+            interrupt_fut = Some(Box::pin(async move {
+                client_int
+                    .interrupt_request(&vm_int, &req_id_owned, &resp_id, int_timeout)
+                    .await
+            }));
+            fallback_cancel = Some((client, vm));
+        }
+        CodexInterruptTransport::DirectWs { upstream_cancel } => {
+            upstream_cancel.cancel();
+        }
+    }
+
+    let mut drain_deadline = tokio::time::Instant::now() + codex_int.drain_timeout;
+    let mut got_terminal = false;
+    let mut truncated = false;
+
+    loop {
+        enum DrainEvent {
+            InterruptResult(crate::codex_uds::CodexInterruptOutcome),
+            Chunk(Option<Result<Bytes, crate::error::UpstreamStreamError>>),
+            Heartbeat,
+            Timeout,
+        }
+
+        let ev = tokio::select! {
+            biased;
+            res = async {
+                match interrupt_fut.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }, if interrupt_fut.is_some() => DrainEvent::InterruptResult(res),
+            _ = ctx.lease_heartbeat.tick() => DrainEvent::Heartbeat,
+            res = tokio::time::timeout_at(drain_deadline, async {
+                match ctx.up_stream.as_mut() {
+                    Some(s) => s.next_chunk().await,
+                    None => None,
+                }
+            }) => match res {
+                Ok(c) => DrainEvent::Chunk(c),
+                Err(_) => DrainEvent::Timeout,
+            },
+        };
+
+        match ev {
+            DrainEvent::Heartbeat => {
+                let _ = ctx.hb_engine.heartbeat(HeartbeatRequest {
+                    controller_epoch: CompactString::default(),
+                    lease_ids: vec![ctx.lease_id.clone()],
+                });
+            }
+            DrainEvent::InterruptResult(outcome) => {
+                interrupt_fut = None;
+                match outcome {
+                    crate::codex_uds::CodexInterruptOutcome::Accepted => {}
+                    crate::codex_uds::CodexInterruptOutcome::Conflict => {
+                        let short =
+                            tokio::time::Instant::now() + std::time::Duration::from_millis(150);
+                        if short < drain_deadline {
+                            drain_deadline = short;
+                        }
+                    }
+                    crate::codex_uds::CodexInterruptOutcome::Unsupported
+                    | crate::codex_uds::CodexInterruptOutcome::Failed => {
+                        break;
+                    }
+                }
+            }
+            DrainEvent::Timeout => break,
+            DrainEvent::Chunk(Some(Ok(chunk))) => {
+                let mut raw_evs = Vec::new();
+                let batch = ctx.framer.push_events(&chunk).unwrap_or_else(|_| {
+                    truncated = true;
+                    Vec::new()
+                });
+                for (ev_name, data) in batch {
+                    ctx.stream_diagnostics
+                        .observe_frame(ev_name.as_deref(), &data);
+                    ctx.extra_billing.maybe_merge_raw_str(&data);
+                    if ctx
+                        .decoder
+                        .decode_chunk(ev_name.as_deref(), &data, &mut raw_evs)
+                        .is_err()
+                    {
+                        truncated = true;
+                        break;
+                    }
+                }
+                if let Some(st) = ctx
+                    .decoder
+                    .responses_tier()
+                    .or_else(|| ctx.decoder.upstream_service_tier())
+                {
+                    ctx.encoder.set_service_tier(Some(st));
+                }
+                observe_stream_events_for_log(
+                    &raw_evs,
+                    ctx.started_at,
+                    ctx.first_token_ms,
+                    ctx.observed_stop_reason,
+                    ctx.stream_error_code,
+                );
+                let out_bytes = encode_stream_events(
+                    raw_evs,
+                    ctx.restorer,
+                    ctx.client_output_limiter,
+                    ctx.encoder,
+                    ctx.usage,
+                    ctx.collector,
+                    ctx.saw_error_event,
+                    ctx.saw_refusal,
+                    ctx.observed_stop_reason,
+                    ctx.id_map,
+                    ctx.mask_state,
+                );
+                if forward_to_downstream && !out_bytes.is_empty() {
+                    let frozen = out_bytes.freeze();
+                    if let Some(tap) = ctx.debug_resp_tap.as_mut() {
+                        tap.push_bytes(&frozen);
+                    }
+                    if ctx.tx.send(frozen).await.is_err() {
+                        forward_to_downstream = false;
+                    }
+                }
+                if ctx.decoder.responses_has_emitted_stop() || *ctx.saw_error_event {
+                    got_terminal = true;
+                    break;
+                }
+                if truncated {
+                    break;
+                }
+            }
+            DrainEvent::Chunk(Some(Err(_))) => break,
+            DrainEvent::Chunk(None) => {
+                if !truncated && let Some((ev_name, data)) = ctx.framer.finish_events() {
+                    let mut tail_evs = Vec::new();
+                    ctx.stream_diagnostics
+                        .observe_frame(ev_name.as_deref(), &data);
+                    ctx.extra_billing.maybe_merge_raw_str(&data);
+                    if ctx
+                        .decoder
+                        .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
+                        .is_ok()
+                    {
+                        if let Some(st) = ctx
+                            .decoder
+                            .responses_tier()
+                            .or_else(|| ctx.decoder.upstream_service_tier())
+                        {
+                            ctx.encoder.set_service_tier(Some(st));
+                        }
+                        observe_stream_events_for_log(
+                            &tail_evs,
+                            ctx.started_at,
+                            ctx.first_token_ms,
+                            ctx.observed_stop_reason,
+                            ctx.stream_error_code,
+                        );
+                        let out_bytes = encode_stream_events(
+                            tail_evs,
+                            ctx.restorer,
+                            ctx.client_output_limiter,
+                            ctx.encoder,
+                            ctx.usage,
+                            ctx.collector,
+                            ctx.saw_error_event,
+                            ctx.saw_refusal,
+                            ctx.observed_stop_reason,
+                            ctx.id_map,
+                            ctx.mask_state,
+                        );
+                        if forward_to_downstream && !out_bytes.is_empty() {
+                            let frozen = out_bytes.freeze();
+                            if let Some(tap) = ctx.debug_resp_tap.as_mut() {
+                                tap.push_bytes(&frozen);
+                            }
+                            let _ = ctx.tx.send(frozen).await;
+                        }
+                        if ctx.decoder.responses_has_emitted_stop() || *ctx.saw_error_event {
+                            got_terminal = true;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    ctx.up_stream.take();
+    if !got_terminal && let Some((client, vm)) = fallback_cancel {
+        let req_id_owned = ctx.request_id.to_owned();
+        tokio::spawn(async move {
+            client.cancel_request(&vm, &req_id_owned).await;
+        });
+    }
 }
 
 pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
@@ -777,6 +1070,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         jev_state_clone,
         codex_receipt,
         stream_outbound_capture,
+        client_cancel,
+        mut codex_graceful_interrupt,
     } = args;
     let _stream_inflight = stream_inflight;
     let mut up_stream = Some(up_stream);
@@ -899,12 +1194,51 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
         up_stream.take();
     }
+    let mut lease_heartbeat =
+        tokio::time::interval(stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()));
+    lease_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let _ = lease_heartbeat.tick().await;
+
     if !first_bytes.is_empty() {
         let frozen = first_bytes.freeze();
         if let Some(tap) = debug_resp_tap.as_mut() {
             tap.push_bytes(&frozen);
         }
         if tx.send(frozen).await.is_err() {
+            if !stream_already_eof && !limiter_triggered {
+                drain_codex_on_cancel(
+                    CodexCancelDrainCtx {
+                        up_stream: &mut up_stream,
+                        codex_interrupt: &mut codex_graceful_interrupt,
+                        request_id: ctx_clone.request_id.as_str(),
+                        upstream_is_sse,
+                        framer: &mut framer,
+                        decoder: &mut decoder,
+                        encoder: encoder.as_mut(),
+                        restorer: &mut restorer,
+                        client_output_limiter: &mut client_output_limiter,
+                        usage: &mut usage,
+                        collector: &mut collector,
+                        saw_error_event: &mut saw_error_event,
+                        saw_refusal: &mut saw_refusal,
+                        observed_stop_reason: &mut observed_stop_reason,
+                        stream_error_code: &mut stream_error_code,
+                        first_token_ms: &mut first_token_ms,
+                        started_at,
+                        id_map: &id_map,
+                        mask_state: &mut mask_state,
+                        extra_billing: &mut extra_billing,
+                        stream_diagnostics: &mut stream_diagnostics,
+                        debug_resp_tap: &mut debug_resp_tap,
+                        tx: &tx,
+                        lease_heartbeat: &mut lease_heartbeat,
+                        hb_engine: hb_engine.as_ref(),
+                        lease_id: lease_guard.lease_id(),
+                    },
+                    false,
+                )
+                .await;
+            }
             if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
                 clear_gemini_continuation_ids(
                     &gemini_cont_store,
@@ -917,7 +1251,8 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             }
             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
             let cancel_up_tier = decoder
-                .upstream_service_tier()
+                .responses_tier()
+                .or_else(|| decoder.upstream_service_tier())
                 .map(|s| s.to_string())
                 .or_else(|| initial_upstream_service_tier.clone());
             let cancel_eff_tier = cancel_up_tier
@@ -942,14 +1277,23 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
 
     if !stream_already_eof && !limiter_triggered {
         let mut keepalive = StreamKeepalive::new(conv_keepalive_interval_ms);
-        let mut lease_heartbeat =
-            tokio::time::interval(stream_lease_heartbeat_interval(hb_engine.lease_ttl_ms()));
-        lease_heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let _ = lease_heartbeat.tick().await;
 
         loop {
-            let chunk = keepalive
-                .wait_for_chunk(
+            enum DecodedReadSignal<T> {
+                Chunk(T),
+                DownstreamClosed,
+                ClientCancelled,
+            }
+
+            let signal = tokio::select! {
+                biased;
+                () = async {
+                    match client_cancel.as_ref() {
+                        Some(tok) => tok.cancelled().await,
+                        None => std::future::pending().await,
+                    }
+                } => DecodedReadSignal::ClientCancelled,
+                res = keepalive.wait_for_chunk(
                     async {
                         match up_stream.as_mut() {
                             Some(s) => s.next_chunk().await,
@@ -965,42 +1309,83 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         });
                     },
                     KeepaliveTarget::Converted(encoder.as_mut(), debug_resp_tap.as_mut()),
-                )
-                .await;
-            let Ok(chunk_opt) = chunk else {
-                up_stream.take();
-                if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
-                    clear_gemini_continuation_ids(
-                        &gemini_cont_store,
-                        decoder
-                            .gemini_provider_result_meta()
-                            .and_then(|m| m.conversation_id.as_deref()),
-                        outbound_session_clone.as_deref(),
-                        &stream_continuation_call_ids,
-                    );
+                ) => match res {
+                    Ok(chunk_opt) => DecodedReadSignal::Chunk(chunk_opt),
+                    Err(()) => DecodedReadSignal::DownstreamClosed,
+                },
+            };
+
+            let chunk_opt = match signal {
+                DecodedReadSignal::Chunk(c) => c,
+                DecodedReadSignal::ClientCancelled | DecodedReadSignal::DownstreamClosed => {
+                    let forward_to_downstream =
+                        matches!(signal, DecodedReadSignal::ClientCancelled);
+                    drain_codex_on_cancel(
+                        CodexCancelDrainCtx {
+                            up_stream: &mut up_stream,
+                            codex_interrupt: &mut codex_graceful_interrupt,
+                            request_id: ctx_clone.request_id.as_str(),
+                            upstream_is_sse,
+                            framer: &mut framer,
+                            decoder: &mut decoder,
+                            encoder: encoder.as_mut(),
+                            restorer: &mut restorer,
+                            client_output_limiter: &mut client_output_limiter,
+                            usage: &mut usage,
+                            collector: &mut collector,
+                            saw_error_event: &mut saw_error_event,
+                            saw_refusal: &mut saw_refusal,
+                            observed_stop_reason: &mut observed_stop_reason,
+                            stream_error_code: &mut stream_error_code,
+                            first_token_ms: &mut first_token_ms,
+                            started_at,
+                            id_map: &id_map,
+                            mask_state: &mut mask_state,
+                            extra_billing: &mut extra_billing,
+                            stream_diagnostics: &mut stream_diagnostics,
+                            debug_resp_tap: &mut debug_resp_tap,
+                            tx: &tx,
+                            lease_heartbeat: &mut lease_heartbeat,
+                            hb_engine: hb_engine.as_ref(),
+                            lease_id: lease_guard.lease_id(),
+                        },
+                        forward_to_downstream,
+                    )
+                    .await;
+                    if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                        clear_gemini_continuation_ids(
+                            &gemini_cont_store,
+                            decoder
+                                .gemini_provider_result_meta()
+                                .and_then(|m| m.conversation_id.as_deref()),
+                            outbound_session_clone.as_deref(),
+                            &stream_continuation_call_ids,
+                        );
+                    }
+                    let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
+                    let cancel_up_tier = decoder
+                        .responses_tier()
+                        .or_else(|| decoder.upstream_service_tier())
+                        .map(|s| s.to_string())
+                        .or_else(|| initial_upstream_service_tier.clone());
+                    let cancel_eff_tier = cancel_up_tier
+                        .as_deref()
+                        .or(req_service_tier_conv.as_deref());
+                    if let Some((delta, staged)) = emit_conv_cancelled(
+                        &stream_diagnostics,
+                        first_token_ms,
+                        &mask_state.raw_usage,
+                        &extra_billing,
+                        mask_state.hide_cfg.as_ref(),
+                        cancel_eff_tier,
+                        cancel_up_tier.as_deref(),
+                    ) {
+                        let _ = auth_store
+                            .record_billing_delta_with_stage(delta, staged)
+                            .await;
+                    }
+                    return;
                 }
-                let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
-                let cancel_up_tier = decoder
-                    .upstream_service_tier()
-                    .map(|s| s.to_string())
-                    .or_else(|| initial_upstream_service_tier.clone());
-                let cancel_eff_tier = cancel_up_tier
-                    .as_deref()
-                    .or(req_service_tier_conv.as_deref());
-                if let Some((delta, staged)) = emit_conv_cancelled(
-                    &stream_diagnostics,
-                    first_token_ms,
-                    &mask_state.raw_usage,
-                    &extra_billing,
-                    mask_state.hide_cfg.as_ref(),
-                    cancel_eff_tier,
-                    cancel_up_tier.as_deref(),
-                ) {
-                    let _ = auth_store
-                        .record_billing_delta_with_stage(delta, staged)
-                        .await;
-                }
-                return;
             };
             match chunk_opt {
                 Some(Ok(chunk)) => {
@@ -1089,13 +1474,48 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             tap.push_bytes(&frozen);
                         }
                         if tx.send(frozen).await.is_err() {
+                            if !truncated && !limiter_triggered {
+                                drain_codex_on_cancel(
+                                    CodexCancelDrainCtx {
+                                        up_stream: &mut up_stream,
+                                        codex_interrupt: &mut codex_graceful_interrupt,
+                                        request_id: ctx_clone.request_id.as_str(),
+                                        upstream_is_sse,
+                                        framer: &mut framer,
+                                        decoder: &mut decoder,
+                                        encoder: encoder.as_mut(),
+                                        restorer: &mut restorer,
+                                        client_output_limiter: &mut client_output_limiter,
+                                        usage: &mut usage,
+                                        collector: &mut collector,
+                                        saw_error_event: &mut saw_error_event,
+                                        saw_refusal: &mut saw_refusal,
+                                        observed_stop_reason: &mut observed_stop_reason,
+                                        stream_error_code: &mut stream_error_code,
+                                        first_token_ms: &mut first_token_ms,
+                                        started_at,
+                                        id_map: &id_map,
+                                        mask_state: &mut mask_state,
+                                        extra_billing: &mut extra_billing,
+                                        stream_diagnostics: &mut stream_diagnostics,
+                                        debug_resp_tap: &mut debug_resp_tap,
+                                        tx: &tx,
+                                        lease_heartbeat: &mut lease_heartbeat,
+                                        hb_engine: hb_engine.as_ref(),
+                                        lease_id: lease_guard.lease_id(),
+                                    },
+                                    false,
+                                )
+                                .await;
+                            }
                             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                             let mut cancel_usage = mask_state.raw_usage;
                             if limiter_triggered && usage.output_tokens.is_some() {
                                 cancel_usage.output_tokens = usage.output_tokens;
                             }
                             let cancel_up_tier = decoder
-                                .upstream_service_tier()
+                                .responses_tier()
+                                .or_else(|| decoder.upstream_service_tier())
                                 .map(|s| s.to_string())
                                 .or_else(|| initial_upstream_service_tier.clone());
                             let cancel_eff_tier = cancel_up_tier

@@ -4260,6 +4260,9 @@ fn responses_terminal_status(reason: &FlatStopReason) -> (&'static str, Option<&
         FlatStopReason::Other(s) if s.eq_ignore_ascii_case("compaction") => {
             ("incomplete", Some("compaction"))
         }
+        FlatStopReason::Other(s) if s.eq_ignore_ascii_case("interrupted") => {
+            ("incomplete", Some("interrupted"))
+        }
         _ => ("completed", None),
     }
 }

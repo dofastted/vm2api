@@ -16057,3 +16057,517 @@ async fn image_model_bridge_chat_and_responses_json_sse_and_quota_headers_withou
 
     codex_task.abort();
 }
+
+#[tokio::test]
+async fn ws_responses_cancel_forwards_upstream_terminal_usage_and_bills() {
+    use axum::http::header::HeaderName;
+    use gateway_bin::GatewayDataPlane;
+    use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+    use gateway_store::{
+        ApiKeyAuthRecord, AuthStore, BillingDelta, ConcurrencyPermit, DrainStats,
+        FleetSnapshotStore, InflightMeta, LogSink, RequestAttemptRow, RequestDebugRow,
+        RoutingSnapshot, StoreError, UsageLogRow, VmRuntimeRecord,
+    };
+    use gateway_upstream::{
+        AgentSessionClient, ApiDirectClient, ClusterDirectDialer, CodexUdsClient, CragUdsClient,
+        FailoverConfig, FailoverRunner, PriceCatalog,
+    };
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct RecordingWsAuth {
+        raw_key: String,
+        deltas: Mutex<Vec<BillingDelta>>,
+    }
+    #[async_trait::async_trait]
+    impl AuthStore for RecordingWsAuth {
+        async fn authenticate_api_key(
+            &self,
+            raw_key: &str,
+        ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+            if raw_key == self.raw_key {
+                Ok(Some(ApiKeyAuthRecord {
+                    id: CompactString::const_new("ak-ws-cancel"),
+                    owner_id: Some(CompactString::const_new("user-ws-cancel")),
+                    role: CompactString::const_new("user"),
+                    status: CompactString::const_new("active"),
+                    rate_multiplier: 1.0,
+                    ..ApiKeyAuthRecord::default()
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+        async fn acquire_concurrency(
+            &self,
+            key_id: &str,
+            _: u32,
+        ) -> Result<ConcurrencyPermit, StoreError> {
+            Ok(ConcurrencyPermit::new(key_id, "slot-ws-cancel", None))
+        }
+        async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+            self.deltas.lock().unwrap().push(delta);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingWsSink {
+        usage_rows: Mutex<Vec<UsageLogRow>>,
+    }
+    #[async_trait::async_trait]
+    impl LogSink for RecordingWsSink {
+        fn enqueue_usage(&self, row: UsageLogRow) {
+            self.usage_rows.lock().unwrap().push(row);
+        }
+        fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+        fn enqueue_debug(&self, _: RequestDebugRow) {}
+        fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+        fn clear_inflight(&self, _: &str) {}
+        async fn drain(&self, _: Duration) -> Result<DrainStats, StoreError> {
+            Ok(DrainStats::default())
+        }
+    }
+
+    struct StaticCodexFleet {
+        vm: Arc<VmRuntimeRecord>,
+        routing: Arc<RoutingSnapshot>,
+    }
+    impl FleetSnapshotStore for StaticCodexFleet {
+        fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+            vec![Arc::clone(&self.vm)]
+        }
+        fn get_vm(&self, vm_id: &str) -> Option<Arc<VmRuntimeRecord>> {
+            (self.vm.vm_id.as_str() == vm_id).then(|| Arc::clone(&self.vm))
+        }
+        fn list_api_endpoints(&self) -> Vec<Arc<gateway_store::ApiEndpointRecord>> {
+            Vec::new()
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<gateway_store::ApiEndpointRecord>> {
+            None
+        }
+        fn routing(&self) -> Arc<RoutingSnapshot> {
+            Arc::clone(&self.routing)
+        }
+        fn read_token_cached(&self, _: &std::path::Path) -> Result<Arc<str>, StoreError> {
+            Err(StoreError::Database("unused".to_owned()))
+        }
+    }
+
+    struct AllowLicense;
+    impl CragLicenseVerifier for AllowLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &VmRuntimeRecord,
+            _: i64,
+        ) -> CragLicenseVerdict {
+            CragLicenseVerdict::Allowed
+        }
+    }
+
+    let tmp = TempDir::new("ws-cancel-billing");
+    let run_dir = tmp.path.join("data/run");
+    fs::create_dir_all(&run_dir).unwrap();
+    let codex_sock = run_dir.join("codex-kernel.sock");
+
+    let interrupts: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let interrupts_srv = Arc::clone(&interrupts);
+    let active_turns: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<String>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let active_srv_resp = Arc::clone(&active_turns);
+    let active_srv_int = Arc::clone(&active_turns);
+
+    let codex_listener = tokio::net::UnixListener::bind(&codex_sock).unwrap();
+    let codex_task = tokio::spawn(async move {
+        let app = Router::new()
+            .route(
+                "/internal/v1/interrupt",
+                post(move |body: Bytes| {
+                    let interrupts = Arc::clone(&interrupts_srv);
+                    let active = Arc::clone(&active_srv_int);
+                    async move {
+                        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let req_id = v["request_id"].as_str().unwrap_or_default().to_owned();
+                        let resp_id = v["response_id"].as_str().unwrap_or_default().to_owned();
+                        interrupts
+                            .lock()
+                            .unwrap()
+                            .push((req_id.clone(), resp_id.clone()));
+                        if let Some(tx) = active.lock().unwrap().remove(&req_id) {
+                            let _ = tx.send(resp_id);
+                            StatusCode::NO_CONTENT
+                        } else {
+                            StatusCode::CONFLICT
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/internal/v1/cancel",
+                post(|| async { (StatusCode::OK, r#"{"ok":true,"cancelled":true}"#) }),
+            )
+            .route(
+                "/internal/v1/codex/responses",
+                post(move |body: Bytes| {
+                    let active = Arc::clone(&active_srv_resp);
+                    async move {
+                        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                        let req_id = v["request_id"].as_str().unwrap_or_default().to_owned();
+                        let raw_str = v.to_string();
+                        let hang_on_interrupt = raw_str.contains("HANG_ON_INTERRUPT");
+                        let (int_tx, int_rx) = tokio::sync::oneshot::channel::<String>();
+                        active.lock().unwrap().insert(req_id, int_tx);
+
+                        let (tx, rx) =
+                            tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+                        tokio::spawn(async move {
+                            let resp_id = if hang_on_interrupt {
+                                "resp_ws_hang"
+                            } else {
+                                "resp_ws_cancel_ok"
+                            };
+                            let initial = format!(
+                                concat!(
+                                    "event: response\ndata: {{\"type\":\"response.created\",\"response\":{{\"id\":\"{id}\",\"model\":\"gpt-5.4\",\"status\":\"in_progress\"}}}}\n\n",
+                                    "event: response\ndata: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"chunk-1 \"}}\n\n",
+                                    "event: response\ndata: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"chunk-2\"}}\n\n",
+                                ),
+                                id = resp_id
+                            );
+                            if tx.send(Ok(Bytes::from(initial))).await.is_err() {
+                                return;
+                            }
+                            if let Ok(int_resp_id) = int_rx.await {
+                                if hang_on_interrupt {
+                                    tokio::time::sleep(Duration::from_secs(30)).await;
+                                    return;
+                                }
+                                let tail = format!(
+                                    concat!(
+                                        "event: response\ndata: {{\"type\":\"response.interrupt.accepted\",\"response_id\":\"{id}\"}}\n\n",
+                                        "event: response\ndata: {{\"type\":\"response.incomplete\",\"response\":{{\"id\":\"{id}\",\"model\":\"gpt-5.4\",\"status\":\"incomplete\",\"incomplete_details\":{{\"reason\":\"interrupted\"}},\"output\":[],\"usage\":{{\"input_tokens\":120,\"input_tokens_details\":{{\"cached_tokens\":20}},\"output_tokens\":45,\"output_tokens_details\":{{\"reasoning_tokens\":10}},\"total_tokens\":165}}}}}}\n\n",
+                                    ),
+                                    id = int_resp_id
+                                );
+                                let _ = tx.send(Ok(Bytes::from(tail))).await;
+                            }
+                        });
+                        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        (
+                            StatusCode::OK,
+                            [
+                                (
+                                    header::CONTENT_TYPE,
+                                    HeaderValue::from_static("text/event-stream"),
+                                ),
+                                (
+                                    HeaderName::from_static("x-tap-interrupt"),
+                                    HeaderValue::from_static("websocket"),
+                                ),
+                            ],
+                            Body::from_stream(body_stream),
+                        )
+                    }
+                }),
+            );
+        while let Ok((stream, _)) = codex_listener.accept().await {
+            let svc = app.clone();
+            tokio::spawn(async move {
+                let _ = hyper_util::server::conn::auto::Builder::new(
+                    hyper_util::rt::TokioExecutor::new(),
+                )
+                .serve_connection(
+                    TokioIo::new(stream),
+                    hyper_util::service::TowerToHyperService::new(svc),
+                )
+                .await;
+            });
+        }
+    });
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    engine.set_dataplane_owned_node_types(&DataplanePlatforms::all().owned_node_types());
+    engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-ws-cancel-billing"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: CompactString::const_new("codex_vm:cvm-ws-1"),
+                node_type: NodeType::CodexVm,
+                node_id: CompactString::const_new("cvm-ws-1"),
+                provider: Provider::Openai,
+                protocol: None,
+                owner_id: None,
+                plan_tier: Some(CompactString::const_new("plus")),
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 9,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_codex__"),
+                members: vec![PoolMemberConfig {
+                    node_key: CompactString::const_new("codex_vm:cvm-ws-1"),
+                    node_type: NodeType::CodexVm,
+                    node_id: CompactString::const_new("cvm-ws-1"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+
+    let raw_key = "sk-ws-cancel-billing".to_owned();
+    let auth = Arc::new(RecordingWsAuth {
+        raw_key: raw_key.clone(),
+        deltas: Mutex::new(Vec::new()),
+    });
+    let auth_dyn: Arc<dyn AuthStore> = auth.clone();
+    let sink = Arc::new(RecordingWsSink::default());
+    let sink_dyn: Arc<dyn LogSink> = sink.clone();
+    let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(StaticCodexFleet {
+        vm: Arc::new(VmRuntimeRecord {
+            vm_id: CompactString::const_new("cvm-ws-1"),
+            node_key: CompactString::const_new("codex_vm:cvm-ws-1"),
+            status: CompactString::const_new("running"),
+            dataplane: CompactString::const_new("codex_uds"),
+            kernel_socket: Some(codex_sock.clone()),
+            schedulable: true,
+            ..Default::default()
+        }),
+        routing: Arc::new(RoutingSnapshot {
+            raw: json!({
+                "websocket": { "enabled": true },
+                "failover": { "cancel_drain_timeout_ms": 350 }
+            }),
+            ..Default::default()
+        }),
+    });
+    let api_direct = Arc::new(ApiDirectClient::default());
+    let codex_client = Arc::new(CodexUdsClient::new(
+        tmp.path.clone(),
+        Arc::clone(&fleet),
+        Arc::clone(&api_direct),
+    ));
+    let crag_client = Arc::new(CragUdsClient::new(
+        tmp.path.clone(),
+        Arc::clone(&fleet),
+        Arc::new(AllowLicense),
+    ));
+    let failover = Arc::new(
+        FailoverRunner::with_config(
+            Arc::clone(&engine),
+            Arc::clone(&auth_dyn),
+            Arc::clone(&fleet),
+            Arc::clone(&sink_dyn),
+            Arc::new(NoopPreDispatchGate),
+            Arc::clone(&crag_client),
+            api_direct,
+            FailoverConfig {
+                max_accounts_per_request: 1,
+                max_same_account_retries: 0,
+                ..Default::default()
+            },
+        )
+        .with_codex_client(codex_client),
+    );
+    let dp = GatewayDataPlane {
+        engine: Arc::clone(&engine),
+        auth_store: auth_dyn,
+        fleet_store: Arc::clone(&fleet),
+        pre_dispatch: Arc::new(NoopPreDispatchGate),
+        failover,
+        log_sink: sink_dyn,
+        agent_sessions: Arc::new(AgentSessionClient::new(crag_client)),
+        price_catalog: Arc::new(PriceCatalog::default()),
+        direct_dialer: Arc::new(ClusterDirectDialer::new()),
+        observability: None,
+    };
+    let ws_state = GatewayHttpState::new(
+        Arc::new(HandoverCoordinator::new(GatewayRole::Leader, None)),
+        DataplaneMode::All,
+        "127.0.0.1:1",
+        Some(dp),
+    )
+    .with_dataplane_platforms(DataplanePlatforms::all());
+
+    let (gw_task, mut tcp) = open_raw_responses_ws(ws_state.clone(), &raw_key).await;
+
+    // 1. Happy path: client sends `response.cancel` -> upstream returns `response.incomplete` with usage.
+    rfc6455_write_masked_text(
+        &mut tcp,
+        r#"{"type":"response.create","model":"gpt-5.4","input":"hello ws cancel"}"#,
+    )
+    .await;
+
+    // Wait until we observe response.created and at least one text delta.
+    let mut active_id = String::new();
+    let mut saw_delta = false;
+    while !saw_delta {
+        let frame: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+        if frame["type"] == "response.created" {
+            active_id = frame["response"]["id"].as_str().unwrap().to_owned();
+        }
+        if frame["type"] == "response.output_text.delta" {
+            saw_delta = true;
+        }
+    }
+    assert_eq!(active_id, "resp_ws_cancel_ok");
+
+    rfc6455_write_masked_text(
+        &mut tcp,
+        &json!({ "type": "response.cancel", "response_id": active_id }).to_string(),
+    )
+    .await;
+
+    let mut saw_ack = false;
+    let terminal: Value = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let v: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+            if v["type"] == "response.interrupt.accepted" {
+                saw_ack = true;
+                continue;
+            }
+            if v["type"] == "response.incomplete" {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for response.incomplete after cancel");
+    assert!(
+        saw_ack,
+        "expected response.interrupt.accepted before terminal"
+    );
+    assert_eq!(
+        terminal["response"]["incomplete_details"]["reason"],
+        "interrupted"
+    );
+    assert_eq!(
+        terminal["response"]["usage"]["output_tokens"], 45,
+        "downstream WS terminal frame must carry real upstream usage: {terminal}"
+    );
+    assert_eq!(terminal["response"]["usage"]["input_tokens"], 120);
+
+    // Wait for background pump to record billing delta and release lease.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if engine.health().active_leases == 0 && !auth.deltas.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for billing delta after WS cancel");
+
+    {
+        let calls = interrupts.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "resp_ws_cancel_ok");
+    }
+    {
+        let deltas = auth.deltas.lock().unwrap();
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].tokens_in, 100);
+        assert_eq!(deltas[0].cache_read, 20);
+        assert!(deltas[0].tokens_out > 0);
+        assert_eq!(deltas[0].tokens_out, 45);
+    }
+    {
+        let rows = sink.usage_rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, Some(499));
+        assert_eq!(rows[0].final_state.as_deref(), Some("cancelled"));
+        assert_eq!(rows[0].output_tokens, 45);
+    }
+
+    // 2. Fallback path: upstream accepts interrupt but hangs -> after cancel_drain_timeout_ms,
+    //    WS receives synthetic response.incomplete without fabricated usage, and no new billing delta.
+    rfc6455_write_masked_text(
+        &mut tcp,
+        r#"{"type":"response.create","model":"gpt-5.4","input":"HANG_ON_INTERRUPT please"}"#,
+    )
+    .await;
+    let mut hang_id = String::new();
+    let mut saw_hang_delta = false;
+    while !saw_hang_delta {
+        let frame: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+        if frame["type"] == "response.created" {
+            hang_id = frame["response"]["id"].as_str().unwrap().to_owned();
+        }
+        if frame["type"] == "response.output_text.delta" {
+            saw_hang_delta = true;
+        }
+    }
+    assert_eq!(hang_id, "resp_ws_hang");
+    rfc6455_write_masked_text(
+        &mut tcp,
+        &json!({ "type": "response.cancel", "response_id": hang_id }).to_string(),
+    )
+    .await;
+    let fallback_terminal: Value = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let v: Value = serde_json::from_str(&rfc6455_read_server_text(&mut tcp).await).unwrap();
+            if v["type"] == "response.incomplete" {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for fallback response.incomplete");
+    assert_eq!(
+        fallback_terminal["response"]["incomplete_details"]["reason"],
+        "interrupted"
+    );
+    assert!(
+        fallback_terminal["response"].get("usage").is_none(),
+        "fallback frame must not fabricate usage when none was observed: {fallback_terminal}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if engine.health().active_leases == 0 && sink.usage_rows.lock().unwrap().len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for fallback turn teardown");
+    assert_eq!(
+        auth.deltas.lock().unwrap().len(),
+        1,
+        "timeout fallback with zero observed usage must not add a billing delta"
+    );
+
+    gw_task.abort();
+    codex_task.abort();
+}

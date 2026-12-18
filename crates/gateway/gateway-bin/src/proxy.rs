@@ -5598,6 +5598,7 @@ struct WsTurnObserver {
     done_items_unindexed: Vec<serde_json::Value>,
     terminal_output: Option<Vec<serde_json::Value>>,
     fallback_output: Option<Vec<serde_json::Value>>,
+    observed_usage: Option<serde_json::Value>,
     terminal: Option<&'static str>,
     incomplete_reason: Option<String>,
 }
@@ -5610,6 +5611,7 @@ impl WsTurnObserver {
             && !frame.contains("response.incomplete")
             && !frame.contains("response.failed")
             && !frame.contains("response.output_item.done")
+            && !frame.contains("\"usage\"")
             && !frame.contains("\"type\":\"error\"")
             && !frame.contains("\"type\": \"error\"")
         {
@@ -5632,6 +5634,14 @@ impl WsTurnObserver {
             .filter(|s| !s.is_empty())
         {
             self.response_id = Some(id.to_owned());
+        }
+        if let Some(usage) = obj
+            .get("response")
+            .and_then(|r| r.get("usage"))
+            .or_else(|| obj.get("usage"))
+            .filter(|u| u.is_object())
+        {
+            self.observed_usage = Some(usage.clone());
         }
         if ty == "response.output_item.done" {
             if let Some(item) = obj.get("item").filter(|v| v.is_object()) {
@@ -5704,14 +5714,20 @@ impl WsTurnObserver {
             .clone();
         self.terminal = Some("incomplete");
         self.incomplete_reason = Some("interrupted".to_owned());
+        let mut response = json!({
+            "object": "response",
+            "id": id,
+            "status": "incomplete",
+            "incomplete_details": {"reason": "interrupted"},
+            "output": self.resolved_output()
+        });
+        if let Some(usage) = &self.observed_usage {
+            response["usage"] = usage.clone();
+        }
         Some(
             json!({
                 "type": "response.incomplete",
-                "response": {
-                    "object": "response", "id": id, "status": "incomplete",
-                    "incomplete_details": {"reason":"interrupted"},
-                    "output": self.resolved_output()
-                }
+                "response": response
             })
             .to_string(),
         )
@@ -6424,11 +6440,16 @@ async fn run_responses_ws_session(
 
         match exec_res {
             Ok(UnifiedExecutionOutcome::Stream(mut stream_resp)) => {
-                let turn_cancel = gateway_upstream::CancelToken::new();
                 let mut line_buf = Vec::new();
                 let mut observer = WsTurnObserver::default();
                 let mut stream_closed = false;
                 let mut stream_cancelled = false;
+                let mut cancel_deadline: Option<tokio::time::Instant> = None;
+                let cancel_drain_ms = dp
+                    .failover
+                    .config()
+                    .resolve_with_routing(&dp.fleet_store.routing().raw)
+                    .cancel_drain_timeout_ms;
                 loop {
                     tokio::select! {
                         biased;
@@ -6446,16 +6467,38 @@ async fn run_responses_ws_session(
                             ).await {
                                 WsIngressAction::Continue => {}
                                 WsIngressAction::InterruptActive => {
-                                    turn_cancel.cancel();
-                                    stream_cancelled = true;
-                                    break;
+                                    if !stream_cancelled {
+                                        stream_cancelled = true;
+                                        if cancel_drain_ms > 0
+                                            && let Some(tok) = stream_resp.cancel_token.as_ref()
+                                        {
+                                            tok.cancel();
+                                            // Keep reading upstream terminal frame (with real usage)
+                                            // until the pump finishes or our safety ceiling expires.
+                                            cancel_deadline = Some(
+                                                tokio::time::Instant::now()
+                                                    + std::time::Duration::from_millis(
+                                                        cancel_drain_ms.saturating_add(500),
+                                                    ),
+                                            );
+                                        } else {
+                                            break;
+                                        }
+                                    }
                                 }
                                 WsIngressAction::Closed => {
-                                    turn_cancel.cancel();
                                     stream_closed = true;
                                     break;
                                 }
                             }
+                        }
+                        () = async {
+                            match cancel_deadline {
+                                Some(at) => tokio::time::sleep_until(at).await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            break;
                         }
                         maybe_chunk = stream_resp.body_rx.recv() => {
                             let Some(chunk) = maybe_chunk else {
@@ -6473,22 +6516,24 @@ async fn run_responses_ws_session(
                                         .await
                                         .is_err()
                                     {
-                                        turn_cancel.cancel();
                                         stream_closed = true;
+                                        break;
+                                    }
+                                    if stream_cancelled && observer.terminal.is_some() {
                                         break;
                                     }
                                 }
                             }
-                            if stream_closed {
+                            if stream_closed || (stream_cancelled && observer.terminal.is_some()) {
                                 break;
                             }
                         }
                     }
                 }
                 // Drop `stream_resp` before any further await so `body_rx` closes immediately,
-                // waking `tx.closed()` in `unified.rs` to cancel the upstream WS/HTTP turn.
+                // waking `tx.closed()` in the stream pump if it has not already exited.
                 drop(stream_resp);
-                if !stream_closed && !stream_cancelled && !line_buf.is_empty() {
+                if !stream_closed && observer.terminal.is_none() && !line_buf.is_empty() {
                     let rem = String::from_utf8_lossy(&line_buf);
                     let trimmed = rem.trim();
                     if !trimmed.is_empty() {
@@ -7478,6 +7523,18 @@ mod tests {
         let mut finished = WsTurnObserver::default();
         finished.observe_frame_str(r#"{"type":"response.completed"}"#);
         assert!(finished.interrupt().is_none());
+
+        // Fallback interrupt frame omits `usage` when none was observed and includes observed
+        // `usage` verbatim when an earlier frame reported it (never fabricates).
+        assert!(frame["response"].get("usage").is_none());
+        let mut with_usage = WsTurnObserver::default();
+        with_usage.observe_frame_str(
+            r#"{"type":"response.in_progress","response":{"id":"resp_u","usage":{"input_tokens":50,"output_tokens":12}}}"#,
+        );
+        let fallback_u: serde_json::Value =
+            serde_json::from_str(&with_usage.interrupt().unwrap()).unwrap();
+        assert_eq!(fallback_u["response"]["usage"]["input_tokens"], 50);
+        assert_eq!(fallback_u["response"]["usage"]["output_tokens"], 12);
     }
 
     #[test]

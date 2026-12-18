@@ -49,6 +49,10 @@ const MAX_STICKY_BETA_ACCOUNTS: usize = 4096;
 /// `vm2-core` routing normalize): a Gemini turn without an explicit pool value waits 180s for its
 /// first byte, not the generic 600s `failover.first_byte_timeout_ms`.
 pub const GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS: u64 = 180_000;
+/// Default bounded drain window after sending an upstream graceful interrupt on client cancel (5s).
+pub const DEFAULT_CANCEL_DRAIN_TIMEOUT_MS: u64 = 5_000;
+/// Hard ceiling for graceful interrupt drain timeout (5s).
+pub const CANCEL_DRAIN_TIMEOUT_MAX_MS: u64 = 5_000;
 
 #[derive(Debug)]
 pub struct GatewayStreamResponse {
@@ -56,6 +60,8 @@ pub struct GatewayStreamResponse {
     pub headers: HeaderMap,
     pub body_rx: mpsc::Receiver<Bytes>,
     pub selected_node: Option<NodeKey>,
+    /// Graceful turn-interrupt signal shared with the background stream pump.
+    pub cancel_token: Option<crate::codex_ws::CancelToken>,
 }
 
 /// Failover & streaming orchestration configuration (aligned 1:1 with `failover-runner.mjs`).
@@ -82,6 +88,8 @@ pub struct FailoverConfig {
     pub signature_repair: bool,
     pub home_slot_busy_retry_ms: u64,
     pub home_slot_busy_max_wait_ms: u64,
+    /// Bounded timeout (ms, capped at 5s) to drain upstream terminal usage after client cancel.
+    pub cancel_drain_timeout_ms: u64,
 }
 
 impl Default for FailoverConfig {
@@ -107,6 +115,7 @@ impl Default for FailoverConfig {
             signature_repair: false,
             home_slot_busy_retry_ms: 2_000,
             home_slot_busy_max_wait_ms: 0,
+            cancel_drain_timeout_ms: DEFAULT_CANCEL_DRAIN_TIMEOUT_MS,
         }
     }
 }
@@ -212,6 +221,9 @@ impl FailoverConfig {
             .and_then(json_nonneg_u64)
         {
             out.home_slot_busy_max_wait_ms = n;
+        }
+        if let Some(n) = fo.get("cancel_drain_timeout_ms").and_then(json_nonneg_u64) {
+            out.cancel_drain_timeout_ms = n.min(CANCEL_DRAIN_TIMEOUT_MAX_MS);
         }
         out
     }

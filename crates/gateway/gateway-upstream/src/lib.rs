@@ -43,6 +43,7 @@ pub use unified::*;
 #[cfg(test)]
 mod tests {
     mod cc_identity;
+    mod codex_cancel_billing;
     mod unified_raw_sse;
     use super::*;
     use async_trait::async_trait;

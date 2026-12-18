@@ -446,6 +446,7 @@ impl FailoverRunner {
                         outbound_max_tokens: Some(outbound.payload.max_tokens),
                         persona_hide: attempt_persona_hide.clone(),
                         persona_mask: attempt_persona_mask.clone(),
+                        codex_interrupt_transport: None,
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -547,6 +548,7 @@ impl FailoverRunner {
                     outbound_max_tokens: Some(outbound.payload.max_tokens),
                     persona_hide: attempt_persona_hide,
                     persona_mask: attempt_persona_mask,
+                    codex_interrupt_transport: None,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -824,7 +826,7 @@ impl FailoverRunner {
                     headers: Some(envelope.headers.clone()),
                     cli_final_headers: None,
                 });
-                let attempt_meta = DispatchedAttemptMeta {
+                let mut attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
                     actual_reasoning_effort: reasoning_effort,
@@ -834,6 +836,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    codex_interrupt_transport: None,
                 };
 
                 let default_vm;
@@ -848,10 +851,41 @@ impl FailoverRunner {
                         &default_vm
                     }
                 };
+                let direct_ws_cancel = crate::codex_ws::CancelToken::new();
                 let resp = self
                     .codex_client()
-                    .dispatch_responses(vm, &envelope, false, fb_timeout, idle_timeout)
+                    .dispatch_responses_with_cancel(
+                        vm,
+                        &envelope,
+                        false,
+                        fb_timeout,
+                        idle_timeout,
+                        Some(direct_ws_cancel.clone()),
+                    )
                     .await?;
+                let x_codex_transport = resp
+                    .headers
+                    .get("x-codex-transport")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                attempt_meta.codex_interrupt_transport = if x_codex_transport.starts_with("ws-") {
+                    Some(super::stream_tasks::CodexInterruptTransport::DirectWs {
+                        upstream_cancel: direct_ws_cancel,
+                    })
+                } else if x_codex_transport == "http-sse" {
+                    None
+                } else {
+                    let interrupt_advertised = !resp
+                        .headers
+                        .get("x-tap-interrupt")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("unavailable"));
+                    Some(super::stream_tasks::CodexInterruptTransport::KernelUds {
+                        client: Arc::clone(self.codex_client()),
+                        vm: Arc::new(vm.clone()),
+                        interrupt_advertised,
+                    })
+                };
                 Ok((
                     resp.status,
                     resp.headers,
@@ -1011,6 +1045,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    codex_interrupt_transport: None,
                 };
                 Ok((
                     resp.status,
@@ -1076,6 +1111,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    codex_interrupt_transport: None,
                 };
                 Ok((
                     resp.status,
@@ -1163,6 +1199,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -1240,6 +1277,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -1328,6 +1366,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -1398,6 +1437,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
