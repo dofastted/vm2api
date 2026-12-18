@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useId, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { TwoFactorSetup, TwoFactorStatus } from '@/types/panel-auth'
 import { KeyRound, ShieldCheck, ShieldOff } from 'lucide-react'
@@ -74,13 +74,6 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
   const disableTriggerRef = useRef<HTMLButtonElement>(null)
   const lastIntentRef = useRef<Intent | null>(null)
   const codesHeadingRef = useRef<HTMLHeadingElement>(null)
-  const focusReturnTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-
-  useEffect(() => {
-    return () => {
-      if (focusReturnTimerRef.current) clearTimeout(focusReturnTimerRef.current)
-    }
-  }, [])
 
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: TWO_FACTOR_QUERY_KEY })
@@ -93,33 +86,13 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
     setFormError('')
   }
 
-  function cancelFlow() {
+  function cancelFlow(fromDialog = false) {
     const intent = lastIntentRef.current
     reset()
-    if (typeof document === 'undefined') return
-    const target =
-      intent === 'setup'
-        ? setupTriggerRef.current
-        : intent === 'recovery'
-          ? recoveryTriggerRef.current
-          : intent === 'disable'
-            ? disableTriggerRef.current
-            : null
-    if (!target) return
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => target.focus())
+    if (fromDialog) return
+    if (intent === 'setup' && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => setupTriggerRef.current?.focus())
     }
-    if (focusReturnTimerRef.current) clearTimeout(focusReturnTimerRef.current)
-    focusReturnTimerRef.current = setTimeout(() => {
-      focusReturnTimerRef.current = null
-      if (
-        target.isConnected &&
-        (document.activeElement === document.body ||
-          document.activeElement === document.documentElement)
-      ) {
-        target.focus()
-      }
-    }, 220)
   }
 
   function startFlow(intent: Intent) {
@@ -367,7 +340,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
               <Button
                 type='button'
                 variant='outline'
-                onClick={cancelFlow}
+                onClick={() => cancelFlow()}
                 disabled={pending}
               >
                 取消
@@ -492,7 +465,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
               <Button
                 type='button'
                 variant='outline'
-                onClick={cancelFlow}
+                onClick={() => cancelFlow()}
                 disabled={pending}
               >
                 取消
@@ -565,8 +538,15 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
 
       <ConfirmDialog
         open={confirmIntent !== null}
+        returnFocusRef={
+          confirmIntent === 'recovery'
+            ? recoveryTriggerRef
+            : confirmIntent === 'disable'
+              ? disableTriggerRef
+              : undefined
+        }
         onOpenChange={(next) => {
-          if (!next && !pending) cancelFlow()
+          if (!next && !pending) cancelFlow(true)
         }}
         title={
           confirmIntent === 'recovery'

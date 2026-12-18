@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useId, useState } from 'react'
+import { type ReactNode, useId } from 'react'
 import { ChevronDown } from 'lucide-react'
 import {
   Collapsible,
@@ -39,16 +39,6 @@ export function ModelAdvanced({ pol, onCatalogMode, onDefaults }: Props) {
   const whitelistText = context1mWhitelist(pol).join('\n')
   const fallbackVal = defs.thinking_fallback_budget ?? 4096
   const maxTokensVal = defs.max_tokens ?? 16384
-  const [fallbackRaw, setFallbackRaw] = useState(String(fallbackVal))
-  const [maxTokensRaw, setMaxTokensRaw] = useState(String(maxTokensVal))
-
-  useEffect(() => {
-    setFallbackRaw(String(fallbackVal))
-  }, [fallbackVal])
-
-  useEffect(() => {
-    setMaxTokensRaw(String(maxTokensVal))
-  }, [maxTokensVal])
 
   return (
     <Collapsible className='mt-4 rounded-lg border border-border/70 bg-card'>
@@ -133,25 +123,23 @@ export function ModelAdvanced({ pol, onCatalogMode, onDefaults }: Props) {
             className='h-8 w-[140px]'
             type='number'
             min={0}
-            value={fallbackRaw}
+            defaultValue={String(fallbackVal)}
             onChange={(e) => {
               const next = e.target.value
-              setFallbackRaw(next)
               if (next.trim() === '') return
               const parsed = Number(next)
               if (Number.isFinite(parsed) && parsed >= 0) {
                 onDefaults({ thinking_fallback_budget: parsed })
               }
             }}
-            onBlur={() => {
-              const parsed = Number(fallbackRaw)
+            onBlur={(e) => {
+              const raw = e.currentTarget.value
+              const parsed = Number(raw)
               const clamped =
-                fallbackRaw.trim() === '' ||
-                !Number.isFinite(parsed) ||
-                parsed < 0
+                raw.trim() === '' || !Number.isFinite(parsed) || parsed < 0
                   ? 0
                   : parsed
-              setFallbackRaw(String(clamped))
+              e.currentTarget.value = String(clamped)
               if (clamped !== fallbackVal) {
                 onDefaults({ thinking_fallback_budget: clamped })
               }
@@ -164,25 +152,23 @@ export function ModelAdvanced({ pol, onCatalogMode, onDefaults }: Props) {
             className='h-8 w-[140px]'
             type='number'
             min={0}
-            value={maxTokensRaw}
+            defaultValue={String(maxTokensVal)}
             onChange={(e) => {
               const next = e.target.value
-              setMaxTokensRaw(next)
               if (next.trim() === '') return
               const parsed = Number(next)
               if (Number.isFinite(parsed) && parsed >= 0) {
                 onDefaults({ max_tokens: parsed })
               }
             }}
-            onBlur={() => {
-              const parsed = Number(maxTokensRaw)
+            onBlur={(e) => {
+              const raw = e.currentTarget.value
+              const parsed = Number(raw)
               const clamped =
-                maxTokensRaw.trim() === '' ||
-                !Number.isFinite(parsed) ||
-                parsed < 0
+                raw.trim() === '' || !Number.isFinite(parsed) || parsed < 0
                   ? 0
                   : parsed
-              setMaxTokensRaw(String(clamped))
+              e.currentTarget.value = String(clamped)
               if (clamped !== maxTokensVal) {
                 onDefaults({ max_tokens: clamped })
               }

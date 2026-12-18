@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react'
+import { useId, useRef } from 'react'
 import type { PolicyPrice } from '@/types/panel-pricing'
 import { BadgeDollarSign, Gauge, SlidersHorizontal } from 'lucide-react'
 import { cn } from '@/lib/utils'
@@ -761,33 +761,29 @@ function NumberInput({
   value: number
   onChange: (value: number) => void
 }) {
-  const [raw, setRaw] = useState(String(value))
-  useEffect(() => {
-    setRaw(String(value))
-  }, [value])
   return (
     <Input
       id={id}
       className='field-count h-8 w-full sm:w-[150px]'
       type='number'
       min={0}
-      value={raw}
+      defaultValue={String(value)}
       onChange={(event) => {
         const next = event.target.value
-        setRaw(next)
         if (next.trim() === '') return
         const parsed = Number(next)
         if (Number.isFinite(parsed) && parsed >= 0) {
           onChange(parsed)
         }
       }}
-      onBlur={() => {
+      onBlur={(event) => {
+        const raw = event.currentTarget.value
         const parsed = Number(raw)
         const clamped =
           raw.trim() === '' || !Number.isFinite(parsed) || parsed < 0
             ? 0
             : parsed
-        setRaw(String(clamped))
+        event.currentTarget.value = String(clamped)
         if (clamped !== value) onChange(clamped)
       }}
     />

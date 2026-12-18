@@ -404,6 +404,14 @@ describe('API key limit payload', () => {
       ok: false,
       message: 'USD 额度必须是 ≥ 0 的数字',
     })
+    expect(parseQuotaUsdText('')).toEqual({
+      ok: false,
+      message: '请填写 USD 额度',
+    })
+    expect(parseQuotaUsdText('   ')).toEqual({
+      ok: false,
+      message: '请填写 USD 额度',
+    })
     expect(parseQuotaUsdText('0')).toEqual({
       ok: true,
       value: 0,
@@ -463,8 +471,23 @@ describe('API key limit payload', () => {
         expect(usdInput()?.value).toBe('-5')
         expect(usdInput()?.['aria-invalid']).toBe(true)
         expect(afterBlurHtml).toContain('USD 额度必须是 ≥ 0 的数字')
+        expect(afterBlurHtml).toContain('填 0 表示不限制')
 
-        // Both Enter submit and button-click after blur must block submission
+        // Clearing the USD input must retain empty string + error on change/blur and block submit
+        usdInput()?.onChange?.({
+          target: { value: '' },
+          currentTarget: { validity: { badInput: false } },
+        } as never)
+        render()
+        usdInput()?.onBlur?.({
+          currentTarget: { validity: { badInput: false } },
+        } as never)
+        const emptyHtml = render()
+        expect(usdInput()?.value).toBe('')
+        expect(usdInput()?.['aria-invalid']).toBe(true)
+        expect(emptyHtml).toContain('请填写 USD 额度')
+
+        // Both Enter submit and button-click submit block empty/invalid submission
         formMock.forms[0]?.onSubmit?.({
           preventDefault: () => {},
         } as never)

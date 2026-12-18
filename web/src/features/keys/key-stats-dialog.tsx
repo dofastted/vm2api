@@ -62,7 +62,7 @@ export function KeyStatsDialog({
         <div
           tabIndex={0}
           role='region'
-          aria-label='密钥用量统计内容'
+          aria-label='密钥用量统计'
           className='-me-3 min-h-0 flex-1 overflow-y-auto pe-3'
         >
           {item ? <StatsBody key={item.id} item={item} vms={vms} /> : null}

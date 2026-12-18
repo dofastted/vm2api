@@ -188,6 +188,7 @@ export function AnthropicConsolePage() {
   const [inFlight, setInFlight] = useState<string[]>([])
   const inFlightRef = useRef(new Set<string>())
   const moreTriggerRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  const confirmReturnFocusRef = useRef<HTMLElement | null>(null)
   const [openProxy, setOpenProxy] = useState<string | null>(null)
   const epKey = apiEndpointsQueryOptions().queryKey
   const [selectedModel, setModel] = useState('')
@@ -503,6 +504,7 @@ export function AnthropicConsolePage() {
       return request.storedId
     },
     onSuccess: async (storedId, item) => {
+      confirmReturnFocusRef.current = firstInputRef.current
       discardRow(item.id)
       setRemoveId(null)
       qc.setQueryData<ApiEndpointsPayload>(epKey, (prev) =>
@@ -857,7 +859,8 @@ export function AnthropicConsolePage() {
                               }
                               disabled={removeDisabled}
                               onSelect={() => {
-                                moreTriggerRefs.current[item.id]?.focus()
+                                confirmReturnFocusRef.current =
+                                  moreTriggerRefs.current[item.id] ?? null
                                 setRemoveId(item.id)
                               }}
                             >
@@ -1015,6 +1018,7 @@ export function AnthropicConsolePage() {
 
           <form
             noValidate
+            autoComplete='off'
             className='space-y-3'
             onSubmit={(e) => {
               e.preventDefault()
@@ -1122,12 +1126,9 @@ export function AnthropicConsolePage() {
         </div>
         <ConfirmDialog
           open={Boolean(dialogEndpoint)}
+          returnFocusRef={confirmReturnFocusRef}
           onOpenChange={(open) => {
-            if (!open && !remove.isPending) {
-              const id = removeId
-              setRemoveId(null)
-              if (id) focusLater(moreTriggerRefs.current[id])
-            }
+            if (!open && !remove.isPending) setRemoveId(null)
           }}
           title={isDiscard ? '移除未保存渠道？' : '删除 API 渠道？'}
           desc={
@@ -1155,9 +1156,9 @@ export function AnthropicConsolePage() {
               if (dialogEndpoint.storedId) remove.mutate(dialogEndpoint)
               return
             }
+            confirmReturnFocusRef.current = firstInputRef.current
             discardRow(dialogEndpoint.id)
             setRemoveId(null)
-            focusLater(firstInputRef.current)
           }}
         />
       </QueryGate>

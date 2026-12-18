@@ -49,6 +49,11 @@ const DAYS = [0, 7, 30, 90, 365]
 export type { KeyLimitsDraft } from './key-payload'
 
 export const QUOTA_USD_ERROR = 'USD 额度必须是 ≥ 0 的数字'
+export const QUOTA_USD_EMPTY_ERROR = '请填写 USD 额度'
+const CHK_SM =
+  'flex min-h-6 cursor-pointer items-center gap-2 text-sm pointer-coarse:min-h-11'
+const CHK_XS =
+  'flex min-h-6 cursor-pointer items-center gap-1.5 text-xs pointer-coarse:min-h-11'
 
 export function parseQuotaUsdText(
   raw: string,
@@ -58,7 +63,7 @@ export function parseQuotaUsdText(
   | { ok: false; message: string } {
   if (badInput) return { ok: false, message: QUOTA_USD_ERROR }
   const trimmed = raw.trim()
-  if (trimmed === '') return { ok: true, value: 0, formatted: '0' }
+  if (trimmed === '') return { ok: false, message: QUOTA_USD_EMPTY_ERROR }
   const n = Number(trimmed)
   if (!Number.isFinite(n) || n < 0) {
     return { ok: false, message: QUOTA_USD_ERROR }
@@ -189,7 +194,7 @@ export function KeyLimitsDialog({
     buildDraftFor(mode, initial, isAdmin)
   )
   const [quotaUsdText, setQuotaUsdText] = useState(() =>
-    String(buildDraftFor(mode, initial, isAdmin).quota_usd)
+    String(draft.quota_usd)
   )
   const [quotaUsdBadInput, setQuotaUsdBadInput] = useState(false)
   const [submitError, setSubmitError] = useState<{
@@ -198,13 +203,9 @@ export function KeyLimitsDialog({
   } | null>(null)
 
   useEffect(() => {
-    if (!open) {
-      setSubmitError(null)
-      setQuotaUsdBadInput(false)
-      return
-    }
     setSubmitError(null)
     setQuotaUsdBadInput(false)
+    if (!open) return
     const next = buildDraftFor(mode, initial, isAdmin)
     setQuotaUsdText(String(next.quota_usd))
     setDraft(next)
@@ -233,63 +234,64 @@ export function KeyLimitsDialog({
       ...(draft.default_pool_id ? [draft.default_pool_id] : []),
     ]),
   ]
-  const scopeBlocked = isStrictPool
-    ? effectiveAllowedPools.length === 0
-    : isApi
-      ? !selectedChannel &&
-        !unchangedChannel &&
-        !(legacyApi && !draft.api_endpoint_id)
-      : draft.group_type !== 'all' &&
-        draft.group_type !== 'gemini' &&
-        selection.blocked
+  const apiBlocked =
+    !selectedChannel &&
+    !unchangedChannel &&
+    !(legacyApi && !draft.api_endpoint_id)
 
-  const errorMsgId = `${uid}-submit-error`
+  const errorMsgId = `${uid}e`
 
   function focusField(fieldId: string) {
-    if (
-      typeof document === 'undefined' ||
-      typeof requestAnimationFrame !== 'function'
-    ) {
+    if (typeof requestAnimationFrame === 'function')
+      requestAnimationFrame(() => document?.getElementById(fieldId)?.focus())
+  }
+
+  const errProps = (suffix: string) =>
+    submitError?.fieldId === `${uid}-${suffix}`
+      ? { 'aria-invalid': true, 'aria-describedby': errorMsgId }
+      : undefined
+
+  function fail(suffix: string, message: string) {
+    const fieldId = `${uid}-${suffix}`
+    setSubmitError({ fieldId, message })
+    focusField(fieldId)
+  }
+
+  function applyQuota(raw: string, badInput: boolean, format = false) {
+    setQuotaUsdBadInput(badInput)
+    const parsed = parseQuotaUsdText(raw, badInput)
+    const fieldId = `${uid}-quota-usd`
+    if (!parsed.ok) {
+      setSubmitError({ fieldId, message: parsed.message })
       return
     }
-    requestAnimationFrame(() => {
-      document.getElementById(fieldId)?.focus()
-    })
+    if (format) setQuotaUsdText(parsed.formatted)
+    setDraft((d) => ({ ...d, quota_usd: parsed.value }))
+    if (submitError?.fieldId === fieldId) setSubmitError(null)
   }
 
   function handleSubmit() {
     if (pending) return
     if (mode === 'create' && !draft.name.trim()) {
-      const fieldId = `${uid}-name`
-      setSubmitError({ fieldId, message: '请填写密钥名称' })
-      focusField(fieldId)
+      fail('name', '请填写密钥名称')
       return
     }
     const parsedUsd = parseQuotaUsdText(quotaUsdText, quotaUsdBadInput)
     if (!parsedUsd.ok) {
-      const fieldId = `${uid}-quota-usd`
-      setSubmitError({ fieldId, message: parsedUsd.message })
-      focusField(fieldId)
+      fail('quota-usd', parsedUsd.message)
       return
     }
     if (isStrictPool && effectiveAllowedPools.length === 0) {
-      const fieldId = `${uid}-default-pool`
-      setSubmitError({
-        fieldId,
-        message: '严格分组池模式下至少需勾选 1 个分组池',
-      })
-      focusField(fieldId)
+      fail('default-pool', '至少选择 1 个分组池')
       return
     }
-    if (!isStrictPool && isApi && scopeBlocked) {
-      const fieldId = `${uid}-api-endpoint`
-      setSubmitError({
-        fieldId,
-        message: !enabledChannels.length
-          ? '暂无已启用的 API 渠道，请先到 API 页面配置渠道'
-          : '请先选择已启用的 API 渠道',
-      })
-      focusField(fieldId)
+    if (!isStrictPool && isApi && apiBlocked) {
+      fail(
+        'api-endpoint',
+        !enabledChannels.length
+          ? '请先到 API 页启用渠道'
+          : '请先选择已启用的 API 渠道'
+      )
       return
     }
     if (
@@ -299,16 +301,14 @@ export function KeyLimitsDialog({
       draft.group_type !== 'gemini' &&
       selection.blocked
     ) {
-      const fieldId = `${uid}-group-type`
-      setSubmitError({
-        fieldId,
-        message: vmsError
+      fail(
+        'group-type',
+        vmsError
           ? '无法加载可用 VM，请刷新后重试'
           : !vmsReady
-            ? '正在核对可用 VM，请稍候'
-            : '请确认可用 VM 选择后再保存',
-      })
-      focusField(fieldId)
+            ? 'VM 列表加载中，请稍候'
+            : '请先勾选可用 VM'
+      )
       return
     }
     setSubmitError(null)
@@ -331,9 +331,7 @@ export function KeyLimitsDialog({
               : `编辑 · ${initial?.name || initial?.id || ''}`}
           </DialogTitle>
           <DialogDescription className='sr-only'>
-            {mode === 'create'
-              ? '配置新 API 密钥的名称、配额、限流与调度范围'
-              : '修改 API 密钥的配额、限流与调度范围'}
+            配置 API 密钥的名称、配额、限流与调度范围
           </DialogDescription>
         </DialogHeader>
         {mode === 'edit' && initial ? (
@@ -347,6 +345,7 @@ export function KeyLimitsDialog({
 
         <form
           noValidate
+          autoComplete='off'
           className='flex min-h-0 flex-1 flex-col gap-4'
           onSubmit={(e) => {
             e.preventDefault()
@@ -360,15 +359,7 @@ export function KeyLimitsDialog({
                   <Input
                     id={`${uid}-name`}
                     required
-                    autoCorrect='off'
-                    autoCapitalize='none'
-                    spellCheck={false}
-                    aria-invalid={submitError?.fieldId === `${uid}-name`}
-                    aria-describedby={
-                      submitError?.fieldId === `${uid}-name`
-                        ? errorMsgId
-                        : undefined
-                    }
+                    {...errProps('name')}
                     value={draft.name}
                     placeholder='client-a'
                     onChange={(e) => {
@@ -440,48 +431,34 @@ export function KeyLimitsDialog({
                   aria-invalid={submitError?.fieldId === `${uid}-quota-usd`}
                   aria-describedby={
                     submitError?.fieldId === `${uid}-quota-usd`
-                      ? errorMsgId
-                      : undefined
+                      ? `${errorMsgId} ${uid}h`
+                      : `${uid}h`
                   }
                   value={quotaUsdText}
                   onChange={(e) => {
                     const next = e.target.value
-                    const badInput = Boolean(
-                      e.currentTarget?.validity?.badInput
-                    )
                     setQuotaUsdText(next)
-                    setQuotaUsdBadInput(badInput)
-                    const parsed = parseQuotaUsdText(next, badInput)
-                    if (!parsed.ok) {
-                      setSubmitError({
-                        fieldId: `${uid}-quota-usd`,
-                        message: parsed.message,
-                      })
-                      return
-                    }
-                    setQuotaUsdText(next)
-                    setDraft((d) => ({ ...d, quota_usd: parsed.value }))
-                    if (submitError?.fieldId === `${uid}-quota-usd`) {
-                      setSubmitError(null)
-                    }
-                  }}
-                  onBlur={(e) => {
-                    const badInput = Boolean(
-                      e.currentTarget?.validity?.badInput ?? quotaUsdBadInput
+                    applyQuota(
+                      next,
+                      Boolean(e.currentTarget?.validity?.badInput)
                     )
-                    setQuotaUsdBadInput(badInput)
-                    const parsed = parseQuotaUsdText(quotaUsdText, badInput)
-                    if (!parsed.ok) {
-                      setSubmitError({
-                        fieldId: `${uid}-quota-usd`,
-                        message: parsed.message,
-                      })
-                      return
-                    }
-                    setQuotaUsdText(parsed.formatted)
-                    setDraft((d) => ({ ...d, quota_usd: parsed.value }))
                   }}
+                  onBlur={(e) =>
+                    applyQuota(
+                      quotaUsdText,
+                      Boolean(
+                        e.currentTarget?.validity?.badInput ?? quotaUsdBadInput
+                      ),
+                      true
+                    )
+                  }
                 />
+                <p
+                  id={`${uid}h`}
+                  className='mt-1 text-xs text-muted-foreground'
+                >
+                  填 0 表示不限制
+                </p>
               </Field>
               <Field label='RPM' htmlFor={`${uid}-rpm`}>
                 <NumSelect
@@ -590,14 +567,7 @@ export function KeyLimitsDialog({
                     >
                       <SelectTrigger
                         id={`${uid}-default-pool`}
-                        aria-invalid={
-                          submitError?.fieldId === `${uid}-default-pool`
-                        }
-                        aria-describedby={
-                          submitError?.fieldId === `${uid}-default-pool`
-                            ? errorMsgId
-                            : undefined
-                        }
+                        {...errProps('default-pool')}
                       >
                         <SelectValue placeholder='未指定默认池' />
                       </SelectTrigger>
@@ -796,9 +766,6 @@ export function KeyLimitsDialog({
                     ) : (
                       <Input
                         id={`${uid}-owner`}
-                        autoCorrect='off'
-                        autoCapitalize='none'
-                        spellCheck={false}
                         value={draft.owner_id || ''}
                         placeholder='留空为平台归属，或填写 user_id'
                         onChange={(e) =>
@@ -810,10 +777,7 @@ export function KeyLimitsDialog({
                 </div>
 
                 <div className='space-y-1'>
-                  <label
-                    htmlFor={`${uid}-device-trust`}
-                    className='flex min-h-6 cursor-pointer items-center gap-2 text-sm pointer-coarse:min-h-11'
-                  >
+                  <label htmlFor={`${uid}-device-trust`} className={CHK_SM}>
                     <input
                       id={`${uid}-device-trust`}
                       type='checkbox'
@@ -855,7 +819,7 @@ export function KeyLimitsDialog({
                           <label
                             key={ep.id}
                             htmlFor={epCbId}
-                            className='flex min-h-6 cursor-pointer items-center gap-1.5 text-xs pointer-coarse:min-h-11'
+                            className={CHK_XS}
                           >
                             <input
                               id={epCbId}
@@ -900,7 +864,7 @@ export function KeyLimitsDialog({
                           <label
                             key={env.id}
                             htmlFor={envCbId}
-                            className='flex min-h-6 cursor-pointer items-center gap-1.5 text-xs pointer-coarse:min-h-11'
+                            className={CHK_XS}
                           >
                             <input
                               id={envCbId}
@@ -960,15 +924,7 @@ export function KeyLimitsDialog({
                         <SelectTrigger
                           id={`${uid}-api-endpoint`}
                           className='w-full'
-                          aria-label='API 渠道'
-                          aria-invalid={
-                            submitError?.fieldId === `${uid}-api-endpoint`
-                          }
-                          aria-describedby={
-                            submitError?.fieldId === `${uid}-api-endpoint`
-                              ? errorMsgId
-                              : undefined
-                          }
+                          {...errProps('api-endpoint')}
                         >
                           <SelectValue placeholder='选择已启用的渠道' />
                         </SelectTrigger>
@@ -1037,14 +993,7 @@ export function KeyLimitsDialog({
                     >
                       <SelectTrigger
                         id={`${uid}-group-type`}
-                        aria-invalid={
-                          submitError?.fieldId === `${uid}-group-type`
-                        }
-                        aria-describedby={
-                          submitError?.fieldId === `${uid}-group-type`
-                            ? errorMsgId
-                            : undefined
-                        }
+                        {...errProps('group-type')}
                       >
                         <SelectValue />
                       </SelectTrigger>
@@ -1116,7 +1065,7 @@ export function KeyLimitsDialog({
                               <label
                                 key={vm.id}
                                 htmlFor={vmCbId}
-                                className='flex min-h-6 cursor-pointer items-center gap-2 text-sm pointer-coarse:min-h-11'
+                                className={CHK_SM}
                               >
                                 <input
                                   id={vmCbId}
@@ -1172,9 +1121,6 @@ export function KeyLimitsDialog({
               <Field label='允许的模型' htmlFor={`${uid}-allowed-models`}>
                 <Input
                   id={`${uid}-allowed-models`}
-                  autoCorrect='off'
-                  autoCapitalize='none'
-                  spellCheck={false}
                   value={draft.allowed_models}
                   placeholder='留空不限，例如 claude-sonnet-5, gpt-6-sol'
                   onChange={(e) =>

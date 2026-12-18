@@ -797,10 +797,26 @@ describe('AnthropicConsolePage QueryGate and draft protection', () => {
       expect(render()).toContain('aria-label="保存渠道 2"')
       const openDialog =
         consoleMock.confirmDialogs[consoleMock.confirmDialogs.length - 1]
+      expect(openDialog?.returnFocusRef).toBeTruthy()
       ;(openDialog?.onOpenChange as ((open: boolean) => void) | undefined)?.(
         false
       )
       expect(render()).not.toContain('移除未保存渠道？')
+
+      // Saved row delete confirm also binds returnFocusRef cleanly on cancel
+      const menuDelete1 = consoleMock.menuItems.find(
+        (m) => m['aria-label'] === '删除渠道 1'
+      )
+      ;(menuDelete1?.onSelect as (() => void) | undefined)?.()
+      const deleteHtml = render()
+      expect(deleteHtml).toContain('删除 API 渠道？')
+      const openDeleteDlg =
+        consoleMock.confirmDialogs[consoleMock.confirmDialogs.length - 1]
+      expect(openDeleteDlg?.returnFocusRef).toBeTruthy()
+      ;(openDeleteDlg?.onOpenChange as ((open: boolean) => void) | undefined)?.(
+        false
+      )
+      expect(render()).not.toContain('删除 API 渠道？')
 
       // Resolve fetchModels first before testing concurrent out-of-order saves
       fetch1.resolve({

@@ -440,6 +440,7 @@ export function PriceOverrideDialog({
 
           <form
             noValidate
+            autoComplete='off'
             className='space-y-5'
             onSubmit={(e) => {
               e.preventDefault()
