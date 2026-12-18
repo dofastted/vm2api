@@ -193,13 +193,14 @@ use failure_and_retry::{
     PendingAttemptFailure, RawAttemptTelemetry, UnifiedAttemptFailureAction, UnifiedAttemptLogCtx,
     apply_terminal_upstream_error_relay, classify_retryable_gemini_turn_blocked, correlation_id,
     extract_readable_upstream_error, flatten_headers_lowercase, gemini_429_flavour_details_json,
-    insert_gemini_429_flavour_details, is_advisor_tool_result_unprocessable_400,
-    is_codex_account_model_unsupported, is_gemini_model_capacity_exhausted,
-    is_invalid_encrypted_content_400, is_unsatisfiable_schema_400, observe_sse_billing_frame,
-    pending_from_pre_commit_sse_error, push_pre_commit_auth_dead_telemetry,
-    release_active_lease_with_failure, render_pending_terminal_response,
-    render_wire_error_response, resolve_unified_pre_commit_failure, selection_notes,
-    should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
+    has_untried_backup_candidate, insert_gemini_429_flavour_details,
+    is_advisor_tool_result_unprocessable_400, is_codex_account_model_unsupported,
+    is_gemini_model_capacity_exhausted, is_invalid_encrypted_content_400,
+    is_unsatisfiable_schema_400, observe_sse_billing_frame, pending_from_pre_commit_sse_error,
+    push_pre_commit_auth_dead_telemetry, release_active_lease_with_failure,
+    render_pending_terminal_response, render_wire_error_response,
+    resolve_unified_pre_commit_failure, selection_notes, should_repair_thinking_signature,
+    truncate_utf8, with_no_retry_header,
 };
 #[cfg(test)]
 use failure_and_retry::{
@@ -625,7 +626,9 @@ impl FailoverRunner {
                 )));
             }
             // Acquire on attempt 1, or switch on subsequent failover attempts.
-            let acquired = if let Some((prev_guard, prev_acq)) = active_lease.take() {
+            let (acquired, attempt_allowed_node_keys) = if let Some((prev_guard, prev_acq)) =
+                active_lease.take()
+            {
                 let exit_id = self.resolve_exit_id(&prev_acq.selected_node);
                 let fail_report = last_attempt_failure
                     .as_ref()
@@ -686,6 +689,7 @@ impl FailoverRunner {
                     &attempt_model_gated_nodes,
                     queue_recovered,
                 );
+                let allowed_keys = next_acq.api_key_scope.allowed_node_keys.clone();
                 match prev_guard
                     .switch_to_before(
                         fail_report,
@@ -696,7 +700,7 @@ impl FailoverRunner {
                 {
                     Ok((next, next_guard)) => {
                         active_lease = Some((next_guard, next.clone()));
-                        next
+                        (next, allowed_keys)
                     }
                     Err(sched_err) => {
                         if let Some(fail) = last_attempt_failure.take() {
@@ -741,6 +745,7 @@ impl FailoverRunner {
                     &attempt_model_gated_nodes,
                     false,
                 );
+                let allowed_keys = acq_req.api_key_scope.allowed_node_keys.clone();
                 let keep_home_eligible = eff_cfg.keep_session_home
                     && model_family != ModelFamily::Gemini
                     && !acq_req.is_admin_diagnostic
@@ -764,7 +769,7 @@ impl FailoverRunner {
                             acq.selected_node.node_key.clone(),
                         );
                         active_lease = Some((guard, acq.clone()));
-                        acq
+                        (acq, allowed_keys)
                     }
                     Err(sched_err) => {
                         self.record_schedule_rejection(
@@ -863,6 +868,18 @@ impl FailoverRunner {
             }
 
             distinct_nodes.insert(node.node_key.clone());
+            let has_backup_candidate = has_untried_backup_candidate(
+                self.engine().as_ref(),
+                &acquired,
+                &node.node_key,
+                &distinct_nodes,
+                &hard_exclude_nodes,
+                &transient_tried_nodes,
+                &attempt_model_gated_nodes,
+                &attempt_allowed_node_keys,
+                allow_queue,
+                pinned_node_key.is_some() || active_file_pin.is_some(),
+            );
             *node_attempt_counts
                 .entry(node.node_key.clone())
                 .or_insert(0) += 1;
@@ -1225,6 +1242,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
@@ -1437,6 +1455,7 @@ impl FailoverRunner {
                                     max_attempts,
                                     distinct_nodes.len(),
                                     effective_node_cap,
+                                    has_backup_candidate,
                                     &mut account_model_unsupported_nodes,
                                     started_at,
                                     deadline,
@@ -1717,6 +1736,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
@@ -2724,6 +2744,7 @@ impl FailoverRunner {
                         max_attempts,
                         distinct_nodes.len(),
                         effective_node_cap,
+                        has_backup_candidate,
                         &mut account_model_unsupported_nodes,
                         started_at,
                         deadline,
@@ -3025,6 +3046,7 @@ impl FailoverRunner {
                                     max_attempts,
                                     distinct_nodes.len(),
                                     effective_node_cap,
+                                    has_backup_candidate,
                                     &mut account_model_unsupported_nodes,
                                     started_at,
                                     deadline,
@@ -3343,6 +3365,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
@@ -3701,6 +3724,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
@@ -3789,6 +3813,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
@@ -4196,6 +4221,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                has_backup_candidate,
                                 &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,

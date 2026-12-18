@@ -26,8 +26,8 @@ use gateway_proto::wire::InboundParser;
 use gateway_proto::wire::openai_responses::{OpenAiResponsesWireParser, render_ws_warmup_events};
 use gateway_store::{ApiKeyAuthRecord, QuotaCheckVerdict, check_api_key_quota};
 use gateway_upstream::{
-    EnabledTargetPlatforms, GatewayError, InboundEndpointKind, UnifiedExecutionOutcome,
-    UnifiedRequestContext,
+    EnabledTargetPlatforms, GatewayError, InboundEndpointKind, PreviousResponseStore,
+    UnifiedExecutionOutcome, UnifiedRequestContext,
 };
 use serde_json::json;
 use std::collections::VecDeque;
@@ -42,6 +42,81 @@ async fn close_ws_with_code(socket: &mut WebSocket, code: u16, reason: &'static 
         })))
         .await;
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), socket.flush()).await;
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct WsTurnReplayResolution {
+    pub(super) ws_chain_session_id: Option<String>,
+    pub(super) used_prev_store_fallback: bool,
+}
+
+pub(super) fn resolve_ws_turn_replay(
+    replay: &WsConnectionReplay,
+    prev_store: &PreviousResponseStore,
+    body_map: &mut serde_json::Map<String, serde_json::Value>,
+    is_warmup: bool,
+) -> Result<WsTurnReplayResolution, serde_json::Value> {
+    match replay.apply_to_turn(body_map, is_warmup) {
+        Ok(ws_chain_session_id) => Ok(WsTurnReplayResolution {
+            ws_chain_session_id,
+            used_prev_store_fallback: false,
+        }),
+        Err(err_val) => {
+            // After a WS reconnect or slot failover, allow explicit `previous_response_id`
+            // to fall back to the process-wide `PreviousResponseStore` (expanded by
+            // `execute_unified`) instead of immediately rejecting with 400.
+            let fallback_prev_id = body_map
+                .get("previous_response_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(prev_id) = fallback_prev_id {
+                if prev_store.contains_fresh(prev_id) {
+                    return Ok(WsTurnReplayResolution {
+                        ws_chain_session_id: prev_store
+                            .lookup_session_root(prev_id)
+                            .map(|s| s.to_string()),
+                        used_prev_store_fallback: true,
+                    });
+                }
+            }
+            Err(err_val)
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Forwards WS replay snapshot fields while skipping unexpanded process-store fallback turns"
+)]
+pub(super) fn remember_ws_turn_replay(
+    replay: &mut WsConnectionReplay,
+    used_prev_store_fallback: bool,
+    id: impl Into<String>,
+    input: serde_json::Value,
+    output: Vec<serde_json::Value>,
+    session_fields: Option<serde_json::Map<String, serde_json::Value>>,
+    request_defaults: Option<serde_json::Map<String, serde_json::Value>>,
+    ws_chain_session_id: Option<String>,
+    is_warmup: bool,
+) {
+    // A turn admitted via `PreviousResponseStore` fallback keeps its raw delta `input` and
+    // omits prior defaults (`tools`, etc.) in `body_map` because `execute_unified` expands them
+    // in Flat IR. Recording that unexpanded delta into `WsConnectionReplay` would cause Turn 3
+    // to hit the truncated connection snapshot, strip `previous_response_id`, and silently drop
+    // Turn 1 history/defaults. Leave subsequent turns on `PreviousResponseStore` instead.
+    if used_prev_store_fallback {
+        return;
+    }
+    replay.remember(
+        id,
+        input,
+        output,
+        session_fields,
+        request_defaults,
+        ws_chain_session_id,
+        is_warmup,
+    );
 }
 
 enum WsIngressAction {
@@ -497,43 +572,25 @@ async fn run_responses_ws_session(
             continue;
         }
 
-        let mut ws_chain_session_id = match replay.apply_to_turn(&mut body_map, is_warmup) {
-            Ok(sid) => sid,
+        let WsTurnReplayResolution {
+            mut ws_chain_session_id,
+            used_prev_store_fallback,
+        } = match resolve_ws_turn_replay(
+            &replay,
+            dp.failover.previous_responses(),
+            &mut body_map,
+            is_warmup,
+        ) {
+            Ok(res) => res,
             Err(err_val) => {
-                // After a WS reconnect or slot failover, allow explicit `previous_response_id`
-                // to fall back to the process-wide `PreviousResponseStore` (expanded by
-                // `execute_unified`) instead of immediately rejecting with 400.
-                let fallback_prev_id = body_map
-                    .get("previous_response_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if let Some(prev_id) = fallback_prev_id {
-                    let prev_store = dp.failover.previous_responses();
-                    if prev_store.contains_fresh(prev_id) {
-                        prev_store
-                            .lookup_session_root(prev_id)
-                            .map(|s| s.to_string())
-                    } else {
-                        if socket
-                            .send(WsMessage::Text(err_val.to_string().into()))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                } else {
-                    if socket
-                        .send(WsMessage::Text(err_val.to_string().into()))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                    continue;
+                if socket
+                    .send(WsMessage::Text(err_val.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
                 }
+                continue;
             }
         };
 
@@ -640,7 +697,9 @@ async fn run_responses_ws_session(
                 namespaced_tools,
                 None,
             );
-            replay.remember(
+            remember_ws_turn_replay(
+                &mut replay,
+                used_prev_store_fallback,
                 warmup_id,
                 turn_input_snapshot,
                 Vec::new(),
@@ -882,7 +941,9 @@ async fn run_responses_ws_session(
                 }
                 if observer.should_remember() {
                     if let Some(resp_id) = observer.response_id.clone() {
-                        replay.remember(
+                        remember_ws_turn_replay(
+                            &mut replay,
+                            used_prev_store_fallback,
                             resp_id,
                             turn_input_snapshot,
                             observer.resolved_output(),

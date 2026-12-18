@@ -1880,6 +1880,223 @@ mod pre_first_frame_failure_exits {
     }
 
     #[tokio::test]
+    async fn codex_single_slot_overload_retries_same_slot_with_default_node_cap() {
+        use http_body_util::Full;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        async fn spawn_counted_overload_upstream(
+            fail_first_n: usize,
+        ) -> (SocketAddr, Arc<AtomicUsize>, JoinHandle<()>) {
+            let hits = Arc::new(AtomicUsize::new(0));
+            let hits_srv = Arc::clone(&hits);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let handle = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let hits_conn = Arc::clone(&hits_srv);
+                    tokio::spawn(async move {
+                        let _ = hyper_http1::Builder::new()
+                            .serve_connection(
+                                TokioIo::new(stream),
+                                service_fn(move |_req: Request<Incoming>| {
+                                    let hits_req = Arc::clone(&hits_conn);
+                                    async move {
+                                        let hit = hits_req.fetch_add(1, Ordering::SeqCst) + 1;
+                                        if hit <= fail_first_n {
+                                            let body: BoxBody<Bytes, Infallible> = BodyExt::boxed(
+                                                Full::new(Bytes::from_static(
+                                                    br#"{"error":{"code":"server_is_overloaded","message":"overloaded"}}"#,
+                                                )),
+                                            );
+                                            Ok::<_, Infallible>(
+                                                Response::builder()
+                                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                                    .header("content-type", "application/json")
+                                                    .body(body)
+                                                    .unwrap(),
+                                            )
+                                        } else {
+                                            let frames = futures_util::stream::iter(
+                                                [
+                                                    sse_chunk!(r#"{"type":"response.created","response":{"id":"resp_recovered"}}"#),
+                                                    sse_chunk!(r#"{"type":"response.output_text.delta","delta":"recovered"}"#),
+                                                    COMPLETED,
+                                                ]
+                                                .map(|bytes| {
+                                                    Ok::<_, Infallible>(Frame::data(
+                                                        Bytes::from_static(bytes),
+                                                    ))
+                                                }),
+                                            );
+                                            let body: BoxBody<Bytes, Infallible> =
+                                                BodyExt::boxed(StreamBody::new(frames));
+                                            Ok::<_, Infallible>(
+                                                Response::builder()
+                                                    .status(StatusCode::OK)
+                                                    .header("content-type", "text/event-stream")
+                                                    .body(body)
+                                                    .unwrap(),
+                                            )
+                                        }
+                                    }
+                                }),
+                            )
+                            .await;
+                    });
+                }
+            });
+            (addr, hits, handle)
+        }
+
+        // 1. Single-node pool with real default `effective_node_cap = 4`: two transient 503
+        //    overloads retry same-slot and recover on the 3rd attempt.
+        {
+            let (addr, hits, server) = spawn_counted_overload_upstream(2).await;
+            let mut fleet = TestFleet {
+                routing_raw: json!({
+                    "failover": {
+                        "max_same_account_retries": 3,
+                        "same_account_retry_delay_ms": 1
+                    }
+                }),
+                ..Default::default()
+            };
+            fleet.add_codex_vm("cvm-1", "acct-only", addr);
+            let sink = Arc::new(RecordingLogSink::default());
+            let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
+            let outcome = runner.execute_unified(codex_request(true)).await.unwrap();
+            let UnifiedExecutionOutcome::Stream(mut resp) = outcome else {
+                panic!("expected single-slot Codex overload to recover via same-slot retry");
+            };
+            assert_eq!(resp.status, StatusCode::OK);
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.body_rx.recv().await {
+                body.extend_from_slice(&chunk);
+            }
+            let body_str = String::from_utf8(body).unwrap();
+            assert!(body_str.contains("recovered") && body_str.contains("response.completed"));
+            assert_eq!(hits.load(Ordering::SeqCst), 3);
+            let rows = sink.attempts.lock().unwrap();
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert_eq!(rows[0].action.as_deref(), Some("retry_same_slot"));
+            assert_eq!(rows[1].action.as_deref(), Some("retry_same_slot"));
+            assert_eq!(rows[2].action.as_deref(), Some("complete"));
+            server.abort();
+            assert_eq!(engine.health().active_leases, 0);
+        }
+
+        // 2. Persistent 503 overload on a single-node pool terminates cleanly after 2 retries (3 hits).
+        {
+            let (addr, hits, server) = spawn_counted_overload_upstream(10).await;
+            let mut fleet = TestFleet {
+                routing_raw: json!({
+                    "failover": {
+                        "max_same_account_retries": 3,
+                        "same_account_retry_delay_ms": 1
+                    }
+                }),
+                ..Default::default()
+            };
+            fleet.add_codex_vm("cvm-1", "acct-only", addr);
+            let sink = Arc::new(RecordingLogSink::default());
+            let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
+            let outcome = runner.execute_unified(codex_request(true)).await.unwrap();
+            let UnifiedExecutionOutcome::Immediate(resp) = outcome else {
+                panic!("expected persistent single-slot overload to terminate with 503");
+            };
+            assert_eq!(resp.status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(hits.load(Ordering::SeqCst), 3);
+            let rows = sink.attempts.lock().unwrap();
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert_eq!(rows[0].action.as_deref(), Some("retry_same_slot"));
+            assert_eq!(rows[1].action.as_deref(), Some("retry_same_slot"));
+            assert_eq!(rows[2].action.as_deref(), Some("stop"));
+            server.abort();
+            assert_eq!(engine.health().active_leases, 0);
+        }
+
+        // 3. Small 2-node pool (`distinct_nodes_count = 2 < default effective_node_cap = 4`)
+        //    under pool-wide overload: switches cvm-1 -> cvm-2 immediately, then retries cvm-2
+        //    same-slot and recovers instead of failing with 503.
+        {
+            let (first_addr, first_hits, first_server) = spawn_counted_overload_upstream(10).await;
+            let (second_addr, second_hits, second_server) =
+                spawn_counted_overload_upstream(1).await;
+            let mut fleet = TestFleet {
+                routing_raw: json!({
+                    "failover": {
+                        "max_same_account_retries": 3,
+                        "same_account_retry_delay_ms": 1
+                    }
+                }),
+                ..Default::default()
+            };
+            fleet.add_codex_vm("cvm-1", "acct-primary", first_addr);
+            fleet.add_codex_vm("cvm-2", "acct-backup", second_addr);
+            let sink = Arc::new(RecordingLogSink::default());
+            let (engine, runner) = build_runner_with_log_sink(Arc::new(fleet), sink.clone());
+            let mut config = engine.config_snapshot().raw.clone();
+            let primary = config
+                .nodes
+                .iter()
+                .find(|n| n.node_key == "codex_vm:cvm-1")
+                .unwrap();
+            config.nodes.push(BackendNodeConfig {
+                node_key: "codex_vm:cvm-2".into(),
+                node_id: "cvm-2".into(),
+                weight_tier: 1,
+                ..primary.clone()
+            });
+            let pool = config
+                .pools
+                .iter_mut()
+                .find(|p| p.id == "__virtual_codex__")
+                .unwrap();
+            pool.slot_switch_enqueue_buffer_ms = 0;
+            pool.members.push(PoolMemberConfig {
+                node_key: "codex_vm:cvm-2".into(),
+                node_id: "cvm-2".into(),
+                member_order: 2,
+                ..pool.members[0].clone()
+            });
+            assert!(
+                engine
+                    .sync_config(scheduler_proto::ConfigSyncRequest {
+                        config_version: 2,
+                        config_snapshot: config,
+                    })
+                    .applied
+            );
+            let outcome = runner.execute_unified(codex_request(true)).await.unwrap();
+            let UnifiedExecutionOutcome::Stream(mut resp) = outcome else {
+                panic!(
+                    "expected 2-node pool-wide overload to recover via same-slot retry on last candidate"
+                );
+            };
+            assert_eq!(resp.status, StatusCode::OK);
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.body_rx.recv().await {
+                body.extend_from_slice(&chunk);
+            }
+            let body_str = String::from_utf8(body).unwrap();
+            assert!(body_str.contains("recovered") && body_str.contains("response.completed"));
+            assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+            assert_eq!(second_hits.load(Ordering::SeqCst), 2);
+            let rows = sink.attempts.lock().unwrap();
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert_eq!(rows[0].vm_id.as_deref(), Some("cvm-1"));
+            assert_eq!(rows[0].action.as_deref(), Some("switch"));
+            assert_eq!(rows[1].vm_id.as_deref(), Some("cvm-2"));
+            assert_eq!(rows[1].action.as_deref(), Some("retry_same_slot"));
+            assert_eq!(rows[2].vm_id.as_deref(), Some("cvm-2"));
+            assert_eq!(rows[2].action.as_deref(), Some("complete"));
+            first_server.abort();
+            second_server.abort();
+            assert_eq!(engine.health().active_leases, 0);
+        }
+    }
+
+    #[tokio::test]
     async fn codex_split_overload_never_replays_output() {
         const TEXT: &[u8] =
             sse_chunk!(r#"{"type":"response.output_text.delta","delta":"partial"}"#);

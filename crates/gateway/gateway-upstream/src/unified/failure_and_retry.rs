@@ -3,14 +3,15 @@
 use super::{
     Arc, BTreeMap, Bytes, CanonicalStreamError, CcEchoHeaders, CodexOverload, CompactString,
     DebugOutboundCapture, Duration, ErrorClass, ExtraBillingUsage, FailoverConfig, FailureReport,
-    FlatUsage, GEMINI_FIRST_BYTE_TIMEOUT_CODE, HeaderMap, HeaderName, HeaderValue, Instant,
-    LeaseGuard, LogSink, NodeKey, NodeTelemetryUpdate, ParsedInbound, PreCommitSseError,
-    QuotaHeaders, ReleaseOutcome, RenderedClientResponse, RequestAttemptRow, ResolvedRequestLog,
-    SchedulerEngine, StatusCode, TargetChannel, TelemetryBatchRequest, TelemetrySource, Value,
-    WireError, WireProtocol, build_session_home_slot_busy_payload, classify_gemini_canonical_error,
-    codex_overload, fable_cooldown_scope, gemini_429_flavour_details,
-    is_context_length_exceeded_message, is_gemini_individual_quota_text,
-    is_zero_execution_slot_busy, parse_sse_frame_event, write_error_as,
+    FlatUsage, GEMINI_FIRST_BYTE_TIMEOUT_CODE, HashSet, HeaderMap, HeaderName, HeaderValue,
+    Instant, LeaseGuard, LogSink, NodeKey, NodeTelemetryUpdate, ParsedInbound, PoolId,
+    PreCommitSseError, QuotaHeaders, ReleaseOutcome, RenderedClientResponse, RequestAttemptRow,
+    ResolvedRequestLog, SchedulerEngine, StatusCode, TargetChannel, TelemetryBatchRequest,
+    TelemetrySource, Value, WireError, WireProtocol, build_session_home_slot_busy_payload,
+    classify_gemini_canonical_error, codex_overload, fable_cooldown_scope,
+    gemini_429_flavour_details, is_context_length_exceeded_message,
+    is_gemini_individual_quota_text, is_zero_execution_slot_busy, parse_sse_frame_event,
+    write_error_as,
 };
 
 pub(super) const MAX_ERROR_SNIPPET_BYTES: usize = 64 * 1024;
@@ -1017,6 +1018,96 @@ pub(super) fn emit_unified_pre_commit_attempt(
     );
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Inspects scheduler explain and pool fallback topology for any untried backup node"
+)]
+pub(super) fn has_untried_backup_candidate(
+    engine: &SchedulerEngine,
+    acquired: &scheduler_proto::AcquireResponse,
+    current_node_key: &NodeKey,
+    distinct_nodes: &HashSet<NodeKey>,
+    hard_exclude_nodes: &[NodeKey],
+    transient_tried_nodes: &[NodeKey],
+    attempt_model_gated_nodes: &[NodeKey],
+    allowed_node_keys: &[NodeKey],
+    allow_queue: bool,
+    is_pinned: bool,
+) -> bool {
+    if is_pinned {
+        return false;
+    }
+    let is_tried_or_excluded = |nk: &NodeKey| -> bool {
+        nk == current_node_key
+            || distinct_nodes.contains(nk)
+            || hard_exclude_nodes.contains(nk)
+            || transient_tried_nodes.contains(nk)
+            || attempt_model_gated_nodes.contains(nk)
+    };
+    let is_allowed_by_key =
+        |nk: &NodeKey| -> bool { allowed_node_keys.is_empty() || allowed_node_keys.contains(nk) };
+
+    if !acquired.explain.order.is_empty() {
+        if acquired
+            .explain
+            .order
+            .iter()
+            .any(|e| !is_tried_or_excluded(&e.node) && is_allowed_by_key(&e.node))
+        {
+            return true;
+        }
+        if allow_queue
+            && acquired.explain.excluded.iter().any(|e| {
+                e.reason == scheduler_proto::ExcludeReason::CapacityFull
+                    && !is_tried_or_excluded(&e.node)
+                    && is_allowed_by_key(&e.node)
+            })
+        {
+            return true;
+        }
+    }
+
+    let snap = engine.config_snapshot();
+    let find_pool = |pid: &PoolId| {
+        snap.raw
+            .pools
+            .iter()
+            .find(|p| p.id == *pid || p.slug == *pid)
+    };
+    let mut visited_pools: HashSet<PoolId> = HashSet::new();
+    let mut next_pool_id: Option<PoolId> = if acquired.explain.order.is_empty() {
+        // L1 sticky hits / queue wakes skip `rank_candidates`, so inspect the resolved pool itself.
+        Some(acquired.resolved_pool_id.clone())
+    } else {
+        // `explain.order` already covered `resolved_pool_id`; check fallback pools only.
+        find_pool(&acquired.resolved_pool_id).and_then(|p| p.fallback_pool_id.clone())
+    };
+    while let Some(pid) = next_pool_id {
+        if !visited_pools.insert(pid.clone()) {
+            break;
+        }
+        let Some(pool) = find_pool(&pid) else {
+            break;
+        };
+        let has_candidate = pool.members.iter().any(|m| {
+            m.enabled
+                && !is_tried_or_excluded(&m.node_key)
+                && is_allowed_by_key(&m.node_key)
+                && snap
+                    .raw
+                    .nodes
+                    .iter()
+                    .find(|n| n.node_key == m.node_key)
+                    .is_some_and(|n| n.enabled)
+        });
+        if has_candidate {
+            return true;
+        }
+        next_pool_id = pool.fallback_pool_id.clone();
+    }
+    false
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn resolve_unified_pre_commit_failure(
     pending: &PendingAttemptFailure,
@@ -1030,6 +1121,7 @@ pub(super) async fn resolve_unified_pre_commit_failure(
     max_attempts: usize,
     distinct_nodes_count: usize,
     effective_node_cap: usize,
+    has_backup_candidate: bool,
     account_model_unsupported_nodes: &mut usize,
     started_at: Instant,
     deadline: Instant,
@@ -1064,6 +1156,7 @@ pub(super) async fn resolve_unified_pre_commit_failure(
         max_attempts,
         distinct_nodes_count,
         effective_node_cap,
+        has_backup_candidate,
         prior_account_model_unsupported_nodes,
         started_at,
         deadline,
@@ -1295,6 +1388,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     max_attempts: usize,
     distinct_nodes_count: usize,
     effective_node_cap: usize,
+    has_backup_candidate: bool,
     prior_account_model_unsupported_nodes: usize,
     started_at: Instant,
     deadline: Instant,
@@ -1399,27 +1493,26 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     // and cooling healthy slots for a model nobody has.
     let stop_account_model_fanout =
         account_model_unsupported && prior_account_model_unsupported_nodes >= 1;
-    if !stop_account_model_fanout
+    let can_switch_next = !stop_account_model_fanout
         && pending.canonical.retryable
         && distinct_nodes_count < effective_node_cap
-        && now < deadline
-    {
-        return UnifiedAttemptFailureAction::SwitchToNextNode;
-    }
+        && now < deadline;
 
-    // Once distinct backup nodes are exhausted (e.g. single-slot pool or pool-wide spike),
-    // absorb brief OpenAI/Codex upstream overload (`503 server_is_overloaded`) with short
-    // same-slot retries instead of hard-failing immediately, while preserving immediate
-    // failover to healthy backups whenever another node is available.
-    let is_codex_overload = matches!(
+    // For OpenAI/Codex transient upstream overload (`503 server_is_overloaded`), switch
+    // immediately when an untried backup candidate exists (preserving #4374), but when no
+    // backup candidate remains (e.g. single-slot pool or small pool where every candidate is
+    // overloaded even though `distinct_nodes_count < effective_node_cap`), absorb brief spikes
+    // with up to 2 short same-slot retries before failing terminally. Anthropic
+    // `overloaded_error` is excluded and keeps immediate-switch-only behavior unchanged.
+    let is_codex_overload = (matches!(
         inbound_proto,
         WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
     ) || pending
         .canonical
         .code
-        .eq_ignore_ascii_case("server_is_overloaded");
+        .eq_ignore_ascii_case("server_is_overloaded"))
+        && pending.error_class == ErrorClass::Overloaded529;
     let can_overload_same_slot = is_codex_overload
-        && pending.error_class == ErrorClass::Overloaded529
         && pending.canonical.retryable
         && pending.retry_same_account
         && !is_zero_execution_slot_busy(pending.error_class, Some(pending.canonical.code.as_str()))
@@ -1427,7 +1520,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
         && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
         && total_hops < max_attempts
         && now < deadline;
-    if can_overload_same_slot {
+    if can_overload_same_slot && (!can_switch_next || !has_backup_candidate) {
         *home_same_account_retries += 1;
         let sleep_ms = eff_cfg.same_account_retry_delay_ms.min(
             deadline
@@ -1438,6 +1531,12 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
             tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
         }
         return UnifiedAttemptFailureAction::RetrySameSlot;
+    }
+
+    if can_switch_next
+        && !(is_codex_overload && !has_backup_candidate && *home_same_account_retries > 0)
+    {
+        return UnifiedAttemptFailureAction::SwitchToNextNode;
     }
 
     release_active_lease_with_failure(active_lease, pending, exit_id);
@@ -1865,6 +1964,7 @@ mod overload_retry_tests {
             12,
             1,
             4,
+            true,
             0,
             started,
             deadline,
@@ -1881,8 +1981,9 @@ mod overload_retry_tests {
         ));
         assert_eq!(retries, 0);
 
-        // Once distinct nodes are exhausted (e.g. single-slot or pool-wide spike), absorb brief
-        // overload with up to 2 short same-slot retries before failing terminally.
+        // Single-node / small-pool exhausted scenario with real default `effective_node_cap = 4`
+        // (`distinct_nodes_count = 1 < 4`, `has_backup_candidate = false`): must absorb brief
+        // overload with up to 2 short same-slot retries instead of returning `SwitchToNextNode`.
         for expected in 1..=2 {
             let action = resolve_unified_pre_commit_failure_inner(
                 &pending,
@@ -1895,7 +1996,8 @@ mod overload_retry_tests {
                 expected,
                 12,
                 1,
-                1,
+                4,
+                false,
                 0,
                 started,
                 deadline,
@@ -1922,7 +2024,8 @@ mod overload_retry_tests {
             3,
             12,
             1,
-            1,
+            4,
+            false,
             0,
             started,
             deadline,
@@ -1937,5 +2040,72 @@ mod overload_retry_tests {
             third,
             UnifiedAttemptFailureAction::ReturnImmediate(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn anthropic_overloaded_529_never_retries_same_slot_when_keep_home_is_off() {
+        let pending = PendingAttemptFailure {
+            canonical: CanonicalStreamError {
+                code: CompactString::const_new("overloaded_error"),
+                message: "Overloaded".to_owned(),
+                status: 529,
+                retryable: true,
+                is_context_length_exceeded: false,
+            },
+            error_class: ErrorClass::Overloaded529,
+            scheduler_signature: None,
+            retry_after_sec: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            retry_same_account: true,
+            wording_only_ban: false,
+            upstream_reason: None,
+            action_url: None,
+            html_or_edge_403: false,
+            quota_exhausted_confirmed: None,
+            auth_dead: false,
+            auth_dead_reason: None,
+        };
+        let cfg = FailoverConfig {
+            max_same_account_retries: 3,
+            same_account_retry_delay_ms: 1,
+            same_account_retry_max_hop_ms: 10_000,
+            ..Default::default()
+        };
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        let mut retries = 0usize;
+        let mut lease = None;
+
+        for has_backup in [true, false] {
+            let action = resolve_unified_pre_commit_failure_inner(
+                &pending,
+                false,
+                false,
+                true,
+                false,
+                50,
+                1,
+                1,
+                12,
+                1,
+                4,
+                has_backup,
+                0,
+                started,
+                deadline,
+                &cfg,
+                &mut retries,
+                &mut lease,
+                None,
+                WireProtocol::Anthropic,
+            )
+            .await;
+            assert!(
+                matches!(action, UnifiedAttemptFailureAction::SwitchToNextNode),
+                "Anthropic overloaded_error must immediately switch (has_backup={has_backup})"
+            );
+            assert_eq!(retries, 0);
+        }
     }
 }

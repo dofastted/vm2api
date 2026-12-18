@@ -8,8 +8,10 @@ use super::unified_http::{
 };
 use super::ws_codec::{
     WsConnectionReplay, WsTurnObserver, decode_ws_response_create_frame, is_ws_protocol_warmup,
-    peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_http_error_to_frame,
+    peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_extract_request_defaults,
+    ws_frame_body_session_fields, ws_http_error_to_frame,
 };
+use super::ws_session::{remember_ws_turn_replay, resolve_ws_turn_replay};
 use super::*;
 use bytes::Bytes;
 use compact_str::CompactString;
@@ -910,6 +912,167 @@ fn ws_connection_replay_never_self_evicts_oversized_latest_turn_or_duplicates_mu
     .unwrap();
     replay.apply_to_turn(&mut mutated_full, false).unwrap();
     assert_eq!(mutated_full["input"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn ws_reconnect_turn2_fallback_preserves_turn1_history_and_tools_on_turn3() {
+    use gateway_ir::{FlatBlock, FlatItem, FlatRole};
+    use gateway_proto::wire::InboundParser;
+    use gateway_proto::wire::openai_responses::OpenAiResponsesWireParser;
+    use gateway_upstream::PreviousResponseStore;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let prev_store = PreviousResponseStore::new();
+    let empty_headers = http::HeaderMap::new();
+
+    // Turn 1 on WS #1 carries initial user history, tools, and session identity.
+    let turn1_body = decode_ws_response_create_frame(
+        br#"{"type":"response.create","model":"gpt-5.4","session_id":"sess_reconnect","tools":[{"type":"function","name":"lookup_weather","parameters":{"type":"object","properties":{}}}],"input":"Turn 1 secret context"}"#,
+    )
+    .unwrap();
+    let turn1_bytes = serde_json::to_vec(&serde_json::Value::Object(turn1_body)).unwrap();
+    let mut turn1_flat = OpenAiResponsesWireParser
+        .parse(&turn1_bytes, &empty_headers)
+        .unwrap();
+    prev_store.expand_and_finalize(&mut turn1_flat);
+    let mut turn1_items = turn1_flat.items.clone();
+    turn1_items.push(FlatItem {
+        turn_index: 1,
+        role: FlatRole::Assistant,
+        block: FlatBlock::Text {
+            text: "Reply 1".to_owned(),
+            signature: None,
+            phase: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    prev_store.record_turn(
+        "resp_1",
+        turn1_flat.directives.clone(),
+        turn1_items,
+        turn1_flat.tools.clone(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeMap::new(),
+        Some(CompactString::const_new("sess_reconnect")),
+    );
+
+    // WS #1 disconnects; WS #2 opens with a fresh empty connection replay cache.
+    let mut replay_ws2 = WsConnectionReplay::new(32, 1024 * 1024);
+
+    // Turn 2 on WS #2 sends only delta input + previous_response_id = resp_1 (no tools/Turn 1).
+    let mut turn2_body = decode_ws_response_create_frame(
+        br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_1","input":"Turn 2 follow-up"}"#,
+    )
+    .unwrap();
+    let res2 = resolve_ws_turn_replay(&replay_ws2, &prev_store, &mut turn2_body, false)
+        .expect("Turn 2 after WS reconnect must fall back to PreviousResponseStore");
+    assert!(res2.used_prev_store_fallback);
+    assert_eq!(res2.ws_chain_session_id.as_deref(), Some("sess_reconnect"));
+    assert_eq!(turn2_body["previous_response_id"], "resp_1");
+
+    let turn2_input_snapshot = turn2_body
+        .get("input")
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+    let turn2_sf = ws_frame_body_session_fields(&turn2_body);
+    let turn2_defaults = ws_extract_request_defaults(&turn2_body);
+    let turn2_bytes = serde_json::to_vec(&serde_json::Value::Object(turn2_body)).unwrap();
+
+    // Simulate `execute_unified` expanding Turn 2 via `PreviousResponseStore` and recording resp_2.
+    let mut turn2_flat = OpenAiResponsesWireParser
+        .parse(&turn2_bytes, &empty_headers)
+        .unwrap();
+    assert!(prev_store.expand_and_finalize(&mut turn2_flat));
+    let mut turn2_items = turn2_flat.items.clone();
+    turn2_items.push(FlatItem {
+        turn_index: turn2_items.last().map_or(0, |i| i.turn_index + 1),
+        role: FlatRole::Assistant,
+        block: FlatBlock::Text {
+            text: "Reply 2".to_owned(),
+            signature: None,
+            phase: None,
+        },
+        block_boundary: true,
+        cache_ttl: None,
+        cache_scope: None,
+        is_system_context: false,
+        readonly_protected: false,
+    });
+    prev_store.record_turn(
+        "resp_2",
+        turn2_flat.directives.clone(),
+        turn2_items,
+        turn2_flat.tools.clone(),
+        BTreeSet::new(),
+        BTreeSet::new(),
+        BTreeMap::new(),
+        Some(CompactString::const_new("sess_reconnect")),
+    );
+    remember_ws_turn_replay(
+        &mut replay_ws2,
+        res2.used_prev_store_fallback,
+        "resp_2",
+        turn2_input_snapshot,
+        vec![
+            json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Reply 2"}]}),
+        ],
+        turn2_sf,
+        turn2_defaults,
+        res2.ws_chain_session_id,
+        false,
+    );
+
+    // Turn 3 on WS #2 chains on resp_2 with delta input only. It must NOT hit a truncated
+    // Turn-2-only snapshot in `replay_ws2`; Turn 1 history and tools must remain intact.
+    let mut turn3_body = decode_ws_response_create_frame(
+        br#"{"type":"response.create","model":"gpt-5.4","previous_response_id":"resp_2","input":"Turn 3 final question"}"#,
+    )
+    .unwrap();
+    let res3 = resolve_ws_turn_replay(&replay_ws2, &prev_store, &mut turn3_body, false)
+        .expect("Turn 3 must resolve via PreviousResponseStore without dropping Turn 1");
+    assert!(res3.used_prev_store_fallback);
+    assert_eq!(res3.ws_chain_session_id.as_deref(), Some("sess_reconnect"));
+    assert_eq!(turn3_body["previous_response_id"], "resp_2");
+
+    let turn3_bytes = serde_json::to_vec(&serde_json::Value::Object(turn3_body)).unwrap();
+    let mut turn3_flat = OpenAiResponsesWireParser
+        .parse(&turn3_bytes, &empty_headers)
+        .unwrap();
+    assert!(prev_store.expand_and_finalize(&mut turn3_flat));
+
+    let texts: Vec<&str> = turn3_flat
+        .items
+        .iter()
+        .filter_map(|item| match &item.block {
+            FlatBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts,
+        vec![
+            "Turn 1 secret context",
+            "Reply 1",
+            "Turn 2 follow-up",
+            "Reply 2",
+            "Turn 3 final question",
+        ],
+        "Turn 3 must preserve full Turn 1 + Turn 2 + Turn 3 conversation history"
+    );
+    assert_eq!(
+        turn3_flat
+            .tools
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["lookup_weather"],
+        "Turn 3 must preserve Turn 1 tools across WS reconnect"
+    );
 }
 
 #[tokio::test]
