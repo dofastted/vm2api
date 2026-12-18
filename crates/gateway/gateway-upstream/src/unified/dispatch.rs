@@ -1,0 +1,1431 @@
+//! Upstream attempt dispatch (`dispatch_built_attempt`, API-direct HTTP, UDS/WS/CRAGGemini transport execution).
+
+use super::{
+    AnthropicApiDirectBuilder, AnyUpstreamDecoder, ApiEndpointRecord, Arc, AttemptDraft, BTreeMap,
+    Bytes, CcNativeBuildOptions, CcNativeBuilder, CcPromptSectionsConfig, CcZeroBillingConfig,
+    ClaudeUpstreamEventDecoder, ClientOrigin, CodexKernelEnvelopeConfig, CodexOAuthBuilder,
+    CompactString, CragDispatchRequest, CragPromptSpec, DEFAULT_CRAG_MESSAGES_PATH,
+    DebugOutboundCapture, DispatchedAttemptMeta, Duration, FailoverConfig, FailoverRunner,
+    GatewayError, GeminiApiDirectBuilder, GeminiNativeBuilder, GeminiUpstreamEventDecoder,
+    GoogleAiPlanConfig, GoogleInteractionsBuilder, GoogleInteractionsUpstreamEventDecoder,
+    HeaderMap, Instant, OfficialCcOriginTier, OpenAiApiDirectBuilder, OpenAiApiDirectPayload,
+    OpenAiChatUpstreamEventDecoder, OpenAiDirectWireMode, OutboundSessionInput, ParsedInbound,
+    PersonaHideConfig, PlatformBuilder, PromptPolicySource, ProtoCacheTtl, ResolvedPromptPolicy,
+    ResponsesUpstreamEventDecoder, SelectedSubKey, SlotContext, StatusCode, SystemPromptMode,
+    TargetChannel, UnifiedRawStream, UnifiedRequestContext, UpstreamStreamError, Value,
+    WireProtocol, build_cc_persona_mask_audit, build_unified_outbound_epoch,
+    codex_kernel_options_from_routing, correlation_id, draft_has_video,
+    eager_tool_streaming_enabled, effective_api_direct_cache_ttl, ensure_uuid_v4_installation_id,
+    extract_session_id_from_anthropic_body, extract_session_id_from_metadata,
+    flatten_headers_lowercase, normalize_reasoning_effort, outbound_session_mode_from_routing,
+    parse_gemini_endpoint_path, proto_to_ir_cache_ttl, resolve_anthropic_logged_reasoning_effort,
+    resolve_codex_logged_reasoning_effort, resolve_effective_prompt_mask_enabled,
+    resolve_gemini_default_google_search, resolve_gemini_logged_reasoning_effort,
+    resolve_outbound_session_id, resolve_proto_cache_ttl, session_context_discriminator,
+    session_id_for_log, third_party_request_has_zero_cache_signals, uuid_from_seed,
+    vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
+    vm_supports_request_cache_ttl_none,
+};
+
+impl FailoverRunner {
+    #[allow(clippy::too_many_arguments, dead_code)]
+    pub(super) async fn dispatch_built_attempt(
+        &self,
+        ctx: &UnifiedRequestContext,
+        inbound: &ParsedInbound,
+        draft: &AttemptDraft,
+        slot_ctx: &SlotContext,
+        vm_rec: Option<&gateway_store::VmRuntimeRecord>,
+        ep_rec: Option<&ApiEndpointRecord>,
+        eff_cfg: &FailoverConfig,
+        routing_raw: &Value,
+    ) -> Result<
+        (
+            StatusCode,
+            HeaderMap,
+            UnifiedRawStream,
+            AnyUpstreamDecoder,
+            DispatchedAttemptMeta,
+        ),
+        GatewayError,
+    > {
+        self.dispatch_built_attempt_with_sub_key(
+            &mut None,
+            ctx,
+            inbound,
+            draft,
+            slot_ctx,
+            vm_rec,
+            ep_rec,
+            None,
+            eff_cfg,
+            routing_raw,
+            None,
+            false,
+            0,
+            false,
+            None,
+            &ResolvedPromptPolicy::default(),
+            None,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn dispatch_api_direct_http(
+        &self,
+        ep: &ApiEndpointRecord,
+        endpoint_path: &str,
+        upstream_model: String,
+        body_bytes: Bytes,
+        headers: HeaderMap,
+        fb_timeout: Duration,
+        idle_timeout: Duration,
+        selected_sub_key: Option<&SelectedSubKey>,
+    ) -> Result<crate::api_direct::ApiDirectResponse, crate::error::UpstreamStreamError> {
+        if let Some(sub_key) = selected_sub_key {
+            self.api_direct_client()
+                .dispatch_typed_http_with_selected_key(
+                    ep,
+                    endpoint_path,
+                    upstream_model,
+                    body_bytes,
+                    headers,
+                    self.config().tls_mode,
+                    fb_timeout,
+                    idle_timeout,
+                    sub_key,
+                )
+                .await
+        } else {
+            self.api_direct_client()
+                .dispatch_typed_http(
+                    ep,
+                    endpoint_path,
+                    upstream_model,
+                    body_bytes,
+                    headers,
+                    self.config().tls_mode,
+                    fb_timeout,
+                    idle_timeout,
+                )
+                .await
+        }
+    }
+
+    pub(super) fn resolve_pinned_cache_ttl_for_attempt(
+        &self,
+        ctx: &UnifiedRequestContext,
+        draft: &AttemptDraft,
+        inbound_val: Option<&Value>,
+        routing_raw: &Value,
+        fallback_session_seed: Option<&str>,
+        resolved_cache_ttl: Option<ProtoCacheTtl>,
+    ) -> ProtoCacheTtl {
+        if let Some(ttl) = resolved_cache_ttl {
+            return ttl;
+        }
+        let ttl_pin_key = fallback_session_seed
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                draft
+                    .facts()
+                    .session_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or("");
+        if let Some(raw_val) = inbound_val {
+            let body_for_ttl =
+                (draft.facts().inbound_proto == WireProtocol::Anthropic).then_some(raw_val);
+            self.resolve_and_pin_cache_ttl(&ctx.headers, body_for_ttl, routing_raw, ttl_pin_key)
+        } else {
+            let hdr_ttl = ctx
+                .headers
+                .get("x-kin-cache-ttl")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let wanted = match hdr_ttl {
+                Some(raw) => ProtoCacheTtl::parse(raw, ProtoCacheTtl::OneHour),
+                None => resolve_proto_cache_ttl(draft, routing_raw),
+            };
+            self.conversation_cache_ttl_pin().lock().unwrap().pin(
+                ttl_pin_key,
+                wanted,
+                self.engine().now_ms(),
+            )
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn dispatch_built_attempt_with_sub_key(
+        &self,
+        hop_request_id: &mut Option<String>,
+        ctx: &UnifiedRequestContext,
+        inbound: &ParsedInbound,
+        draft: &AttemptDraft,
+        slot_ctx: &SlotContext,
+        vm_rec: Option<&gateway_store::VmRuntimeRecord>,
+        ep_rec: Option<&ApiEndpointRecord>,
+        selected_sub_key: Option<&SelectedSubKey>,
+        eff_cfg: &FailoverConfig,
+        routing_raw: &Value,
+        fallback_session_seed: Option<&str>,
+        stood_in: bool,
+        reset_generation: u64,
+        capture_outbound: bool,
+        resolved_cache_ttl: Option<ProtoCacheTtl>,
+        prompt_policy: &ResolvedPromptPolicy,
+        turn_binding: Option<&scheduler_proto::GeminiTurnBinding>,
+        turn_session: Option<&str>,
+        pre_commit_deadline: Option<Instant>,
+    ) -> Result<
+        (
+            StatusCode,
+            HeaderMap,
+            UnifiedRawStream,
+            AnyUpstreamDecoder,
+            DispatchedAttemptMeta,
+        ),
+        GatewayError,
+    > {
+        let inbound_val = if slot_ctx.channel == TargetChannel::GeminiCrag {
+            None
+        } else {
+            inbound.raw_json()
+        };
+        let (raw_fb_timeout_ms, raw_idle_timeout_ms) = if slot_ctx.channel
+            == TargetChannel::GeminiCrag
+        {
+            let (fb, idle) = eff_cfg.resolve_gemini_timeouts_ms(routing_raw);
+            // `timeout-scope.mjs`: long-context turns get a larger first-byte budget (never
+            // below the configured value), and video turns get the 2x video weight on top.
+            let tokens =
+                crate::gemini_timeout_scope::estimate_input_tokens_from_raw(ctx.raw_body.as_ref());
+            let adaptive_fb =
+                crate::gemini_timeout_scope::adaptive_first_byte_timeout_ms(fb, tokens);
+            (
+                FailoverConfig::weight_gemini_first_byte_ms(adaptive_fb, draft_has_video(draft)),
+                idle,
+            )
+        } else {
+            (
+                eff_cfg.first_byte_timeout_ms,
+                eff_cfg.stream_idle_timeout_ms,
+            )
+        };
+        let (fb_timeout_ms, idle_timeout_ms) = if let Some(d) = pre_commit_deadline {
+            let rem_ms = d
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u64::MAX as u128) as u64;
+            if rem_ms == 0 {
+                return Err(UpstreamStreamError::new(
+                    crate::error::UpstreamTransportKind::Timeout,
+                    "upstream pre-commit deadline exceeded before dispatch".to_owned(),
+                )
+                .into());
+            }
+            (raw_fb_timeout_ms.min(rem_ms.max(1)), raw_idle_timeout_ms)
+        } else {
+            (raw_fb_timeout_ms, raw_idle_timeout_ms)
+        };
+        let fb_timeout = Duration::from_millis(fb_timeout_ms);
+        let idle_timeout = Duration::from_millis(idle_timeout_ms);
+
+        match slot_ctx.channel {
+            TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm => {
+                // Optional HTTP mock bridge (`KIN_CRAG_MOCK_HTTP_URL` or `vm.dataplane == "http_mock"`)
+                // so `cli-replay serve -strict-anthropic -capture-bodies` captures exact CC `2.1.337` JSON
+                // (including `system[0..3]` via `emit_fixed_system_on_crag: true`) + 22 headers!
+                let http_mock = std::env::var("KIN_CRAG_MOCK_HTTP_URL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        vm_rec
+                            .filter(|v| v.dataplane.eq_ignore_ascii_case("http_mock"))
+                            .and_then(|v| v.proxy_url.clone())
+                    });
+
+                let effective_preset_for_sections = slot_ctx
+                    .persona_preset
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("official_full");
+                let outbound_session_mode = outbound_session_mode_from_routing(routing_raw);
+                let outbound_epoch = build_unified_outbound_epoch(
+                    stood_in,
+                    slot_ctx.slot_id.as_str(),
+                    slot_ctx.account_id.as_str(),
+                    reset_generation,
+                );
+                let slot_epoch = vm_rec
+                    .map_or(0, |v| v.slot_epoch)
+                    .saturating_add(reset_generation);
+                let user_agent = ctx
+                    .headers
+                    .get(http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok());
+                let client_discriminator = session_context_discriminator(
+                    ctx.client_ip.as_deref(),
+                    user_agent,
+                    Some(ctx.api_key.id.as_str()),
+                );
+                let effective_requested_ttl = self.resolve_pinned_cache_ttl_for_attempt(
+                    ctx,
+                    draft,
+                    inbound_val,
+                    routing_raw,
+                    fallback_session_seed,
+                    resolved_cache_ttl,
+                );
+                // #4129: zero-signal third-party `/v1/messages` -> `cache_ttl: "none"`, gated on
+                // the real CRAG slot advertising `request_cache_ttl_none` (older kernels 400 on it).
+                let cache_breakpoints_none = slot_ctx.channel == TargetChannel::CcNativeCrag
+                    && http_mock.is_none()
+                    && vm_rec.is_some_and(|v| vm_supports_request_cache_ttl_none(self.engine(), v))
+                    && third_party_request_has_zero_cache_signals(draft, &ctx.headers, inbound_val);
+                let mut resolved_sections = if prompt_policy.source == PromptPolicySource::Pool
+                    && prompt_policy.mode == SystemPromptMode::Official
+                {
+                    CcPromptSectionsConfig::default_for_preset(effective_preset_for_sections)
+                } else {
+                    CcPromptSectionsConfig::from_routing_compat(
+                        routing_raw,
+                        effective_preset_for_sections,
+                    )
+                };
+                if matches!(
+                    slot_ctx.channel,
+                    TargetChannel::CcNativeCrag | TargetChannel::CcNativeShm
+                ) {
+                    let env = &mut resolved_sections.environment;
+                    let compat = &routing_raw["compatibility"];
+                    let enabled = |key: &str| {
+                        compat[key][effective_preset_for_sections]
+                            .as_bool()
+                            .unwrap_or(true)
+                    };
+                    // The panel's two switches select slot facts even for a pool preset.
+                    let master = enabled("persona_env_presets");
+                    env.timezone = master && enabled("persona_timezone_presets");
+                    env.locale = master && enabled("persona_locale_presets");
+                    if let Some(vm) = vm_rec {
+                        env.timezone_value = vm.slot_timezone.clone();
+                        env.locale_value = vm.slot_locale.clone();
+                    }
+                }
+                let supports_ct_prompt_spec =
+                    vm_rec.is_some_and(|v| vm_supports_count_tokens_prompt_spec(self.engine(), v));
+                let build_opts = CcNativeBuildOptions {
+                    emit_fixed_system_on_crag: http_mock.is_some()
+                        || (draft.semantics().is_count_tokens && !supports_ct_prompt_spec),
+                    crag_count_tokens_prompt_spec_v1: supports_ct_prompt_spec,
+                    eager_tool_streaming: Some(eager_tool_streaming_enabled(routing_raw)),
+                    prompt_sections: Some(resolved_sections),
+                    zero_billing: Some(CcZeroBillingConfig::from_routing_compat(routing_raw)),
+                    outbound_session_mode: Some(outbound_session_mode.to_owned()),
+                    session_id_seed: vm_rec
+                        .and_then(|v| v.session_id_seed.as_ref())
+                        .map(|s| s.to_string()),
+                    slot_epoch,
+                    outbound_epoch: Some(outbound_epoch),
+                    scheduler_session_id: fallback_session_seed
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned),
+                    strict_passthrough: slot_ctx.official_passthrough
+                        && !slot_ctx.fixed_official
+                        && !slot_ctx.slot_switched
+                        && !slot_ctx.session_purified,
+                    client_discriminator: Some(client_discriminator),
+                    cache_ttl: Some(proto_to_ir_cache_ttl(effective_requested_ttl)),
+                    cache_breakpoints_none,
+                    ..CcNativeBuildOptions::default()
+                };
+                let outbound = CcNativeBuilder::new()
+                    .fill_with_options(draft, slot_ctx, &build_opts)
+                    .map_err(|e| {
+                        GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                            e.to_string(),
+                        ))
+                    })?;
+                let sent_cache_ttl = if cache_breakpoints_none {
+                    ProtoCacheTtl::None
+                } else {
+                    outbound
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|env| env.get("cache_ttl"))
+                        .and_then(Value::as_str)
+                        .map(|s| ProtoCacheTtl::parse(s, effective_requested_ttl))
+                        .unwrap_or(effective_requested_ttl)
+                };
+                let upstream_model = outbound.payload.model.clone();
+                let outbound_session_id = extract_session_id_from_metadata(
+                    outbound.payload.metadata.as_ref(),
+                )
+                .or_else(|| {
+                    outbound
+                        .headers
+                        .get("x-claude-code-session-id")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| session_id_for_log(Some(s)))
+                });
+                let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
+                    outbound.payload.output_config.as_ref(),
+                    Some(&outbound.payload.messages),
+                    outbound.payload.thinking.as_ref(),
+                    None,
+                    "",
+                    None,
+                );
+                let has_tools = !draft.tools().is_empty()
+                    || outbound
+                        .payload
+                        .tools
+                        .as_ref()
+                        .is_some_and(|t| !t.is_empty());
+                let is_official_cc = draft.facts().client_origin.is_verified_official_cc();
+                let is_official_aux = matches!(
+                    draft.facts().client_origin,
+                    ClientOrigin::OfficialClaudeCode {
+                        tier: OfficialCcOriginTier::OfficialAuxiliary,
+                        ..
+                    }
+                );
+                let mask_enabled = resolve_effective_prompt_mask_enabled(
+                    is_official_cc,
+                    is_official_aux,
+                    slot_ctx.official_passthrough,
+                    prompt_policy,
+                    vm_rec,
+                    slot_ctx.persona_preset.as_deref(),
+                    routing_raw,
+                );
+                let (attempt_persona_hide, attempt_persona_mask) = if mask_enabled {
+                    let audit = build_cc_persona_mask_audit(
+                        inbound_val,
+                        draft,
+                        slot_ctx,
+                        &outbound.payload,
+                        outbound.transport_envelope.as_ref(),
+                        &build_opts,
+                    );
+                    (
+                        Some(audit.persona_hide).filter(PersonaHideConfig::is_active),
+                        audit.persona_mask,
+                    )
+                } else {
+                    (None, None)
+                };
+
+                if let Some(mock_url) = http_mock {
+                    let body_bytes =
+                        Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
+                            GatewayError::Upstream(format!("serialize outbound payload: {e}"))
+                        })?);
+                    let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                        body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                        body_source: Some("gateway"),
+                        headers: Some(flatten_headers_lowercase(&outbound.headers)),
+                        cli_final_headers: None,
+                    });
+                    let attempt_meta = DispatchedAttemptMeta {
+                        upstream_model: upstream_model.clone(),
+                        outbound_session_id,
+                        actual_reasoning_effort: reasoning_effort,
+                        has_tools,
+                        outbound_capture,
+                        effective_cache_ttl: Some(sent_cache_ttl),
+                        outbound_max_tokens: Some(outbound.payload.max_tokens),
+                        persona_hide: attempt_persona_hide.clone(),
+                        persona_mask: attempt_persona_mask.clone(),
+                    };
+                    let ep = ApiEndpointRecord {
+                        id: slot_ctx.slot_id.clone(),
+                        node_key: CompactString::from(format!("claude_vm:{}", slot_ctx.slot_id)),
+                        base_url: mock_url,
+                        api_key: String::new(),
+                        protocol: "anthropic".into(),
+                        proxy_url: None,
+                        headers: BTreeMap::new(),
+                        body_policy: None,
+                        model_map: BTreeMap::new(),
+                        enabled: true,
+                        ..ApiEndpointRecord::default()
+                    };
+                    let resp = self
+                        .api_direct_client()
+                        .dispatch_typed_http(
+                            &ep,
+                            outbound.endpoint_path.as_str(),
+                            upstream_model,
+                            body_bytes,
+                            outbound.headers,
+                            self.config().tls_mode,
+                            fb_timeout,
+                            idle_timeout,
+                        )
+                        .await?;
+                    let dec =
+                        ClaudeUpstreamEventDecoder::with_account_id(slot_ctx.account_id.clone());
+                    return Ok((
+                        resp.status,
+                        resp.headers,
+                        UnifiedRawStream::ApiDirect(resp.body),
+                        AnyUpstreamDecoder::Anthropic(dec),
+                        attempt_meta,
+                    ));
+                }
+
+                let vm = vm_rec.ok_or_else(|| {
+                    GatewayError::Upstream(format!(
+                        "missing VmRuntimeRecord for Claude slot `{}`",
+                        slot_ctx.slot_id
+                    ))
+                })?;
+                let accepts_caller_cwd = vm_accepts_caller_cwd(self.engine(), vm);
+                let clean_prompt_spec: Option<CragPromptSpec> = match outbound
+                    .transport_envelope
+                    .as_ref()
+                    .and_then(|env| env.get("crag_prompt_spec"))
+                {
+                    Some(v) => match serde_json::from_value::<CragPromptSpec>(v.clone()) {
+                        Ok(spec) => {
+                            let mut clean = spec.sanitized();
+                            if !accepts_caller_cwd {
+                                clean.sections.environment.cwd = None;
+                            }
+                            Some(clean)
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                slot_id = %slot_ctx.slot_id,
+                                error = %err,
+                                "failed to deserialize crag_prompt_spec from CcNativeBuilder transport_envelope"
+                            );
+                            return Err(GatewayError::Upstream(format!(
+                                "invalid crag_prompt_spec generated for slot `{}`: {err}",
+                                slot_ctx.slot_id
+                            )));
+                        }
+                    },
+                    None => None,
+                };
+                // Single-pass serialization: `CcNativeBuilder::fill_with_options` already finalized
+                // `outbound.payload.system` (`None` under `Replace` on `/v1/messages`, boilerplate-stripped
+                // under `Zero`/`Custom`), and `serialize_crag_body_once_with_rolling_compat` appends
+                // only the CRAG `6.0.7` rolling-compat `crag_*` tail fields this slot's kernel
+                // advertises (`VmRuntimeRecord::crag_body_caps`: none for `wrap` / `cc` / `shm` or
+                // CRAG without `headless_claude_bridge_v1`) directly onto the byte buffer, so
+                // `crag_uds.rs` always takes the zero-DOM-reparse raw byte splice fast path (`None`).
+                // The top-level `envelope.prompt_spec` is always kept for `bin/kin-kernel`.
+                let body_bytes = crate::crag_uds::serialize_crag_body_once_with_rolling_compat(
+                    &outbound.payload,
+                    clean_prompt_spec.as_ref(),
+                    vm_crag_body_caps(self.engine(), vm),
+                )?;
+                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                    body_source: Some("gateway"),
+                    headers: Some(flatten_headers_lowercase(&outbound.headers)),
+                    cli_final_headers: None,
+                });
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model: upstream_model.clone(),
+                    outbound_session_id,
+                    actual_reasoning_effort: reasoning_effort,
+                    has_tools,
+                    outbound_capture,
+                    effective_cache_ttl: Some(sent_cache_ttl),
+                    outbound_max_tokens: Some(outbound.payload.max_tokens),
+                    persona_hide: attempt_persona_hide,
+                    persona_mask: attempt_persona_mask,
+                };
+                let mut hdr_map = BTreeMap::new();
+                for (k, v) in &outbound.headers {
+                    if let Ok(s) = v.to_str() {
+                        hdr_map.insert(k.as_str().to_owned(), s.to_owned());
+                    }
+                }
+                let env_str = |key: &str| -> Option<String> {
+                    outbound
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|env| env.get(key))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                };
+                let env_bool = |key: &str| -> Option<bool> {
+                    outbound
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|env| env.get(key))
+                        .and_then(Value::as_bool)
+                };
+                let uds_cache_ttl =
+                    env_str("cache_ttl").unwrap_or_else(|| sent_cache_ttl.as_str().to_owned());
+                let uds_preserve_breakpoints =
+                    env_bool("preserve_cache_breakpoints").unwrap_or(true);
+                let uds_caller_cwd = if accepts_caller_cwd {
+                    env_str("caller_cwd")
+                        .or_else(|| env_str("virtual_cwd"))
+                        .and_then(|s| gateway_ir::validate_caller_cwd(&s))
+                } else {
+                    None
+                };
+                let uds_virtual_cwd = if accepts_caller_cwd {
+                    env_str("virtual_cwd").and_then(|s| gateway_ir::validate_caller_cwd(&s))
+                } else {
+                    None
+                };
+                let uds_first_user_prefix = env_str("first_user_prefix");
+                let uds_slot_switched = env_bool("slot_switched").unwrap_or(slot_ctx.slot_switched);
+                let uds_is_tool_continuation = env_bool("is_tool_continuation").unwrap_or(false);
+                let uds_builtin_task_kind = env_str("builtin_task_kind");
+                let uds_compaction_trigger = if uds_builtin_task_kind.as_deref() == Some("compact")
+                {
+                    env_str("compaction_trigger")
+                        .and_then(|s| {
+                            gateway_proto::wire::anthropic::normalize_compaction_trigger(&s)
+                        })
+                        .map(str::to_owned)
+                } else {
+                    None
+                };
+                let req = CragDispatchRequest {
+                    request_id: ctx.request_id.clone(),
+                    gateway_request_id: Some(ctx.request_id.clone()),
+                    tenant_id: ctx.api_key.owner_id.clone(),
+                    request_path: if draft.semantics().is_count_tokens {
+                        crate::crag_uds::DEFAULT_CRAG_COUNT_TOKENS_PATH.to_owned()
+                    } else {
+                        DEFAULT_CRAG_MESSAGES_PATH.to_owned()
+                    },
+                    stream: outbound.payload.stream,
+                    delivery_mode: eff_cfg.delivery_mode,
+                    headers: hdr_map,
+                    raw_body_bytes: body_bytes,
+                    fallback_body_json: None,
+                    queue_wait_ms: 0,
+                    first_byte_timeout_ms: fb_timeout_ms,
+                    stream_idle_timeout_ms: idle_timeout_ms,
+                    native_handoff_v1: self.config().native_handoff_v1,
+                    provider_result_v2: self.config().provider_result_v2,
+                    cache_ttl: Some(uds_cache_ttl),
+                    preserve_cache_breakpoints: Some(uds_preserve_breakpoints),
+                    virtual_cwd: uds_virtual_cwd,
+                    caller_cwd: uds_caller_cwd,
+                    first_user_prefix: uds_first_user_prefix,
+                    slot_switched: Some(uds_slot_switched),
+                    is_tool_continuation: Some(uds_is_tool_continuation),
+                    builtin_task_kind: uds_builtin_task_kind,
+                    compaction_trigger: uds_compaction_trigger,
+                    now_sec: Some((self.engine().now_ms() / 1000) as i64),
+                };
+                *hop_request_id = correlation_id(&req.request_id);
+                let resp = self
+                    .crag_client()
+                    .dispatch_messages_with_prompt_spec(vm, &req, clean_prompt_spec.as_ref(), None)
+                    .await?;
+                if let Some(flag_val) = resp
+                    .headers
+                    .get("x-cc-tender-quilt")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    tracing::warn!(
+                        slot_id = %slot_ctx.slot_id,
+                        account_id = %slot_ctx.account_id,
+                        model = %attempt_meta.upstream_model,
+                        x_cc_tender_quilt = %flag_val,
+                        "upstream flagged request via x-cc-tender-quilt response header"
+                    );
+                }
+                Ok((
+                    resp.status,
+                    resp.headers,
+                    UnifiedRawStream::Crag(resp.body),
+                    AnyUpstreamDecoder::Anthropic(ClaudeUpstreamEventDecoder::with_account_id(
+                        slot_ctx.account_id.clone(),
+                    )),
+                    attempt_meta,
+                ))
+            }
+            TargetChannel::CodexOAuth => {
+                let outbound_session_mode = outbound_session_mode_from_routing(routing_raw);
+                let outbound_epoch = build_unified_outbound_epoch(
+                    stood_in,
+                    slot_ctx.slot_id.as_str(),
+                    slot_ctx.account_id.as_str(),
+                    reset_generation,
+                );
+                let slot_epoch = vm_rec
+                    .map_or(0, |v| v.slot_epoch)
+                    .saturating_add(reset_generation);
+                let raw_codex_caller = draft
+                    .facts()
+                    .session_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        draft
+                            .passthrough()
+                            .prompt_cache_key
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        fallback_session_seed
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or("");
+                let user_agent = ctx
+                    .headers
+                    .get(http::header::USER_AGENT)
+                    .and_then(|v| v.to_str().ok());
+                let client_discriminator = session_context_discriminator(
+                    ctx.client_ip.as_deref(),
+                    user_agent,
+                    Some(ctx.api_key.id.as_str()),
+                );
+                let codex_session_id = if raw_codex_caller.is_empty() {
+                    uuid_from_seed(&format!(
+                        "codex-outbound:{}:{}:{}",
+                        slot_ctx.account_id, slot_ctx.slot_id, ctx.request_id
+                    ))
+                    .to_string()
+                } else {
+                    resolve_outbound_session_id(&OutboundSessionInput {
+                        caller_session: raw_codex_caller,
+                        mode: outbound_session_mode,
+                        official_client: matches!(
+                            draft.facts().client_origin,
+                            ClientOrigin::OfficialCodex { .. }
+                        ),
+                        slot_switched: slot_ctx.slot_switched,
+                        session_purified: slot_ctx.session_purified,
+                        account_id: slot_ctx.account_id.as_str(),
+                        vm_id: slot_ctx.slot_id.as_str(),
+                        session_id_seed: vm_rec.and_then(|v| v.session_id_seed.as_deref()),
+                        slot_epoch,
+                        epoch: Some(&outbound_epoch),
+                        client_discriminator: Some(&client_discriminator),
+                        ..OutboundSessionInput::default()
+                    })
+                    .to_string()
+                };
+                let mut codex_options = codex_kernel_options_from_routing(routing_raw);
+                let instructions_kept =
+                    gateway_platform::codex_oauth::should_keep_responses_instructions(draft);
+                let codex_slot_seed = if !slot_ctx.slot_id.is_empty() {
+                    slot_ctx.slot_id.as_str()
+                } else {
+                    slot_ctx.account_id.as_str()
+                };
+                let codex_install_id = ensure_uuid_v4_installation_id(
+                    vm_rec.and_then(|v| v.fingerprint_machine_id.as_deref()),
+                    codex_slot_seed,
+                );
+                let codex_ws_replay = if slot_ctx.slot_switched || slot_ctx.session_purified {
+                    None
+                } else {
+                    draft
+                        .passthrough()
+                        .extra_fields
+                        .get("ws_replay")
+                        .cloned()
+                        .or_else(|| {
+                            draft
+                                .passthrough()
+                                .previous_response_id
+                                .as_deref()
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|id| serde_json::json!({ "previous_response_id": id }))
+                        })
+                };
+                codex_options.installation_id = Some(codex_install_id);
+                // Leave `client_environment` and `telemetry_runtime` unset here so
+                // `codex_uds.rs::inject_codex_identity_options` fills per-slot
+                // `computer-profile.json` instead of stomping it with a hardcoded Debian default.
+                codex_options.ws_replay = codex_ws_replay;
+                let raw_codex_inbound_body = if draft.facts().inbound_proto
+                    == WireProtocol::OpenAiResponses
+                    && !draft.passthrough().responses_prev_expanded
+                {
+                    inbound_val.cloned()
+                } else {
+                    None
+                };
+                let builder = CodexOAuthBuilder::new()
+                    .with_instructions_kept(instructions_kept)
+                    .with_unfit_cache(Arc::clone(self.unfit_cache()))
+                    .with_envelope_config(CodexKernelEnvelopeConfig {
+                        inbound_headers: ctx.headers.clone(),
+                        session_id: Some(codex_session_id.clone()),
+                        request_id: Some(ctx.request_id.to_string()),
+                        options: codex_options,
+                        raw_inbound_body: raw_codex_inbound_body,
+                        ..CodexKernelEnvelopeConfig::default()
+                    });
+                let mut outbound = builder.fill(draft, slot_ctx).map_err(|e| {
+                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(e.to_string()))
+                })?;
+                // Align Node `applyCodexRebuildBody` (`handle-codex.mjs:292`): ensure Codex always
+                // sends a slot-isolated `prompt_cache_key` under `rebuild`, after slot failover, or
+                // when upstream relays (e.g. `new-api` Chat->Responses) stripped `prompt_cache_key`.
+                let force_rebuild_pck = outbound_session_mode == "rebuild"
+                    || slot_ctx.slot_switched
+                    || slot_ctx.session_purified;
+                if force_rebuild_pck
+                    || outbound
+                        .payload
+                        .prompt_cache_key
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    outbound
+                        .payload
+                        .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
+                }
+                let upstream_model = outbound.payload.model.clone();
+                let envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                let outbound_session_id = session_id_for_log(
+                    envelope
+                        .session
+                        .session_id
+                        .as_deref()
+                        .or(envelope.body.prompt_cache_key.as_deref()),
+                );
+                let reasoning_effort = resolve_codex_logged_reasoning_effort(
+                    envelope.body.effective_reasoning(),
+                    None,
+                );
+                let has_tools = !draft.tools().is_empty() || envelope.body.has_any_tools();
+                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::to_value(&envelope.body).ok(),
+                    body_source: Some(if envelope.body.is_raw_passthrough() {
+                        "passthrough"
+                    } else {
+                        "gateway"
+                    }),
+                    headers: Some(envelope.headers.clone()),
+                    cli_final_headers: None,
+                });
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model,
+                    outbound_session_id,
+                    actual_reasoning_effort: reasoning_effort,
+                    has_tools,
+                    outbound_capture,
+                    effective_cache_ttl: None,
+                    outbound_max_tokens: None,
+                    persona_hide: None,
+                    persona_mask: None,
+                };
+
+                let default_vm;
+                let vm = match vm_rec {
+                    Some(v) => v,
+                    None => {
+                        default_vm = gateway_store::VmRuntimeRecord {
+                            vm_id: slot_ctx.slot_id.clone(),
+                            node_key: CompactString::from(format!("codex_vm:{}", slot_ctx.slot_id)),
+                            ..Default::default()
+                        };
+                        &default_vm
+                    }
+                };
+                let resp = self
+                    .codex_client()
+                    .dispatch_responses(vm, &envelope, false, fb_timeout, idle_timeout)
+                    .await?;
+                Ok((
+                    resp.status,
+                    resp.headers,
+                    UnifiedRawStream::CodexOrGemini(resp.body),
+                    AnyUpstreamDecoder::Responses(
+                        ResponsesUpstreamEventDecoder::default()
+                            .with_account_id(slot_ctx.account_id.clone()),
+                    ),
+                    attempt_meta,
+                ))
+            }
+            TargetChannel::GeminiCrag => {
+                let default_google_search = resolve_gemini_default_google_search(routing_raw);
+                let mut outbound = GeminiNativeBuilder::default()
+                    .with_default_google_search(default_google_search)
+                    .fill(draft, slot_ctx)
+                    .map_err(|e| {
+                        GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                            e.to_string(),
+                        ))
+                    })?;
+                // Internal per-request kernel policy from the live `routing.gemini.pool` (the
+                // inbound `gateway_policy` key is stripped at parse time, so it is never the
+                // caller's). The kernel's first-byte deadline sits just below ours, so the kernel
+                // answers `504 first_byte_timeout` and cancels its turn before the socket drops.
+                let kernel_fb_ms = fb_timeout_ms
+                    .saturating_sub(crate::gemini_timeout_scope::KERNEL_FIRST_BYTE_GRACE_MS)
+                    .max(crate::gemini_timeout_scope::GATEWAY_POLICY_MIN_MS);
+                crate::gemini_timeout_scope::inject_gateway_policy(
+                    outbound.transport_envelope.as_mut(),
+                    crate::gemini_timeout_scope::build_gateway_policy(
+                        routing_raw,
+                        kernel_fb_ms,
+                        idle_timeout_ms,
+                    ),
+                );
+                let upstream_model = outbound
+                    .payload
+                    .model
+                    .clone()
+                    .unwrap_or_else(|| draft.effective_model().to_owned());
+                let envelope_conv_id = outbound
+                    .transport_envelope
+                    .as_ref()
+                    .and_then(|env| env.get("conversation_id"))
+                    .and_then(Value::as_str)
+                    .and_then(|s| session_id_for_log(Some(s)));
+                let reasoning_effort = resolve_gemini_logged_reasoning_effort(
+                    outbound.payload.generation_config.as_ref(),
+                    None,
+                    "",
+                    "",
+                    None,
+                );
+                let has_tools = !draft.tools().is_empty()
+                    || outbound
+                        .payload
+                        .tools
+                        .as_ref()
+                        .is_some_and(|t| !t.is_empty());
+                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::to_value(&outbound.payload).ok(),
+                    body_source: Some("gateway"),
+                    headers: Some(flatten_headers_lowercase(&outbound.headers)),
+                    cli_final_headers: None,
+                });
+                let response = self
+                    .gemini_client()
+                    .dispatch_turn(
+                        vm_rec,
+                        &mut outbound,
+                        fb_timeout,
+                        idle_timeout,
+                        turn_binding,
+                        turn_session,
+                    )
+                    .await;
+                *hop_request_id = outbound
+                    .transport_envelope
+                    .as_ref()
+                    .and_then(|e| e.get("request_id"))
+                    .and_then(Value::as_str)
+                    .and_then(correlation_id);
+                let mut resp = response?;
+                if resp.status == StatusCode::NOT_FOUND
+                    && outbound.endpoint_path.ends_with("/responses/compact")
+                {
+                    // Rolling-upgrade fallback for older craggemini kernels lacking `/responses/compact`:
+                    // `outbound` already carries `x-craggemini-compact: 1`, `x-craggemini-session-ephemeral: 1`,
+                    // cleared tools, and the default compaction prompt.
+                    let mut fallback = outbound;
+                    let prefix = fallback
+                        .endpoint_path
+                        .trim_end_matches("/responses/compact");
+                    fallback.endpoint_path = CompactString::new(format!("{prefix}/messages"));
+                    let compact_fb_timeout = if let Some(d) = pre_commit_deadline {
+                        let rem_ms = d
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .min(u64::MAX as u128) as u64;
+                        if rem_ms == 0 {
+                            return Err(UpstreamStreamError::new(
+                                crate::error::UpstreamTransportKind::Timeout,
+                                "upstream pre-commit deadline exceeded before compact fallback dispatch"
+                                    .to_owned(),
+                            )
+                            .into());
+                        }
+                        fb_timeout.min(Duration::from_millis(rem_ms))
+                    } else {
+                        fb_timeout
+                    };
+                    let response = self
+                        .gemini_client()
+                        .dispatch_turn(
+                            vm_rec,
+                            &mut fallback,
+                            compact_fb_timeout,
+                            idle_timeout,
+                            turn_binding,
+                            turn_session,
+                        )
+                        .await;
+                    *hop_request_id = fallback
+                        .transport_envelope
+                        .as_ref()
+                        .and_then(|e| e.get("request_id"))
+                        .and_then(Value::as_str)
+                        .and_then(correlation_id);
+                    resp = response?;
+                }
+                let mut dec = GeminiUpstreamEventDecoder::new(
+                    Some(slot_ctx.account_id.clone()),
+                    upstream_model.clone(),
+                )
+                .with_id_map(draft.id_map.clone());
+                dec.observe_response_headers(&resp.headers);
+                let outbound_session_id = dec
+                    .provider_result_meta()
+                    .conversation_id
+                    .as_deref()
+                    .and_then(|s| session_id_for_log(Some(s)))
+                    .or(envelope_conv_id)
+                    .or_else(|| {
+                        resp.headers
+                            .get("x-craggemini-conversation-id")
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| session_id_for_log(Some(s)))
+                    });
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model,
+                    outbound_session_id,
+                    actual_reasoning_effort: reasoning_effort,
+                    has_tools,
+                    outbound_capture,
+                    effective_cache_ttl: None,
+                    outbound_max_tokens: None,
+                    persona_hide: None,
+                    persona_mask: None,
+                };
+                Ok((
+                    resp.status,
+                    resp.headers,
+                    UnifiedRawStream::Gemini(resp.body),
+                    AnyUpstreamDecoder::Gemini(Box::new(dec)),
+                    attempt_meta,
+                ))
+            }
+            TargetChannel::GoogleAiPlan => {
+                let gap_client = self.google_ai_plan_client().ok_or_else(|| {
+                    GatewayError::Upstream(
+                        "Google AI Plan client is not initialized on FailoverRunner".to_owned(),
+                    )
+                })?;
+                let gap_cfg = GoogleAiPlanConfig::from_routing_json(routing_raw);
+                let outbound = GoogleInteractionsBuilder::new(gap_cfg.clone())
+                    .fill(draft, slot_ctx)
+                    .map_err(|e| {
+                        GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                            e.to_string(),
+                        ))
+                    })?;
+                let upstream_model = outbound.payload.model.clone();
+                let reasoning_effort = outbound
+                    .payload
+                    .generation_config
+                    .as_ref()
+                    .and_then(|gc| gc.get("thinking_level"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let has_tools = !draft.tools().is_empty()
+                    || outbound
+                        .payload
+                        .tools
+                        .as_ref()
+                        .is_some_and(|t| !t.is_empty());
+                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::to_value(&outbound.payload).ok(),
+                    body_source: Some("gateway"),
+                    headers: Some(flatten_headers_lowercase(&outbound.headers)),
+                    cli_final_headers: None,
+                });
+                let resp = gap_client
+                    .dispatch_interactions(
+                        slot_ctx.slot_id.as_str(),
+                        &outbound,
+                        Some(&gap_cfg),
+                        None,
+                        Some(Duration::from_millis(gap_cfg.header_timeout_ms).min(fb_timeout)),
+                        Some(Duration::from_millis(gap_cfg.stream_idle_timeout_ms)),
+                    )
+                    .await?;
+                let dec = GoogleInteractionsUpstreamEventDecoder::new(upstream_model.clone())
+                    .with_account_id(slot_ctx.account_id.clone());
+                let attempt_meta = DispatchedAttemptMeta {
+                    upstream_model,
+                    outbound_session_id: session_id_for_log(fallback_session_seed),
+                    actual_reasoning_effort: reasoning_effort,
+                    has_tools,
+                    outbound_capture,
+                    effective_cache_ttl: None,
+                    outbound_max_tokens: None,
+                    persona_hide: None,
+                    persona_mask: None,
+                };
+                Ok((
+                    resp.status,
+                    resp.headers,
+                    UnifiedRawStream::CodexOrGemini(resp.body),
+                    AnyUpstreamDecoder::GoogleInteractions(Box::new(dec)),
+                    attempt_meta,
+                ))
+            }
+            TargetChannel::ApiDirect(proto) => {
+                let ep = ep_rec.ok_or_else(|| {
+                    GatewayError::Upstream(format!(
+                        "missing ApiEndpointRecord for `{}`",
+                        slot_ctx.slot_id
+                    ))
+                })?;
+                match proto {
+                    WireProtocol::Anthropic => {
+                        let effective_requested_ttl = self.resolve_pinned_cache_ttl_for_attempt(
+                            ctx,
+                            draft,
+                            inbound_val,
+                            routing_raw,
+                            fallback_session_seed,
+                            resolved_cache_ttl,
+                        );
+                        let preserve_caller_body = ep
+                            .body_policy
+                            .as_ref()
+                            .and_then(|v| {
+                                v.as_str().or_else(|| v.get("mode").and_then(Value::as_str))
+                            })
+                            .is_some_and(|p| p.trim().eq_ignore_ascii_case("caller"));
+                        let outbound = AnthropicApiDirectBuilder::default()
+                            .with_cache_ttl(
+                                proto_to_ir_cache_ttl(effective_requested_ttl),
+                                !preserve_caller_body,
+                            )
+                            .fill(draft, slot_ctx)
+                            .map_err(|e| {
+                                GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                                    e.to_string(),
+                                ))
+                            })?;
+                        let sent_cache_ttl = effective_api_direct_cache_ttl(
+                            &outbound.payload,
+                            effective_requested_ttl,
+                        );
+                        let upstream_model = outbound.payload.model.clone();
+                        let outbound_session_id =
+                            extract_session_id_from_anthropic_body(inbound_val)
+                                .or_else(|| session_id_for_log(fallback_session_seed));
+                        let reasoning_effort = resolve_anthropic_logged_reasoning_effort(
+                            outbound.payload.output_config.as_ref(),
+                            None,
+                            outbound.payload.thinking.as_ref(),
+                            None,
+                            "",
+                            None,
+                        );
+                        let has_tools = !draft.tools().is_empty()
+                            || outbound
+                                .payload
+                                .tools
+                                .as_ref()
+                                .is_some_and(|t| !t.is_empty());
+                        let body_bytes =
+                            Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
+                                GatewayError::Upstream(format!("serialize outbound payload: {e}"))
+                            })?);
+                        let endpoint_path = outbound.endpoint_path.as_str();
+                        let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                            body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                            body_source: Some("gateway"),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
+                            cli_final_headers: None,
+                        });
+                        let attempt_meta = DispatchedAttemptMeta {
+                            upstream_model: upstream_model.clone(),
+                            outbound_session_id,
+                            actual_reasoning_effort: reasoning_effort,
+                            has_tools,
+                            outbound_capture,
+                            effective_cache_ttl: Some(sent_cache_ttl),
+                            outbound_max_tokens: None,
+                            persona_hide: None,
+                            persona_mask: None,
+                        };
+                        let resp = self
+                            .dispatch_api_direct_http(
+                                ep,
+                                endpoint_path,
+                                upstream_model,
+                                body_bytes,
+                                outbound.headers,
+                                fb_timeout,
+                                idle_timeout,
+                                selected_sub_key,
+                            )
+                            .await?;
+                        Ok((
+                            resp.status,
+                            resp.headers,
+                            UnifiedRawStream::ApiDirect(resp.body),
+                            AnyUpstreamDecoder::Anthropic(
+                                ClaudeUpstreamEventDecoder::with_account_id(
+                                    slot_ctx.account_id.clone(),
+                                ),
+                            ),
+                            attempt_meta,
+                        ))
+                    }
+                    WireProtocol::OpenAiChat => {
+                        let outbound =
+                            OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::ChatCompletions)
+                                .fill(draft, slot_ctx)
+                                .map_err(|e| {
+                                    GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                                        e.to_string(),
+                                    ))
+                                })?;
+                        let upstream_model = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions { model, .. }
+                            | OpenAiApiDirectPayload::Responses { model, .. } => model.clone(),
+                            OpenAiApiDirectPayload::StandardResponses(sr) => sr.model.clone(),
+                        };
+                        let reasoning_effort = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions {
+                                reasoning_effort, ..
+                            } => normalize_reasoning_effort(reasoning_effort.as_deref())
+                                .map(str::to_owned),
+                            OpenAiApiDirectPayload::Responses { reasoning, .. } => {
+                                resolve_codex_logged_reasoning_effort(reasoning.as_ref(), None)
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                resolve_codex_logged_reasoning_effort(sr.reasoning.as_ref(), None)
+                            }
+                        };
+                        let body_bytes =
+                            Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
+                                GatewayError::Upstream(format!("serialize outbound payload: {e}"))
+                            })?);
+                        let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                            body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                            body_source: Some("gateway"),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
+                            cli_final_headers: None,
+                        });
+                        let attempt_meta = DispatchedAttemptMeta {
+                            upstream_model: upstream_model.clone(),
+                            outbound_session_id: session_id_for_log(
+                                draft
+                                    .passthrough()
+                                    .prompt_cache_key
+                                    .as_deref()
+                                    .or(fallback_session_seed),
+                            ),
+                            actual_reasoning_effort: reasoning_effort,
+                            has_tools: !draft.tools().is_empty(),
+                            outbound_capture,
+                            effective_cache_ttl: None,
+                            outbound_max_tokens: None,
+                            persona_hide: None,
+                            persona_mask: None,
+                        };
+                        let resp = self
+                            .dispatch_api_direct_http(
+                                ep,
+                                outbound.endpoint_path.as_str(),
+                                upstream_model,
+                                body_bytes,
+                                outbound.headers,
+                                fb_timeout,
+                                idle_timeout,
+                                selected_sub_key,
+                            )
+                            .await?;
+                        Ok((
+                            resp.status,
+                            resp.headers,
+                            UnifiedRawStream::ApiDirect(resp.body),
+                            AnyUpstreamDecoder::OpenAiChat(
+                                OpenAiChatUpstreamEventDecoder::default(),
+                            ),
+                            attempt_meta,
+                        ))
+                    }
+                    WireProtocol::OpenAiResponses => {
+                        let instructions_kept =
+                            gateway_platform::codex_oauth::should_keep_responses_instructions(
+                                draft,
+                            );
+                        let outbound = OpenAiApiDirectBuilder::new(OpenAiDirectWireMode::Responses)
+                            .with_instructions_kept(instructions_kept)
+                            .fill(draft, slot_ctx)
+                            .map_err(|e| {
+                                GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                                    e.to_string(),
+                                ))
+                            })?;
+                        let upstream_model = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions { model, .. }
+                            | OpenAiApiDirectPayload::Responses { model, .. } => model.clone(),
+                            OpenAiApiDirectPayload::StandardResponses(sr) => sr.model.clone(),
+                        };
+                        let outbound_session_id = match &outbound.payload {
+                            OpenAiApiDirectPayload::StandardResponses(sr) => session_id_for_log(
+                                sr.prompt_cache_key
+                                    .as_deref()
+                                    .or(draft.passthrough().prompt_cache_key.as_deref())
+                                    .or(fallback_session_seed),
+                            ),
+                            _ => session_id_for_log(
+                                draft
+                                    .passthrough()
+                                    .prompt_cache_key
+                                    .as_deref()
+                                    .or(fallback_session_seed),
+                            ),
+                        };
+                        let reasoning_effort = match &outbound.payload {
+                            OpenAiApiDirectPayload::ChatCompletions {
+                                reasoning_effort, ..
+                            } => normalize_reasoning_effort(reasoning_effort.as_deref())
+                                .map(str::to_owned),
+                            OpenAiApiDirectPayload::Responses { reasoning, .. } => {
+                                resolve_codex_logged_reasoning_effort(reasoning.as_ref(), None)
+                            }
+                            OpenAiApiDirectPayload::StandardResponses(sr) => {
+                                resolve_codex_logged_reasoning_effort(sr.reasoning.as_ref(), None)
+                            }
+                        };
+                        let body_bytes =
+                            Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
+                                GatewayError::Upstream(format!("serialize outbound payload: {e}"))
+                            })?);
+                        let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                            body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                            body_source: Some("gateway"),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
+                            cli_final_headers: None,
+                        });
+                        let attempt_meta = DispatchedAttemptMeta {
+                            upstream_model: upstream_model.clone(),
+                            outbound_session_id,
+                            actual_reasoning_effort: reasoning_effort,
+                            has_tools: !draft.tools().is_empty(),
+                            outbound_capture,
+                            effective_cache_ttl: None,
+                            outbound_max_tokens: None,
+                            persona_hide: None,
+                            persona_mask: None,
+                        };
+                        let resp = self
+                            .dispatch_api_direct_http(
+                                ep,
+                                outbound.endpoint_path.as_str(),
+                                upstream_model,
+                                body_bytes,
+                                outbound.headers,
+                                fb_timeout,
+                                idle_timeout,
+                                selected_sub_key,
+                            )
+                            .await?;
+                        Ok((
+                            resp.status,
+                            resp.headers,
+                            UnifiedRawStream::ApiDirect(resp.body),
+                            AnyUpstreamDecoder::Responses(
+                                ResponsesUpstreamEventDecoder::default()
+                                    .with_account_id(slot_ctx.account_id.clone()),
+                            ),
+                            attempt_meta,
+                        ))
+                    }
+                    WireProtocol::Gemini => {
+                        let outbound = GeminiApiDirectBuilder::with_model_map(ep.model_map.clone())
+                            .fill(draft, slot_ctx)
+                            .map_err(|e| {
+                                GatewayError::Proto(gateway_proto::ProtoError::InvalidRequest(
+                                    e.to_string(),
+                                ))
+                            })?;
+                        let body_bytes =
+                            Bytes::from(serde_json::to_vec(&outbound.payload).map_err(|e| {
+                                GatewayError::Upstream(format!("serialize outbound payload: {e}"))
+                            })?);
+                        let (parsed_ep, _, _) =
+                            parse_gemini_endpoint_path(outbound.endpoint_path.as_str());
+                        let upstream_model = parsed_ep
+                            .default_model
+                            .unwrap_or_else(|| draft.effective_model().to_owned());
+                        let reasoning_effort = resolve_gemini_logged_reasoning_effort(
+                            outbound.payload.generation_config.as_ref(),
+                            None,
+                            "",
+                            "",
+                            None,
+                        );
+                        let has_tools = !draft.tools().is_empty()
+                            || outbound
+                                .payload
+                                .tools
+                                .as_ref()
+                                .is_some_and(|t| !t.is_empty());
+                        let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                            body: serde_json::from_slice::<Value>(&body_bytes).ok(),
+                            body_source: Some("gateway"),
+                            headers: Some(flatten_headers_lowercase(&outbound.headers)),
+                            cli_final_headers: None,
+                        });
+                        let attempt_meta = DispatchedAttemptMeta {
+                            upstream_model: upstream_model.clone(),
+                            outbound_session_id: session_id_for_log(fallback_session_seed),
+                            actual_reasoning_effort: reasoning_effort,
+                            has_tools,
+                            outbound_capture,
+                            effective_cache_ttl: None,
+                            outbound_max_tokens: None,
+                            persona_hide: None,
+                            persona_mask: None,
+                        };
+                        let resp = self
+                            .dispatch_api_direct_http(
+                                ep,
+                                outbound.endpoint_path.as_str(),
+                                upstream_model.clone(),
+                                body_bytes,
+                                outbound.headers,
+                                fb_timeout,
+                                idle_timeout,
+                                selected_sub_key,
+                            )
+                            .await?;
+                        let dec = GeminiUpstreamEventDecoder::new(
+                            Some(slot_ctx.account_id.clone()),
+                            upstream_model,
+                        )
+                        .with_id_map(draft.id_map.clone());
+                        Ok((
+                            resp.status,
+                            resp.headers,
+                            UnifiedRawStream::ApiDirect(resp.body),
+                            AnyUpstreamDecoder::Gemini(Box::new(dec)),
+                            attempt_meta,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+}

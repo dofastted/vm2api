@@ -2905,6 +2905,319 @@ fn committed_sse_response<A: Send + 'static, B: Send + 'static>(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct AgentSessionExtraBilling {
+    cache_creation_5m_tokens: u64,
+    cache_creation_1h_tokens: u64,
+    cache_ttl: Option<gateway_proto::CacheTtl>,
+    speed: Option<String>,
+    service_tier: Option<String>,
+    upstream_service_tier: Option<String>,
+    web_search_requests: u32,
+}
+
+fn parse_agent_cache_ttl(raw: &str) -> Option<gateway_proto::CacheTtl> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1h" => Some(gateway_proto::CacheTtl::OneHour),
+        "5m" => Some(gateway_proto::CacheTtl::FiveMin),
+        _ => None,
+    }
+}
+
+fn json_u64_either(obj: &serde_json::Map<String, serde_json::Value>, k1: &str, k2: &str) -> u64 {
+    obj.get(k1)
+        .or_else(|| obj.get(k2))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0)
+}
+
+impl AgentSessionExtraBilling {
+    fn from_inbound_json(body: &serde_json::Value) -> Self {
+        let mut out = Self::default();
+        out.merge_from_inbound_json(body);
+        out
+    }
+
+    fn from_response_json(val: &serde_json::Value) -> Self {
+        let mut out = Self::default();
+        out.merge_from_response_json(val);
+        out
+    }
+
+    fn merge_from_inbound_json(&mut self, body: &serde_json::Value) {
+        if let Some(ttl) = body
+            .get("cache_ttl")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_agent_cache_ttl)
+        {
+            self.cache_ttl = Some(ttl);
+        }
+        if let Some(sp) = body
+            .get("speed")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.speed = Some(sp.to_owned());
+        }
+        if let Some(st) = body
+            .get("service_tier")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.service_tier = Some(st.to_owned());
+        }
+    }
+
+    fn merge_from_response_json(&mut self, val: &serde_json::Value) {
+        let Some(obj) = val.as_object() else {
+            return;
+        };
+        if let Some(st) = obj
+            .get("service_tier")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.service_tier = Some(st.to_owned());
+            self.upstream_service_tier = Some(st.to_owned());
+        }
+        if let Some(sp) = obj
+            .get("speed")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.speed = Some(sp.to_owned());
+        }
+        if let Some(ttl) = obj
+            .get("cache_ttl")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_agent_cache_ttl)
+        {
+            self.cache_ttl = Some(ttl);
+        }
+
+        let raw_usage = obj
+            .get("usage")
+            .or_else(|| obj.get("message").and_then(|m| m.get("usage")))
+            .and_then(serde_json::Value::as_object);
+        let mut saw_top_cache_split = false;
+        if let Some(u) = raw_usage {
+            if let Some(cc) = u
+                .get("cache_creation")
+                .or_else(|| u.get("cacheCreation"))
+                .and_then(serde_json::Value::as_object)
+            {
+                let c5 = json_u64_either(cc, "ephemeral_5m_input_tokens", "ephemeral5mInputTokens");
+                let c1 = json_u64_either(cc, "ephemeral_1h_input_tokens", "ephemeral1hInputTokens");
+                if c5 > 0 {
+                    self.cache_creation_5m_tokens = c5;
+                    saw_top_cache_split = true;
+                }
+                if c1 > 0 {
+                    self.cache_creation_1h_tokens = c1;
+                    saw_top_cache_split = true;
+                }
+            }
+            let direct_5m = json_u64_either(u, "cache_creation_5m_tokens", "cacheCreation5mTokens");
+            let direct_1h = json_u64_either(u, "cache_creation_1h_tokens", "cacheCreation1hTokens");
+            if direct_5m > 0 {
+                self.cache_creation_5m_tokens = direct_5m;
+                saw_top_cache_split = true;
+            }
+            if direct_1h > 0 {
+                self.cache_creation_1h_tokens = direct_1h;
+                saw_top_cache_split = true;
+            }
+            if let Some(ttl) = u
+                .get("cache_ttl")
+                .or_else(|| u.get("cacheTtl"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_agent_cache_ttl)
+            {
+                self.cache_ttl = Some(ttl);
+            }
+            if let Some(st) = u
+                .get("service_tier")
+                .or_else(|| u.get("serviceTier"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.service_tier = Some(st.to_owned());
+                self.upstream_service_tier = Some(st.to_owned());
+            }
+            if let Some(sp) = u
+                .get("speed")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                self.speed = Some(sp.to_owned());
+            }
+            let ws = u
+                .get("server_tool_use")
+                .or_else(|| u.get("serverToolUse"))
+                .and_then(serde_json::Value::as_object)
+                .map(|s| json_u64_either(s, "web_search_requests", "webSearchRequests"))
+                .unwrap_or(0)
+                .max(json_u64_either(
+                    u,
+                    "web_search_requests",
+                    "webSearchRequests",
+                ));
+            if ws > 0 {
+                self.web_search_requests =
+                    self.web_search_requests.max(ws.min(u32::MAX as u64) as u32);
+            }
+        }
+
+        if let Some(mu_map) = obj.get("modelUsage").and_then(serde_json::Value::as_object) {
+            let mut sum_5m = 0u64;
+            let mut sum_1h = 0u64;
+            let mut sum_ws = 0u64;
+            for row_val in mu_map.values() {
+                let Some(row) = row_val.as_object() else {
+                    continue;
+                };
+                if let Some(cc) = row
+                    .get("cache_creation")
+                    .or_else(|| row.get("cacheCreation"))
+                    .and_then(serde_json::Value::as_object)
+                {
+                    sum_5m = sum_5m.saturating_add(json_u64_either(
+                        cc,
+                        "ephemeral_5m_input_tokens",
+                        "ephemeral5mInputTokens",
+                    ));
+                    sum_1h = sum_1h.saturating_add(json_u64_either(
+                        cc,
+                        "ephemeral_1h_input_tokens",
+                        "ephemeral1hInputTokens",
+                    ));
+                }
+                sum_5m = sum_5m.saturating_add(json_u64_either(
+                    row,
+                    "cache_creation_5m_tokens",
+                    "cacheCreation5mTokens",
+                ));
+                sum_1h = sum_1h.saturating_add(json_u64_either(
+                    row,
+                    "cache_creation_1h_tokens",
+                    "cacheCreation1hTokens",
+                ));
+                let row_ws = row
+                    .get("server_tool_use")
+                    .or_else(|| row.get("serverToolUse"))
+                    .and_then(serde_json::Value::as_object)
+                    .map(|s| json_u64_either(s, "web_search_requests", "webSearchRequests"))
+                    .unwrap_or(0)
+                    .max(json_u64_either(
+                        row,
+                        "web_search_requests",
+                        "webSearchRequests",
+                    ));
+                sum_ws = sum_ws.saturating_add(row_ws);
+            }
+            if !saw_top_cache_split {
+                if sum_5m > 0 {
+                    self.cache_creation_5m_tokens = sum_5m;
+                }
+                if sum_1h > 0 {
+                    self.cache_creation_1h_tokens = sum_1h;
+                }
+            }
+            if sum_ws > 0 {
+                self.web_search_requests = self
+                    .web_search_requests
+                    .max(sum_ws.min(u32::MAX as u64) as u32);
+            }
+        }
+    }
+
+    fn merge_override(&mut self, other: &Self) {
+        if other.cache_creation_5m_tokens > 0 {
+            self.cache_creation_5m_tokens = other.cache_creation_5m_tokens;
+        }
+        if other.cache_creation_1h_tokens > 0 {
+            self.cache_creation_1h_tokens = other.cache_creation_1h_tokens;
+        }
+        if other.cache_ttl.is_some() {
+            self.cache_ttl = other.cache_ttl;
+        }
+        if other.speed.is_some() {
+            self.speed = other.speed.clone();
+        }
+        if other.service_tier.is_some() {
+            self.service_tier = other.service_tier.clone();
+        }
+        if other.upstream_service_tier.is_some() {
+            self.upstream_service_tier = other.upstream_service_tier.clone();
+        }
+        self.web_search_requests = self.web_search_requests.max(other.web_search_requests);
+    }
+}
+
+#[derive(Default)]
+struct AgentSessionExtraBillingObserver {
+    line_buf: Vec<u8>,
+    oversized: bool,
+    extra: AgentSessionExtraBilling,
+}
+
+impl AgentSessionExtraBillingObserver {
+    fn observe_bytes(&mut self, chunk: &[u8]) {
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            self.oversized |= self.line_buf.len() + part.len() > 64 * 1024;
+            if !self.oversized {
+                self.line_buf.extend_from_slice(part);
+            }
+            if part.ends_with(b"\n") {
+                self.flush_line();
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        if !self.line_buf.is_empty() {
+            self.flush_line();
+        }
+    }
+
+    fn flush_line(&mut self) {
+        if !self.oversized {
+            if let Ok(line) = std::str::from_utf8(&self.line_buf) {
+                let trimmed = line.trim();
+                let payload = trimmed
+                    .strip_prefix("data:")
+                    .map(str::trim)
+                    .unwrap_or(trimmed);
+                if payload.starts_with('{')
+                    && (payload.contains("\"usage\"")
+                        || payload.contains("\"modelUsage\"")
+                        || payload.contains("cache_creation")
+                        || payload.contains("cacheCreation")
+                        || payload.contains("web_search_requests")
+                        || payload.contains("webSearchRequests")
+                        || payload.contains("service_tier")
+                        || payload.contains("serviceTier")
+                        || payload.contains("\"speed\"")
+                        || payload.contains("cache_ttl")
+                        || payload.contains("cacheTtl"))
+                {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(payload) {
+                        self.extra.merge_from_response_json(&val);
+                    }
+                }
+            }
+        }
+        self.line_buf.clear();
+        self.oversized = false;
+    }
+}
+
 struct AgentSessionBillingCtx {
     dp: GatewayDataPlane,
     request_id: CompactString,
@@ -2929,6 +3242,7 @@ impl AgentSessionBillingCtx {
         &self,
         status: u16,
         usage: Option<&AgentSessionTerminalUsage>,
+        extra: Option<&AgentSessionExtraBilling>,
         error_code: Option<&str>,
         error_message: Option<&str>,
         response_capture: Option<DebugResponseCapture>,
@@ -2965,11 +3279,32 @@ impl AgentSessionBillingCtx {
             ),
         };
 
+        let mut eff_extra = AgentSessionExtraBilling::from_inbound_json(&self.inbound_body);
+        if let Some(ex) = extra {
+            eff_extra.merge_override(ex);
+        }
+        let eff_speed = eff_extra.speed.clone().or_else(|| {
+            eff_extra
+                .service_tier
+                .as_deref()
+                .is_some_and(|st| {
+                    let lower = st.trim().to_ascii_lowercase();
+                    lower == "priority" || lower == "fast"
+                })
+                .then(|| "fast".to_owned())
+        });
+
         let pricing_in = UnifiedPricingInput {
             input_tokens: in_tok,
             output_tokens: out_tok,
             cache_read_tokens: cr_tok,
             cache_creation_tokens: cc_tok,
+            cache_creation_5m_tokens: eff_extra.cache_creation_5m_tokens,
+            cache_creation_1h_tokens: eff_extra.cache_creation_1h_tokens,
+            cache_ttl: eff_extra.cache_ttl,
+            web_search_requests: eff_extra.web_search_requests,
+            speed: eff_speed,
+            service_tier: eff_extra.service_tier.clone(),
             channel: PricingChannelContext {
                 via: Some("crag-agent-sessions".to_owned()),
                 auth_method: None,
@@ -2982,6 +3317,19 @@ impl AgentSessionBillingCtx {
             self.api_key.rate_multiplier,
             now_ms as i64,
         );
+        if !cost.known && !self.requested_model.is_empty() && self.requested_model != resolved_model
+        {
+            let fallback_cost = self.dp.price_catalog.calculate_cost(
+                self.requested_model.as_str(),
+                &pricing_in,
+                self.api_key.rate_multiplier,
+                now_ms as i64,
+            );
+            if fallback_cost.known {
+                cost = fallback_cost;
+            }
+        }
+        let has_official_cost = official_cost.is_some_and(|c| c.is_finite() && c > 0.0);
         if let Some(off) = official_cost.filter(|c| c.is_finite() && *c > 0.0) {
             let mult = if self.api_key.rate_multiplier.is_finite()
                 && self.api_key.rate_multiplier >= 0.0
@@ -2994,8 +3342,12 @@ impl AgentSessionBillingCtx {
             cost.actual_cost = (off * mult * 1_000_000.0).round() / 1_000_000.0;
         }
 
-        let has_billable =
-            in_tok > 0 || out_tok > 0 || cr_tok > 0 || cc_tok > 0 || cost.actual_cost > 0.0;
+        let has_billable = in_tok > 0
+            || out_tok > 0
+            || cr_tok > 0
+            || cc_tok > 0
+            || eff_extra.web_search_requests > 0
+            || cost.actual_cost > 0.0;
         if has_billable {
             let force_sync_flush = should_force_sync_flush(&self.api_key, cost.actual_cost, now_ms);
             let _ = self
@@ -3056,6 +3408,8 @@ impl AgentSessionBillingCtx {
             via: Some("crag-agent-sessions".to_owned()),
             cache_read_tokens: cr_tok as i64,
             cache_creation_tokens: Some(cc_tok as i64),
+            cache_creation_5m_tokens: cost.cache_creation_5m_tokens as i64,
+            cache_creation_1h_tokens: cost.cache_creation_1h_tokens as i64,
             requested_model: (!self.requested_model.is_empty())
                 .then(|| self.requested_model.clone()),
             upstream_model: Some(resolved_model.to_owned()),
@@ -3067,22 +3421,26 @@ impl AgentSessionBillingCtx {
             final_state: Some(final_state.to_owned()),
             final_account_id: self.account_id.clone(),
             usage_account_id: self.account_id.clone(),
-            input_cost: Some(cost.input_cost),
-            output_cost: Some(cost.output_cost),
-            cache_read_cost: Some(cost.cache_read_cost),
-            cache_creation_cost: Some(cost.cache_creation_cost),
+            input_cost: cost.known.then_some(cost.input_cost),
+            output_cost: cost.known.then_some(cost.output_cost),
+            cache_read_cost: cost.known.then_some(cost.cache_read_cost),
+            cache_creation_cost: cost.known.then_some(cost.cache_creation_cost),
             web_search_requests: cost.web_search_requests as i32,
-            web_search_cost: Some(cost.web_search_cost),
-            total_cost: Some(cost.total_cost),
+            web_search_cost: cost.known.then_some(cost.web_search_cost),
+            total_cost: (cost.known || has_official_cost).then_some(cost.total_cost),
             pricing_model: {
                 let pm = cost.db_pricing_model();
                 (!pm.is_empty()).then(|| pm.to_owned())
             },
-            price_source: cost.price_source.clone(),
-            price_version: cost.price_version.clone(),
+            price_source: cost.known.then_some(cost.price_source).flatten(),
+            price_version: cost.known.then_some(cost.price_version).flatten(),
             user_id: self.api_key.owner_id.as_ref().map(|s| s.to_string()),
-            actual_cost: Some(cost.actual_cost),
-            rate_multiplier: Some(self.api_key.rate_multiplier),
+            actual_cost: (cost.known || has_official_cost).then_some(cost.actual_cost),
+            rate_multiplier: Some(cost.effective_rate_multiplier),
+            service_tier: cost.service_tier.clone(),
+            upstream_service_tier: eff_extra.upstream_service_tier.clone(),
+            speed: Some(cost.speed.clone()),
+            long_context: Some(i32::from(cost.long_context)),
             session_id: Some(self.public_session_id.clone()),
             outbound_session_id: Some(self.kernel_session_id.clone()),
             scheduler_session_id: Some(self.kernel_session_id.clone()),
@@ -3129,6 +3487,7 @@ trait AgentSessionOutcomeRecorder: Send {
         &self,
         status: u16,
         usage: Option<&AgentSessionTerminalUsage>,
+        extra: Option<&AgentSessionExtraBilling>,
         error_code: Option<&str>,
         error_message: Option<&str>,
         response_capture: Option<DebugResponseCapture>,
@@ -3141,6 +3500,7 @@ impl AgentSessionOutcomeRecorder for AgentSessionBillingCtx {
         &self,
         status: u16,
         usage: Option<&AgentSessionTerminalUsage>,
+        extra: Option<&AgentSessionExtraBilling>,
         error_code: Option<&str>,
         error_message: Option<&str>,
         response_capture: Option<DebugResponseCapture>,
@@ -3149,6 +3509,7 @@ impl AgentSessionOutcomeRecorder for AgentSessionBillingCtx {
             self,
             status,
             usage,
+            extra,
             error_code,
             error_message,
             response_capture,
@@ -3168,6 +3529,7 @@ struct AgentStreamState<B: AgentSessionOutcomeRecorder> {
     billing: B,
     started_at: Instant,
     debug_resp_tap: Option<DebugResponseCapture>,
+    extra_observer: AgentSessionExtraBillingObserver,
     status: u16,
     billed: bool,
     finished: bool,
@@ -3207,6 +3569,7 @@ fn build_agent_session_body_stream<B: AgentSessionOutcomeRecorder + 'static>(
         billing,
         started_at,
         debug_resp_tap,
+        extra_observer: AgentSessionExtraBillingObserver::default(),
         status,
         billed: false,
         finished: false,
@@ -3227,6 +3590,7 @@ fn build_agent_session_body_stream<B: AgentSessionOutcomeRecorder + 'static>(
                     if st.first_chunk_ms.is_none() {
                         st.first_chunk_ms = Some(st.started_at.elapsed().as_millis() as u64);
                     }
+                    st.extra_observer.observe_bytes(&bytes);
                     if let Some(tap) = st.debug_resp_tap.as_mut() {
                         tap.push_bytes(&bytes);
                     }
@@ -3263,10 +3627,12 @@ fn build_agent_session_body_stream<B: AgentSessionOutcomeRecorder + 'static>(
                                 let _ = g.release_ok(ttft_ms, Some(total_tok), None);
                             }
                         }
+                        st.extra_observer.finish();
                         st.billing
                             .record_outcome(
                                 st.status,
                                 Some(&usage),
+                                Some(&st.extra_observer.extra),
                                 usage.is_error.then_some("agent_session_error"),
                                 None,
                                 st.debug_resp_tap.take(),
@@ -3314,6 +3680,7 @@ fn build_agent_session_body_stream<B: AgentSessionOutcomeRecorder + 'static>(
                             .record_outcome(
                                 err_status,
                                 None,
+                                None,
                                 Some(code.as_str()),
                                 Some(message.as_str()),
                                 st.debug_resp_tap.take(),
@@ -3334,7 +3701,14 @@ fn build_agent_session_body_stream<B: AgentSessionOutcomeRecorder + 'static>(
                     if !st.billed {
                         st.billed = true;
                         st.billing
-                            .record_outcome(st.status, None, None, None, st.debug_resp_tap.take())
+                            .record_outcome(
+                                st.status,
+                                None,
+                                None,
+                                None,
+                                None,
+                                st.debug_resp_tap.take(),
+                            )
                             .await;
                     }
                     return None;
@@ -4127,6 +4501,7 @@ async fn handle_agent_sessions_http_inner(
                             .record_outcome(
                                 503,
                                 non_stream.terminal_usage.as_ref(),
+                                None,
                                 Some("pool_capacity_exhausted"),
                                 Some("All candidate upstream capacity is currently saturated; please retry shortly."),
                                 None,
@@ -4153,10 +4528,12 @@ async fn handle_agent_sessions_http_inner(
                         billing_ctx.log_cfg.max_debug_body_chars,
                     )
                 });
+                let extra_billing = AgentSessionExtraBilling::from_response_json(&non_stream.body);
                 billing_ctx
                     .record_outcome(
                         non_stream.status,
                         non_stream.terminal_usage.as_ref(),
+                        Some(&extra_billing),
                         is_err.then_some("agent_session_error"),
                         None,
                         resp_cap,
@@ -4251,6 +4628,7 @@ async fn handle_agent_sessions_http_inner(
                             .record_outcome(
                                 503,
                                 None,
+                                None,
                                 Some("pool_capacity_exhausted"),
                                 Some(message.as_str()),
                                 None,
@@ -4277,6 +4655,7 @@ async fn handle_agent_sessions_http_inner(
                     billing_ctx
                         .record_outcome(
                             *err_status,
+                            None,
                             None,
                             Some(code.as_str()),
                             Some(message.as_str()),
@@ -4312,6 +4691,7 @@ async fn handle_agent_sessions_http_inner(
                     billing_ctx
                         .record_outcome(
                             503,
+                            None,
                             None,
                             Some("pool_capacity_exhausted"),
                             Some("All candidate upstream capacity is currently saturated; please retry shortly."),
@@ -4461,6 +4841,7 @@ async fn handle_agent_sessions_http_inner(
                             .record_outcome(
                                 http_status,
                                 None,
+                                None,
                                 Some(code.as_str()),
                                 Some(message.as_str()),
                                 resp_cap,
@@ -4508,6 +4889,7 @@ async fn handle_agent_sessions_http_inner(
                         billing_ctx
                             .record_outcome(
                                 502,
+                                None,
                                 None,
                                 Some("upstream_error"),
                                 Some(msg.as_str()),
@@ -5178,6 +5560,21 @@ impl WsConnectionReplay {
         if !explicit_prev_key && !is_warmup {
             if let Some(last_snap) = self.latest() {
                 let incoming_input = normalize_ws_responses_input(body.get("input"));
+                // Codex resends a replacement history after remote compaction. Prepending
+                // the prior snapshot would replay compaction_trigger and duplicate the summary.
+                if last_snap.output.iter().any(|item| {
+                    matches!(
+                        item.get("type").and_then(serde_json::Value::as_str),
+                        Some("compaction" | "compaction_summary")
+                    )
+                }) && incoming_input.iter().any(|item| {
+                    matches!(
+                        item.get("type").and_then(serde_json::Value::as_str),
+                        Some("compaction" | "compaction_summary")
+                    )
+                }) {
+                    return Ok(last_snap.ws_chain_session_id.clone());
+                }
                 let prev_input = normalize_ws_responses_input(Some(&last_snap.input));
                 let already_full = !prev_input.is_empty()
                     && incoming_input.len()
@@ -5295,6 +5692,29 @@ impl WsTurnObserver {
             }
         }
         Vec::new()
+    }
+
+    fn interrupt(&mut self) -> Option<String> {
+        if self.terminal.is_some() {
+            return None;
+        }
+        let id = self
+            .response_id
+            .get_or_insert_with(|| format!("resp_{}", uuid::Uuid::new_v4().simple()))
+            .clone();
+        self.terminal = Some("incomplete");
+        self.incomplete_reason = Some("interrupted".to_owned());
+        Some(
+            json!({
+                "type": "response.incomplete",
+                "response": {
+                    "object": "response", "id": id, "status": "incomplete",
+                    "incomplete_details": {"reason":"interrupted"},
+                    "output": self.resolved_output()
+                }
+            })
+            .to_string(),
+        )
     }
 
     fn should_remember(&self) -> bool {
@@ -5990,6 +6410,11 @@ async fn run_responses_ws_session(
         }
         if turn_cancelled {
             drop(conc_permit);
+            if let Some(end) = WsTurnObserver::default().interrupt() {
+                if socket.send(WsMessage::Text(end.into())).await.is_err() {
+                    break;
+                }
+            }
             continue;
         }
         let Some(exec_res) = exec_outcome else {
@@ -6016,7 +6441,7 @@ async fn run_responses_ws_session(
                                 &mut pending_queue,
                                 &mut queued_bytes,
                                 max_body_bytes,
-                                observer.terminal != Some("completed"),
+                                observer.terminal.is_none(),
                                 active_id.as_deref(),
                             ).await {
                                 WsIngressAction::Continue => {}
@@ -6077,7 +6502,14 @@ async fn run_responses_ws_session(
                 if stream_closed {
                     break;
                 }
-                if !stream_cancelled && observer.should_remember() {
+                if stream_cancelled {
+                    if let Some(end) = observer.interrupt() {
+                        if socket.send(WsMessage::Text(end.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+                if observer.should_remember() {
                     if let Some(resp_id) = observer.response_id.clone() {
                         replay.remember(
                             resp_id,
@@ -6516,6 +6948,7 @@ mod tests {
             &self,
             _status: u16,
             _usage: Option<&AgentSessionTerminalUsage>,
+            _extra: Option<&AgentSessionExtraBilling>,
             _error_code: Option<&str>,
             _error_message: Option<&str>,
             _response_capture: Option<DebugResponseCapture>,
@@ -7025,6 +7458,29 @@ mod tests {
     }
 
     #[test]
+    fn interrupt_finishes_once_and_preserves_only_done_items() {
+        let mut observer = WsTurnObserver::default();
+        observer.observe_frame_str(r#"{"type":"response.created","response":{"id":"resp_1"}}"#);
+        observer.observe_frame_str(r#"{"type":"response.output_item.done","item":{"id":"done"}}"#);
+        observer
+            .observe_frame_str(r#"{"type":"response.output_item.added","item":{"id":"partial"}}"#);
+        let frame: serde_json::Value =
+            serde_json::from_str(&observer.interrupt().unwrap()).unwrap();
+        assert_eq!(frame["type"], "response.incomplete");
+        assert_eq!(frame["response"]["id"], "resp_1");
+        assert_eq!(
+            frame["response"]["incomplete_details"]["reason"],
+            "interrupted"
+        );
+        assert_eq!(frame["response"]["output"], json!([{"id":"done"}]));
+        assert!(observer.should_remember());
+        assert!(observer.interrupt().is_none());
+        let mut finished = WsTurnObserver::default();
+        finished.observe_frame_str(r#"{"type":"response.completed"}"#);
+        assert!(finished.interrupt().is_none());
+    }
+
+    #[test]
     fn ws_control_frame_peek_also_detects_response_interrupt() {
         assert_eq!(
             peek_ws_control_frame_kind(
@@ -7129,6 +7585,30 @@ mod tests {
         )
         .unwrap();
         assert!(!is_ws_protocol_warmup(&normal));
+    }
+
+    #[test]
+    fn ws_compacted_history_replaces_previous_snapshot() {
+        let mut replay = WsConnectionReplay::new(4, 65536);
+        for kind in ["compaction", "compaction_summary"] {
+            let summary = json!({"type":kind,"encrypted_content":"opaque-test"});
+            replay.remember(
+                "resp_c",
+                json!([{"type":"message"},{"type":"compaction_trigger"}]),
+                vec![summary.clone()],
+                None,
+                None,
+                Some("chain".to_string()),
+                false,
+            );
+            let mut body = json!({"input":[{"type":"additional_tools"},summary,{"type":"message","role":"user"}]});
+            let expected = body.clone();
+            let chain = replay
+                .apply_to_turn(body.as_object_mut().unwrap(), false)
+                .unwrap();
+            assert_eq!(chain.as_deref(), Some("chain"));
+            assert_eq!(body, expected);
+        }
     }
 
     #[test]
@@ -7264,5 +7744,271 @@ mod tests {
         assert_eq!(fallback["type"], "error");
         assert_eq!(fallback["status"], 502);
         assert_eq!(fallback["error"]["code"], "upstream_error");
+    }
+
+    #[test]
+    fn agent_session_extra_billing_extracts_cache_ttl_speed_tier_and_web_search() {
+        let inbound = json!({
+            "model": "claude-sonnet-4-6",
+            "cache_ttl": "1h",
+            "speed": "fast",
+            "service_tier": "priority"
+        });
+        let from_in = AgentSessionExtraBilling::from_inbound_json(&inbound);
+        assert_eq!(from_in.cache_ttl, Some(gateway_proto::CacheTtl::OneHour));
+        assert_eq!(from_in.speed.as_deref(), Some("fast"));
+        assert_eq!(from_in.service_tier.as_deref(), Some("priority"));
+        assert_eq!(from_in.upstream_service_tier, None);
+
+        let mut observer = AgentSessionExtraBillingObserver::default();
+        let ndjson = concat!(
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"cache_creation\":{\"ephemeral_5m_input_tokens\":200,\"ephemeral_1h_input_tokens\":800},\"service_tier\":\"standard\"}}}\n",
+            "{\"type\":\"result\",\"subtype\":\"success\",\"usage\":{\"cache_ttl\":\"1h\",\"server_tool_use\":{\"web_search_requests\":3}}}\n"
+        );
+        for chunk in ndjson.as_bytes().chunks(29) {
+            observer.observe_bytes(chunk);
+        }
+        observer.finish();
+        assert_eq!(observer.extra.cache_creation_5m_tokens, 200);
+        assert_eq!(observer.extra.cache_creation_1h_tokens, 800);
+        assert_eq!(
+            observer.extra.cache_ttl,
+            Some(gateway_proto::CacheTtl::OneHour)
+        );
+        assert_eq!(observer.extra.web_search_requests, 3);
+        assert_eq!(
+            observer.extra.upstream_service_tier.as_deref(),
+            Some("standard")
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_session_billing_ctx_passes_extra_fields_and_writes_none_when_unpriced() {
+        use gateway_risk::{CragLicenseVerdict, CragLicenseVerifier, NoopPreDispatchGate};
+        use gateway_store::{
+            ApiEndpointRecord, ConcurrencyPermit, DrainStats, FleetSnapshotStore, InflightMeta,
+            RequestAttemptRow, RequestDebugRow, RoutingSnapshot, StoreError, VmRuntimeRecord,
+        };
+        use gateway_upstream::{ApiDirectClient, CragUdsClient, FailoverRunner};
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        struct StubFleet;
+        impl FleetSnapshotStore for StubFleet {
+            fn routing(&self) -> Arc<RoutingSnapshot> {
+                Arc::new(RoutingSnapshot::default())
+            }
+            fn get_vm(&self, _: &str) -> Option<Arc<VmRuntimeRecord>> {
+                None
+            }
+            fn list_vms(&self) -> Vec<Arc<VmRuntimeRecord>> {
+                vec![]
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn list_api_endpoints(&self) -> Vec<Arc<ApiEndpointRecord>> {
+                vec![]
+            }
+            fn read_token_cached(&self, _: &Path) -> Result<Arc<str>, StoreError> {
+                Err(StoreError::NotFound("none".into()))
+            }
+        }
+
+        struct AllowLicense;
+        impl CragLicenseVerifier for AllowLicense {
+            fn check_slot(&self, _: &Path, _: &VmRuntimeRecord, _: i64) -> CragLicenseVerdict {
+                CragLicenseVerdict::Allowed
+            }
+        }
+
+        #[derive(Default)]
+        struct TestAuth {
+            deltas: Mutex<Vec<BillingDelta>>,
+        }
+        #[async_trait::async_trait]
+        impl AuthStore for TestAuth {
+            async fn authenticate_api_key(
+                &self,
+                _: &str,
+            ) -> Result<Option<ApiKeyAuthRecord>, StoreError> {
+                Ok(None)
+            }
+            async fn acquire_concurrency(
+                &self,
+                key_id: &str,
+                _: u32,
+            ) -> Result<ConcurrencyPermit, StoreError> {
+                Ok(ConcurrencyPermit::new(key_id, "slot", None))
+            }
+            async fn record_billing_delta(&self, delta: BillingDelta) -> Result<(), StoreError> {
+                self.deltas.lock().unwrap().push(delta);
+                Ok(())
+            }
+        }
+
+        #[derive(Default)]
+        struct TestSink {
+            rows: Mutex<Vec<UsageLogRow>>,
+        }
+        #[async_trait::async_trait]
+        impl LogSink for TestSink {
+            fn enqueue_usage(&self, row: UsageLogRow) {
+                self.rows.lock().unwrap().push(row);
+            }
+            fn enqueue_attempt(&self, _: RequestAttemptRow) {}
+            fn enqueue_debug(&self, _: RequestDebugRow) {}
+            fn mark_inflight(&self, _: &str, _: &InflightMeta) {}
+            fn clear_inflight(&self, _: &str) {}
+            async fn drain(&self, _: std::time::Duration) -> Result<DrainStats, StoreError> {
+                Ok(DrainStats::default())
+            }
+        }
+
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        let auth = Arc::new(TestAuth::default());
+        let auth_dyn: Arc<dyn AuthStore> = auth.clone();
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(StubFleet);
+        let sink = Arc::new(TestSink::default());
+        let sink_dyn: Arc<dyn LogSink> = sink.clone();
+        let crag = Arc::new(CragUdsClient::new(
+            std::env::temp_dir(),
+            fleet.clone(),
+            Arc::new(AllowLicense),
+        ));
+        let failover = Arc::new(FailoverRunner::new(
+            engine.clone(),
+            auth_dyn.clone(),
+            fleet.clone(),
+            sink_dyn.clone(),
+            Arc::new(NoopPreDispatchGate),
+            crag.clone(),
+            Arc::new(ApiDirectClient::default()),
+        ));
+        let dp = GatewayDataPlane {
+            engine,
+            auth_store: auth_dyn,
+            fleet_store: fleet,
+            pre_dispatch: Arc::new(NoopPreDispatchGate),
+            failover,
+            log_sink: sink_dyn,
+            agent_sessions: Arc::new(AgentSessionClient::new(crag)),
+            price_catalog: Arc::new(PriceCatalog::new()),
+            direct_dialer: Arc::new(ClusterDirectDialer::default()),
+            observability: None,
+        };
+
+        // 1. Known model with 1h cache creation + web_search_requests + upstream service_tier.
+        let ctx_priced = AgentSessionBillingCtx {
+            dp: dp.clone(),
+            request_id: CompactString::const_new("req-agent-priced"),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("key-agent-1"),
+                rate_multiplier: 1.0,
+                ..Default::default()
+            },
+            requested_model: "claude-sonnet-4-6".to_owned(),
+            public_session_id: "pub-1".to_owned(),
+            kernel_session_id: "kern-1".to_owned(),
+            vm_id: "vm-agent-1".to_owned(),
+            account_id: Some("acct-1".to_owned()),
+            stream: true,
+            client_ip: None,
+            user_agent: None,
+            inbound_body: json!({ "model": "claude-sonnet-4-6", "cache_ttl": "1h" }),
+            inbound_headers: http::HeaderMap::new(),
+            outbound_body: None,
+            log_cfg: ResolvedRequestLog::default(),
+            started_at: Instant::now(),
+        };
+        let usage_priced = AgentSessionTerminalUsage {
+            input_tokens: 1_000,
+            output_tokens: 500,
+            cache_read_tokens: 2_000,
+            cache_creation_tokens: 1_000_000,
+            model: Some("claude-sonnet-4-6".to_owned()),
+            official_cost_usd: None,
+            is_error: false,
+            session_id: None,
+            subtype: Some("success".to_owned()),
+        };
+        let extra_priced = AgentSessionExtraBilling {
+            cache_creation_5m_tokens: 0,
+            cache_creation_1h_tokens: 1_000_000,
+            cache_ttl: Some(gateway_proto::CacheTtl::OneHour),
+            speed: None,
+            service_tier: Some("standard".to_owned()),
+            upstream_service_tier: Some("standard".to_owned()),
+            web_search_requests: 2,
+        };
+        ctx_priced
+            .record_outcome(
+                200,
+                Some(&usage_priced),
+                Some(&extra_priced),
+                None,
+                None,
+                None,
+            )
+            .await;
+
+        // 2. Unknown/unpriced model without official_cost_usd -> cost columns must be None, NOT Some(0.0).
+        let ctx_unpriced = AgentSessionBillingCtx {
+            dp,
+            request_id: CompactString::const_new("req-agent-unpriced"),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("key-agent-1"),
+                rate_multiplier: 1.0,
+                ..Default::default()
+            },
+            requested_model: "unknown-agent-model-999".to_owned(),
+            public_session_id: "pub-2".to_owned(),
+            kernel_session_id: "kern-2".to_owned(),
+            vm_id: "vm-agent-1".to_owned(),
+            account_id: Some("acct-1".to_owned()),
+            stream: false,
+            client_ip: None,
+            user_agent: None,
+            inbound_body: json!({ "model": "unknown-agent-model-999" }),
+            inbound_headers: http::HeaderMap::new(),
+            outbound_body: None,
+            log_cfg: ResolvedRequestLog::default(),
+            started_at: Instant::now(),
+        };
+        let usage_unpriced = AgentSessionTerminalUsage {
+            input_tokens: 500,
+            output_tokens: 100,
+            model: Some("unknown-agent-model-999".to_owned()),
+            ..Default::default()
+        };
+        ctx_unpriced
+            .record_outcome(200, Some(&usage_unpriced), None, None, None, None)
+            .await;
+
+        let rows = sink.rows.lock().unwrap();
+        assert_eq!(rows.len(), 2);
+
+        let r0 = &rows[0];
+        assert_eq!(r0.cache_creation_1h_tokens, 1_000_000);
+        assert_eq!(r0.cache_creation_5m_tokens, 0);
+        assert_eq!(r0.web_search_requests, 2);
+        assert!(r0.web_search_cost.unwrap_or(0.0) > 0.0);
+        // 1M tokens of 1h cache creation on claude-sonnet-4-6 ($3 base * 2.0 = $6.0, vs 5m $3.75).
+        assert!(r0.cache_creation_cost.unwrap_or(0.0) > 5.5);
+        assert!(r0.total_cost.is_some());
+        assert!(r0.actual_cost.is_some());
+        assert_eq!(r0.upstream_service_tier.as_deref(), Some("standard"));
+
+        let r1 = &rows[1];
+        assert_eq!(r1.input_cost, None);
+        assert_eq!(r1.output_cost, None);
+        assert_eq!(r1.cache_read_cost, None);
+        assert_eq!(r1.cache_creation_cost, None);
+        assert_eq!(r1.web_search_cost, None);
+        assert_eq!(r1.total_cost, None);
+        assert_eq!(r1.actual_cost, None);
+        assert_eq!(r1.pricing_model.as_deref(), Some("unpriced"));
     }
 }

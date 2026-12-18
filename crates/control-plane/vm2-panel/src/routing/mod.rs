@@ -1290,6 +1290,49 @@ mod tests {
         std::fs::remove_file(path).unwrap();
     }
 
+    #[tokio::test]
+    async fn vm_default_computer_os_round_trips_and_rejects_unknown_systems() {
+        let path =
+            std::env::temp_dir().join(format!("vm2-vm-computer-os-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let rt = RoutingRuntime::new(path.clone(), json!({}), Arc::new(NoRoutingHooks));
+        assert_eq!(
+            rt.view().await["data"]["vm"]["default_computer_os"],
+            "macos"
+        );
+        for (sent, stored) in [
+            ("linux", "linux"),
+            ("win32", "windows"),
+            ("auto", "auto"),
+            ("darwin", "macos"),
+        ] {
+            rt.put(json!({"vm":{"default_computer_os":sent}}))
+                .await
+                .unwrap();
+            let reloaded = RoutingRuntime::load(path.clone(), Arc::new(NoRoutingHooks)).unwrap();
+            assert_eq!(
+                reloaded.view().await["data"]["vm"]["default_computer_os"],
+                stored
+            );
+        }
+        let before = std::fs::read(&path).unwrap();
+        for bad in [json!("freebsd"), json!(""), json!(1)] {
+            let err = rt
+                .put(json!({"vm":{"default_computer_os":bad}}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.status, 400);
+            assert_eq!(err.body["error"]["code"], "invalid_vm_config");
+            assert!(
+                err.body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("必须是 macos、linux、windows 或 auto"))
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
     struct RecordingHooks {
         broadcasts: StdMutex<Vec<(String, Value)>>,
     }

@@ -114,8 +114,33 @@ function normalizeAdvisoryPoolRef(rec) {
 }
 
 const UPDATE_COLUMNS = COLUMNS.filter((c) => c !== 'id')
+// Billing accumulator columns are mutated exclusively by atomic usage increments
+// (`recordUsage` / batch flush) or explicit `reset_quota` — never overwritten by
+// metadata PATCH, status toggle, or key rotation.
+const USAGE_COLUMNS = new Set([
+  'quota_requests_used',
+  'last_used_at',
+  'requests',
+  'tokens_in',
+  'tokens_out',
+  'cache_read_tokens',
+  'cache_creation_tokens',
+  'quota_used',
+  'usage_5h',
+  'usage_1d',
+  'usage_7d',
+  'window_5h_start',
+  'window_1d_start',
+  'window_7d_start',
+])
+const METADATA_UPDATE_COLUMNS = UPDATE_COLUMNS.filter((c) => !USAGE_COLUMNS.has(c))
+const RESET_QUOTA_UPDATE_COLUMNS = [...METADATA_UPDATE_COLUMNS, 'quota_requests_used', 'quota_used']
+const KEY_MATERIAL_COLUMNS = ['key', 'key_hash', 'key_prefix', 'key_suffix', 'key_secret', 'updated_at']
 const PG_INSERT_SQL = `INSERT INTO api_keys (${COLUMNS.join(', ')}) VALUES (${COLUMNS.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING *`
 const PG_UPDATE_SQL = `UPDATE api_keys SET ${UPDATE_COLUMNS.map((c, i) => `${c} = $${i + 1}`).join(', ')} WHERE id = $${UPDATE_COLUMNS.length + 1} RETURNING *`
+const PG_UPDATE_METADATA_SQL = `UPDATE api_keys SET ${METADATA_UPDATE_COLUMNS.map((c, i) => `${c} = $${i + 1}`).join(', ')} WHERE id = $${METADATA_UPDATE_COLUMNS.length + 1} RETURNING *`
+const PG_UPDATE_METADATA_RESET_QUOTA_SQL = `UPDATE api_keys SET ${RESET_QUOTA_UPDATE_COLUMNS.map((c, i) => `${c} = $${i + 1}`).join(', ')} WHERE id = $${RESET_QUOTA_UPDATE_COLUMNS.length + 1} RETURNING *`
+const PG_UPDATE_KEY_MATERIAL_SQL = `UPDATE api_keys SET ${KEY_MATERIAL_COLUMNS.map((c, i) => `${c} = $${i + 1}`).join(', ')} WHERE id = $${KEY_MATERIAL_COLUMNS.length + 1} AND deleted_at IS NULL RETURNING *`
 const PG_RECORD_USAGE_SQL = `
   UPDATE api_keys SET
     requests = COALESCE(requests, 0) + $1,
@@ -348,10 +373,13 @@ export class ApiKeysRepo {
     return this.getById(rec.id)
   }
 
-  async updateAsync(rec) {
+  async _updateColumnsAsync(rec, cols, pgSql, { resetQuota = false } = {}) {
     const pgPool = this._resolvePgPool()
-    if (!pgPool) return this.update(rec)
-    const params = [...UPDATE_COLUMNS.map((c) => toValue(rec, c)), rec.id]
+    if (!pgPool) return this._updateColumnsSync(rec, cols, { resetQuota })
+    const params = [
+      ...cols.map((c) => (resetQuota && (c === 'quota_used' || c === 'quota_requests_used') ? 0 : toValue(rec, c))),
+      rec.id,
+    ]
     const poolRef = normalizeAdvisoryPoolRef(rec)
     const res = poolRef
       ? await withPgTransaction(pgPool, async (client) => {
@@ -367,9 +395,55 @@ export class ApiKeysRepo {
           if (!existsRes?.rows?.[0]?.ok) {
             throw Object.assign(new Error('账号池不存在'), { code: 'vm_pool_unknown' })
           }
-          return client.query(PG_UPDATE_SQL, params)
+          return client.query(pgSql, params)
         })
-      : await pgPool.query(PG_UPDATE_SQL, params)
+      : await pgPool.query(pgSql, params)
+    notifyPrimaryTablesMutated(this.db, ['api_keys'])
+    return rowToRec(res?.rows?.[0] || null)
+  }
+
+  _updateColumnsSync(rec, cols, { resetQuota = false } = {}) {
+    const sql = `UPDATE api_keys SET ${cols.map((c) => `${c} = ?`).join(', ')} WHERE id = ?`
+    this.db
+      .prepare(sql)
+      .run(
+        ...cols.map((c) => (resetQuota && (c === 'quota_used' || c === 'quota_requests_used') ? 0 : toValue(rec, c))),
+        rec.id,
+      )
+    return this.getById(rec.id)
+  }
+
+  async updateAsync(rec) {
+    return this._updateColumnsAsync(rec, UPDATE_COLUMNS, PG_UPDATE_SQL)
+  }
+
+  /**
+   * Update non-usage metadata/config columns without clobbering concurrent billing increments.
+   * Only zeroes `quota_used` and `quota_requests_used` when `resetQuota === true`.
+   */
+  updateMetadata(rec, { resetQuota = false } = {}) {
+    const cols = resetQuota ? RESET_QUOTA_UPDATE_COLUMNS : METADATA_UPDATE_COLUMNS
+    return this._updateColumnsSync(rec, cols, { resetQuota })
+  }
+
+  async updateMetadataAsync(rec, { resetQuota = false } = {}) {
+    const cols = resetQuota ? RESET_QUOTA_UPDATE_COLUMNS : METADATA_UPDATE_COLUMNS
+    const sql = resetQuota ? PG_UPDATE_METADATA_RESET_QUOTA_SQL : PG_UPDATE_METADATA_SQL
+    return this._updateColumnsAsync(rec, cols, sql, { resetQuota })
+  }
+
+  /** Update only key secret/hash material (rotate or legacy plaintext migration). */
+  updateKeyMaterial(rec) {
+    const sql = `UPDATE api_keys SET ${KEY_MATERIAL_COLUMNS.map((c) => `${c} = ?`).join(', ')} WHERE id = ? AND deleted_at IS NULL`
+    this.db.prepare(sql).run(...KEY_MATERIAL_COLUMNS.map((c) => toValue(rec, c)), rec.id)
+    return this.getById(rec.id)
+  }
+
+  async updateKeyMaterialAsync(rec) {
+    const pgPool = this._resolvePgPool()
+    if (!pgPool) return this.updateKeyMaterial(rec)
+    const params = [...KEY_MATERIAL_COLUMNS.map((c) => toValue(rec, c)), rec.id]
+    const res = await pgPool.query(PG_UPDATE_KEY_MATERIAL_SQL, params)
     notifyPrimaryTablesMutated(this.db, ['api_keys'])
     return rowToRec(res?.rows?.[0] || null)
   }

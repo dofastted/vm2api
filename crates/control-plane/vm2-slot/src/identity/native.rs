@@ -818,6 +818,7 @@ pub fn create_unified_computer_identity(
             os_family: None,
             tz: geo_tz.clone(),
             locale: posix_locale.clone(),
+            theme: String::new(),
             cpu_vendor: None,
             username: String::new(),
             taken_usernames: None,

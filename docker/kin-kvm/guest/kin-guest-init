@@ -11,7 +11,7 @@
 #   5. setup_slot_runtime_dirs: tmpfs + ownership aligned to actual SLOT_UID:SLOT_GID
 #   6. apply_slot_identity_binds: machine-id RO bind, tmpfs /home + /home/$SLOT_USER bind,
 #      filtered /etc/{passwd,group,shadow} RO bind, /etc/{os-release,localtime,timezone} & /usr/lib/os-release RO bind,
-#      managed-settings.d RO bind, hostname
+#      managed-settings.d RO bind, hostname; apply_macos_persona (Mac computers only)
 #   7. configure_locale + mount_shared_store + setup_network
 #   8. start_sshd + start_slot_agent (--slot-uid/--slot-gid/--etc-tz-dir) + start_kernel_relay + supervise_crag_once
 set -eu
@@ -35,6 +35,8 @@ AGENT_BIN=/usr/local/sbin/kin-slot-agent
 RELAY_BIN=/usr/local/sbin/kin-kernel-relay
 SSHD_BIN=/usr/sbin/sshd
 SSHD_CFG=/etc/ssh/sshd_config.kin
+PERSONA_ROOT=/var/lib/kin-persona
+PERSONA_PATH=''
 AGENT_PID=''
 RELAY_PID=''
 SSHD_PID=''
@@ -47,7 +49,7 @@ KIN_STORE_MODE='auto'
 KIN_AGENT_TRANSPORT='auto'
 KIN_VSOCK_PORT='7070'
 KIN_AGENT_VSOCK_PORT='7071'
-KIN_TZ='America/Los_Angeles'
+KIN_TZ=''
 KIN_LANG='en_US.UTF-8'
 KIN_SLOT_USER=''
 KIN_SLOT_UID=''
@@ -66,22 +68,24 @@ die() {
   exit 1
 }
 
+# POSIX sh has no `local`: helpers use their own `_<fn>_` prefixed names so a call
+# never overwrites a variable of its caller.
 mount_if_needed() {
-  fstype=$1
-  src=$2
-  dest=$3
-  opts=$4
-  [ -d "$dest" ] || mkdir -p "$dest"
-  if ! grep -Fq " $dest " /proc/mounts 2>/dev/null; then
-    mount -t "$fstype" -o "$opts" "$src" "$dest"
+  _mi_fstype=$1
+  _mi_src=$2
+  _mi_dest=$3
+  _mi_opts=$4
+  [ -d "$_mi_dest" ] || mkdir -p "$_mi_dest"
+  if ! grep -Fq " $_mi_dest " /proc/mounts 2>/dev/null; then
+    mount -t "$_mi_fstype" -o "$_mi_opts" "$_mi_src" "$_mi_dest"
   fi
 }
 
 bind_ro() {
-  src=$1
-  dest=$2
-  mount --bind "$src" "$dest"
-  mount -o remount,bind,ro,nosuid,nodev,noexec "$dest"
+  _br_src=$1
+  _br_dest=$2
+  mount --bind "$_br_src" "$_br_dest"
+  mount -o remount,bind,ro,nosuid,nodev,noexec "$_br_dest"
 }
 
 is_valid_slot_user() {
@@ -388,6 +392,13 @@ apply_slot_identity_binds() {
     fi
   fi
 
+  if [ -z "${KIN_TZ:-}" ] && [ -f "$STATE_DIR/etc-override/timezone" ] && [ ! -L "$STATE_DIR/etc-override/timezone" ]; then
+    KIN_TZ=$(tr -d '\r\n' < "$STATE_DIR/etc-override/timezone" 2>/dev/null || true)
+  fi
+  if [ -z "${KIN_TZ:-}" ]; then
+    KIN_TZ='America/Los_Angeles'
+  fi
+
   # Per-slot /etc/localtime + /etc/timezone RO bind backed by writable /run/kin/etc-tz for live agent sync.
   if [ -f "$STATE_DIR/etc-override/localtime" ] && [ ! -L "$STATE_DIR/etc-override/localtime" ]; then
     cp "$STATE_DIR/etc-override/localtime" "$ETC_TZ_DIR/localtime"
@@ -557,6 +568,80 @@ start_sshd() {
   log "started sshd pid=$SSHD_PID cfg=$SSHD_CFG"
 }
 
+# macOS persona of a slot computer built as a Mac (the host synced it to the state disk:
+# /etc-override/macos_persona.json, /persona-bin, /persona-lib). The persona tree is rebuilt
+# on a tmpfs at /var/lib/kin-persona (or /run/kin/kin-persona on images without that
+# mountpoint). Its tools (uname, sw_vers, df, ...) reach only crag via PATH: the guest's
+# own /usr/bin and the slot agent (which runs mount) stay Linux. /System, /Library and
+# /Users are projected only where the read-only image has their mountpoints.
+#
+# KIN_GUEST_ROOT (unset in the guest, so every path is the real one) prefixes every
+# absolute path this touches, so a host test runs it inside a scratch tree only.
+apply_macos_persona() {
+  _amp_root="${KIN_GUEST_ROOT:-}"
+  _amp_state="$_amp_root$STATE_DIR"
+  _amp_run="$_amp_root$RUN_KIN"
+  _amp_src="$_amp_state/etc-override/macos_persona.json"
+  [ -f "$_amp_src" ] && [ ! -L "$_amp_src" ] || return 0
+  if [ -d "$_amp_root$PERSONA_ROOT" ]; then
+    mount_if_needed tmpfs tmpfs "$_amp_root$PERSONA_ROOT" "mode=0755,nosuid,nodev,size=8m"
+  else
+    PERSONA_ROOT="$RUN_KIN/kin-persona"
+    mkdir -p "$_amp_root$PERSONA_ROOT"
+  fi
+  _amp_proot="$_amp_root$PERSONA_ROOT"
+  _amp_tree="$_amp_proot/persona"
+  mkdir -p "$_amp_tree/etc" "$_amp_tree/usr/local/bin" "$_amp_tree/usr/local/lib" "$_amp_tree/System/Library/CoreServices"
+  cp "$_amp_src" "$_amp_proot/macos_persona.json"
+  cp "$_amp_src" "$_amp_tree/etc/macos_persona.json"
+  cp "$_amp_src" "$_amp_run/macos_persona.json"
+  _amp_plist="$_amp_state/etc-override/SystemVersion.plist"
+  if [ -f "$_amp_plist" ] && [ ! -L "$_amp_plist" ]; then
+    cp "$_amp_plist" "$_amp_tree/System/Library/CoreServices/SystemVersion.plist"
+  fi
+  for _amp_f in "$_amp_state"/persona-bin/*; do
+    [ -f "$_amp_f" ] && [ ! -L "$_amp_f" ] || continue
+    cp "$_amp_f" "$_amp_tree/usr/local/bin/${_amp_f##*/}"
+  done
+  for _amp_f in "$_amp_state"/persona-lib/*.py; do
+    [ -f "$_amp_f" ] && [ ! -L "$_amp_f" ] || continue
+    cp "$_amp_f" "$_amp_tree/usr/local/lib/${_amp_f##*/}"
+  done
+  chown -R 0:0 "$_amp_proot"
+  find "$_amp_proot" -type d -exec chmod 0755 {} +
+  find "$_amp_proot" -type f -exec chmod 0644 {} +
+  for _amp_f in "$_amp_tree"/usr/local/bin/*; do
+    [ -f "$_amp_f" ] && chmod 0755 "$_amp_f"
+  done
+  chmod 0644 "$_amp_run/macos_persona.json"
+  _amp_etc="$_amp_root/etc/macos_persona.json"
+  if [ -f "$_amp_etc" ] && [ ! -L "$_amp_etc" ]; then
+    bind_ro "$_amp_proot/macos_persona.json" "$_amp_etc"
+  fi
+  if [ -d "$_amp_root/System" ]; then
+    bind_ro "$_amp_tree/System" "$_amp_root/System" || log "macOS persona: /System bind failed"
+  fi
+  if [ -d "$_amp_root/Library" ]; then
+    if mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=1m tmpfs "$_amp_root/Library"; then
+      _amp_ms="$_amp_root/Library/Application Support/ClaudeCode/managed-settings.d"
+      mkdir -p "$_amp_ms"
+      bind_ro "$_amp_state/managed-settings.d" "$_amp_ms" \
+        || log "macOS persona: /Library managed settings bind failed"
+    fi
+  fi
+  if [ -d "$_amp_root/Users" ]; then
+    if mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=4m tmpfs "$_amp_root/Users"; then
+      _amp_home="$_amp_root/Users/$SLOT_USER"
+      mkdir -p "$_amp_home"
+      chown "${SLOT_UID}:${SLOT_GID}" "$_amp_home"
+      chmod 0750 "$_amp_home"
+      mount --bind "$_amp_state/home" "$_amp_home" || log "macOS persona: /Users/$SLOT_USER bind failed"
+    fi
+  fi
+  PERSONA_PATH="$_amp_tree/usr/local/bin"
+  log "macOS persona projected at $_amp_proot (tools on crag PATH only)"
+}
+
 start_slot_agent() {
   modprobe vsock 2>/dev/null || true
   modprobe vmw_vsock_virtio_transport 2>/dev/null || true
@@ -649,11 +734,14 @@ supervise_crag_once() {
   # Backward-compatible test harness hook: when a caller overrides KINCLI_UID/GID directly without SLOT_UID/GID.
   if [ "$KINCLI_UID" != 999 ] && [ "$SLOT_UID" = 999 ]; then _eff_uid=$KINCLI_UID; fi
   if [ "$KINCLI_GID" != 987 ] && [ "$SLOT_GID" = 987 ]; then _eff_gid=$KINCLI_GID; fi
+  PATH="${PERSONA_PATH:+$PERSONA_PATH:}$PATH" \
   HOME="$_eff_home" \
   USER="$_eff_user" \
   LOGNAME="$_eff_user" \
+  SHELL="/bin/bash" \
+  TERM="${TERM:-xterm-256color}" \
   CLAUDE_CONFIG_DIR="${_eff_home}/.claude" \
-  TZ="$KIN_TZ" \
+  TZ="${KIN_TZ:-America/Los_Angeles}" \
   LANG="${LANG:-en_US.UTF-8}" \
   LC_ALL="${LANG:-en_US.UTF-8}" \
   setpriv --reuid="$_eff_uid" --regid="$_eff_gid" --clear-groups -- \
@@ -683,6 +771,11 @@ shutdown_guest() {
   sleep 1
   sync
   # Reverse unmount order so $STATE_DIR detaches cleanly without EBUSY.
+  umount "/Users/$SLOT_USER" 2>/dev/null || true
+  umount /Users 2>/dev/null || true
+  umount "/Library/Application Support/ClaudeCode/managed-settings.d" 2>/dev/null || true
+  umount /Library 2>/dev/null || true
+  umount /System 2>/dev/null || true
   umount "$SLOT_HOME" 2>/dev/null || true
   umount /home 2>/dev/null || true
   umount /etc/claude-code/managed-settings.d 2>/dev/null || true
@@ -708,6 +801,7 @@ preload_kernel_drivers
 apply_kernel_uts_once
 setup_slot_runtime_dirs
 apply_slot_identity_binds
+apply_macos_persona
 configure_locale
 mount_shared_store
 setup_network

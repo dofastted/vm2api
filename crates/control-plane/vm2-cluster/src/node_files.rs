@@ -1000,6 +1000,108 @@ pub async fn push_cluster_computer(
     Ok(true)
 }
 
+/// Collect KVM `fingerprint/` assets (`hardware.json`, `qemu-smbios.args`, `identity.json`,
+/// `system/etc/{os-release,timezone,localtime}`, `system/etc/claude-code/managed-settings.d/*.json`)
+/// so remote KVM runners receive full OEM SMBIOS/CPUID/MAC/ACPI/timezone/preset identity instead
+/// of falling back to bare `-cpu host` + `52:54:00` + `KIN*`.
+pub fn local_kvm_fingerprint_files(fingerprint_dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    for name in ["hardware.json", "qemu-smbios.args", "identity.json"] {
+        let p = fingerprint_dir.join(name);
+        if regular_file(&p) {
+            if let Ok(b) = std::fs::read(&p) {
+                out.push((name.to_string(), b));
+            }
+        }
+    }
+    let system_etc = fingerprint_dir.join("system").join("etc");
+    for name in ["os-release", "timezone", "localtime"] {
+        let p = system_etc.join(name);
+        if regular_file(&p) {
+            if let Ok(b) = std::fs::read(&p) {
+                out.push((format!("system/etc/{name}"), b));
+            }
+        }
+    }
+    let preset_dir = system_etc.join("claude-code").join("managed-settings.d");
+    if let Some(names) = sorted_names(&preset_dir) {
+        for name in names {
+            if !name.ends_with(".json") {
+                continue;
+            }
+            let p = preset_dir.join(&name);
+            if regular_file(&p) {
+                if let Ok(b) = std::fs::read(&p) {
+                    out.push((
+                        format!("system/etc/claude-code/managed-settings.d/{name}"),
+                        b,
+                    ));
+                }
+            }
+        }
+    }
+    if out.len() > MAX_FILES {
+        out.truncate(MAX_FILES);
+    }
+    out
+}
+
+/// Upload KVM `fingerprint/` assets to `{remote_dir}/kvm/fingerprint/...`.
+pub async fn push_cluster_kvm_fingerprint(
+    s: &dyn SshSession,
+    rng: &dyn NameRng,
+    files: Vec<(String, Vec<u8>)>,
+    remote_dir: &str,
+    owner: Option<Owner>,
+) -> ClusterResult<bool> {
+    if files.is_empty() {
+        return Ok(false);
+    }
+    let root = format!("{remote_dir}/kvm/fingerprint");
+    let mut dirs = vec![root.clone()];
+    let has_etc = files.iter().any(|(r, _)| r.starts_with("system/etc/"));
+    let has_preset = files
+        .iter()
+        .any(|(r, _)| r.starts_with("system/etc/claude-code/managed-settings.d/"));
+    if has_etc || has_preset {
+        dirs.push(format!("{root}/system"));
+        dirs.push(format!("{root}/system/etc"));
+    }
+    if has_preset {
+        dirs.push(format!("{root}/system/etc/claude-code"));
+        dirs.push(format!("{root}/system/etc/claude-code/managed-settings.d"));
+    }
+    let q = dirs
+        .iter()
+        .map(|d| shell_quote(d))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let chown = owner
+        .map(|o| format!(" && chown {}:{} {q}", o.uid, o.gid))
+        .unwrap_or_default();
+    run_remote(
+        s,
+        &format!("umask 022 && mkdir -p {q} && chmod 755 {q}{chown}"),
+        Some(Duration::from_millis(20_000)),
+        None,
+    )
+    .await?;
+    let sftp = crate::gate::open_sftp(s).await?;
+    for (rel, data) in &files {
+        write_remote_file(
+            &*sftp,
+            rng,
+            &format!("{root}/{rel}"),
+            data,
+            0o644,
+            owner,
+            None,
+        )
+        .await?;
+    }
+    Ok(true)
+}
+
 /// `renderSlotPasswdGroupContent({ username, uid, gid, homeDir })` with Debian defaults.
 pub fn render_slot_passwd_group(
     username: &str,
@@ -1107,3 +1209,46 @@ pub const DEFAULT_GROUP_LINES: &[&str] = &[
     "messagebus:x:101:",
     "nogroup:x:65534:",
 ];
+
+#[cfg(test)]
+mod kvm_fp_tests {
+    use super::*;
+
+    #[test]
+    fn local_kvm_fingerprint_files_collects_hardware_smbios_etc_and_preset() {
+        let dir = std::env::temp_dir().join(format!("kin-kvm-fp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("system/etc/claude-code/managed-settings.d")).unwrap();
+        std::fs::write(dir.join("hardware.json"), b"{}").unwrap();
+        std::fs::write(
+            dir.join("qemu-smbios.args"),
+            b"-uuid 11111111-1111-4111-8111-111111111111\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("system/etc/os-release"), b"ID=debian\n").unwrap();
+        std::fs::write(dir.join("system/etc/timezone"), b"Asia/Tokyo\n").unwrap();
+        std::fs::write(dir.join("system/etc/localtime"), b"TZif2").unwrap();
+        std::fs::write(
+            dir.join("system/etc/claude-code/managed-settings.d/10-slot-preset.json"),
+            b"{\"env\":{\"TZ\":\"Asia/Tokyo\"}}",
+        )
+        .unwrap();
+
+        let files = local_kvm_fingerprint_files(&dir);
+        let rels: Vec<&str> = files.iter().map(|(r, _)| r.as_str()).collect();
+        for expected in [
+            "hardware.json",
+            "qemu-smbios.args",
+            "system/etc/os-release",
+            "system/etc/timezone",
+            "system/etc/localtime",
+            "system/etc/claude-code/managed-settings.d/10-slot-preset.json",
+        ] {
+            assert!(
+                rels.contains(&expected),
+                "missing expected KVM fingerprint file {expected}; got {rels:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

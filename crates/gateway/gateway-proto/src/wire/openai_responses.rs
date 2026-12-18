@@ -3010,6 +3010,7 @@ struct ActiveToolCallItem {
 
 #[derive(Debug, Default)]
 pub struct OpenAiResponsesStreamEncoder {
+    response_tier: Option<CompactString>,
     /// When `true`, writes newline-delimited bare JSON event objects (1 line = 1 WebSocket message)
     /// without `event:` / `data:` SSE wrappers.
     ws_bare_json: bool,
@@ -3425,6 +3426,10 @@ impl OpenAiResponsesStreamEncoder {
 }
 
 impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
+    fn set_service_tier(&mut self, tier: Option<CompactString>) {
+        self.response_tier = tier;
+    }
+
     fn wire_protocol(&self) -> WireProtocol {
         WireProtocol::OpenAiResponses
     }
@@ -4189,6 +4194,9 @@ impl ClientStreamEncoder for OpenAiResponsesStreamEncoder {
                     );
                 }
 
+                if let Some(tier) = self.response_tier.as_deref() {
+                    resp_obj.insert("service_tier".to_owned(), json!(tier));
+                }
                 let terminal_event = format!("response.{status}");
                 let mut fields = Map::new();
                 fields.insert("response".to_owned(), Value::Object(resp_obj));
