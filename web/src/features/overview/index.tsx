@@ -70,8 +70,13 @@ function AlertChip({
 export function OverviewPage() {
   const dash = useQuery(dashboardQueryOptions())
   const me = useQuery(meQueryOptions())
-  const isAdmin = me.data?.role === 'admin' || me.data?.role === 'super'
-  const gemini = useQuery({ ...geminiInventoryOptions(), enabled: isAdmin })
+  const isAdmin = me.data?.role === 'admin'
+  const gemini = useQuery({
+    ...geminiInventoryOptions(),
+    enabled: isAdmin,
+    // 总览页只需与 dashboard 一致的 staleTime 驱动，无需 1.5s/5s 高频轮询。
+    refetchInterval: false,
+  })
   const d = dash.data || {}
   const vms: Vm[] = d.vms || []
   const summary = (d.summary || {}) as Record<string, unknown>
