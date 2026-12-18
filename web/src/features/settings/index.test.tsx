@@ -21,11 +21,13 @@ type ReactQuery = {
 }
 
 const queryMockState = {
+  tab: 'logs',
+  isLoading: false,
   data: { logging: { mode: 'normal', retain_days: 7 } } as unknown,
 }
 
 vi.mock('@tanstack/react-router', () => ({
-  useParams: () => ({ tab: 'logs' }),
+  useParams: () => ({ tab: queryMockState.tab }),
   Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
 }))
 
@@ -39,7 +41,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   useMutation: () => ({ isPending: false, mutate: vi.fn() }),
   useQuery: () => ({
     data: queryMockState.data,
-    isLoading: false,
+    isLoading: queryMockState.isLoading,
     isError: false,
     error: null,
   }),
@@ -49,14 +51,35 @@ vi.mock('@/features/settings/settings-nav', () => ({
   SettingsNav: () => <nav>设置导航</nav>,
 }))
 
+async function renderSettingsAfterLazy(node: React.ReactElement) {
+  renderToStaticMarkup(node)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  return renderToStaticMarkup(node)
+}
+
 describe('settings log boundary', () => {
-  it('describes retention settings separately from the request log page', () => {
-    const html = renderToStaticMarkup(<SettingsPage />)
+  it('describes retention settings separately from the request log page', async () => {
+    const html = await renderSettingsAfterLazy(<SettingsPage />)
 
     expect(html).toContain(
       '设置请求日志的记录模式、保留天数与 Debug 载荷上限。逐条记录在日志页查看。'
     )
     expect(html).toContain('日志保留')
+  })
+
+  it('does not block non-routing tabs like socks5 behind routing QueryGate', async () => {
+    queryMockState.tab = 'socks5'
+    queryMockState.isLoading = true
+    queryMockState.data = undefined
+    try {
+      const html = await renderSettingsAfterLazy(<SettingsPage />)
+      expect(html).toContain('bind_limit')
+      expect(html).not.toContain('data-slot="skeleton"')
+    } finally {
+      queryMockState.tab = 'logs'
+      queryMockState.isLoading = false
+      queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
+    }
   })
 })
 
