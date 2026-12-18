@@ -22,7 +22,14 @@ import {
 import { NotifyPane } from './notify-pane'
 import { NotifyAuditTable } from './notify/notify-audit-table'
 import { NotifyEfficiencyPanel } from './notify/notify-efficiency-panel'
-import { NotifyPreviewCard } from './notify/notify-preview-card'
+import {
+  NotifyPreviewCard,
+  type NotifyPreviewMap,
+  rejectPreviewRequest,
+  resolvePreviewRequest,
+  shouldAutoFetchPreview,
+  startPreviewRequest,
+} from './notify/notify-preview-card'
 import { OfficialCcSettingsPane } from './official-cc-pane'
 import {
   backupConfigQueryOptions,
@@ -464,10 +471,9 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
             char_count: 13,
             max_chars: 4096,
             chunks: 1,
-            parse_mode: 'HTML',
+            parse_mode: 'HTML' as const,
           },
         }}
-        onPreviewLoaded={() => {}}
       />
     )
     expect(weeklyPreviewHtml).toMatch(
@@ -477,6 +483,64 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
       /aria-selected="false"[^>]*>日报<\/button>/
     )
     expect(weeklyPreviewHtml).toContain('周报快照正文 #weekly')
+
+    // Re-entering while weekly request is still in flight reuses the active request and ignores stale late responses.
+    let previewMap: NotifyPreviewMap = {}
+    const req1 = startPreviewRequest(previewMap, 'weekly')
+    previewMap = req1.map
+    expect(shouldAutoFetchPreview(previewMap.weekly)).toBe(false)
+    const pendingWeeklyHtml = renderWithClient(
+      <NotifyPreviewCard
+        previewType='weekly'
+        onPreviewTypeChange={() => {}}
+        previewEntries={previewMap}
+        onEnsurePreview={() => {}}
+        onRefreshPreview={() => {}}
+      />
+    )
+    expect(pendingWeeklyHtml).toContain('animate-pulse')
+    expect(pendingWeeklyHtml).toMatch(/disabled=""[^>]*>.*刷新预览/s)
+
+    // Out-of-order response: newer refresh #2 resolves first, older #1 arrives later and cannot overwrite #2.
+    const req2 = startPreviewRequest(previewMap, 'weekly')
+    previewMap = req2.map
+    const weekly2 = {
+      type: 'weekly' as const,
+      title: '周报 #2',
+      html: '<p>weekly#2</p>',
+      text: 'weekly#2',
+      char_count: 8,
+      max_chars: 4096,
+      chunks: 1,
+      parse_mode: 'HTML' as const,
+    }
+    const weekly1 = {
+      ...weekly2,
+      title: '周报 #1',
+      html: '<p>weekly#1</p>',
+      text: 'weekly#1',
+    }
+    previewMap = resolvePreviewRequest(
+      previewMap,
+      'weekly',
+      req2.requestId,
+      weekly2
+    )
+    previewMap = resolvePreviewRequest(
+      previewMap,
+      'weekly',
+      req1.requestId,
+      weekly1
+    )
+    previewMap = rejectPreviewRequest(
+      previewMap,
+      'weekly',
+      req1.requestId,
+      new Error('late timeout')
+    )
+    expect(previewMap.weekly?.data?.text).toBe('weekly#2')
+    expect(previewMap.weekly?.error).toBeNull()
+    expect(previewMap.weekly?.pending).toBe(false)
 
     const auditWithSelectedHtml = renderWithClient(
       <NotifyAuditTable

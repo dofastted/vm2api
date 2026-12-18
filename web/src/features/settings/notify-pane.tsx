@@ -9,8 +9,6 @@ import type {
   NotifyEvents,
   NotifyFeishuConfig,
   NotifyPoolQuotaMode,
-  NotifyPreviewPayload,
-  NotifyPreviewType,
   NotifyQuotaScope,
   NotifyReportSchedule,
   NotifyReportsConfig,
@@ -46,7 +44,10 @@ import {
   NotifyAuditTable,
 } from './notify/notify-audit-table'
 import { NotifyEfficiencyPanel } from './notify/notify-efficiency-panel'
-import { NotifyPreviewCard } from './notify/notify-preview-card'
+import {
+  NotifyPreviewCard,
+  useNotifyPreview,
+} from './notify/notify-preview-card'
 
 type NotifyTabKey = 'overview' | 'reports' | 'rules' | 'channels'
 
@@ -457,10 +458,7 @@ export function NotifyPane({
   const [selectedAudit, setSelectedAudit] = useState<NotifyDeliveryItem | null>(
     null
   )
-  const [previewType, setPreviewType] = useState<NotifyPreviewType>('daily')
-  const [previewCache, setPreviewCache] = useState<
-    Partial<Record<NotifyPreviewType, NotifyPreviewPayload>>
-  >({})
+  const preview = useNotifyPreview()
   const [emailToText, setEmailToText] = useState<string | null>(null)
 
   const config = notifyConfig(value)
@@ -993,12 +991,13 @@ export function NotifyPane({
 
           <div className='xl:col-span-6'>
             <NotifyPreviewCard
-              previewType={previewType}
-              onPreviewTypeChange={setPreviewType}
-              previewCache={previewCache}
-              onPreviewLoaded={(type, payload) =>
-                setPreviewCache((prev) => ({ ...prev, [type]: payload }))
-              }
+              previewType={preview.previewType}
+              onPreviewTypeChange={preview.setPreviewType}
+              previewEntries={preview.entries}
+              onEnsurePreview={preview.ensurePreview}
+              onRefreshPreview={preview.refreshPreview}
+              mutationError={preview.mutationError}
+              mutationPending={preview.mutationPending}
             />
           </div>
         </div>
