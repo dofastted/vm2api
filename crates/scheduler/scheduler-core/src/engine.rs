@@ -2555,7 +2555,7 @@ impl SchedulerEngine {
             return self.acquire_pinned(&snap, start_pool, pin_key, &req, dry_run, t_total);
         }
 
-        // 3. Entry Atomic FIFO SessionGate (BEFORE any candidate filtering or slot reservation!)
+        // 3. Entry Atomic FIFO SessionGate (before any slot reservation).
         //    Empty/whitespace `session_id` bypasses SessionGate (matching sticky/recent-session
         //    guards) so sessionless requests never serialize an entire `(pool, model_family)`.
         let has_session_id = !req.session_id.trim().is_empty();
@@ -2574,6 +2574,7 @@ impl SchedulerEngine {
         let gate_deadline = combine_req_deadline(req_deadline, Some(gate_timeout_ms));
         let mut gate_wait_ms = 0u64;
         let mut session_gate_overflow_node: Option<NodeKey> = None;
+        let mut early_spill = false;
         let mut gate_guard: Option<GateHoldGuard> = if !dry_run
             && !req.is_ephemeral_probe
             && !req.skip_session_gate
@@ -2602,11 +2603,18 @@ impl SchedulerEngine {
                 };
                 let allow_gate_overflow =
                     start_pool.session_overflow_policy != SessionOverflowPolicy::Strict;
-                let first_wait_ms = if allow_gate_overflow {
+                let normal_wait_ms = if allow_gate_overflow {
                     timeout_ms.min(SESSION_GATE_OVERFLOW_WAIT_CAP_MS)
                 } else {
                     timeout_ms
                 };
+                let first_wait_ms = self
+                    .claude_spill_wait_ms(&snap, start_pool, &gate_key, &req)
+                    .filter(|wait| {
+                        wait.saturating_add(start_pool.slot_switch_enqueue_buffer_ms.max(1))
+                            < normal_wait_ms
+                    })
+                    .unwrap_or(normal_wait_ms);
                 match self
                     .session_gates
                     .acquire(
@@ -2641,6 +2649,7 @@ impl SchedulerEngine {
                                 "session FIFO queue waited on committed long turn; overflowing to stand-in slot"
                             );
                             session_gate_overflow_node = Some(holder_nk);
+                            early_spill = first_wait_ms < normal_wait_ms;
                             None
                         } else if remaining_ms > 0 {
                             match self
@@ -2719,6 +2728,7 @@ impl SchedulerEngine {
                 return Err(ScheduleError::SessionQueueTimeout);
             };
             let mut overflow_req = req.clone();
+            overflow_req.no_queue |= early_spill;
             if !overflow_req.exclude_nodes.contains(&holder_node) {
                 overflow_req.exclude_nodes.push(holder_node.clone());
             }
@@ -3272,6 +3282,60 @@ impl SchedulerEngine {
                 None
             }
         })
+    }
+
+    fn claude_spill_wait_ms(
+        &self,
+        snap: &IndexedSnapshot,
+        pool: &PoolConfig,
+        gate_key: &ScopedSessionKey,
+        req: &AcquireRequest,
+    ) -> Option<u64> {
+        const FIRST_SPILL_MS: u64 = 3_000;
+        const REUSE_STAND_IN_MS: u64 = 1;
+        if req.model_family != ModelFamily::Claude
+            || req.is_tool_continuation
+            || pool.session_overflow_policy != SessionOverflowPolicy::SpillImmediately
+            || self.session_gates.peek(gate_key) != (true, 0)
+        {
+            return None;
+        }
+        let (_, _, holder, true, _, _) = self.find_session_gate_holder(gate_key)? else {
+            return None;
+        };
+        let now = self.now_ms();
+        let stick = affinity::get_live_session_stick(&self.session_sticks, gate_key, now)
+            .filter(|stick| pool.session_sticky_enabled && stick.pinned_node == holder);
+        let (admitted, _, _) = admission::filter_members_detailed_with_recovery_window(
+            snap,
+            pool,
+            req,
+            &self.nodes,
+            Some(&self.daily_ledger),
+            now,
+            None,
+            None,
+            self.pool_last_probe_ts(&pool.id),
+            0,
+            false,
+            Some(&self.account_caps),
+        );
+        let stand_in = stick.and_then(|entry| entry.stand_in_node);
+        admitted
+            .iter()
+            .filter(|candidate| {
+                candidate.node_key != holder
+                    && candidate.restricted_band == 0
+                    && candidate.metrics.has_free_seat()
+            })
+            .map(|candidate| {
+                if stand_in.as_ref() == Some(&candidate.node_key) {
+                    REUSE_STAND_IN_MS
+                } else {
+                    FIRST_SPILL_MS
+                }
+            })
+            .min()
     }
 
     fn find_committed_session_gate_overflow_holder(
