@@ -102,13 +102,13 @@ describe('/overview route loader', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it('prefetches dashboard via ensureQueryData for authorized roles and reuses cache', async () => {
+  it('starts non-blocking dashboard prefetch for authorized roles and reuses in-flight/cached query', async () => {
     stubSession(true)
+    let resolveDashboard!: (res: Response) => void
     const fetchMock = vi.fn(
-      async (_input: RequestInfo | URL) =>
-        new Response(JSON.stringify({ vms: [], summary: {}, ops: {} }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
+      (_input: RequestInfo | URL) =>
+        new Promise<Response>((resolve) => {
+          resolveDashboard = resolve
         })
     )
     vi.stubGlobal('fetch', fetchMock)
@@ -122,12 +122,27 @@ describe('/overview route loader', () => {
       views: ['overview', 'vm'],
     })
 
-    await runOverviewLoader(queryClient)
-    await runOverviewLoader(queryClient)
-
+    const loaderResult = runOverviewLoader(queryClient)
+    expect(loaderResult).toBeUndefined()
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain(
       '/api/panel/dashboard'
     )
+
+    // 仍在请求中时再次触发 loader，应复用在途请求而不重发。
+    await runOverviewLoader(queryClient)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    resolveDashboard(
+      new Response(JSON.stringify({ vms: [], summary: {}, ops: {} }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+    await queryClient.getQueryCache().find({ queryKey: ['panel', 'dashboard'] })
+      ?.promise
+
+    await runOverviewLoader(queryClient)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 })
