@@ -722,5 +722,115 @@ class ImportCredentialUnifiedTests(unittest.TestCase):
         )
 
 
+
+class BareRefreshImportTests(unittest.TestCase):
+    """A bare RT that only the cloud client accepts is a unified consumer token (#4392).
+
+    Runs the real `refresh_oauth_token` client fallback; only the Google token
+    endpoint and the account probe are faked.
+    """
+
+    CLIENTS = {
+        "KIN_GEMINI_OAUTH_CONSUMER_CLIENT_ID": CONSUMER_ID,
+        "KIN_GEMINI_OAUTH_CLOUD_CLIENT_ID": CLOUD_ID,
+    }
+
+    def setUp(self):
+        self.saved = {
+            name: getattr(account, name)
+            for name in (
+                "post_form_json",
+                "probe_oauth_token",
+                "OAUTH_REFRESH_INVALID_GRANT_BACKOFF_SECS",
+            )
+        }
+        account.OAUTH_REFRESH_INVALID_GRANT_BACKOFF_SECS = 0
+        self.token_calls = []
+        self.probed = []
+
+        def fake_probe(_proxy, doc, **_k):
+            self.probed.append(dict(doc))
+            return {"state": "ok", "checked_at": 0}
+
+        account.probe_oauth_token = fake_probe
+
+    def tearDown(self):
+        for name, value in self.saved.items():
+            setattr(account, name, value)
+
+    def accepting(self, client_id):
+        """Google token endpoint where only `client_id` owns the refresh token."""
+
+        def post(_proxy, _url, form, **_k):
+            self.token_calls.append(form["client_id"])
+            if form["client_id"] == client_id:
+                return 200, {"access_token": "ya29.synthetic-rotated", "expires_in": 3600}
+            return 401, {"error": "unauthorized_client"}
+
+        account.post_form_json = post
+
+    def run_import(self, credential):
+        out = account.probe_oauth_refresh_import(None, credential, oauth_clients=self.CLIENTS)
+        self.assertIn("token_doc", out, out)
+        return out["token_doc"]
+
+    def test_bare_rt_refreshed_by_cloud_client_is_stored_as_unified_consumer(self):
+        self.accepting(CLOUD_ID)
+        stored = self.run_import({"refresh_token": FAKE_REFRESH})
+        self.assertEqual(self.token_calls, [CONSUMER_ID, CLOUD_ID], "real client fallback ran")
+        self.assertEqual(
+            stored["auth_method"],
+            "consumer",
+            "AGY rejects a gcp token without a GCP project as 'not logged in'",
+        )
+        self.assertIs(stored.get("unified"), True)
+        self.assertEqual(stored["oauth_client_key"], "cloud", "client identity is still recorded")
+        self.assertEqual(stored["oauth_client_id"], CLOUD_ID)
+        self.assertEqual(self.probed[0]["auth_method"], "consumer", "probe sees the final type")
+
+    def test_bare_rt_refreshed_by_consumer_client_stays_plain_consumer(self):
+        self.accepting(CONSUMER_ID)
+        stored = self.run_import({"refresh_token": FAKE_REFRESH})
+        self.assertEqual(stored["auth_method"], "consumer")
+        self.assertNotIn("unified", stored, "legacy consumer tokens gain no unified marker")
+
+    def test_explicit_gcp_hint_still_wins(self):
+        self.accepting(CLOUD_ID)
+        stored = self.run_import({"refresh_token": FAKE_REFRESH, "auth_method": "gcp"})
+        self.assertEqual(stored["auth_method"], "gcp", "a declared GCP account stays gcp")
+        self.assertNotIn("unified", stored)
+
+    def test_any_account_type_hint_disables_the_inference(self):
+        hints = (
+            {"is_gcp_tos": True},
+            {"is_gcp_tos": False},
+            {"unified": False},
+            {"oauth_client_key": "cloud"},
+            {"oauth_client_id": CLOUD_ID},
+        )
+        for hint in hints:
+            with self.subTest(hint=hint):
+                self.accepting(CLOUD_ID)
+                stored = self.run_import({"refresh_token": FAKE_REFRESH, **hint})
+                self.assertEqual(stored["auth_method"], "gcp")
+                self.assertNotIn("unified", stored)
+
+    def test_imported_unified_doc_then_cloud_refresh_keeps_consumer_on_disk(self):
+        """End to end: bare import -> on-disk doc -> later cloud refresh keeps the type."""
+        self.accepting(CLOUD_ID)
+        stored = self.run_import({"refresh_token": FAKE_REFRESH})
+        merged = account._merge_refreshed_token_doc(
+            stored,
+            {
+                "token": {"access_token": "ya29.synthetic-second"},
+                "auth_method": "gcp",
+                "oauth_client_id": CLOUD_ID,
+                "oauth_client_key": "cloud",
+            },
+        )
+        self.assertEqual(merged["auth_method"], "consumer")
+        self.assertIs(merged["unified"], True)
+
+
 if __name__ == "__main__":
     unittest.main()
