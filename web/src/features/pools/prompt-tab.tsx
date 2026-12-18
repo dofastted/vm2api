@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type {
   ClientSystemPolicy,
@@ -45,12 +45,38 @@ import {
   normalizePoolPromptPreset,
   normalizePromptMaskMode,
   PROVIDER_SCOPE_LABELS,
+  shouldResetPoolDraft,
   SYSTEM_PROMPT_MAX_BYTES,
   SYSTEM_PROMPT_PRESET_LABELS,
   utf8ByteLength,
   validatePoolPromptPolicy,
 } from './pool-rules'
-import { SCHEDULER_POOLS_KEY } from './queries'
+import { SCHEDULER_POOLS_KEY, schedulerPoolDetailKey } from './queries'
+
+type PromptSnapshot = {
+  mode: SystemPromptMode
+  preset: SystemPromptPreset
+  text: string
+  clientPolicy: ClientSystemPolicy
+  promptMaskMode: PromptMaskMode
+  allowedModels: string[]
+}
+
+function promptSnapshotFromPool(
+  pool: SchedulerPool,
+  locked: boolean
+): PromptSnapshot {
+  return {
+    mode: locked ? 'passthrough' : pool.system_prompt_mode,
+    preset: normalizePoolPromptPreset(pool.system_prompt_preset),
+    text: locked ? '' : pool.system_prompt_text || '',
+    clientPolicy: pool.client_system_policy || 'prepend_pool',
+    promptMaskMode: locked
+      ? 'off'
+      : normalizePromptMaskMode(pool.prompt_mask_mode),
+    allowedModels: normalizePoolAllowedModelsList(pool.allowed_models),
+  }
+}
 
 const MODE_CARDS: Array<{
   mode: SystemPromptMode
@@ -103,36 +129,78 @@ const MODE_CARDS: Array<{
   },
 ]
 
-export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
+export function PoolPromptTab({
+  pool,
+  onDirtyChange,
+}: {
+  pool: SchedulerPool
+  onDirtyChange?: (dirty: boolean) => void
+}) {
   const qc = useQueryClient()
   const locked = isPromptLockedProvider(pool.provider_scope)
 
-  const [mode, setMode] = useState<SystemPromptMode>(pool.system_prompt_mode)
-  const [preset, setPreset] = useState<SystemPromptPreset>(() =>
-    normalizePoolPromptPreset(pool.system_prompt_preset)
+  const [baseline, setBaseline] = useState<PromptSnapshot>(() =>
+    promptSnapshotFromPool(pool, locked)
   )
-  const [text, setText] = useState(pool.system_prompt_text || '')
+  const [mode, setMode] = useState<SystemPromptMode>(() => baseline.mode)
+  const [preset, setPreset] = useState<SystemPromptPreset>(
+    () => baseline.preset
+  )
+  const [text, setText] = useState(() => baseline.text)
   const [clientPolicy, setClientPolicy] = useState<ClientSystemPolicy>(
-    pool.client_system_policy
+    () => baseline.clientPolicy
   )
-  const [promptMaskMode, setPromptMaskMode] = useState<PromptMaskMode>(() =>
-    normalizePromptMaskMode(pool.prompt_mask_mode)
+  const [promptMaskMode, setPromptMaskMode] = useState<PromptMaskMode>(
+    () => baseline.promptMaskMode
   )
-  const [allowedModels, setAllowedModels] = useState<string[]>(() =>
-    normalizePoolAllowedModelsList(pool.allowed_models)
+  const [allowedModels, setAllowedModels] = useState<string[]>(
+    () => baseline.allowedModels
   )
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
 
+  const allowedModelsDirty =
+    allowedModels.join('\0') !== baseline.allowedModels.join('\0')
+
+  const dirty = locked
+    ? allowedModelsDirty
+    : allowedModelsDirty ||
+      mode !== baseline.mode ||
+      preset !== baseline.preset ||
+      promptMaskMode !== baseline.promptMaskMode ||
+      (mode === 'override' || mode === 'append'
+        ? text !== baseline.text
+        : false) ||
+      (mode === 'override' && clientPolicy !== baseline.clientPolicy)
+
+  const syncedPoolId = useRef(pool.id)
   useEffect(() => {
-    setMode(locked ? 'passthrough' : pool.system_prompt_mode)
-    setPreset(normalizePoolPromptPreset(pool.system_prompt_preset))
-    setText(locked ? '' : pool.system_prompt_text || '')
-    setClientPolicy(pool.client_system_policy || 'prepend_pool')
-    setPromptMaskMode(
-      locked ? 'off' : normalizePromptMaskMode(pool.prompt_mask_mode)
-    )
-    setAllowedModels(normalizePoolAllowedModelsList(pool.allowed_models))
-  }, [pool, locked])
+    if (
+      !shouldResetPoolDraft({
+        dirty,
+        syncedPoolId: syncedPoolId.current,
+        nextPoolId: pool.id,
+      })
+    ) {
+      return
+    }
+    syncedPoolId.current = pool.id
+    const next = promptSnapshotFromPool(pool, locked)
+    setBaseline(next)
+    setMode(next.mode)
+    setPreset(next.preset)
+    setText(next.text)
+    setClientPolicy(next.clientPolicy)
+    setPromptMaskMode(next.promptMaskMode)
+    setAllowedModels(next.allowedModels)
+  }, [pool, locked, dirty])
+
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
+
+  useEffect(() => {
+    return () => onDirtyChange?.(false)
+  }, [onDirtyChange])
 
   const bytes = utf8ByteLength(text)
   const bytePct = Math.min(
@@ -146,30 +214,56 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
   })
 
   const saveMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (submitted: PromptSnapshot) =>
       updateSchedulerPool(pool.id, {
-        allowed_models: allowedModels,
+        allowed_models: submitted.allowedModels,
         ...(locked
           ? {}
           : {
-              system_prompt_mode: mode,
-              system_prompt_preset: preset,
+              system_prompt_mode: submitted.mode,
+              system_prompt_preset: submitted.preset,
               system_prompt_text:
-                mode === 'override' || mode === 'append' ? text : '',
-              client_system_policy: clientPolicy,
-              prompt_mask_mode: promptMaskMode,
+                submitted.mode === 'override' || submitted.mode === 'append'
+                  ? submitted.text
+                  : '',
+              client_system_policy: submitted.clientPolicy,
+              prompt_mask_mode: submitted.promptMaskMode,
             }),
       }),
-    onSuccess: async () => {
+    onSuccess: async (savedPool, submitted) => {
       toast.success('池级模型与提示词策略已保存并热生效')
+      const next =
+        savedPool?.id === pool.id
+          ? promptSnapshotFromPool(savedPool, locked)
+          : submitted
+      syncedPoolId.current = pool.id
+      setBaseline(submitted)
+      setText((prev) => (prev === submitted.text ? next.text : prev))
+      setAllowedModels((prev) =>
+        prev.join('\0') === submitted.allowedModels.join('\0')
+          ? next.allowedModels
+          : prev
+      )
+      if (savedPool?.id === pool.id) {
+        qc.setQueryData(schedulerPoolDetailKey(pool.id), savedPool)
+      }
       await Promise.all([
         qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
         qc.invalidateQueries({
-          queryKey: ['panel', 'scheduler-pools', pool.id],
+          queryKey: schedulerPoolDetailKey(pool.id),
         }),
       ])
     },
     onError: (err: Error) => toast.error(err.message),
+  })
+
+  const buildSnapshot = (): PromptSnapshot => ({
+    mode: locked ? 'passthrough' : mode,
+    preset,
+    text: locked ? '' : mode === 'override' || mode === 'append' ? text : '',
+    clientPolicy,
+    promptMaskMode: locked ? 'off' : promptMaskMode,
+    allowedModels: [...allowedModels],
   })
 
   const { anthropicMembers, nonAnthropicMembers } = useMemo(() => {
@@ -183,10 +277,6 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
     const other = members.filter((m) => !anth.includes(m))
     return { anthropicMembers: anth, nonAnthropicMembers: other }
   }, [pool.members])
-
-  const allowedModelsDirty =
-    allowedModels.join('\0') !==
-    normalizePoolAllowedModelsList(pool.allowed_models).join('\0')
 
   // OpenAI / Google 分组池强锁 passthrough，但仍允许配置池级模型策略
   if (locked) {
@@ -222,7 +312,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
             size='sm'
             disabled={!allowedModelsDirty || saveMut.isPending}
             loading={saveMut.isPending}
-            onClick={() => saveMut.mutate()}
+            onClick={() => saveMut.mutate(buildSnapshot())}
           >
             <Save className='size-3.5' />
             保存模型策略
@@ -231,16 +321,6 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
       </div>
     )
   }
-
-  const dirty =
-    allowedModelsDirty ||
-    mode !== pool.system_prompt_mode ||
-    preset !== pool.system_prompt_preset ||
-    promptMaskMode !== normalizePromptMaskMode(pool.prompt_mask_mode) ||
-    (mode === 'override' || mode === 'append'
-      ? text !== (pool.system_prompt_text || '')
-      : false) ||
-    (mode === 'override' && clientPolicy !== pool.client_system_policy)
 
   return (
     <div className='space-y-5'>
@@ -521,7 +601,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
               setZeroConfirmOpen(true)
               return
             }
-            saveMut.mutate()
+            saveMut.mutate(buildSnapshot())
           }}
         >
           <Save className='size-3.5' />
@@ -533,7 +613,7 @@ export function PoolPromptTab({ pool }: { pool: SchedulerPool }) {
         open={zeroConfirmOpen}
         onOpenChange={setZeroConfirmOpen}
         confirmLabel='已知晓风险，确认保存'
-        onConfirm={() => saveMut.mutate()}
+        onConfirm={() => saveMut.mutate(buildSnapshot())}
       />
     </div>
   )

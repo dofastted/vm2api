@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   IntraTierStrategy,
@@ -60,6 +60,7 @@ import {
   SESSION_QUEUE_TIMEOUT_MIN_MS,
   SESSION_TTL_MAX_SECONDS,
   SESSION_TTL_MIN_SECONDS,
+  shouldResetPoolDraft,
   validateFallbackPool,
 } from './pool-rules'
 import {
@@ -69,6 +70,48 @@ import {
   schedulerStickyQueryOptions,
 } from './queries'
 import { TtlDurationInput } from './ttl-input'
+
+type StickySnapshot = {
+  machineEnabled: boolean
+  machineTtl: number
+  sessionEnabled: boolean
+  sessionTtl: number
+  overflowPolicy: SessionOverflowPolicy
+  busyWaitMs: number
+  sessionQueueMax: number
+  sessionQueueTimeoutMs: number
+  queueWaitMs: number
+  queueMax: number
+  strategy: IntraTierStrategy
+  idleFirstWindow: number | null
+  fallbackPoolId: string
+  allowCrossPrompt: boolean
+}
+
+function normalizedIdleFirstWindow(raw: string): number | null {
+  return raw.trim() === ''
+    ? null
+    : Math.min(86400, Math.max(0, Math.trunc(Number(raw) || 0)))
+}
+
+function stickySnapshotFromPool(pool: SchedulerPool): StickySnapshot {
+  return {
+    machineEnabled: pool.machine_sticky_enabled,
+    machineTtl: pool.machine_ttl_seconds,
+    sessionEnabled: pool.session_sticky_enabled,
+    sessionTtl: pool.session_ttl_seconds,
+    overflowPolicy: pool.session_overflow_policy,
+    busyWaitMs: pool.session_busy_wait_ms,
+    sessionQueueMax: pool.session_queue_max,
+    sessionQueueTimeoutMs: pool.session_queue_timeout_ms,
+    queueWaitMs: pool.queue_wait_ms,
+    queueMax: pool.queue_max,
+    strategy: pool.intra_tier_strategy,
+    idleFirstWindow: pool.unbound_idle_first_window_seconds ?? null,
+    fallbackPoolId: pool.fallback_pool_id || '',
+    allowCrossPrompt: pool.allow_cross_prompt_fallback,
+  }
+}
 
 const OVERFLOW_OPTIONS: Array<{
   value: SessionOverflowPolicy
@@ -97,69 +140,111 @@ const OVERFLOW_OPTIONS: Array<{
 export function PoolStickyTab({
   pool,
   allPools,
+  onDirtyChange,
 }: {
   pool: SchedulerPool
   allPools: SchedulerPool[]
+  onDirtyChange?: (dirty: boolean) => void
 }) {
   const qc = useQueryClient()
+  const [baseline, setBaseline] = useState<StickySnapshot>(() =>
+    stickySnapshotFromPool(pool)
+  )
   const [machineEnabled, setMachineEnabled] = useState(
-    pool.machine_sticky_enabled
+    () => baseline.machineEnabled
   )
-  const [machineTtl, setMachineTtl] = useState(pool.machine_ttl_seconds)
+  const [machineTtl, setMachineTtl] = useState(() => baseline.machineTtl)
   const [sessionEnabled, setSessionEnabled] = useState(
-    pool.session_sticky_enabled
+    () => baseline.sessionEnabled
   )
-  const [sessionTtl, setSessionTtl] = useState(pool.session_ttl_seconds)
+  const [sessionTtl, setSessionTtl] = useState(() => baseline.sessionTtl)
   const [overflowPolicy, setOverflowPolicy] = useState<SessionOverflowPolicy>(
-    pool.session_overflow_policy
+    () => baseline.overflowPolicy
   )
-  const [busyWaitMs, setBusyWaitMs] = useState(pool.session_busy_wait_ms)
-  const [sessionQueueMax, setSessionQueueMax] = useState(pool.session_queue_max)
+  const [busyWaitMs, setBusyWaitMs] = useState(() => baseline.busyWaitMs)
+  const [sessionQueueMax, setSessionQueueMax] = useState(
+    () => baseline.sessionQueueMax
+  )
   const [sessionQueueTimeoutMs, setSessionQueueTimeoutMs] = useState(
-    pool.session_queue_timeout_ms
+    () => baseline.sessionQueueTimeoutMs
   )
-  const [queueWaitMs, setQueueWaitMs] = useState(pool.queue_wait_ms)
-  const [queueMax, setQueueMax] = useState(pool.queue_max)
+  const [queueWaitMs, setQueueWaitMs] = useState(() => baseline.queueWaitMs)
+  const [queueMax, setQueueMax] = useState(() => baseline.queueMax)
   const [strategy, setStrategy] = useState<IntraTierStrategy>(
-    pool.intra_tier_strategy
+    () => baseline.strategy
   )
   const [idleFirstWindowInput, setIdleFirstWindowInput] = useState<string>(
     () =>
-      pool.unbound_idle_first_window_seconds == null
-        ? ''
-        : String(pool.unbound_idle_first_window_seconds)
+      baseline.idleFirstWindow == null ? '' : String(baseline.idleFirstWindow)
   )
   const [fallbackPoolId, setFallbackPoolId] = useState<string>(
-    pool.fallback_pool_id || ''
+    () => baseline.fallbackPoolId
   )
   const [allowCrossPrompt, setAllowCrossPrompt] = useState(
-    pool.allow_cross_prompt_fallback
+    () => baseline.allowCrossPrompt
   )
   const [resetConfirmOpen, setResetConfirmOpen] = useState(false)
   const [stickyKindFilter, setStickyKindFilter] = useState<
     'all' | 'machine' | 'session'
   >('all')
 
+  const dirty =
+    machineEnabled !== baseline.machineEnabled ||
+    machineTtl !== baseline.machineTtl ||
+    sessionEnabled !== baseline.sessionEnabled ||
+    sessionTtl !== baseline.sessionTtl ||
+    overflowPolicy !== baseline.overflowPolicy ||
+    (overflowPolicy === 'spill_immediately' ? 0 : busyWaitMs) !==
+      baseline.busyWaitMs ||
+    sessionQueueMax !== baseline.sessionQueueMax ||
+    sessionQueueTimeoutMs !== baseline.sessionQueueTimeoutMs ||
+    queueWaitMs !== baseline.queueWaitMs ||
+    queueMax !== baseline.queueMax ||
+    strategy !== baseline.strategy ||
+    normalizedIdleFirstWindow(idleFirstWindowInput) !==
+      baseline.idleFirstWindow ||
+    fallbackPoolId !== baseline.fallbackPoolId ||
+    allowCrossPrompt !== baseline.allowCrossPrompt
+
+  const syncedPoolId = useRef(pool.id)
   useEffect(() => {
-    setMachineEnabled(pool.machine_sticky_enabled)
-    setMachineTtl(pool.machine_ttl_seconds)
-    setSessionEnabled(pool.session_sticky_enabled)
-    setSessionTtl(pool.session_ttl_seconds)
-    setOverflowPolicy(pool.session_overflow_policy)
-    setBusyWaitMs(pool.session_busy_wait_ms)
-    setSessionQueueMax(pool.session_queue_max)
-    setSessionQueueTimeoutMs(pool.session_queue_timeout_ms)
-    setQueueWaitMs(pool.queue_wait_ms)
-    setQueueMax(pool.queue_max)
-    setStrategy(pool.intra_tier_strategy)
+    if (
+      !shouldResetPoolDraft({
+        dirty,
+        syncedPoolId: syncedPoolId.current,
+        nextPoolId: pool.id,
+      })
+    ) {
+      return
+    }
+    syncedPoolId.current = pool.id
+    const next = stickySnapshotFromPool(pool)
+    setBaseline(next)
+    setMachineEnabled(next.machineEnabled)
+    setMachineTtl(next.machineTtl)
+    setSessionEnabled(next.sessionEnabled)
+    setSessionTtl(next.sessionTtl)
+    setOverflowPolicy(next.overflowPolicy)
+    setBusyWaitMs(next.busyWaitMs)
+    setSessionQueueMax(next.sessionQueueMax)
+    setSessionQueueTimeoutMs(next.sessionQueueTimeoutMs)
+    setQueueWaitMs(next.queueWaitMs)
+    setQueueMax(next.queueMax)
+    setStrategy(next.strategy)
     setIdleFirstWindowInput(
-      pool.unbound_idle_first_window_seconds == null
-        ? ''
-        : String(pool.unbound_idle_first_window_seconds)
+      next.idleFirstWindow == null ? '' : String(next.idleFirstWindow)
     )
-    setFallbackPoolId(pool.fallback_pool_id || '')
-    setAllowCrossPrompt(pool.allow_cross_prompt_fallback)
-  }, [pool])
+    setFallbackPoolId(next.fallbackPoolId)
+    setAllowCrossPrompt(next.allowCrossPrompt)
+  }, [pool, dirty])
+
+  useEffect(() => {
+    onDirtyChange?.(dirty)
+  }, [dirty, onDirtyChange])
+
+  useEffect(() => {
+    return () => onDirtyChange?.(false)
+  }, [onDirtyChange])
 
   const stickyQ = useQuery({
     ...schedulerStickyQueryOptions({
@@ -183,34 +268,47 @@ export function PoolStickyTab({
   )
 
   const saveMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (submitted: StickySnapshot) =>
       updateSchedulerPool(pool.id, {
-        machine_sticky_enabled: machineEnabled,
-        machine_ttl_seconds: machineTtl,
-        session_sticky_enabled: sessionEnabled,
-        session_ttl_seconds: sessionTtl,
-        session_overflow_policy: overflowPolicy,
-        session_busy_wait_ms:
-          overflowPolicy === 'spill_immediately' ? 0 : busyWaitMs,
-        session_queue_max: sessionQueueMax,
-        session_queue_timeout_ms: sessionQueueTimeoutMs,
-        queue_wait_ms: queueWaitMs,
-        queue_max: queueMax,
-        intra_tier_strategy: strategy,
-        unbound_idle_first_window_seconds:
-          idleFirstWindowInput.trim() === ''
-            ? null
-            : Math.min(
-                86400,
-                Math.max(0, Math.trunc(Number(idleFirstWindowInput) || 0))
-              ),
-        fallback_pool_id: fallbackPoolId || null,
-        allow_cross_prompt_fallback: isPromptLockedProvider(pool.provider_scope)
-          ? false
-          : allowCrossPrompt,
+        machine_sticky_enabled: submitted.machineEnabled,
+        machine_ttl_seconds: submitted.machineTtl,
+        session_sticky_enabled: submitted.sessionEnabled,
+        session_ttl_seconds: submitted.sessionTtl,
+        session_overflow_policy: submitted.overflowPolicy,
+        session_busy_wait_ms: submitted.busyWaitMs,
+        session_queue_max: submitted.sessionQueueMax,
+        session_queue_timeout_ms: submitted.sessionQueueTimeoutMs,
+        queue_wait_ms: submitted.queueWaitMs,
+        queue_max: submitted.queueMax,
+        intra_tier_strategy: submitted.strategy,
+        unbound_idle_first_window_seconds: submitted.idleFirstWindow,
+        fallback_pool_id: submitted.fallbackPoolId || null,
+        allow_cross_prompt_fallback: submitted.allowCrossPrompt,
       }),
-    onSuccess: async () => {
+    onSuccess: async (savedPool, submitted) => {
       toast.success('粘性、队列与溢出策略已保存')
+      const next =
+        savedPool?.id === pool.id
+          ? stickySnapshotFromPool(savedPool)
+          : submitted
+      syncedPoolId.current = pool.id
+      setBaseline(submitted)
+      setBusyWaitMs((prev) =>
+        prev === submitted.busyWaitMs ? next.busyWaitMs : prev
+      )
+      setIdleFirstWindowInput((prev) =>
+        normalizedIdleFirstWindow(prev) === submitted.idleFirstWindow
+          ? next.idleFirstWindow == null
+            ? ''
+            : String(next.idleFirstWindow)
+          : prev
+      )
+      setAllowCrossPrompt((prev) =>
+        prev === submitted.allowCrossPrompt ? next.allowCrossPrompt : prev
+      )
+      if (savedPool?.id === pool.id) {
+        qc.setQueryData(schedulerPoolDetailKey(pool.id), savedPool)
+      }
       await Promise.all([
         qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
         qc.invalidateQueries({
@@ -254,28 +352,6 @@ export function PoolStickyTab({
     },
     onError: (err: Error) => toast.error(err.message),
   })
-
-  const dirty =
-    machineEnabled !== pool.machine_sticky_enabled ||
-    machineTtl !== pool.machine_ttl_seconds ||
-    sessionEnabled !== pool.session_sticky_enabled ||
-    sessionTtl !== pool.session_ttl_seconds ||
-    overflowPolicy !== pool.session_overflow_policy ||
-    (overflowPolicy === 'spill_immediately' ? 0 : busyWaitMs) !==
-      pool.session_busy_wait_ms ||
-    sessionQueueMax !== pool.session_queue_max ||
-    sessionQueueTimeoutMs !== pool.session_queue_timeout_ms ||
-    queueWaitMs !== pool.queue_wait_ms ||
-    queueMax !== pool.queue_max ||
-    strategy !== pool.intra_tier_strategy ||
-    (idleFirstWindowInput.trim() === ''
-      ? null
-      : Math.min(
-          86400,
-          Math.max(0, Math.trunc(Number(idleFirstWindowInput) || 0))
-        )) !== (pool.unbound_idle_first_window_seconds ?? null) ||
-    (fallbackPoolId || null) !== (pool.fallback_pool_id || null) ||
-    allowCrossPrompt !== pool.allow_cross_prompt_fallback
 
   return (
     <div className='space-y-5'>
@@ -699,7 +775,28 @@ export function PoolStickyTab({
             size='sm'
             disabled={!dirty || !fallbackCheck.ok || saveMut.isPending}
             loading={saveMut.isPending}
-            onClick={() => saveMut.mutate()}
+            onClick={() =>
+              saveMut.mutate({
+                machineEnabled,
+                machineTtl,
+                sessionEnabled,
+                sessionTtl,
+                overflowPolicy,
+                busyWaitMs:
+                  overflowPolicy === 'spill_immediately' ? 0 : busyWaitMs,
+                sessionQueueMax,
+                sessionQueueTimeoutMs,
+                queueWaitMs,
+                queueMax,
+                strategy,
+                idleFirstWindow:
+                  normalizedIdleFirstWindow(idleFirstWindowInput),
+                fallbackPoolId,
+                allowCrossPrompt: isPromptLockedProvider(pool.provider_scope)
+                  ? false
+                  : allowCrossPrompt,
+              })
+            }
           >
             <Save className='size-3.5' />
             保存策略更改

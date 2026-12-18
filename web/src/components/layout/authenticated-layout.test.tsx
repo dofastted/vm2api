@@ -1,7 +1,14 @@
-import type { CSSProperties, ReactNode } from 'react'
+import type {
+  ButtonHTMLAttributes,
+  CSSProperties,
+  ElementType,
+  ReactNode,
+} from 'react'
 import type * as ReactModule from 'react'
+import { QueryClient } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { LS_TOKEN } from '@/lib/session'
 import { ThemeSwitch } from '@/components/theme-switch'
 import { AuthenticatedLayout } from './authenticated-layout'
 
@@ -10,6 +17,10 @@ const mocks = vi.hoisted(() => ({
   backendMode: 'standalone' as 'standalone' | 'afo',
   effects: [] as (() => void)[],
   navigate: vi.fn(),
+  invalidate: vi.fn(async () => {}),
+  removeQueries: vi.fn(),
+  captureButtons: false,
+  buttons: [] as Array<ButtonHTMLAttributes<HTMLButtonElement>>,
   isMobile: false,
   theme: 'system' as 'dark' | 'light' | 'system',
   resolvedTheme: 'dark' as 'dark' | 'light',
@@ -20,8 +31,38 @@ vi.mock('react', async (importOriginal) => ({
   ...(await importOriginal<typeof ReactModule>()),
   useEffect: (effect: () => void) => mocks.effects.push(effect),
 }))
-vi.mock('@tanstack/react-query', () => ({
-  queryOptions: <T,>(opts: T) => opts,
+
+function captureAuthButtons<Rest extends unknown[], Result>(
+  jsx: (type: ElementType, props: unknown, ...rest: Rest) => Result
+) {
+  return (type: ElementType, props: unknown, ...rest: Rest) => {
+    if (mocks.captureButtons && type === 'button') {
+      mocks.buttons.push(props as ButtonHTMLAttributes<HTMLButtonElement>)
+    }
+    return jsx(type, props, ...rest)
+  }
+}
+
+vi.mock('react/jsx-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-runtime')>()
+  return {
+    ...actual,
+    jsx: captureAuthButtons(actual.jsx),
+    jsxs: captureAuthButtons(actual.jsxs),
+  }
+})
+
+vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-dev-runtime')>()
+  return {
+    ...actual,
+    jsxDEV: captureAuthButtons(actual.jsxDEV),
+  }
+})
+
+vi.mock('@tanstack/react-query', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-query')>()),
+  useQueryClient: () => ({ removeQueries: mocks.removeQueries }),
   useQuery: () => ({
     data: {
       guide_used: mocks.guideUsed,
@@ -33,9 +74,17 @@ vi.mock('@tanstack/react-query', () => ({
     },
   }),
 }))
-vi.mock('@tanstack/react-router', () => ({
+vi.mock('@tanstack/react-router', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@tanstack/react-router')>()),
+  createFileRoute: () => (options: unknown) => ({ options }),
+  redirect: (options: unknown) => ({ isRedirect: true, options }),
   Outlet: () => <main>requested page</main>,
   useNavigate: () => mocks.navigate,
+  useRouter: () => ({
+    invalidate: mocks.invalidate,
+    history: { go: vi.fn() },
+  }),
+  useRouterState: () => '/crag-subscription',
 }))
 vi.mock('@/lib/cookies', () => ({ getCookie: () => undefined }))
 vi.mock('@/hooks/use-mobile', () => ({
@@ -290,5 +339,135 @@ describe('mobile shell primitives', () => {
     expect(overrideClasses).not.toContain('overflow-y-auto')
     expect(overrideClasses).not.toContain('sm:p-6')
     expect(overrideClasses).not.toContain('p-4')
+  })
+
+  it('shows cold-start skeleton and retryable error on _authenticated route guard while preserving 401/role redirects', async () => {
+    const { AuthenticatedError } =
+      await import('@/features/auth/authenticated-route-shell')
+    const { Route } = await import('@/routes/_authenticated/route')
+
+    const opts = Route.options as {
+      pendingMs?: number
+      pendingMinMs?: number
+      pendingComponent?: () => ReactNode
+      errorComponent?: typeof AuthenticatedError
+      beforeLoad?: (ctx: {
+        context: { queryClient: QueryClient }
+        location: { pathname: string; href: string }
+        preload: boolean
+      }) => Promise<unknown>
+    }
+    expect(opts.pendingComponent).toBeDefined()
+    expect(opts.errorComponent).toBeDefined()
+    expect(opts.pendingMs).toBe(150)
+
+    const Pending = opts.pendingComponent!
+    const pendingHtml = renderToStaticMarkup(<Pending />)
+    expect(pendingHtml).toContain('<main')
+    expect(pendingHtml).toContain('aria-busy="true"')
+
+    const storage = new Map([[LS_TOKEN, 'panel-token']])
+    vi.stubGlobal('location', { hostname: 'console.example' })
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, v),
+      removeItem: (k: string) => storage.delete(k),
+    })
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: 'upstream 503' } }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: { message: 'upstream 503' } }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      )
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            user: 'alice',
+            role: 'admin',
+            views: ['overview', 'crag-subscription'],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: 0 } },
+    })
+
+    // 1. 冷启动 /me 返回 503：beforeLoad 抛出错误交给 AuthenticatedError，而非跳走或白屏
+    const firstErr = await opts
+      .beforeLoad?.({
+        context: { queryClient },
+        location: {
+          pathname: '/crag-subscription',
+          href: '/crag-subscription',
+        },
+        preload: false,
+      })
+      .then(
+        () => null,
+        (e: unknown) => e
+      )
+    expect(firstErr).toBeInstanceOf(Error)
+    expect((firstErr as Error).message).toContain('upstream 503')
+
+    const reset = vi.fn()
+    mocks.captureButtons = true
+    mocks.buttons = []
+    mocks.removeQueries.mockReset()
+    mocks.invalidate.mockClear()
+    const errorHtml = renderToStaticMarkup(
+      <AuthenticatedError error={firstErr} reset={reset} />
+    )
+    mocks.captureButtons = false
+    expect(errorHtml).toContain('加载失败')
+    expect(errorHtml).toContain('upstream 503')
+    expect(errorHtml).toContain('重试')
+
+    // 2. 点击重试 -> 清理失败缓存、重置边界、重新执行路由守卫
+    const retryBtn = mocks.buttons.find((b) =>
+      renderToStaticMarkup(<>{b.children}</>).includes('重试')
+    )
+    expect(retryBtn).toBeDefined()
+    retryBtn?.onClick?.({} as never)
+    await Promise.resolve()
+    expect(mocks.removeQueries).toHaveBeenCalledWith({
+      queryKey: ['panel', 'me'],
+    })
+    expect(reset).toHaveBeenCalledOnce()
+    expect(mocks.invalidate).toHaveBeenCalledWith({ forcePending: true })
+
+    // 3. 分包资源加载失败（asset 错误）时给出中文刷新提示并调用 window.location.reload()
+    const reload = vi.fn()
+    vi.stubGlobal('window', { location: { reload } })
+    mocks.captureButtons = true
+    mocks.buttons = []
+    const assetHtml = renderToStaticMarkup(
+      <AuthenticatedError
+        error={
+          new Error('Failed to fetch dynamically imported module: chunk.js')
+        }
+        reset={reset}
+      />
+    )
+    mocks.captureButtons = false
+    expect(assetHtml).toContain('页面资源加载失败')
+    expect(assetHtml).toContain('刷新页面')
+    const reloadBtn = mocks.buttons.find((b) =>
+      renderToStaticMarkup(<>{b.children}</>).includes('刷新页面')
+    )
+    expect(reloadBtn).toBeDefined()
+    reloadBtn?.onClick?.({} as never)
+    expect(reload).toHaveBeenCalledOnce()
   })
 })
