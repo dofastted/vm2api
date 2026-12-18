@@ -19,6 +19,7 @@ import {
 } from '@/components/ui/dialog'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { meQueryOptions } from '@/features/auth/queries'
+import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
@@ -62,7 +63,7 @@ function errorText(value: unknown): string {
   return String(value)
 }
 
-async function invalidateFleet(qc: QueryClient) {
+async function invalidateFleet(qc: QueryClient, includeGemini = false) {
   await Promise.all([
     qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
@@ -73,6 +74,9 @@ async function invalidateFleet(qc: QueryClient) {
         q.queryKey[0] === 'panel' &&
         q.queryKey[1] === 'vm',
     }),
+    ...(includeGemini
+      ? [qc.invalidateQueries({ queryKey: GEMINI_INVENTORY_KEY })]
+      : []),
   ])
 }
 
@@ -85,7 +89,7 @@ export function FleetActions() {
   const [kernelOpen, setKernelOpen] = useState(false)
   const [kernelMode, setKernelMode] = useState<'keep' | 'traits'>('keep')
   const refresh = useMutation({
-    mutationFn: () => invalidateFleet(qc),
+    mutationFn: () => invalidateFleet(qc, canManage),
     onSuccess: () => toast.success('已刷新'),
   })
   const probe = useMutation({
@@ -111,7 +115,7 @@ export function FleetActions() {
       } else {
         toast.success(`探测完成 ${ok}/${items.length}`)
       }
-      await invalidateFleet(qc)
+      await invalidateFleet(qc, canManage)
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -133,7 +137,7 @@ export function FleetActions() {
         toast.success(`${label} ${ok}/${total}`)
       }
       setFleetOpen(false)
-      await invalidateFleet(qc)
+      await invalidateFleet(qc, canManage)
     },
     onError: (error: Error) => toast.error(error.message),
   })
@@ -163,7 +167,7 @@ export function FleetActions() {
         report ? `kernel 重装 ${syncReportSummary(report)}` : error.message
       )
     },
-    onSettled: () => invalidateFleet(qc),
+    onSettled: () => invalidateFleet(qc, canManage),
   })
 
   return (
