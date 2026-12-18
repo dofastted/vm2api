@@ -3337,7 +3337,7 @@ pub(super) async fn execute_unified_prev_response_preserves_custom_tool_result_a
     srv.abort();
 }
 
-pub(super) async fn execute_unified_codex_astra_responses_lite_passthrough_1to1() {
+pub(super) async fn run_codex_astra_stream(truncate_first: bool) {
     use http_body_util::BodyExt;
     use scheduler_core::{EngineOptions, SchedulerEngine};
     use scheduler_proto::{
@@ -3412,13 +3412,23 @@ pub(super) async fn execute_unified_codex_astra_responses_lite_passthrough_1to1(
                 .map(|c| c.to_bytes())
                 .unwrap_or_default();
             let body_val: Value = serde_json::from_slice(&body_bytes).unwrap();
-            cap.lock().unwrap().push((body_val, hdrs));
-            let sse = concat!(
+            let first = {
+                let mut requests = cap.lock().unwrap();
+                requests.push((body_val, hdrs));
+                requests.len() == 1
+            };
+            let sse = if truncate_first && first {
+                concat!(
+                    "event: response.output_text.delta\n",
+                    r#"data: {"type":"response.output_text.delta","output_index":0,"content_index":0,"item_id":"msg_test","delta":"partial"}"#,
+                    "\n\n",
+                )
+            } else { concat!(
                 "event: response.created\n",
                 "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_astra_1\",\"object\":\"response\",\"status\":\"in_progress\",\"model\":\"gpt-6.3-astra\"}}\n\n",
                 "event: response.completed\n",
                 "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_astra_1\",\"object\":\"response\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":4}}}\n\n",
-            );
+            ) };
             http::Response::builder()
                 .status(200)
                 .header("content-type", "text/event-stream")
@@ -3486,6 +3496,20 @@ pub(super) async fn execute_unified_codex_astra_responses_lite_passthrough_1to1(
 
     let slot_uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
     let down_uuid = "11111111-2222-4333-8444-555555555555";
+    let root = std::env::temp_dir().join(format!("codex-astra-{}", uuid::Uuid::new_v4()));
+    let (profile, identity) = if truncate_first {
+        (
+            root.join("vms/cvm-astra.json"),
+            json!({"codex":{"installation_id":""}, "device_id":slot_uuid}),
+        )
+    } else {
+        (
+            root.join("data/computers/cvm-astra/computer-profile.json"),
+            json!({"device":{"installation_id":slot_uuid}}),
+        )
+    };
+    std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+    std::fs::write(profile, identity.to_string()).unwrap();
     let fleet = Arc::new(AstraFleetStore {
         routing: json!({
             "codex": {
@@ -3498,17 +3522,18 @@ pub(super) async fn execute_unified_codex_astra_responses_lite_passthrough_1to1(
             node_key: CompactString::const_new("codex_vm:cvm-astra"),
             dataplane: CompactString::const_new("http_mock"),
             account_id: Some(CompactString::const_new("acct-astra")),
-            fingerprint_machine_id: Some(CompactString::const_new(slot_uuid)),
+            fingerprint_machine_id: Some("0123456789abcdef0123456789abcdef".into()),
             proxy_url: Some(mock_url),
             schedulable: true,
             ..Default::default()
         }],
     });
+    let logs = Arc::new(super::support::CaptureLogSink::new());
     let runner = FailoverRunner::new(
         Arc::clone(&eng),
         Arc::new(QaTestAuthStore),
         fleet.clone(),
-        Arc::new(QaTestLogSink),
+        logs.clone(),
         Arc::new(QaAllowAllGate),
         Arc::new(crate::crag_uds::CragUdsClient::new(
             std::path::PathBuf::from("/virtual"),
@@ -3518,7 +3543,12 @@ pub(super) async fn execute_unified_codex_astra_responses_lite_passthrough_1to1(
         Arc::new(crate::api_direct::ApiDirectClient::new(
             Duration::from_secs(5),
         )),
-    );
+    )
+    .with_codex_client(Arc::new(crate::codex_uds::CodexUdsClient::new(
+        root.clone(),
+        fleet,
+        Arc::new(crate::api_direct::ApiDirectClient::default()),
+    )));
 
     let mut hdrs = HeaderMap::new();
     hdrs.insert(
@@ -3542,6 +3572,7 @@ pub(super) async fn execute_unified_codex_astra_responses_lite_passthrough_1to1(
     let req_body = serde_json::to_vec(&json!({
         "model": "gpt-6.3-astra",
         "stream": true,
+        "log_id": "private-log",
         "store": false,
         "tools": [],
         "tool_choice": "auto",
@@ -3562,14 +3593,14 @@ pub(super) async fn execute_unified_codex_astra_responses_lite_passthrough_1to1(
     }))
     .unwrap();
 
-    let out = runner
-        .execute_unified(UnifiedRequestContext {
-            request_id: CompactString::const_new("req-astra-e2e"),
+    let run = |request_id, headers, raw_body| {
+        runner.execute_unified(UnifiedRequestContext {
+            request_id,
             endpoint_kind: InboundEndpointKind::OpenAiResponsesHttp,
             method: "POST".to_owned(),
             path: "/v1/responses".to_owned(),
-            headers: hdrs,
-            raw_body: Bytes::from(req_body),
+            headers,
+            raw_body,
             api_key: ApiKeyAuthRecord {
                 id: CompactString::const_new("ak-astra"),
                 status: CompactString::const_new("active"),
@@ -3579,18 +3610,70 @@ pub(super) async fn execute_unified_codex_astra_responses_lite_passthrough_1to1(
             device_id: None,
             enabled_platforms: EnabledTargetPlatforms::all(),
         })
-        .await
-        .unwrap();
-    if let UnifiedExecutionOutcome::Stream(mut s) = out {
-        assert_eq!(s.status, StatusCode::OK);
-        while s.body_rx.recv().await.is_some() {}
-    } else {
-        panic!("expected Stream 200 OK");
+    };
+    for attempt in 0..=usize::from(truncate_first) {
+        let id = CompactString::from(format!("req-astra-{attempt}"));
+        let out = run(id, hdrs.clone(), Bytes::copy_from_slice(&req_body))
+            .await
+            .unwrap();
+        if let UnifiedExecutionOutcome::Stream(mut s) = out {
+            assert_eq!(s.status, StatusCode::OK);
+            let mut body = Vec::new();
+            while let Some(chunk) = s.body_rx.recv().await {
+                body.extend_from_slice(&chunk);
+            }
+            let text = String::from_utf8_lossy(&body);
+            if truncate_first && attempt == 0 {
+                assert!(text.contains("partial"));
+                assert!(!text.contains("response.completed"));
+            } else {
+                assert!(text.contains("response.completed"));
+            }
+        } else {
+            panic!("expected Stream 200 OK");
+        }
     }
-
+    if !truncate_first {
+        let body =
+            Bytes::from_static(br#"{"model":"gpt-6.3-astra","stream":false,"input":"hello"}"#);
+        let mut headers = HeaderMap::new();
+        headers.insert("x-kin-machine-id", "machine-b".parse().unwrap());
+        let (with_machine, without) = tokio::join!(
+            run("req-b".into(), headers, body.clone()),
+            run("req-c".into(), HeaderMap::new(), body)
+        );
+        for reply in [with_machine, without] {
+            let UnifiedExecutionOutcome::Immediate(resp) = reply.unwrap() else {
+                panic!("expected non-stream")
+            };
+            assert_eq!(resp.status, StatusCode::OK);
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
     let caps = captured.lock().unwrap();
-    assert_eq!(caps.len(), 1);
+    assert_eq!(caps.len(), if truncate_first { 2 } else { 3 });
     let (sent_body, sent_hdrs) = &caps[0];
+    for (body, headers) in caps.iter() {
+        assert_eq!(headers["x-codex-installation-id"], slot_uuid);
+        assert!(!headers.contains_key("x-kin-machine-id"));
+        assert!(!body.to_string().contains("private-log"));
+        assert_eq!(
+            body["client_metadata"]["x-codex-installation-id"],
+            slot_uuid
+        );
+    }
+    if !truncate_first {
+        let rows = logs.take_usage_rows();
+        for (id, device) in [
+            ("req-astra-0", Some(down_uuid)),
+            ("req-b", Some("machine-b")),
+            ("req-c", None),
+        ] {
+            let row = rows.iter().find(|row| row.request_id == id).unwrap();
+            assert_eq!(row.inbound_device_id.as_deref(), device);
+            assert!(!row.id.is_empty());
+        }
+    }
     assert!(sent_body.get("instructions").is_none());
     assert_eq!(sent_body["tools"], json!([]));
     assert_eq!(sent_body["tool_choice"], json!("auto"));

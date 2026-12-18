@@ -224,6 +224,37 @@ fn seed_scheduler_quota(engine: &SchedulerEngine, book: &AccountQuotaBook) {
     );
 }
 
+/// While the Rust dataplane owns Codex the control plane omits dynamic Codex quota telemetry:
+/// re-enter each slot's persisted GPT quota reading (vm.json merged with `codex_slot_runtime`).
+async fn seed_scheduler_codex_quota(engine: &SchedulerEngine, store: &Vm2Store, vms_dir: &str) {
+    let runtime_repo = store.codex_slot_runtime();
+    let mut slots = Vec::new();
+    for (_, rec) in scan_vm_records(vms_dir).0 {
+        let vm = vm_value(&rec);
+        if !vm2_schedcfg::codex::is_codex_vm(&vm) {
+            continue;
+        }
+        let id = vm.get("id").and_then(Value::as_str).unwrap_or_default();
+        let runtime = match runtime_repo.get(id).await {
+            Ok(row) => row.and_then(|r| serde_json::to_value(r).ok()),
+            Err(e) => {
+                warn!(vm_id = id, error = %e, "[quota] codex_slot_runtime read failed; seeding from vm.json");
+                None
+            }
+        };
+        slots.push((vm, runtime));
+    }
+    let seeded = crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots(
+        engine,
+        slots,
+        now_ms(),
+    );
+    info!(
+        seeded,
+        "[quota] persisted Codex readings seeded into the scheduler"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ControlPlaneRuntime
 
@@ -569,6 +600,9 @@ impl ControlPlaneRuntime {
         if cfg.dataplane_platforms.anthropic {
             seed_scheduler_quota(&engine, &account_quota_book);
         }
+        if cfg.dataplane_platforms.codex {
+            seed_scheduler_codex_quota(&engine, &vm2_store, &vm_store.vms_dir()).await;
+        }
         let _ = routing_hooks.usage_plane.set(Arc::clone(&usage_plane));
         {
             let uc = Arc::clone(&usage_plane.cache);
@@ -651,6 +685,20 @@ impl ControlPlaneRuntime {
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
         });
+        // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
+        // same `queryOpenaiQuota(rotate)` hop as `openai-quota/refresh`.
+        {
+            let cp = Arc::clone(&cp_routes_state);
+            let _ = usage_plane
+                .host
+                .codex_quota
+                .set(Arc::new(move |vm_id: String| {
+                    let cp = Arc::clone(&cp);
+                    Box::pin(async move {
+                        crate::cp_routes::vm_codex::query_openai_quota_for_slot(&cp, &vm_id).await
+                    })
+                }));
+        }
 
         // 9. Scheduler event hub, `GateRebuild` mutation observer, `LateMonitors`, and full
         //    `cp_wire::panel::build` assembly.

@@ -44,7 +44,7 @@ impl SchedulerView for Sched {
     async fn sync_config_now(&self, reason: &str) {
         self.syncs.lock().push(reason.to_owned());
     }
-    async fn clear_restriction(&self, env_id: &str) {
+    async fn credential_replaced(&self, env_id: &str) {
         self.cleared.lock().push(env_id.to_owned());
     }
 }
@@ -156,6 +156,11 @@ impl HostApi for FakeHost {
                 } else {
                     0
                 };
+                // The real host preserves completed_at when there is no step to retry.
+                if start == steps.len() {
+                    drop(env);
+                    return Ok(self.answer());
+                }
                 for s in &steps[start..] {
                     ob["steps"][*s] = json!({"status": "pending"});
                 }
@@ -774,6 +779,34 @@ async fn smoke_failure_then_retry_resumes_from_failed_step_and_releases() {
     wait_until(|| sched.cleared.lock().len() == 1).await;
     let data = get_onboarding(&p).await;
     assert_eq!(data["environment"]["schedulable"], json!(true));
+}
+
+#[tokio::test]
+async fn completed_onboarding_empty_retry_keeps_existing_restrictions() {
+    let mut env = base_env("authorized");
+    env["onboarding"] = json!({
+        "status": "completed", "completed_at": "2026-01-01T00:00:00Z",
+        "steps": {
+            "init": {"status": "completed"},
+            "probe_models": {"status": "completed"},
+            "smoke_chat": {"status": "completed"}
+        }
+    });
+    let host = FakeHost::new(env);
+    let sched = Arc::new(Sched::default());
+    let p = panel(host.clone(), sched.clone());
+    let ans = p
+        .handle(&PanelRequest::new("POST", &onboarding_path("/retry")).with_body("{}"))
+        .await
+        .unwrap();
+    assert_eq!(ans.status, 200);
+    assert_eq!(ans.body.unwrap()["data"]["started"], false);
+    assert!(host.payload_of("onboarding-step").is_empty());
+    assert!(
+        sched.cleared.lock().is_empty(),
+        "no credential was replaced"
+    );
+    assert!(sched.syncs.lock().is_empty());
 }
 
 #[tokio::test]

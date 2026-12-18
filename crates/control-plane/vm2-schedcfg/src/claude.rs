@@ -587,3 +587,43 @@ pub fn build_claude_node(
         auto_tier_part,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vm_with_active_hours(tz: &str) -> Value {
+        json!({ "policy": { "active_hours": {
+            "start": "09:00", "end": "18:00", "timezone": tz, "days": [1, 2, 3, 4, 5]
+        } } })
+    }
+
+    #[test]
+    fn active_hours_window_uses_the_configured_non_utc_zone() {
+        // 2026-12-17T16:00:00Z = 2026-12-18 00:00 Asia/Shanghai.
+        let now = 1_797_523_200_000.0;
+        let w = build_active_hours_window(&vm_with_active_hours("Asia/Shanghai"), now).unwrap();
+        assert_eq!(w["timezone"], "Asia/Shanghai");
+        assert_eq!(w["utc_offset_minutes"].as_f64(), Some(480.0));
+        assert_eq!(w["start"], "09:00");
+        assert_eq!(w["end"], "18:00");
+        assert_eq!(w["days"], json!([1, 2, 3, 4, 5]));
+
+        // DST-observing zone: EST in winter, EDT in summer (2026-07-01T12:00:00Z).
+        let ny = vm_with_active_hours("America/New_York");
+        let winter = build_active_hours_window(&ny, now).unwrap();
+        assert_eq!(winter["utc_offset_minutes"].as_f64(), Some(-300.0));
+        let summer = build_active_hours_window(&ny, 1_782_907_200_000.0).unwrap();
+        assert_eq!(summer["utc_offset_minutes"].as_f64(), Some(-240.0));
+    }
+
+    #[test]
+    fn active_hours_window_falls_back_to_utc_for_invalid_zones() {
+        let now = 1_797_523_200_000.0;
+        for tz in ["../../etc/passwd", "Not/AZone", ""] {
+            let w = build_active_hours_window(&vm_with_active_hours(tz), now).unwrap();
+            assert_eq!(w["timezone"], "UTC", "{tz:?}");
+            assert_eq!(w["utc_offset_minutes"].as_f64(), Some(0.0), "{tz:?}");
+        }
+    }
+}

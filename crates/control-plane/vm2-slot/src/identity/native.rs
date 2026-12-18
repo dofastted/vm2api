@@ -824,6 +824,8 @@ pub fn create_unified_computer_identity(
             taken_usernames: None,
             telemetry,
             force,
+            custom_input: None,
+            custom_input_error: None,
         },
         ce,
     )?;

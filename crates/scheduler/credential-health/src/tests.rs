@@ -817,6 +817,71 @@ fn gemini_tier_recheck_never_launders_other_credential_faults_or_clears_capacity
 }
 
 #[test]
+fn gemini_structured_location_reason_precedes_generic_403() {
+    for reason in [
+        "UNSUPPORTED_REGION",
+        "LOCATION_NOT_SUPPORTED",
+        "USER_LOCATION_UNSUPPORTED",
+    ] {
+        let obs = gemini::observe(
+            Origin {
+                channel: Channel::GeminiHost,
+                source: Source::Inference,
+                observed_at_ms: 1000,
+            },
+            &serde_json::from_value(serde_json::json!({
+                "http_status": 403, "error_code": "auth_dead", "upstream_reason": reason
+            }))
+            .unwrap(),
+        );
+        assert_eq!(obs.signals[0].code, LocationUnsupported, "{reason}");
+    }
+}
+
+#[test]
+fn gemini_health_auth_failures_require_reauthorization() {
+    for code in [
+        "auth_dead",
+        "gemini_auth_failed",
+        "reauth_required",
+        "crag_license_denied",
+        "license_invalid",
+    ] {
+        let obs = gemini::observe(
+            Origin {
+                channel: Channel::GeminiHost,
+                source: Source::Inference,
+                observed_at_ms: 1000,
+            },
+            &serde_json::from_value(serde_json::json!({"http_status":403,"error_code":code}))
+                .unwrap(),
+        );
+        assert_eq!(obs.signals.first().map(|s| s.code), Some(Reauth), "{code}");
+    }
+}
+
+#[test]
+fn gemini_generic_403_is_not_credential_evidence() {
+    let origin = Origin {
+        channel: Channel::GeminiHost,
+        source: Source::Inference,
+        observed_at_ms: 1000,
+    };
+    for code in ["upstream_403", "upstream_403_empty", "PERMISSION_DENIED"] {
+        let obs = gemini::observe(
+            origin,
+            &serde_json::from_value(json!({"http_status":403,"error_code":code})).unwrap(),
+        );
+        assert!(obs.signals.is_empty(), "{code}");
+    }
+    let unauthorized = gemini::observe(
+        origin,
+        &serde_json::from_value(json!({"http_status":401})).unwrap(),
+    );
+    assert_eq!(unauthorized.signals[0].code, Reauth);
+}
+
+#[test]
 fn gemini_503_model_capacity_exhausted_and_action_urls() {
     let origin = Origin {
         channel: Channel::GeminiHost,

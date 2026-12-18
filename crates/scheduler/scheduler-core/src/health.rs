@@ -507,6 +507,19 @@ pub fn apply_failure(
         return FailureVerdict::Recorded;
     };
 
+    if gemini_environment_conflict(lease.node_type, failure) {
+        // A stale host snapshot can advertise a removed or onboarding environment.
+        // Give discovery time to catch up without treating it as a revoked account.
+        let mut st = node_rt.inner.lock();
+        let until = now_ms.saturating_add(3_000);
+        if st.node_cooldown_until_ms < until {
+            st.node_cooldown_until_ms = until;
+            st.node_cooldown_reason = Some(CompactString::const_new("gemini_environment_conflict"));
+            st.sync_fast(&node_rt.fast);
+        }
+        return FailureVerdict::Recorded;
+    }
+
     if let Some(qh) = &failure.quota_headers {
         apply_quota_headers(&node_rt, qh);
     }
@@ -677,7 +690,16 @@ pub fn apply_failure(
                     || failure
                         .retry_after_sec
                         .is_some_and(|s| s >= ANTI_AVALANCHE_LONG_RETRY_AFTER_SEC);
-                let wants_cooldown = api_endpoint_timed_cooldown
+                // A Gemini group suppresses the node-wide sink even when Google
+                // supplies neither RetryInfo nor a reset. Use its scoped ladder.
+                let gemini_group = lease.node_type == NodeType::GeminiEnv
+                    && lease
+                        .quota_group
+                        .as_deref()
+                        .and_then(format_quota_group_scope)
+                        .is_some();
+                let wants_cooldown = gemini_group
+                    || api_endpoint_timed_cooldown
                     || failure.cooldown_scope.is_some()
                     || header_reset_ms.is_some()
                     || retry_ms.is_some_and(|ms| ms >= 2_000)
@@ -723,11 +745,7 @@ pub fn apply_failure(
                         .error_signature
                         .as_deref()
                         .is_some_and(|sig| sig.trim().eq_ignore_ascii_case("fable_rate_limited"))
-                    || (lease.node_type == NodeType::GeminiEnv
-                        && lease
-                            .quota_group
-                            .as_deref()
-                            .is_some_and(|g| format_quota_group_scope(g).is_some()));
+                    || gemini_group;
                 if api_endpoint_timed_cooldown {
                     st.sink_seq = 0;
                     st.sink_is_rate_limit = false;
@@ -1148,24 +1166,34 @@ pub fn apply_failure(
             }
             ErrorClass::AuthError => {
                 let reason = CompactString::const_new("auth_error");
-                let step = if lease.is_probe_one {
-                    st.node_cooldown_step
-                } else {
-                    let s = st.node_cooldown_step;
+                // Start at the first durable step, advancing the stored cursor as
+                // well as the duration so consecutive denials reach 300s and 600s.
+                let durable = gemini_durable_auth_penalty(lease.node_type, failure);
+                let mut step = st.node_cooldown_step as usize;
+                if durable {
+                    step = step.max(
+                        NODE_COOLDOWN_LADDER_MS
+                            .partition_point(|&ms| ms <= LONG_COOLDOWN_PERSIST_THRESHOLD_MS),
+                    );
+                }
+                step = step.min(NODE_COOLDOWN_LADDER_MS.len() - 1);
+                if !lease.is_probe_one {
                     st.node_cooldown_step =
-                        (st.node_cooldown_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                    s
-                };
+                        (step + 1).min(NODE_COOLDOWN_LADDER_MS.len() - 1) as u32;
+                }
+                let ladder_ms = NODE_COOLDOWN_LADDER_MS[step];
                 let dur_ms = failure
                     .quota_headers
                     .as_ref()
                     .and_then(|q| q.resets_at_ms)
                     .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                     .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
-                    .unwrap_or(
-                        NODE_COOLDOWN_LADDER_MS
-                            [(step as usize).min(NODE_COOLDOWN_LADDER_MS.len() - 1)],
-                    );
+                    .unwrap_or(ladder_ms);
+                let dur_ms = if durable {
+                    dur_ms.max(ladder_ms)
+                } else {
+                    dur_ms
+                };
                 let target_until = now_ms.saturating_add(dur_ms);
                 if st.node_cooldown_until_ms <= now_ms || target_until >= st.node_cooldown_until_ms
                 {
@@ -1411,7 +1439,9 @@ pub fn apply_failure(
     let poison_eligible = (failure.http_status == 403 || failure.http_status >= 500)
         && effective_class != ErrorClass::Overloaded529
         && !(effective_class == ErrorClass::AuthError
-            && (failure.http_status != 403 || is_account_level_403_auth_error(failure)))
+            && (failure.http_status != 403
+                || is_account_level_403_auth_error(failure)
+                || gemini_durable_auth_penalty(lease.node_type, failure)))
         && was_healthy_node
         && is_provider_recently_healthy(provider_last_healthy, lease.provider, now_ms);
 
@@ -1644,6 +1674,24 @@ pub fn is_account_model_unsupported_400(http_status: u16, message: &str) -> bool
     http_status == 400 && is_account_model_unsupported_text(message)
 }
 
+fn gemini_durable_auth_penalty(node_type: NodeType, failure: &FailureReport) -> bool {
+    node_type == NodeType::GeminiEnv
+        && !failure.html_or_edge_403
+        && !failure.wording_only_ban
+        && (failure.http_status == 401
+            || (failure.http_status == 403
+                && failure.error_signature.as_deref().is_some_and(|code| {
+                    matches!(code, "upstream_403" | "upstream_403_empty")
+                        || credential_health::adapters::gemini::is_auth_rejection(code)
+                })))
+}
+
+fn gemini_environment_conflict(node_type: NodeType, failure: &FailureReport) -> bool {
+    node_type == NodeType::GeminiEnv
+        && failure.error_class == ErrorClass::KernelBusy
+        && failure.error_signature.as_deref() == Some("gemini_environment_conflict")
+}
+
 /// `true` when a failure report carries the Codex account-level "model not supported" 400.
 fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
     f.http_status == 400
@@ -1661,6 +1709,9 @@ fn is_account_model_unsupported_failure(f: &FailureReport) -> bool {
 /// node/model-scoped and [`apply_failure`] cools that model on that node. The wording is
 /// Codex-specific, so it is only honoured for `NodeType::CodexVm`.
 pub fn is_request_scoped_failure(node_type: NodeType, f: &FailureReport) -> bool {
+    if gemini_environment_conflict(node_type, f) {
+        return false;
+    }
     if node_type == NodeType::CodexVm && is_account_model_unsupported_failure(f) {
         return false;
     }
@@ -1758,7 +1809,12 @@ pub fn record_healthy_recovery(
         if is_probe_one {
             st.last_probe_at_ms = 0;
         }
-        if is_probe_one || st.node_cooldown_until_ms <= now_ms {
+        // A committed stream may still end in 403. Preserve the ladder until
+        // the turn actually succeeds, including on the first turn after expiry.
+        let awaiting_gemini_result = node_key.starts_with("gemini_env:")
+            && st.node_cooldown_reason.as_deref() == Some("auth_error")
+            && committed_lease_id.is_some();
+        if !awaiting_gemini_result && (is_probe_one || st.node_cooldown_until_ms <= now_ms) {
             if st.node_cooldown_until_ms > now_ms {
                 cleared_active_cooldown = true;
             }
@@ -1894,12 +1950,10 @@ pub fn unrest_node(
                                 st.unschedulable_reason.as_deref(),
                             ))
                     {
-                        st.dataplane_locked_unschedulable = false;
                         if !st.schedulable {
-                            st.schedulable = true;
-                            st.unschedulable_reason = None;
                             cleared_cooldowns += 1;
                         }
+                        st.clear_credential_lock();
                     }
                     st.consecutive_failures = 0;
                     st.anti_avalanche_soft_sinks = 0;

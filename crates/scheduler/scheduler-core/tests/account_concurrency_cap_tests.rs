@@ -296,3 +296,48 @@ async fn explain_reports_the_account_cap_refusal() {
 
     release(&engine, &held.lease_id, ReleaseOutcome::Ok);
 }
+
+#[tokio::test]
+async fn codex_interrupted_streams_allow_other_models_but_real_502_still_bans() {
+    for class in [
+        ErrorClass::Transport,
+        ErrorClass::Timeout,
+        ErrorClass::Server5xx,
+    ] {
+        let mut cfg = snapshot(8, true, 8);
+        cfg.nodes.truncate(1);
+        cfg.pools[0].members.truncate(1);
+        let eng = build_engine(cfg);
+        let mut leases = Vec::new();
+        for id in ["memory1", "memory2"] {
+            let mut r = req(id, id);
+            r.model = "gpt-6-luna".into();
+            let lease = eng.acquire(r).await.unwrap().lease_id;
+            eng.commit(CommitRequest {
+                lease_id: lease.clone(),
+            });
+            leases.push(lease);
+        }
+        for lease_id in leases {
+            eng.release(ReleaseRequest {
+                lease_id,
+                outcome: ReleaseOutcome::Error,
+                http_status: Some(if class == ErrorClass::Server5xx {
+                    502
+                } else {
+                    200
+                }),
+                error_class: Some(class),
+                retry_after_sec: Some(0),
+                ..Default::default()
+            });
+        }
+        let mut next = req("next", "main");
+        next.model = "gpt-6.3-astra".into();
+        assert_eq!(
+            eng.acquire(next).await.is_ok(),
+            class != ErrorClass::Server5xx,
+            "{class:?}"
+        );
+    }
+}

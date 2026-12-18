@@ -390,6 +390,15 @@ impl CreateEnv for IdentityCreateEnv {
     fn random(&self) -> &dyn MachineRandom {
         self.identity.random.as_ref()
     }
+
+    fn computer_specs(&self) -> Option<super::custom_spec::ComputerSpecStore> {
+        Some(super::custom_spec::ComputerSpecStore::new(
+            super::custom_spec::computer_specs_root(
+                &self.identity.project_root,
+                &self.identity.env,
+            ),
+        ))
+    }
 }
 
 /// The package import's `PackageIdentity` with the computer identity, machine

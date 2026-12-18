@@ -995,7 +995,7 @@ impl GeminiPanel {
                 ),
             ]));
         } else {
-            self.deps.scheduler.clear_restriction(id).await;
+            self.deps.scheduler.credential_replaced(id).await;
             let mut opts = Map::new();
             opts.insert("loaded".into(), Value::Bool(true));
             opts.insert(

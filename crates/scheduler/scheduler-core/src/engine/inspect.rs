@@ -1,0 +1,139 @@
+use super::SchedulerEngine;
+use crate::admission;
+use crate::node_state::TransientBanHold;
+use compact_str::CompactString;
+
+impl SchedulerEngine {
+    /// Whether `node_key` is present in the current config snapshot. Telemetry for an
+    /// unknown node is dropped by the scheduler anyway; the check lets callers bail out
+    /// before pushing a fact onto a node the account no longer backs.
+    pub fn node_configured(&self, node_key: &str) -> bool {
+        self.config.load().get_node(node_key).is_some()
+    }
+
+    /// Actual 5h / 7d observations for the current credential, in window order.
+    pub fn node_quota_samples(
+        &self,
+        node_key: &str,
+        account: &str,
+    ) -> [Option<crate::node_state::QuotaSample>; 2] {
+        let Some(rt) = self.nodes.get(node_key) else {
+            return [None; 2];
+        };
+        let st = rt.inner.lock();
+        if st.quota_sample_account.as_deref() != Some(account) {
+            return [None; 2];
+        }
+        st.quota_samples
+    }
+
+    /// Helper for tests & observability to inspect current in-flight count on a node.
+    pub fn node_inflight(&self, node_key: &str) -> u32 {
+        self.nodes
+            .get(node_key)
+            .map(|rt| rt.inner.lock().in_flight)
+            .unwrap_or(0)
+    }
+
+    /// Helper for tests & observability to inspect current active sessions on a node.
+    pub fn node_active_sessions(&self, node_key: &str) -> usize {
+        self.nodes
+            .get(node_key)
+            .map(|rt| rt.inner.lock().active_sessions.len())
+            .unwrap_or(0)
+    }
+
+    /// Helper for tests & observability to inspect how many active sessions on a node carry a machine id.
+    pub fn node_active_session_machines(&self, node_key: &str) -> usize {
+        self.nodes
+            .get(node_key)
+            .map(|rt| rt.inner.lock().active_session_machines.len())
+            .unwrap_or(0)
+    }
+
+    /// Effective cooldown for the released attempt, including shared quota buckets.
+    pub fn attempt_cooldown_until(
+        &self,
+        node_key: &str,
+        model: &str,
+        model_group: Option<&str>,
+        quota_group: Option<&str>,
+    ) -> Option<u64> {
+        let now = self.now_ms();
+        let rt = self.nodes.get(node_key)?;
+        let st = rt.inner.lock();
+        let model_until = admission::active_model_cooldown(
+            &st,
+            &CompactString::from(model),
+            model_group,
+            quota_group,
+            now,
+        )
+        .map_or(0, |cd| cd.until_ms);
+        let until = st.node_cooldown_until_ms.max(model_until);
+        (until > now).then_some(until)
+    }
+
+    /// Helper for tests to inspect whether a node is currently in cooldown or sunk.
+    pub fn node_health_snapshot(&self, node_key: &str) -> (u64, u64, bool, u32) {
+        self.nodes
+            .get(node_key)
+            .map(|rt| {
+                let st = rt.inner.lock();
+                (
+                    st.node_cooldown_until_ms,
+                    st.sink_seq,
+                    st.permanent_unschedulable,
+                    st.consecutive_failures,
+                )
+            })
+            .unwrap_or((0, 0, false, 0))
+    }
+
+    /// Helper for tests: consecutive anti-avalanche soft sinks of a node (429/529 downgraded to
+    /// sink-only because the node was the last dispatchable one in its pool).
+    pub fn anti_avalanche_soft_sinks(&self, node_key: &str) -> u32 {
+        self.nodes
+            .get(node_key)
+            .map(|rt| rt.inner.lock().anti_avalanche_soft_sinks)
+            .unwrap_or(0)
+    }
+
+    /// Helper for tests: `until_ms` of a node/model cooldown entry (`0` = no entry).
+    pub fn model_cooldown_until_ms(&self, node_key: &str, model: &str) -> u64 {
+        self.nodes
+            .get(node_key)
+            .and_then(|rt| {
+                let st = rt.inner.lock();
+                st.model_cooldowns.get(model).map(|mc| mc.until_ms)
+            })
+            .unwrap_or(0)
+    }
+
+    /// Helper for tests: `(transient_ban_until_ms, cause, hold)` of a node (R1/R2).
+    pub fn transient_ban_snapshot(
+        &self,
+        node_key: &str,
+    ) -> (
+        u64,
+        Option<scheduler_proto::TransientBanCause>,
+        Option<TransientBanHold>,
+    ) {
+        self.nodes
+            .get(node_key)
+            .map(|rt| {
+                let st = rt.inner.lock();
+                (
+                    st.transient_ban_until_ms,
+                    st.transient_ban_cause,
+                    st.transient_ban_hold.clone(),
+                )
+            })
+            .unwrap_or((0, None, None))
+    }
+
+    /// Helper for tests to check poison tracker entry count.
+    pub fn poison_tracker_len(&self) -> usize {
+        self.poison_tracker.len()
+    }
+}

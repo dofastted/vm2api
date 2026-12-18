@@ -4,7 +4,7 @@ import { createGeminiPanelHandler } from '../../src/lib/gemini/routes.mjs'
 import { createGeminiSlotPrefs } from '../../src/lib/gemini/slot-prefs.mjs'
 import { SupplierTagStore } from '../../src/lib/afo/supplier-tags.mjs'
 
-function fixture({ failHost = () => false, authMethod = 'api_key' } = {}) {
+function fixture({ failHost = () => false, authMethod = 'api_key', clearRestriction, logger } = {}) {
   const id = 'gemini-old'
   const owners = new Map([[id, 'tenant-a']])
   const prefs = createGeminiSlotPrefs()
@@ -48,7 +48,8 @@ function fixture({ failHost = () => false, authMethod = 'api_key' } = {}) {
       setOwner: (id, owner) => owners.set(id, owner),
       remove: (id) => owners.delete(id),
     },
-    geminiScheduler: { clearRestriction: (id) => clearedRestrictions.push(id), invalidateCatalogCache() {} },
+    logger,
+    geminiScheduler: { clearRestriction: clearRestriction ?? ((id) => clearedRestrictions.push(id)), invalidateCatalogCache() {} },
     cragSubscription: {
       releaseEnvironment: async (id) => releasedSeats.push(id),
       ensureEnvironmentSeat: async (id) => {
@@ -61,6 +62,7 @@ function fixture({ failHost = () => false, authMethod = 'api_key' } = {}) {
       if (await failHost(op, payload, envs))
         throw Object.assign(new Error('host disconnected'), { status: 503, code: 'gemini_host_unavailable' })
       if (op === 'get') return envs.get(payload.id)
+      if (op === 'enable') return { environment: envs.get(payload.id) }
       if (op === 'create') {
         const created = { ...original, ...payload, id: 'gemini-new' }
         envs.set(created.id, created)
@@ -92,6 +94,18 @@ function fixture({ failHost = () => false, authMethod = 'api_key' } = {}) {
       panel({ method, body }, { setHeader() {} }, `/api/panel/gemini/environments/${id}${action}`),
   }
 }
+
+test('Gemini enable reports scheduler failure and preserves local restrictions', async () => {
+  for (const clearRestriction of [() => ({ cleared: false }), async () => { throw new Error('unavailable') }]) {
+    const warnings = []
+    const f = fixture({ clearRestriction, logger: { warn: (event) => warnings.push(event) } })
+    const result = await f.request({}, '/enable', 'POST')
+    assert.equal(result.status, 503)
+    assert.equal(result.body.error.code, 'gemini_unrest_failed')
+    assert.equal(f.prefs.get(f.id).unschedulable.reason, 'reauth_required')
+    assert.deepEqual(warnings, [{ envId: f.id, reason: 'unrest_failed' }])
+  }
+})
 
 for (const [label, body, action] of [
   ['invalid proxy', { proxy_id: 'bad proxy' }, ''],

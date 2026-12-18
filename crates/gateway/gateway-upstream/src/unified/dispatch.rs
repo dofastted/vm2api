@@ -446,6 +446,7 @@ impl FailoverRunner {
                         outbound_max_tokens: Some(outbound.payload.max_tokens),
                         persona_hide: attempt_persona_hide.clone(),
                         persona_mask: attempt_persona_mask.clone(),
+                        codex_interrupt_transport: None,
                     };
                     let ep = ApiEndpointRecord {
                         id: slot_ctx.slot_id.clone(),
@@ -547,6 +548,7 @@ impl FailoverRunner {
                     outbound_max_tokens: Some(outbound.payload.max_tokens),
                     persona_hide: attempt_persona_hide,
                     persona_mask: attempt_persona_mask,
+                    codex_interrupt_transport: None,
                 };
                 let mut hdr_map = BTreeMap::new();
                 for (k, v) in &outbound.headers {
@@ -801,7 +803,8 @@ impl FailoverRunner {
                         .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
                 }
                 let upstream_model = outbound.payload.model.clone();
-                let envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                *hop_request_id = envelope.request_id.as_deref().and_then(correlation_id);
                 let outbound_session_id = session_id_for_log(
                     envelope
                         .session
@@ -814,26 +817,17 @@ impl FailoverRunner {
                     None,
                 );
                 let has_tools = !draft.tools().is_empty() || envelope.body.has_any_tools();
-                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
-                    body: serde_json::to_value(&envelope.body).ok(),
-                    body_source: Some(if envelope.body.is_raw_passthrough() {
-                        "passthrough"
-                    } else {
-                        "gateway"
-                    }),
-                    headers: Some(envelope.headers.clone()),
-                    cli_final_headers: None,
-                });
-                let attempt_meta = DispatchedAttemptMeta {
+                let mut attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
                     actual_reasoning_effort: reasoning_effort,
                     has_tools,
-                    outbound_capture,
+                    outbound_capture: None,
                     effective_cache_ttl: None,
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    codex_interrupt_transport: None,
                 };
 
                 let default_vm;
@@ -848,10 +842,51 @@ impl FailoverRunner {
                         &default_vm
                     }
                 };
+                let direct_ws_cancel = crate::codex_ws::CancelToken::new();
                 let resp = self
                     .codex_client()
-                    .dispatch_responses(vm, &envelope, false, fb_timeout, idle_timeout)
+                    .dispatch_responses_in_place(
+                        vm,
+                        &mut envelope,
+                        false,
+                        fb_timeout,
+                        idle_timeout,
+                        Some(direct_ws_cancel.clone()),
+                    )
                     .await?;
+                attempt_meta.outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::to_value(&envelope.body).ok(),
+                    body_source: Some(if envelope.body.is_raw_passthrough() {
+                        "passthrough"
+                    } else {
+                        "gateway"
+                    }),
+                    headers: Some(envelope.headers),
+                    cli_final_headers: None,
+                });
+                let x_codex_transport = resp
+                    .headers
+                    .get("x-codex-transport")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                attempt_meta.codex_interrupt_transport = if x_codex_transport.starts_with("ws-") {
+                    Some(super::stream_tasks::CodexInterruptTransport::DirectWs {
+                        upstream_cancel: direct_ws_cancel,
+                    })
+                } else if x_codex_transport == "http-sse" {
+                    None
+                } else {
+                    let interrupt_advertised = !resp
+                        .headers
+                        .get("x-tap-interrupt")
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("unavailable"));
+                    Some(super::stream_tasks::CodexInterruptTransport::KernelUds {
+                        client: Arc::clone(self.codex_client()),
+                        vm: Arc::new(vm.clone()),
+                        interrupt_advertised,
+                    })
+                };
                 Ok((
                     resp.status,
                     resp.headers,
@@ -1011,6 +1046,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    codex_interrupt_transport: None,
                 };
                 Ok((
                     resp.status,
@@ -1076,6 +1112,7 @@ impl FailoverRunner {
                     outbound_max_tokens: None,
                     persona_hide: None,
                     persona_mask: None,
+                    codex_interrupt_transport: None,
                 };
                 Ok((
                     resp.status,
@@ -1163,6 +1200,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -1240,6 +1278,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -1328,6 +1367,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
@@ -1398,6 +1438,7 @@ impl FailoverRunner {
                             outbound_max_tokens: None,
                             persona_hide: None,
                             persona_mask: None,
+                            codex_interrupt_transport: None,
                         };
                         let resp = self
                             .dispatch_api_direct_http(
