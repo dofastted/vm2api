@@ -12,10 +12,13 @@ export function Header({ className, fixed, children, ...props }: HeaderProps) {
   const [scrolled, setScrolled] = useState(false)
 
   useEffect(() => {
+    let prev = false
     const onScroll = () => {
       const next =
         (document.body.scrollTop || document.documentElement.scrollTop) > 10
-      setScrolled((prev) => (prev === next ? prev : next))
+      if (next === prev) return
+      prev = next
+      setScrolled(next)
     }
 
     onScroll()
