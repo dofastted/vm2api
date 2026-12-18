@@ -222,8 +222,7 @@ fn flag(v: Option<&Value>) -> Option<bool> {
 
 fn first<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
     keys.iter()
-        .find_map(|k| obj.get(*k))
-        .filter(|v| !v.is_null())
+        .find_map(|k| obj.get(*k).filter(|v| !v.is_null()))
 }
 
 fn parse_window(v: Option<&Value>) -> Option<CodexRateLimitWindow> {
@@ -520,6 +519,11 @@ mod tests {
             (
                 None,
                 r#"{"type":"codex.rate_limits","limit_name":"codex-luna-reserve","rate_limits":{"primary":{"used_percent":99}}}"#,
+            ),
+            // A null `metered_limit_name` is absent: `limit_name` still names the family.
+            (
+                None,
+                r#"{"type":"codex.rate_limits","metered_limit_name":null,"limit_name":"codex_other","rate_limits":{"primary":{"used_percent":99}}}"#,
             ),
         ] {
             assert_eq!(parse_codex_rate_limit_frame(event, data), None, "{data}");

@@ -3598,6 +3598,97 @@ mod tests {
         }
     }
 
+    /// #4496: a WebSocket turn's stale handshake reading followed by its in-stream
+    /// `codex.rate_limits` frames must leave the `codex_slot_runtime` row on the frame reading,
+    /// keep window fields the partial frame lacks, and refresh `usage_updated_at`.
+    #[test]
+    fn codex_slot_runtime_row_takes_in_stream_frame_reading_over_stale_headers() {
+        use gateway_upstream::codex_rate_limits::parse_codex_rate_limit_frame;
+        use gateway_upstream::quota_headers::extract_codex_runtime_persist_event;
+        use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+
+        let t0 = 1_900_000_000_000u64;
+        let mut stale = HeaderMap::new();
+        for (k, v) in [
+            ("x-codex-secondary-used-percent", "90"),
+            ("x-codex-secondary-window-minutes", "300"),
+            ("x-codex-primary-used-percent", "100"),
+            ("x-codex-primary-window-minutes", "10080"),
+        ] {
+            stale.insert(HeaderName::from_static(k), HeaderValue::from_static(v));
+        }
+        let header_ev =
+            extract_codex_runtime_persist_event("vm-ws", StatusCode::OK, &stale, None, t0).unwrap();
+        // The tap reports the merged turn reading after each frame.
+        let mut turn = parse_codex_rate_limit_frame(
+            None,
+            r#"{"type":"codex.rate_limits","rate_limits":{"primary":{"used_percent":41,"window_minutes":10080,"reset_at":1900600000},"secondary":{"used_percent":20,"window_minutes":300,"reset_at":1900018000}}}"#,
+        )
+        .unwrap();
+        let frame_ev_1 = extract_codex_runtime_persist_event(
+            "vm-ws",
+            StatusCode::OK,
+            &turn.to_headers(),
+            None,
+            t0 + 100,
+        )
+        .unwrap();
+        turn.merge(
+            parse_codex_rate_limit_frame(
+                None,
+                r#"{"type":"codex.rate_limits","rate_limits":{"secondary":{"used_percent":22}}}"#,
+            )
+            .unwrap(),
+        );
+        let frame_ev_2 = extract_codex_runtime_persist_event(
+            "vm-ws",
+            StatusCode::OK,
+            &turn.to_headers(),
+            None,
+            t0 + 200,
+        )
+        .unwrap();
+
+        // Same write-behind batch: events merge in arrival order before the row is written.
+        let mut pending = header_ev;
+        merge_codex_runtime_event(&mut pending, frame_ev_1);
+        merge_codex_runtime_event(&mut pending, frame_ev_2);
+        let existing = vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+            vm_id: "vm-ws".into(),
+            used_5h_pct: Some(90.0),
+            used_7d_pct: Some(100.0),
+            usage_updated_at: Some("2030-01-01T00:00:00.000Z".into()),
+            extra: serde_json::json!({}),
+            updated_at: "2030-01-01T00:00:00.000Z".into(),
+            ..Default::default()
+        };
+        let (row, _) = apply_codex_runtime_event_to_record(Some(existing), &pending);
+        assert_eq!(row.used_5h_pct, Some(22.0));
+        assert_eq!(row.used_7d_pct, Some(41.0));
+        assert_eq!(
+            row.reset_5h_at.as_deref(),
+            Some(vm2_store::jscompat_local::iso_from_ms(1_900_018_000_000).as_str())
+        );
+        assert_eq!(
+            row.reset_7d_at.as_deref(),
+            Some(vm2_store::jscompat_local::iso_from_ms(1_900_600_000_000).as_str())
+        );
+        let observed = vm2_store::jscompat_local::iso_from_ms((t0 + 200) as i64);
+        assert_eq!(row.usage_updated_at.as_deref(), Some(observed.as_str()));
+        assert_eq!(
+            row.extra["codex_secondary_used_percent"],
+            serde_json::json!(22.0)
+        );
+        assert_eq!(
+            row.extra["codex_secondary_window_minutes"],
+            serde_json::json!(300)
+        );
+        assert_eq!(
+            row.extra["codex_primary_used_percent"],
+            serde_json::json!(41.0)
+        );
+    }
+
     #[test]
     fn persistence_is_leader_only_on_both_the_engine_and_the_handover_role() {
         let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
