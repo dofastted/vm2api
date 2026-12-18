@@ -703,7 +703,17 @@ pub(super) fn build_sanitized_codex_op_headers(
         && let Ok(mut turn) = serde_json::from_str::<Value>(&v)
         && turn.is_object()
     {
+        // Search and image ops have no installation header. The kernel replaces a UUID
+        // in turn metadata with the current account's device_id, including on failover.
+        let installation = turn["installation_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| gateway_platform::codex_oauth::looks_like_uuid(id))
+            .map(str::to_owned);
         gateway_platform::codex_oauth::strip_codex_account_op_identity(&mut turn);
+        if let Some(id) = installation {
+            turn["installation_id"] = Value::String(id);
+        }
         if sanitize_identity && let Some(obj) = turn.as_object_mut() {
             for k in ["turn_id", "thread_id", "session_id", "window_id"] {
                 obj.remove(k);

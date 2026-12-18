@@ -1235,10 +1235,9 @@ impl CodexDirectWsHttpTransport {
         let ws_headers =
             assemble_codex_outbound_headers(envelope, access_token, chatgpt_account_id, true);
         // A socket keeps the installation sent at upgrade, even after a slot is reconfigured.
-        let installation = envelope
-            .options
-            .as_ref()
-            .and_then(|opts| opts.installation_id.as_deref())
+        let installation = ws_headers
+            .iter()
+            .find_map(|(key, value)| (key == "x-codex-installation-id").then_some(value.as_str()))
             .unwrap_or_default();
         let socket_key = format!("{pool_key}\0{installation}");
         let budget = portable.then_some(self.pool.config().fast_path_budget);

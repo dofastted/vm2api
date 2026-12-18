@@ -2367,13 +2367,17 @@ pub fn assemble_codex_outbound_headers(
         .map(str::trim)
         .filter(|id| !id.is_empty());
 
+    // Match the kernel's independent gates for body/turn metadata and the standalone header.
+    let client_features = envelope.options.as_ref().and_then(|o| o.client_features);
     let turn_metadata = header_non_empty("x-codex-turn-metadata").map(|raw| {
-        if let Some(dev_id) = installation_id {
+        if let Some(dev_id) = installation_id.filter(|_| client_features != Some(false)) {
             rewrite_codex_turn_metadata_installation_id(Some(raw), dev_id)
         } else {
             raw.to_owned()
         }
     });
+    let installation_id =
+        installation_id.filter(|_| !is_codex_guardian_sampler_headers(&envelope.headers));
 
     let body_subagent = envelope.body.client_metadata_str("x-openai-subagent");
     let body_responses_lite = envelope

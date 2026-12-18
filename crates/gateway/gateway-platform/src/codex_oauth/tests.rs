@@ -2880,6 +2880,33 @@ fn responses_lite_astra_native_passthrough_preserves_wire_layout_and_header_cons
     assert!(!sw_hdrs.contains_key("x-codex-turn-id"));
     assert_eq!(sw_hdrs["x-codex-guardian"], "classifier");
     assert!(!sw_hdrs.contains_key("x-codex-routing-hint"));
+    let guardian: CodexKernelEnvelope = serde_json::from_value(sw_env).unwrap();
+    let mut disabled = env.clone();
+    disabled.options.as_mut().unwrap().client_features = Some(false);
+    inject_codex_client_metadata(
+        &mut disabled.body,
+        &mut disabled.headers,
+        "",
+        DEFAULT_CODEX_ORIGINATOR,
+        None,
+        None,
+        false,
+    );
+    for websocket in [false, true] {
+        let headers = assemble_codex_outbound_headers(&guardian, None, None, websocket);
+        assert!(!headers.iter().any(|(k, _)| k == "x-codex-installation-id"));
+        let headers = assemble_codex_outbound_headers(&disabled, None, None, websocket);
+        assert!(
+            headers
+                .iter()
+                .any(|(k, v)| k == "x-codex-installation-id" && v == slot_uuid)
+        );
+        assert!(
+            !headers
+                .iter()
+                .any(|(k, v)| k == "x-codex-turn-metadata" && v.contains("installation_id"))
+        );
+    }
 }
 
 #[test]

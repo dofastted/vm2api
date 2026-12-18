@@ -7717,6 +7717,7 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
                 Request::post("/v1/alpha/search")
                     .header("x-request-id", "search-retry")
                     .header("x-codex-installation-id", "11111111-2222-4333-8444-555555555555")
+                    .header("x-codex-turn-metadata", r#"{"installation_id":"22222222-2222-4333-8444-555555555555","log_id":"private-log","turn_id":"first-turn"}"#)
                     .header("x-api-key", raw_all)
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(
@@ -7738,6 +7739,17 @@ async fn p2_alpha_search_and_images_codex_gemini_multipart_e2e() {
         assert_eq!(cap[1].0, "cvm_ok:search");
         for (_, envelope) in cap.iter() {
             assert_eq!(envelope["request_id"], "search-retry");
+            let turn: Value = serde_json::from_str(
+                envelope["headers"]["x-codex-turn-metadata"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                turn["installation_id"],
+                "22222222-2222-4333-8444-555555555555"
+            );
+            assert!(turn.get("log_id").is_none());
             assert!(envelope["body"].get("log_id").is_none());
             assert!(envelope["body"].get("machine_id").is_none());
             assert!(
