@@ -4,6 +4,7 @@ import {
   PASS_REASONS,
   evidenceOf,
   jevKeyStatusTone,
+  nextRadioIndex,
   riskSearch,
   stageViaFilter,
 } from './model'
@@ -254,5 +255,16 @@ describe('risk audit target options', () => {
       'backup/GPT-SHARED',
     ])
     expect(choices[0].label).toBe('Shared')
+  })
+
+  it('computes roving radiogroup focus indices across Arrow, Home, and End keys', () => {
+    expect(nextRadioIndex(3, 0, 'ArrowRight')).toBe(1)
+    expect(nextRadioIndex(3, 2, 'ArrowDown')).toBe(0)
+    expect(nextRadioIndex(3, 0, 'ArrowLeft')).toBe(2)
+    expect(nextRadioIndex(3, 2, 'ArrowUp')).toBe(1)
+    expect(nextRadioIndex(3, 2, 'Home')).toBe(0)
+    expect(nextRadioIndex(3, 0, 'End')).toBe(2)
+    expect(nextRadioIndex(3, 1, 'Enter')).toBeNull()
+    expect(nextRadioIndex(0, 0, 'ArrowRight')).toBeNull()
   })
 })

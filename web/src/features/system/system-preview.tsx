@@ -10,7 +10,6 @@ import {
   Layers,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { copyText } from '@/lib/clipboard'
 import {
   CLI_IDENTITY,
   PREVIEW_CALLER_AGENT,
@@ -446,14 +445,16 @@ export function SystemPreview({
             aria-label='复制 system prompt'
             disabled={!plain}
             onClick={() => {
-              void copyText(plain).then((ok) => {
-                if (ok) {
-                  setCopied(true)
-                  toast.success('已复制')
-                } else {
-                  toast.error('复制失败，请手动复制')
-                }
-              })
+              void import('@/lib/clipboard')
+                .then(({ copyText }) => copyText(plain))
+                .then((ok) => {
+                  if (ok) {
+                    setCopied(true)
+                    toast.success('已复制')
+                  } else {
+                    toast.error('复制失败，请手动复制')
+                  }
+                })
             }}
           >
             {copied ? (

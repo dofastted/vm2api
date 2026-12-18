@@ -195,3 +195,101 @@ export function systemPromptSaveBody(
   }
   return body
 }
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+function jsonEq(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b)
+}
+
+/**
+ * 将服务端最新 `routing.data` 合并到本地 `draft`：
+ * - 保存成功后传 `submittedDraft`：凡自点击保存起未再被用户修改的字段，直接采用服务端规范化结果
+ *   （例如 `<audit_tag>` 规范化为 `audit_tag`），消除保存后仍显示未保存的假脏状态；
+ * - 后台刷新（`submittedDraft == null`）：仅同步未改动（与旧服务端一致）的字段，保留用户未保存草稿。
+ */
+export function mergeRoutingDraftFromServer({
+  prevDraft,
+  prevServer,
+  nextServer,
+  submittedDraft,
+}: {
+  prevDraft: Record<string, unknown>
+  prevServer?: Record<string, unknown>
+  nextServer: Record<string, unknown>
+  submittedDraft?: Record<string, unknown> | null
+}): Record<string, unknown> {
+  if (Object.keys(prevDraft).length === 0) return nextServer
+  const baseline = submittedDraft ?? prevServer
+  if (!baseline || jsonEq(prevDraft, baseline)) return nextServer
+
+  const next: Record<string, unknown> = {}
+  const topKeys = new Set([
+    ...Object.keys(nextServer),
+    ...Object.keys(prevDraft),
+  ])
+
+  for (const key of topKeys) {
+    if (key === 'compatibility') {
+      const nextCompat = asRecord(nextServer.compatibility)
+      const prevCompat = asRecord(prevDraft.compatibility)
+      const baseCompat = asRecord(baseline.compatibility)
+      if (!prevCompat) {
+        if (nextCompat) next.compatibility = nextCompat
+        continue
+      }
+      const mergedCompat: Record<string, unknown> = {}
+      const compatKeys = new Set([
+        ...Object.keys(nextCompat ?? {}),
+        ...Object.keys(prevCompat),
+      ])
+      for (const ck of compatKeys) {
+        const untouchedSinceBaseline = jsonEq(prevCompat[ck], baseCompat?.[ck])
+        if (untouchedSinceBaseline) {
+          if (
+            nextCompat &&
+            Object.prototype.hasOwnProperty.call(nextCompat, ck)
+          ) {
+            mergedCompat[ck] = nextCompat[ck]
+          }
+        } else {
+          mergedCompat[ck] = prevCompat[ck]
+        }
+      }
+      next.compatibility = mergedCompat
+      continue
+    }
+
+    const untouchedSinceBaseline = jsonEq(prevDraft[key], baseline[key])
+    if (untouchedSinceBaseline) {
+      if (Object.prototype.hasOwnProperty.call(nextServer, key)) {
+        next[key] = nextServer[key]
+      }
+    } else {
+      next[key] = prevDraft[key]
+    }
+  }
+
+  return next
+}
+
+export function buildStableRuleKeys(
+  rules: ReadonlyArray<{ id?: string | null }>,
+  fallbackPrefix: string
+): string[] {
+  const seen = new Map<string, number>()
+  return rules.map((rule) => {
+    const base = rule.id?.trim() || fallbackPrefix
+    const count = (seen.get(base) ?? 0) + 1
+    seen.set(base, count)
+    return count === 1 ? base : `${base}::${count}`
+  })
+}
+
+export function isReplacementRuleProblem(problem: string | null): boolean {
+  return Boolean(problem && problem.includes('替换内容超过'))
+}

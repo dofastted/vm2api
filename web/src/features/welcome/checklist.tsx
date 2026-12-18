@@ -272,6 +272,12 @@ export function WelcomeChecklist({
                   <>
                     <Button
                       size='sm'
+                      variant={
+                        next &&
+                        hasPanelView(views, STEP_META[next.id].panelView)
+                          ? 'outline'
+                          : 'default'
+                      }
                       className='h-8 rounded-lg text-xs'
                       loading={
                         action.isPending && action.variables === 'complete'

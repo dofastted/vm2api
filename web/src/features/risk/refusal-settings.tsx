@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   RefusalDeviceBlock,
@@ -16,12 +16,10 @@ import {
   Search,
   ShieldBan,
   ShieldOff,
-  Trash2,
   X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
-import { copyText } from '@/lib/clipboard'
 import { fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
@@ -35,13 +33,13 @@ import {
 } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
-  COARSE_TARGET_CLASS,
   EmptyNotice,
   Group,
   ToggleItem,
   ToggleList,
-  nextRadioIndex,
+  Trash2Icon,
 } from './blocks'
+import { COARSE_TARGET_CLASS, nextRadioIndex } from './model'
 import { refusalGuardsQueryOptions } from './queries'
 import { RiskPolicyForm } from './risk-policy-form'
 import { formatBanReasonLabel, formatDurationMinutes } from './upstream-400'
@@ -49,6 +47,7 @@ import { formatBanReasonLabel, formatDurationMinutes } from './upstream-400'
 function CopyIdButton({ value, label }: { value: string; label: string }) {
   const [copied, setCopied] = useState(false)
   const handleCopy = async () => {
+    const { copyText } = await import('@/lib/clipboard')
     if (await copyText(value)) {
       setCopied(true)
       toast.success(`已复制${label}`)
@@ -103,6 +102,16 @@ export function RefusalSettings({
 }) {
   const qc = useQueryClient()
   const q = useQuery(refusalGuardsQueryOptions())
+  const similarityGroupRef = useRef<HTMLDivElement>(null)
+  const focusSimilarity = (val: number) => {
+    const idx = SIMILARITY_CHOICES.indexOf(
+      val as (typeof SIMILARITY_CHOICES)[number]
+    )
+    if (idx < 0) return
+    similarityGroupRef.current
+      ?.querySelectorAll<HTMLButtonElement>('[role="radio"]')
+      ?.[idx]?.focus()
+  }
 
   const save = useMutation({
     mutationFn: (patch: Partial<RefusalGuardConfig>) =>
@@ -114,13 +123,26 @@ export function RefusalSettings({
       toast.success(section === 'jev' ? '已保存降级策略' : '已保存前置策略')
       qc.setQueryData(refusalGuardsQueryOptions().queryKey, data)
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: (error: Error, patch) => {
+      toast.error(error.message)
+      if (
+        patch.similarity != null &&
+        similarityGroupRef.current?.contains(document.activeElement)
+      ) {
+        const reverted = q.data?.similarity ?? 90
+        queueMicrotask(() => focusSimilarity(reverted))
+      }
+    },
   })
 
   if (q.error) return <SettingsError error={q.error} />
   if (!q.data) return <SettingsLoading />
   const data = q.data
   const similarity = data.similarity ?? 90
+  const activeSimilarity =
+    save.isPending && save.variables?.similarity != null
+      ? save.variables.similarity
+      : similarity
   const sessionBlockLabel = formatDurationMinutes(
     data.risk_audit?.session_block_minutes
   )
@@ -192,8 +214,14 @@ export function RefusalSettings({
             </ToggleItem>
             <ToggleItem label='相似度' desc='越高越不容易误伤'>
               <div
+                ref={similarityGroupRef}
                 role='radiogroup'
                 aria-label='相似度'
+                aria-busy={
+                  save.isPending && save.variables?.similarity != null
+                    ? true
+                    : undefined
+                }
                 className='flex rounded-lg bg-muted p-0.5'
               >
                 {SIMILARITY_CHOICES.map((choice, index) => (
@@ -201,14 +229,15 @@ export function RefusalSettings({
                     key={choice}
                     type='button'
                     role='radio'
-                    aria-checked={similarity === choice}
-                    tabIndex={similarity === choice ? 0 : -1}
+                    aria-checked={activeSimilarity === choice}
+                    aria-disabled={save.isPending || undefined}
+                    tabIndex={activeSimilarity === choice ? 0 : -1}
                     disabled={
-                      save.isPending ||
-                      !data.enabled ||
-                      data.similarity_enabled === false
+                      !data.enabled || data.similarity_enabled === false
                     }
-                    onClick={() => save.mutate({ similarity: choice })}
+                    onClick={() => {
+                      if (!save.isPending) save.mutate({ similarity: choice })
+                    }}
                     onKeyDown={(e) => {
                       const next = nextRadioIndex(
                         SIMILARITY_CHOICES.length,
@@ -217,12 +246,10 @@ export function RefusalSettings({
                       )
                       if (next === null) return
                       e.preventDefault()
-                      save.mutate({ similarity: SIMILARITY_CHOICES[next] })
-                      const radios =
-                        e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>(
-                          '[role="radio"]'
-                        )
-                      radios?.[next]?.focus()
+                      if (save.isPending) return
+                      const nextChoice = SIMILARITY_CHOICES[next]
+                      save.mutate({ similarity: nextChoice })
+                      focusSimilarity(nextChoice)
                     }}
                     className={cn(
                       'min-h-6 cursor-pointer rounded-md px-2 py-1 text-xs text-muted-foreground tabular-nums transition-colors duration-200 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:cursor-not-allowed disabled:opacity-50 aria-checked:bg-background aria-checked:text-foreground aria-checked:shadow-sm',
@@ -589,7 +616,7 @@ export function RefusalRecords({
               disabled={!data.count || clear.isPending}
               onClick={() => setClearOpen(true)}
             >
-              <Trash2 aria-hidden='true' />
+              <Trash2Icon />
               清空全部指纹
             </Button>
           ) : null}
@@ -805,7 +832,7 @@ export function RefusalRecords({
                   aria-label={`删除指纹 ${shortFp(item.fingerprint)}`}
                   onClick={() => setDeleteFp(item.fingerprint)}
                 >
-                  <Trash2 aria-hidden='true' />
+                  <Trash2Icon />
                   删除指纹
                 </Button>
               </li>
@@ -822,92 +849,87 @@ export function RefusalRecords({
           </div>
         )}
       </TabsContent>
-      <ConfirmDialog
-        open={clearOpen}
-        onOpenChange={setClearOpen}
-        title='清空拒答缓存'
-        desc='清空后同样请求会再次转发到上游。已封禁的设备与会话不会一起解除。'
-        confirmText='清空全部指纹'
-        cancelBtnText='取消'
-        destructive
-        isLoading={clear.isPending}
-        handleConfirm={() => clear.mutate()}
-      />
-      <ConfirmDialog
-        open={clearDevicesOpen}
-        onOpenChange={setClearDevicesOpen}
-        title='解除全部设备与会话封禁'
-        desc='将同时清空全部设备与根会话封禁，解除后对应设备和会话可以再次请求。拒答指纹仍在，相同或近似正文仍会被拦。'
-        confirmText='解除全部封禁'
-        cancelBtnText='取消'
-        destructive
-        isLoading={clearDevices.isPending}
-        handleConfirm={() => clearDevices.mutate()}
-      />
-      <ConfirmDialog
-        open={!!deleteFp}
-        onOpenChange={(open) => {
-          if (!open) setDeleteFp(null)
-        }}
-        title='删除这条指纹'
-        desc={`删除后「${deleting?.preview || shortFp(deleteFp || '')}」会再次打上游。`}
-        confirmText='删除指纹'
-        cancelBtnText='取消'
-        destructive
-        isLoading={remove.isPending}
-        handleConfirm={() => {
-          if (deleteFp) remove.mutate(deleteFp)
-        }}
-      />
-      <ConfirmDialog
-        open={!!unblockId}
-        onOpenChange={(open) => {
-          if (!open) setUnblockId(null)
-        }}
-        title={
-          unblocking?.subject_kind === 'session'
-            ? '解除这个会话封禁'
-            : '解除这个设备封禁'
-        }
-        desc={`解除后 ${unblocking?.identity_value || unblockId || ''} 的新请求不再因此封禁记录被拦。`}
-        confirmText='解除封禁'
-        cancelBtnText='取消'
-        destructive
-        isLoading={unblock.isPending}
-        handleConfirm={() => {
-          if (unblockId)
-            unblock.mutate({
-              deviceId: unblockId,
-              subjectKind: unblocking?.subject_kind,
-            })
-        }}
-      />
-      <ConfirmDialog
-        open={!!unblockSessionId}
-        onOpenChange={(open) => {
-          if (!open) setUnblockSessionId(null)
-        }}
-        title='解除这个根会话封禁'
-        desc={`解除后会话 ${unblockSessionId || ''}（及其子 Agent）可再次转发。`}
-        confirmText='解除封禁'
-        cancelBtnText='取消'
-        destructive
-        isLoading={unblockSession.isPending}
-        handleConfirm={() => {
-          if (unblockSessionId) unblockSession.mutate(unblockSessionId)
-        }}
-      />
-      <ConfirmDialog
-        open={clearSessionsOpen}
-        onOpenChange={setClearSessionsOpen}
-        title='解除全部根会话封禁'
-        desc='解除后所有被永久封锁的会话可以再次转发。'
-        confirmText='解除全部会话'
-        cancelBtnText='取消'
-        destructive
-        isLoading={clearSessions.isPending}
-        handleConfirm={() => clearSessions.mutate()}
-      />
+      {(() => {
+        const activeConfirm = clearOpen
+          ? {
+              close: () => setClearOpen(false),
+              title: '清空拒答缓存',
+              desc: '清空后同样请求会再次转发到上游。已封禁的设备与会话不会一起解除。',
+              confirmText: '清空全部指纹',
+              isLoading: clear.isPending,
+              run: () => clear.mutate(),
+            }
+          : clearDevicesOpen
+            ? {
+                close: () => setClearDevicesOpen(false),
+                title: '解除全部设备与会话封禁',
+                desc: '将同时清空全部设备与根会话封禁，解除后对应设备和会话可以再次请求。拒答指纹仍在，相同或近似正文仍会被拦。',
+                confirmText: '解除全部封禁',
+                isLoading: clearDevices.isPending,
+                run: () => clearDevices.mutate(),
+              }
+            : deleteFp
+              ? {
+                  close: () => setDeleteFp(null),
+                  title: '删除这条指纹',
+                  desc: `删除后「${deleting?.preview || shortFp(deleteFp)}」会再次打上游。`,
+                  confirmText: '删除指纹',
+                  isLoading: remove.isPending,
+                  run: () => remove.mutate(deleteFp),
+                }
+              : unblockId
+                ? {
+                    close: () => setUnblockId(null),
+                    title:
+                      unblocking?.subject_kind === 'session'
+                        ? '解除这个会话封禁'
+                        : '解除这个设备封禁',
+                    desc: `解除后 ${unblocking?.identity_value || unblockId} 的新请求不再因此封禁记录被拦。`,
+                    confirmText: '解除封禁',
+                    isLoading: unblock.isPending,
+                    run: () =>
+                      unblock.mutate({
+                        deviceId: unblockId,
+                        subjectKind: unblocking?.subject_kind,
+                      }),
+                  }
+                : unblockSessionId
+                  ? {
+                      close: () => setUnblockSessionId(null),
+                      title: '解除这个根会话封禁',
+                      desc: `解除后会话 ${unblockSessionId}（及其子 Agent）可再次转发。`,
+                      confirmText: '解除封禁',
+                      isLoading: unblockSession.isPending,
+                      run: () => unblockSession.mutate(unblockSessionId),
+                    }
+                  : clearSessionsOpen
+                    ? {
+                        close: () => setClearSessionsOpen(false),
+                        title: '解除全部根会话封禁',
+                        desc: '解除后所有被永久封锁的会话可以再次转发。',
+                        confirmText: '解除全部会话',
+                        isLoading: clearSessions.isPending,
+                        run: () => clearSessions.mutate(),
+                      }
+                    : null
+        return (
+          <ConfirmDialog
+            open={activeConfirm !== null}
+            onOpenChange={(open) => {
+              if (!open && activeConfirm && !activeConfirm.isLoading) {
+                activeConfirm.close()
+              }
+            }}
+            title={activeConfirm?.title || ''}
+            desc={activeConfirm?.desc || ''}
+            confirmText={activeConfirm?.confirmText || '确认'}
+            cancelBtnText='取消'
+            destructive
+            isLoading={activeConfirm?.isLoading}
+            handleConfirm={() => activeConfirm?.run()}
+          />
+        )
+      })()}
     </Tabs>
   )
 }

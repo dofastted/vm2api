@@ -6,6 +6,7 @@ import {
   CircleAlert,
   LogIn,
   RefreshCw,
+  Search,
   ShieldCheck,
   ShieldX,
 } from 'lucide-react'
@@ -99,7 +100,7 @@ export function RiskStatus({
             variant='outline'
             size='sm'
             className='cursor-pointer'
-            disabled={refreshing}
+            loading={refreshing}
             onClick={() => {
               void client.invalidateQueries({
                 queryKey: gateStatsQueryOptions().queryKey,
@@ -115,13 +116,7 @@ export function RiskStatus({
               })
             }}
           >
-            <RefreshCw
-              aria-hidden='true'
-              className={cn(
-                'size-3.5',
-                refreshing && 'animate-spin motion-reduce:animate-none'
-              )}
-            />
+            <RefreshCw aria-hidden='true' className='size-3.5' />
             刷新状态
           </Button>
         }
@@ -189,6 +184,7 @@ export function RiskStatus({
                               className='h-7 shrink-0 cursor-pointer px-2 text-xs'
                               onClick={() => onLocateRule(row.rule)}
                             >
+                              <Search aria-hidden='true' className='size-3.5' />
                               定位规则
                             </Button>
                           ) : null

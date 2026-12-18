@@ -224,13 +224,14 @@ export function PromptCacheMetricsPanel({
             <figcaption className='sr-only'>{chartSummary}</figcaption>
             {hasRate ? (
               <>
-                <div aria-hidden='true' className='h-[224px] w-full'>
+                <div aria-hidden='true' inert className='h-[224px] w-full'>
                   <ResponsiveContainer
                     width='100%'
                     height='100%'
                     minHeight={224}
                   >
                     <LineChart
+                      accessibilityLayer={false}
                       data={points}
                       margin={{ top: 4, right: 12, bottom: 0, left: -8 }}
                     >

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { JevInterceptConfig, JevScopeOption } from '@/types/panel-routing'
-import { ChevronDown } from 'lucide-react'
+import { ChevronDown, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -13,9 +13,15 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SaveBar } from '@/features/settings/save-bar'
-import { COARSE_TARGET_CLASS, Group } from './blocks'
-import { type AccountScope, scopeConfigured, scopeMatches } from './model'
+import { Group } from './blocks'
+import {
+  type AccountScope,
+  COARSE_TARGET_CLASS,
+  scopeConfigured,
+  scopeMatches,
+} from './model'
 import { jevInterceptQueryOptions } from './queries'
 
 type Draft = {
@@ -98,6 +104,7 @@ export function AccountScopeSettings({
   const q = useQuery(jevInterceptQueryOptions())
   const [draft, setDraft] = useServerDraft(q.data, draftOf, scopeDiffers)
   const [open, setOpen] = useState(false)
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false)
 
   const saved = q.data ? draftOf(q.data) : null
   const current = draft ? scopeOf(draft) : null
@@ -208,13 +215,12 @@ export function AccountScopeSettings({
               <Button
                 type='button'
                 size='sm'
-                variant='ghost'
+                variant='destructive-outline'
                 className='cursor-pointer text-xs'
-                onClick={() =>
-                  setDraft({ ...draft, account_platform_plans: [] })
-                }
+                onClick={() => setClearConfirmOpen(true)}
               >
-                清空
+                <RotateCcw aria-hidden='true' />
+                清空套餐选择
               </Button>
             ) : undefined
           }
@@ -272,6 +278,20 @@ export function AccountScopeSettings({
           />
         ) : null}
       </CollapsibleContent>
+      <ConfirmDialog
+        open={clearConfirmOpen}
+        onOpenChange={setClearConfirmOpen}
+        title='清空所有套餐选择？'
+        desc='将取消当前勾选的平台与套餐范围（点击保存后生效）。取消操作会保留原有勾选。'
+        confirmText='清空套餐选择'
+        cancelBtnText='取消'
+        destructive
+        isLoading={save.isPending}
+        handleConfirm={() => {
+          setDraft({ ...draft, account_platform_plans: [] })
+          setClearConfirmOpen(false)
+        }}
+      />
     </Collapsible>
   )
 }

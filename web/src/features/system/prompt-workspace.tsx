@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { PersonaPreset } from '@/types/panel-routing'
 import { Check, ChevronDown, RotateCcw, SlidersHorizontal } from 'lucide-react'
@@ -50,6 +50,12 @@ import { ZeroInjectConfirmDialog } from './zero-inject-warning'
 
 type Compat = Record<string, unknown>
 
+const LazyConfirmDialog = lazy(() =>
+  import('@/components/confirm-dialog').then((m) => ({
+    default: m.ConfirmDialog,
+  }))
+)
+
 /** 草稿能解析就用草稿块，否则（空 / 有错）用后端会回落到的内置模板。 */
 function effectiveBlocks(text: string, preset: PersonaPreset): RawBlock[] {
   const { blocks, errors } = parsePersonaTemplateLines(text)
@@ -75,6 +81,7 @@ export function SystemPromptWorkspace({
   const [viewing, setViewing] = useState<PersonaPreset>(active)
   const [editorExpanded, setEditorExpanded] = useState(true)
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
+  const [resetConfirmOpen, setResetConfirmOpen] = useState(false)
   const [previewModel, setPreviewModel] = useState('claude-sonnet-5-5')
   const dash = useQuery(dashboardQueryOptions())
   const defaultTimezone = useMemo(() => {
@@ -204,18 +211,12 @@ export function SystemPromptWorkspace({
                 <Button
                   type='button'
                   size='sm'
-                  variant='ghost'
-                  className='h-8 cursor-pointer gap-1 px-2.5 text-xs text-muted-foreground hover:text-foreground'
-                  onClick={() =>
-                    setDraft(
-                      stringifyPersonaTemplate(
-                        presetSeed(DEFAULT_PERSONA_TEMPLATES, viewing)
-                      )
-                    )
-                  }
+                  variant='destructive-outline'
+                  className='h-8 cursor-pointer gap-1 px-2.5 text-xs'
+                  onClick={() => setResetConfirmOpen(true)}
                 >
                   <RotateCcw className='size-3.5' aria-hidden />
-                  恢复默认
+                  恢复默认模板
                 </Button>
               </div>
             </div>
@@ -384,6 +385,39 @@ export function SystemPromptWorkspace({
           })
         }
       />
+
+      {ANTHROPIC_MODE_OPTIONS.filter((opt) => opt.value !== viewing).map(
+        (opt) => (
+          <div
+            key={opt.value}
+            role='tabpanel'
+            id={`system-mode-panel-${opt.value}`}
+            aria-labelledby={`system-mode-tab-${opt.value}`}
+            hidden
+          />
+        )
+      )}
+
+      {resetConfirmOpen ? (
+        <Suspense fallback={null}>
+          <LazyConfirmDialog
+            open={resetConfirmOpen}
+            onOpenChange={setResetConfirmOpen}
+            title={`恢复「${anthropicPresetLabel(viewing)}」默认模板？`}
+            desc='将把当前查看模式下的模板文本覆盖为内置默认值，未保存的自定义模板内容会丢失。'
+            confirmText='恢复默认模板'
+            destructive
+            handleConfirm={() => {
+              setDraft(
+                stringifyPersonaTemplate(
+                  presetSeed(DEFAULT_PERSONA_TEMPLATES, viewing)
+                )
+              )
+              setResetConfirmOpen(false)
+            }}
+          />
+        </Suspense>
+      ) : null}
     </div>
   )
 }

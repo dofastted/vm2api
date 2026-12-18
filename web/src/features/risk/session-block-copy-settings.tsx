@@ -7,7 +7,6 @@ import type {
 import { Check, Copy } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
-import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import { Switch } from '@/components/ui/switch'
 import {
@@ -17,14 +16,8 @@ import {
 } from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
-import {
-  COARSE_TARGET_CLASS,
-  Group,
-  Panel,
-  ToggleItem,
-  ToggleList,
-  nextRadioIndex,
-} from './blocks'
+import { Group, Panel, ToggleItem, ToggleList } from './blocks'
+import { COARSE_TARGET_CLASS, nextRadioIndex } from './model'
 import { refusalGuardsQueryOptions } from './queries'
 import {
   formatDurationMinutes,
@@ -116,6 +109,7 @@ function formatScenarioLabel(
 function CopyTextButton({ text, label }: { text: string; label: string }) {
   const [copied, setCopied] = useState(false)
   const handleCopy = async () => {
+    const { copyText } = await import('@/lib/clipboard')
     if (await copyText(text)) {
       setCopied(true)
       toast.success(`已复制「${label}」文案`)

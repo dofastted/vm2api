@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react'
 import { Check, Code2, Copy } from 'lucide-react'
 import { toast } from 'sonner'
-import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { canShowRawJson, resolveRawJsonOpen } from './raw-json'
@@ -80,14 +79,16 @@ export function RawJsonDisclosure({
               className='h-7 gap-1 px-2 text-xs'
               aria-label='复制 JSON 原始内容'
               onClick={() => {
-                void copyText(formatted).then((ok) => {
-                  if (ok) {
-                    setCopied(true)
-                    toast.success('已复制 JSON')
-                  } else {
-                    toast.error('复制失败，请手动复制')
-                  }
-                })
+                void import('@/lib/clipboard')
+                  .then(({ copyText }) => copyText(formatted))
+                  .then((ok) => {
+                    if (ok) {
+                      setCopied(true)
+                      toast.success('已复制 JSON')
+                    } else {
+                      toast.error('复制失败，请手动复制')
+                    }
+                  })
               }}
             >
               {copied ? (

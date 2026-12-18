@@ -1,7 +1,13 @@
 import { useEffect, useId, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type { RiskAuditPolicy } from '@/types/panel-routing'
-import { ArrowRight, Check, ChevronsUpDown, Plus, X } from 'lucide-react'
+import {
+  ArrowRight,
+  Check,
+  ChevronsUpDown,
+  Plus,
+  RotateCcw,
+} from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   Command,
@@ -30,10 +36,11 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { modelsQueryOptions } from '@/features/models/queries'
 import { schedulerPoolsQueryOptions } from '@/features/pools/queries'
-import { Group, ToggleItem, ToggleList } from './blocks'
+import { Group, ToggleItem, ToggleList, Trash2Icon } from './blocks'
 import {
   endpointOptions,
   modelOptions,
@@ -89,6 +96,12 @@ export function RiskPolicyForm({
   onDirtyChange: (dirty: boolean) => void
 }) {
   const [draft, setDraft] = useState(value)
+  const [pendingAction, setPendingAction] = useState<{
+    title: string
+    desc: string
+    confirmText: string
+    run: () => void
+  } | null>(null)
   const isRouting = section === 'jev'
   const pools = useQuery({
     ...schedulerPoolsQueryOptions(),
@@ -263,10 +276,18 @@ export function RiskPolicyForm({
                   <Button
                     type='button'
                     size='sm'
-                    variant='ghost'
+                    variant='destructive-outline'
                     className='cursor-pointer'
-                    onClick={() => change('ban_steps', [10, 10, 0])}
+                    onClick={() =>
+                      setPendingAction({
+                        title: '恢复默认分级封禁阶梯？',
+                        desc: '将重置违规阶梯为默认 10 分钟、10 分钟、永久封禁（保存后生效）。',
+                        confirmText: '恢复默认阶梯',
+                        run: () => change('ban_steps', [10, 10, 0]),
+                      })
+                    }
                   >
+                    <RotateCcw aria-hidden='true' />
                     恢复默认阶梯
                   </Button>
                 }
@@ -328,12 +349,18 @@ export function RiskPolicyForm({
                       <RemoveButton
                         label={`删除第 ${index + 1} 级封禁`}
                         onClick={() =>
-                          change(
-                            'ban_steps',
-                            draft.ban_steps.filter(
-                              (_, position) => position !== index
-                            )
-                          )
+                          setPendingAction({
+                            title: `删除第 ${index + 1} 级封禁？`,
+                            desc: '确认从分级封禁阶梯草稿移除该级别（保存后生效）。',
+                            confirmText: `删除第 ${index + 1} 级封禁`,
+                            run: () =>
+                              change(
+                                'ban_steps',
+                                draft.ban_steps.filter(
+                                  (_, position) => position !== index
+                                )
+                              ),
+                          })
                         }
                       />
                     </div>
@@ -419,12 +446,18 @@ export function RiskPolicyForm({
                           <RemoveButton
                             label={`移除工具 ${tool.name}`}
                             onClick={() =>
-                              change(
-                                'blocked_tools',
-                                draft.blocked_tools.filter(
-                                  (_, position) => position !== index
-                                )
-                              )
+                              setPendingAction({
+                                title: `移除工具 ${tool.name}？`,
+                                desc: '确认从禁用工具列表移除该工具规则（保存后生效）。',
+                                confirmText: '移除禁用工具',
+                                run: () =>
+                                  change(
+                                    'blocked_tools',
+                                    draft.blocked_tools.filter(
+                                      (_, position) => position !== index
+                                    )
+                                  ),
+                              })
                             }
                           />
                         </div>
@@ -488,12 +521,20 @@ export function RiskPolicyForm({
                       <RemoveButton
                         label={`移除第 ${index + 1} 条短语`}
                         onClick={() =>
-                          change(
-                            'upstream_policy_phrases',
-                            draft.upstream_policy_phrases.filter(
-                              (_, position) => position !== index
-                            )
-                          )
+                          setPendingAction({
+                            title: `移除第 ${index + 1} 条拒答短语？`,
+                            desc: phrase
+                              ? `确认移除短语「${phrase}」（保存后生效）。`
+                              : '确认移除这条短语（保存后生效）。',
+                            confirmText: '移除拒答短语',
+                            run: () =>
+                              change(
+                                'upstream_policy_phrases',
+                                draft.upstream_policy_phrases.filter(
+                                  (_, position) => position !== index
+                                )
+                              ),
+                          })
                         }
                       />
                     </div>
@@ -548,6 +589,22 @@ export function RiskPolicyForm({
           )}
         </div>
       </form>
+      <ConfirmDialog
+        open={pendingAction !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingAction(null)
+        }}
+        title={pendingAction?.title || ''}
+        desc={pendingAction?.desc || ''}
+        confirmText={pendingAction?.confirmText || '确认'}
+        cancelBtnText='取消'
+        destructive
+        isLoading={pending}
+        handleConfirm={() => {
+          pendingAction?.run()
+          setPendingAction(null)
+        }}
+      />
     </Group>
   )
 }
@@ -786,12 +843,12 @@ function RemoveButton({
         <Button
           type='button'
           size='icon'
-          variant='ghost'
+          variant='destructive-outline'
           className='cursor-pointer'
           aria-label={label}
           onClick={onClick}
         >
-          <X aria-hidden='true' />
+          <Trash2Icon />
         </Button>
       </TooltipTrigger>
       <TooltipContent>{label}</TooltipContent>

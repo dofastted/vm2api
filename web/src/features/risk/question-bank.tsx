@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { PolicyQuestion } from '@/types/panel-routing'
-import { Pencil, Plus, Trash2, X } from 'lucide-react'
+import { Plus, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -9,6 +9,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
+import { PencilIcon, Trash2Icon } from './blocks'
 
 const MAX_QUESTIONS = 24
 const MAX_INSTRUCTION_CHARS = 500
@@ -40,6 +42,9 @@ export function QuestionBank({
   onChange: (rows: PolicyQuestion[]) => void
 }) {
   const [editing, setEditing] = useState<string | null>(null)
+  const [pendingDelete, setPendingDelete] = useState<PolicyQuestion | null>(
+    null
+  )
   const [composerOpen, setComposerOpen] = useState(false)
   const [label, setLabel] = useState('')
   const [summary, setSummary] = useState('')
@@ -140,8 +145,8 @@ export function QuestionBank({
                     className='cursor-pointer'
                     onClick={() => setEditing(isEditing ? null : row.id)}
                   >
-                    <Pencil aria-hidden='true' />
-                    {isEditing ? '收起' : '编辑'}
+                    <PencilIcon />
+                    {isEditing ? '收起编辑' : '编辑题目'}
                   </Button>
                   <Button
                     type='button'
@@ -149,12 +154,9 @@ export function QuestionBank({
                     variant='destructive-outline'
                     className='cursor-pointer'
                     aria-label={`删除题目 ${row.label}`}
-                    onClick={() => {
-                      onChange(rows.filter((item) => item.id !== row.id))
-                      if (isEditing) setEditing(null)
-                    }}
+                    onClick={() => setPendingDelete(row)}
                   >
-                    <Trash2 aria-hidden='true' />
+                    <Trash2Icon />
                     删除题目
                   </Button>
                 </div>
@@ -298,6 +300,23 @@ export function QuestionBank({
           添加自定义题目（{rows.length}/{MAX_QUESTIONS}）
         </Button>
       )}
+      <ConfirmDialog
+        open={pendingDelete !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingDelete(null)
+        }}
+        title={pendingDelete ? `删除题目「${pendingDelete.label}」？` : ''}
+        desc='将从题库草稿移除该题目，点击底部保存后生效。取消操作会保留原题目。'
+        confirmText='删除题目'
+        cancelBtnText='取消'
+        destructive
+        handleConfirm={() => {
+          if (!pendingDelete) return
+          onChange(rows.filter((item) => item.id !== pendingDelete.id))
+          if (editing === pendingDelete.id) setEditing(null)
+          setPendingDelete(null)
+        }}
+      />
     </div>
   )
 }

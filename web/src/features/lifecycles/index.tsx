@@ -531,7 +531,7 @@ function LedgerTable({
                         onClick={() => onSelect(item)}
                         aria-label={`查看 ${item.email || item.credential_key} 生命周期详情`}
                         title={item.email || item.credential_key}
-                        className='block w-full truncate rounded text-left font-medium text-foreground underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+                        className='relative block min-h-6 w-full truncate rounded py-1 text-left font-medium text-foreground underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:w-full pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]'
                       >
                         {item.email || item.credential_key}
                       </button>
@@ -599,7 +599,7 @@ function LedgerTable({
                                 type='button'
                                 onClick={() => onSelect(item)}
                                 className={cn(
-                                  'mt-0.5 block max-w-full truncate rounded text-left text-[11px] underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                                  'relative mt-0.5 block min-h-6 max-w-full truncate rounded py-0.5 text-left text-[11px] underline-offset-4 hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:w-full pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]',
                                   isDead ||
                                     item.current_availability === 'unavailable'
                                     ? 'font-medium text-[color:var(--status-bad)]'
@@ -832,7 +832,7 @@ function EventsTable({
                                 )
                               }
                               className={cn(
-                                'mt-0.5 block w-full rounded text-left font-mono text-[11px] text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
+                                'relative mt-0.5 block min-h-6 w-full rounded py-0.5 text-left font-mono text-[11px] text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:w-full pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]',
                                 expandedEventId === ev.event_id
                                   ? 'break-all whitespace-normal'
                                   : 'truncate'
@@ -900,35 +900,55 @@ function PaginationBar({
         </Select>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button
-              type='button'
-              variant='outline'
-              size='sm'
-              className='h-8 px-2'
-              disabled={offset <= 0}
-              onClick={() => onOffsetChange(Math.max(0, offset - limit))}
-              aria-label='上一页'
+            <span
+              tabIndex={offset <= 0 ? 0 : undefined}
+              role={offset <= 0 ? 'note' : undefined}
+              aria-label={offset <= 0 ? '上一页（已在第一页）' : undefined}
+              className='inline-flex rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
             >
-              <ChevronLeft aria-hidden='true' className='size-4' />
-            </Button>
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                className='h-8 px-2'
+                disabled={offset <= 0}
+                onClick={() => onOffsetChange(Math.max(0, offset - limit))}
+                aria-label='上一页'
+              >
+                <ChevronLeft aria-hidden='true' className='size-4' />
+              </Button>
+            </span>
           </TooltipTrigger>
-          <TooltipContent>上一页</TooltipContent>
+          <TooltipContent>
+            {offset <= 0 ? '上一页：已在第一页' : '上一页'}
+          </TooltipContent>
         </Tooltip>
         <Tooltip>
           <TooltipTrigger asChild>
-            <Button
-              type='button'
-              variant='outline'
-              size='sm'
-              className='h-8 px-2'
-              disabled={offset + limit >= total}
-              onClick={() => onOffsetChange(offset + limit)}
-              aria-label='下一页'
+            <span
+              tabIndex={offset + limit >= total ? 0 : undefined}
+              role={offset + limit >= total ? 'note' : undefined}
+              aria-label={
+                offset + limit >= total ? '下一页（已在最后一页）' : undefined
+              }
+              className='inline-flex rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
             >
-              <ChevronRight aria-hidden='true' className='size-4' />
-            </Button>
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                className='h-8 px-2'
+                disabled={offset + limit >= total}
+                onClick={() => onOffsetChange(offset + limit)}
+                aria-label='下一页'
+              >
+                <ChevronRight aria-hidden='true' className='size-4' />
+              </Button>
+            </span>
           </TooltipTrigger>
-          <TooltipContent>下一页</TooltipContent>
+          <TooltipContent>
+            {offset + limit >= total ? '下一页：已在最后一页' : '下一页'}
+          </TooltipContent>
         </Tooltip>
       </div>
     </div>
@@ -1064,7 +1084,7 @@ export function LifecyclesPage() {
         >
           <div className='rounded-xl border border-border/70 bg-card/70 p-3 shadow-sm'>
             <div className='flex flex-wrap items-center justify-between gap-3'>
-              <TabsList>
+              <TabsList aria-label='生命周期视图'>
                 <TabsTrigger value='ledger'>账号台账</TabsTrigger>
                 <TabsTrigger value='events'>事件流水</TabsTrigger>
               </TabsList>

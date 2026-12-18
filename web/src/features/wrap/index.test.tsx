@@ -40,6 +40,7 @@ const state = vi.hoisted(() => ({
   refCursor: 0,
   buttons: [] as ButtonProps[],
   confirm: undefined as ConfirmProps | undefined,
+  cancelConfirm: undefined as ConfirmProps | undefined,
   invalidateQueries: vi.fn(),
 }))
 
@@ -145,8 +146,14 @@ vi.mock('@/components/page-header', () => ({
 }))
 vi.mock('@/components/confirm-dialog', () => ({
   ConfirmDialog: (props: ConfirmProps) => {
-    state.confirm = props
-    return props.open ? <div>{props.desc}</div> : null
+    if (props.title === '强制取消进行中的安装？') state.cancelConfirm = props
+    else state.confirm = props
+    return props.open ? (
+      <div>
+        {props.desc}
+        {props.children}
+      </div>
+    ) : null
   },
 }))
 vi.mock('@/components/ui/button', async (importOriginal) => {
@@ -175,6 +182,7 @@ function render(vm: Partial<Vm> = {}, otherVms: Vm[] = []) {
   state.refCursor = 0
   state.buttons.length = 0
   state.confirm = undefined
+  state.cancelConfirm = undefined
   state.vms = [
     { id: 'vm-old', resolved_dataplane: 'wrap', runtime_type: 'kvm', ...vm },
     ...otherVms,
@@ -199,6 +207,7 @@ beforeEach(() => {
   state.cursor = 0
   state.buttons = []
   state.confirm = undefined
+  state.cancelConfirm = undefined
   state.invalidateQueries.mockReset()
   vi.mocked(installKernelTargets).mockReset()
   vi.mocked(installKernelTargets).mockImplementation(async (targets) => ({
@@ -443,6 +452,18 @@ it('force cancel requests cancellation for every in-flight slot and never submit
   const button = state.buttons.find((entry) => entry.children === '强制取消')
   expect(button).toBeDefined()
   button?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+  expect(cancelKernelInstall).not.toHaveBeenCalled()
+  render({}, otherVms)
+  expect(state.cancelConfirm?.open).toBe(true)
+  expect(String(state.cancelConfirm?.desc)).toContain('保持维护状态')
+  state.cancelConfirm?.onOpenChange?.(false)
+  render({}, otherVms)
+  expect(state.cancelConfirm?.open).toBe(false)
+  expect(cancelKernelInstall).not.toHaveBeenCalled()
+  button?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+  render({}, otherVms)
+  expect(state.cancelConfirm?.open).toBe(true)
+  state.cancelConfirm?.handleConfirm?.()
   expect(vi.mocked(cancelKernelInstall).mock.calls).toEqual(
     ['vm-old', ...otherVms.slice(0, 15).map(({ id }) => id)].map((id) => [id])
   )
@@ -818,6 +839,9 @@ describe('one-click CRAG upgrade to the pinned payload', () => {
     expect(toast.error).toHaveBeenCalledWith('发布源没有该载荷', {
       description: '槽位未改动，请确认发布源后重试。',
     })
+    const html = render(cragVm)
+    expect(state.confirm?.open).toBe(true)
+    expect(html).toContain('发布源没有该载荷')
   })
 
   it('reports an already current fleet instead of restarting it', () => {

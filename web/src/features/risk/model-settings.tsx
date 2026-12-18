@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { Suspense, lazy, useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   JevEndpointKey,
@@ -6,7 +6,7 @@ import type {
   JevPrescreenConfig,
   PolicyQuestion,
 } from '@/types/panel-routing'
-import { ChevronDown, Plus, Trash2 } from 'lucide-react'
+import { ChevronDown, Plus, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
@@ -22,19 +22,78 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import { SaveBar } from '@/features/settings/save-bar'
 import {
-  COARSE_TARGET_CLASS,
   FieldLine,
   Group,
+  MoreDotsIcon,
   ToggleItem,
   ToggleList,
+  Trash2Icon,
 } from './blocks'
-import { jevKeyStatusTone } from './model'
+import { COARSE_TARGET_CLASS, jevKeyStatusTone } from './model'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { QuestionBank } from './question-bank'
 import { formatDurationMinutes } from './upstream-400'
+
+const LazyEndpointOverflowMenu = lazy(() => import('./endpoint-overflow-menu'))
+
+function EndpointOverflowButton({
+  ariaLabel,
+  canResume,
+  resuming,
+  busy,
+  onResume,
+  onQuota,
+}: {
+  ariaLabel: string
+  canResume: boolean
+  resuming: boolean
+  busy: boolean
+  onResume: () => void
+  onQuota: () => void
+}) {
+  const [activated, setActivated] = useState(false)
+  const triggerBtn = (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Button
+          type='button'
+          variant='outline'
+          size='icon'
+          aria-label={ariaLabel}
+          aria-haspopup='menu'
+          aria-expanded={false}
+          onClick={() => setActivated(true)}
+        >
+          <MoreDotsIcon />
+        </Button>
+      </TooltipTrigger>
+      <TooltipContent>更多连接与额度操作</TooltipContent>
+    </Tooltip>
+  )
+  if (!activated) return triggerBtn
+  return (
+    <Suspense fallback={triggerBtn}>
+      <LazyEndpointOverflowMenu
+        ariaLabel={ariaLabel}
+        canResume={canResume}
+        resuming={resuming}
+        busy={busy}
+        onResume={onResume}
+        onQuota={onQuota}
+        moreIcon={<MoreDotsIcon />}
+      />
+    </Suspense>
+  )
+}
 
 const KEY_MAX = 999
 const EXAMPLES = [
@@ -264,6 +323,12 @@ export function ModelSettings({
   const [numDrafts, setNumDrafts] = useState<
     Record<string, string | undefined>
   >({})
+  const [pendingAction, setPendingAction] = useState<{
+    title: string
+    desc: string
+    confirmText: string
+    run: () => void
+  } | null>(null)
   const [synced, setSynced] = useState(() =>
     q.data ? savedBases(q.data).join('\n') : ''
   )
@@ -842,15 +907,26 @@ export function ModelSettings({
                 ) : null}
                 {defaultPrescreenPrompt &&
                 prescreen.system_prompt !== defaultPrescreenPrompt ? (
-                  <button
+                  <Button
                     type='button'
-                    className='cursor-pointer text-xs text-muted-foreground underline-offset-4 transition-colors duration-200 hover:text-foreground hover:underline'
+                    variant='destructive-outline'
+                    size='sm'
+                    className='h-7 cursor-pointer px-2 text-xs'
                     onClick={() =>
-                      setPrescreen({ system_prompt: defaultPrescreenPrompt })
+                      setPendingAction({
+                        title: '恢复默认预筛系统提示词？',
+                        desc: '将用内置默认提示词覆盖当前预筛提示词编辑内容（保存后生效）。',
+                        confirmText: '恢复默认提示词',
+                        run: () =>
+                          setPrescreen({
+                            system_prompt: defaultPrescreenPrompt,
+                          }),
+                      })
                     }
                   >
-                    恢复默认
-                  </button>
+                    <RotateCcw aria-hidden='true' />
+                    恢复默认提示词
+                  </Button>
                 ) : null}
               </div>
             </div>
@@ -922,14 +998,20 @@ export function ModelSettings({
                         className='shrink-0 cursor-pointer'
                         aria-label={`移除地址 ${form.base_url || index + 1}`}
                         onClick={() =>
-                          setForms((prev) =>
-                            prev
-                              ? prev.filter((item) => item.uid !== form.uid)
-                              : prev
-                          )
+                          setPendingAction({
+                            title: `移除地址 ${form.base_url || `#${index + 1}`}？`,
+                            desc: '确认从连接列表草稿移除该地址及对应密钥输入（保存后生效）。',
+                            confirmText: '移除地址',
+                            run: () =>
+                              setForms((prev) =>
+                                prev
+                                  ? prev.filter((item) => item.uid !== form.uid)
+                                  : prev
+                              ),
+                          })
                         }
                       >
-                        <Trash2 aria-hidden='true' />
+                        <Trash2Icon />
                         移除地址
                       </Button>
                     ) : null}
@@ -987,26 +1069,14 @@ export function ModelSettings({
                       >
                         一键测试
                       </Button>
-                      <Button
-                        type='button'
-                        variant='outline'
-                        className='cursor-pointer'
-                        loading={resumeKeys.isPending}
-                        disabled={!savedKeys.length || resumeKeys.isPending}
-                        onClick={() => resumeKeys.mutate(undefined)}
-                      >
-                        恢复调用
-                      </Button>
-                      <Button
-                        type='button'
-                        variant='outline'
-                        className='cursor-pointer'
-                        loading={pending[form.uid] === 'quota'}
-                        disabled={!!pending[form.uid]}
-                        onClick={() => void runCheck(form, 'quota')}
-                      >
-                        检查剩余额度
-                      </Button>
+                      <EndpointOverflowButton
+                        ariaLabel={`更多 ${form.base_url || `地址 ${index + 1}`} 操作`}
+                        canResume={savedKeys.length > 0}
+                        resuming={resumeKeys.isPending}
+                        busy={!!pending[form.uid]}
+                        onResume={() => resumeKeys.mutate(undefined)}
+                        onQuota={() => void runCheck(form, 'quota')}
+                      />
                     </div>
                     {shownSaved.length ? (
                       <KeyList
@@ -1043,14 +1113,20 @@ export function ModelSettings({
                                 className='cursor-pointer'
                                 aria-label={`删除追加 Key ${realIndex + 1}`}
                                 onClick={() =>
-                                  patchForm(form.uid, {
-                                    keys: form.keys.filter(
-                                      (_, i) => i !== realIndex
-                                    ),
+                                  setPendingAction({
+                                    title: `删除第 ${realIndex + 1} 把追加 Key？`,
+                                    desc: '确认移除这把尚未保存的追加密钥。',
+                                    confirmText: '删除密钥',
+                                    run: () =>
+                                      patchForm(form.uid, {
+                                        keys: form.keys.filter(
+                                          (_, i) => i !== realIndex
+                                        ),
+                                      }),
                                   })
                                 }
                               >
-                                <Trash2 aria-hidden='true' />
+                                <Trash2Icon />
                                 删除密钥
                               </Button>
                             </div>
@@ -1252,13 +1328,23 @@ export function ModelSettings({
         title='打分'
         hint='高分表示安全。相同正文在去重窗口内不再打模型。阈值越低越不容易误伤。'
         action={
-          <button
+          <Button
             type='button'
-            className='cursor-pointer text-xs text-muted-foreground underline-offset-4 transition-colors duration-200 hover:text-foreground hover:underline'
-            onClick={restoreScore}
+            variant='destructive-outline'
+            size='sm'
+            className='cursor-pointer'
+            onClick={() =>
+              setPendingAction({
+                title: '恢复默认打分与阈值配置？',
+                desc: '将重置阈值、去重、送模上限并清空自定义要求（保存后生效）。',
+                confirmText: '恢复默认配置',
+                run: restoreScore,
+              })
+            }
           >
-            恢复默认
-          </button>
+            <RotateCcw aria-hidden='true' />
+            恢复默认配置
+          </Button>
         }
       >
         <div className='grid gap-3 sm:grid-cols-3'>
@@ -1387,12 +1473,21 @@ export function ModelSettings({
         hint={`启用的题在同一次请求里一起问。当前启用 ${enabledQuestions} / ${questions.length} 题。`}
         action={
           <Button
+            type='button'
             size='sm'
-            variant='outline'
+            variant='destructive-outline'
             className='cursor-pointer'
-            onClick={() => setQuestions(q.data?.builtin_questions || [])}
+            onClick={() =>
+              setPendingAction({
+                title: '恢复内置审核题库？',
+                desc: '将用内置出厂题库替换当前题库草稿，自定义题目与编辑将被覆盖（保存后生效）。',
+                confirmText: '恢复内置题库',
+                run: () => setQuestions(q.data?.builtin_questions || []),
+              })
+            }
           >
-            恢复内置
+            <RotateCcw aria-hidden='true' />
+            恢复内置题库
           </Button>
         }
       >
@@ -1406,6 +1501,22 @@ export function ModelSettings({
           onDiscard={() => q.data && load(q.data)}
         />
       ) : null}
+      <ConfirmDialog
+        open={pendingAction !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingAction(null)
+        }}
+        title={pendingAction?.title || ''}
+        desc={pendingAction?.desc || ''}
+        confirmText={pendingAction?.confirmText || '确认'}
+        cancelBtnText='取消'
+        destructive
+        isLoading={save.isPending}
+        handleConfirm={() => {
+          pendingAction?.run()
+          setPendingAction(null)
+        }}
+      />
     </div>
   )
 }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -35,6 +35,7 @@ import {
 } from '@/features/system/google-prompt'
 import { SystemPromptWorkspace } from '@/features/system/prompt-workspace'
 import {
+  mergeRoutingDraftFromServer,
   systemPromptSaveBody,
   systemPromptSaveToast,
   type SystemPromptBrand,
@@ -73,39 +74,92 @@ export function SystemPromptPage() {
   const [personaProblems, setPersonaProblems] = useState<string[]>([])
   const [discardKey, setDiscardKey] = useState(0)
   const [brand, setBrand] = useState<SystemPromptBrand>('anthropic')
-  const syncedRef = useState(() => ({ json: '' }))[0]
+  const prevServerRef = useRef<Record<string, unknown> | undefined>(undefined)
+  const pendingSaveRef = useRef<Record<string, unknown> | null>(null)
 
   useEffect(() => {
     if (!routing.data) return
-    const nextJson = JSON.stringify(routing.data)
-    setDraft((prev) => {
-      const prevJson = JSON.stringify(prev)
-      if (Object.keys(prev).length === 0 || prevJson === syncedRef.json) {
-        syncedRef.json = nextJson
-        return routing.data
-      }
-      syncedRef.json = nextJson
-      return prev
-    })
-  }, [routing.data, syncedRef])
+    const nextServer = routing.data
+    const prevServer = prevServerRef.current
+    const submittedDraft = pendingSaveRef.current
+    prevServerRef.current = nextServer
+    pendingSaveRef.current = null
+    setDraft((prev) =>
+      mergeRoutingDraftFromServer({
+        prevDraft: prev,
+        prevServer,
+        nextServer,
+        submittedDraft,
+      })
+    )
+  }, [routing.data])
 
   const save = useMutation({
     mutationFn: () => {
-      const body = systemPromptSaveBody(draft, routing.data)
+      const submittedDraft = draft
+      const body = systemPromptSaveBody(submittedDraft, routing.data)
       return api<RoutingSaveResult>('/api/panel/routing', {
         method: 'PUT',
         body: JSON.stringify(body),
-      })
+      }).then((saved) => ({ saved, submittedDraft }))
     },
-    onSuccess: async (saved) => {
+    onSuccess: async ({ saved, submittedDraft }) => {
       const compat =
         saved?.compatibility ||
-        (draft.compatibility as Record<string, unknown> | undefined)
+        (submittedDraft.compatibility as Record<string, unknown> | undefined)
       toast.success(systemPromptSaveToast(brand, compat, saved?.kernel_persona))
+      pendingSaveRef.current = submittedDraft
+      if (saved?.compatibility) {
+        const curServer =
+          qc.getQueryData<Record<string, unknown>>(
+            routingQueryOptions().queryKey
+          ) ?? routing.data
+        const patchedServer = curServer
+          ? {
+              ...curServer,
+              compatibility: {
+                ...(curServer.compatibility &&
+                typeof curServer.compatibility === 'object' &&
+                !Array.isArray(curServer.compatibility)
+                  ? (curServer.compatibility as Record<string, unknown>)
+                  : {}),
+                ...saved.compatibility,
+              },
+            }
+          : undefined
+        if (patchedServer) {
+          setDraft((prev) =>
+            mergeRoutingDraftFromServer({
+              prevDraft: prev,
+              prevServer: prevServerRef.current,
+              nextServer: patchedServer,
+              submittedDraft,
+            })
+          )
+        }
+      }
       await Promise.all([
         qc.invalidateQueries({ queryKey: routingQueryOptions().queryKey }),
         qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
       ])
+      if (pendingSaveRef.current) {
+        const latestServer =
+          qc.getQueryData<Record<string, unknown>>(
+            routingQueryOptions().queryKey
+          ) ?? routing.data
+        const pending = pendingSaveRef.current
+        pendingSaveRef.current = null
+        if (latestServer) {
+          setDraft((prev) =>
+            mergeRoutingDraftFromServer({
+              prevDraft: prev,
+              prevServer: prevServerRef.current,
+              nextServer: latestServer,
+              submittedDraft: pending,
+            })
+          )
+        }
+      }
     },
     onError: (error: Error) => toast.error(followError(error.message)),
   })
@@ -209,6 +263,7 @@ export function SystemPromptPage() {
   }
 
   const discard = () => {
+    pendingSaveRef.current = null
     setDraft(routing.data ?? {})
     setPersonaProblems([])
     setDiscardKey((k) => k + 1)
@@ -291,7 +346,9 @@ export function SystemPromptPage() {
                 routing.data?.compatibility as
                   Record<string, unknown> | undefined
               }
-              onChange={(next) => setDraft({ ...draft, compatibility: next })}
+              onChange={(next) =>
+                setDraft((prev) => ({ ...prev, compatibility: next }))
+              }
               onProblemsChange={setPersonaProblems}
             />
             <AnthropicBrandSanitizerPanel
@@ -312,7 +369,9 @@ export function SystemPromptPage() {
                 (draft.compatibility as Record<string, unknown> | undefined) ||
                 {}
               }
-              onChange={(next) => setDraft({ ...draft, compatibility: next })}
+              onChange={(next) =>
+                setDraft((prev) => ({ ...prev, compatibility: next }))
+              }
               wafConfig={wafConfig}
               wafCatalog={wafCatalog}
               onWafConfigChange={updateWafConfig}

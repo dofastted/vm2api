@@ -137,6 +137,9 @@ export function WrapSamplePage() {
   })
   const [drafts, setDrafts] = useState<Record<string, KernelId>>({})
   const [confirm, setConfirm] = useState<ConfirmState | null>(null)
+  const [confirmError, setConfirmError] = useState<string | null>(null)
+  const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
   const [licenseVm, setLicenseVm] = useState<Vm | null>(null)
   const [installing, setInstalling] = useState(false)
   const [job, setJob] = useState<InstallProgress | null>(null)
@@ -341,29 +344,38 @@ export function WrapSamplePage() {
 
   async function forceCancel() {
     const cancellation = installBatch.current?.cancel(cancelKernelInstall)
-    if (!cancellation) return
+    if (!cancellation) {
+      setCancelConfirmOpen(false)
+      return
+    }
+    setCancelling(true)
     setJob((previous) =>
       previous ? { ...previous, cancelled: true } : previous
     )
-    const results = await cancellation
-    const failed = results.find((result) => result.status === 'rejected')
-    if (failed) {
-      toast.error('已停止提交，部分取消请求未确认', {
+    try {
+      const results = await cancellation
+      setCancelConfirmOpen(false)
+      const failed = results.find((result) => result.status === 'rejected')
+      if (failed) {
+        toast.error('已停止提交，部分取消请求未确认', {
+          description:
+            failed.reason instanceof Error
+              ? failed.reason.message
+              : '请核对进行中槽位的实际状态。',
+        })
+        return
+      }
+      toast.warning('已请求强制取消进行中的安装', {
         description:
-          failed.reason instanceof Error
-            ? failed.reason.message
-            : '请核对进行中槽位的实际状态。',
+          '已停止提交后续槽位。已停止的槽位保持维护状态，请检查后重装或手动启动。',
       })
-      return
+    } finally {
+      setCancelling(false)
     }
-    toast.warning('已请求强制取消进行中的安装', {
-      description:
-        '已停止提交后续槽位。已停止的槽位保持维护状态，请检查后重装或手动启动。',
-    })
   }
 
   async function runInstall(targets: KernelTarget[], mode: InstallMode) {
-    setConfirm(null)
+    setConfirmError(null)
     setInstalling(true)
     const submit =
       mode === 'crag-update' ? updateCragTargets : installKernelTargets
@@ -393,12 +405,12 @@ export function WrapSamplePage() {
             pulled.kernel?.payload_tag ||
             pulled.kernel?.release_tag
         } catch (error) {
-          toast.error(
+          const msg =
             error instanceof Error
               ? error.message
-              : `拉取 ${KERNEL_NAMES[kernel]} 最新版本失败`,
-            { description: '槽位未改动，请确认发布源后重试。' }
-          )
+              : `拉取 ${KERNEL_NAMES[kernel]} 最新版本失败`
+          setConfirmError(msg)
+          toast.error(msg, { description: '槽位未改动，请确认发布源后重试。' })
           return
         }
         const stamped = targets
@@ -419,6 +431,7 @@ export function WrapSamplePage() {
               : {}),
           }))
         if (!stamped.length) {
+          setConfirm(null)
           toast.success(
             `${targets.length} 个 ${KERNEL_NAMES[kernel]} 槽位已是最新版本${pulledTag ? ` ${cragReleaseLabel(pulledTag) || pulledTag}` : ''}，无需更新`
           )
@@ -439,13 +452,14 @@ export function WrapSamplePage() {
             queryKey: kernelCatalogQueryOptions().queryKey,
           })
         } catch (error) {
-          toast.error(
-            error instanceof Error ? error.message : '拉取锁定版本失败',
-            { description: '槽位未改动，请确认发布源后重试。' }
-          )
+          const msg =
+            error instanceof Error ? error.message : '拉取锁定版本失败'
+          setConfirmError(msg)
+          toast.error(msg, { description: '槽位未改动，请确认发布源后重试。' })
           return
         }
       }
+      setConfirm(null)
       const batch = createInstallBatch()
       installBatch.current = batch
       setJob({
@@ -936,7 +950,7 @@ export function WrapSamplePage() {
                     <Button
                       variant='destructive-outline'
                       size='sm'
-                      onClick={() => void forceCancel()}
+                      onClick={() => setCancelConfirmOpen(true)}
                     >
                       强制取消
                     </Button>
@@ -1258,7 +1272,10 @@ export function WrapSamplePage() {
       <ConfirmDialog
         open={confirm != null}
         onOpenChange={(open) => {
-          if (!open) setConfirm(null)
+          if (!open && !installing) {
+            setConfirm(null)
+            setConfirmError(null)
+          }
         }}
         title={
           confirmedMigration
@@ -1333,7 +1350,26 @@ export function WrapSamplePage() {
             </li>
           ))}
         </ul>
+        {confirmError ? (
+          <p role='alert' className='text-sm text-destructive'>
+            {confirmError}
+          </p>
+        ) : null}
       </ConfirmDialog>
+      <ConfirmDialog
+        open={cancelConfirmOpen}
+        onOpenChange={(open) => {
+          if (!open && !cancelling) setCancelConfirmOpen(false)
+        }}
+        title='强制取消进行中的安装？'
+        desc='将立即停止提交后续槽位并尝试取消进行中的槽位；停止后已进入安装流程的槽位可能保持维护状态，需检查后重装或手动启动。'
+        confirmText='确认强制取消'
+        cancelBtnText='继续安装'
+        isLoading={cancelling}
+        destructive
+        className='motion-reduce:animate-none [&_button]:min-h-11'
+        handleConfirm={() => void forceCancel()}
+      />
       {licenseVm ? (
         <KernelLicenseDialog
           key={licenseVm.id}

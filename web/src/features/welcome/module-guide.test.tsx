@@ -36,6 +36,7 @@ describe('API module guide', () => {
     )
     expect(snippetsHtml).toContain('role="tablist"')
     expect(snippetsHtml).toContain('role="tabpanel"')
+    expect(snippetsHtml).toContain('role="region"')
     expect(snippetsHtml).toContain('tabindex="0"')
     expect(snippetsHtml).toContain('（新窗口打开）')
   })

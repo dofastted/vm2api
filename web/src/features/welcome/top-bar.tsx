@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { DOCS_URL, REPO_URL } from '@/config/repo'
-import { ArrowRight, ExternalLink, Menu } from 'lucide-react'
+import { ArrowRight, ArrowUpRight, Menu } from 'lucide-react'
 import { IconGithub } from '@/assets/brand-icons'
 import { Logo } from '@/assets/logo'
 import { cn } from '@/lib/utils'
@@ -101,9 +101,17 @@ export function WelcomeTopBar({
                   variant='ghost'
                   size='icon'
                   aria-label='打开导航菜单'
-                  className='md:hidden'
+                  title='打开导航菜单'
+                  className='group relative md:hidden'
                 >
                   <Menu aria-hidden='true' className='size-4' />
+                  <span
+                    role='tooltip'
+                    aria-hidden='true'
+                    className='pointer-events-none absolute top-full left-1/2 mt-1 -translate-x-1/2 rounded-md border bg-popover px-2 py-0.5 text-[11px] whitespace-nowrap text-popover-foreground opacity-0 shadow-sm transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100'
+                  >
+                    打开导航菜单
+                  </span>
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align='end' className='w-44 md:hidden'>
@@ -119,7 +127,7 @@ export function WelcomeTopBar({
                 <DropdownMenuItem asChild>
                   <a href={DOCS_URL} target='_blank' rel='noreferrer'>
                     文档
-                    <ExternalLink
+                    <ArrowUpRight
                       aria-hidden='true'
                       className='ms-auto size-3.5'
                     />

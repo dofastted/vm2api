@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { cn } from '@/lib/utils'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { CopyButton } from '@/components/copy-chip'
+import { WelcomeTabs } from './welcome-tabs'
 
 type Demo = {
   id: string
@@ -140,31 +140,12 @@ export function ApiDemo({ baseUrl }: { baseUrl: string }) {
   ].join('\n')
 
   return (
-    <Tabs
-      value={demo.id}
-      onValueChange={setActiveId}
-      className='mx-auto w-full max-w-2xl gap-0 overflow-hidden rounded-2xl border border-border/60 bg-white/95 shadow-[0_20px_50px_-25px_rgba(15,23,42,0.18)] backdrop-blur-sm dark:border-white/[0.06] dark:bg-[#0b0f17]/95 dark:shadow-[0_20px_60px_-25px_rgba(0,0,0,0.7)]'
-    >
-      <div className='flex items-center gap-1 border-b border-border/50 px-2 sm:px-3 dark:border-white/[0.05]'>
-        <TabsList
-          aria-label='接口示例'
-          className='h-auto justify-start gap-1 rounded-none bg-transparent p-0 text-inherit'
-        >
-          {DEMOS.map((d) => (
-            <TabsTrigger
-              key={d.id}
-              value={d.id}
-              className={cn(
-                '-mb-px h-auto flex-none rounded-none border-x-0 border-t-0 border-b-2 px-2.5 py-2.5 text-[11px] font-medium tracking-wide transition-colors data-[state=active]:bg-transparent data-[state=active]:shadow-none sm:px-3 sm:text-xs dark:data-[state=active]:border-x-0 dark:data-[state=active]:border-t-0 dark:data-[state=active]:bg-transparent',
-                d.id === demo.id
-                  ? `${d.tone.border} ${d.tone.text} dark:data-[state=active]:${d.tone.text}`
-                  : 'border-transparent text-foreground/40 hover:text-foreground/70 dark:text-foreground/40'
-              )}
-            >
-              {d.label}
-            </TabsTrigger>
-          ))}
-        </TabsList>
+    <WelcomeTabs
+      activeId={demo.id}
+      onChange={setActiveId}
+      ariaLabel='接口示例'
+      containerClassName='mx-auto w-full max-w-2xl overflow-hidden rounded-2xl border border-border/60 bg-white/95 shadow-[0_20px_50px_-25px_rgba(15,23,42,0.18)] backdrop-blur-sm dark:border-white/[0.06] dark:bg-[#0b0f17]/95 dark:shadow-[0_20px_60px_-25px_rgba(0,0,0,0.7)]'
+      rightSlot={
         <div className='ml-auto flex items-center gap-1'>
           <span className='inline-block size-1.5 rounded-full bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.45)]' />
           <span className='pr-1 font-mono text-[10px] tracking-wider text-foreground/40 uppercase'>
@@ -172,88 +153,97 @@ export function ApiDemo({ baseUrl }: { baseUrl: string }) {
           </span>
           <CopyButton text={curl} label={`复制 ${demo.label} curl`} />
         </div>
-      </div>
-
-      {DEMOS.map((item) => (
-        <TabsContent key={item.id} value={item.id} className='mt-0'>
-          <div className='flex items-center gap-2.5 border-b border-border/40 px-5 py-3 dark:border-white/[0.04]'>
-            <span
-              className={cn(
-                'rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wider',
-                item.tone.badge
-              )}
-            >
-              POST
-            </span>
-            <code className='truncate font-mono text-[12.5px] text-foreground/75'>
-              {item.path}
-            </code>
-          </div>
-
-          <div className='font-mono text-[12.5px] leading-[1.6]'>
-            <div className='min-h-[200px] px-5 py-4'>
-              <span className='text-[10px] font-semibold tracking-[0.18em] text-foreground/30 uppercase'>
-                Request
+      }
+      tabs={DEMOS.map((item) => ({
+        id: item.id,
+        label: item.label,
+        tabClassName: cn(
+          '-mb-px border-b-2 px-2.5 py-2.5 text-[11px] font-medium tracking-wide transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:px-3 sm:text-xs',
+          item.id === demo.id
+            ? `${item.tone.border} ${item.tone.text}`
+            : 'border-transparent text-foreground/40 hover:text-foreground/70'
+        ),
+        content: (
+          <>
+            <div className='flex items-center gap-2.5 border-b border-border/40 px-5 py-3 dark:border-white/[0.04]'>
+              <span
+                className={cn(
+                  'rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wider',
+                  item.tone.badge
+                )}
+              >
+                POST
               </span>
-              <div className='mt-2'>
-                <div>
-                  <span className='font-medium text-emerald-600 dark:text-emerald-400'>
-                    curl
-                  </span>{' '}
-                  <span className='text-blue-600 dark:text-blue-400'>
-                    -X POST
-                  </span>{' '}
-                  <span className='text-amber-700 dark:text-amber-300'>
-                    "{baseUrl}
-                    {item.path}"
-                  </span>{' '}
-                  <span className='text-foreground/55'>\</span>
-                </div>
-                <div className='ps-[2ch]'>
-                  <span className='text-blue-600 dark:text-blue-400'>-H</span>{' '}
-                  <span className='text-amber-700 dark:text-amber-300'>
-                    "{item.auth}"
-                  </span>{' '}
-                  <span className='text-foreground/55'>\</span>
-                </div>
-                <div className='ps-[2ch]'>
-                  <span className='text-blue-600 dark:text-blue-400'>-d</span>{' '}
-                  <span className='text-amber-700 dark:text-amber-300'>
-                    '{'{'}
-                  </span>
-                </div>
-                {item.body.map((line) => (
-                  <div key={line} className='ps-[4ch]'>
-                    <Json line={line} />
+              <code className='truncate font-mono text-[12.5px] text-foreground/75'>
+                {item.path}
+              </code>
+            </div>
+
+            <div className='font-mono text-[12.5px] leading-[1.6]'>
+              <div className='min-h-[200px] px-5 py-4'>
+                <span className='text-[10px] font-semibold tracking-[0.18em] text-foreground/30 uppercase'>
+                  Request
+                </span>
+                <div className='mt-2'>
+                  <div>
+                    <span className='font-medium text-emerald-600 dark:text-emerald-400'>
+                      curl
+                    </span>{' '}
+                    <span className='text-blue-600 dark:text-blue-400'>
+                      -X POST
+                    </span>{' '}
+                    <span className='text-amber-700 dark:text-amber-300'>
+                      "{baseUrl}
+                      {item.path}"
+                    </span>{' '}
+                    <span className='text-foreground/55'>\</span>
                   </div>
-                ))}
-                <div className='ps-[2ch] text-amber-700 dark:text-amber-300'>
-                  {'}'}'
+                  <div className='ps-[2ch]'>
+                    <span className='text-blue-600 dark:text-blue-400'>-H</span>{' '}
+                    <span className='text-amber-700 dark:text-amber-300'>
+                      "{item.auth}"
+                    </span>{' '}
+                    <span className='text-foreground/55'>\</span>
+                  </div>
+                  <div className='ps-[2ch]'>
+                    <span className='text-blue-600 dark:text-blue-400'>-d</span>{' '}
+                    <span className='text-amber-700 dark:text-amber-300'>
+                      '{'{'}
+                    </span>
+                  </div>
+                  {item.body.map((line) => (
+                    <div key={line} className='ps-[4ch]'>
+                      <Json line={line} />
+                    </div>
+                  ))}
+                  <div className='ps-[2ch] text-amber-700 dark:text-amber-300'>
+                    {'}'}'
+                  </div>
+                </div>
+              </div>
+              <div className='min-h-[150px] border-t border-border/40 bg-muted/20 px-5 py-4 dark:border-white/[0.05] dark:bg-white/[0.015]'>
+                <span className='text-[10px] font-semibold tracking-[0.18em] text-foreground/30 uppercase'>
+                  Response
+                </span>
+                <div className='mt-2'>
+                  {item.response.map((line, i) => (
+                    <Json key={i} line={line} />
+                  ))}
                 </div>
               </div>
             </div>
-            <div className='min-h-[150px] border-t border-border/40 bg-muted/20 px-5 py-4 dark:border-white/[0.05] dark:bg-white/[0.015]'>
-              <span className='text-[10px] font-semibold tracking-[0.18em] text-foreground/30 uppercase'>
-                Response
-              </span>
-              <div className='mt-2'>
-                {item.response.map((line, i) => (
-                  <Json key={i} line={line} />
-                ))}
-              </div>
-            </div>
-          </div>
 
-          <div className='flex items-center justify-between border-t border-border/40 bg-muted/30 px-5 py-2.5 dark:border-white/[0.05] dark:bg-white/[0.02]'>
-            <span className='text-[10px] tracking-wider text-foreground/40 uppercase'>
-              sk-vm-xxxx 为占位符
-            </span>
-            <span className='font-mono text-[10px] tracking-wider text-foreground/30 uppercase'>
-              stream · sse
-            </span>
-          </div>
-        </TabsContent>
-      ))}
-    </Tabs>
+            <div className='flex items-center justify-between border-t border-border/40 bg-muted/30 px-5 py-2.5 dark:border-white/[0.05] dark:bg-white/[0.02]'>
+              <span className='text-[10px] tracking-wider text-foreground/40 uppercase'>
+                sk-vm-xxxx 为占位符
+              </span>
+              <span className='font-mono text-[10px] tracking-wider text-foreground/30 uppercase'>
+                stream · sse
+              </span>
+            </div>
+          </>
+        ),
+      }))}
+    />
   )
 }

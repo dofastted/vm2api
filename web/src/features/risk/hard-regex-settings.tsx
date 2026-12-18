@@ -1,7 +1,7 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { JevInterceptConfig, PolicyRule } from '@/types/panel-routing'
-import { Plus, RotateCcw, Trash2 } from 'lucide-react'
+import { Plus, RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -17,9 +17,10 @@ import {
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
 import { SaveBar } from '@/features/settings/save-bar'
-import { Group, ToggleItem, ToggleList } from './blocks'
+import { Group, ToggleItem, ToggleList, Trash2Icon } from './blocks'
 import { jevInterceptQueryOptions, refusalGuardsQueryOptions } from './queries'
 import { formatDurationMinutes } from './upstream-400'
 
@@ -108,6 +109,12 @@ export function HardRegexSettings({
   const guards = useQuery(refusalGuardsQueryOptions())
   const [draft, setDraft] = useServerDraft(q.data, draftOf, draftDiffers)
   const listRef = useRef<HTMLUListElement>(null)
+  const [pendingAction, setPendingAction] = useState<{
+    title: string
+    desc: string
+    confirmText: string
+    run: () => void
+  } | null>(null)
 
   const focusIndex =
     draft && focusRule ? ruleIndexOf(draft.rules, focusRule) : -1
@@ -312,14 +319,20 @@ export function HardRegexSettings({
             <Button
               type='button'
               size='sm'
-              variant='outline'
+              variant='destructive-outline'
               className='cursor-pointer'
               onClick={() =>
-                setDraft({ ...draft, rules: q.data?.builtin_rules || [] })
+                setPendingAction({
+                  title: '恢复内置硬正则规则？',
+                  desc: '将用出厂内置规则列表替换当前规则草稿，自定义修改将被覆盖。',
+                  confirmText: '恢复内置规则',
+                  run: () =>
+                    setDraft({ ...draft, rules: q.data?.builtin_rules || [] }),
+                })
               }
             >
               <RotateCcw aria-hidden='true' />
-              恢复内置
+              恢复内置规则
             </Button>
           </div>
         }
@@ -368,13 +381,21 @@ export function HardRegexSettings({
                 className='shrink-0 cursor-pointer'
                 aria-label={`删除第 ${index + 1} 条规则`}
                 onClick={() =>
-                  setDraft({
-                    ...draft,
-                    rules: draft.rules.filter((_, i) => i !== index),
+                  setPendingAction({
+                    title: `删除第 ${index + 1} 条硬正则规则？`,
+                    desc: rule.source
+                      ? `确认删除规则「${rule.source}」？点击底部保存后生效。`
+                      : '确认删除这条规则？点击底部保存后生效。',
+                    confirmText: '删除规则',
+                    run: () =>
+                      setDraft({
+                        ...draft,
+                        rules: draft.rules.filter((_, i) => i !== index),
+                      }),
                   })
                 }
               >
-                <Trash2 aria-hidden='true' />
+                <Trash2Icon />
                 删除规则
               </Button>
             </li>
@@ -405,6 +426,22 @@ export function HardRegexSettings({
           onDiscard={() => q.data && setDraft(draftOf(q.data))}
         />
       ) : null}
+      <ConfirmDialog
+        open={pendingAction !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingAction(null)
+        }}
+        title={pendingAction?.title || ''}
+        desc={pendingAction?.desc || ''}
+        confirmText={pendingAction?.confirmText || '确认'}
+        cancelBtnText='取消'
+        destructive
+        isLoading={save.isPending}
+        handleConfirm={() => {
+          pendingAction?.run()
+          setPendingAction(null)
+        }}
+      />
     </div>
   )
 }

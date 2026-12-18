@@ -356,14 +356,22 @@ export function LoginPage() {
                     type='button'
                     aria-label={showPassword ? '隐藏密码' : '显示密码'}
                     aria-pressed={showPassword}
+                    title={showPassword ? '隐藏密码' : '显示密码'}
                     onClick={() => setShowPassword((v) => !v)}
-                    className='absolute inset-y-0 end-0 flex w-10 items-center justify-center rounded-e-lg text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
+                    className='group absolute inset-y-0 end-0 flex w-10 items-center justify-center rounded-e-lg text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:pointer-events-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 pointer-coarse:after:content-[""]'
                   >
                     {showPassword ? (
                       <EyeOff aria-hidden className='size-4' />
                     ) : (
                       <Eye aria-hidden className='size-4' />
                     )}
+                    <span
+                      role='tooltip'
+                      aria-hidden='true'
+                      className='pointer-events-none absolute -top-8 left-1/2 -translate-x-1/2 rounded-md border bg-popover px-2 py-0.5 text-[11px] whitespace-nowrap text-popover-foreground opacity-0 shadow-sm transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100'
+                    >
+                      {showPassword ? '隐藏密码' : '显示密码'}
+                    </span>
                   </button>
                 </div>
               </div>

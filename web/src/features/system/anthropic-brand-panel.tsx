@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { Suspense, lazy, useState } from 'react'
 import {
   Check,
   ChevronDown,
@@ -11,7 +11,6 @@ import {
   RotateCcw,
   ShieldCheck,
   Sparkles,
-  Trash2,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -20,11 +19,6 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from '@/components/ui/tooltip'
 import {
   ANTHROPIC_BRAND_QUICK_PRESETS,
   createEmptyAnthropicBrandCustomRule,
@@ -42,8 +36,16 @@ import {
   type AnthropicBrandReplacementMode,
   type AnthropicBrandSanitizerConfig,
 } from './anthropic-brand'
+import { buildStableRuleKeys, isReplacementRuleProblem } from './compat-patch'
 import { handleRovingKeyDown } from './prompt-presentation'
 import { previewAnthropicBrandSanitizer } from './queries'
+import { ConfirmRuleDeleteButton } from './rule-helpers'
+
+const LazyAnthropicBrandCatalogBody = lazy(() =>
+  import('./catalog-tabs').then((m) => ({
+    default: m.AnthropicBrandCatalogBody,
+  }))
+)
 
 type BooleanBrandKey =
   | 'clean_competitor_brands'
@@ -134,21 +136,6 @@ const SAMPLE_PREVIEW_USER_MSG =
 const SAMPLE_PREVIEW_TOOL_DESC =
   'Search repository files. Powered by OpenAI GPT assistant guidelines.'
 
-function trackDisplayLabel(
-  track: AnthropicBrandCatalogRuleGroup['track']
-): string {
-  switch (track) {
-    case 'system':
-      return 'System'
-    case 'leading_messages':
-      return '首轮前导消息'
-    case 'tools_description':
-      return '工具描述'
-    case 'invariant':
-      return '豁免与不变量'
-  }
-}
-
 function trackBadgeTone(
   track: AnthropicBrandCatalogRuleGroup['track']
 ): string {
@@ -184,28 +171,6 @@ function locationDisplayLabel(
   return '系统提示词'
 }
 
-function ruleGroupLiveStatus(
-  group: AnthropicBrandCatalogRuleGroup,
-  config: AnthropicBrandSanitizerConfig
-): { label: string; active: boolean } | null {
-  if (
-    group.id === 'official_cc_exempt' ||
-    group.id === 'anthropic_direct_exempt'
-  ) {
-    return { label: '已豁免（原样透传）', active: true }
-  }
-  if (!config.enabled) {
-    return { label: '总开关已停用', active: false }
-  }
-  const key = group.config_key
-  if (!key) return null
-  const val = config[key]
-  if (typeof val === 'boolean') {
-    return { label: val ? '已开启' : '已关闭', active: val }
-  }
-  return null
-}
-
 /**
  * 核心清洗开关、替换方式与自定义行内通配规则编辑器（无内部 Hook，便于单元测试直接校验树与回调）。
  */
@@ -239,6 +204,7 @@ export function AnthropicBrandConfigControls({
     (opt) => opt.value === config.replacement_mode
   )
 
+  const ruleKeys = buildStableRuleKeys(customRules, 'brand-rule')
   const seenIdCounts = new Map<string, number>()
   for (const rule of customRules) {
     const trimmed = rule.id.trim()
@@ -501,9 +467,10 @@ export function AnthropicBrandConfigControls({
                   ? `第 ${index + 1} 条厂牌清洗规则 ID 重复：${trimmedId}`
                   : null
               const problem = baseProblem || duplicateIdProblem
+              const replacementProblem = isReplacementRuleProblem(problem)
               return (
                 <div
-                  key={`${rule.id || 'brand-rule'}-${index}`}
+                  key={ruleKeys[index]}
                   data-testid={`anthropic-brand-rule-row-${index}`}
                   className={cn(
                     'space-y-3 rounded-xl border bg-card p-3.5 transition-colors',
@@ -573,22 +540,14 @@ export function AnthropicBrandConfigControls({
                       })}
                     </div>
 
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <Button
-                          type='button'
-                          variant='destructive-outline'
-                          size='icon'
-                          data-testid={`anthropic-brand-rule-delete-${index}`}
-                          aria-label={`删除第 ${index + 1} 条厂牌清洗规则`}
-                          className='size-7'
-                          onClick={() => removeCustomRule(index)}
-                        >
-                          <Trash2 className='size-3.5' aria-hidden />
-                        </Button>
-                      </TooltipTrigger>
-                      <TooltipContent>删除第 {index + 1} 条规则</TooltipContent>
-                    </Tooltip>
+                    <ConfirmRuleDeleteButton
+                      testId={`anthropic-brand-rule-delete-${index}`}
+                      ariaLabel={`删除第 ${index + 1} 条厂牌清洗规则`}
+                      tooltipText={`删除第 ${index + 1} 条规则`}
+                      dialogTitle={`删除第 ${index + 1} 条厂牌清洗规则？`}
+                      dialogDescription='删除后将从草稿中移除该条厂牌清洗规则，保存配置后生效。'
+                      onConfirm={() => removeCustomRule(index)}
+                    />
                   </div>
 
                   <div className='grid gap-2.5 md:grid-cols-2'>
@@ -604,9 +563,11 @@ export function AnthropicBrandConfigControls({
                         data-testid={`anthropic-brand-rule-pattern-${index}`}
                         value={rule.pattern}
                         aria-label={`第 ${index + 1} 条厂牌清洗规则匹配模式`}
-                        aria-invalid={problem ? true : undefined}
+                        aria-invalid={
+                          problem && !replacementProblem ? true : undefined
+                        }
                         aria-describedby={
-                          problem
+                          problem && !replacementProblem
                             ? `anthropic-brand-rule-error-${index}`
                             : undefined
                         }
@@ -630,6 +591,12 @@ export function AnthropicBrandConfigControls({
                         data-testid={`anthropic-brand-rule-replacement-${index}`}
                         value={rule.replacement}
                         aria-label={`第 ${index + 1} 条厂牌清洗规则替换内容`}
+                        aria-invalid={replacementProblem ? true : undefined}
+                        aria-describedby={
+                          replacementProblem
+                            ? `anthropic-brand-rule-error-${index}`
+                            : undefined
+                        }
                         placeholder='留空表示直接删除，或填写 Claude 等替换文案'
                         onChange={(e) =>
                           updateCustomRule(index, {
@@ -678,14 +645,6 @@ export function AnthropicBrandCatalogSection({
 
   const tracks = catalog?.tracks ?? []
   const ruleGroups = catalog?.rule_groups ?? []
-  const hasInvariantGroups = ruleGroups.some(
-    (group) => group.track === 'invariant'
-  )
-
-  const filteredGroups =
-    trackFilter === 'all'
-      ? ruleGroups
-      : ruleGroups.filter((group) => group.track === trackFilter)
 
   return (
     <div className='space-y-3 border-t border-border/60 pt-4'>
@@ -749,275 +708,20 @@ export function AnthropicBrandCatalogSection({
               内置厂牌与开源模型规则目录由服务端下发，加载路由配置后自动展示。
             </p>
           ) : (
-            <>
-              <div className='grid gap-2.5 md:grid-cols-3'>
-                {tracks.map((track) => (
-                  <div
-                    key={track.id}
-                    data-testid={`anthropic-brand-track-${track.id}`}
-                    className='space-y-1.5 rounded-xl border border-border/70 bg-card px-3.5 py-3'
-                  >
-                    <div className='flex flex-wrap items-center justify-between gap-1.5'>
-                      <span
-                        className={cn(
-                          'inline-flex items-center rounded-md border px-2 py-0.5 text-[11px] font-medium',
-                          trackBadgeTone(track.id)
-                        )}
-                      >
-                        {sanitizeAnthropicUiText(track.name)}
-                      </span>
-                      <span className='rounded bg-muted/70 px-1.5 py-0.5 text-[10px] text-muted-foreground'>
-                        保护围栏与行内代码
-                      </span>
-                    </div>
-                    <p className='font-mono text-[11px] text-muted-foreground'>
-                      {sanitizeAnthropicUiText(track.scope)}
-                    </p>
-                    <p className='text-xs leading-5 text-foreground/85'>
-                      {sanitizeAnthropicUiText(track.description)}
-                    </p>
-                  </div>
-                ))}
-              </div>
-
-              <div className='flex flex-wrap items-center gap-1.5'>
-                {(() => {
-                  const tabIds = [
-                    'all',
-                    ...tracks.map((track) => track.id),
-                    ...(hasInvariantGroups ? ['invariant'] : []),
-                  ]
-                  return (
-                    <div
-                      role='tablist'
-                      aria-label='按轨道筛选内置厂牌清洗规则'
-                      className='inline-flex flex-wrap rounded-lg border border-border/70 bg-muted/35 p-0.5 text-[11px]'
-                    >
-                      <button
-                        id='anthropic-brand-tab-all'
-                        type='button'
-                        role='tab'
-                        aria-selected={trackFilter === 'all'}
-                        aria-controls='anthropic-brand-tabpanel'
-                        tabIndex={trackFilter === 'all' ? 0 : -1}
-                        onClick={() => setTrackFilter('all')}
-                        onKeyDown={(e) =>
-                          handleRovingKeyDown(
-                            e,
-                            0,
-                            tabIds,
-                            setTrackFilter,
-                            '[role="tab"]'
-                          )
-                        }
-                        className={cn(
-                          'rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-                          trackFilter === 'all'
-                            ? 'bg-card text-foreground shadow-xs'
-                            : 'text-muted-foreground hover:text-foreground'
-                        )}
-                      >
-                        全部（{ruleGroups.length}）
-                      </button>
-                      {tracks.map((track, trackIdx) => {
-                        const count = ruleGroups.filter(
-                          (group) => group.track === track.id
-                        ).length
-                        const selected = trackFilter === track.id
-                        return (
-                          <button
-                            key={track.id}
-                            id={`anthropic-brand-tab-${track.id}`}
-                            type='button'
-                            role='tab'
-                            aria-selected={selected}
-                            aria-controls='anthropic-brand-tabpanel'
-                            tabIndex={selected ? 0 : -1}
-                            onClick={() => setTrackFilter(track.id)}
-                            onKeyDown={(e) =>
-                              handleRovingKeyDown(
-                                e,
-                                trackIdx + 1,
-                                tabIds,
-                                setTrackFilter,
-                                '[role="tab"]'
-                              )
-                            }
-                            className={cn(
-                              'rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-                              selected
-                                ? 'bg-card text-foreground shadow-xs'
-                                : 'text-muted-foreground hover:text-foreground'
-                            )}
-                          >
-                            {sanitizeAnthropicUiText(track.name)}（{count}）
-                          </button>
-                        )
-                      })}
-                      {hasInvariantGroups ? (
-                        <button
-                          id='anthropic-brand-tab-invariant'
-                          type='button'
-                          role='tab'
-                          aria-selected={trackFilter === 'invariant'}
-                          aria-controls='anthropic-brand-tabpanel'
-                          tabIndex={trackFilter === 'invariant' ? 0 : -1}
-                          onClick={() => setTrackFilter('invariant')}
-                          onKeyDown={(e) =>
-                            handleRovingKeyDown(
-                              e,
-                              tabIds.length - 1,
-                              tabIds,
-                              setTrackFilter,
-                              '[role="tab"]'
-                            )
-                          }
-                          className={cn(
-                            'rounded-md px-2.5 py-1 font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-                            trackFilter === 'invariant'
-                              ? 'bg-card text-foreground shadow-xs'
-                              : 'text-muted-foreground hover:text-foreground'
-                          )}
-                        >
-                          豁免与不变量
-                        </button>
-                      ) : null}
-                    </div>
-                  )
-                })()}
-              </div>
-
-              <div
-                role='tabpanel'
-                id='anthropic-brand-tabpanel'
-                aria-labelledby={`anthropic-brand-tab-${trackFilter}`}
-                className='divide-y divide-border/60 overflow-hidden rounded-xl border border-border/70 bg-card'
-              >
-                {filteredGroups.map((group) => {
-                  const status = ruleGroupLiveStatus(group, config)
-                  return (
-                    <div
-                      key={group.id}
-                      data-testid={`anthropic-brand-group-${group.id}`}
-                      className='space-y-1.5 px-3.5 py-3'
-                    >
-                      <div className='flex flex-wrap items-center gap-2'>
-                        <span className='text-xs font-medium text-foreground'>
-                          {sanitizeAnthropicUiText(group.title)}
-                        </span>
-                        <span
-                          className={cn(
-                            'inline-flex items-center rounded-md border px-1.5 py-0.5 text-[10px] font-medium',
-                            trackBadgeTone(group.track)
-                          )}
-                        >
-                          {trackDisplayLabel(group.track)}
-                        </span>
-                        {group.channels.map((ch) => (
-                          <span
-                            key={ch}
-                            className='rounded-md bg-muted/70 px-1.5 py-0.5 text-[10px] text-muted-foreground'
-                          >
-                            {channelDisplayLabel(ch)}
-                          </span>
-                        ))}
-                        {status ? (
-                          <span
-                            className={cn(
-                              'ml-auto inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-medium',
-                              status.active
-                                ? 'bg-ok-1 text-ok-5 dark:bg-ok-1/80'
-                                : 'bg-muted text-muted-foreground'
-                            )}
-                          >
-                            {status.label}
-                          </span>
-                        ) : null}
-                      </div>
-                      <p className='text-xs leading-5 text-muted-foreground'>
-                        {sanitizeAnthropicUiText(group.summary)}
-                      </p>
-                      {group.examples && group.examples.length > 0 ? (
-                        <div className='flex flex-wrap items-center gap-1 pt-0.5'>
-                          {group.examples.map((ex) => (
-                            <span
-                              key={ex}
-                              className='rounded border border-border/60 bg-muted/35 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground'
-                            >
-                              {sanitizeAnthropicUiText(ex)}
-                            </span>
-                          ))}
-                        </div>
-                      ) : null}
-                      {group.rule_ids.length > 0 ? (
-                        <div className='flex flex-wrap items-center gap-1 pt-0.5'>
-                          {group.rule_ids.map((ruleId) => (
-                            <code
-                              key={ruleId}
-                              className='rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-foreground/80'
-                            >
-                              {sanitizeAnthropicUiText(ruleId)}
-                            </code>
-                          ))}
-                        </div>
-                      ) : null}
-                    </div>
-                  )
-                })}
-              </div>
-
-              <div className='space-y-2 rounded-xl border border-ok-2/60 bg-ok-1/35 px-3.5 py-3 text-xs dark:bg-ok-1/25'>
-                <div className='flex flex-wrap items-center gap-x-4 gap-y-1.5 text-ok-5'>
-                  {catalog.invariants.official_cc_passthrough_exempt ? (
-                    <span className='inline-flex items-center gap-1 font-medium'>
-                      <Check className='size-3.5' aria-hidden />
-                      官方 Claude Code 透传豁免
-                    </span>
-                  ) : null}
-                  {catalog.invariants.anthropic_direct_exempt ? (
-                    <span className='inline-flex items-center gap-1 font-medium'>
-                      <Check className='size-3.5' aria-hidden />
-                      Anthropic 直连 API Key 豁免
-                    </span>
-                  ) : null}
-                  {catalog.invariants.anthropic_claude_and_billing_untouched ? (
-                    <span className='inline-flex items-center gap-1'>
-                      <Check className='size-3.5' aria-hidden />
-                      Anthropic / Claude 与计费头零改动
-                    </span>
-                  ) : null}
-                  {catalog.invariants.kv_cache_prefix_stable ? (
-                    <span className='inline-flex items-center gap-1'>
-                      <Check className='size-3.5' aria-hidden />
-                      KV 缓存前缀稳定
-                    </span>
-                  ) : null}
-                  {catalog.invariants.fenced_and_inline_code_protected ? (
-                    <span className='inline-flex items-center gap-1'>
-                      <Check className='size-3.5' aria-hidden />
-                      围栏与行内代码保护
-                    </span>
-                  ) : null}
-                  {catalog.invariants.thinking_and_media_blocks_immutable ? (
-                    <span className='inline-flex items-center gap-1'>
-                      <Check className='size-3.5' aria-hidden />
-                      thinking / 工具与媒体块不可变
-                    </span>
-                  ) : null}
-                  {catalog.invariants.tool_name_and_schema_immutable ? (
-                    <span className='inline-flex items-center gap-1'>
-                      <Check className='size-3.5' aria-hidden />
-                      工具名与 Schema 不可变
-                    </span>
-                  ) : null}
-                </div>
-                {catalog.relationship_note ? (
-                  <p className='text-[11px] leading-4 text-foreground/80'>
-                    {sanitizeAnthropicUiText(catalog.relationship_note)}
-                  </p>
-                ) : null}
-              </div>
-            </>
+            <Suspense
+              fallback={
+                <p className='text-xs text-muted-foreground'>
+                  正在加载内置规则目录…
+                </p>
+              }
+            >
+              <LazyAnthropicBrandCatalogBody
+                catalog={catalog}
+                config={config}
+                trackFilter={trackFilter}
+                onTrackFilterChange={setTrackFilter}
+              />
+            </Suspense>
           )}
         </div>
       ) : null}

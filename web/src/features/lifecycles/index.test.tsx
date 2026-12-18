@@ -533,12 +533,15 @@ describe('AutoStopBadge countdown, completed marker, and API endpoints', () => {
       </QueryClientProvider>
     )
     expect(html).toContain('role="tabpanel"')
+    expect(html).toContain('aria-label="生命周期视图"')
     expect(html).toContain(
       '<caption class="sr-only">账号生命周期台账列表</caption>'
     )
     expect(html).toContain('<th scope="col"')
     expect(html).toContain('<search')
     expect(html).toContain('aria-label="查看 banned@example.com 生命周期详情"')
+    expect(html).toContain('pointer-coarse:after:min-h-11')
+    expect(html).toContain('aria-label="上一页（已在第一页）"')
     expect(html).not.toContain('<tr class="cursor-pointer')
   })
 })

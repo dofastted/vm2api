@@ -1,7 +1,7 @@
 import { Children, isValidElement, type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { readFileSync } from 'node:fs'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import {
   DEFAULT_PERSONA_TEMPLATES,
@@ -9,6 +9,7 @@ import {
   setTemplateBlock,
 } from '@/lib/persona-template'
 import { setSession } from '@/lib/session'
+import { TooltipProvider } from '@/components/ui/tooltip'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import {
@@ -31,6 +32,7 @@ import {
   AnthropicBrandPreviewResultView,
   AnthropicBrandSanitizerPanel,
 } from './anthropic-brand-panel'
+import { buildStableRuleKeys } from './compat-patch'
 import { CragGeminiPanel } from './craggemini-panel'
 import { SystemPromptPage } from './index'
 import {
@@ -49,8 +51,15 @@ import {
   resolveRawJsonOpen,
 } from './raw-json'
 import { RawJsonDisclosure } from './raw-json-panel'
+import { ConfirmRuleDeleteButton } from './rule-helpers'
 import { SlidingTabs } from './sliding-tabs'
 import { SystemPreview } from './system-preview'
+
+async function renderStream(node: ReactNode): Promise<string> {
+  const stream = await renderToReadableStream(node)
+  await stream.allReady
+  return await new Response(stream).text()
+}
 
 vi.mock('@tanstack/react-router', () => ({
   Link: ({
@@ -833,7 +842,7 @@ const SAMPLE_ANTHROPIC_BRAND_CATALOG: AnthropicBrandCatalog = {
 }
 
 describe('Anthropic brand & open-source model sanitizer UI', () => {
-  it('mounts inside SystemPromptPage Claude tab with read-only exemption badges, SSOT catalog, and zero forbidden jargon', () => {
+  it('mounts inside SystemPromptPage Claude tab with read-only exemption badges, SSOT catalog, and zero forbidden jargon', async () => {
     const qc = createSeededClient()
     qc.setQueryData(routingQueryOptions().queryKey, {
       compatibility: {
@@ -878,13 +887,15 @@ describe('Anthropic brand & open-source model sanitizer UI', () => {
     expect(pageHtml).toContain('data-testid="anthropic-brand-mode-blank"')
     expect(pageHtml).not.toMatch(/crag|antigravity|cli-node|cli-hop|\bagy\b/i)
 
-    const catalogHtml = renderToStaticMarkup(
+    const catalogHtml = await renderStream(
       <AnthropicBrandCatalogSection
         catalog={catalog}
         config={config}
         defaultOpen
       />
     )
+    expect(catalogHtml).toContain('role="tablist"')
+    expect(catalogHtml).toContain('role="tabpanel"')
     expect(catalogHtml).toContain('data-testid="anthropic-brand-catalog-panel"')
     expect(catalogHtml).toContain('data-testid="anthropic-brand-track-system"')
     expect(catalogHtml).toContain(
@@ -1067,10 +1078,73 @@ describe('Anthropic brand & open-source model sanitizer UI', () => {
     )
 
     const deleteBtn = popEls.find(
-      (el) => el.props['data-testid'] === 'anthropic-brand-rule-delete-0'
+      (el) =>
+        el.type === ConfirmRuleDeleteButton &&
+        el.props.testId === 'anthropic-brand-rule-delete-0'
     )
-    ;(deleteBtn!.props.onClick as () => void)()
+    expect(deleteBtn).toBeDefined()
+    const deleteHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <ConfirmRuleDeleteButton
+          {...(deleteBtn!.props as Parameters<
+            typeof ConfirmRuleDeleteButton
+          >[0])}
+        />
+      </TooltipProvider>
+    )
+    expect(deleteHtml).toContain('aria-label="删除第 1 条厂牌清洗规则"')
+    expect(onChange).toHaveBeenCalledTimes(4)
+    ;(deleteBtn!.props.onConfirm as () => void)()
     expect(onChange.mock.lastCall![0].custom_rules).toEqual([])
+
+    // Deleting row 0 preserves existing keys on remaining rows (no index-based remount)
+    expect(
+      buildStableRuleKeys(
+        [
+          { id: 'brand-rule-a' },
+          { id: 'brand-rule-b' },
+          { id: 'brand-rule-c' },
+        ],
+        'brand-rule'
+      )
+    ).toEqual(['brand-rule-a', 'brand-rule-b', 'brand-rule-c'])
+    expect(
+      buildStableRuleKeys(
+        [{ id: 'brand-rule-b' }, { id: 'brand-rule-c' }],
+        'brand-rule'
+      )
+    ).toEqual(['brand-rule-b', 'brand-rule-c'])
+
+    // Replacement-only error binds aria-invalid & aria-describedby to replacement input only
+    const replErrHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <AnthropicBrandConfigControls
+          config={{
+            ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
+            custom_rules: [
+              {
+                id: 'brand-repl-err',
+                label: '',
+                enabled: true,
+                scope: 'all',
+                pattern: 'foo*',
+                replacement: 'x'.repeat(
+                  ANTHROPIC_BRAND_MAX_REPLACEMENT_LENGTH + 1
+                ),
+              },
+            ],
+          }}
+          catalog={SAMPLE_ANTHROPIC_BRAND_CATALOG}
+          onChange={() => {}}
+        />
+      </TooltipProvider>
+    )
+    expect(replErrHtml).toMatch(
+      /data-testid="anthropic-brand-rule-pattern-0"(?![^>]*aria-invalid="true")/
+    )
+    expect(replErrHtml).toMatch(
+      /data-testid="anthropic-brand-rule-replacement-0"[^>]*aria-invalid="true"[^>]*aria-describedby="anthropic-brand-rule-error-0"/
+    )
 
     // Validation parity with backend limits
     expect(
@@ -1367,6 +1441,21 @@ describe('Anthropic brand & open-source model sanitizer UI', () => {
     expect(pageHtml).toContain('role="tabpanel"')
     expect(pageHtml).toContain('aria-labelledby="system-brand-tab-anthropic"')
 
+    const workspaceHtml = renderToStaticMarkup(
+      <QueryClientProvider client={qc}>
+        <SystemPromptWorkspace
+          compat={{ persona_preset: 'official' }}
+          server={undefined}
+          onChange={() => {}}
+          onProblemsChange={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(workspaceHtml).toContain('id="system-mode-panel-official"')
+    expect(workspaceHtml).toContain('id="system-mode-panel-official_full"')
+    expect(workspaceHtml).toContain('id="system-mode-panel-zero"')
+    expect(workspaceHtml).toContain('id="system-mode-panel-custom"')
+
     const onChange = vi.fn()
     const tree = AnthropicBrandConfigControls({
       config: DEFAULT_ANTHROPIC_BRAND_CONFIG,
@@ -1383,12 +1472,20 @@ describe('Anthropic brand & open-source model sanitizer UI', () => {
     expect(claudeBtn?.props.tabIndex).toBe(0)
     expect(blankBtn?.props.tabIndex).toBe(-1)
     const preventDefault = vi.fn()
+    const focus0 = vi.fn()
+    const focus1 = vi.fn()
     ;(claudeBtn!.props.onKeyDown as (e: unknown) => void)({
       key: 'ArrowRight',
       preventDefault,
-      currentTarget: { parentElement: null },
+      currentTarget: {
+        parentElement: {
+          querySelectorAll: () => [{ focus: focus0 }, { focus: focus1 }],
+        },
+      },
     })
     expect(preventDefault).toHaveBeenCalled()
+    expect(focus1).toHaveBeenCalledTimes(1)
+    expect(focus0).not.toHaveBeenCalled()
     expect(onChange).toHaveBeenLastCalledWith({
       ...DEFAULT_ANTHROPIC_BRAND_CONFIG,
       replacement_mode: 'blank',

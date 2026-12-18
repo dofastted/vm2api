@@ -10,10 +10,8 @@ import {
   RotateCcw,
   ShieldCheck,
   Sparkles,
-  Trash2,
 } from 'lucide-react'
 import { toast } from 'sonner'
-import { copyText } from '@/lib/clipboard'
 import { estimateTokens } from '@/lib/persona-template'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -22,11 +20,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from '@/components/ui/tooltip'
+import { buildStableRuleKeys, isReplacementRuleProblem } from './compat-patch'
 import {
   CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT,
   CRAGGEMINI_RULE_MAX_COUNT,
@@ -61,6 +55,11 @@ import {
 import { GoogleWafSanitizerPanel } from './google-waf-panel'
 import { handleRovingKeyDown } from './prompt-presentation'
 import { RawJsonDisclosure } from './raw-json-panel'
+import {
+  ConfirmClearPromptButton,
+  ConfirmRuleDeleteButton,
+  RuleMoveButton,
+} from './rule-helpers'
 import { SlidingTabs } from './sliding-tabs'
 
 type Compat = Record<string, unknown>
@@ -271,14 +270,16 @@ function GooglePromptPreview({
             aria-label='复制 Google 提示词预览'
             disabled={!plain}
             onClick={() => {
-              void copyText(plain).then((ok) => {
-                if (ok) {
-                  setCopied(true)
-                  toast.success('已复制')
-                } else {
-                  toast.error('复制失败，请手动复制')
-                }
-              })
+              void import('@/lib/clipboard')
+                .then(({ copyText }) => copyText(plain))
+                .then((ok) => {
+                  if (ok) {
+                    setCopied(true)
+                    toast.success('已复制')
+                  } else {
+                    toast.error('复制失败，请手动复制')
+                  }
+                })
             }}
           >
             {copied ? (
@@ -541,6 +542,7 @@ export function CragGeminiPanel({
       customAgentProfileDraft.trim() !==
         CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT)
   const rules = cragGeminiSystemPromptRulesFromCompat(compat)
+  const ruleKeys = buildStableRuleKeys(rules, 'google-rule')
   const overLimit = globalPrompt.length > CRAGGEMINI_SYSTEM_PROMPT_MAX
 
   const updateRules = (nextRules: CragGeminiSystemPromptRule[]) => {
@@ -647,18 +649,11 @@ export function CragGeminiPanel({
                       {globalPrompt.length} / {CRAGGEMINI_SYSTEM_PROMPT_MAX}
                     </span>
                     {globalPrompt ? (
-                      <Button
-                        type='button'
-                        variant='ghost'
-                        size='sm'
-                        className='h-7 gap-1 px-2 text-xs'
-                        onClick={() =>
+                      <ConfirmClearPromptButton
+                        onConfirm={() =>
                           onChange({ ...compat, craggemini_system_prompt: '' })
                         }
-                      >
-                        <RotateCcw className='size-3' aria-hidden />
-                        清空
-                      </Button>
+                      />
                     ) : null}
                   </div>
                 </div>
@@ -667,6 +662,9 @@ export function CragGeminiPanel({
                   rows={5}
                   value={globalPrompt}
                   aria-invalid={overLimit || undefined}
+                  aria-describedby={
+                    overLimit ? 'google-global-system-prompt-error' : undefined
+                  }
                   placeholder={
                     active === 'official_full'
                       ? '留空时保留 Google 官方提示词；填写后按下方规则处理全局与调用方提示词。'
@@ -681,7 +679,11 @@ export function CragGeminiPanel({
                   className='font-mono text-xs leading-6'
                 />
                 {overLimit ? (
-                  <p className='text-xs text-destructive'>
+                  <p
+                    id='google-global-system-prompt-error'
+                    role='alert'
+                    className='text-xs text-destructive'
+                  >
                     Google 全局系统提示词超过 {CRAGGEMINI_SYSTEM_PROMPT_MAX}{' '}
                     字符
                   </p>
@@ -887,9 +889,13 @@ export function CragGeminiPanel({
                         <div className='space-y-2.5'>
                           {rules.map((rule, index) => {
                             const problem = cragGeminiRuleProblem(rule, index)
+                            const replacementProblem =
+                              isReplacementRuleProblem(problem)
+                            const isFirst = index === 0
+                            const isLast = index === rules.length - 1
                             return (
                               <div
-                                key={`${rule.id}-${index}`}
+                                key={ruleKeys[index]}
                                 data-testid={`google-rule-row-${index}`}
                                 className={cn(
                                   'space-y-2.5 rounded-xl border bg-card p-3',
@@ -919,73 +925,62 @@ export function CragGeminiPanel({
                                     </label>
                                   </div>
                                   <div className='flex items-center gap-1'>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <Button
-                                          type='button'
-                                          variant='outline'
-                                          size='icon'
-                                          aria-label={`上移第 ${index + 1} 条规则`}
-                                          disabled={index === 0}
-                                          className='size-6'
-                                          onClick={() => moveRule(index, -1)}
-                                        >
-                                          <ArrowUp
-                                            className='size-3'
-                                            aria-hidden
-                                          />
-                                        </Button>
-                                      </TooltipTrigger>
-                                      <TooltipContent>上移</TooltipContent>
-                                    </Tooltip>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <Button
-                                          type='button'
-                                          variant='outline'
-                                          size='icon'
-                                          aria-label={`下移第 ${index + 1} 条规则`}
-                                          disabled={index === rules.length - 1}
-                                          className='size-6'
-                                          onClick={() => moveRule(index, 1)}
-                                        >
-                                          <ArrowDown
-                                            className='size-3'
-                                            aria-hidden
-                                          />
-                                        </Button>
-                                      </TooltipTrigger>
-                                      <TooltipContent>下移</TooltipContent>
-                                    </Tooltip>
-                                    <Tooltip>
-                                      <TooltipTrigger asChild>
-                                        <Button
-                                          type='button'
-                                          variant='destructive-outline'
-                                          size='icon'
-                                          aria-label={`删除第 ${index + 1} 条规则`}
-                                          className='size-6'
-                                          onClick={() => removeRule(index)}
-                                        >
-                                          <Trash2
-                                            className='size-3'
-                                            aria-hidden
-                                          />
-                                        </Button>
-                                      </TooltipTrigger>
-                                      <TooltipContent>
-                                        删除第 {index + 1} 条规则
-                                      </TooltipContent>
-                                    </Tooltip>
+                                    <RuleMoveButton
+                                      ariaLabel={`上移第 ${index + 1} 条规则`}
+                                      boundaryLabel={`上移第 ${index + 1} 条规则（已是第一条，无法上移）`}
+                                      tooltipText={
+                                        isFirst
+                                          ? '已是第一条，无法上移'
+                                          : '上移'
+                                      }
+                                      disabled={isFirst}
+                                      icon={
+                                        <ArrowUp
+                                          className='size-3'
+                                          aria-hidden
+                                        />
+                                      }
+                                      onClick={() => moveRule(index, -1)}
+                                    />
+                                    <RuleMoveButton
+                                      ariaLabel={`下移第 ${index + 1} 条规则`}
+                                      boundaryLabel={`下移第 ${index + 1} 条规则（已是最后一条，无法下移）`}
+                                      tooltipText={
+                                        isLast
+                                          ? '已是最后一条，无法下移'
+                                          : '下移'
+                                      }
+                                      disabled={isLast}
+                                      icon={
+                                        <ArrowDown
+                                          className='size-3'
+                                          aria-hidden
+                                        />
+                                      }
+                                      onClick={() => moveRule(index, 1)}
+                                    />
+                                    <ConfirmRuleDeleteButton
+                                      ariaLabel={`删除第 ${index + 1} 条规则`}
+                                      tooltipText={`删除第 ${index + 1} 条规则`}
+                                      dialogTitle={`删除第 ${index + 1} 条规则？`}
+                                      dialogDescription='删除后将从草稿中移除该条调用方系统提示词规则，保存配置后生效。'
+                                      buttonClassName='size-6'
+                                      iconClassName='size-3'
+                                      onConfirm={() => removeRule(index)}
+                                    />
                                   </div>
                                 </div>
 
                                 <Input
                                   value={rule.pattern}
                                   aria-label={`第 ${index + 1} 条规则匹配内容`}
-                                  aria-invalid={problem ? true : undefined}
+                                  aria-invalid={
+                                    problem && !replacementProblem
+                                      ? true
+                                      : undefined
+                                  }
                                   aria-describedby={
-                                    problem
+                                    problem && !replacementProblem
                                       ? `google-rule-problem-${index}`
                                       : undefined
                                   }
@@ -1104,6 +1099,14 @@ export function CragGeminiPanel({
                                   <Input
                                     value={rule.replacement}
                                     aria-label={`第 ${index + 1} 条规则替换内容`}
+                                    aria-invalid={
+                                      replacementProblem ? true : undefined
+                                    }
+                                    aria-describedby={
+                                      replacementProblem
+                                        ? `google-rule-problem-${index}`
+                                        : undefined
+                                    }
                                     placeholder='替换为（留空等同移除）'
                                     onChange={(e) =>
                                       updateRule(index, {
@@ -1333,6 +1336,16 @@ export function CragGeminiPanel({
         onChange={onWafConfigChange ?? (() => {})}
         onPreview={onPreviewWaf}
       />
+
+      {GOOGLE_MODE_OPTIONS.filter((opt) => opt.value !== active).map((opt) => (
+        <div
+          key={opt.value}
+          role='tabpanel'
+          id={`google-mode-panel-${opt.value}`}
+          aria-labelledby={`google-mode-tab-${opt.value}`}
+          hidden
+        />
+      ))}
     </div>
   )
 }
