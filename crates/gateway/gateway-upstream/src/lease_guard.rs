@@ -21,9 +21,9 @@ pub struct LeaseGuard {
     exit_id: Option<String>,
     committed: AtomicBool,
     released: bool,
-    /// Quota reading parsed from this attempt's in-stream rate-limit frames (#4496). It is newer
-    /// than the response headers captured at dispatch, so it is overlaid on whatever
-    /// `quota_headers` the release or switch carries.
+    /// Quota reading parsed from this attempt's in-stream rate-limit frames (#4496), already
+    /// pushed live by the tap. See [`Self::success_quota`] and [`Self::overlay_frame_quota`] for
+    /// how releases and switches treat it.
     frame_quota: Option<FrameQuotaCell>,
 }
 
@@ -66,11 +66,26 @@ impl LeaseGuard {
         self.frame_quota = cell;
     }
 
+    /// Failure / switch reports: the attempt's freshest reading (frame over response header),
+    /// because the scheduler classifies the failure (quota exhaustion, cooldown until reset)
+    /// from these values.
     fn overlay_frame_quota(&self, quota_headers: Option<QuotaHeaders>) -> Option<QuotaHeaders> {
         let Some(cell) = self.frame_quota.as_ref() else {
             return quota_headers;
         };
         overlay_frame_quota(quota_headers, cell.lock().as_ref())
+    }
+
+    /// Successful releases only write quota state. Once the tap has pushed an in-stream reading
+    /// for this attempt, that live write was the attempt's newest observation, and the response
+    /// headers it saw at dispatch (already applied then) are older still. Replaying either at
+    /// release would land out of order and could overwrite a newer reading from a concurrent turn
+    /// on the same node, so the release carries no quota reading at all (#4496).
+    fn success_quota(&self, quota_headers: Option<QuotaHeaders>) -> Option<QuotaHeaders> {
+        match self.frame_quota.as_ref() {
+            Some(cell) if cell.lock().is_some() => None,
+            _ => quota_headers,
+        }
     }
 
     pub fn exit_id(&self) -> Option<&str> {
@@ -107,7 +122,11 @@ impl LeaseGuard {
     /// Explicitly release the lease with a custom `ReleaseRequest`.
     pub fn release(mut self, mut req: ReleaseRequest) -> ReleaseResponse {
         req.lease_id = self.lease_id.clone();
-        req.quota_headers = self.overlay_frame_quota(req.quota_headers.take());
+        req.quota_headers = if matches!(req.outcome, ReleaseOutcome::Ok | ReleaseOutcome::Aborted) {
+            self.success_quota(req.quota_headers.take())
+        } else {
+            self.overlay_frame_quota(req.quota_headers.take())
+        };
         if req.exit_id.is_none() {
             req.exit_id = self.exit_id.take();
         }
@@ -434,5 +453,155 @@ mod tests {
         let (_, _, _, fails2) = engine.node_health_snapshot(key2.as_str());
         assert_eq!(fails1, 1);
         assert_eq!(fails2, 1);
+    }
+
+    fn codex_quota(pct_5h: f32, reset_5h_at_ms: u64) -> QuotaHeaders {
+        QuotaHeaders {
+            quota_util_5h_pct: Some(pct_5h),
+            reset_5h_at_ms: Some(reset_5h_at_ms),
+            resets_at_ms: Some(reset_5h_at_ms),
+            rejected_5h: pct_5h >= 100.0,
+            ..Default::default()
+        }
+    }
+
+    /// What `FailoverRunner::codex_rate_limit_tap` does per frame: push the reading live, then
+    /// remember it for the attempt's lease.
+    fn tap_frame(
+        engine: &SchedulerEngine,
+        node_key: &NodeKey,
+        cell: &FrameQuotaCell,
+        q: QuotaHeaders,
+    ) {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "x-codex-secondary-used-percent",
+            q.quota_util_5h_pct.unwrap().to_string().parse().unwrap(),
+        );
+        headers.insert("x-codex-secondary-window-minutes", "300".parse().unwrap());
+        headers.insert(
+            "x-codex-secondary-reset-at",
+            q.reset_5h_at_ms.unwrap().to_string().parse().unwrap(),
+        );
+        let _ = crate::quota_headers::apply_upstream_response_telemetry(
+            engine,
+            node_key.clone(),
+            http::StatusCode::OK,
+            &headers,
+            None,
+        );
+        *cell.lock() = Some(q);
+    }
+
+    fn quota_5h(engine: &SchedulerEngine, node_key: &str) -> f32 {
+        engine
+            .live_snapshot()
+            .nodes
+            .iter()
+            .find(|n| n.node_key == node_key)
+            .unwrap()
+            .quota_util_5h_pct
+    }
+
+    async fn acquire_on(engine: &Arc<SchedulerEngine>, req_id: &str, exclude: &str) -> LeaseGuard {
+        let acq: AcquireRequest = serde_json::from_value(serde_json::json!({
+            "request_id": req_id,
+            "origin_pool_id": "pool-lg",
+            "api_key_scope": { "api_key_id": "ak_lg", "allowed_pool_ids": ["pool-lg"] },
+            "model": "claude-sonnet-4-6",
+            "session_id": req_id,
+            "exclude_nodes": [exclude],
+            "skip_session_gate": true
+        }))
+        .unwrap();
+        let lease = engine.acquire(acq).await.unwrap();
+        let key = lease.selected_node.node_key.clone();
+        LeaseGuard::with_node(Arc::clone(engine), lease.lease_id, key)
+    }
+
+    /// #4496 review: two concurrent turns on one node. A's frame (5h=50) arrives first, B's
+    /// (5h=60) later; B finishes first, A last. A's success release must not move the node back
+    /// to 50, neither with its frame reading nor with its even older opening response header.
+    #[tokio::test]
+    async fn success_release_never_replays_an_older_quota_reading_over_a_concurrent_turn() {
+        let engine = test_engine_two_nodes();
+        let node = "api_endpoint:ep1";
+        let node_key: NodeKey = CompactString::const_new(node);
+        let reset = engine.now_ms() + 3_600_000;
+
+        let mut a = acquire_on(&engine, "req-a", "api_endpoint:ep2").await;
+        let mut b = acquire_on(&engine, "req-b", "api_endpoint:ep2").await;
+        assert_eq!(a.node_key().map(|k| k.as_str()), Some(node));
+        assert_eq!(b.node_key().map(|k| k.as_str()), Some(node));
+        let (cell_a, cell_b): (FrameQuotaCell, FrameQuotaCell) = (Arc::default(), Arc::default());
+        a.set_frame_quota(Some(Arc::clone(&cell_a)));
+        b.set_frame_quota(Some(Arc::clone(&cell_b)));
+
+        tap_frame(&engine, &node_key, &cell_a, codex_quota(50.0, reset));
+        tap_frame(&engine, &node_key, &cell_b, codex_quota(60.0, reset));
+        assert!((quota_5h(&engine, node) - 60.0).abs() < 0.01);
+
+        // Each release carries its dispatch-time opening header reading (older than its frames).
+        let _ = b.release_ok(None, None, Some(codex_quota(30.0, reset)));
+        assert!(
+            (quota_5h(&engine, node) - 60.0).abs() < 0.01,
+            "B's opening header"
+        );
+        let _ = a.release_ok(None, None, Some(codex_quota(40.0, reset)));
+        assert!(
+            (quota_5h(&engine, node) - 60.0).abs() < 0.01,
+            "A's late release regressed 5h to {}",
+            quota_5h(&engine, node)
+        );
+
+        // Window reset: A saw the pre-reset 99% reading, B the post-reset 2%. A finishing last
+        // must not re-trip the gate.
+        let next_reset = reset + 18_000_000;
+        let mut a = acquire_on(&engine, "req-a2", "api_endpoint:ep2").await;
+        let mut b = acquire_on(&engine, "req-b2", "api_endpoint:ep2").await;
+        let (cell_a, cell_b): (FrameQuotaCell, FrameQuotaCell) = (Arc::default(), Arc::default());
+        a.set_frame_quota(Some(Arc::clone(&cell_a)));
+        b.set_frame_quota(Some(Arc::clone(&cell_b)));
+        tap_frame(&engine, &node_key, &cell_a, codex_quota(99.0, reset));
+        tap_frame(&engine, &node_key, &cell_b, codex_quota(2.0, next_reset));
+        let _ = b.release_ok(None, None, None);
+        let _ = a.release_ok(None, None, Some(codex_quota(99.0, reset)));
+        assert!((quota_5h(&engine, node) - 2.0).abs() < 0.01);
+    }
+
+    /// A Codex attempt whose stream carried no rate-limit frame keeps the pre-#4496 behavior:
+    /// the success release applies the response-header reading.
+    #[tokio::test]
+    async fn success_release_without_a_frame_still_applies_response_headers() {
+        let engine = test_engine_two_nodes();
+        let reset = engine.now_ms() + 3_600_000;
+        let mut a = acquire_on(&engine, "req-hdr", "api_endpoint:ep2").await;
+        a.set_frame_quota(Some(Arc::default()));
+        let _ = a.release_ok(None, None, Some(codex_quota(33.0, reset)));
+        assert!((quota_5h(&engine, "api_endpoint:ep1") - 33.0).abs() < 0.01);
+    }
+
+    /// Failure reports still carry the attempt's freshest reading (frame over header) so the
+    /// scheduler classifies quota exhaustion from it.
+    #[tokio::test]
+    async fn failure_release_reports_the_frame_reading_over_the_opening_header() {
+        let engine = test_engine_two_nodes();
+        let node_key: NodeKey = CompactString::const_new("api_endpoint:ep1");
+        let reset = engine.now_ms() + 3_600_000;
+        let mut a = acquire_on(&engine, "req-fail", "api_endpoint:ep2").await;
+        let cell: FrameQuotaCell = Arc::default();
+        a.set_frame_quota(Some(Arc::clone(&cell)));
+        tap_frame(&engine, &node_key, &cell, codex_quota(100.0, reset));
+        let _ = a.release_failure(
+            ReleaseOutcome::Error,
+            FailureReport {
+                http_status: 502,
+                error_class: ErrorClass::Server5xx,
+                quota_headers: Some(codex_quota(10.0, reset)),
+                ..FailureReport::default()
+            },
+            None,
+        );
+        assert!((quota_5h(&engine, "api_endpoint:ep1") - 100.0).abs() < 0.01);
     }
 }
