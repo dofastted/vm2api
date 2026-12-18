@@ -56,9 +56,8 @@ use gateway_ir::{
     CacheControlMark, CacheTtl, ClientOrigin, DirectiveOrigin, DirectivePos, DirectiveRole,
     FlatBlock, FlatItem, FlatMedia, FlatRole, FlatToolDef, InlineToolOp, MAX_SYSTEM_PREVIEW_BYTES,
     MAX_TAIL_TEXT_BYTES, MediaKind, MediaSource, NormalizedFlatRequest, OfficialHarnessKind,
-    ReminderWrapper, RoutingFacts, SealedBlob, SystemDirective, ThinkingMode, ToolChoice,
-    TurnControls, VendorProto, VendorSignature, WireProtocol, truncate_utf8_head,
-    truncate_utf8_tail,
+    ReminderWrapper, RoutingFacts, SealedBlob, SystemDirective, ToolChoice, TurnControls,
+    VendorProto, VendorSignature, WireProtocol, truncate_utf8_head, truncate_utf8_tail,
 };
 use http::{HeaderMap, StatusCode};
 use regex::Regex;
@@ -3079,13 +3078,6 @@ fn parse_anthropic_tool_choice(tc_val: &Value) -> Result<(ToolChoice, Option<boo
         }
     };
     Ok((choice, disable_parallel))
-}
-
-#[allow(dead_code)]
-fn parse_anthropic_thinking_mode(th_val: &Value) -> ThinkingMode {
-    super::parse_unified_thinking_object(th_val)
-        .map(|(m, _)| m)
-        .unwrap_or(ThinkingMode::Unspecified)
 }
 
 #[cfg(test)]
