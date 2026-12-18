@@ -61,8 +61,9 @@ const poolsHarness = vi.hoisted(() => ({
     onClick?: () => void
     disabled?: boolean
   }>,
-  pendingMutationIndex: null as number | null,
-  mutationCount: 0,
+  pendingPredicate: null as
+    | null
+    | ((opts: UseMutationOptions<unknown, Error, unknown, unknown>) => boolean),
 }))
 
 vi.mock('react', async (importOriginal) => {
@@ -111,7 +112,6 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       options: UseMutationOptions<unknown, Error, unknown, unknown>,
       qc?: QueryClient
     ) => {
-      const idx = poolsHarness.mutationCount++
       const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
       if (!poolsHarness.hooks) return result
       const mutateSpy = vi.fn((vars: unknown) =>
@@ -119,7 +119,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       )
       return {
         ...result,
-        isPending: poolsHarness.pendingMutationIndex === idx,
+        isPending: Boolean(poolsHarness.pendingPredicate?.(options)),
         mutate: mutateSpy,
       }
     }) as typeof UseMutationFn,
@@ -943,25 +943,28 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
     )
   })
 
-  it('requires ConfirmDialog before unbinding pool API keys (explaining strict_pool 403) and disables confirm while isLoading', () => {
+  it('requires ConfirmDialog before unbinding pool API keys (matching single/multi-pool payload & copy) and disables confirm while isLoading', () => {
     const apiSpy = vi
       .spyOn(apiModule, 'api')
       .mockResolvedValue({ ok: true } as never)
     const qc = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
-    qc.setQueryData(['panel', 'api-keys'], {
-      keys: [
-        {
-          id: 'key-strict-1',
-          name: 'Strict Client',
-          status: 'active',
-          default_pool_id: 'pool_aaaaaaaa',
-          allowed_pool_ids: ['pool_aaaaaaaa'],
-          pool_binding_mode: 'strict_pool',
-        },
-      ],
-    })
+    const setKeyFixtures = (allowedPools: string[]) => {
+      qc.setQueryData(['panel', 'api-keys'], {
+        keys: [
+          {
+            id: 'key-strict-1',
+            name: 'Strict Client',
+            status: 'active',
+            default_pool_id: 'pool_aaaaaaaa',
+            allowed_pool_ids: allowedPools,
+            pool_binding_mode: 'strict_pool',
+          },
+        ],
+      })
+    }
+    setKeyFixtures(['pool_aaaaaaaa'])
     const pool = makePool({
       bound_keys: [
         {
@@ -982,7 +985,6 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
       poolsHarness.hooks!.cursor = 0
       poolsHarness.confirmDialogs.length = 0
       poolsHarness.buttonClicks.length = 0
-      poolsHarness.mutationCount = 0
       return renderToStaticMarkup(
         createElement(
           QueryClientProvider,
@@ -992,7 +994,11 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
       )
     }
 
+    const dialogSlice = (html: string) =>
+      html.split('data-slot="alert-dialog-content"')[1] || ''
+
     try {
+      // 1. Single-pool unbind: clears bindings and switches back to legacy_scope (not 403)
       renderKeysTab()
       const unbindTrigger = poolsHarness.buttonClicks.find(
         (b) => b.label === '解绑'
@@ -1001,36 +1007,73 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
       unbindTrigger?.onClick?.()
       expect(apiSpy).not.toHaveBeenCalled()
 
-      const openHtml = renderKeysTab()
-      const dialog =
+      const singleHtml = renderKeysTab()
+      const singleDialog =
         poolsHarness.confirmDialogs[poolsHarness.confirmDialogs.length - 1]
-      expect(dialog?.open).toBe(true)
-      expect(String(dialog?.desc)).toContain('strict_pool')
-      expect(String(dialog?.desc)).toContain('403')
-      expect(openHtml).toContain('解绑密钥「Strict Client」')
+      expect(singleDialog?.open).toBe(true)
+      expect(String(singleDialog?.desc)).toContain('最后一个分组池')
+      expect(String(singleDialog?.desc)).toContain('legacy_scope')
+      expect(String(singleDialog?.desc)).not.toContain('403')
+      expect(singleHtml).toContain('解绑密钥「Strict Client」')
+      expect(dialogSlice(singleHtml)).toContain('>解绑密钥<')
 
-      dialog?.handleConfirm?.()
+      singleDialog?.handleConfirm?.()
       expect(apiSpy).toHaveBeenCalledWith(
         '/api/panel/api-keys/key-strict-1',
-        expect.objectContaining({ method: 'PATCH' })
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({
+            default_pool_id: null,
+            vm_pool_id: null,
+            allowed_pool_ids: [],
+            pool_binding_mode: 'legacy_scope',
+          }),
+        })
       )
 
-      // 2nd useMutation in PoolKeysTab (bindMut=0, unbindMut=1)
-      poolsHarness.pendingMutationIndex = 1
+      // 2. Multi-pool unbind: keeps remaining pool & strict_pool (warns 403 for strict_pool)
       apiSpy.mockClear()
-      renderKeysTab()
+      setKeyFixtures(['pool_aaaaaaaa', 'pool_bbbbbbbb'])
+      const multiHtml = renderKeysTab()
+      const multiDialog =
+        poolsHarness.confirmDialogs[poolsHarness.confirmDialogs.length - 1]
+      expect(String(multiDialog?.desc)).toContain('其余 1 个已绑定池仍保留')
+      expect(String(multiDialog?.desc)).toContain('strict_pool')
+      expect(String(multiDialog?.desc)).toContain('403')
+      expect(dialogSlice(multiHtml)).toContain('>解绑密钥<')
+
+      multiDialog?.handleConfirm?.()
+      expect(apiSpy).toHaveBeenCalledWith(
+        '/api/panel/api-keys/key-strict-1',
+        expect.objectContaining({
+          method: 'PATCH',
+          body: JSON.stringify({
+            default_pool_id: 'pool_bbbbbbbb',
+            vm_pool_id: 'pool_bbbbbbbb',
+            allowed_pool_ids: ['pool_bbbbbbbb'],
+            pool_binding_mode: 'strict_pool',
+          }),
+        })
+      )
+
+      // 3. During isLoading, confirm button inside the open dialog is disabled
+      poolsHarness.pendingPredicate = (opts) =>
+        String(opts.onSuccess).includes('已解绑密钥')
+      apiSpy.mockClear()
+      const pendingHtml = renderKeysTab()
       const pendingDialog =
         poolsHarness.confirmDialogs[poolsHarness.confirmDialogs.length - 1]
       expect(pendingDialog?.isLoading).toBe(true)
-      const confirmBtn = poolsHarness.buttonClicks.find(
-        (b) => b.label === '解绑' && b.disabled
-      )
-      expect(confirmBtn?.disabled).toBe(true)
+      const dialogBtns =
+        dialogSlice(pendingHtml).match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ||
+        []
+      const confirmBtn = dialogBtns.find((b) => b.includes('>解绑密钥<'))
+      expect(confirmBtn).toContain('disabled=""')
       pendingDialog?.handleConfirm?.()
       expect(apiSpy).not.toHaveBeenCalled()
     } finally {
       poolsHarness.hooks = null
-      poolsHarness.pendingMutationIndex = null
+      poolsHarness.pendingPredicate = null
       apiSpy.mockRestore()
       qc.clear()
     }
@@ -1065,7 +1108,6 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
       poolsHarness.hooks!.cursor = 0
       poolsHarness.confirmDialogs.length = 0
       poolsHarness.buttonClicks.length = 0
-      poolsHarness.mutationCount = 0
       return renderToStaticMarkup(
         createElement(
           QueryClientProvider,
@@ -1084,12 +1126,15 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
       unbindTrigger?.onClick?.()
       expect(deleteStickySpy).not.toHaveBeenCalled()
 
-      renderStickyTab()
+      const openHtml = renderStickyTab()
       const dialog = poolsHarness.confirmDialogs.find(
         (d) => d.title === '解绑会话粘性'
       )
       expect(dialog?.open).toBe(true)
       expect(String(dialog?.desc)).toContain('sess-xyz')
+      expect(openHtml.split('data-slot="alert-dialog-content"')[1]).toContain(
+        '>解绑粘性<'
+      )
 
       dialog?.handleConfirm?.()
       expect(deleteStickySpy).toHaveBeenCalledWith({
@@ -1099,23 +1144,25 @@ describe('pool prompt_mask_mode & member prompt_mask_override', () => {
         identity_id: 'sess-xyz',
       })
 
-      // 3rd useMutation in PoolStickyTab (saveMut=0, resetMachineMut=1, unbindMut=2)
-      poolsHarness.pendingMutationIndex = 2
+      poolsHarness.pendingPredicate = (opts) =>
+        String(opts.mutationFn).includes('deleteSchedulerSticky')
       deleteStickySpy.mockClear()
-      renderStickyTab()
+      const pendingHtml = renderStickyTab()
       const pendingDialog = poolsHarness.confirmDialogs.find(
         (d) => d.title === '解绑会话粘性'
       )
       expect(pendingDialog?.isLoading).toBe(true)
-      const confirmBtn = poolsHarness.buttonClicks.find(
-        (b) => b.label === '解绑' && b.disabled
-      )
-      expect(confirmBtn?.disabled).toBe(true)
+      const dialogBtns =
+        (pendingHtml.split('data-slot="alert-dialog-content"')[1] || '').match(
+          /<button\b[^>]*>[\s\S]*?<\/button>/g
+        ) || []
+      const confirmBtn = dialogBtns.find((b) => b.includes('>解绑粘性<'))
+      expect(confirmBtn).toContain('disabled=""')
       pendingDialog?.handleConfirm?.()
       expect(deleteStickySpy).not.toHaveBeenCalled()
     } finally {
       poolsHarness.hooks = null
-      poolsHarness.pendingMutationIndex = null
+      poolsHarness.pendingPredicate = null
       deleteStickySpy.mockRestore()
       qc.clear()
     }

@@ -54,7 +54,20 @@ const slotFixture = vi.hoisted(() => ({
     options: UseMutationOptions<unknown, Error, unknown, unknown>
     mutateSpy: ReturnType<typeof vi.fn>
   }>,
-  pendingMutationIndex: null as number | null,
+  inputs: [] as Array<{
+    ariaLabel?: string
+    value?: unknown
+    onChange?: (e: { target: { value: string } }) => void
+    onKeyDown?: (e: {
+      key: string
+      preventDefault: () => void
+      nativeEvent: { isComposing: boolean }
+      keyCode: number
+    }) => void
+  }>,
+  pendingPredicate: null as
+    | null
+    | ((opts: UseMutationOptions<unknown, Error, unknown, unknown>) => boolean),
 }))
 const configFixture = vi.hoisted(() => ({
   telemetry_enabled: true,
@@ -173,6 +186,29 @@ vi.mock('@/components/ui/button', async (importOriginal) => {
   }
 })
 
+vi.mock('@/components/ui/input', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/input')>()
+  return {
+    ...actual,
+    Input: (props: React.ComponentProps<typeof actual.Input>) => {
+      slotFixture.inputs.push({
+        ariaLabel: props['aria-label'],
+        value: props.value,
+        onChange: props.onChange as unknown as (e: {
+          target: { value: string }
+        }) => void,
+        onKeyDown: props.onKeyDown as unknown as (e: {
+          key: string
+          preventDefault: () => void
+          nativeEvent: { isComposing: boolean }
+          keyCode: number
+        }) => void,
+      })
+      return actual.Input(props)
+    },
+  }
+})
+
 vi.mock('@tanstack/react-router', () => ({
   Link: ({
     children,
@@ -195,7 +231,6 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
   useMutation: (
     options?: UseMutationOptions<unknown, Error, unknown, unknown>
   ) => {
-    const idx = slotFixture.mutations.length
     const mutateSpy = vi.fn((vars: unknown) => {
       if (options?.mutationFn) {
         return options.mutationFn(vars, {} as never)
@@ -206,7 +241,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
       slotFixture.mutations.push({ options, mutateSpy })
     }
     return {
-      isPending: slotFixture.pendingMutationIndex === idx,
+      isPending: Boolean(options && slotFixture.pendingPredicate?.(options)),
       mutate: mutateSpy,
     }
   },
@@ -825,10 +860,28 @@ describe('GeminiConfigPane native side-request controls', () => {
     }
   })
 
-  it('requires ConfirmDialog before deleting a standalone Google AI Plan account and disables confirm while isLoading', async () => {
+  it('requires typing ID before deleting a standalone Google AI Plan account, clears input on cancel/target change/success, and locks confirm while isLoading', () => {
     const apiSpy = vi
       .spyOn(apiModule, 'api')
       .mockResolvedValue({ ok: true } as never)
+    const makeEnv = (id: string, name: string) => ({
+      id,
+      name,
+      proxy_configured: false,
+      schedulable: true,
+      schedule_level: 0,
+      weight: 10,
+      standalone: true as const,
+      transport_mode: 'google_ai_plan' as const,
+      effective_transport: 'google_ai_plan' as const,
+      credential: {
+        bound: true,
+        ready: true,
+        email: `${id}@example.com`,
+        reauth_required: false,
+        has_dpop_key: true,
+      },
+    })
     slotFixture.googleAiPlanStatus = {
       ok: true,
       runtime: 'rust',
@@ -845,40 +898,11 @@ describe('GeminiConfigPane native side-request controls', () => {
         interactions_root: '/v1beta/interactions:createPerUserQuota',
         models: '/v1/google-ai-plan/v1/models',
       },
-      ready_account_count: 1,
-      accounts: {
-        'gap-standalone-1': {
-          credential: {
-            bound: true,
-            ready: true,
-            email: 'ultra@example.com',
-            reauth_required: false,
-            has_dpop_key: true,
-          },
-          transport_mode: 'google_ai_plan',
-          effective_transport: 'google_ai_plan',
-          standalone: true,
-        },
-      },
+      ready_account_count: 2,
+      accounts: {},
       standalone_environments: [
-        {
-          id: 'gap-standalone-1',
-          name: 'Ultra-01',
-          proxy_configured: false,
-          schedulable: true,
-          schedule_level: 0,
-          weight: 10,
-          standalone: true,
-          transport_mode: 'google_ai_plan',
-          effective_transport: 'google_ai_plan',
-          credential: {
-            bound: true,
-            ready: true,
-            email: 'ultra@example.com',
-            reauth_required: false,
-            has_dpop_key: true,
-          },
-        },
+        makeEnv('gap-standalone-1', 'Ultra-01'),
+        makeEnv('gap-standalone-2', 'Ultra-02'),
       ],
     }
     slotFixture.hookHarness = { values: [], cursor: 0 }
@@ -887,50 +911,127 @@ describe('GeminiConfigPane native side-request controls', () => {
       slotFixture.hookHarness!.cursor = 0
       slotFixture.confirmDialogs.length = 0
       slotFixture.buttonClicks.length = 0
+      slotFixture.inputs.length = 0
       slotFixture.mutations.length = 0
       return renderToStaticMarkup(<GoogleAiPlanConfigSection />)
     }
 
+    const enterEvent = () => ({
+      key: 'Enter',
+      preventDefault: vi.fn(),
+      nativeEvent: { isComposing: false },
+      keyCode: 13,
+    })
+
     try {
       renderSection()
-      const deleteTrigger = slotFixture.buttonClicks.find(
+      const deleteTriggers = slotFixture.buttonClicks.filter(
         (b) => b.label === '删除账号'
       )
-      expect(deleteTrigger).toBeDefined()
-      deleteTrigger?.onClick?.()
+      expect(deleteTriggers).toHaveLength(2)
+      deleteTriggers[0]?.onClick?.()
       expect(apiSpy).not.toHaveBeenCalled()
 
+      // Empty value -> disabled & Enter/handleConfirm blocked
       const openHtml = renderSection()
-      const dialog =
+      const emptyDialog =
         slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
-      expect(dialog?.open).toBe(true)
-      expect(dialog?.title).toBe('删除独立账号 gap-standalone-1')
-      expect(String(dialog?.desc)).toContain('Ultra-01')
-      expect(openHtml).toContain('删除独立账号 gap-standalone-1')
+      expect(emptyDialog?.open).toBe(true)
+      expect(emptyDialog?.title).toBe('删除独立账号 gap-standalone-1')
+      expect(emptyDialog?.disabled).toBe(true)
+      expect(openHtml).toContain('输入独立账号 ID')
+      emptyDialog?.handleConfirm?.()
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onKeyDown?.(enterEvent())
+      expect(apiSpy).not.toHaveBeenCalled()
 
-      dialog?.handleConfirm?.()
+      // Wrong ID -> stays disabled & blocked
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onChange?.({ target: { value: 'wrong-id' } })
+      renderSection()
+      const wrongDialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(wrongDialog?.disabled).toBe(true)
+      wrongDialog?.handleConfirm?.()
+      expect(apiSpy).not.toHaveBeenCalled()
+
+      // Cancel clears input
+      wrongDialog?.onOpenChange(false)
+      renderSection()
+      expect(
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]?.open
+      ).toBe(false)
+
+      // Switching target opens with clean empty input
+      slotFixture.buttonClicks
+        .filter((b) => b.label === '删除账号')[1]
+        ?.onClick?.()
+      renderSection()
+      expect(
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]?.title
+      ).toBe('删除独立账号 gap-standalone-2')
+      expect(
+        slotFixture.inputs.find((i) => i.ariaLabel === '确认 ID')?.value
+      ).toBe('')
+
+      // Matching ID (with whitespace) enables confirm & triggers DELETE via Enter and handleConfirm
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onChange?.({ target: { value: ' gap-standalone-2 ' } })
+      renderSection()
+      const matchedDialog =
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
+      expect(matchedDialog?.disabled).toBe(false)
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onKeyDown?.(enterEvent())
       expect(apiSpy).toHaveBeenCalledWith(
-        '/api/panel/gemini/google-ai-plan/environments/gap-standalone-1',
+        '/api/panel/gemini/google-ai-plan/environments/gap-standalone-2',
         { method: 'DELETE' }
       )
 
-      // During isLoading (2nd useMutation in GoogleAiPlanConfigSectionBody = index 1), confirm button is disabled
-      slotFixture.pendingMutationIndex = 1
+      // During isLoading, confirm button inside dialog is disabled and Enter/confirm ignored
+      slotFixture.pendingPredicate = (opts) =>
+        String(opts.mutationFn).includes('DELETE')
       apiSpy.mockClear()
-      renderSection()
+      const pendingHtml = renderSection()
       const pendingDialog =
         slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]
       expect(pendingDialog?.isLoading).toBe(true)
-      const confirmBtn = slotFixture.buttonClicks.find(
-        (b) => b.label === '删除账号' && b.disabled
+      const dialogBtns =
+        (pendingHtml.split('data-slot="alert-dialog-content"')[1] || '').match(
+          /<button\b[^>]*>[\s\S]*?<\/button>/g
+        ) || []
+      expect(dialogBtns.find((b) => b.includes('>删除账号<'))).toContain(
+        'disabled=""'
       )
-      expect(confirmBtn?.disabled).toBe(true)
       pendingDialog?.handleConfirm?.()
+      slotFixture.inputs
+        .find((i) => i.ariaLabel === '确认 ID')
+        ?.onKeyDown?.(enterEvent())
       expect(apiSpy).not.toHaveBeenCalled()
+
+      // Success callback closes dialog and clears input
+      slotFixture.pendingPredicate = null
+      const delMut = slotFixture.mutations.find((m) =>
+        String(m.options.mutationFn).includes('DELETE')
+      )
+      delMut?.options.onSuccess?.(
+        { ok: true },
+        'gap-standalone-2',
+        undefined,
+        {} as never
+      )
+      renderSection()
+      expect(
+        slotFixture.confirmDialogs[slotFixture.confirmDialogs.length - 1]?.open
+      ).toBe(false)
     } finally {
       slotFixture.googleAiPlanStatus = null
       slotFixture.hookHarness = null
-      slotFixture.pendingMutationIndex = null
+      slotFixture.pendingPredicate = null
       apiSpy.mockRestore()
     }
   })

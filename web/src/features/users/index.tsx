@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react'
+import { useCallback, useId, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -9,6 +9,7 @@ import { toast } from 'sonner'
 import { useAuthStore } from '@/stores/auth-store'
 import { api, resetUserTwoFactorRequest } from '@/lib/api'
 import { fmtAgo } from '@/lib/format'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -126,6 +127,8 @@ export function UsersPage({
   const [edit, setEdit] = useState<PanelUser | null>(null)
   const [pwTarget, setPwTarget] = useState<PanelUser | null>(null)
   const [del, setDel] = useState<PanelUser | null>(null)
+  const [delInput, setDelInput] = useState('')
+  const delInputId = useId()
   const [twoFaReset, setTwoFaReset] = useState<PanelUser | null>(null)
   const refresh = () =>
     qc.invalidateQueries({ queryKey: usersQueryOptions().queryKey })
@@ -148,6 +151,7 @@ export function UsersPage({
     onSuccess: async () => {
       toast.success('已删除')
       setDel(null)
+      setDelInput('')
       await refresh()
     },
     onError: (error: Error) => toast.error(error.message),
@@ -293,7 +297,10 @@ export function UsersPage({
                             className='text-destructive hover:text-destructive'
                             disabled={isSelf}
                             title={isSelf ? '不能删除当前登录账号' : undefined}
-                            onClick={() => setDel(u)}
+                            onClick={() => {
+                              setDel(u)
+                              setDelInput('')
+                            }}
                           >
                             <Trash2 />
                             删除
@@ -331,9 +338,13 @@ export function UsersPage({
         onOpenChange={(open) => {
           if (!open && !resetTwoFa.isPending) setTwoFaReset(null)
         }}
-        title={`重置 ${twoFaReset?.username} 的两步验证`}
-        desc='清掉该账号的验证器密钥和全部恢复码，下次登录只要密码；该账号的现有会话会被登出。用于用户同时丢失手机和恢复码的情况。'
-        confirmText='重置'
+        title={twoFaReset ? `重置 ${twoFaReset.username} 的两步验证` : ''}
+        desc={
+          twoFaReset
+            ? '清掉该账号的验证器密钥和全部恢复码，下次登录只要密码；该账号的现有会话会被登出。用于用户同时丢失手机和恢复码的情况。'
+            : ''
+        }
+        confirmText='重置 2FA'
         cancelBtnText='取消'
         destructive
         isLoading={resetTwoFa.isPending}
@@ -346,20 +357,59 @@ export function UsersPage({
       <ConfirmDialog
         open={!!del}
         onOpenChange={(open) => {
-          if (!open && !deleteUser.isPending) setDel(null)
+          if (!open && !deleteUser.isPending) {
+            setDel(null)
+            setDelInput('')
+          }
         }}
-        title={`删除 ${del?.username}`}
-        desc='删除后该用户所有会话立即失效。不能删除最后一个管理员，也不能删除自己。'
-        confirmText='删除'
+        title={del ? `删除用户 ${del.username}` : ''}
+        desc={
+          del
+            ? `将删除用户「${del.username}」(${del.id})，删除后其所有会话立即失效。不能删除最后一个管理员或自己。`
+            : ''
+        }
+        confirmText='删除用户'
         cancelBtnText='取消'
         destructive
+        disabled={!del || delInput.trim() !== del.id}
         isLoading={deleteUser.isPending}
         handleConfirm={() => {
-          if (del && !deleteUser.isPending) {
+          if (del && !deleteUser.isPending && delInput.trim() === del.id) {
             deleteUser.mutate(del.id)
           }
         }}
-      />
+      >
+        {del ? (
+          <div className='space-y-1.5'>
+            <Label
+              htmlFor={delInputId}
+              className='text-xs text-muted-foreground'
+            >
+              输入用户 ID{' '}
+              <code className='font-mono text-foreground'>{del.id}</code>{' '}
+              确认删除
+            </Label>
+            <Input
+              id={delInputId}
+              autoComplete='off'
+              spellCheck={false}
+              placeholder={del.id}
+              aria-label='确认 ID'
+              value={delInput}
+              onChange={(e) => setDelInput(e.target.value)}
+              onKeyDown={(event) => {
+                if (
+                  delInput.trim() === del.id &&
+                  !deleteUser.isPending &&
+                  consumeSubmitEnter(event)
+                ) {
+                  deleteUser.mutate(del.id)
+                }
+              }}
+            />
+          </div>
+        ) : null}
+      </ConfirmDialog>
     </PageHeader>
   )
 }

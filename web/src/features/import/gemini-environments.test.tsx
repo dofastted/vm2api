@@ -62,7 +62,18 @@ const geminiHarness = vi.hoisted(() => ({
     onClick?: () => void
     disabled?: boolean
   }>,
-  deletePending: false,
+  inputs: [] as Array<{
+    ariaLabel?: string
+    value?: unknown
+    onChange?: (e: { target: { value: string } }) => void
+    onKeyDown?: (e: {
+      key: string
+      preventDefault: () => void
+      nativeEvent: { isComposing: boolean }
+      keyCode: number
+    }) => void
+  }>,
+  deletePending: null as string | null,
 }))
 
 vi.mock('react', async (importOriginal) => {
@@ -98,6 +109,29 @@ vi.mock('react', async (importOriginal) => {
   }
 })
 
+vi.mock('@/components/ui/input', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/components/ui/input')>()
+  return {
+    ...actual,
+    Input: (props: React.ComponentProps<typeof actual.Input>) => {
+      geminiHarness.inputs.push({
+        ariaLabel: props['aria-label'],
+        value: props.value,
+        onChange: props.onChange as unknown as (e: {
+          target: { value: string }
+        }) => void,
+        onKeyDown: props.onKeyDown as unknown as (e: {
+          key: string
+          preventDefault: () => void
+          nativeEvent: { isComposing: boolean }
+          keyCode: number
+        }) => void,
+      })
+      return actual.Input(props)
+    },
+  }
+})
+
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: string }) => <a>{children}</a>,
 }))
@@ -117,9 +151,9 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       )
       return {
         ...result,
-        isPending: geminiHarness.deletePending,
+        isPending: Boolean(geminiHarness.deletePending),
         variables: geminiHarness.deletePending
-          ? { type: 'delete', id: 'gemini-one' }
+          ? { type: 'delete', id: geminiHarness.deletePending }
           : undefined,
         mutate: mutateSpy,
       }
@@ -1774,7 +1808,7 @@ test('VM Gemini detail renders raw JSON download + RT reauth panel and calls exa
   }
 })
 
-test('GeminiEnvironments delete action uses ConfirmDialog with cancel and isLoading lock', () => {
+test('GeminiEnvironments delete action uses ConfirmDialog with ID gate, cancel, target reset, and isLoading lock', () => {
   const apiSpy = vi
     .spyOn(apiModule, 'api')
     .mockResolvedValue({ ok: true } as never)
@@ -1782,42 +1816,52 @@ test('GeminiEnvironments delete action uses ConfirmDialog with cancel and isLoad
     defaultOptions: { queries: { retry: false } },
   })
   client.setQueryData(['panel', 'me'], { role: 'admin' })
+  const makeEnv = (id: string, name: string) => ({
+    id,
+    name,
+    proxy_id: 'px-one',
+    auth_state: 'authorized',
+    auth_method: 'oauth',
+    runtime_ready: true,
+    billing_ready: true,
+    kernel_version: '0.3.0-rc.1',
+    models: [],
+    account: {
+      email: `${id}@example.test`,
+      state: 'ok',
+      quotas: [],
+      credits: [],
+    },
+  })
   client.setQueryData(['panel', 'gemini-environments'], {
     available: true,
     payload_state: 'installed',
     release_activated: true,
     environments: [
-      {
-        id: 'gemini-one',
-        name: '宿主环境',
-        proxy_id: 'px-one',
-        auth_state: 'authorized',
-        auth_method: 'oauth',
-        runtime_ready: true,
-        billing_ready: true,
-        kernel_version: '0.3.0-rc.1',
-        models: [],
-        account: {
-          email: 'gem@example.test',
-          state: 'ok',
-          quotas: [],
-          credits: [],
-        },
-      },
+      makeEnv('gemini-one', '宿主环境'),
+      makeEnv('gemini-two', '宿主环境二'),
     ],
   })
   geminiHarness.hooks = { values: [], cursor: 0 }
 
-  const renderVmView = () => {
+  const renderVmView = (envId = 'gemini-one') => {
     geminiHarness.hooks!.cursor = 0
     geminiHarness.confirmDialogs.length = 0
     geminiHarness.buttonClicks.length = 0
+    geminiHarness.inputs.length = 0
     return renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <GeminiEnvironments environmentId='gemini-one' />
+        <GeminiEnvironments environmentId={envId} />
       </QueryClientProvider>
     )
   }
+
+  const enterEvent = () => ({
+    key: 'Enter',
+    preventDefault: vi.fn(),
+    nativeEvent: { isComposing: false },
+    keyCode: 13,
+  })
 
   try {
     renderVmView()
@@ -1826,15 +1870,37 @@ test('GeminiEnvironments delete action uses ConfirmDialog with cancel and isLoad
     deleteBtn?.onClick?.()
     expect(apiSpy).not.toHaveBeenCalled()
 
+    // Empty input -> disabled & Enter/confirm blocked
     const openHtml = renderVmView()
     const dialog =
       geminiHarness.confirmDialogs[geminiHarness.confirmDialogs.length - 1]
     expect(dialog?.open).toBe(true)
     expect(dialog?.title).toBe('删除 Gemini 环境 宿主环境')
+    expect(dialog?.disabled).toBe(true)
     expect(openHtml).toContain('取消')
+    expect(openHtml).toContain('输入环境 ID')
+    expect(
+      openHtml.split('data-slot="alert-dialog-content"')[1] || ''
+    ).toContain('>删除环境<')
+    dialog?.handleConfirm?.()
+    geminiHarness.inputs
+      .find((i) => i.ariaLabel === '确认 ID')
+      ?.onKeyDown?.(enterEvent())
+    expect(apiSpy).not.toHaveBeenCalled()
 
-    // Cancel / Esc closes without calling DELETE
-    dialog?.onOpenChange(false)
+    // Wrong input -> stays disabled
+    geminiHarness.inputs
+      .find((i) => i.ariaLabel === '确认 ID')
+      ?.onChange?.({ target: { value: 'wrong-env' } })
+    renderVmView()
+    const wrongDialog =
+      geminiHarness.confirmDialogs[geminiHarness.confirmDialogs.length - 1]
+    expect(wrongDialog?.disabled).toBe(true)
+    wrongDialog?.handleConfirm?.()
+    expect(apiSpy).not.toHaveBeenCalled()
+
+    // Cancel / Esc closes and clears input
+    wrongDialog?.onOpenChange(false)
     renderVmView()
     expect(
       geminiHarness.confirmDialogs[geminiHarness.confirmDialogs.length - 1]
@@ -1842,33 +1908,52 @@ test('GeminiEnvironments delete action uses ConfirmDialog with cancel and isLoad
     ).toBe(false)
     expect(apiSpy).not.toHaveBeenCalled()
 
-    // Reopen and confirm calls DELETE
+    // Switch target clears previous input
+    renderVmView('gemini-two')
     geminiHarness.buttonClicks.find((b) => b.label === '删除')?.onClick?.()
-    renderVmView()
-    geminiHarness.confirmDialogs[
-      geminiHarness.confirmDialogs.length - 1
-    ]?.handleConfirm?.()
+    renderVmView('gemini-two')
+    expect(
+      geminiHarness.inputs.find((i) => i.ariaLabel === '确认 ID')?.value
+    ).toBe('')
+
+    // Matching ID enables confirm and calls DELETE via Enter and confirm button
+    geminiHarness.inputs
+      .find((i) => i.ariaLabel === '确认 ID')
+      ?.onChange?.({ target: { value: ' gemini-two ' } })
+    renderVmView('gemini-two')
+    const matchedDialog =
+      geminiHarness.confirmDialogs[geminiHarness.confirmDialogs.length - 1]
+    expect(matchedDialog?.disabled).toBe(false)
+    geminiHarness.inputs
+      .find((i) => i.ariaLabel === '确认 ID')
+      ?.onKeyDown?.(enterEvent())
     expect(apiSpy).toHaveBeenCalledWith(
-      '/api/panel/gemini/environments/gemini-one',
+      '/api/panel/gemini/environments/gemini-two',
       { method: 'DELETE' }
     )
 
-    // During isLoading, confirm button is disabled and ignores re-entry
-    geminiHarness.deletePending = true
+    // During isLoading, confirm button inside dialog is disabled and ignores re-entry
+    geminiHarness.deletePending = 'gemini-two'
     apiSpy.mockClear()
-    renderVmView()
+    const pendingHtml = renderVmView('gemini-two')
     const pendingDialog =
       geminiHarness.confirmDialogs[geminiHarness.confirmDialogs.length - 1]
     expect(pendingDialog?.isLoading).toBe(true)
-    const confirmBtn = geminiHarness.buttonClicks.find(
-      (b) => b.label === '删除' && b.disabled
+    const dialogBtns =
+      (pendingHtml.split('data-slot="alert-dialog-content"')[1] || '').match(
+        /<button\b[^>]*>[\s\S]*?<\/button>/g
+      ) || []
+    expect(dialogBtns.find((b) => b.includes('>删除环境<'))).toContain(
+      'disabled=""'
     )
-    expect(confirmBtn?.disabled).toBe(true)
     pendingDialog?.handleConfirm?.()
+    geminiHarness.inputs
+      .find((i) => i.ariaLabel === '确认 ID')
+      ?.onKeyDown?.(enterEvent())
     expect(apiSpy).not.toHaveBeenCalled()
   } finally {
     geminiHarness.hooks = null
-    geminiHarness.deletePending = false
+    geminiHarness.deletePending = null
     apiSpy.mockRestore()
     client.clear()
   }

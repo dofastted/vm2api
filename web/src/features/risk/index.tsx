@@ -185,8 +185,12 @@ export function RiskAuditPage() {
             leaveBlocker.reset()
           }
         }}
-        title='放弃未保存的修改？'
-        desc='有未保存的修改。离开会丢弃这些修改，确认离开？'
+        title={leaveBlocker.status === 'blocked' ? '放弃未保存的修改？' : ''}
+        desc={
+          leaveBlocker.status === 'blocked'
+            ? '有未保存的修改。离开会丢弃这些修改，确认离开？'
+            : ''
+        }
         confirmText='确认离开'
         cancelBtnText='继续编辑'
         destructive

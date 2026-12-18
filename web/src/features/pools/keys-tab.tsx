@@ -363,13 +363,26 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
         onOpenChange={(open) => {
           if (!open && !unbindMut.isPending) setUnbindTarget(null)
         }}
-        title={`解绑密钥「${unbindTarget?.name || unbindTarget?.id || ''}」`}
-        desc={`解绑后密钥「${unbindTarget?.name || unbindTarget?.id || ''}」将不再允许访问分组池「${pool.name}」。${
-          unbindTarget?.bindingMode === 'strict_pool'
-            ? '该密钥当前为 strict_pool 严格绑定模式，解绑后若无其他可用绑定池（或请求仍指定本池），后续请求将被拒绝并返回 403。'
-            : '若该密钥启用 strict_pool 模式，解绑后无可用绑定池时后续请求将被拒绝并返回 403。'
-        }`}
-        confirmText='解绑'
+        title={
+          unbindTarget
+            ? `解绑密钥「${unbindTarget.name || unbindTarget.id}」`
+            : ''
+        }
+        desc={(() => {
+          if (!unbindTarget) return ''
+          const key = allKeys.find((k) => k.id === unbindTarget.id)
+          const remaining = key
+            ? keyAllowedPoolIds(key).filter((id) => id !== pool.id)
+            : []
+          const name = unbindTarget.name || unbindTarget.id
+          if (remaining.length > 0) {
+            return unbindTarget.bindingMode === 'strict_pool'
+              ? `将从「${pool.name}」解绑密钥「${name}」，其余 ${remaining.length} 个已绑定池仍保留。该密钥仍为 strict_pool 严格绑定，继续请求本池或无可用允许池时将返回 403。`
+              : `将从「${pool.name}」解绑密钥「${name}」，其余 ${remaining.length} 个已绑定池仍保留，显式指定本池将被拒绝。`
+          }
+          return `「${pool.name}」是密钥「${name}」绑定的最后一个分组池。解绑后将清空池绑定并自动切回 legacy_scope 模式，未指定分组池的请求将按原平台与模型权限放行。`
+        })()}
+        confirmText='解绑密钥'
         cancelBtnText='取消'
         destructive
         isLoading={unbindMut.isPending}

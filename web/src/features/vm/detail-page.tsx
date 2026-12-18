@@ -784,18 +784,24 @@ export function VmDetailBody({
               setForceDel(false)
             }
           }}
-          title={`删除 ${id}`}
+          title={confirmDel ? `删除 ${id}` : ''}
           desc={
-            <>
-              <p>删除槽位不可恢复。</p>
-              <DeleteActiveVmHint
-                target={vm}
-                vms={slotList}
-                force={forceDel && !!nodeGone}
-              />
-            </>
+            confirmDel ? (
+              <>
+                <p>删除槽位不可恢复。</p>
+                <DeleteActiveVmHint
+                  target={vm}
+                  vms={slotList}
+                  force={forceDel && !!nodeGone}
+                />
+              </>
+            ) : (
+              ''
+            )
           }
-          confirmText={deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除'}
+          confirmText={
+            deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除槽位'
+          }
           cancelBtnText='取消'
           destructive
           disabled={deletePlan.kind === 'blocked' || deleteInput.trim() !== id}
@@ -810,39 +816,44 @@ export function VmDetailBody({
             }
           }}
         >
-          <NodeGoneDeleteOption
-            gone={nodeGone}
-            checked={forceDel}
-            onCheckedChange={setForceDel}
-          />
-          <div className='space-y-1.5'>
-            <Label
-              htmlFor={deleteInputId}
-              className='text-xs text-muted-foreground'
-            >
-              输入槽位 ID{' '}
-              <code className='font-mono text-foreground'>{id}</code> 确认删除
-            </Label>
-            <Input
-              id={deleteInputId}
-              autoComplete='off'
-              spellCheck={false}
-              placeholder={id}
-              aria-label='确认 ID'
-              value={deleteInput}
-              onChange={(e) => setDeleteInput(e.target.value)}
-              onKeyDown={(event) => {
-                if (
-                  deleteInput.trim() === id &&
-                  !remove.isPending &&
-                  deletePlan.kind !== 'blocked' &&
-                  consumeSubmitEnter(event)
-                ) {
-                  remove.mutate(forceDel && !!nodeGone)
-                }
-              }}
-            />
-          </div>
+          {confirmDel ? (
+            <>
+              <NodeGoneDeleteOption
+                gone={nodeGone}
+                checked={forceDel}
+                onCheckedChange={setForceDel}
+              />
+              <div className='space-y-1.5'>
+                <Label
+                  htmlFor={deleteInputId}
+                  className='text-xs text-muted-foreground'
+                >
+                  输入槽位 ID{' '}
+                  <code className='font-mono text-foreground'>{id}</code>{' '}
+                  确认删除
+                </Label>
+                <Input
+                  id={deleteInputId}
+                  autoComplete='off'
+                  spellCheck={false}
+                  placeholder={id}
+                  aria-label='确认 ID'
+                  value={deleteInput}
+                  onChange={(e) => setDeleteInput(e.target.value)}
+                  onKeyDown={(event) => {
+                    if (
+                      deleteInput.trim() === id &&
+                      !remove.isPending &&
+                      deletePlan.kind !== 'blocked' &&
+                      consumeSubmitEnter(event)
+                    ) {
+                      remove.mutate(forceDel && !!nodeGone)
+                    }
+                  }}
+                />
+              </div>
+            </>
+          ) : null}
         </ConfirmDialog>
         <ConfirmDialog
           open={confirmReset}

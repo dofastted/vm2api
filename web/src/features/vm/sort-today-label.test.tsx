@@ -27,6 +27,7 @@ const detailHarness = vi.hoisted(() => ({
     open: boolean
     title: ReactNode
     desc: ReactNode
+    confirmText?: ReactNode
     isLoading?: boolean
     disabled?: boolean
     onOpenChange: (open: boolean) => void
@@ -46,7 +47,11 @@ const detailHarness = vi.hoisted(() => ({
     options: UseMutationOptions<unknown, Error, unknown, unknown>
     mutateSpy: ReturnType<typeof vi.fn>
   }>,
-  pendingMutationIndex: null as number | null,
+  pendingPredicate: null as
+    | null
+    | ((
+        options: UseMutationOptions<unknown, Error, unknown, unknown>
+      ) => boolean),
 }))
 
 vi.mock('react', async (importOriginal) => {
@@ -97,7 +102,6 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       options: UseMutationOptions<unknown, Error, unknown, unknown>,
       qc?: QueryClient
     ) => {
-      const idx = detailHarness.mutations.length
       const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
       const mutateSpy = vi.fn((vars: unknown) =>
         options.mutationFn ? options.mutationFn(vars, {} as never) : undefined
@@ -106,7 +110,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       if (!detailHarness.hooks) return result
       return {
         ...result,
-        isPending: detailHarness.pendingMutationIndex === idx,
+        isPending: Boolean(detailHarness.pendingPredicate?.(options)),
         mutate: mutateSpy,
       }
     }) as typeof UseMutationFn,
@@ -465,29 +469,30 @@ describe('VM today sort wording and query convergence', () => {
       const dialogAfterId = detailHarness.confirmDialogs.find(
         (d) => d.title === '删除 vm-01'
       )
+      expect(dialogAfterId?.confirmText).toBe('删除槽位')
       expect(dialogAfterId?.disabled).toBe(false)
       dialogAfterId?.handleConfirm?.()
       expect(apiMock).toHaveBeenCalledWith('/api/panel/vms/vm-01', {
         method: 'DELETE',
       })
 
-      // VmDetailBody mutations: job=0, saveTimezone=1, saveName=2, saveId=3, saveSeed=4, remove=5
-      detailHarness.pendingMutationIndex = 5
+      detailHarness.pendingPredicate = (opts) =>
+        String(opts.mutationFn).includes('vmDeletePath')
       apiMock.mockClear()
-      renderOps()
+      const pendingHtml = renderOps()
       const pendingDialog = detailHarness.confirmDialogs.find(
         (d) => d.title === '删除 vm-01'
       )
       expect(pendingDialog?.isLoading).toBe(true)
-      const confirmBtn = detailHarness.buttonClicks.find(
-        (b) => b.label === '删除' && b.disabled
-      )
-      expect(confirmBtn?.disabled).toBe(true)
+      const dialogHtml =
+        pendingHtml.split('data-slot="alert-dialog-content"')[1] ?? ''
+      expect(dialogHtml).toContain('disabled=""')
+      expect(dialogHtml).toContain('删除槽位')
       pendingDialog?.handleConfirm?.()
       expect(apiMock).not.toHaveBeenCalled()
     } finally {
       detailHarness.hooks = null
-      detailHarness.pendingMutationIndex = null
+      detailHarness.pendingPredicate = null
       client.clear()
     }
   })

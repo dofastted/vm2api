@@ -390,8 +390,12 @@ export function KeysPage() {
           if (!open && !resetQuota.isPending) setResetId('')
         }}
         title='清零密钥配额'
-        desc={`将清空密钥「${resetting?.name || resetId}」的已用请求与费用配额统计并重新计费，操作不可撤销。`}
-        confirmText='清零'
+        desc={
+          resetId
+            ? `将清零密钥「${resetting?.name || resetId}」的已用请求数与已用额度统计，操作不可撤销；此前额度耗尽的密钥可能恢复可用。`
+            : ''
+        }
+        confirmText='清零配额'
         cancelBtnText='取消'
         destructive
         isLoading={resetQuota.isPending}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import {
   keepPreviousData,
   queryOptions,
@@ -44,6 +44,7 @@ import {
 import { geminiPlanLabel } from '@/lib/gemini-plan'
 import { isGeminiHostIssue } from '@/lib/gemini-recovery'
 import { loginAuthCode } from '@/lib/login-terminal'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { resolveSubscriptionExpiry } from '@/lib/subscription-expiry'
 import { cn } from '@/lib/utils'
 import { useNow } from '@/hooks/use-now'
@@ -2079,6 +2080,8 @@ export function GeminiEnvironments({
   // Environment whose agy CLI login terminal is open inside the import flow.
   const [loginEnvId, setLoginEnvId] = useState<string | null>(null)
   const [deleteId, setDeleteId] = useState<string | null>(null)
+  const [deleteInput, setDeleteInput] = useState('')
+  const deleteInputId = useId()
   const [createdId, setCreatedId] = useState<string | null>(null)
   const [createdDraft, setCreatedDraft] = useState<GeminiOAuthDraft | null>(
     null
@@ -2416,6 +2419,7 @@ export function GeminiEnvironments({
         toast.success('已删除 Gemini 环境')
       }
       setDeleteId(null)
+      setDeleteInput('')
     },
     onSettled: () => client.invalidateQueries({ queryKey: QUERY_KEY }),
   })
@@ -2460,6 +2464,12 @@ export function GeminiEnvironments({
   const deleteTarget = deleteId
     ? (inventory.data.environments.find((item) => item.id === deleteId) ?? null)
     : null
+  const deleteIdMatched = Boolean(deleteId) && deleteInput.trim() === deleteId
+  const submitDeleteEnvironment = () => {
+    if (deleteId && deleteIdMatched && !deletingEnvironment) {
+      operation.mutate({ type: 'delete', id: deleteId })
+    }
+  }
   const awaitingRedemption =
     inventory.data.payload_state === 'awaiting_redemption'
   const isCragSubscription = inventory.data.payload_mode === 'crag_subscription'
@@ -2723,7 +2733,10 @@ export function GeminiEnvironments({
             size='sm'
             variant='outline'
             disabled={busy}
-            onClick={() => setDeleteId(environment.id)}
+            onClick={() => {
+              setDeleteId(environment.id)
+              setDeleteInput('')
+            }}
           >
             删除
           </Button>
@@ -3281,29 +3294,61 @@ export function GeminiEnvironments({
         onOpenChange={(open) => {
           if (!open && !deletingEnvironment) {
             setDeleteId(null)
+            setDeleteInput('')
             if (operation.isError && operation.variables?.type === 'delete') {
               operation.reset()
             }
           }
         }}
-        title={`删除 Gemini 环境 ${deleteTarget?.name || deleteId || ''}`}
-        desc={
-          deleteTarget
-            ? `删除环境「${deleteTarget.name}」(${deleteTarget.id}) 将移除该账号及其本地 OAuth 凭证、代理座位与调度绑定，操作不可撤销。`
-            : '删除后该环境及其本地凭证将被永久移除，操作不可撤销。'
+        title={
+          deleteId ? `删除 Gemini 环境 ${deleteTarget?.name || deleteId}` : ''
         }
-        confirmText='删除'
+        desc={
+          deleteId
+            ? `将移除环境 ${deleteId}${deleteTarget?.name ? `（${deleteTarget.name}）` : ''} 及其本地 OAuth 凭证、代理座位与调度绑定，操作不可撤销。`
+            : ''
+        }
+        confirmText='删除环境'
         cancelBtnText='取消'
         destructive
+        disabled={!deleteIdMatched}
         isLoading={deletingEnvironment}
-        handleConfirm={() => {
-          if (deleteId && !deletingEnvironment) {
-            operation.mutate({ type: 'delete', id: deleteId })
-          }
-        }}
+        handleConfirm={submitDeleteEnvironment}
       >
-        {operation.isError && operation.variables?.type === 'delete' ? (
-          <GeminiOperationError error={operation.error} />
+        {deleteId ? (
+          <>
+            {operation.isError && operation.variables?.type === 'delete' ? (
+              <GeminiOperationError error={operation.error} />
+            ) : null}
+            <div className='space-y-1.5'>
+              <Label
+                htmlFor={deleteInputId}
+                className='text-xs text-muted-foreground'
+              >
+                输入环境 ID{' '}
+                <code className='font-mono text-foreground'>{deleteId}</code>{' '}
+                确认删除
+              </Label>
+              <Input
+                id={deleteInputId}
+                autoComplete='off'
+                spellCheck={false}
+                placeholder={deleteId}
+                aria-label='确认 ID'
+                value={deleteInput}
+                onChange={(e) => setDeleteInput(e.target.value)}
+                onKeyDown={(event) => {
+                  if (
+                    deleteIdMatched &&
+                    !deletingEnvironment &&
+                    consumeSubmitEnter(event)
+                  ) {
+                    submitDeleteEnvironment()
+                  }
+                }}
+              />
+            </div>
+          </>
         ) : null}
       </ConfirmDialog>
     </section>

@@ -951,9 +951,21 @@ export function PoolStickyTab({
         onOpenChange={(open) => {
           if (!open && !unbindMut.isPending) setUnbindTarget(null)
         }}
-        title={`解绑${unbindTarget?.scope_kind === 'machine' ? '设备' : '会话'}粘性`}
-        desc={`将解除 ${unbindTarget?.model_family || ''} 身份 ${unbindTarget?.identity_id || ''}${unbindTarget?.nodeLabel ? ` 与节点 ${unbindTarget.nodeLabel}` : ''} 的粘性绑定。解除后不可恢复，后续请求将按当前池权重策略重新分配节点（不影响在途请求）。`}
-        confirmText='解绑'
+        title={
+          unbindTarget
+            ? `解绑${unbindTarget.scope_kind === 'machine' ? '设备' : '会话'}粘性`
+            : ''
+        }
+        desc={
+          unbindTarget
+            ? `将解除 ${unbindTarget.model_family} 身份 ${unbindTarget.identity_id}${
+                unbindTarget.nodeLabel
+                  ? ` 与节点 ${unbindTarget.nodeLabel}`
+                  : ''
+              } 的粘性绑定；后续请求将按池权重重新分配节点（不影响在途请求）。`
+            : ''
+        }
+        confirmText='解绑粘性'
         cancelBtnText='取消'
         destructive
         isLoading={unbindMut.isPending}

@@ -33,7 +33,9 @@ const keysHarness = vi.hoisted(() => ({
     options: UseMutationOptions<unknown, Error, unknown, unknown>
     mutateSpy: ReturnType<typeof vi.fn>
   }>,
-  pendingMutationIndex: null as number | null,
+  pendingPredicate: null as
+    | null
+    | ((opts: UseMutationOptions<unknown, Error, unknown, unknown>) => boolean),
 }))
 
 vi.mock('react', async (importOriginal) => {
@@ -81,16 +83,17 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
       options: UseMutationOptions<unknown, Error, unknown, unknown>,
       qc?: QueryClient
     ) => {
-      const idx = keysHarness.mutations.length
       const result = (actual.useMutation as typeof UseMutationFn)(options, qc)
       const mutateSpy = vi.fn((vars: unknown) =>
         options.mutationFn ? options.mutationFn(vars, {} as never) : undefined
       )
       keysHarness.mutations.push({ options, mutateSpy })
-      if (keysHarness.pendingMutationIndex === idx) {
-        return { ...result, isPending: true, mutate: mutateSpy }
+      if (!keysHarness.hooks) return result
+      return {
+        ...result,
+        isPending: Boolean(keysHarness.pendingPredicate?.(options)),
+        mutate: mutateSpy,
       }
-      return keysHarness.hooks ? { ...result, mutate: mutateSpy } : result
     }) as typeof UseMutationFn,
   }
 })
@@ -272,7 +275,12 @@ describe('keys destructive confirmations', () => {
       )
       expect(resetDialog?.open).toBe(true)
       expect(String(resetDialog?.desc)).toContain('Prod Key')
+      expect(String(resetDialog?.desc)).toContain('恢复可用')
+      expect(String(resetDialog?.desc)).not.toContain('重新计费')
       expect(openHtml).toContain('清零密钥配额')
+      expect(
+        openHtml.split('data-slot="alert-dialog-content"')[1] || ''
+      ).toContain('>清零配额<')
 
       resetDialog?.handleConfirm?.()
       expect(apiSpy).toHaveBeenCalledWith(
@@ -280,23 +288,26 @@ describe('keys destructive confirmations', () => {
         { method: 'POST' }
       )
 
-      // 4th useMutation in KeysPage (create=0, edit=1, toggle=2, resetQuota=3)
-      keysHarness.pendingMutationIndex = 3
+      keysHarness.pendingPredicate = (opts) =>
+        String(opts.mutationFn).includes('reset-quota')
       apiSpy.mockClear()
-      renderPage()
+      const pendingHtml = renderPage()
       const pendingDialog = keysHarness.confirmDialogs.find(
         (d) => d.title === '清零密钥配额'
       )
       expect(pendingDialog?.isLoading).toBe(true)
-      const confirmBtn = keysHarness.buttonClicks.find(
-        (b) => b.label === '清零' && b.disabled
+      const dialogBtns =
+        (pendingHtml.split('data-slot="alert-dialog-content"')[1] || '').match(
+          /<button\b[^>]*>[\s\S]*?<\/button>/g
+        ) || []
+      expect(dialogBtns.find((b) => b.includes('>清零配额<'))).toContain(
+        'disabled=""'
       )
-      expect(confirmBtn?.disabled).toBe(true)
       pendingDialog?.handleConfirm?.()
       expect(apiSpy).not.toHaveBeenCalled()
     } finally {
       keysHarness.hooks = null
-      keysHarness.pendingMutationIndex = null
+      keysHarness.pendingPredicate = null
       apiSpy.mockRestore()
       client.clear()
     }
