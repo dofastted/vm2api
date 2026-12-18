@@ -1246,10 +1246,7 @@ export function VirtualizedLogsTable({
             ) : null}
           </div>
           {isPlaceholderData ? (
-            <span className='flex items-center gap-1.5'>
-              <Loader2 className='h-3 w-3 animate-spin' />
-              更新中...
-            </span>
+            <span>更新中...</span>
           ) : isFetchingNextPage ? (
             <span className='flex items-center gap-1.5'>
               <Loader2 className='h-3 w-3 animate-spin' />
