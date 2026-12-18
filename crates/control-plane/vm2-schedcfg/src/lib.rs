@@ -195,6 +195,12 @@ pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) 
         .filter(|v| crate::js::truthy(Some(v)))
         .cloned()
         .unwrap_or(Value::Null);
+    // The slot's own ChatGPT account, for the node's `account_session_key`: the merged runtime
+    // row overrides it when it carries one, and a row without it (a passive frame created the
+    // row) must not leave the node keyless.
+    if !org.is_null() {
+        m.insert("codex".into(), json!({ "chatgpt_account_id": org.clone() }));
+    }
     m.insert("codex_kernel".into(), Value::Bool(true));
     m.insert("email".into(), email);
     m.insert("account_uuid".into(), Value::Null);
