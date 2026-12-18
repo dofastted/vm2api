@@ -909,6 +909,9 @@ pub fn anthropic_quota_policy(routing: &Value, daily_gate_override: Option<&Valu
             "critical_band": n(vm2_sched_helpers::panel::slots::quota::critical_band_of(raw_quota)),
             "large_cold_uncached_tokens": n(large_cold),
             "fable_requires_max": is_true(crate::js::path(r, &["pool", "fable_requires_max"])),
+            // #4492 shipped the Fable weekly gate in the scheduler policy but nothing projected
+            // it, so `fable_7d_gate` could never be turned on from routing config.
+            "fable_7d_gate": is_true(crate::js::path(r, &["pool", "fable_7d_gate"])),
             "weekly_split": { "enabled": split_enabled, "fable_share": n(fable_share) },
             "daily_session_gate": {
                 "enabled": is_true(gate.get("enabled")),
@@ -1163,5 +1166,23 @@ fn virtual_codex_session_queue_timeout_is_never_shorter_than_the_retry_deadline(
                 "{other} must keep the 60s default (routing {routing})"
             );
         }
+    }
+}
+
+#[test]
+fn fable_7d_gate_is_off_by_default_and_projected_when_set() {
+    // #4492 shipped the gate in the scheduler policy; the projection has to carry it or the
+    // routing switch can never turn it on. Unset or non-boolean stays off.
+    let off = anthropic_quota_policy(&json!({}), None);
+    assert_eq!(off.pointer("/quota/fable_7d_gate"), Some(&json!(false)));
+    let on = anthropic_quota_policy(&json!({"pool": {"fable_7d_gate": true}}), None);
+    assert_eq!(on.pointer("/quota/fable_7d_gate"), Some(&json!(true)));
+    for bad in [json!("true"), json!(1), json!(null)] {
+        let projected = anthropic_quota_policy(&json!({"pool": {"fable_7d_gate": bad}}), None);
+        assert_eq!(
+            projected.pointer("/quota/fable_7d_gate"),
+            Some(&json!(false)),
+            "non-boolean value must stay off: {bad}"
+        );
     }
 }
