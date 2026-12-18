@@ -88,7 +88,8 @@ describe('VM today sort wording and query convergence', () => {
 
     expect(html).toContain('今日花费 · 北京时间')
     expect(html).not.toContain('>今日花费<')
-    expect(html).toContain('7 天窗口费用')
+    expect(html).toContain('全周期总消耗')
+    expect(html).not.toContain('7 天窗口费用')
     expect(html).not.toContain('7D 费用')
     expect(client.getQueryCache().find({ queryKey: ['panel', 'usage'] })).toBe(
       undefined
@@ -204,7 +205,9 @@ describe('VM today sort wording and query convergence', () => {
     // Older server omits the field -> fall back to the pre-#4052 rule.
     expect(renderTabs({ vm: gpt })).not.toContain('桌面')
     expect(
-      renderTabs({ vm: { id: 'vm-01', name: 'slot-01', platform: 'anthropic' } })
+      renderTabs({
+        vm: { id: 'vm-01', name: 'slot-01', platform: 'anthropic' },
+      })
     ).toContain('桌面')
   })
 })

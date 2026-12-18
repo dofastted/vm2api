@@ -66,7 +66,7 @@ test('unbound CRAGGemini seat warns before OAuth test chat without blocking mode
       <GeminiTestPanel environment={unbound} />
     </QueryClientProvider>
   )
-  expect(html).toContain('请先在「账号」绑定 CRAGGemini 订阅席位')
+  expect(html).toContain('请先在「账号」绑定 CRAGGemini 订阅授权名额')
 })
 
 test('defaults test prompt to hello and prefers Gemini 4 neon model when available', () => {

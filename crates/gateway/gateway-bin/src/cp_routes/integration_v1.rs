@@ -1,0 +1,2793 @@
+//! Native Rust Integration API (`/api/integration/v1/*`, 69 routes).
+//!
+//! 1:1 port of:
+//! - `src/lib/admin/integration-routes.mjs`
+//! - `src/lib/admin/integration-tokens.mjs`
+//! - `src/lib/afo/integration-ext.mjs`
+//!
+//! All 69 routes execute strictly in-process against the mounted `vm2-panel` / `vm2-gemini-admin` /
+//! `cp_routes` Axum router (`IntegrationDelegated` + `IntegrationTokenId`), sharing the single
+//! PostgreSQL pool (`vm2_store::Store::from_gateway`), single `Arc<SchedulerEngine>`, and
+//! `AfoBackendModeStore` — zero HTTP loopback and zero Node child fallback.
+
+use crate::cp_routes::other_routes::apply_cors_headers;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::header::{self, HeaderMap, HeaderValue};
+use axum::http::{Method as HttpMethod, Request, StatusCode};
+use axum::response::Response;
+use bytes::Bytes;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use http_body_util::BodyExt;
+use parking_lot::Mutex;
+use scheduler_daemon::auth::constant_time_token_eq;
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeSet, HashMap};
+use std::io::Write as _;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tower::ServiceExt as _;
+use vm2_crag::artifacts::sha256_hex;
+use vm2_hostports::stores::AfoBackendModeStore;
+use vm2_panel::Env as PanelEnv;
+use vm2_panel::app::{IntegrationDelegated, IntegrationTokenId};
+use vm2_panel::handlers::integration::{
+    DEFAULT_SCOPES, INTEGRATION_CONFIG_KEY, INTEGRATION_SCOPES, INTEGRATION_TOKEN_PREFIX,
+    INTEGRATION_TOKENS_KEY, hash_secret, hmac_hex, is_ip, is_loopback, normalize_remote_ip,
+};
+use vm2_panel::handlers::keyscope::{
+    TierPolicy, key_tier_policy_from_record, normalize_group_type, normalize_key_category,
+    normalize_owner_id, normalize_permission_tier, parse_allowed_vms,
+};
+use vm2_panel::response::negotiate_encoding;
+use vm2_store::Store as Vm2Store;
+
+const MAX_JSON_BODY: usize = 2 * 1024 * 1024;
+const LAST_USED_TOUCH_INTERVAL_MS: i64 = 60_000;
+const READ_CACHE_FRESH_MS: i64 = 10_000;
+const READ_CACHE_STALE_MS: i64 = 120_000;
+const COMPRESS_MIN_BYTES: usize = 1024;
+
+const INTEGRATION_PREFIX: &str = "/api/integration/v1";
+
+const CACHED_LIST_PATHS: &[&str] = &[
+    "/api/panel/vms",
+    "/api/panel/gemini",
+    "/api/panel/dashboard",
+];
+const LIST_ARRAYS: &[&str] = &["items", "environments", "vms"];
+
+const PACKAGE_SECRET_KEYS: &[&str] = &[
+    "password",
+    "pass",
+    "access_token",
+    "accessToken",
+    "refresh_token",
+    "refreshToken",
+    "api_key",
+    "apiKey",
+    "id_token",
+    "idToken",
+    "session_key",
+    "sessionKey",
+    "firebase_id_token",
+    "client_secret",
+];
+
+const VM_CREATE_ALLOWED: &[&str] = &[
+    "id",
+    "name",
+    "owner_user_id",
+    "platform",
+    "family",
+    "proxy_id",
+    "runtime_type",
+    "kernel",
+    "locale",
+    "region",
+    "timezone",
+    "machine",
+    "start",
+    "status",
+    "max_concurrency",
+    "max_rpm",
+    "max_sessions",
+    "dataplane",
+    "auto_allocate_proxy",
+    "auto_start",
+    "note",
+    "weight",
+    "rpm_limit",
+    "supplier",
+    "supplier_id",
+    "supplier_name",
+    "supplier_email",
+    "supplier_tier",
+    "external_source",
+];
+
+const VM_PATCH_ALLOWED: &[&str] = &[
+    "name",
+    "note",
+    "schedulable",
+    "max_concurrency",
+    "max_rpm",
+    "rpm_limit",
+    "max_sessions",
+    "weight",
+    "schedule_level",
+    "allowed_models",
+    "proxy_id",
+    "owner_user_id",
+    "supplier",
+    "supplier_id",
+    "supplier_name",
+    "supplier_email",
+    "supplier_tier",
+    "external_source",
+];
+
+const SUPPLIER_PATCH_ALLOWED: &[&str] = &[
+    "supplier",
+    "supplier_id",
+    "supplier_name",
+    "supplier_email",
+    "supplier_tier",
+    "external_source",
+    "owner_user_id",
+    "user_id",
+];
+
+const GEMINI_PATCH_ALLOWED: &[&str] = &[
+    "name",
+    "schedulable",
+    "schedule_level",
+    "max_concurrency",
+    "proxy_id",
+    "telemetry_enabled",
+    "egress_ip",
+    "request_ip_address",
+    "geo",
+    "owner_user_id",
+    "user_id",
+    "supplier",
+    "supplier_id",
+    "supplier_name",
+    "supplier_email",
+    "supplier_tier",
+    "external_source",
+];
+
+const API_ENDPOINT_WRITE_ALLOWED: &[&str] = &[
+    "name",
+    "kind",
+    "protocol",
+    "base_url",
+    "prefix",
+    "priority",
+    "headers",
+    "models",
+    "api_key",
+    "api_key_entries",
+    "key_id",
+    "proxy_id",
+    "proxy_url",
+    "auth_scheme",
+    "body_policy",
+    "disable_cooling",
+    "disabled",
+    "risk_review_enabled",
+    "owner_user_id",
+    "fetched_models",
+];
+
+const API_KEY_WRITE_ALLOWED: &[&str] = &[
+    "name",
+    "status",
+    "category",
+    "permission_tier",
+    "owner_id",
+    "group_type",
+    "allowed_vms",
+    "api_endpoint_id",
+    "allowed_endpoints",
+    "allowed_gemini_envs",
+    "allowed_models",
+    "max_concurrency",
+    "rpm",
+    "rate_limit_rpm",
+    "quota",
+    "quota_usd",
+    "quota_requests",
+    "rate_limit_5h",
+    "rate_limit_1d",
+    "rate_limit_7d",
+    "expires_at",
+    "expires_in_days",
+];
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn env_bool(raw: Option<&str>) -> Option<bool> {
+    let v = raw?.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_allowed_ip_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for piece in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        let ip = normalize_remote_ip(piece);
+        if !ip.is_empty() && is_ip(&ip) && !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+fn normalize_custom_auth_header(raw: &str) -> Option<String> {
+    let name = raw.trim().to_ascii_lowercase();
+    if name.is_empty() || name.len() > 64 {
+        return None;
+    }
+    let first_ok = name.as_bytes()[0].is_ascii_alphanumeric();
+    let rest_ok = name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+    if !first_ok || !rest_ok {
+        return None;
+    }
+    if matches!(
+        name.as_str(),
+        "host" | "content-type" | "content-length" | "connection" | "cookie" | "origin" | "referer"
+    ) {
+        return None;
+    }
+    Some(name)
+}
+
+fn parse_env_scopes(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        let s = item.trim();
+        if !s.is_empty() && INTEGRATION_SCOPES.contains(&s) && !out.iter().any(|x| x == s) {
+            out.push(s.to_owned());
+        }
+    }
+    if out.is_empty() {
+        DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect()
+    } else {
+        out
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EffectiveConfig {
+    enabled: bool,
+    allow_remote: bool,
+    allowed_ips: Vec<String>,
+    custom_auth_header: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct AuthenticatedToken {
+    id: String,
+    name: String,
+    scopes: Vec<String>,
+}
+
+impl AuthenticatedToken {
+    fn has_scope(&self, scope: &str) -> bool {
+        self.scopes.iter().any(|s| s == scope)
+    }
+}
+
+struct EnvTokenRecord {
+    raw: String,
+    scopes: Vec<String>,
+}
+
+fn read_env_token(env: &PanelEnv) -> Option<EnvTokenRecord> {
+    let raw = env
+        .get("VM2API_INTEGRATION_TOKEN")
+        .map(str::trim)
+        .filter(|s| s.encode_utf16().count() >= 24)?
+        .to_owned();
+    let scopes = match env
+        .get("VM2API_INTEGRATION_SCOPES")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(s) => parse_env_scopes(s),
+        None => DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
+    };
+    Some(EnvTokenRecord { raw, scopes })
+}
+
+fn extract_integration_token(headers: &HeaderMap, custom_header: Option<&str>) -> String {
+    if let Some(ch) = custom_header {
+        if let Some(v) = headers.get(ch).and_then(|v| v.to_str().ok()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                if let Some(rest) = trimmed
+                    .strip_prefix("Bearer ")
+                    .or_else(|| trimmed.strip_prefix("bearer "))
+                {
+                    return rest.trim().to_owned();
+                }
+                if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                    return trimmed[7..].trim().to_owned();
+                }
+                return trimmed.to_owned();
+            }
+        }
+    }
+    if let Some(v) = headers
+        .get("x-integration-token")
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    if let Some(v) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = v.trim();
+        if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+            let tok = trimmed[7..].trim();
+            if !tok.is_empty() {
+                return tok.to_owned();
+            }
+        }
+    }
+    if let Some(v) = headers.get("x-api-key").and_then(|v| v.to_str().ok()) {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    String::new()
+}
+
+fn err_response(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    extra: Option<Map<String, Value>>,
+    req_headers: &HeaderMap,
+    public_base_url: Option<&str>,
+) -> Response {
+    let mut err_obj = Map::new();
+    err_obj.insert("code".into(), json!(code));
+    err_obj.insert("message".into(), json!(message));
+    if let Some(ext) = extra {
+        for (k, v) in ext {
+            err_obj.insert(k, v);
+        }
+    }
+    let body = json!({ "ok": false, "error": Value::Object(err_obj) });
+    json_response(status, &body, req_headers, public_base_url)
+}
+
+fn json_response(
+    status: StatusCode,
+    payload: &Value,
+    req_headers: &HeaderMap,
+    public_base_url: Option<&str>,
+) -> Response {
+    let bytes = serde_json::to_vec(payload).unwrap_or_default();
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = status;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    apply_cors_headers(req_headers, h, public_base_url);
+    resp
+}
+
+// ---------------------------------------------------------------------------
+// Sanitization & Projection Helpers (1:1 port of integration-routes.mjs & afo/integration-ext.mjs)
+
+fn pick_allowed(body: &Value, allowed: &[&str]) -> Value {
+    let mut out = Map::new();
+    if let Some(obj) = body.as_object() {
+        for &key in allowed {
+            if let Some(val) = obj.get(key) {
+                out.insert(key.to_owned(), val.clone());
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn strip_package_response_secrets(value: &Value, depth: usize) -> Value {
+    if depth > 8 {
+        return value.clone();
+    }
+    match value {
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| strip_package_response_secrets(item, depth + 1))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                if PACKAGE_SECRET_KEYS.contains(&k.as_str()) {
+                    continue;
+                }
+                out.insert(k.clone(), strip_package_response_secrets(v, depth + 1));
+            }
+            Value::Object(out)
+        }
+        _ => value.clone(),
+    }
+}
+
+fn package_body_has_inline_proxy(raw_body: &Value) -> bool {
+    let Some(obj) = raw_body.as_object() else {
+        return false;
+    };
+    let is_envelope = obj.get("package").is_some_and(Value::is_object);
+    if is_envelope {
+        if obj
+            .get("proxy_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return false;
+        }
+        if obj.get("auto_allocate_proxy").and_then(Value::as_bool) == Some(true) {
+            return false;
+        }
+    }
+    let pkg = if is_envelope {
+        obj.get("package").unwrap_or(raw_body)
+    } else {
+        raw_body
+    };
+    let Some(proxy) = pkg.get("proxy").and_then(Value::as_object) else {
+        return false;
+    };
+    let kind = proxy
+        .get("kind")
+        .or_else(|| proxy.get("scheme"))
+        .or_else(|| proxy.get("protocol"))
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    let host = proxy
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if host.is_empty() || kind == "local" || host.eq_ignore_ascii_case("local") {
+        return false;
+    }
+    true
+}
+
+fn strip_endpoint_secrets(ep: &Value) -> Value {
+    let Some(obj) = ep.as_object() else {
+        return ep.clone();
+    };
+    let mut copy = obj.clone();
+    if let Some(Value::Array(entries)) = copy.get("api_key_entries").cloned() {
+        let safe: Vec<Value> = entries
+            .into_iter()
+            .map(|entry| {
+                if let Some(mut m) = entry.as_object().cloned() {
+                    m.remove("api_key");
+                    Value::Object(m)
+                } else {
+                    entry
+                }
+            })
+            .collect();
+        copy.insert("api_key_entries".into(), Value::Array(safe));
+    }
+    Value::Object(copy)
+}
+
+fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
+    let Some(obj) = raw.as_object() else {
+        return raw.clone();
+    };
+    let vms: Vec<Value> = obj
+        .get("vms")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|v| {
+                    let supplier = v.get("supplier").cloned().unwrap_or(Value::Null);
+                    let supplier_id = v
+                        .get("supplier_id")
+                        .filter(|x| !x.is_null())
+                        .or_else(|| supplier.get("supplier_id"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let supplier_name = v
+                        .get("supplier_name")
+                        .filter(|x| !x.is_null())
+                        .or_else(|| supplier.get("supplier_name"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let proxy = v
+                        .get("proxy")
+                        .and_then(Value::as_object)
+                        .map(|p| {
+                            json!({
+                                "id": p.get("id").cloned().unwrap_or(Value::Null),
+                                "host": p.get("host").cloned().unwrap_or(Value::Null),
+                                "port": p.get("port").cloned().unwrap_or(Value::Null),
+                                "status": p.get("status").cloned().unwrap_or(Value::Null),
+                            })
+                        })
+                        .unwrap_or(Value::Null);
+                    json!({
+                        "id": v.get("id").cloned().unwrap_or(Value::Null),
+                        "name": v.get("name").cloned().unwrap_or(Value::Null),
+                        "owner_user_id": v.get("owner_user_id").cloned().unwrap_or(Value::Null),
+                        "supplier": supplier,
+                        "supplier_id": supplier_id,
+                        "supplier_name": supplier_name,
+                        "platform": v.get("platform").cloned().unwrap_or(Value::Null),
+                        "family": v.get("family").cloned().unwrap_or(Value::Null),
+                        "kernel": v.get("kernel").cloned().unwrap_or(Value::Null),
+                        "runtime_type": v.get("runtime_type").cloned().unwrap_or(Value::Null),
+                        "status": v.get("status").and_then(Value::as_str).unwrap_or("unknown"),
+                        "schedulable": v.get("schedulable").and_then(Value::as_bool) != Some(false),
+                        "schedule_state": v.get("schedule_state").cloned().unwrap_or(Value::Null),
+                        "schedule_disabled_reason": v.get("schedule_disabled_reason").cloned().unwrap_or(Value::Null),
+                        "has_token": v.get("has_token").and_then(Value::as_bool).unwrap_or(false),
+                        "has_refresh": v.get("has_refresh").and_then(Value::as_bool).unwrap_or(false),
+                        "inflight": v.get("inflight").and_then(Value::as_i64).unwrap_or(0),
+                        "active_requests": v.get("active_requests").and_then(Value::as_i64).unwrap_or(0),
+                        "fable_inflight": v.get("fable_inflight").and_then(Value::as_i64).unwrap_or(0),
+                        "queue_depth": v.get("queue_depth").and_then(Value::as_i64).unwrap_or(0),
+                        "proxy_configured": v.get("proxy_configured").and_then(Value::as_bool).unwrap_or(false),
+                        "proxy": proxy,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let billing = obj
+        .get("billing")
+        .and_then(Value::as_object)
+        .map(|b| {
+            json!({
+                "today": b.get("today").cloned().unwrap_or(Value::Null),
+                "total": b.get("total").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .unwrap_or(Value::Null);
+
+    let health = obj
+        .get("health")
+        .and_then(Value::as_object)
+        .map(|h| {
+            json!({
+                "status": h.get("status").and_then(Value::as_str).unwrap_or("ok"),
+                "service": h.get("service").and_then(Value::as_str).unwrap_or("vm2api"),
+            })
+        })
+        .unwrap_or_else(|| json!({ "status": "ok", "service": "vm2api" }));
+
+    let mut out = Map::new();
+    if let Some(bm) = backend_mode_view.as_object() {
+        for (k, v) in bm {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out.insert("health".into(), health);
+    out.insert(
+        "summary".into(),
+        obj.get("summary").cloned().unwrap_or_else(|| json!({})),
+    );
+    out.insert(
+        "proxy_pool".into(),
+        obj.get("proxy_pool").cloned().unwrap_or(Value::Null),
+    );
+    out.insert("vms".into(), Value::Array(vms));
+    out.insert("billing".into(), billing);
+    out.insert("ops".into(), obj.get("ops").cloned().unwrap_or(Value::Null));
+    out.insert(
+        "gateway_stats".into(),
+        obj.get("gateway_stats").cloned().unwrap_or(Value::Null),
+    );
+    Value::Object(out)
+}
+
+fn project_proxy_pool(raw: &Value) -> Value {
+    let Some(obj) = raw.as_object() else {
+        return raw.clone();
+    };
+    let mut out = obj.clone();
+    if let Some(Value::Object(mut cfg)) = out.get("config").cloned() {
+        cfg.remove("dns_primary");
+        cfg.remove("dns_disable_svcb_https");
+        out.insert("config".into(), Value::Object(cfg));
+    }
+    Value::Object(out)
+}
+
+fn parse_allowed_ids(v: Option<&Value>) -> Vec<String> {
+    parse_allowed_vms(v)
+}
+
+#[derive(Debug)]
+struct SanitizeError {
+    status: StatusCode,
+    code: &'static str,
+    message: &'static str,
+}
+
+fn key_write_error(status: StatusCode, code: &'static str, message: &'static str) -> SanitizeError {
+    SanitizeError {
+        status,
+        code,
+        message,
+    }
+}
+
+/// A pool binding (legacy `vm_pool_id`, unified `default_pool_id`, or `strict_pool`) narrows the VMs a key reaches.
+fn key_has_pool_pin(rec: &Value, policy: &TierPolicy) -> bool {
+    policy.vm_pool_id.is_some()
+        || normalize_owner_id(rec.get("default_pool_id")).is_some()
+        || rec.get("pool_binding_mode") == Some(&json!("strict_pool"))
+}
+
+/// `platform` + `group_type: 'all'` reaches every platform VM, endpoint and Gemini env (a pool narrows VMs only).
+fn is_global_platform_key(rec: &Value) -> bool {
+    let policy = key_tier_policy_from_record(Some(rec));
+    policy.permission_tier == "platform" && policy.group_type == "all"
+}
+
+/// Effective-scope rules a token without `keys:global` must satisfy, checked on the final key
+/// (the create body, or the stored key merged with the patch):
+/// - `resource` keeps at least one non-empty pin;
+/// - `platform` never targets every platform resource (`group_type: 'all'`) and keeps the pin of its service.
+fn assert_scoped_key_record(rec: &Value) -> Result<(), SanitizeError> {
+    let policy = key_tier_policy_from_record(Some(rec));
+    let pool_pin = key_has_pool_pin(rec, &policy);
+    if policy.permission_tier == "resource" {
+        let pinned = pool_pin
+            || !policy.allowed_vms.is_empty()
+            || !policy.allowed_endpoints.is_empty()
+            || policy.api_endpoint_id.is_some()
+            || !policy.allowed_gemini_envs.is_empty();
+        if !pinned {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "key_resources_required",
+                "resource permission_tier requires at least one pinned VM, API endpoint, or Gemini environment",
+            ));
+        }
+        return Ok(());
+    }
+    if policy.permission_tier != "platform" {
+        return Ok(());
+    }
+    if policy.group_type == "all" {
+        return Err(key_write_error(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "Global unscoped platform API keys require the keys:global integration scope; specify permission_tier/owner_id or group_type and allowed_vms",
+        ));
+    }
+    if policy.group_type == "gemini" {
+        if policy.allowed_gemini_envs.is_empty() {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "key_resources_required",
+                "allowed_gemini_envs is required for scoped platform gemini keys",
+            ));
+        }
+    } else if policy.category == "api" {
+        if policy.allowed_endpoints.is_empty() && policy.api_endpoint_id.is_none() {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "key_resources_required",
+                "allowed_endpoints or api_endpoint_id is required for scoped api keys",
+            ));
+        }
+    } else if policy.allowed_vms.is_empty() && !pool_pin {
+        return Err(key_write_error(
+            StatusCode::BAD_REQUEST,
+            "key_vms_required",
+            "allowed_vms must be a non-empty list of VM IDs",
+        ));
+    }
+    Ok(())
+}
+
+/// PATCH by a token without `keys:global`: judge the stored key merged with the patch, not the patch alone.
+fn assert_scoped_key_patch(
+    existing: &Value,
+    patch: &Map<String, Value>,
+    tier: Option<&str>,
+    group_type: Option<&str>,
+    category: Option<&str>,
+) -> Result<(), SanitizeError> {
+    if is_global_platform_key(existing) {
+        return Err(key_write_error(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "Global unscoped platform API keys can only be modified with the keys:global integration scope",
+        ));
+    }
+    let current_owner = normalize_owner_id(existing.get("owner_id"));
+    if patch.contains_key("owner_id") && normalize_owner_id(patch.get("owner_id")) != current_owner
+    {
+        return Err(key_write_error(
+            StatusCode::FORBIDDEN,
+            "scope_denied",
+            "owner_id of an existing API key can only be changed with the keys:global integration scope",
+        ));
+    }
+    if tier == Some("platform") && current_owner.is_some() {
+        return Err(key_write_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_permission_tier",
+            "platform permission_tier cannot bind a tenant owner_id",
+        ));
+    }
+    let mut merged = existing.as_object().cloned().unwrap_or_default();
+    merged.insert("owner_id".into(), json!(current_owner));
+    if let Some(t) = tier {
+        merged.insert("permission_tier".into(), json!(t));
+    }
+    if let Some(g) = group_type {
+        merged.insert("group_type".into(), json!(g));
+    }
+    if let Some(c) = category {
+        merged.insert("category".into(), json!(c));
+    }
+    for key in [
+        "allowed_vms",
+        "allowed_endpoints",
+        "allowed_gemini_envs",
+        "api_endpoint_id",
+    ] {
+        if let Some(v) = patch.get(key) {
+            merged.insert(key.into(), v.clone());
+        }
+    }
+    let merged = Value::Object(merged);
+    let policy = key_tier_policy_from_record(Some(&merged));
+    if policy.permission_tier == "tenant"
+        && policy.owner_id.is_none()
+        && normalize_owner_id(existing.get("user_id")).is_none()
+    {
+        return Err(key_write_error(
+            StatusCode::BAD_REQUEST,
+            "key_owner_required",
+            "tenant permission_tier requires a non-empty owner_id",
+        ));
+    }
+    assert_scoped_key_record(&merged)
+}
+
+/// The body of a sanitized write route: empty is `{}`; anything but a JSON object is `invalid_json`.
+fn parse_write_body(raw: &[u8]) -> Result<Value, String> {
+    if raw.is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_slice::<Value>(raw) {
+        Ok(v @ Value::Object(_)) => Ok(v),
+        Ok(_) => Err("Request body must be a JSON object".to_owned()),
+        Err(e) => Err(format!("Invalid JSON body: {e}")),
+    }
+}
+
+fn sanitize_api_key_write_body(
+    body: &Value,
+    is_create: bool,
+    allow_global: bool,
+    existing: Option<&Value>,
+) -> Result<Value, SanitizeError> {
+    let mut out = match pick_allowed(body, API_KEY_WRITE_ALLOWED) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+
+    let has_non_empty = |k: &str| {
+        out.get(k).is_some_and(|v| match v {
+            Value::Null => false,
+            Value::String(s) => !s.trim().is_empty(),
+            _ => true,
+        })
+    };
+
+    let has_type = has_non_empty("group_type");
+    let group_type = if has_type {
+        normalize_group_type(out.get("group_type"), None)
+    } else if is_create {
+        Some("all".to_owned())
+    } else {
+        None
+    };
+    if has_type && group_type.is_none() {
+        return Err(SanitizeError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_group_type",
+            message: "group_type must be one of all, anthropic, openai, gemini",
+        });
+    }
+
+    let has_cat = has_non_empty("category");
+    let category = if has_cat {
+        normalize_key_category(out.get("category"), None)
+    } else if is_create {
+        Some("oauth".to_owned())
+    } else {
+        None
+    };
+    if has_cat && category.is_none() {
+        return Err(SanitizeError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_key_category",
+            message: "category must be one of oauth, api, all",
+        });
+    }
+
+    let owner_id = normalize_owner_id(out.get("owner_id"));
+    let has_tier = has_non_empty("permission_tier");
+    let tier = if has_tier {
+        normalize_permission_tier(out.get("permission_tier"), None)
+    } else if owner_id.is_some() {
+        Some("tenant".to_owned())
+    } else {
+        Some("platform".to_owned())
+    };
+    if has_tier && tier.is_none() {
+        return Err(SanitizeError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_permission_tier",
+            message: "permission_tier must be one of platform, tenant, resource",
+        });
+    }
+    let tier_s = tier.as_deref().unwrap_or("platform");
+    // A guarded PATCH judges tier and owner on the stored key merged with the patch (below), not on the patch alone.
+    let guarded_patch = !is_create && !allow_global;
+    if guarded_patch && existing.is_none() {
+        return Err(key_write_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "api key not found",
+        ));
+    }
+    if !guarded_patch {
+        if tier_s == "tenant" && owner_id.is_none() {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "key_owner_required",
+                "tenant permission_tier requires a non-empty owner_id",
+            ));
+        }
+        if tier_s == "platform" && owner_id.is_some() {
+            return Err(key_write_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_permission_tier",
+                "platform permission_tier cannot bind a tenant owner_id",
+            ));
+        }
+    }
+
+    let vms = parse_allowed_vms(out.get("allowed_vms"));
+    let endpoints = parse_allowed_ids(out.get("allowed_endpoints"));
+    let gemini_envs = parse_allowed_ids(out.get("allowed_gemini_envs"));
+    let pinned_endpoint_id = normalize_owner_id(out.get("api_endpoint_id"));
+
+    // Without `keys:global` the final key must stay inside a tenant owner or a non-empty pin set:
+    // - create: the body itself is the final key;
+    // - patch: the stored key merged with the patch, so clearing pins, widening group_type/category,
+    //   moving owner_id, or touching a global key cannot widen an existing scoped key.
+    if !allow_global {
+        if is_create {
+            assert_scoped_key_record(&json!({
+                "permission_tier": tier_s,
+                "owner_id": owner_id,
+                "group_type": group_type,
+                "category": category,
+                "allowed_vms": vms,
+                "allowed_endpoints": endpoints,
+                "allowed_gemini_envs": gemini_envs,
+                "api_endpoint_id": pinned_endpoint_id,
+            }))?;
+        } else if let Some(existing) = existing {
+            assert_scoped_key_patch(
+                existing,
+                &out,
+                has_tier.then_some(tier_s),
+                group_type.as_deref(),
+                category.as_deref(),
+            )?;
+        }
+    }
+
+    if out.contains_key("allowed_vms") {
+        out.insert("allowed_vms".into(), json!(vms));
+    }
+    if out.contains_key("allowed_endpoints") {
+        out.insert("allowed_endpoints".into(), json!(endpoints));
+    }
+    if out.contains_key("allowed_gemini_envs") {
+        out.insert("allowed_gemini_envs".into(), json!(gemini_envs));
+    }
+    Ok(Value::Object(out))
+}
+
+// ---------------------------------------------------------------------------
+// Strict 69-Route Allowlist (`matchIntegrationRoute` + `matchAfoIntegrationRoute`)
+
+#[derive(Clone)]
+enum BodySanitizer {
+    VmCreate,
+    VmPatch,
+    SupplierPatch,
+    GeminiPatch,
+    ApiEndpointWrite,
+    ApiKeyCreate,
+    /// The raw `:id` path segment of the key being patched.
+    ApiKeyPatch(String),
+}
+
+#[derive(Clone, Copy)]
+enum ResponseProjector {
+    Overview,
+    PackageSecrets,
+    EndpointList,
+    EndpointItem,
+    EndpointKey,
+    ProxyPool,
+    ApiKeyList,
+}
+
+enum MatchedRoute {
+    Ping,
+    Delegate {
+        scopes: &'static [&'static str],
+        panel_path: String,
+        require_proxy_write_when_inline: bool,
+        unwrap_item: bool,
+        sanitizer: Option<BodySanitizer>,
+        projector: Option<ResponseProjector>,
+    },
+}
+
+fn match_integration_route(method: &HttpMethod, pathname: &str) -> Option<MatchedRoute> {
+    let sub = pathname.strip_prefix(INTEGRATION_PREFIX)?;
+    let sub = if sub.is_empty() { "/" } else { sub };
+
+    // 0. Ping / Meta
+    if *method == HttpMethod::GET && (sub == "/ping" || sub == "/meta") {
+        return Some(MatchedRoute::Ping);
+    }
+
+    // 1. Overview / Dashboard
+    if *method == HttpMethod::GET && (sub == "/overview" || sub == "/dashboard") {
+        return Some(MatchedRoute::Delegate {
+            scopes: &["overview:read"],
+            panel_path: "/api/panel/dashboard".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: Some(ResponseProjector::Overview),
+        });
+    }
+
+    let segs: Vec<&str> = sub.split('/').filter(|s| !s.is_empty()).collect();
+
+    match segs.as_slice() {
+        // 2. VMs
+        ["vms"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
+            scopes: &["vms:read"],
+            panel_path: "/api/panel/vms".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["vms"] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
+            scopes: &["vms:write"],
+            panel_path: "/api/panel/vms/create".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: Some(BodySanitizer::VmCreate),
+            projector: None,
+        }),
+        ["vms", "import"] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
+            scopes: &["credentials:write"],
+            panel_path: "/api/panel/vms/import".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["vms", "package"] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
+            scopes: &["vms:write", "credentials:write"],
+            panel_path: "/api/panel/vms/package".to_owned(),
+            require_proxy_write_when_inline: true,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: Some(ResponseProjector::PackageSecrets),
+        }),
+        ["vms", "create-options"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
+            scopes: &["vms:read"],
+            panel_path: "/api/panel/vms/create-options".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["vms", id] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
+            scopes: &["vms:read"],
+            panel_path: format!("/api/panel/vms/{id}"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["vms", id] if *method == HttpMethod::DELETE => Some(MatchedRoute::Delegate {
+            scopes: &["vms:write"],
+            panel_path: format!("/api/panel/vms/{id}"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["vms", id] if *method == HttpMethod::PATCH => Some(MatchedRoute::Delegate {
+            scopes: &["vms:write"],
+            panel_path: format!("/api/panel/vms/{id}"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: Some(BodySanitizer::VmPatch),
+            projector: None,
+        }),
+        [
+            "vms",
+            id,
+            action @ ("start" | "stop" | "restart" | "schedulable" | "recover" | "test-chat"),
+        ] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
+            scopes: &["vms:write"],
+            panel_path: format!("/api/panel/vms/{id}/{action}"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["vms", id, "probe"] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
+            scopes: &["vms:read"],
+            panel_path: format!("/api/panel/vms/{id}/probe"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["vms", id, "supplier"] if *method == HttpMethod::PATCH || *method == HttpMethod::PUT => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:write"],
+                panel_path: format!("/api/panel/vms/{id}/supplier"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: Some(BodySanitizer::SupplierPatch),
+                projector: None,
+            })
+        }
+        ["vms", id, "owner"] if *method == HttpMethod::PATCH => Some(MatchedRoute::Delegate {
+            scopes: &["vms:write"],
+            panel_path: format!("/api/panel/vms/{id}/owner"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["vms", id, "cooldown", "clear"] if *method == HttpMethod::POST => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:write"],
+                panel_path: format!("/api/panel/vms/{id}/cooldown/clear"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["vms", id, "credential", "clear"] if *method == HttpMethod::POST => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["credentials:write"],
+                panel_path: format!("/api/panel/vms/{id}/credential/clear"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["vms", id, "oauth", "auth-url"] if *method == HttpMethod::POST => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["credentials:write"],
+                panel_path: format!("/api/panel/vms/{id}/oauth/generate-auth-url"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["vms", id, "oauth", "exchange"] if *method == HttpMethod::POST => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["credentials:write"],
+                panel_path: format!("/api/panel/vms/{id}/oauth/exchange-code"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+
+        // 3. Gemini
+        ["gemini", "package"] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
+            scopes: &["vms:write", "credentials:write"],
+            panel_path: "/api/panel/gemini/package".to_owned(),
+            require_proxy_write_when_inline: true,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: Some(ResponseProjector::PackageSecrets),
+        }),
+        ["gemini", "environments"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
+            scopes: &["vms:read"],
+            panel_path: "/api/panel/gemini".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["gemini", "environments"] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
+            scopes: &["vms:write"],
+            panel_path: "/api/panel/gemini/environments".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["gemini", "environments", id] if *method == HttpMethod::GET => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:read"],
+                panel_path: format!("/api/panel/gemini/environments/{id}"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["gemini", "environments", id] if *method == HttpMethod::DELETE => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:write"],
+                panel_path: format!("/api/panel/gemini/environments/{id}"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["gemini", "environments", id] if *method == HttpMethod::PATCH => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:write"],
+                panel_path: format!("/api/panel/gemini/environments/{id}"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: Some(BodySanitizer::GeminiPatch),
+                projector: None,
+            })
+        }
+        ["gemini", "environments", id, "stats"] if *method == HttpMethod::GET => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:read"],
+                panel_path: format!("/api/panel/gemini/environments/{id}/stats"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["gemini", "environments", id, "authorization"]
+            if *method == HttpMethod::POST || *method == HttpMethod::PUT =>
+        {
+            Some(MatchedRoute::Delegate {
+                scopes: &["credentials:write"],
+                panel_path: format!("/api/panel/gemini/environments/{id}/authorization"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["gemini", "environments", id, "supplier"]
+            if *method == HttpMethod::PATCH || *method == HttpMethod::PUT =>
+        {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:write"],
+                panel_path: format!("/api/panel/gemini/environments/{id}/supplier"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: Some(BodySanitizer::SupplierPatch),
+                projector: None,
+            })
+        }
+        ["gemini", "environments", id, "owner"] if *method == HttpMethod::PATCH => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:write"],
+                panel_path: format!("/api/panel/gemini/environments/{id}/owner"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["gemini", "environments", id, "import"] if *method == HttpMethod::POST => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["credentials:write"],
+                panel_path: format!("/api/panel/gemini/environments/{id}/import"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["gemini", "environments", id, "proxy"] if *method == HttpMethod::PUT => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:write"],
+                panel_path: format!("/api/panel/gemini/environments/{id}/proxy"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["gemini", "environments", id, "proxy", "probe"] if *method == HttpMethod::POST => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:read"],
+                panel_path: format!("/api/panel/gemini/environments/{id}/proxy/probe"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["gemini", "environments", id, "fingerprint", "reset"] if *method == HttpMethod::POST => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:write"],
+                panel_path: format!("/api/panel/gemini/environments/{id}/fingerprint/reset"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        [
+            "gemini",
+            "environments",
+            id,
+            action @ ("models" | "refresh" | "schedulable" | "recover" | "test-chat"),
+        ] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
+            scopes: &["vms:write"],
+            panel_path: format!("/api/panel/gemini/environments/{id}/{action}"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["gemini", "environments", id, "test-chat", run_id]
+            if *method == HttpMethod::GET || *method == HttpMethod::DELETE =>
+        {
+            Some(MatchedRoute::Delegate {
+                scopes: if *method == HttpMethod::GET {
+                    &["vms:read"]
+                } else {
+                    &["vms:write"]
+                },
+                panel_path: format!("/api/panel/gemini/environments/{id}/test-chat/{run_id}"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+
+        // 4. API Endpoints
+        ["api-endpoints"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
+            scopes: &["endpoints:read"],
+            panel_path: "/api/panel/api-endpoints".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: Some(ResponseProjector::EndpointList),
+        }),
+        ["api-endpoints"] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
+            scopes: &["endpoints:write"],
+            panel_path: "/api/panel/api-endpoints".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: true,
+            sanitizer: Some(BodySanitizer::ApiEndpointWrite),
+            projector: Some(ResponseProjector::EndpointItem),
+        }),
+        ["api-endpoints", id] if *method == HttpMethod::PATCH => Some(MatchedRoute::Delegate {
+            scopes: &["endpoints:write"],
+            panel_path: format!("/api/panel/api-endpoints/{id}"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: true,
+            sanitizer: Some(BodySanitizer::ApiEndpointWrite),
+            projector: Some(ResponseProjector::EndpointItem),
+        }),
+        ["api-endpoints", id] if *method == HttpMethod::DELETE => Some(MatchedRoute::Delegate {
+            scopes: &["endpoints:write"],
+            panel_path: format!("/api/panel/api-endpoints/{id}"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["api-endpoints", id, "keys"] if *method == HttpMethod::POST => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["endpoints:write"],
+                panel_path: format!("/api/panel/api-endpoints/{id}/keys"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: true,
+                sanitizer: None,
+                projector: Some(ResponseProjector::EndpointKey),
+            })
+        }
+        ["api-endpoints", id, "keys", key_id] if *method == HttpMethod::DELETE => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["endpoints:write"],
+                panel_path: format!("/api/panel/api-endpoints/{id}/keys/{key_id}"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+
+        // 5. Proxies
+        ["proxies"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
+            scopes: &["proxies:read"],
+            panel_path: "/api/panel/proxies".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: Some(ResponseProjector::ProxyPool),
+        }),
+        ["proxies", "import"] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
+            scopes: &["proxies:write"],
+            panel_path: "/api/panel/proxies/import".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["proxies", id, action @ ("probe" | "bind" | "unbind")] if *method == HttpMethod::POST => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["proxies:write"],
+                panel_path: format!("/api/panel/proxies/{id}/{action}"),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["proxies", id] if *method == HttpMethod::DELETE => Some(MatchedRoute::Delegate {
+            scopes: &["proxies:write"],
+            panel_path: format!("/api/panel/proxies/{id}"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+
+        // 6. API Keys
+        ["api-keys"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
+            scopes: &["keys:read"],
+            panel_path: "/api/panel/api-keys".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: Some(ResponseProjector::ApiKeyList),
+        }),
+        ["api-keys"] if *method == HttpMethod::POST => Some(MatchedRoute::Delegate {
+            scopes: &["keys:write"],
+            panel_path: "/api/panel/api-keys".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: true,
+            sanitizer: Some(BodySanitizer::ApiKeyCreate),
+            projector: None,
+        }),
+        ["api-keys", id] if *method == HttpMethod::PATCH => Some(MatchedRoute::Delegate {
+            scopes: &["keys:write"],
+            panel_path: format!("/api/panel/api-keys/{id}"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: true,
+            sanitizer: Some(BodySanitizer::ApiKeyPatch((*id).to_owned())),
+            projector: None,
+        }),
+        ["api-keys", id] if *method == HttpMethod::DELETE => Some(MatchedRoute::Delegate {
+            scopes: &["keys:write"],
+            panel_path: format!("/api/panel/api-keys/{id}"),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+
+        // 7. AFO & Suppliers
+        ["afo", "mode"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
+            scopes: &["overview:read"],
+            panel_path: "/api/panel/afo/mode".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["afo", "mode"] if *method == HttpMethod::PATCH || *method == HttpMethod::PUT => {
+            Some(MatchedRoute::Delegate {
+                scopes: &["vms:write"],
+                panel_path: "/api/panel/afo/mode".to_owned(),
+                require_proxy_write_when_inline: false,
+                unwrap_item: false,
+                sanitizer: None,
+                projector: None,
+            })
+        }
+        ["afo", "usage"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
+            scopes: &["overview:read"],
+            panel_path: "/api/panel/afo/usage".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+        ["suppliers"] if *method == HttpMethod::GET => Some(MatchedRoute::Delegate {
+            scopes: &["vms:read"],
+            panel_path: "/api/panel/suppliers".to_owned(),
+            require_proxy_write_when_inline: false,
+            unwrap_item: false,
+            sanitizer: None,
+            projector: None,
+        }),
+
+        _ => None,
+    }
+}
+
+fn apply_projection(
+    projector: Option<ResponseProjector>,
+    data: Value,
+    afo: &AfoBackendModeStore,
+) -> Value {
+    match projector {
+        None => data,
+        Some(ResponseProjector::Overview) => project_overview(&data, &afo.get_view()),
+        Some(ResponseProjector::PackageSecrets) => strip_package_response_secrets(&data, 0),
+        Some(ResponseProjector::EndpointList) => {
+            let items: Vec<Value> = data
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().map(strip_endpoint_secrets).collect())
+                .unwrap_or_default();
+            json!({ "items": items })
+        }
+        Some(ResponseProjector::EndpointItem) => strip_endpoint_secrets(&data),
+        Some(ResponseProjector::EndpointKey) => {
+            if let Some(mut obj) = data.as_object().cloned() {
+                obj.remove("api_key");
+                Value::Object(obj)
+            } else {
+                data
+            }
+        }
+        Some(ResponseProjector::ProxyPool) => project_proxy_pool(&data),
+        Some(ResponseProjector::ApiKeyList) => {
+            let items = data
+                .get("keys")
+                .or_else(|| data.get("items"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let total = data.get("total").and_then(Value::as_i64).unwrap_or(0);
+            let active = data.get("active").and_then(Value::as_i64).unwrap_or(0);
+            json!({ "items": items, "total": total, "active": active })
+        }
+    }
+}
+
+fn normalize_envelope(
+    status: StatusCode,
+    payload: Value,
+    projector: Option<ResponseProjector>,
+    unwrap_item: bool,
+    afo: &AfoBackendModeStore,
+) -> (StatusCode, Value) {
+    if payload.get("ok") == Some(&Value::Bool(false)) {
+        return (status, payload);
+    }
+    if status.as_u16() >= 400 {
+        if let Some(err) = payload.get("error") {
+            return (status, json!({ "ok": false, "error": err }));
+        }
+        return (
+            status,
+            json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } }),
+        );
+    }
+    let mut data = payload.clone();
+    if let Some(obj) = payload.as_object() {
+        if let Some(d) = obj.get("data") {
+            data = d.clone();
+        } else if unwrap_item && obj.contains_key("item") {
+            data = obj.get("item").cloned().unwrap_or(Value::Null);
+        } else if obj.get("ok") == Some(&Value::Bool(true)) {
+            let mut copy = obj.clone();
+            copy.remove("ok");
+            data = Value::Object(copy);
+        }
+    }
+    let projected = apply_projection(projector, data, afo);
+    (status, json!({ "ok": true, "data": projected }))
+}
+
+// ---------------------------------------------------------------------------
+// Shared List Read Cache (`?fields=`, `If-None-Match` 304, `br`/`gzip`)
+
+#[derive(Clone)]
+struct CachedListEntry {
+    at_ms: i64,
+    status: StatusCode,
+    body: Value,
+}
+
+struct IntegrationReadCache {
+    enabled: bool,
+    generation: u64,
+    entries: HashMap<String, CachedListEntry>,
+}
+
+impl IntegrationReadCache {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            generation: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn covers(&self, panel_path: &str) -> bool {
+        self.enabled && CACHED_LIST_PATHS.contains(&panel_path)
+    }
+
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.clear();
+    }
+}
+
+fn cache_key_for(panel_path: &str, query: Option<&str>) -> String {
+    let Some(q) = query.filter(|s| !s.is_empty()) else {
+        return panel_path.to_owned();
+    };
+    let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(q.as_bytes())
+        .filter(|(k, _)| k != "refresh" && k != "fields")
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    if pairs.is_empty() {
+        return panel_path.to_owned();
+    }
+    pairs.sort();
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+        ser.append_pair(&k, &v);
+    }
+    format!("{panel_path}?{}", ser.finish())
+}
+
+fn query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    url::form_urlencoded::parse(q.as_bytes())
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+fn integration_fields_param(query: Option<&str>) -> Vec<String> {
+    let Some(raw) = query_param(query, "fields") else {
+        return Vec::new();
+    };
+    let mut set = BTreeSet::new();
+    for piece in raw.split(',') {
+        let f = piece.trim();
+        if !f.is_empty() && f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            set.insert(f.to_owned());
+        }
+    }
+    if set.is_empty() {
+        return Vec::new();
+    }
+    set.insert("id".to_owned());
+    set.into_iter().collect()
+}
+
+fn project_list_fields(body: &Value, fields: &[String]) -> Value {
+    if fields.is_empty() {
+        return body.clone();
+    }
+    let Some(root_obj) = body.as_object() else {
+        return body.clone();
+    };
+    let Some(data_obj) = root_obj.get("data").and_then(Value::as_object) else {
+        return body.clone();
+    };
+    let mut data = data_obj.clone();
+    let mut cut = false;
+    for &arr_key in LIST_ARRAYS {
+        let Some(Value::Array(items)) = data.get(arr_key).cloned() else {
+            continue;
+        };
+        cut = true;
+        let projected: Vec<Value> = items
+            .into_iter()
+            .map(|it| {
+                if let Some(m) = it.as_object() {
+                    let mut out = Map::new();
+                    for f in fields {
+                        if let Some(v) = m.get(f) {
+                            out.insert(f.clone(), v.clone());
+                        }
+                    }
+                    Value::Object(out)
+                } else {
+                    it
+                }
+            })
+            .collect();
+        data.insert(arr_key.to_owned(), Value::Array(projected));
+    }
+    if !cut {
+        return body.clone();
+    }
+    let mut out = root_obj.clone();
+    out.insert("data".into(), Value::Object(data));
+    Value::Object(out)
+}
+
+fn etag_matches(header_val: Option<&str>, etag: &str) -> bool {
+    let Some(raw) = header_val.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let bare = etag.strip_prefix("W/").unwrap_or(etag);
+    raw.split(',').any(|t| {
+        let x = t.trim();
+        x == "*" || x.strip_prefix("W/").unwrap_or(x) == bare
+    })
+}
+
+fn strip_refresh_query(query: Option<&str>) -> Option<String> {
+    let q = query.filter(|s| !s.is_empty())?;
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    let mut any = false;
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        if k == "refresh" {
+            continue;
+        }
+        ser.append_pair(&k, &v);
+        any = true;
+    }
+    any.then(|| ser.finish())
+}
+
+// ---------------------------------------------------------------------------
+// IntegrationRuntime
+
+/// Self-contained native Rust `/api/integration/v1/*` dispatcher mounted inside
+/// `ControlPlaneRuntime`.
+pub struct IntegrationRuntime {
+    store: Vm2Store,
+    afo: Arc<AfoBackendModeStore>,
+    panel_router: Router,
+    public_base_url: Option<String>,
+    env: PanelEnv,
+    last_touch_ms: Mutex<HashMap<String, i64>>,
+    read_cache: Mutex<IntegrationReadCache>,
+}
+
+impl IntegrationRuntime {
+    pub fn new(
+        store: Vm2Store,
+        afo: Arc<AfoBackendModeStore>,
+        panel_router: Router,
+        public_base_url: Option<String>,
+    ) -> Self {
+        let env = PanelEnv::from_process();
+        let cache_enabled = env
+            .get("KIN_INTEGRATION_READ_CACHE")
+            .map(str::trim)
+            .is_none_or(|v| v != "0");
+        Self {
+            store,
+            afo,
+            panel_router,
+            public_base_url,
+            env,
+            last_touch_ms: Mutex::new(HashMap::new()),
+            read_cache: Mutex::new(IntegrationReadCache::new(cache_enabled)),
+        }
+    }
+
+    async fn read_effective_config(&self) -> EffectiveConfig {
+        let stored = self
+            .store
+            .settings()
+            .get(INTEGRATION_CONFIG_KEY)
+            .await
+            .ok()
+            .flatten();
+        let stored_obj = stored.as_ref().and_then(Value::as_object);
+
+        let base_enabled = stored_obj
+            .and_then(|o| o.get("enabled"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let base_allow_remote = stored_obj
+            .and_then(|o| o.get("allow_remote"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut allowed_ips: Vec<String> = stored_obj
+            .and_then(|o| o.get("allowed_ips"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(normalize_remote_ip)
+                    .filter(|ip| !ip.is_empty() && is_ip(ip))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut custom_auth_header = stored_obj
+            .and_then(|o| o.get("custom_auth_header"))
+            .and_then(Value::as_str)
+            .and_then(normalize_custom_auth_header);
+
+        let enabled = env_bool(self.env.get("VM2API_INTEGRATION_ENABLED")).unwrap_or(base_enabled);
+        let allow_remote =
+            env_bool(self.env.get("VM2API_INTEGRATION_ALLOW_REMOTE")).unwrap_or(base_allow_remote);
+        if let Some(raw_ips) = self
+            .env
+            .get("VM2API_INTEGRATION_ALLOWED_IPS")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            allowed_ips = parse_allowed_ip_list(raw_ips);
+        }
+        if let Some(raw_hdr) = self
+            .env
+            .get("VM2API_INTEGRATION_AUTH_HEADER")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if let Some(h) = normalize_custom_auth_header(raw_hdr) {
+                custom_auth_header = Some(h);
+            }
+        }
+
+        EffectiveConfig {
+            enabled,
+            allow_remote,
+            allowed_ips,
+            custom_auth_header,
+        }
+    }
+
+    async fn read_db_tokens(&self) -> Vec<Value> {
+        match self.store.settings().get(INTEGRATION_TOKENS_KEY).await {
+            Ok(Some(Value::Array(items))) => items,
+            _ => Vec::new(),
+        }
+    }
+
+    async fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        remote_ip: &str,
+    ) -> Result<(EffectiveConfig, AuthenticatedToken), (StatusCode, &'static str, &'static str)>
+    {
+        let cfg = self.read_effective_config().await;
+        if !cfg.enabled {
+            return Err((
+                StatusCode::NOT_FOUND,
+                "integration_disabled",
+                "Integration API is disabled",
+            ));
+        }
+
+        let norm_ip = normalize_remote_ip(remote_ip);
+        if !is_loopback(&norm_ip) {
+            if !cfg.allow_remote {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "loopback_only",
+                    "Integration API only accepts loopback connections unless allow_remote is enabled",
+                ));
+            }
+            if !cfg.allowed_ips.is_empty() && !cfg.allowed_ips.iter().any(|ip| ip == &norm_ip) {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "ip_not_allowed",
+                    "Caller IP is not in the integration API allowlist",
+                ));
+            }
+        }
+
+        let env_rec = read_env_token(&self.env);
+        let mut records = self.read_db_tokens().await;
+        let now = now_ms();
+        let has_active_db = records.iter().any(|rec| {
+            if rec.get("enabled") == Some(&Value::Bool(false)) {
+                return false;
+            }
+            if let Some(exp) = rec.get("expires_at").and_then(Value::as_str) {
+                if vm2_core::jscompat_local::time::date_parse(exp)
+                    .is_some_and(|ms| ms.is_finite() && (ms as i64) <= now)
+                {
+                    return false;
+                }
+            }
+            rec.is_object()
+        });
+        if env_rec.is_none() && !has_active_db {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "integration_unconfigured",
+                "No active integration token configured",
+            ));
+        }
+
+        let presented = extract_integration_token(headers, cfg.custom_auth_header.as_deref());
+        if presented.is_empty() {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "missing_integration_token",
+                "Missing integration token",
+            ));
+        }
+
+        if let Some(er) = env_rec {
+            if constant_time_token_eq(&presented, &er.raw) {
+                return Ok((
+                    cfg,
+                    AuthenticatedToken {
+                        id: "itok_env_default".to_owned(),
+                        name: "env-token".to_owned(),
+                        scopes: er.scopes,
+                    },
+                ));
+            }
+        }
+
+        let secret = hash_secret(&self.env);
+        let presented_hash = hmac_hex(&secret, &presented);
+        let matched_idx = records.iter().position(|r| {
+            r.get("token_hash")
+                .and_then(Value::as_str)
+                .is_some_and(|h| constant_time_token_eq(&presented_hash, h))
+        });
+        let Some(idx) = matched_idx else {
+            return Err((
+                StatusCode::UNAUTHORIZED,
+                "invalid_integration_token",
+                "Invalid integration token",
+            ));
+        };
+
+        let matched = &records[idx];
+        if matched.get("enabled") == Some(&Value::Bool(false)) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "integration_token_disabled",
+                "Integration token is disabled",
+            ));
+        }
+        if let Some(exp) = matched.get("expires_at").and_then(Value::as_str) {
+            if vm2_core::jscompat_local::time::date_parse(exp)
+                .is_some_and(|ms| ms.is_finite() && (ms as i64) <= now)
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    "integration_token_expired",
+                    "Integration token has expired",
+                ));
+            }
+        }
+
+        let token_id = matched
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let token_name = matched
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let token_scopes: Vec<String> = matched
+            .get("scopes")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        // Rate-limited `last_used_at` touch (60s window, matching `integration-tokens.mjs:572-579`).
+        let should_touch = {
+            let mut touches = self.last_touch_ms.lock();
+            let prev = touches.get(&token_id).copied().unwrap_or(0);
+            if now.saturating_sub(prev) >= LAST_USED_TOUCH_INTERVAL_MS {
+                touches.insert(token_id.clone(), now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_touch {
+            if let Some(obj) = records[idx].as_object_mut() {
+                obj.insert(
+                    "last_used_at".into(),
+                    json!(vm2_store::jscompat_local::iso_from_ms(now)),
+                );
+            }
+            let store = self.store.clone();
+            let next_records = Value::Array(records);
+            tokio::spawn(async move {
+                let _ = store
+                    .settings()
+                    .set(INTEGRATION_TOKENS_KEY, &next_records)
+                    .await;
+            });
+        }
+
+        let _ = INTEGRATION_TOKEN_PREFIX;
+        Ok((
+            cfg,
+            AuthenticatedToken {
+                id: token_id,
+                name: token_name,
+                scopes: token_scopes,
+            },
+        ))
+    }
+
+    /// The stored key a guarded PATCH would change, as the JSON row the panel handlers see.
+    /// The `:id` segment is decoded the way the panel router decodes its `Path`.
+    async fn load_existing_api_key(&self, raw_id: &str) -> Result<Option<Value>, ()> {
+        let id = vm2_panel::jscompat_local::decode_uri_component(raw_id)
+            .unwrap_or_else(|| raw_id.to_owned());
+        match self.store.api_keys().get_by_id(&id).await {
+            Ok(Some(rec)) => Ok(Some(serde_json::to_value(rec).unwrap_or(Value::Null))),
+            Ok(None) => Ok(None),
+            Err(_) => Err(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_delegated(
+        &self,
+        method: &HttpMethod,
+        panel_path: &str,
+        query: Option<&str>,
+        host_header: Option<&str>,
+        token_id: &str,
+        body_bytes: Bytes,
+        projector: Option<ResponseProjector>,
+        unwrap_item: bool,
+    ) -> (StatusCode, Value) {
+        let target_uri = match query.filter(|q| !q.is_empty()) {
+            Some(q) => format!("{panel_path}?{q}"),
+            None => panel_path.to_owned(),
+        };
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(&target_uri)
+            .header(header::ACCEPT, "application/json")
+            .header("x-no-compression", "1");
+        if let Some(h) = host_header.filter(|s| !s.is_empty()) {
+            builder = builder.header(header::HOST, h);
+        }
+        if !body_bytes.is_empty() {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+        }
+        let Ok(mut delegated_req) = builder.body(Body::from(body_bytes)) else {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "ok": false, "error": { "code": "request_failed", "message": "failed to build delegated request" } }),
+            );
+        };
+        delegated_req.extensions_mut().insert(IntegrationDelegated);
+        delegated_req
+            .extensions_mut()
+            .insert(IntegrationTokenId(token_id.to_owned()));
+
+        let resp = match self.panel_router.clone().oneshot(delegated_req).await {
+            Ok(r) => r,
+            Err(infallible) => match infallible {},
+        };
+        let status = resp.status();
+        let raw_bytes = match resp.into_body().collect().await {
+            Ok(c) => c.to_bytes(),
+            Err(_) => Bytes::new(),
+        };
+        let payload: Value = serde_json::from_slice(&raw_bytes).unwrap_or_else(|_| {
+            if status.is_success() {
+                json!({})
+            } else {
+                json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } })
+            }
+        });
+        normalize_envelope(status, payload, projector, unwrap_item, &self.afo)
+    }
+
+    /// Dispatch an `/api/integration/*` request end-to-end.
+    pub async fn dispatch(&self, req: Request<Body>) -> Response {
+        let method = req.method().clone();
+        let path = req.uri().path().to_owned();
+        let query = req.uri().query().map(str::to_owned);
+        let req_headers = req.headers().clone();
+        let host_header = req_headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let remote_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip().to_string())
+            .unwrap_or_else(|| "127.0.0.1".to_owned());
+
+        // Drain body upfront if non-GET (prevents TCP RST on early auth/scope/404 rejects).
+        let raw_body_bytes = if method == HttpMethod::GET || method == HttpMethod::HEAD {
+            drop(req);
+            Bytes::new()
+        } else {
+            match axum::body::to_bytes(req.into_body(), MAX_JSON_BODY).await {
+                Ok(b) => b,
+                Err(_) => {
+                    return err_response(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "body_too_large",
+                        "Request body exceeds limit",
+                        None,
+                        &req_headers,
+                        self.public_base_url.as_deref(),
+                    );
+                }
+            }
+        };
+
+        // 1. Network boundary + Integration token auth
+        let (cfg, token) = match self.authenticate(&req_headers, &remote_ip).await {
+            Ok(v) => v,
+            Err((status, code, msg)) => {
+                return err_response(
+                    status,
+                    code,
+                    msg,
+                    None,
+                    &req_headers,
+                    self.public_base_url.as_deref(),
+                );
+            }
+        };
+
+        // 2. Strict allowlist matching
+        let Some(route) = match_integration_route(&method, &path) else {
+            return err_response(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                &format!("integration endpoint not found: {method} {path}"),
+                None,
+                &req_headers,
+                self.public_base_url.as_deref(),
+            );
+        };
+
+        match route {
+            MatchedRoute::Ping => {
+                let mut data = Map::new();
+                data.insert("service".into(), json!("vm2api"));
+                data.insert("api_version".into(), json!("v1"));
+                if let Some(bm) = self.afo.get_view().as_object() {
+                    for (k, v) in bm {
+                        data.insert(k.clone(), v.clone());
+                    }
+                }
+                data.insert(
+                    "token".into(),
+                    json!({
+                        "id": token.id,
+                        "name": token.name,
+                        "scopes": token.scopes,
+                    }),
+                );
+                data.insert("available_scopes".into(), json!(INTEGRATION_SCOPES));
+                data.insert("policy".into(), json!({ "allow_remote": cfg.allow_remote }));
+                json_response(
+                    StatusCode::OK,
+                    &json!({ "ok": true, "data": Value::Object(data) }),
+                    &req_headers,
+                    self.public_base_url.as_deref(),
+                )
+            }
+            MatchedRoute::Delegate {
+                scopes,
+                panel_path,
+                require_proxy_write_when_inline,
+                unwrap_item,
+                sanitizer,
+                projector,
+            } => {
+                // 3. Scope check
+                for &scope in scopes {
+                    if !token.has_scope(scope) {
+                        let mut extra = Map::new();
+                        extra.insert("required_scope".into(), json!(scope));
+                        return err_response(
+                            StatusCode::FORBIDDEN,
+                            "scope_denied",
+                            &format!("Integration token lacks required scope '{scope}'"),
+                            Some(extra),
+                            &req_headers,
+                            self.public_base_url.as_deref(),
+                        );
+                    }
+                }
+
+                // 4. Shared read cache for heavy list GETs (`/vms`, `/gemini/environments`, `/overview`, `/dashboard`)
+                if method == HttpMethod::GET && self.read_cache.lock().covers(&panel_path) {
+                    return self
+                        .serve_cached_list(
+                            &panel_path,
+                            query.as_deref(),
+                            host_header.as_deref(),
+                            &token.id,
+                            projector,
+                            unwrap_item,
+                            &req_headers,
+                        )
+                        .await;
+                }
+                if method != HttpMethod::GET {
+                    self.read_cache.lock().clear();
+                }
+
+                // 5. Optional write-boundary body parsing, inline-proxy scope check, and field filtering
+                let forwarded_body = if sanitizer.is_some() || require_proxy_write_when_inline {
+                    let parsed = match parse_write_body(&raw_body_bytes) {
+                        Ok(v) => v,
+                        Err(message) => {
+                            return err_response(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_json",
+                                &message,
+                                None,
+                                &req_headers,
+                                self.public_base_url.as_deref(),
+                            );
+                        }
+                    };
+                    if require_proxy_write_when_inline
+                        && package_body_has_inline_proxy(&parsed)
+                        && !token.has_scope("proxies:write")
+                    {
+                        let mut extra = Map::new();
+                        extra.insert("required_scope".into(), json!("proxies:write"));
+                        return err_response(
+                            StatusCode::FORBIDDEN,
+                            "scope_denied",
+                            "Integration token lacks required scope 'proxies:write'",
+                            Some(extra),
+                            &req_headers,
+                            self.public_base_url.as_deref(),
+                        );
+                    }
+                    let next_val = match sanitizer {
+                        None => parsed,
+                        Some(BodySanitizer::VmCreate) => pick_allowed(&parsed, VM_CREATE_ALLOWED),
+                        Some(BodySanitizer::VmPatch) => pick_allowed(&parsed, VM_PATCH_ALLOWED),
+                        Some(BodySanitizer::SupplierPatch) => {
+                            pick_allowed(&parsed, SUPPLIER_PATCH_ALLOWED)
+                        }
+                        Some(BodySanitizer::GeminiPatch) => {
+                            pick_allowed(&parsed, GEMINI_PATCH_ALLOWED)
+                        }
+                        Some(BodySanitizer::ApiEndpointWrite) => {
+                            pick_allowed(&parsed, API_ENDPOINT_WRITE_ALLOWED)
+                        }
+                        Some(BodySanitizer::ApiKeyCreate) => match sanitize_api_key_write_body(
+                            &parsed,
+                            true,
+                            token.has_scope("keys:global"),
+                            None,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                return err_response(
+                                    e.status,
+                                    e.code,
+                                    e.message,
+                                    None,
+                                    &req_headers,
+                                    self.public_base_url.as_deref(),
+                                );
+                            }
+                        },
+                        Some(BodySanitizer::ApiKeyPatch(key_id)) => {
+                            // A PATCH by a token without keys:global is judged against the stored key it would change.
+                            let allow_global = token.has_scope("keys:global");
+                            let existing = if allow_global {
+                                None
+                            } else {
+                                match self.load_existing_api_key(&key_id).await {
+                                    Ok(Some(rec)) => Some(rec),
+                                    Ok(None) => {
+                                        // Same answer the delegated panel PATCH gives for an unknown key.
+                                        return json_response(
+                                            StatusCode::NOT_FOUND,
+                                            &json!({ "ok": false, "error": { "message": "api key not found" } }),
+                                            &req_headers,
+                                            self.public_base_url.as_deref(),
+                                        );
+                                    }
+                                    Err(()) => {
+                                        return err_response(
+                                            StatusCode::INTERNAL_SERVER_ERROR,
+                                            "request_failed",
+                                            "Request failed",
+                                            None,
+                                            &req_headers,
+                                            self.public_base_url.as_deref(),
+                                        );
+                                    }
+                                }
+                            };
+                            match sanitize_api_key_write_body(
+                                &parsed,
+                                false,
+                                allow_global,
+                                existing.as_ref(),
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    return err_response(
+                                        e.status,
+                                        e.code,
+                                        e.message,
+                                        None,
+                                        &req_headers,
+                                        self.public_base_url.as_deref(),
+                                    );
+                                }
+                            }
+                        }
+                    };
+                    Bytes::from(serde_json::to_vec(&next_val).unwrap_or_default())
+                } else {
+                    raw_body_bytes
+                };
+
+                // 6. Execute in-process delegation to `vm2-panel` router
+                let (status, body) = self
+                    .run_delegated(
+                        &method,
+                        &panel_path,
+                        query.as_deref(),
+                        host_header.as_deref(),
+                        &token.id,
+                        forwarded_body,
+                        projector,
+                        unwrap_item,
+                    )
+                    .await;
+
+                if method != HttpMethod::GET {
+                    self.read_cache.lock().clear();
+                }
+
+                json_response(status, &body, &req_headers, self.public_base_url.as_deref())
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn serve_cached_list(
+        &self,
+        panel_path: &str,
+        query: Option<&str>,
+        host_header: Option<&str>,
+        token_id: &str,
+        projector: Option<ResponseProjector>,
+        unwrap_item: bool,
+        req_headers: &HeaderMap,
+    ) -> Response {
+        let key = cache_key_for(panel_path, query);
+        let force = query_param(query, "refresh").as_deref() == Some("1");
+        let now = now_ms();
+
+        let (existing, generation) = {
+            let guard = self.read_cache.lock();
+            (guard.entries.get(&key).cloned(), guard.generation)
+        };
+        let age_ms = existing.as_ref().map(|e| now.saturating_sub(e.at_ms));
+
+        let (status, body, cache_label, reported_age) =
+            if let (Some(hit), Some(age)) = (&existing, age_ms) {
+                if !force && age < READ_CACHE_STALE_MS {
+                    let label = if age < READ_CACHE_FRESH_MS {
+                        "hit"
+                    } else {
+                        "stale"
+                    };
+                    (hit.status, hit.body.clone(), label, Some(age))
+                } else {
+                    let cleaned_q = strip_refresh_query(query);
+                    let (st, val) = self
+                        .run_delegated(
+                            &HttpMethod::GET,
+                            panel_path,
+                            cleaned_q.as_deref(),
+                            host_header,
+                            token_id,
+                            Bytes::new(),
+                            projector,
+                            unwrap_item,
+                        )
+                        .await;
+                    if st.is_success() {
+                        let mut guard = self.read_cache.lock();
+                        if guard.generation == generation {
+                            guard.entries.insert(
+                                key,
+                                CachedListEntry {
+                                    at_ms: now_ms(),
+                                    status: st,
+                                    body: val.clone(),
+                                },
+                            );
+                        }
+                        (st, val, if force { "bypass" } else { "miss" }, None)
+                    } else if age < READ_CACHE_STALE_MS {
+                        (hit.status, hit.body.clone(), "stale-error", Some(age))
+                    } else {
+                        (st, val, if force { "bypass" } else { "miss" }, None)
+                    }
+                }
+            } else {
+                let cleaned_q = strip_refresh_query(query);
+                let (st, val) = self
+                    .run_delegated(
+                        &HttpMethod::GET,
+                        panel_path,
+                        cleaned_q.as_deref(),
+                        host_header,
+                        token_id,
+                        Bytes::new(),
+                        projector,
+                        unwrap_item,
+                    )
+                    .await;
+                if st.is_success() {
+                    let mut guard = self.read_cache.lock();
+                    if guard.generation == generation {
+                        guard.entries.insert(
+                            key,
+                            CachedListEntry {
+                                at_ms: now_ms(),
+                                status: st,
+                                body: val.clone(),
+                            },
+                        );
+                    }
+                }
+                (st, val, if force { "bypass" } else { "miss" }, None)
+            };
+
+        if !status.is_success() {
+            let mut resp =
+                json_response(status, &body, req_headers, self.public_base_url.as_deref());
+            resp.headers_mut()
+                .insert("x-integration-cache", HeaderValue::from_static(cache_label));
+            return resp;
+        }
+
+        // Apply `?fields=...` projection, compute weak ETag, honor `If-None-Match` -> 304, compress >1KB.
+        let fields = integration_fields_param(query);
+        let projected = project_list_fields(&body, &fields);
+        let raw_bytes = serde_json::to_vec(&projected).unwrap_or_default();
+        let hash = sha256_hex(&raw_bytes);
+        let etag = format!("W/\"{}\"", &hash[..22.min(hash.len())]);
+
+        let inm = req_headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok());
+        if etag_matches(inm, &etag) {
+            let mut resp = Response::new(Body::empty());
+            *resp.status_mut() = StatusCode::NOT_MODIFIED;
+            let h = resp.headers_mut();
+            h.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json; charset=utf-8"),
+            );
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+            if let Ok(ev) = HeaderValue::from_str(&etag) {
+                h.insert(header::ETAG, ev);
+            }
+            h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+            h.insert("x-integration-cache", HeaderValue::from_static(cache_label));
+            if let Some(age) = reported_age {
+                if let Ok(av) = HeaderValue::from_str(&((age + 500) / 1000).to_string()) {
+                    h.insert("x-integration-cache-age", av);
+                }
+            }
+            apply_cors_headers(req_headers, h, self.public_base_url.as_deref());
+            return resp;
+        }
+
+        let mut payload = raw_bytes;
+        let mut content_encoding: Option<&'static str> = None;
+        if payload.len() > COMPRESS_MIN_BYTES {
+            let ae = req_headers
+                .get(header::ACCEPT_ENCODING)
+                .and_then(|v| v.to_str().ok());
+            match negotiate_encoding(ae) {
+                Some("br") => {
+                    let mut out = Vec::with_capacity(payload.len() / 4);
+                    let ok = {
+                        let mut w = brotli::CompressorWriter::new(&mut out, 4096, 5, 22);
+                        w.write_all(&payload).and_then(|_| w.flush()).is_ok()
+                    };
+                    if ok && !out.is_empty() && out.len() < payload.len() {
+                        payload = out;
+                        content_encoding = Some("br");
+                    }
+                }
+                Some("gzip") => {
+                    let mut enc = GzEncoder::new(Vec::new(), Compression::new(6));
+                    if enc.write_all(&payload).is_ok() {
+                        if let Ok(out) = enc.finish() {
+                            if !out.is_empty() && out.len() < payload.len() {
+                                payload = out;
+                                content_encoding = Some("gzip");
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let len = payload.len();
+        let mut resp = Response::new(Body::from(payload));
+        *resp.status_mut() = status;
+        let h = resp.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        if let Ok(ev) = HeaderValue::from_str(&etag) {
+            h.insert(header::ETAG, ev);
+        }
+        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        if let Some(enc) = content_encoding {
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+        }
+        if let Ok(lv) = HeaderValue::from_str(&len.to_string()) {
+            h.insert(header::CONTENT_LENGTH, lv);
+        }
+        h.insert("x-integration-cache", HeaderValue::from_static(cache_label));
+        if let Some(age) = reported_age {
+            if let Ok(av) = HeaderValue::from_str(&((age + 500) / 1000).to_string()) {
+                h.insert("x-integration-cache-age", av);
+            }
+        }
+        apply_cors_headers(req_headers, h, self.public_base_url.as_deref());
+        resp
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Shared vectors with `legacy/node/test/unit/integration-api.test.mjs`.
+    use super::*;
+
+    fn golden() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../../test/fixtures/integration-guard-golden.json"
+        ))
+        .expect("integration guard golden fixture")
+    }
+
+    #[test]
+    fn api_key_write_guard_judges_the_stored_key_merged_with_the_patch() {
+        let g = golden();
+        for c in g["key_scope_cases"].as_array().expect("key_scope_cases") {
+            let name = c["name"].as_str().expect("name");
+            let is_create = c["op"] == "create";
+            let allow_global = c["allow_global"].as_bool().unwrap_or(false);
+            let existing = c["existing"].as_str().map(|k| g["stored_keys"][k].clone());
+            let res =
+                sanitize_api_key_write_body(&c["body"], is_create, allow_global, existing.as_ref());
+            match c["code"].as_str() {
+                Some(code) => {
+                    let e = res.expect_err(name);
+                    assert_eq!(e.code, code, "{name}");
+                    assert_eq!(
+                        u64::from(e.status.as_u16()),
+                        c["status"].as_u64().expect("status"),
+                        "{name}"
+                    );
+                }
+                None => {
+                    let out = res.unwrap_or_else(|e| panic!("{name}: {} {}", e.code, e.message));
+                    assert!(out.is_object(), "{name}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guarded_patch_without_a_stored_key_fails_closed() {
+        let e = sanitize_api_key_write_body(&json!({ "name": "x" }), false, false, None)
+            .expect_err("no stored key");
+        assert_eq!(e.status, StatusCode::NOT_FOUND);
+        // keys:global does not need the stored key
+        assert!(sanitize_api_key_write_body(&json!({ "name": "x" }), false, true, None).is_ok());
+    }
+
+    #[test]
+    fn write_body_parse_rejects_non_objects_and_keeps_empty_as_object() {
+        for raw in golden()["non_object_bodies"].as_array().expect("bodies") {
+            let text = raw.as_str().expect("body text");
+            assert!(
+                parse_write_body(text.as_bytes()).is_err(),
+                "{text} must be invalid_json"
+            );
+        }
+        assert_eq!(parse_write_body(b"").ok(), Some(json!({})));
+        assert!(parse_write_body(b"{not json").is_err());
+        assert_eq!(
+            parse_write_body(br#"{"a":1}"#).ok(),
+            Some(json!({ "a": 1 }))
+        );
+    }
+
+    fn test_pg_url() -> Option<String> {
+        ["TEST_PG_URL", "VM2API_TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        })
+    }
+
+    /// Production entry (`IntegrationRuntime::dispatch`) over a real migrated PG schema: a scoped
+    /// PATCH reads the stored key before delegating, and only non-scope edits reach the panel.
+    #[tokio::test]
+    async fn dispatch_reads_the_stored_key_before_a_scoped_patch() {
+        let Some(base_url) = test_pg_url() else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!("it3351_{}_{}", std::process::id(), now_ms() % 1_000_000);
+        let admin = gateway_store::build_pg_pool(&base_url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        let url = format!("{base_url}{sep}options=-csearch_path%3D{schema}");
+        let store_cfg = gateway_store::StoreConfig {
+            database_url: Some(url.clone()),
+            ..Default::default()
+        };
+        let opts = vm2_store::migrations::MigrateOptions {
+            source: vm2_store::migrations::MigrationSource::Embedded,
+            lock_scope: vm2_store::migrations::LockScope::Schema,
+            ..Default::default()
+        };
+        vm2_store::migrations::apply_migrations(&store_cfg, &opts)
+            .await
+            .expect("migrate test schema");
+        let pool = gateway_store::build_pg_pool(&url, 4).expect("schema pool");
+        let store = Vm2Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+
+        let g = golden();
+        let conn = pool.get().await.expect("seed conn");
+        for key in ["platform_vm", "tenant", "global_platform"] {
+            let k = &g["stored_keys"][key];
+            conn.execute(
+                "INSERT INTO api_keys (id, name, key, permission_tier, owner_id, category, group_type, allowed_vms, allowed_endpoints, allowed_gemini_envs, api_endpoint_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                &[
+                    &k["id"].as_str(),
+                    &k["name"].as_str(),
+                    &format!("sk-vm-test-{key}"),
+                    &k["permission_tier"].as_str(),
+                    &k["owner_id"].as_str(),
+                    &k["category"].as_str(),
+                    &k["group_type"].as_str(),
+                    &k["allowed_vms"].as_str(),
+                    &k["allowed_endpoints"].as_str(),
+                    &k["allowed_gemini_envs"].as_str(),
+                    &k["api_endpoint_id"].as_str(),
+                ],
+            )
+            .await
+            .expect("seed api key");
+        }
+        let raw_token = "sk-int-it3351-scoped-token-0123456789abcdef";
+        let tokens = json!([{
+            "id": "itok_scoped",
+            "name": "scoped",
+            "token_hash": hmac_hex(&hash_secret(&PanelEnv::from_process()), raw_token),
+            "scopes": DEFAULT_SCOPES,
+            "enabled": true,
+            "expires_at": null,
+        }]);
+        store
+            .settings()
+            .set(INTEGRATION_TOKENS_KEY, &tokens)
+            .await
+            .expect("seed integration token");
+
+        let delegated: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
+        let seen = Arc::clone(&delegated);
+        let panel = Router::new().fallback(move |req: Request<Body>| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let path = req.uri().path().to_owned();
+                let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY)
+                    .await
+                    .unwrap_or_default();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                seen.lock().push((path, body.clone()));
+                axum::Json(json!({ "ok": true, "item": body }))
+            }
+        });
+        let afo = Arc::new(AfoBackendModeStore::new(
+            None,
+            Arc::new(|_| None),
+            Arc::new(now_ms),
+        ));
+        let rt = IntegrationRuntime::new(store, afo, panel, None);
+        let patch = |id: &str, body: Value| {
+            Request::builder()
+                .method(HttpMethod::PATCH)
+                .uri(format!("/api/integration/v1/api-keys/{id}"))
+                .header("x-integration-token", raw_token)
+                .body(Body::from(body.to_string()))
+                .expect("request")
+        };
+        let status_of = |res: Response| res.status();
+
+        let cases = [
+            (
+                "key_pvm",
+                json!({ "allowed_vms": [] }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "key_pvm",
+                json!({ "group_type": "all" }),
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                "key_ten",
+                json!({ "owner_id": "supplier-b" }),
+                StatusCode::FORBIDDEN,
+            ),
+            ("key_global", json!({ "name": "x" }), StatusCode::FORBIDDEN),
+            ("key_missing", json!({ "name": "x" }), StatusCode::NOT_FOUND),
+            ("key_pvm", json!([]), StatusCode::BAD_REQUEST),
+        ];
+        for (id, body, want) in cases {
+            let res = rt.dispatch(patch(id, body.clone())).await;
+            assert_eq!(status_of(res), want, "PATCH {id} {body}");
+        }
+        assert!(
+            delegated.lock().is_empty(),
+            "denied PATCHes must not reach the panel"
+        );
+
+        let ok = rt
+            .dispatch(patch(
+                "key_pvm",
+                json!({ "name": "renamed", "status": "active", "rpm": 30 }),
+            ))
+            .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let ok = rt
+            .dispatch(patch("key_ten", json!({ "name": "t2", "rpm": 5 })))
+            .await;
+        assert_eq!(ok.status(), StatusCode::OK);
+        let calls = delegated.lock().clone();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].0, "/api/panel/api-keys/key_pvm");
+        assert_eq!(
+            calls[0].1,
+            json!({ "name": "renamed", "status": "active", "rpm": 30 })
+        );
+
+        pool.close();
+        let _ = admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+            .await;
+        admin.close();
+    }
+
+    #[test]
+    fn patch_route_carries_the_key_id_and_create_does_not() {
+        let Some(MatchedRoute::Delegate { sanitizer, .. }) =
+            match_integration_route(&HttpMethod::PATCH, "/api/integration/v1/api-keys/key%5F1")
+        else {
+            panic!("PATCH api-keys/:id must match");
+        };
+        assert!(matches!(sanitizer, Some(BodySanitizer::ApiKeyPatch(id)) if id == "key%5F1"));
+        let Some(MatchedRoute::Delegate { sanitizer, .. }) =
+            match_integration_route(&HttpMethod::POST, "/api/integration/v1/api-keys")
+        else {
+            panic!("POST api-keys must match");
+        };
+        assert!(matches!(sanitizer, Some(BodySanitizer::ApiKeyCreate)));
+    }
+
+    #[test]
+    fn afo_usage_delegates_to_the_panel_route_with_overview_read() {
+        let Some(MatchedRoute::Delegate {
+            scopes, panel_path, ..
+        }) = match_integration_route(&HttpMethod::GET, "/api/integration/v1/afo/usage")
+        else {
+            panic!("GET afo/usage must match");
+        };
+        assert_eq!(scopes, &["overview:read"]);
+        assert_eq!(panel_path, "/api/panel/afo/usage");
+        assert!(
+            match_integration_route(&HttpMethod::POST, "/api/integration/v1/afo/usage").is_none()
+        );
+    }
+}

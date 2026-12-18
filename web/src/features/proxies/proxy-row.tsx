@@ -103,7 +103,7 @@ const ROW_INTERACTIVE =
 const INLINE_CHIPS = 2
 
 /**
- * 一条代理一行：只放找节点时要扫的东西（名称、地区、状态、延迟、席位、绑了谁），
+ * 一条代理一行：只放找节点时要扫的东西（名称、地区、状态、延迟、槽位绑定、绑了谁），
  * 单行约 40px。地址细节、错误、地理全文、全部操作在点名称展开的详情里。
  */
 export function ProxyRow({
@@ -306,7 +306,7 @@ export function ProxyRow({
 
         <div
           role='meter'
-          aria-label='已绑席位'
+          aria-label='已绑槽位'
           aria-valuemin={0}
           aria-valuemax={limit}
           aria-valuenow={ids.length}
@@ -505,7 +505,7 @@ function RowMenu({
 }
 
 /**
- * 展开详情：行里省掉的全部信息与绑定管理。不重复行内已有的状态 / 延迟 / 席位读数。
+ * 展开详情：行里省掉的全部信息与绑定管理。不重复行内已有的状态 / 延迟 / 槽位绑定读数。
  * 导出只为让测试在不点开行的情况下直接渲染它。
  */
 export function ProxyDetail({

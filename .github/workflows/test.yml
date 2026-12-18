@@ -38,7 +38,7 @@ jobs:
       packaging: ${{ inputs.full || steps.filter.outputs.packaging == 'true' }}
       oauth: ${{ inputs.full || steps.filter.outputs.oauth == 'true' }}
       pg_redis: ${{ inputs.full || steps.filter.outputs.pg_redis == 'true' }}
-      unit_tests: ${{ steps.filter.outputs.unit_tests_files || '[]' }}
+      unit_tests: ${{ steps.unit_tests.outputs.files || '[]' }}
       web_tests: ${{ steps.filter.outputs.web_tests_files || '[]' }}
       web_src: ${{ steps.filter.outputs.web_src_files || '[]' }}
     steps:
@@ -52,12 +52,15 @@ jobs:
           list-files: json
           filters: |
             backend:
-              - 'src/**'
+              - 'legacy/node/src/**'
+              - 'config/**'
+              - 'migrations/**'
               - 'deploy/payload.json'
-              - 'test/unit/**'
+              - 'legacy/node/test/unit/**'
               - 'test/fixtures/**'
-              - 'test/harness.mjs'
+              - 'legacy/node/test/harness.mjs'
               - 'scripts/**/*.mjs'
+              - 'legacy/scripts/**/*.mjs'
               - 'contracts/**'
               - 'scripts/ci/**'
               - 'package.json'
@@ -66,7 +69,14 @@ jobs:
               - 'biome.json'
               - '.github/workflows/test.yml'
             rust_scheduler:
-              - 'scheduler/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'mise.toml'
+              - 'crates/**'
+              - 'config/**'
+              - 'migrations/**'
+              - 'legacy/node/src/lib/admin/codex-kernel-updates.json'
               - 'contracts/**'
               - 'scripts/ci/**'
               - '.github/workflows/test.yml'
@@ -74,8 +84,8 @@ jobs:
               - 'worker/**'
               - '.github/workflows/test.yml'
             go_legacy:
-              - 'api-kernel/**'
-              - 'redact/**'
+              - 'legacy/go/api-kernel/**'
+              - 'legacy/go/redact/**'
             web:
               - 'web/**'
               - '.github/workflows/test.yml'
@@ -85,41 +95,70 @@ jobs:
               - 'share/**'
               - 'scripts/docker-entrypoint.sh'
               - 'scripts/fetch-payload.mjs'
+              - 'legacy/scripts/seed-crag.mjs'
               - 'test/deploy/**'
               - '.github/workflows/test.yml'
             oauth:
               - 'deploy/payload.json'
-              - 'src/lib/oauth/**'
-              - 'src/lib/identity/vm-identity.mjs'
-              - 'test/unit/oauth-binary.test.mjs'
+              - 'legacy/node/src/lib/oauth/**'
+              - 'legacy/node/src/lib/identity/vm-identity.mjs'
+              - 'legacy/node/test/unit/oauth-binary.test.mjs'
               - 'scripts/fetch-payload.mjs'
               - '.github/workflows/test.yml'
             pg_redis:
-              - 'src/lib/db/**'
-              - 'src/lib/cache/**'
+              - 'legacy/node/src/lib/db/**'
+              - 'migrations/**'
+              - 'legacy/node/src/lib/cache/**'
               - 'deploy/bluegreen/**'
-              - 'scripts/migrate-sqlite-to-pg.mjs'
+              - 'legacy/scripts/migrate-sqlite-to-pg.mjs'
               - 'scripts/verify-oauth-egress.mjs'
-              - 'test/lib/pg-test-db.mjs'
-              - 'test/unit/pg-integration.test.mjs'
-              - 'test/unit/pg-redis-cache-e2e.test.mjs'
-              - 'test/unit/sqlite-to-pg-migration.test.mjs'
-              - 'test/unit/bg-migration-guard.test.mjs'
+              - 'legacy/node/test/lib/pg-test-db.mjs'
+              - 'legacy/node/test/unit/pg-integration.test.mjs'
+              - 'legacy/node/test/unit/pg-redis-cache-e2e.test.mjs'
+              - 'legacy/node/test/unit/sqlite-to-pg-migration.test.mjs'
+              - 'legacy/node/test/unit/bg-migration-guard.test.mjs'
               - '.github/workflows/test.yml'
             unit_tests:
-              - added|modified: 'test/unit/*.test.mjs'
+              - added|modified: 'legacy/node/test/unit/*.test.mjs'
             web_tests:
               - added|modified: 'web/src/**/*.test.ts'
               - added|modified: 'web/src/**/*.test.tsx'
             web_src:
               - added|modified: 'web/src/**/*.ts'
               - added|modified: 'web/src/**/*.tsx'
+      - name: Resolve added or substantively modified unit tests (rename-aware)
+        id: unit_tests
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          FALLBACK_FILES: ${{ steps.filter.outputs.unit_tests_files || '[]' }}
+        run: |
+          # dorny/paths-filter@v3 does not detect Git renames (e.g. git mv across directories),
+          # classifying pure moves as added. Filter with rename detection (-M95%) so pure moves
+          # do not trigger unrelated historical suites while keeping added, edited, and
+          # substantively rewritten (<95% similarity) unit tests in scope.
+          range=""
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_REF" ]; then
+            git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1 || git fetch --no-tags origin "$BASE_REF"
+            range="origin/${BASE_REF}...HEAD"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$BEFORE_SHA" ] && [ "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${BEFORE_SHA}^{commit}" 2>/dev/null; then
+            range="${BEFORE_SHA}..HEAD"
+          fi
+          if [ -n "$range" ]; then
+            files=$(git -c diff.renameLimit=5000 diff --name-only --diff-filter=AM -M95% "$range" \
+              | jq -R -s -c 'split("\n") | map(select(test("^legacy/node/test/unit/[^/]+\\.test\\.mjs$")))')
+          else
+            files="$FALLBACK_FILES"
+          fi
+          printf 'files=%s\n' "$files" >> "$GITHUB_OUTPUT"
 
   backend:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.outputs.backend == 'true' || needs.changes.outputs.packaging == 'true' || needs.changes.outputs.oauth == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:18-alpine
@@ -162,18 +201,18 @@ jobs:
       - run: npm ci
         if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.oauth == 'true'
       - uses: actions/setup-go@v7
-        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'test/unit/egress.test.mjs')
+        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/egress.test.mjs')
         with:
           go-version: '1.26.x'
           cache-dependency-path: worker/go.sum
-      - uses: dtolnay/rust-toolchain@1.86.0
-        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'test/unit/scheduler-client.test.mjs') || contains(needs.changes.outputs.unit_tests, 'test/unit/rust-kernel-health.test.mjs')
+      - uses: dtolnay/rust-toolchain@1.98.0
+        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/scheduler-client.test.mjs') || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/rust-kernel-health.test.mjs')
       - uses: Swatinem/rust-cache@v2
-        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'test/unit/scheduler-client.test.mjs') || contains(needs.changes.outputs.unit_tests, 'test/unit/rust-kernel-health.test.mjs')
+        if: inputs.full || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/scheduler-client.test.mjs') || contains(needs.changes.outputs.unit_tests, 'legacy/node/test/unit/rust-kernel-health.test.mjs')
         env:
-          RUSTUP_TOOLCHAIN: '1.86.0'
+          RUSTUP_TOOLCHAIN: '1.98.0'
         with:
-          workspaces: scheduler
+          workspaces: .
       - name: pinned payload
         if: needs.changes.outputs.packaging == 'true'
         run: |
@@ -186,7 +225,7 @@ jobs:
           python3 -m unittest discover -s test/deploy -p test_install_pg.py -v
       - name: backend syntax
         if: needs.changes.outputs.backend == 'true'
-        run: find src scripts -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
+        run: find legacy/node/src scripts legacy/scripts -name '*.mjs' -print0 | xargs -0 -P4 -n1 node --check
       - name: contract gates (vendored copies, data ownership, surface registry & freeze)
         if: needs.changes.outputs.backend == 'true'
         env:
@@ -207,7 +246,7 @@ jobs:
           jq -e '.files |= map(select(.path == "bin/kin-oauth-auth")) | select(.files | length == 1)' deploy/payload.json > "$manifest"
           node scripts/fetch-payload.mjs --manifest "$manifest"
           node scripts/fetch-payload.mjs --manifest "$manifest" --check
-          node --test test/unit/oauth-binary.test.mjs
+          node --test legacy/node/test/unit/oauth-binary.test.mjs
       - name: backend tests
         if: needs.changes.outputs.backend == 'true'
         env:
@@ -216,15 +255,16 @@ jobs:
           VM2API_TEST_PG_URL: postgresql://vm2api:testpass@127.0.0.1:5432/vm2api
           VM2API_TEST_REDIS_URL: redis://127.0.0.1:6379/0
         run: |
-          python3 test/unit/gemini-host-license-align.py
+          python3 legacy/node/test/unit/gemini-host-license-align.py
+          python3 legacy/node/test/unit/gemini-host-onboarding.py
           # egress.test.mjs spawns the real helper from bin/kin-egress.
-          if [ "$FULL" = true ] || jq -e 'index("test/unit/egress.test.mjs") != null' <<< "$CHANGED_TESTS" >/dev/null; then
+          if [ "$FULL" = true ] || jq -e 'index("legacy/node/test/unit/egress.test.mjs") != null' <<< "$CHANGED_TESTS" >/dev/null; then
             (cd worker && CGO_ENABLED=0 go build -o ../bin/kin-egress ./cmd/kin-egress)
           fi
           # Only build Rust helper binaries when full sweep or changed Node tests actually spawn them.
           # Debug profile avoids release LTO/codegen-units=1 overhead in PR CI.
-          if [ "$FULL" = true ] || jq -e 'any(.[]; . == "test/unit/scheduler-client.test.mjs" or . == "test/unit/rust-kernel-health.test.mjs")' <<< "$CHANGED_TESTS" >/dev/null; then
-            (cd scheduler && RUSTUP_TOOLCHAIN=1.86.0 cargo build --locked --bin kin-scheduler --bin kin-gateway && mkdir -p ../bin && cp target/debug/kin-scheduler ../bin/kin-scheduler && cp target/debug/kin-gateway ../bin/kin-gateway)
+          if [ "$FULL" = true ] || jq -e 'any(.[]; . == "legacy/node/test/unit/scheduler-client.test.mjs" or . == "legacy/node/test/unit/rust-kernel-health.test.mjs")' <<< "$CHANGED_TESTS" >/dev/null; then
+            RUSTUP_TOOLCHAIN=1.98.0 cargo build --locked --bin kin-scheduler --bin kin-gateway && mkdir -p bin && cp target/debug/kin-scheduler bin/kin-scheduler && cp target/debug/kin-gateway bin/kin-gateway
           fi
           if [ "$FULL" = true ]; then
             # Four workers for the four vCPUs a standard runner has.
@@ -245,7 +285,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && (needs.changes.outputs.rust_scheduler == 'true' || inputs.full) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
         with:
@@ -257,18 +297,17 @@ jobs:
         run: |
           git fetch --no-tags origin "$BASE_REF"
           git -c user.name=ci -c user.email=ci@localhost merge --no-edit FETCH_HEAD
-      - uses: dtolnay/rust-toolchain@1.86.0
+      - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         env:
-          RUSTUP_TOOLCHAIN: '1.86.0'
+          RUSTUP_TOOLCHAIN: '1.98.0'
         with:
-          workspaces: scheduler
+          workspaces: .
       - name: Rust workspace checks & build
-        working-directory: scheduler
         env:
-          RUSTUP_TOOLCHAIN: '1.86.0'
+          RUSTUP_TOOLCHAIN: '1.98.0'
           FULL: ${{ inputs.full }}
         run: |
           cargo fmt --check
@@ -286,7 +325,7 @@ jobs:
       - run: npm ci
       - name: contract & route-ownership gates
         env:
-          GATEWAY_BIN: ${{ github.workspace }}/scheduler/target/debug/kin-gateway
+          GATEWAY_BIN: ${{ github.workspace }}/target/debug/kin-gateway
         run: |
           node scripts/ci/check-contracts.mjs
           node scripts/ci/check-data-ownership.mjs
@@ -314,16 +353,16 @@ jobs:
           go-version: '1.26.x'
           cache-dependency-path: |
             worker/go.sum
-            api-kernel/go.sum
-            redact/go.sum
+            legacy/go/api-kernel/go.sum
+            legacy/go/redact/go.sum
       - name: Go worker tests
         if: needs.changes.outputs.go_worker == 'true' || inputs.full
         run: (cd worker && go test -race ./...)
       - name: Go legacy tests
         if: needs.changes.outputs.go_legacy == 'true'
         run: |
-          (cd api-kernel && go test ./...)
-          (cd redact && go test ./...)
+          (cd legacy/go/api-kernel && go test ./...)
+          (cd legacy/go/redact && go test ./...)
       - name: Go formatting check
         if: inputs.full
         run: test -z "$(gofmt -l worker)" || { gofmt -l worker; exit 1; }

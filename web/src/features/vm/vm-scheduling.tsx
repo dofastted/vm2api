@@ -9,9 +9,10 @@ import {
   startVmWarmup,
   type VmPatch,
 } from '@/lib/api'
+import { fmtExpiresAt } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isCodexVm } from '@/lib/vm-kind'
-import { seatTitle } from '@/lib/vm-status'
+import { seatTitle, warmupPhaseLabel } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -52,6 +53,8 @@ import {
   HHMM,
   LEVELS,
   QUOTA_FIELDS,
+  quotaBaseOf,
+  quotaFieldsOf,
   SLOT_WEIGHT_MAX,
   SLOT_WEIGHT_MIN,
   WEIGHT_STEPS,
@@ -138,7 +141,7 @@ function Tile({
 }
 
 /**
- * VM 内的「调度」块：执行位、并发、RPM、调度优先级与配额闸的生效值；
+ * VM 内的「调度」块：会话占位、同时请求数、RPM、调度优先级与配额闸的生效值；
  * 当前实例覆盖的项高亮，悬停看全局值，一个弹窗改全部。
  */
 export function VmSchedulingBlock({
@@ -160,7 +163,9 @@ export function VmSchedulingBlock({
   const seatsUsed = Number(vm.seats_used) || 0
   const queued = Number(vm.queue_depth) || 0
   const custom = overrideCount(vm)
-  const policy = vm.quota_policy
+  const policy = codex
+    ? vm.openai_quota_inherited && { ...quotaBaseOf(vm), ...vm.quota_override }
+    : vm.quota_policy
   const quotaOverride = vm.quota_override || {}
   const level = Number(vm.schedule_level)
   const canEdit = useVmPerms().admin
@@ -171,9 +176,7 @@ export function VmSchedulingBlock({
       kind === 'start' ? startVmWarmup(vm.id) : graduateVmWarmup(vm.id),
     onSuccess: async (_data, kind) => {
       toast.success(
-        kind === 'start'
-          ? '已进入预热（rpm 坡道已钉）'
-          : '已提前转正（预热段已清除）'
+        kind === 'start' ? '已开始预热' : '已关闭预热，RPM 上限恢复跟随分档'
       )
       await qc.invalidateQueries()
     },
@@ -184,21 +187,31 @@ export function VmSchedulingBlock({
     <div className='space-y-2 rounded-md border border-primary/30 bg-primary/5 px-2.5 py-2'>
       {!codex && vm.warmup ? (
         <div className='flex items-center justify-between gap-2 rounded-sm bg-sky-100 px-1.5 py-1 dark:bg-sky-400/10'>
-          <span className='min-w-0 text-[11px] text-sky-900 dark:text-sky-300'>
-            {vm.warmup.phase === 'abnormal'
-              ? `预热异常 · 近窗致命错误 ${vm.warmup.last_fatal_at ?? ''}`
-              : vm.warmup.phase === 'paused'
-                ? '预热暂停 · 实例当前不可调度或已停用调度'
-                : `预热中 · ${vm.warmup.accumulated_minutes} 分钟 · 目标 ${vm.warmup.target_rpm} RPM`}
-          </span>
+          <div className='min-w-0 text-xs text-sky-900 dark:text-sky-300'>
+            <strong>{warmupPhaseLabel[vm.warmup.phase]}</strong>
+            {` · 已累计 ${vm.warmup.accumulated_minutes} 分钟 · 目标 ${vm.warmup.target_rpm} RPM`}
+            <div>
+              开始于 {fmtExpiresAt(vm.warmup.started_at)} · 当前上限{' '}
+              {rpmMax ? `${rpmMax} RPM` : '不限'}
+            </div>
+            {vm.warmup.phase === 'abnormal' && (
+              <div>
+                最近一次严重错误 {fmtExpiresAt(vm.warmup.last_fatal_at)}
+              </div>
+            )}
+            {vm.warmup.phase === 'paused' && (
+              <div>实例暂停调度，预热计时已暂停</div>
+            )}
+          </div>
           {canEdit ? (
             <button
               type='button'
-              className='shrink-0 rounded-[3px] bg-sky-600 px-1.5 py-0.5 text-[10px] font-semibold text-white hover:bg-sky-700 disabled:opacity-50'
+              className='shrink-0 rounded border border-sky-600 px-2 py-1 text-xs font-medium text-sky-800 hover:bg-sky-200 disabled:opacity-50 dark:text-sky-200 dark:hover:bg-sky-800'
               disabled={warmupMutation.isPending}
               onClick={() => warmupMutation.mutate('graduate')}
+              title='立即转正并恢复分档 RPM 上限'
             >
-              立即转正
+              关闭预热
             </button>
           ) : null}
         </div>
@@ -220,7 +233,7 @@ export function VmSchedulingBlock({
               className='shrink-0 rounded-[3px] border border-sky-400/60 px-1.5 py-0.5 text-[10px] font-semibold text-sky-700 hover:bg-sky-100 disabled:opacity-50 dark:text-sky-300 dark:hover:bg-sky-400/10'
               disabled={warmupMutation.isPending}
               onClick={() => warmupMutation.mutate('start')}
-              title='钉住 rpm 坡道进入预热（routing.warmup.target_rpm）'
+              title='按预热设置限制本槽每分钟的请求数'
             >
               开始预热
             </button>
@@ -233,7 +246,7 @@ export function VmSchedulingBlock({
         <div className='space-y-1' title={seatTitle(vm)}>
           <div className='flex items-baseline justify-between gap-2 text-xs'>
             <span className='text-muted-foreground'>
-              {vm.gemini ? '在途请求' : '执行位'}
+              {vm.gemini ? '在途请求' : '会话占位'}
             </span>
             <span className='tabular-nums'>
               {vm.gemini && vm.seats_used == null ? '—' : seatsUsed}/{seatsMax}
@@ -254,7 +267,7 @@ export function VmSchedulingBlock({
 
       <div className='grid grid-cols-2 gap-1.5'>
         <Tile
-          label='并发'
+          label='同时请求数'
           value={`${inf}/${concMax || '不限'}`}
           own={vm.concurrency_override}
           title={
@@ -266,7 +279,7 @@ export function VmSchedulingBlock({
           }
         />
         <Tile
-          label='RPM'
+          label='每分钟请求数'
           value={rpmMax ? `${rpmNow}/${rpmMax}` : '不限'}
           own={vm.rpm_override}
           title={
@@ -279,7 +292,7 @@ export function VmSchedulingBlock({
         />
         {codex ? null : (
           <Tile
-            label='执行位上限'
+            label='会话占位上限'
             value={vm.session_slots ?? '—'}
             own={vm.session_slots_override}
             title={
@@ -297,16 +310,16 @@ export function VmSchedulingBlock({
             title={
               vm.max_primary_sessions_override
                 ? `当前实例单独指定；全局 ${inherited?.max_primary_sessions ?? seatsMax}`
-                : '跟随全局；未设置全局时等于执行位上限'
+                : '跟随全局；未设置全局时等于会话占位上限'
             }
           />
         )}
         {codex ? null : (
           <div className='col-span-2'>
             <Tile
-              label='每会话子代理上限'
+              label='每个主会话的子代理上限'
               value={
-                vm.max_subagents_per_session ?? '关闭(子代理各占一个执行位)'
+                vm.max_subagents_per_session ?? '关闭(子代理各占一个会话占位)'
               }
               own={vm.max_subagents_per_session_override}
               title={
@@ -321,7 +334,7 @@ export function VmSchedulingBlock({
         )}
         {codex ? (
           <Tile
-            label='会话容量'
+            label='活跃对话窗口上限'
             value={vm.max_sessions ? vm.max_sessions : '不限'}
             own={vm.max_sessions_override}
             title={
@@ -378,9 +391,9 @@ export function VmSchedulingBlock({
               : '跟随全局：24h 接单'
           }
         />
-        {codex || !policy
+        {!policy
           ? null
-          : QUOTA_FIELDS.map(({ key, label }) => {
+          : quotaFieldsOf(vm).map(({ key, label }) => {
               const dailyInfo =
                 key === 'daily_session_limit' &&
                 vm.daily_sessions &&
@@ -407,7 +420,7 @@ export function VmSchedulingBlock({
                   own={quotaOverride[key] != null}
                   title={
                     quotaOverride[key] != null
-                      ? `全局 ${fmtQuota(key, vm.quota_inherited?.[key])}${tzHint}`
+                      ? `全局 ${fmtQuota(key, quotaBaseOf(vm)?.[key])}${tzHint}`
                       : `跟随全局${tzHint}`
                   }
                 />
@@ -490,7 +503,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
   const [draft, setDraft] = useState(() => draftOf(vm))
   const codex = isCodexVm(vm)
   const inherited = vm.scheduling_inherited
-  const quotaBase = vm.quota_inherited
+  const quotaBase = quotaBaseOf(vm)
 
   const save = useMutation({
     mutationFn: (body: VmPatch) => patchVm(vm.id, body),
@@ -584,12 +597,12 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
           <div className='space-y-4'>
             <section className='space-y-2'>
               <h4 className='text-xs font-medium text-muted-foreground'>
-                执行位与流量
+                会话占位与流量
               </h4>
               {codex ? null : (
                 <KnobRow
-                  label='执行位上限'
-                  desc='控制每台 VM 的物理执行位数。已成功对话在空闲窗口内保持粘性占座，新会话优先分配到有空闲执行位的实例，全池满座时按最久未活动（LRU）挤出空闲占座；开启家族模式时，主会话与子代理共同占用本 VM 的执行位。'
+                  label='会话占位上限'
+                  desc='控制每台 VM 的会话占位数。已成功对话在空闲窗口内保持粘性占座，新会话优先分配到有空闲会话占位的实例，全池满座时按最久未活动（LRU）挤出空闲占座；开启家族模式时，主会话与子代理共同占用本 VM 的会话占位。'
                   inheritedText={String(inherited?.session_slots ?? '—')}
                   own={draft.seats.own}
                   onOwnChange={(own) =>
@@ -598,7 +611,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   disabled={pending}
                 >
                   <ChipGroup
-                    label='执行位上限'
+                    label='会话占位上限'
                     value={draft.seats.value}
                     options={withCurrent(
                       SEAT_CAP_STEPS.map((n): [number, string] => [
@@ -621,7 +634,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               {codex ? null : (
                 <KnobRow
                   label='主会话上限'
-                  desc='家族模式下每台 VM 同时占用的根会话（主会话）数。留空全局时默认跟随执行位上限。'
+                  desc='家族模式下每台 VM 同时占用的根会话（主会话）数。留空全局时默认跟随会话占位上限。'
                   inheritedText={String(
                     inherited?.max_primary_sessions ?? vm.session_slots ?? '—'
                   )}
@@ -648,11 +661,11 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               )}
               {codex ? null : (
                 <KnobRow
-                  label='每会话子代理上限'
+                  label='每个主会话的子代理上限'
                   desc='开启家族模式后限制每个主会话并发的子代理数；0 表示子代理在根 VM 排队直至超时，全局留空时默认关闭家族模式。'
                   inheritedText={
                     inherited?.max_subagents_per_session == null
-                      ? '关闭(子代理各占一个执行位)'
+                      ? '关闭(子代理各占一个会话占位)'
                       : String(inherited.max_subagents_per_session)
                   }
                   own={draft.subagents.own}
@@ -665,7 +678,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   disabled={pending}
                 >
                   <FamilyLimitSelect
-                    label='每会话子代理上限'
+                    label='每个主会话的子代理上限'
                     min={0}
                     value={draft.subagents.value}
                     onChange={(value) =>
@@ -680,7 +693,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 </KnobRow>
               )}
               <KnobRow
-                label='并发上限'
+                label='同时请求数'
                 desc={
                   codex
                     ? '同时在飞的 OpenAI 请求数；执行满时按账号池等待或借执行，保留会话绑定。'
@@ -696,7 +709,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 disabled={pending}
               >
                 <ChipGroup
-                  label='并发上限'
+                  label='同时请求数'
                   value={draft.conc.value}
                   options={withCurrent(CONC_STEPS, draft.conc.value)}
                   onChange={(value) =>
@@ -707,7 +720,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               </KnobRow>
               {codex ? (
                 <KnobRow
-                  label='会话容量'
+                  label='活跃对话窗口上限'
                   desc='每个 OpenAI 账号同时保留的活跃对话窗口；0 表示不限。'
                   inheritedText={
                     inherited ? String(inherited.max_sessions || '不限') : '—'
@@ -719,7 +732,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                   disabled={pending}
                 >
                   <ChipGroup
-                    label='会话容量'
+                    label='活跃对话窗口上限'
                     value={draft.sessions.value}
                     options={withCurrent(
                       [0, 1, 2, 4, 8, 16, 32, 64, 128, 256].map(
@@ -741,7 +754,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 </KnobRow>
               ) : null}
               <KnobRow
-                label='RPM 上限'
+                label='每分钟请求数上限'
                 desc='每分钟请求数；满了排队等窗口，不切号。'
                 inheritedText={
                   inherited ? String(inherited.max_rpm || '不限') : '—'
@@ -753,7 +766,7 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
                 disabled={pending}
               >
                 <ChipGroup
-                  label='RPM 上限'
+                  label='每分钟请求数上限'
                   value={draft.rpm.value}
                   options={withCurrent(RPM_STEPS, draft.rpm.value)}
                   onChange={(value) =>
@@ -937,13 +950,13 @@ export function VmSchedulingEditor({ vm }: { vm: Vm }) {
               </KnobRow>
             </section>
 
-            {codex || !quotaBase ? null : (
+            {!quotaBase ? null : (
               <section className='space-y-2'>
                 <h4 className='text-xs font-medium text-muted-foreground'>
                   配额闸
                 </h4>
                 <div className='grid gap-2 sm:grid-cols-2'>
-                  {QUOTA_FIELDS.map(({ key, kind, label, desc }) => {
+                  {quotaFieldsOf(vm).map(({ key, kind, label, desc }) => {
                     const k = draft.quota[key]
                     const row = (
                       <KnobRow

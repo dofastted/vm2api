@@ -190,7 +190,7 @@ export function GeminiTestPanel({
     isOAuth &&
     environment.crag_license &&
     environment.crag_license.valid === false
-      ? '请先在「账号」绑定 CRAGGemini 订阅席位，再发起 OAuth 测试对话。'
+      ? '请先在「账号」绑定 CRAGGemini 订阅授权名额，再发起 OAuth 测试对话。'
       : null
   const pull = useGeminiMutation({
     mutationFn: () =>

@@ -1,10 +1,51 @@
+import type { UsageAccountRow } from '@/types/panel-usage'
+import type { CredentialLifecycleSummary, Vm } from '@/types/panel-vm'
 import {
   expiresAtToMs,
   fmtResetClock,
   resetCountdown,
 } from '@/lib/fable-status'
+import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
+import {
+  credentialLifecycleTooltip,
+  vmCostLedger,
+  vmTotalRequests,
+} from '@/lib/vm-usage'
 import { Progress } from '@/components/ui/progress'
+
+export function VmLifetimeMetric({
+  vm,
+  lifecycle = vm.credential_lifecycle,
+  accounts,
+  label = '全生命周期总消耗',
+  className,
+}: {
+  vm: Vm
+  lifecycle?: CredentialLifecycleSummary | null
+  accounts?: UsageAccountRow[]
+  label?: string
+  className?: string
+}) {
+  const current = { ...vm, credential_lifecycle: lifecycle }
+  const [, , total] = vmCostLedger(current, accounts)
+  const requests = vmTotalRequests(current, accounts)
+  return (
+    <div
+      className={cn('min-w-0', className)}
+      title={lifecycle ? credentialLifecycleTooltip(lifecycle) : total.note}
+    >
+      <div className='text-xs text-muted-foreground'>{label}</div>
+      <div className='mt-0.5 text-lg font-semibold tabular-nums'>
+        {fmtUsd(total.cost, 2)}
+      </div>
+      <div className='text-[11px] text-muted-foreground tabular-nums'>
+        {requests > 0 ? `${fmtNum(requests)} req · ` : ''}
+        {fmtNum(total.tokens)} tok · {total.label}
+      </div>
+    </div>
+  )
+}
 
 export function Field({
   label,
@@ -39,7 +80,7 @@ export function Meter({
   gate,
 }: {
   label: string
-  value: number
+  value: number | null
   hint?: string
   kind?: 'used' | 'remain'
   /** 闸线百分比（0–100），到这里写成受限并切号。 */
@@ -73,7 +114,7 @@ export function Meter({
       <div className='flex items-baseline justify-between gap-2'>
         <span className='text-xs text-muted-foreground'>{label}</span>
         <span className='text-sm font-semibold tabular-nums'>
-          {p.toFixed(0)}%
+          {value == null ? '—' : `${p.toFixed(0)}%`}
           {gate != null ? (
             <span className='ml-1 text-[11px] font-normal text-muted-foreground'>
               / 闸 {Math.round(gate)}%
@@ -82,7 +123,11 @@ export function Meter({
         </span>
       </div>
       <div className='relative'>
-        <Progress value={p} className='h-1.5' indicatorClassName={bar} />
+        {value == null ? (
+          <div aria-hidden className='h-1.5 rounded-full bg-muted' />
+        ) : (
+          <Progress value={p} className='h-1.5' indicatorClassName={bar} />
+        )}
         {gate != null ? (
           <span
             aria-hidden

@@ -10,7 +10,7 @@
  */
 import crypto from 'node:crypto'
 import pg from 'pg'
-import { applyPgMigrations } from '../../../src/lib/db/pg/migrations-runner.mjs'
+import { applyPgMigrations } from '../../../legacy/node/src/lib/db/pg/migrations-runner.mjs'
 
 const { DATABASE_URL, PROBE_KEY, PROBE_SECRET } = process.env
 if (!DATABASE_URL || !PROBE_KEY || !PROBE_SECRET) {

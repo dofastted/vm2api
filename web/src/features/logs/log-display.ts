@@ -26,13 +26,21 @@ export async function copyText(text: string) {
 const COMMITTED_FAILURE_BADGE =
   'bg-orange-100 text-orange-800 border-orange-300 dark:bg-orange-900/30 dark:text-orange-300 dark:border-orange-700'
 
+const OK_FINAL_STATES = new Set([
+  'verified',
+  'health-cache',
+  'warmup-intercept',
+  'desktop-connection-probe',
+])
+
 /**
  * Downstream already committed HTTP 2xx, but the stream ended in a failed
  * terminal — `incomplete`, or a `rejected` the gateway only learned about
  * mid-stream (a local kernel queue timeout, say). Same success/failure cut as
- * `chainItemStatus`: `verified` passes, any other recorded terminal does not.
- * An unrecorded terminal keeps the plain status colour, so older rows that
- * never stored one are not reclassified as failures.
+ * `chainItemStatus`: `verified` (plus historical local 200 short-circuits that
+ * wrote their `via` tag into `final_state`) passes, any other recorded terminal
+ * does not. An unrecorded terminal keeps the plain status colour, so older rows
+ * that never stored one are not reclassified as failures.
  */
 export function isCommittedFailure(
   statusCode: number | null,
@@ -44,7 +52,7 @@ export function isCommittedFailure(
     statusCode < 300 &&
     finalState != null &&
     finalState !== '' &&
-    finalState !== 'verified'
+    !OK_FINAL_STATES.has(finalState)
   )
 }
 
@@ -757,7 +765,7 @@ const SELECTION_REASON_LABELS: Record<string, string> = {
   'family-affinity': '家族亲和',
   'device-affinity': '设备 / machine 所在 VM',
   'priority-load': '优先级负载',
-  'seat-held': '已占席位',
+  'seat-held': '占用会话占位',
   balanced: '平衡',
   fill: '填充',
   queued: '排队授予',
@@ -907,7 +915,9 @@ export function chainItemStatus(item: ProviderChainItem): ChainItemStatus {
   if (item.upstreamStatus != null) {
     return isSuccessStatus(item.upstreamStatus) ? 'success' : 'failure'
   }
-  if (item.terminalState === 'verified') return 'success'
+  if (item.terminalState && OK_FINAL_STATES.has(item.terminalState)) {
+    return 'success'
+  }
   if (item.terminalState) return 'failure'
   return 'pending'
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Validate and sync the Gemini / CRAGGemini ACP protocol SSOT spec
- * (`src/config/agy-acp-spec.json`, mirrored byte-identically into
+ * (`config/agy-acp-spec.json`, mirrored byte-identically into
  * `antigravity-cli-proxy/src/acp_spec.json`).
  *
  * Usage:
@@ -24,14 +24,18 @@ import { fileURLToPath } from 'node:url'
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 const REPO_ROOT = path.resolve(__dirname, '..')
-const DEFAULT_SPEC_PATH = path.join(REPO_ROOT, 'src', 'config', 'agy-acp-spec.json')
+const DEFAULT_SPEC_PATH = path.join(REPO_ROOT, 'config', 'agy-acp-spec.json')
 
 const SCHEMA_VERSION = 1
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[A-Za-z0-9._-]+)?$/
 const FIELD_KEY_RE = /^[A-Za-z0-9_.-]{1,64}$/
 const MIME_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}$/
+const AUDIO_MIME_RE = /^audio\/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}$/
+const VIDEO_MIME_RE = /^video\/[a-z0-9][a-z0-9!#$&^_.+-]{0,127}$/
 const MIME_PREFIX_RE = /^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}\/$/
 const MIME_SUFFIX_RE = /^\+[a-z0-9][a-z0-9.-]{0,31}$/
+// Upper bound for any media byte cap in the spec (aligned with CRAGGemini MAX_REQUEST_MEDIA_BYTES_CAP).
+const MAX_REQUEST_MEDIA_BYTES_CAP = 48 * 1024 * 1024
 
 function sha256Of(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex')
@@ -122,6 +126,58 @@ export function validateAgyAcpSpecObject(spec, sourceLabel = 'agy-acp-spec.json'
     allowEmpty: false,
     pattern: MIME_RE,
   })
+  if (typeof media.native_av_min_agy_version !== 'string' || !SEMVER_RE.test(media.native_av_min_agy_version)) {
+    throw new Error(`${sourceLabel}: invalid media.native_av_min_agy_version`)
+  }
+  assertStringArray(media.allowed_inline_audio_mimes, `${sourceLabel}: media.allowed_inline_audio_mimes`, {
+    allowEmpty: false,
+    pattern: AUDIO_MIME_RE,
+  })
+  const allowedAudioSet = new Set(media.allowed_inline_audio_mimes)
+  const audioAliases = media.inline_audio_mime_aliases
+  if (!audioAliases || typeof audioAliases !== 'object' || Array.isArray(audioAliases)) {
+    throw new Error(`${sourceLabel}: media.inline_audio_mime_aliases must be an object`)
+  }
+  for (const [aliasMime, canonicalMime] of Object.entries(audioAliases)) {
+    if (!AUDIO_MIME_RE.test(aliasMime)) {
+      throw new Error(`${sourceLabel}: media.inline_audio_mime_aliases contains invalid key: ${aliasMime}`)
+    }
+    if (typeof canonicalMime !== 'string' || !AUDIO_MIME_RE.test(canonicalMime)) {
+      throw new Error(`${sourceLabel}: media.inline_audio_mime_aliases[${aliasMime}] must be a valid audio/* MIME`)
+    }
+    if (!allowedAudioSet.has(canonicalMime)) {
+      throw new Error(
+        `${sourceLabel}: media.inline_audio_mime_aliases[${aliasMime}] target '${canonicalMime}' is not in allowed_inline_audio_mimes`,
+      )
+    }
+    if (aliasMime === canonicalMime) {
+      throw new Error(`${sourceLabel}: media.inline_audio_mime_aliases[${aliasMime}] must not alias to itself`)
+    }
+  }
+  assertStringArray(media.allowed_inline_video_mimes, `${sourceLabel}: media.allowed_inline_video_mimes`, {
+    allowEmpty: false,
+    pattern: VIDEO_MIME_RE,
+  })
+  for (const capField of [
+    'max_inline_media_item_bytes',
+    'max_turn_inline_audio_bytes',
+    'max_turn_inline_media_bytes',
+  ]) {
+    const val = media[capField]
+    if (!Number.isInteger(val) || val < 1 || val > MAX_REQUEST_MEDIA_BYTES_CAP) {
+      throw new Error(`${sourceLabel}: media.${capField} out of range (1..=${MAX_REQUEST_MEDIA_BYTES_CAP})`)
+    }
+  }
+  if (media.max_turn_inline_audio_bytes > media.max_turn_inline_media_bytes) {
+    throw new Error(
+      `${sourceLabel}: media.max_turn_inline_audio_bytes must not exceed media.max_turn_inline_media_bytes`,
+    )
+  }
+  if (media.max_inline_media_item_bytes > media.max_turn_inline_media_bytes) {
+    throw new Error(
+      `${sourceLabel}: media.max_inline_media_item_bytes must not exceed media.max_turn_inline_media_bytes`,
+    )
+  }
   assertStringArray(media.decodable_text_mime_prefixes, `${sourceLabel}: media.decodable_text_mime_prefixes`, {
     allowEmpty: false,
     pattern: MIME_PREFIX_RE,

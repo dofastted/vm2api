@@ -1,0 +1,863 @@
+//! Panel read paths, price catalog & repricing engine, outbound profile, evidence store,
+//! lifecycle helpers, persona preview vars, and boot-time admin/lifecycle hydration.
+//!
+//! Ported from `vm2d/src/wire/panelwb.rs` onto `kin-gateway`'s authoritative crates:
+//! - [`PanelPrices`] + [`GatewayPriceEngine`]: backed by `gateway_upstream::pricing::PriceCatalog`
+//!   (single shared catalog with the data plane; zero `vm2-dataplane` dependency);
+//! - [`OutboundProfile`]: backed by `gateway_proto::spec::SpecRegistry`;
+//! - [`PersonaPreviewVars`]: backed by `vm2_sched_helpers::dataplane::persona_preview`;
+//! - [`evidence_store`]: wired to `gateway_store.observability` live capture counters;
+//! - [`slot_engine`]: Codex-aware (`"codex"` for Codex slots, `"rust"` otherwise).
+
+use gateway_proto::spec::SpecRegistry;
+use gateway_store::GatewayStore;
+use gateway_store::observability::GatewayObservabilityStore;
+use gateway_upstream::pricing::{
+    ImageUsageInput, PriceCatalog, PriceCatalogEntry, PriceCatalogSnapshot, PricingChannelContext,
+    PricingPlatform, SETTINGS_KEY_MODELS_DEV, SETTINGS_KEY_OVERRIDES, UnifiedPricingInput,
+    advisor_usage_from_iterations_json, parse_models_dev_json, validate_price_json,
+};
+use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use vm2_panel::usage::{CostColumns, PriceEngine};
+
+/// `fork.lifecycle_usage_history_backfill` (credential-lifecycle-tracker.mjs:340).
+pub const USAGE_HISTORY_BACKFILL_KEY: &str = "fork.lifecycle_usage_history_backfill";
+
+const DEFAULT_MODELS_DEV_URL: &str = "https://models.dev/api.json";
+
+fn clean(v: Option<&Value>) -> Option<String> {
+    match v {
+        Some(Value::String(s)) => {
+            let t = vm2_panel::handlers::slots::js::trim(s);
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// `withNameSearch(filters)`: text search also matches slots whose registry `display_name`
+/// contains `q` (`qSlotIds`).
+pub async fn with_name_search(store: &vm2_store::Store, filters: &Value) -> Map<String, Value> {
+    let mut f = filters.as_object().cloned().unwrap_or_default();
+    let Some(q) = clean(f.get("q")).map(|q| q.to_lowercase()) else {
+        return f;
+    };
+    let Ok(all) = store.slot_identities().list(None, false).await else {
+        return f;
+    };
+    let ids: Vec<Value> = all
+        .into_iter()
+        .filter(|i| {
+            i.display_name
+                .as_deref()
+                .map(vm2_panel::handlers::slots::js::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|d| d.to_lowercase().contains(&q))
+        })
+        .filter(|i| !i.slot_id.is_empty())
+        .map(|i| Value::String(i.slot_id))
+        .collect();
+    if !ids.is_empty() {
+        f.insert("qSlotIds".into(), Value::Array(ids));
+    }
+    f
+}
+
+/// `slotNameOf(slotId)` for many rows via PG `slot_identities`.
+pub async fn slot_names(
+    store: &vm2_store::Store,
+    slot_ids: &[String],
+) -> BTreeMap<String, Option<String>> {
+    let mut keys: Vec<String> = slot_ids.to_vec();
+    for id in slot_ids {
+        if id.starts_with("gemini:") {
+            keys.push(vm2_slot::slot_code::raw_id_from_slot_id(id));
+        }
+    }
+    let found = store
+        .slot_identities()
+        .list_by_ids(&keys)
+        .await
+        .unwrap_or_default();
+    let mut out = BTreeMap::new();
+    for id in slot_ids {
+        let key = vm2_panel::handlers::slots::js::trim(id).to_owned();
+        let ident = found.get(&key).or_else(|| {
+            key.starts_with("gemini:")
+                .then(|| found.get(&vm2_slot::slot_code::raw_id_from_slot_id(&key)))
+                .flatten()
+        });
+        let name = ident
+            .and_then(|i| i.display_name.as_deref())
+            .map(vm2_panel::handlers::slots::js::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.insert(id.clone(), name);
+    }
+    out
+}
+
+/// List rows (`formatLifecycleSummary` + `withSlotName`) or event rows (`withSlotName` only).
+pub async fn lifecycle_rows(
+    store: &vm2_store::Store,
+    rows: Vec<Value>,
+    format: bool,
+) -> Vec<Value> {
+    let now = vm2_jscompat::time::now_millis();
+    let ids: Vec<String> = rows
+        .iter()
+        .filter_map(|r| clean(r.get("slot_id")))
+        .collect();
+    let names = slot_names(store, &ids).await;
+    rows.into_iter()
+        .filter_map(|r| {
+            let r = if format {
+                vm2_panel::handlers::slots::lifecycle_view::format_lifecycle_summary(&r, now)?
+            } else {
+                r
+            };
+            let name = clean(r.get("slot_id")).and_then(|id| names.get(&id).cloned().flatten());
+            Some(vm2_panel::handlers::slots::lifecycle_view::with_slot_name(
+                r,
+                name.as_deref(),
+            ))
+        })
+        .collect()
+}
+
+/// Panel evidence index (`PG evidence_files` + `<data_dir>/evidence`) wired with live capture
+/// counters from [`GatewayObservabilityStore`].
+pub fn evidence_store(
+    data_dir: &Path,
+    env: &vm2_core::EnvMap,
+    routing_doc: &Value,
+    observability: Option<Arc<GatewayObservabilityStore>>,
+) -> Arc<vm2_panel::p5::EvidenceStore> {
+    let raw = routing_doc
+        .get("evidence")
+        .filter(|v| vm2_panel::handlers::slots::js::truthy(Some(v)))
+        .cloned()
+        .unwrap_or_else(|| Value::Object(Map::new()));
+    let raw = if raw.is_object() {
+        raw
+    } else {
+        Value::Object(Map::new())
+    };
+    let mut store = vm2_panel::p5::EvidenceStore::new(
+        data_dir.join("evidence"),
+        &raw,
+        env.get("KIN_EVIDENCE_ENABLED"),
+    );
+    if let Some(obs) = observability {
+        store.stats = Arc::new(move || {
+            let st = obs.stats();
+            let (_lc_pending, ev_pending) = obs.pending_counts();
+            json!({
+                "written": st.evidence_written,
+                "failed": st.evidence_failed,
+                "dropped_pending": 0,
+                "pinned": st.evidence_pinned,
+                "pending_sessions": ev_pending,
+                "pending_chars": 0,
+            })
+        });
+    }
+    Arc::new(store)
+}
+
+// ------------------------------------------------------------------------------ pricing catalog & engine
+
+/// Resolve the `models.dev` catalog URL from env (`VM2API_MODELS_DEV_URL` /
+/// `VM2D_MODELS_DEV_URL` / `MODELS_DEV_URL` or default).
+pub fn models_dev_url(env: &vm2_core::EnvMap) -> String {
+    env.get("VM2API_MODELS_DEV_URL")
+        .or_else(|| env.get("VM2D_MODELS_DEV_URL"))
+        .or_else(|| env.get("MODELS_DEV_URL"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| DEFAULT_MODELS_DEV_URL.to_owned())
+}
+
+/// Shared `ApplyModelsDev` callback updating the authoritative `PriceCatalog`, persisting
+/// `price_catalog_modelsdev` to PG `settings`, and invalidating `GatewayStore`'s L1/Redis caches.
+pub fn models_dev_apply(
+    prices: Arc<PriceCatalog>,
+    store: vm2_store::Store,
+    gateway_store: Arc<GatewayStore>,
+) -> vm2_jobports::catalog::ApplyModelsDev {
+    Arc::new(move |fetched| {
+        let (prices, store, gw) = (prices.clone(), store.clone(), gateway_store.clone());
+        Box::pin(async move {
+            let now = now_iso();
+            let prev = prices.snapshot();
+            let (next_raw, status) = match &fetched {
+                Ok(raw) => {
+                    let parsed = parse_models_dev_json(raw);
+                    let mut root = Map::new();
+                    root.insert("fetched_at".into(), json!(now));
+                    root.insert("status".into(), json!("ok"));
+                    root.insert("error".into(), Value::Null);
+                    let mut total = 0usize;
+                    for (plat_idx, plat) in PricingPlatform::ALL.into_iter().enumerate() {
+                        let mut pm = Map::new();
+                        for (id, row) in &parsed.by_platform[plat_idx] {
+                            let mut entry = Map::new();
+                            if let Some(name) = &row.name {
+                                entry.insert("name".into(), json!(name));
+                            }
+                            if let Some(ctx) = row.context {
+                                entry.insert("context".into(), json!(ctx));
+                            }
+                            if let Some(p) = &row.price {
+                                if let Ok(pv) = serde_json::to_value(p) {
+                                    entry.insert("price".into(), pv);
+                                }
+                            }
+                            pm.insert(id.clone(), Value::Object(entry));
+                            total += 1;
+                        }
+                        root.insert(plat.as_str().into(), Value::Object(pm));
+                    }
+                    let snap_v = Value::Object(root);
+                    let st = json!({
+                        "ok": true,
+                        "status": "ok",
+                        "fetched_at": now,
+                        "models": total,
+                        "error": null,
+                    });
+                    (snap_v, st)
+                }
+                Err(err) => {
+                    let mut root = prev
+                        .models_dev_raw
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    root.insert("status".into(), json!("error"));
+                    root.insert("error".into(), json!(err));
+                    let snap_v = Value::Object(root);
+                    let st = json!({
+                        "ok": false,
+                        "status": "error",
+                        "fetched_at": prev
+                            .models_dev_raw
+                            .as_ref()
+                            .and_then(|v| v.get("fetched_at"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "error": err,
+                    });
+                    (snap_v, st)
+                }
+            };
+
+            prices.update_snapshot(PriceCatalogSnapshot {
+                overrides_raw: prev.overrides_raw.clone(),
+                models_dev_raw: Some(next_raw.clone()),
+            });
+            if let Err(e) = store
+                .settings()
+                .set(SETTINGS_KEY_MODELS_DEV, &next_raw)
+                .await
+            {
+                tracing::warn!(error = %e, "[pricing] models.dev snapshot not persisted");
+            }
+            let prefixes = vm2_store::cache::table_prefixes(&["settings"]);
+            let _ = gw
+                .cache
+                .invalidate_prefixes_async(&prefixes, Some("models_dev_sync"))
+                .await;
+            gw.cache.publish_invalidation(&prefixes, Some(&gw.db)).await;
+            status
+        })
+    })
+}
+
+fn block<T: Send>(f: impl std::future::Future<Output = T> + Send) -> Option<T> {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            Some(tokio::task::block_in_place(|| h.block_on(f)))
+        }
+        _ => None,
+    }
+}
+
+fn now_iso() -> String {
+    vm2_slot::jscompat_local::time::iso_from_ms(vm2_jscompat::time::now_millis() as i64)
+}
+
+fn entry_to_json(e: &PriceCatalogEntry) -> Value {
+    json!({
+        "platform": e.platform.as_str(),
+        "id": e.id,
+        "name": e.name,
+        "context": e.context,
+        "effective": e.effective.as_ref().and_then(|p| serde_json::to_value(p).ok()),
+        "source": e.source,
+        "version": e.version,
+        "mode_sources": e.mode_sources,
+        "builtin": e.builtin.as_ref().and_then(|p| serde_json::to_value(p).ok()),
+        "models_dev": e.models_dev.as_ref().and_then(|p| serde_json::to_value(p).ok()),
+        "override": e.override_raw,
+        "override_key": e.override_key,
+        "diff": e.diff,
+        "in_policy": false,
+    })
+}
+
+/// P10 `PriceCatalog` backed by `kin-gateway`'s authoritative `gateway_upstream::pricing::PriceCatalog`.
+pub struct PanelPrices {
+    pub prices: Arc<PriceCatalog>,
+    pub store: vm2_store::Store,
+    pub gateway_store: Arc<GatewayStore>,
+    pub models_dev_url: String,
+}
+
+impl PanelPrices {
+    pub fn shared(
+        prices: Arc<PriceCatalog>,
+        store: vm2_store::Store,
+        gateway_store: Arc<GatewayStore>,
+        env: &vm2_core::EnvMap,
+    ) -> Arc<dyn vm2_panel::p10::PriceCatalog> {
+        Arc::new(Self {
+            prices,
+            store,
+            gateway_store,
+            models_dev_url: models_dev_url(env),
+        })
+    }
+
+    fn invalidate_settings_cache(&self) {
+        let gw = Arc::clone(&self.gateway_store);
+        tokio::spawn(async move {
+            let prefixes = vm2_store::cache::table_prefixes(&["settings"]);
+            let _ = gw
+                .cache
+                .invalidate_prefixes_async(&prefixes, Some("pricing_update"))
+                .await;
+            gw.cache.publish_invalidation(&prefixes, Some(&gw.db)).await;
+        });
+    }
+}
+
+#[async_trait::async_trait]
+impl vm2_panel::p10::PriceCatalog for PanelPrices {
+    fn entries(&self) -> Vec<Value> {
+        let now = vm2_jscompat::time::now_millis() as i64;
+        self.prices
+            .list_catalog(now)
+            .iter()
+            .map(entry_to_json)
+            .collect()
+    }
+
+    fn resolve(&self, id: &str) -> Option<Value> {
+        let now = vm2_jscompat::time::now_millis() as i64;
+        let r = self.prices.resolve_price(id, now)?;
+        Some(json!({
+            "id": r.id,
+            "platform": r.platform.as_str(),
+            "source": r.source,
+            "version": r.version,
+            "price": serde_json::to_value(&r.price).unwrap_or(Value::Null),
+        }))
+    }
+
+    fn models_dev_status(&self) -> Value {
+        let snap = self.prices.snapshot();
+        match snap.models_dev_raw.as_ref() {
+            None => json!({
+                "fetched_at": null,
+                "status": "never",
+                "error": null,
+                "models": 0,
+            }),
+            Some(raw) => {
+                let parsed = parse_models_dev_json(raw);
+                let count: usize = parsed.by_platform.iter().map(BTreeMap::len).sum();
+                json!({
+                    "fetched_at": parsed.fetched_at,
+                    "status": parsed.status.unwrap_or_else(|| if count > 0 { "ok".into() } else { "empty".into() }),
+                    "error": parsed.error,
+                    "models": count,
+                })
+            }
+        }
+    }
+
+    fn overrides(&self) -> Value {
+        let snap = self.prices.snapshot();
+        let mut out = Map::with_capacity(snap.overrides_raw.len());
+        for (k, v) in &snap.overrides_raw {
+            out.insert(k.clone(), v.clone());
+        }
+        Value::Object(out)
+    }
+
+    fn set_override(&self, key: &str, price: &Value) -> Result<(), String> {
+        let clean_key = key.trim();
+        if clean_key.is_empty() {
+            return Err("override key is required".into());
+        }
+        let platform_hint = clean_key
+            .split_once(':')
+            .and_then(|(p, _)| PricingPlatform::from_key(p))
+            .or_else(|| gateway_upstream::pricing::platform_of_model(clean_key));
+
+        let snap = self.prices.snapshot();
+        let mut next_overrides = snap.overrides_raw.clone();
+        if price.is_null() {
+            next_overrides.remove(clean_key);
+        } else {
+            let _validated = validate_price_json(price, platform_hint)?;
+            let mut row = price.as_object().cloned().unwrap_or_default();
+            row.insert("updated_at".into(), json!(now_iso()));
+            next_overrides.insert(clean_key.to_owned(), Value::Object(row));
+        }
+
+        let next_json = Value::Object(
+            next_overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        self.prices.update_snapshot(PriceCatalogSnapshot {
+            overrides_raw: next_overrides,
+            models_dev_raw: snap.models_dev_raw.clone(),
+        });
+
+        let st = self.store.clone();
+        let persisted =
+            block(async move { st.settings().set(SETTINGS_KEY_OVERRIDES, &next_json).await });
+        if let Some(Err(e)) = persisted {
+            tracing::warn!(error = %e, "[pricing] price override not persisted");
+            return Err(format!("failed to persist price override: {e}"));
+        }
+        self.invalidate_settings_cache();
+        Ok(())
+    }
+
+    async fn sync_models_dev(&self) -> Value {
+        let apply = models_dev_apply(
+            self.prices.clone(),
+            self.store.clone(),
+            self.gateway_store.clone(),
+        );
+        let mut sync = vm2_jobports::catalog::CatalogSync::new(apply);
+        sync.url = self.models_dev_url.clone();
+        sync.models_dev().await
+    }
+}
+
+/// `vm2_panel::usage::PriceEngine` over the shared `gateway_upstream::pricing::PriceCatalog`
+/// so `POST /api/panel/pricing/reprice` uses the exact same pricing rules as the data plane.
+pub struct GatewayPriceEngine(pub Arc<PriceCatalog>);
+
+impl PriceEngine for GatewayPriceEngine {
+    fn cost_columns(&self, row: &Value, model: &str, at_ms: i64) -> CostColumns {
+        let mut input = UnifiedPricingInput::from_wire_usage_json(row);
+        if let Some(ws) = row
+            .get("web_search_requests")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+        {
+            input.web_search_requests = ws;
+        }
+        if let Some(sp) = row
+            .get("speed")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            input.speed = Some(sp.to_owned());
+        }
+        if let Some(tier) = row
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            input.service_tier = Some(tier.to_owned());
+        }
+        if let Some(via) = row
+            .get("via")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            input.channel = PricingChannelContext {
+                via: Some(via.to_owned()),
+                auth_method: row
+                    .get("auth_method")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            };
+        }
+        let img_in = row
+            .get("image_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let img_out = row
+            .get("image_output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let img_cr = row
+            .get("image_cache_read_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if img_in > 0 || img_out > 0 || img_cr > 0 {
+            let img_model = row
+                .get("image_model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let only = input.input_tokens == 0
+                && input.output_tokens == 0
+                && input.cache_read_tokens == 0
+                && input.cache_creation_tokens == 0;
+            let mut img = ImageUsageInput::from_usage_json(row, img_model, only);
+            if img.image_input_tokens.unwrap_or(0) == 0 && img_in > 0 {
+                img.image_input_tokens = Some(img_in);
+            }
+            if img.output_image_tokens.unwrap_or(0) == 0 && img_out > 0 {
+                img.output_image_tokens = Some(img_out);
+            }
+            if img.cached_input_tokens.unwrap_or(0) == 0 && img_cr > 0 {
+                img.cached_input_tokens = Some(img_cr);
+            }
+            input.image = Some(img);
+        }
+        if let Some(adv) = row.get("advisor_usage").or_else(|| row.get("iterations")) {
+            let parsed = advisor_usage_from_iterations_json(adv);
+            if !parsed.is_empty() {
+                input.advisor_usage = parsed;
+            }
+        }
+        let cols = self.0.cost_columns_from_usage(model, &input, at_ms);
+        CostColumns {
+            input_cost: cols.input_cost,
+            output_cost: cols.output_cost,
+            cache_read_cost: cols.cache_read_cost,
+            cache_creation_cost: cols.cache_creation_cost,
+            web_search_cost: cols.web_search_cost,
+            image_cost: cols.image_cost,
+            advisor_cost: cols.advisor_cost,
+            total_cost: cols.total_cost,
+            pricing_model: cols.pricing_model,
+            price_source: cols.price_source,
+            price_version: cols.price_version,
+            long_context: cols.long_context,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------ scope slots
+
+/// The risk page's scope inventory slots (`jevScopeInventory`).
+pub struct ScopeSlots {
+    pub vm_store: Arc<vm2_slot::vm_file::VmStore>,
+    pub state: std::sync::OnceLock<vm2_panel::PanelState>,
+}
+
+#[async_trait::async_trait]
+impl vm2_panel::p5::ScopeVms for ScopeSlots {
+    async fn vms_with_quota(&self) -> Vec<Value> {
+        let snap = match self.state.get().and_then(|s| s.p10.clone()) {
+            Some(d) => d.accounts.snapshot().await,
+            None => Value::Object(Map::new()),
+        };
+        let now = vm2_jscompat::time::now_millis();
+        vm2_slot::vm_file::scan_vm_records(&self.vm_store.vms_dir())
+            .0
+            .iter()
+            .map(|(_, vm)| {
+                let full = vm2_slot::json_bridge::to_serde(
+                    &vm2_slot::jscompat_local::json::JsValue::Object(vm.clone()),
+                );
+                let mut summary = vm2_panel::handlers::slots::summary::summarize_vm(&full, now);
+                let quota = vm2_panel::p10::pools::find_account_in(&snap, &summary)
+                    .and_then(|a| a.get("unified"))
+                    .filter(|u| vm2_panel::handlers::slots::js::truthy(Some(u)))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                if let Value::Object(m) = &mut summary {
+                    m.insert("quota".into(), quota);
+                }
+                summary
+            })
+            .collect()
+    }
+}
+
+// ------------------------------------------------------------------------------ outbound profile
+
+/// P7's `RoutingView` = `buildOutboundProfile(ctx.routingConfig)` backed by `gateway-proto`'s
+/// three-tier `SpecRegistry` (zero `vm2-dataplane` dependency).
+pub struct OutboundProfile {
+    pub routing: Arc<dyn Fn() -> Value + Send + Sync>,
+    pub spec_registry: Arc<SpecRegistry>,
+}
+
+const SAMPLE_MODEL: &str = "claude-opus-5-5";
+
+fn is_legacy_haiku(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("haiku-3") || lower.contains("3-5-haiku") || lower.contains("3-haiku")
+}
+
+impl vm2_panel::p7::RoutingView for OutboundProfile {
+    fn outbound_profile(&self) -> Value {
+        let routing = (self.routing)();
+        let js = vm2_slot::json_bridge::from_serde(&routing);
+        let preset = vm2_slot::kernel_config::resolve_slot_persona_preset(
+            &vm2_slot::jscompat_local::json::JsValue::Object(Default::default()),
+            &js,
+        );
+        let cli_version = vm2_slot::kernel_config::profile_cli_version(preset);
+        let entrypoint = vm2_slot::kernel_config::cc_entrypoint_from_routing(&js);
+        let spec = self.spec_registry.spec();
+        let beta_key = if is_legacy_haiku(SAMPLE_MODEL) {
+            "haiku_legacy"
+        } else {
+            "default"
+        };
+        let betas = spec
+            .wire_defaults
+            .default_betas
+            .get(beta_key)
+            .or_else(|| spec.wire_defaults.default_betas.get("default"))
+            .map(|list| list.join(","))
+            .unwrap_or_default();
+        let ua = format!("claude-cli/{cli_version} (external, {entrypoint})");
+        json!({
+            "preset": preset,
+            "cli_version": cli_version,
+            "cc_entrypoint": entrypoint,
+            "user_agent": ua,
+            "anthropic_beta": betas,
+            "beta_sample_model": SAMPLE_MODEL,
+        })
+    }
+}
+
+/// `slotEngine(vm, routing)`: Codex slots answer `"codex"`, Claude slots answer `"rust"`.
+pub fn slot_engine(vm: &Value, _routing: &Value) -> &'static str {
+    if vm2_schedcfg::codex::is_codex_vm(vm) {
+        "codex"
+    } else {
+        "rust"
+    }
+}
+
+/// Leader startup hydration: backfill missing lifecycle owner IDs and bootstrap the env admin
+/// (`KIN_ADMIN_USER` / `KIN_ADMIN_PASSWORD`) into PG `users` before anyone signs in.
+pub async fn boot(store: &vm2_store::Store, state: &vm2_panel::PanelState) {
+    if let Err(e) = store
+        .credential_lifecycles()
+        .backfill_missing_owner_user_ids()
+        .await
+    {
+        tracing::warn!(error = %e, "[lifecycle] owner backfill failed");
+    }
+    let admin = &state.config.admin;
+    if admin.password.is_empty() {
+        return;
+    }
+    let _ = vm2_panel::auth::bootstrap_env_admin(
+        state,
+        &admin.username,
+        &admin.password,
+        vm2_jscompat::time::now_millis() as i64,
+    )
+    .await;
+    // Host-side recovery for #4436: an install still on the public factory password can no longer
+    // sign in, so a new VM2API_ADMIN_PASSWORD in the 0600 .env plus a restart rotates it here.
+    vm2_panel::auth::rotate_public_default_admin_password(state).await;
+}
+
+/// Per-slot active lifecycle summaries for `/api/panel/vms`.
+pub async fn slot_lifecycles(
+    store: &vm2_store::Store,
+    records: &[Value],
+) -> Option<std::collections::HashMap<String, Value>> {
+    let mut ids: Vec<String> = Vec::new();
+    for r in records {
+        if let Some(id) = clean(r.get("id")) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    let found = store
+        .credential_lifecycles()
+        .list_active_by_slots(&ids)
+        .await
+        .ok()?;
+    let now = vm2_jscompat::time::now_millis();
+    Some(
+        ids.into_iter()
+            .map(|id| {
+                let v = found
+                    .get(&id)
+                    .and_then(|l| serde_json::to_value(l).ok())
+                    .and_then(|row| {
+                        vm2_panel::handlers::slots::lifecycle_view::format_lifecycle_summary(
+                            &row, now,
+                        )
+                    })
+                    .unwrap_or(Value::Null);
+                (id, v)
+            })
+            .collect(),
+    )
+}
+
+/// Slot drawer lifecycle detail (`credential_lifecycle` / `credential_aggregate` / `credential_history`).
+pub async fn slot_lifecycle_detail(
+    store: &vm2_store::Store,
+    slot_id: &str,
+    now_ms: f64,
+) -> Option<Value> {
+    use vm2_panel::handlers::slots::lifecycle_view::format_lifecycle_summary;
+    let canonical = clean(Some(&Value::String(slot_id.to_owned())))?;
+    let repo = store.credential_lifecycles();
+    let to_v =
+        |l: &vm2_store::repos::credential_lifecycles::Lifecycle| serde_json::to_value(l).ok();
+    let active = repo.get_active_by_slot(&canonical).await.ok()?;
+    let active_v = active.as_ref().and_then(to_v);
+    let credential_lifecycle = active_v
+        .as_ref()
+        .and_then(|r| format_lifecycle_summary(r, now_ms))
+        .unwrap_or(Value::Null);
+    let mut rows: Vec<Value> = repo
+        .list_by_slot(&canonical, false, Some(50.0), None)
+        .await
+        .ok()?
+        .iter()
+        .filter_map(to_v)
+        .collect();
+    rows.sort_by(|a, b| {
+        let (x, y) = (
+            a.get("loaded_at").and_then(Value::as_str).unwrap_or(""),
+            b.get("loaded_at").and_then(Value::as_str).unwrap_or(""),
+        );
+        y.cmp(x)
+    });
+    rows.truncate(50);
+    let history: Vec<Value> = rows
+        .iter()
+        .map(|r| format_lifecycle_summary(r, now_ms).unwrap_or(Value::Null))
+        .collect();
+    let agg_key = active
+        .as_ref()
+        .map(|a| a.credential_key.clone())
+        .filter(|k| !k.is_empty())
+        .or_else(|| {
+            history
+                .first()
+                .and_then(|h| h.get("credential_key"))
+                .and_then(Value::as_str)
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned)
+        });
+    let credential_aggregate = match agg_key {
+        None => Value::Null,
+        Some(key) => {
+            let db = repo.aggregate_by_credential_key(&key).await.ok()?;
+            match db {
+                None => Value::Null,
+                Some(mut agg) => {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut open_ms = 0i64;
+                    for l in repo.list_active(None).await.ok()? {
+                        if !seen.insert(l.slot_id.clone()) || l.credential_key != key {
+                            continue;
+                        }
+                        let since = l
+                            .active_since
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .and_then(vm2_panel::handlers::slots::js::date_parse)
+                            .filter(|n| n.is_finite());
+                        if let Some(s) = since
+                            && l.status == "active"
+                            && now_ms > s
+                        {
+                            open_ms += (now_ms - s).floor() as i64;
+                        }
+                    }
+                    if open_ms > 0 {
+                        let cur = agg.get("active_ms").and_then(Value::as_i64).unwrap_or(0);
+                        agg["active_ms"] = Value::from(cur + open_ms);
+                    }
+                    agg
+                }
+            }
+        }
+    };
+    Some(json!({
+        "credential_lifecycle": credential_lifecycle,
+        "credential_aggregate": credential_aggregate,
+        "credential_history": history,
+    }))
+}
+
+/// Prefetch PG `slot_identities` for the slot list.
+pub async fn slot_identity_map(
+    store: &vm2_store::Store,
+    records: &[Value],
+) -> Option<std::collections::HashMap<String, Value>> {
+    let ids: Vec<String> = records.iter().filter_map(|r| clean(r.get("id"))).collect();
+    let found = store.slot_identities().list_by_ids(&ids).await.ok()?;
+    Some(
+        ids.into_iter()
+            .filter_map(|id| {
+                let i = found.get(&id)?;
+                Some((
+                    id,
+                    json!({
+                        "slot_id": i.slot_id,
+                        "raw_id": i.raw_id,
+                        "provider": i.provider,
+                        "slot_seq": i.slot_seq,
+                        "slot_code": i.slot_code,
+                        "email": i.email,
+                        "display_name": i.display_name,
+                        "active": i.active,
+                        "created_at": i.created_at,
+                        "updated_at": i.updated_at,
+                    }),
+                ))
+            })
+            .collect(),
+    )
+}
+
+/// `GET /api/panel/persona/preview-vars` backed by `vm2-sched-helpers`.
+pub struct PersonaPreviewVars;
+
+impl vm2_panel::p10::PersonaPreview for PersonaPreviewVars {
+    fn preview_vars(&self, timezone: &str, model: &str) -> Option<Value> {
+        Some(vm2_sched_helpers::dataplane::persona_preview::persona_preview_vars(timezone, model))
+    }
+}
+
+/// `getUsageHistoryBackfill()`: the settings row of the one-time backfill (`None` before it ran).
+pub async fn usage_history(store: &vm2_store::Store) -> Option<Value> {
+    store
+        .settings()
+        .get(USAGE_HISTORY_BACKFILL_KEY)
+        .await
+        .ok()
+        .flatten()
+        .filter(Value::is_object)
+}

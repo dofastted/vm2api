@@ -167,7 +167,7 @@ export const DEFAULT_GOOGLE_AI_PLAN_CONFIG: GoogleAiPlanConfigView = {
   custom_headers: {},
   system_prompt_mode: 'passthrough',
   system_prompt_text: '',
-  header_timeout_ms: 120_000,
+  header_timeout_ms: 180_000,
   stream_idle_timeout_ms: 180_000,
   oauth_timeout_ms: 600_000,
 }
@@ -247,6 +247,15 @@ export function googleAiPlanStatusQueryOptions() {
     retry: false,
     staleTime: 10_000,
   }
+}
+
+/** Node-only installs (kin-gateway disabled) answer `{ supported: false }`. */
+export function isGoogleAiPlanUnsupported(raw: unknown): boolean {
+  return (
+    !!raw &&
+    typeof raw === 'object' &&
+    (raw as { supported?: unknown }).supported === false
+  )
 }
 
 export function normalizeGoogleAiPlanStatus(
@@ -372,17 +381,25 @@ function CopyableEndpoint({ label, value }: { label: string; value: string }) {
  * Per-account Google AI Plan transport selector + OAuth PKCE/DPoP binding + proxy probe + test chat.
  * Works identically for BOTH shared CRAGGemini accounts and standalone Google AI Plan accounts.
  */
-export function GoogleAiPlanAccountCard({
-  envId,
-  standalone = false,
-  title,
-  onDeleteStandalone,
-}: {
+type GoogleAiPlanAccountCardProps = {
   envId: string
   standalone?: boolean
   title?: string
   onDeleteStandalone?: (id: string) => void
-}) {
+}
+
+export function GoogleAiPlanAccountCard(props: GoogleAiPlanAccountCardProps) {
+  const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
+  if (isGoogleAiPlanUnsupported(statusQuery.data)) return null
+  return <GoogleAiPlanAccountCardBody {...props} />
+}
+
+function GoogleAiPlanAccountCardBody({
+  envId,
+  standalone = false,
+  title,
+  onDeleteStandalone,
+}: GoogleAiPlanAccountCardProps) {
   const queryClient = useQueryClient()
   const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
   const status = normalizeGoogleAiPlanStatus(statusQuery.data)
@@ -897,6 +914,12 @@ export function GoogleAiPlanAccountCard({
  * - Manages standalone Google AI Plan accounts (usable with zero CRAGGemini host dependency)
  */
 export function GoogleAiPlanConfigSection() {
+  const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
+  if (isGoogleAiPlanUnsupported(statusQuery.data)) return null
+  return <GoogleAiPlanConfigSectionBody />
+}
+
+function GoogleAiPlanConfigSectionBody() {
   const queryClient = useQueryClient()
   const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
   const status = normalizeGoogleAiPlanStatus(statusQuery.data)
@@ -971,7 +994,10 @@ export function GoogleAiPlanConfigSection() {
       custom_headers: parsedHeaders,
       system_prompt_mode: draft.system_prompt_mode,
       system_prompt_text: draft.system_prompt_text,
-      header_timeout_ms: Number(draft.header_timeout_ms) || 120_000,
+      // Unchanged = keep following Gemini 首字节超时 (gemini.pool.first_byte_timeout_ms).
+      ...(Number(draft.header_timeout_ms) !== serverCfg.header_timeout_ms
+        ? { header_timeout_ms: Number(draft.header_timeout_ms) || 180_000 }
+        : {}),
       stream_idle_timeout_ms: Number(draft.stream_idle_timeout_ms) || 180_000,
       oauth_timeout_ms: Number(draft.oauth_timeout_ms) || 600_000,
     })
@@ -1227,6 +1253,9 @@ export function GoogleAiPlanConfigSection() {
               <Label htmlFor='gap-hdr-timeout' className='text-xs'>
                 首响应头超时 (ms)
               </Label>
+              <p className='text-[11px] text-muted-foreground'>
+                未单独设置时跟随 Gemini「首字节超时」（默认 180s）
+              </p>
               <Input
                 id='gap-hdr-timeout'
                 type='number'
@@ -1302,6 +1331,15 @@ export function GoogleAiPlanConfigSection() {
               <p className='text-xs text-muted-foreground'>
                 已有 CRAGGemini
                 账号可在各自「账号详情」页直接绑定并切换链路；也可在此创建独立账号专供官方转发接入点。
+              </p>
+              <p className='rounded-md border bg-muted/40 px-2.5 py-1.5 text-xs text-muted-foreground'>
+                调度范围提示：独立 Google AI Plan
+                账号目前仅参与内置虚拟池调度，暂不支持加入自建分组池；与{' '}
+                <code className='font-mono'>strict_pool</code> 密钥配合使用{' '}
+                <code className='font-mono'>/v1/google-ai-plan</code>{' '}
+                时，请为目标分组池内的 CRAGGemini 账号绑定 Google AI Plan
+                授权，或将密钥切回{' '}
+                <code className='font-mono'>legacy_scope</code>。
               </p>
             </div>
             <div className='flex flex-wrap gap-2'>

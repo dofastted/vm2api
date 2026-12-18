@@ -123,7 +123,7 @@ function render(gemini?: Parameters<typeof ProxyList>[0]['gemini']) {
 }
 
 function geminiPart(html: string) {
-  const at = html.indexOf('aria-label="Gemini 代理席位"')
+  const at = html.indexOf('aria-label="Gemini 代理环境名额"')
   return at < 0 ? '' : html.slice(at)
 }
 
@@ -144,7 +144,7 @@ function geminiTable(filter: ProxyFilter = 'all', query = '') {
 describe('Gemini table on the proxy page', () => {
   it('lists seats per row and the Gemini environment on it; local egress is left out', () => {
     const gemini = geminiPart(render(geminiTable()))
-    expect(gemini).toContain('Gemini · 席位 1/3')
+    expect(gemini).toContain('Gemini · 环境名额 1/3')
     expect(gemini).toContain('data-gemini-proxy="px-a"')
     expect(gemini).toContain('data-gemini-proxy="px-b"')
     expect(gemini).toContain('data-gemini-proxy="px-c"')
@@ -161,7 +161,7 @@ describe('Gemini table on the proxy page', () => {
       '地区',
       '状态',
       '延迟',
-      '席位',
+      '环境名额',
       '已绑 Gemini',
     ]) {
       expect(gemini).toContain(`>${label}<`)
@@ -172,8 +172,8 @@ describe('Gemini table on the proxy page', () => {
   })
 
   it('is not shown without Gemini seats', () => {
-    expect(render()).not.toContain('Gemini 代理席位')
-    expect(render(null)).not.toContain('Gemini 代理席位')
+    expect(render()).not.toContain('Gemini 代理环境名额')
+    expect(render(null)).not.toContain('Gemini 代理环境名额')
   })
 
   it('「有空位 / 已满」 use Gemini seats in the Gemini table', () => {

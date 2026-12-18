@@ -7,6 +7,8 @@ type Authorization = {
     'unverified' | 'authorizing' | 'authorized' | 'reauth_required' | 'disabled'
   auth_method: 'oauth' | 'api_key'
   oauth_imported?: boolean
+  /** Post-login onboarding; absent on environments authorized before it existed. */
+  onboarding?: { status: 'pending' | 'running' | 'completed' | 'failed' } | null
 }
 
 type LastInference = {
@@ -220,9 +222,15 @@ export function geminiAuthorizationLabel(environment: Authorization): string {
       return apiKey ? '等待配置 API Key' : '等待 Google 授权'
     case 'authorized':
       if (apiKey) return '已配置 API Key'
-      return environment.oauth_imported
-        ? '已导入 OAuth 凭证'
-        : '已完成官方 Google 授权'
+      if (environment.oauth_imported) return '已导入 OAuth 凭证'
+      if (environment.onboarding?.status === 'failed')
+        return '已授权 · 接入验证未通过（不可调度）'
+      if (
+        environment.onboarding &&
+        environment.onboarding.status !== 'completed'
+      )
+        return '已授权 · 接入验证中（暂不可调度）'
+      return '已完成官方 Google 授权'
     default:
       return apiKey ? '未配置 API Key' : '未授权'
   }
@@ -286,7 +294,7 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   gemini_sandbox_apparmor_restricted: '宿主 AppArmor 限制了 Gemini 沙箱',
   gemini_sandbox_unavailable: '宿主非特权沙箱不可用',
   gemini_host_resource_exhausted: '宿主机文件描述符耗尽（EMFILE/ENFILE）',
-  license_required: '未绑定 CRAGGemini 订阅席位',
+  license_required: '未绑定 CRAGGemini 订阅授权名额',
   license_expired: 'CRAGGemini 订阅许可已过期',
   license_not_yet_valid: 'CRAGGemini 许可尚未生效',
   license_invalid: 'CRAGGemini 许可无效',
@@ -923,17 +931,17 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_host_resource_exhausted:
     '处理方式：宿主机文件描述符耗尽（EMFILE/ENFILE），请重启 vm2api-gemini 服务并检查 Unix 控制连接池是否泄漏。',
   license_required:
-    '处理方式：请在「账号」页为当前环境绑定可用的 CRAGGemini 订阅席位。',
+    '处理方式：请在「账号」页为当前环境绑定可用的 CRAGGemini 订阅授权名额。',
   license_expired:
     '处理方式：CRAGGemini 订阅已过期，请前往订阅页续费或兑换新码后再试。',
   license_not_yet_valid:
     '处理方式：请核对宿主机系统时间与 CRAGGemini 许可生效时间。',
   license_invalid:
-    '处理方式：请确认 CRAGGemini 宿主订阅已激活且未处于同步中，然后在「账号」页点击「重新绑定 CRAG 席位」，或前往「设置 → Gemini 维护」检查载荷与宿主订阅目录。',
+    '处理方式：请确认 CRAGGemini 宿主订阅已激活且未处于同步中，然后在「账号」页点击「重新绑定 CRAG 授权名额」，或前往「设置 → Gemini 维护」检查载荷与宿主订阅目录。',
   license_binding_mismatch:
-    '处理方式：许可与当前环境设备或宿主机名单不一致，请在「账号」页点击「重新绑定 CRAG 席位」。',
+    '处理方式：许可与当前环境设备或宿主机名单不一致，请在「账号」页点击「重新绑定 CRAG 授权名额」。',
   license_payload_key_mismatch:
-    '处理方式：CRAGGemini 载荷密钥已更新，请在「账号」页点击「重新绑定 CRAG 席位」以换签当前版本许可。',
+    '处理方式：CRAGGemini 载荷密钥已更新，请在「账号」页点击「重新绑定 CRAG 授权名额」以换签当前版本许可。',
   license_unconfigured:
     '处理方式：请先在「订阅 CRAG」或「导入 → Gemini」完成 CRAGGemini 兑换与激活。',
   gemini_subscription_sync_pending:
@@ -980,8 +988,37 @@ export function geminiInferenceErrorAction(
 
 const SAFE_FORMS_PATH = /^\/[A-Za-z0-9_-]{6,64}$/
 
+export function safeGeminiDetail(value: string): string {
+  const plain = value.replace(/\\\//g, '/')
+  if (/%[a-f\d]{2}|\\u[a-f\d]{4}/i.test(plain)) return '[redacted]'
+  return plain.replace(
+    /bearer\s+\S+|(?:ya29\.|1\/\/|4\/0|AIza|eyJ[\w-]+\.)[^\s"'<>]*|postgres(?:ql)?:\/\/[^\s"'<>]+|[a-z][a-z\d+.-]*:\/\/[^\s/"'<>]*@[^\s"'<>]*|(?:code|access[_-]?token|refresh[_-]?token|id[_-]?token|client_secret|password)[\\"']*\s*[:=]\s*.*/gi,
+    '[redacted]'
+  )
+}
+
+function passiveGoogleAction(value: string) {
+  const [path, query, ...extra] = value.trim().split('?')
+  return (
+    !extra.length &&
+    /^https:\/\/(?:accounts\.google\.com|support\.google\.com|forms\.gle)\/[a-zA-Z\d._~/-]+$/.test(
+      path
+    ) &&
+    safeGeminiDetail(value) === value &&
+    (query === undefined ||
+      query
+        .split('&')
+        .every((item) =>
+          /^(?:(?:plt|sarp|scc|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+|authuser|continue=https:\/\/developers\.google\.com\/gemini-code-assist\/auth\/[A-Za-z0-9._~/-]+)$/.test(
+            item
+          )
+        ))
+  )
+}
+
 export function safeGoogleValidationUrl(value?: string | null): string | null {
   if (typeof value !== 'string' || !value || value.length > 2048) return null
+  if (!passiveGoogleAction(value)) return null
   try {
     const parsed = new URL(value.trim())
     if (
@@ -999,6 +1036,7 @@ export function safeGoogleValidationUrl(value?: string | null): string | null {
 
 export function safeGoogleAppealUrl(value?: string | null): string | null {
   if (typeof value !== 'string' || !value || value.length > 2048) return null
+  if (!passiveGoogleAction(value)) return null
   try {
     const parsed = new URL(value.trim())
     if (parsed.username || parsed.password || parsed.hash) return null
@@ -1159,6 +1197,8 @@ const UNSCHEDULABLE_REASON_LABELS: Readonly<Record<string, string>> = {
   client_unsupported: '客户端版本不受支持 · 已暂停调度',
   error: '账号检查失败 · 已暂停调度',
   partial: '账号信息不完整 · 已暂停调度',
+  onboarding_in_progress: '接入验证中（暂不可调度）',
+  onboarding_failed: '接入验证未通过（不可调度）',
 }
 
 const BANNED_UNSCHEDULABLE_REASONS = new Set([
@@ -1363,6 +1403,11 @@ function candidateBlocker(
       environment.unschedulable.detail
     )
   }
+  if (environment.onboarding && environment.onboarding.status !== 'completed') {
+    return environment.onboarding.status === 'failed'
+      ? UNSCHEDULABLE_REASON_LABELS.onboarding_failed
+      : UNSCHEDULABLE_REASON_LABELS.onboarding_in_progress
+  }
   const googleBadge = geminiGoogleAccountBadge(environment)
   if (googleBadge) {
     return googleBadge.label
@@ -1381,7 +1426,7 @@ function candidateBlocker(
     return code &&
       Object.prototype.hasOwnProperty.call(INFERENCE_ERROR_LABELS, code)
       ? INFERENCE_ERROR_LABELS[code]
-      : '未绑定 CRAGGemini 订阅席位'
+      : '未绑定 CRAGGemini 订阅授权名额'
   }
   if (environment.models_discovered !== true) return '尚未拉取模型，不能调度'
   if (!environment.models.length) return '未发现可调用模型'
@@ -1433,13 +1478,16 @@ export function geminiAccountStatus(
   const quotaExhausted = environment.quota_status?.state === 'exhausted'
 
   const googleBadge = geminiGoogleAccountBadge(environment)
+  const onboardingGated = Boolean(
+    environment.onboarding && environment.onboarding.status !== 'completed'
+  )
 
-  // A persisted ban / verification block (unschedulable) wins over 调度关: see geminiSlot.
+  // A persisted ban / verification block / onboarding gate wins over 调度关: see geminiSlot.
   if (
     environment.schedulable === false &&
     !(
       auth === 'authorized' &&
-      (environment.unschedulable?.reason || googleBadge)
+      (environment.unschedulable?.reason || googleBadge || onboardingGated)
     )
   ) {
     availability = 'unavailable'
@@ -1540,9 +1588,17 @@ export function geminiAccountStatus(
           ? '额度触线'
           : environment.restrict_reasons?.includes('rate_limited_429')
             ? '429 限流'
-            : environment.restrict_reasons?.includes('seats_full')
-              ? '席位已满'
-              : '受限')
+            : environment.restrict_reasons?.includes('concurrency_full')
+              ? '同时请求数已满'
+              : environment.restrict_reasons?.includes('kernel_busy')
+                ? '内核会话槽已满'
+                : environment.restrict_reasons?.includes('rpm_full')
+                  ? '每分钟请求数已满'
+                  : environment.restrict_reasons?.includes('sessions_full')
+                    ? '对话窗口满'
+                    : environment.restrict_reasons?.includes('seats_full')
+                      ? '环境名额已满'
+                      : '受限')
     }
     if (tone.cls === 'ok' || tone.cls === 'none') {
       tone = { key: 'cool', cls: 'caution', text: restrictReason }

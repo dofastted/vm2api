@@ -1,11 +1,11 @@
 import { useMemo } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
-import { fmtNum, fmtUsd, usedPctOf } from '@/lib/format'
-import { windowProbed } from '@/lib/pool-quota'
+import { fmtNum, fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isRestrictedSchedule } from '@/lib/vm-status'
-import { vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
+import { sumVmLifetimeUsage, vmTodayStats, vmWeekOutcome } from '@/lib/vm-usage'
+import { useNow } from '@/hooks/use-now'
 import {
   Tooltip,
   TooltipContent,
@@ -14,6 +14,7 @@ import {
 import {
   ZONES,
   emptyZoneCounts,
+  vmWindows,
   zoneOf,
   type VmZone,
   type VmZoneFilter,
@@ -38,7 +39,7 @@ type Pulse = {
   todayCost: number
   todayReq: number
   todayTok: number
-  weekCost: number
+  lifetimeCost: number
   /** 今日花得最多的槽位，null 表示全队今天都没花钱。 */
   topBurner: { name: string; cost: number } | null
   weekKnown: boolean
@@ -46,7 +47,11 @@ type Pulse = {
   weekFail: number
 }
 
-function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
+function computePulse(
+  vms: Vm[],
+  now: number,
+  accounts?: UsageAccountRow[]
+): Pulse {
   const counts = emptyZoneCounts()
   let restricted = 0
   const headroom = [0, 0, 0, 0, 0]
@@ -54,7 +59,6 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
   let todayCost = 0
   let todayReq = 0
   let todayTok = 0
-  let weekCost = 0
   let weekSuccess = 0
   let weekFail = 0
   let weekKnown = false
@@ -63,8 +67,9 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
   for (const vm of vms) {
     counts[zoneOf(vm)] += 1
     if (isRestrictedSchedule(vm)) restricted += 1
-    if (vm.has_token && (!vm.gemini || windowProbed(vm, '7d'))) {
-      const remain = Math.max(0, 100 - usedPctOf(vm, '7d'))
+    const used = vmWindows(vm, now).find((w) => w.key === '7d')?.pct
+    if (used != null) {
+      const remain = Math.max(0, 100 - used)
       remains.push(remain)
       headroom[Math.min(4, Math.floor(remain / 20))] += 1
     }
@@ -76,7 +81,6 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
       topBurner = { name: vm.name || vm.id, cost: today.today }
     }
     const week = vmWeekOutcome(vm, accounts)
-    weekCost += week.cost
     if (week.known) {
       weekKnown = true
       weekSuccess += week.success
@@ -101,7 +105,7 @@ function computePulse(vms: Vm[], accounts?: UsageAccountRow[]): Pulse {
     todayCost,
     todayReq,
     todayTok,
-    weekCost,
+    lifetimeCost: sumVmLifetimeUsage(vms, accounts).cost,
     topBurner,
     weekKnown,
     weekSuccess,
@@ -160,7 +164,11 @@ export function FleetPulse({
   onFilter: (next: VmZoneFilter) => void
   className?: string
 }) {
-  const pulse = useMemo(() => computePulse(vms, accounts), [vms, accounts])
+  const now = useNow()
+  const pulse = useMemo(
+    () => computePulse(vms, now, accounts),
+    [vms, now, accounts]
+  )
   const segments = ZONES.filter((z) => pulse.counts[z.key] > 0)
   const focused = filter !== 'all'
   const headroomMax = Math.max(...pulse.headroom, 1)
@@ -293,7 +301,7 @@ export function FleetPulse({
         className='xl:col-span-2'
         meta={
           <span className='text-[11px] text-muted-foreground tabular-nums'>
-            7 天窗口 {fmtUsd(pulse.weekCost, 2)}
+            全周期总消耗 {fmtUsd(pulse.lifetimeCost, 2)}
           </span>
         }
       >

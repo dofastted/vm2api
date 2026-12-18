@@ -1,0 +1,191 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/scheduler/credential-health",
+    "crates/scheduler/scheduler-proto",
+    "crates/scheduler/scheduler-core",
+    "crates/scheduler/scheduler-daemon",
+    "crates/gateway/gateway-store",
+    "crates/gateway/gateway-risk",
+    "crates/gateway/gateway-ir",
+    "crates/gateway/gateway-proto",
+    "crates/gateway/gateway-sanitize",
+    "crates/gateway/gateway-platform",
+    "crates/gateway/gateway-upstream",
+    "crates/gateway/gateway-bin",
+    "crates/proxy/proxy-core",
+    "crates/proxy/proxy-daemon",
+    "crates/control-plane/vm2-jscompat",
+    "crates/control-plane/vm2-core",
+    "crates/control-plane/vm2-sched-helpers",
+    "crates/control-plane/vm2-schedcfg",
+    "crates/control-plane/vm2-admission",
+    "crates/control-plane/vm2-review",
+    "crates/control-plane/vm2-risk",
+    "crates/control-plane/vm2-gate",
+    "crates/control-plane/vm2-jobs",
+    "crates/control-plane/vm2-store",
+    "crates/control-plane/vm2-oauth",
+    "crates/control-plane/vm2-crag",
+    "crates/control-plane/vm2-slot",
+    "crates/control-plane/vm2-slotjobs",
+    "crates/control-plane/vm2-cluster",
+    "crates/control-plane/vm2-catalog",
+    "crates/control-plane/vm2-panel",
+    "crates/control-plane/vm2-gemini-admin",
+    "crates/control-plane/vm2-kernelops",
+    "crates/control-plane/vm2-hostports",
+    "crates/control-plane/vm2-jobports",
+    "crates/control-plane/vm2-monitors",
+    "crates/control-plane/vm2-notify",
+    "crates/control-plane/vm2-proxyprobe",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Internal workspace crates
+credential-health = { path = "crates/scheduler/credential-health" }
+scheduler-proto = { path = "crates/scheduler/scheduler-proto" }
+scheduler-core = { path = "crates/scheduler/scheduler-core" }
+scheduler-daemon = { path = "crates/scheduler/scheduler-daemon" }
+gateway-store = { path = "crates/gateway/gateway-store" }
+gateway-risk = { path = "crates/gateway/gateway-risk" }
+gateway-ir = { path = "crates/gateway/gateway-ir" }
+gateway-proto = { path = "crates/gateway/gateway-proto" }
+gateway-sanitize = { path = "crates/gateway/gateway-sanitize" }
+gateway-platform = { path = "crates/gateway/gateway-platform" }
+gateway-upstream = { path = "crates/gateway/gateway-upstream" }
+proxy-core = { path = "crates/proxy/proxy-core" }
+vm2-jscompat = { path = "crates/control-plane/vm2-jscompat" }
+vm2-core = { path = "crates/control-plane/vm2-core" }
+vm2-sched-helpers = { path = "crates/control-plane/vm2-sched-helpers" }
+vm2-schedcfg = { path = "crates/control-plane/vm2-schedcfg" }
+vm2-admission = { path = "crates/control-plane/vm2-admission" }
+vm2-review = { path = "crates/control-plane/vm2-review" }
+vm2-risk = { path = "crates/control-plane/vm2-risk" }
+vm2-gate = { path = "crates/control-plane/vm2-gate" }
+vm2-jobs = { path = "crates/control-plane/vm2-jobs" }
+vm2-store = { path = "crates/control-plane/vm2-store" }
+vm2-oauth = { path = "crates/control-plane/vm2-oauth" }
+vm2-crag = { path = "crates/control-plane/vm2-crag" }
+vm2-slot = { path = "crates/control-plane/vm2-slot" }
+vm2-slotjobs = { path = "crates/control-plane/vm2-slotjobs" }
+vm2-cluster = { path = "crates/control-plane/vm2-cluster" }
+vm2-catalog = { path = "crates/control-plane/vm2-catalog" }
+vm2-panel = { path = "crates/control-plane/vm2-panel" }
+vm2-gemini-admin = { path = "crates/control-plane/vm2-gemini-admin" }
+vm2-kernelops = { path = "crates/control-plane/vm2-kernelops" }
+vm2-hostports = { path = "crates/control-plane/vm2-hostports" }
+vm2-jobports = { path = "crates/control-plane/vm2-jobports" }
+vm2-monitors = { path = "crates/control-plane/vm2-monitors" }
+vm2-notify = { path = "crates/control-plane/vm2-notify" }
+vm2-proxyprobe = { path = "crates/control-plane/vm2-proxyprobe" }
+
+# Existing shared dependencies
+arc-swap = "1.7"
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "ws"] }
+bytes = "1"
+compact_str = { version = "0.9", features = ["serde"] }
+dashmap = "6.1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1", "http2", "server", "tokio"] }
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+smallvec = "1.15"
+subtle = "2.6"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "std"] }
+
+# Phase 1 gateway dependencies (Rust 1.98.0 MSRV, pure Rust / zero OpenSSL)
+aes-gcm = "0.10"
+async-trait = "0.1"
+base64 = "0.22"
+brotli = "9.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+deadpool-postgres = "0.14"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+flate2 = "1.1"
+hkdf = "0.12"
+hmac = "0.12"
+libc = "0.2"
+notify = "7"
+percent-encoding = "2.3"
+redis = { version = "0.29", features = ["tokio-comp", "connection-manager", "script", "tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["http2", "rustls-tls", "socks", "stream", "json"] }
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+socket2 = "0.6"
+thiserror = "2"
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+url = "2.5"
+uuid = { version = "1", features = ["v4"] }
+webpki-roots = "1"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = "1.8"
+zstd = "0.14"
+
+# vm2 scheduler-topology & risk/review crates (M1-M2)
+aho-corasick = "1.1"
+memchr = "2"
+getrandom = "0.2"
+rayon = "1.10"
+regress = "0.12"
+regex-syntax = "0.8"
+ryu-js = "1"
+unicode-normalization = "0.1"
+
+# vm2 control-plane foundation crates (M3/M4 Wave 3.1)
+# httparse: vm2-crag Node-fetch-compatible HTTPS client, vm2-slot/vm2-cluster Docker Engine API answers.
+httparse = "1.10"
+# sha1: vm2-slot / vm2-cluster `slotEgressNames` (SHA-1 of the VM id).
+sha1 = "0.10"
+# vm2-cluster: SSH links to cluster nodes (exec, SFTP, direct-tcpip, direct-streamlocal) with pinned host keys.
+# `ring` backend only (no aws-lc-rs / C toolchain); RSA kept for nodes that only offer ssh-rsa. Needs rustc >= 1.87
+# (ctutils 0.4.9), satisfied by the workspace 1.98 MSRV.
+russh = { version = "=0.63.1", default-features = false, features = ["ring", "rsa"] }
+# vm2-panel: Node panel-users.mjs scrypt password hashes.
+scrypt = { version = "0.11", default-features = false }
+
+# Rust 1.86 -> 1.98: clippy lints that are new (or newly triggered) under 1.98 on code that was
+# clean under 1.86. Allowed workspace-wide so the toolchain bump does not rewrite ~2000 lines in
+# every crate (and conflict with parallel branches); a dedicated cleanup PR can drop them one by
+# one. Do not add unrelated lints here.
+[workspace.lints.clippy]
+byte_char_slices = "allow"
+chunks_exact_to_as_chunks = "allow"
+collapsible_if = "allow"
+collapsible_match = "allow"
+large_enum_variant = "allow"
+manual_contains = "allow"
+manual_is_multiple_of = "allow"
+needless_late_init = "allow"
+question_mark = "allow"
+result_large_err = "allow"
+some_filter = "allow"
+unnecessary_sort_by = "allow"
+unnecessary_unwrap = "allow"
+useless_concat = "allow"
+useless_conversion = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

@@ -74,6 +74,8 @@ TARGET_IMAGE_TAG_ARG=""
 NEED_SQLITE_CATCHUP=0
 GEMINI_PG_ENV_FILE="${VM2API_GEMINI_PG_ENV_FILE:-/etc/vm2api/gemini-postgres.env}"
 GEMINI_PG_SCHEMA="${VM2API_GEMINI_PG_SCHEMA:-craggemini}"
+GEMINI_PG_USER="${VM2API_GEMINI_PG_USER:-craggemini_runtime}"
+GEMINI_PG_PASSWORD="${VM2API_GEMINI_PG_PASSWORD:-}"
 GEMINI_PG_SYNCED=0
 CHECK_DEPS_ONLY=0
 PREFLIGHT_ONLY=0
@@ -712,10 +714,33 @@ host_has_pg_npm_deps() {
   )
 }
 
+resolve_host_migrator_script() {
+  if [ -f "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs" ]; then
+    printf '%s\n' "${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs"
+  else
+    printf '%s\n' "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs"
+  fi
+}
+
+resolve_host_pg_module() {
+  local rel="$1"
+  if [ -f "${INSTALL_DIR}/legacy/node/src/lib/db/pg/${rel}" ]; then
+    printf '%s\n' "${INSTALL_DIR}/legacy/node/src/lib/db/pg/${rel}"
+  else
+    printf '%s\n' "${INSTALL_DIR}/src/lib/db/pg/${rel}"
+  fi
+}
+
 ensure_host_migrator_script() {
-  local target="${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs"
+  local target
+  target="$(resolve_host_migrator_script)"
   if [ ! -f "$target" ]; then
-    if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/../scripts/migrate-sqlite-to-pg.mjs" ]; then
+    if [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/../legacy/scripts/migrate-sqlite-to-pg.mjs" ]; then
+      target="${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs"
+      mkdir -p "${INSTALL_DIR}/legacy/scripts"
+      cp -f "${SCRIPT_DIR}/../legacy/scripts/migrate-sqlite-to-pg.mjs" "$target"
+      ok "已同步迁移脚本至 ${target}"
+    elif [ -n "$SCRIPT_DIR" ] && [ -f "${SCRIPT_DIR}/../scripts/migrate-sqlite-to-pg.mjs" ]; then
       mkdir -p "${INSTALL_DIR}/scripts"
       cp -f "${SCRIPT_DIR}/../scripts/migrate-sqlite-to-pg.mjs" "$target"
       ok "已同步迁移脚本至 ${target}"
@@ -725,22 +750,31 @@ ensure_host_migrator_script() {
         ver="$(tr -d '[:space:]' <"${INSTALL_DIR}/VERSION" 2>/dev/null || true)"
         [ -n "$ver" ] && ref="v${ver#v}"
       fi
-      mkdir -p "${INSTALL_DIR}/scripts"
-      info "缺少 ${target}，正在自动获取 scripts/migrate-sqlite-to-pg.mjs (${ref})..."
+      target="${INSTALL_DIR}/legacy/scripts/migrate-sqlite-to-pg.mjs"
+      mkdir -p "${INSTALL_DIR}/legacy/scripts"
+      info "缺少 ${target}，正在自动获取 legacy/scripts/migrate-sqlite-to-pg.mjs (${ref})..."
       if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
-        "https://raw.githubusercontent.com/${GITHUB_REPO}/${ref}/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new"; then
+        "https://raw.githubusercontent.com/${GITHUB_REPO}/${ref}/legacy/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new"; then
         rm -f "${target}.new"
-        curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
-          "https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new" || {
+        target="${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs"
+        mkdir -p "${INSTALL_DIR}/scripts"
+        if ! curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+          "https://raw.githubusercontent.com/${GITHUB_REPO}/${ref}/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new"; then
           rm -f "${target}.new"
-          err "无法自动获取 ${target}，请手动同步最新 scripts/migrate-sqlite-to-pg.mjs 后重试（控制面尚未停止）"
-          return 1
-        }
+          curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+            "https://raw.githubusercontent.com/${GITHUB_REPO}/main/legacy/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new" || \
+            curl -fsSL --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 60 \
+              "https://raw.githubusercontent.com/${GITHUB_REPO}/main/scripts/migrate-sqlite-to-pg.mjs" -o "${target}.new" || {
+              rm -f "${target}.new"
+              err "无法自动获取 ${target}，请手动同步最新 migrate-sqlite-to-pg.mjs 后重试（控制面尚未停止）"
+              return 1
+            }
+        fi
       fi
       mv -f "${target}.new" "$target"
       ok "已自动补齐迁移脚本: ${target}"
     else
-      err "缺少迁移脚本 ${target}（请先同步最新 scripts/migrate-sqlite-to-pg.mjs 或移除 --no-install-deps 自动获取；控制面尚未停止）"
+      err "缺少迁移脚本 ${target}（请先同步最新 legacy/scripts/migrate-sqlite-to-pg.mjs 或移除 --no-install-deps 自动获取；控制面尚未停止）"
       return 1
     fi
   fi
@@ -751,11 +785,12 @@ ensure_host_migrator_script() {
 }
 
 verify_pg_sync_rpc_safety() {
-  local sync_file="${INSTALL_DIR}/src/lib/db/pg/pg-sync-db.mjs"
-  local pool_file="${INSTALL_DIR}/src/lib/db/pg/pg-pool.mjs"
+  local sync_file pool_file
+  sync_file="$(resolve_host_pg_module pg-sync-db.mjs)"
+  pool_file="$(resolve_host_pg_module pg-pool.mjs)"
   if [ -f "$sync_file" ]; then
     if ! grep -q 'PG_SYNC_PROTOCOL_ERROR' "$sync_file" 2>/dev/null; then
-      err "当前 ${INSTALL_DIR} 的 PostgreSQL 同步桥接层（src/lib/db/pg/pg-sync-db.mjs）缺少 #1905 RPC 关联修复（>= v1.4.227），在 Atomics.wait 虚假唤醒或超时后会发生永久查询错位！"
+      err "当前 ${INSTALL_DIR} 的 PostgreSQL 同步桥接层（${sync_file}）缺少 #1905 RPC 关联修复（>= v1.4.227），在 Atomics.wait 虚假唤醒或超时后会发生永久查询错位！"
       err "控制面尚未停止（零停机中止）。请先将控制面升级至 >= v1.4.227 再切换 PostgreSQL。"
       return 1
     fi
@@ -764,7 +799,7 @@ verify_pg_sync_rpc_safety() {
   if [ -f "$pool_file" ]; then
     return 0
   fi
-  err "当前 ${INSTALL_DIR} 缺少 PostgreSQL 运行时模块（src/lib/db/pg/pg-pool.mjs 或含 #1905 修复的 pg-sync-db.mjs）。请先升级至 >= v1.4.227 再切换 PostgreSQL。"
+  err "当前 ${INSTALL_DIR} 缺少 PostgreSQL 运行时模块（pg-pool.mjs 或含 #1905 修复的 pg-sync-db.mjs）。请先升级至 >= v1.4.227 再切换 PostgreSQL。"
   return 1
 }
 
@@ -775,8 +810,10 @@ verify_pg_migrator_ready() {
 ensure_host_node_pg_deps() {
   local mode="$1"
   if [ "$mode" = "systemd" ]; then
-    if [ ! -f "${INSTALL_DIR}/src/lib/db/pg/config.mjs" ]; then
-      err "当前 ${INSTALL_DIR} 代码版本尚未包含 PostgreSQL 模块（缺少 src/lib/db/pg/config.mjs）。请先升级至支持 PostgreSQL 的版本再执行迁移！"
+    local cfg_file
+    cfg_file="$(resolve_host_pg_module config.mjs)"
+    if [ ! -f "$cfg_file" ]; then
+      err "当前 ${INSTALL_DIR} 代码版本尚未包含 PostgreSQL 模块（缺少 ${cfg_file}）。请先升级至支持 PostgreSQL 的版本再执行迁移！"
       return 1
     fi
     verify_pg_sync_rpc_safety || return 1
@@ -823,7 +860,7 @@ ensure_host_node_pg_deps() {
 }
 
 verify_docker_migrator_image() {
-  local probe_js="import fs from 'node:fs'; if (!fs.existsSync('/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs')) process.exit(2); const syncPath = '/opt/vm2api/src/lib/db/pg/pg-sync-db.mjs'; const poolPath = '/opt/vm2api/src/lib/db/pg/pg-pool.mjs'; if (fs.existsSync(syncPath)) { if (!fs.readFileSync(syncPath, 'utf8').includes('PG_SYNC_PROTOCOL_ERROR')) process.exit(3); } else if (!fs.existsSync(poolPath)) { process.exit(2); } await import('pg'); await import('ioredis'); await import('node:sqlite');"
+  local probe_js="import fs from 'node:fs'; const mig = ['/opt/vm2api/legacy/scripts/migrate-sqlite-to-pg.mjs', '/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs'].find((p) => fs.existsSync(p)); if (!mig) process.exit(2); const syncPath = ['/opt/vm2api/legacy/node/src/lib/db/pg/pg-sync-db.mjs', '/opt/vm2api/src/lib/db/pg/pg-sync-db.mjs'].find((p) => fs.existsSync(p)); const poolPath = ['/opt/vm2api/legacy/node/src/lib/db/pg/pg-pool.mjs', '/opt/vm2api/src/lib/db/pg/pg-pool.mjs'].find((p) => fs.existsSync(p)); if (syncPath) { if (!fs.readFileSync(syncPath, 'utf8').includes('PG_SYNC_PROTOCOL_ERROR')) process.exit(3); } else if (!poolPath) { process.exit(2); } await import('pg'); await import('ioredis'); await import('node:sqlite');"
   info "校验 Docker 控制面镜像是否包含 PG 驱动（pg/ioredis）、迁移脚本及安全门禁..."
   local rc=0
   migrator_compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" -e "$probe_js" >/dev/null 2>&1 || rc=$?
@@ -1506,7 +1543,7 @@ run_sqlite_preflight() {
   [ -n "$dsn" ] && extra+=(--pg-url "$dsn")
   local raw_out="" rc=0
   if [ "$runner" = "host" ]; then
-    raw_out="$(node "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" \
+    raw_out="$(node "$(resolve_host_migrator_script)" \
       --sqlite "$sqlite_file" \
       --preflight \
       --json \
@@ -1514,8 +1551,9 @@ run_sqlite_preflight() {
   else
     local default_sqlite="$(resolve_host_data_dir)/kin.db"
     if [ "$sqlite_file" = "$default_sqlite" ]; then
-      raw_out="$(migrator_compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" \
-        /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
+      raw_out="$(migrator_compose_cmd run --rm --no-deps --entrypoint sh "$SERVICE_NAME" -c \
+        'm=/opt/vm2api/legacy/scripts/migrate-sqlite-to-pg.mjs; [ -f "$m" ] || m=/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs; exec node "$m" "$@"' \
+        -- \
         --sqlite /opt/vm2api/data/kin.db \
         --preflight \
         --json \
@@ -1526,8 +1564,9 @@ run_sqlite_preflight() {
       src_base="$(basename "$sqlite_file")"
       raw_out="$(migrator_compose_cmd run --rm --no-deps \
         -v "${src_dir}:/tmp/vm2api-migrate-src:ro" \
-        --entrypoint node "$SERVICE_NAME" \
-        /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
+        --entrypoint sh "$SERVICE_NAME" -c \
+        'm=/opt/vm2api/legacy/scripts/migrate-sqlite-to-pg.mjs; [ -f "$m" ] || m=/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs; exec node "$m" "$@"' \
+        -- \
         --sqlite "/tmp/vm2api-migrate-src/${src_base}" \
         --preflight \
         --json \
@@ -1695,28 +1734,137 @@ sync_gemini_postgres_env() {
     return 0
   fi
 
-  # Isolate CRAGGemini cg_* tables in dedicated schema so vm2api backup-core.mjs (public schema) never collides on restore.
-  if ! psql "$dsn" -v ON_ERROR_STOP=1 -Atqc "CREATE SCHEMA IF NOT EXISTS \"${GEMINI_PG_SCHEMA}\";" >/dev/null 2>&1; then
-    warn "目标 PG 账号缺少 CREATE SCHEMA 权限（无法创建 ${GEMINI_PG_SCHEMA} schema 隔离 cg_* 表），为防破坏 vm2api 备份恢复，已跳过自动写入 ${GEMINI_PG_ENV_FILE}；请手动预建 schema 或使用独立库。"
+  if ! [[ "$GEMINI_PG_USER" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    warn "无效 CRAGGemini PG 角色名 (${GEMINI_PG_USER})，跳过同步 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "缺少 python3，无法安全构造最小权限 CRAGGemini PG DSN，跳过同步 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+
+  local main_pg_user="" target_db=""
+  read -r main_pg_user target_db < <(python3 - "$dsn" <<'PY'
+import sys
+from urllib.parse import unquote, urlsplit
+parts = urlsplit(sys.argv[1])
+user = unquote(parts.username or "")
+db = unquote((parts.path or "").lstrip("/"))
+print(f"{user} {db}")
+PY
+)
+  if [ -z "$target_db" ] || ! [[ "$target_db" =~ ^[a-zA-Z0-9_.-]+$ ]]; then
+    warn "无法解析目标 PG 数据库名称，跳过同步 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+  if [ -n "$main_pg_user" ] && [ "$GEMINI_PG_USER" = "$main_pg_user" ]; then
+    warn "安全门禁：CRAGGemini PG 角色 (${GEMINI_PG_USER}) 禁止复用主库高权限角色 (${main_pg_user})，已跳过同步 ${GEMINI_PG_ENV_FILE}"
+    return 0
+  fi
+
+  local gemini_pg_pass="$GEMINI_PG_PASSWORD"
+  if [ -z "$gemini_pg_pass" ] && [ -f "$GEMINI_PG_ENV_FILE" ] && [ ! -L "$GEMINI_PG_ENV_FILE" ]; then
+    gemini_pg_pass="$(python3 - "$GEMINI_PG_ENV_FILE" "$GEMINI_PG_USER" <<'PY'
+import sys
+from urllib.parse import unquote, urlsplit
+env_path, want_user = sys.argv[1], sys.argv[2]
+try:
+    for line in open(env_path, encoding="utf-8", errors="ignore"):
+        line = line.strip()
+        if line.startswith("CRAGGEMINI_PG_URL="):
+            raw = line.split("=", 1)[1].strip().strip('"').strip("'")
+            p = urlsplit(raw)
+            if unquote(p.username or "") == want_user and p.password:
+                print(unquote(p.password), end="")
+                break
+except OSError:
+    pass
+PY
+)"
+  fi
+  if [ -z "$gemini_pg_pass" ]; then
+    gemini_pg_pass="$(gen_secret)"
+  fi
+
+  local esc_guser esc_gpass esc_gschema esc_gdb
+  esc_guser="${GEMINI_PG_USER//\'/\'\'}"
+  esc_gpass="${gemini_pg_pass//\'/\'\'}"
+  esc_gschema="${GEMINI_PG_SCHEMA//\'/\'\'}"
+  esc_gdb="${target_db//\'/\'\'}"
+
+  local provision_sql
+  provision_sql="$(cat <<SQL
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${esc_guser}') THEN
+    EXECUTE format('CREATE ROLE %I NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION LOGIN PASSWORD %L', '${esc_guser}', '${esc_gpass}');
+  ELSE
+    EXECUTE format('ALTER ROLE %I WITH NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION LOGIN PASSWORD %L', '${esc_guser}', '${esc_gpass}');
+  END IF;
+END
+\$\$;
+CREATE SCHEMA IF NOT EXISTS "${GEMINI_PG_SCHEMA}";
+ALTER SCHEMA "${GEMINI_PG_SCHEMA}" OWNER TO "${GEMINI_PG_USER}";
+REVOKE ALL ON DATABASE "${target_db}" FROM "${GEMINI_PG_USER}";
+GRANT CONNECT ON DATABASE "${target_db}" TO "${GEMINI_PG_USER}";
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
+REVOKE ALL ON SCHEMA public FROM "${GEMINI_PG_USER}";
+REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "${GEMINI_PG_USER}";
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "${GEMINI_PG_USER}";
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM "${GEMINI_PG_USER}";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON TABLES FROM "${GEMINI_PG_USER}";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON SEQUENCES FROM "${GEMINI_PG_USER}";
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL ON FUNCTIONS FROM "${GEMINI_PG_USER}";
+REVOKE ALL ON SCHEMA "${GEMINI_PG_SCHEMA}" FROM PUBLIC;
+GRANT USAGE, CREATE ON SCHEMA "${GEMINI_PG_SCHEMA}" TO "${GEMINI_PG_USER}";
+GRANT ALL ON ALL TABLES IN SCHEMA "${GEMINI_PG_SCHEMA}" TO "${GEMINI_PG_USER}";
+GRANT ALL ON ALL SEQUENCES IN SCHEMA "${GEMINI_PG_SCHEMA}" TO "${GEMINI_PG_USER}";
+ALTER ROLE "${GEMINI_PG_USER}" IN DATABASE "${target_db}" SET search_path = "${GEMINI_PG_SCHEMA}";
+SQL
+)"
+
+  # Provision dedicated least-privilege role scoped exclusively to ${GEMINI_PG_SCHEMA}.
+  # Never fall back to writing the high-privilege main vm2api PG_USER into gemini-postgres.env.
+  local provisioned=0
+  if [ "$EXTERNAL_PG" = 0 ] && [ "${PG_RUNTIME:-}" = "native" ] && id postgres >/dev/null 2>&1; then
+    if printf '%s\n' "$provision_sql" | su - postgres -c "psql -p \"${PG_PORT}\" -d \"${target_db}\" -v ON_ERROR_STOP=1" >/dev/null 2>&1; then
+      provisioned=1
+    fi
+  fi
+  if [ "$provisioned" = 0 ]; then
+    if printf '%s\n' "$provision_sql" | psql "$dsn" -v ON_ERROR_STOP=1 >/dev/null 2>&1; then
+      provisioned=1
+    fi
+  fi
+  if [ "$provisioned" != 1 ]; then
+    warn "目标 PG 账号无法创建最小权限 CRAGGemini 角色 (${GEMINI_PG_USER}) 或回收 public schema 权限；安全门禁禁止将主库高权限 DSN 写入 ${GEMINI_PG_ENV_FILE}，已跳过同步。请用 DBA 账号手工创建仅限 ${GEMINI_PG_SCHEMA} schema 的最小权限角色后配置 ${GEMINI_PG_ENV_FILE}。"
     return 0
   fi
 
   local gemini_dsn=""
-  if command -v python3 >/dev/null 2>&1; then
-    gemini_dsn="$(python3 - "$dsn" "$GEMINI_PG_SCHEMA" <<'PY'
+  gemini_dsn="$(python3 - "$dsn" "$GEMINI_PG_SCHEMA" "$GEMINI_PG_USER" "$gemini_pg_pass" <<'PY'
 import sys
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-dsn, schema = sys.argv[1], sys.argv[2]
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
+dsn, schema, guser, gpass = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
 parts = urlsplit(dsn)
+host = parts.hostname or "127.0.0.1"
+if ":" in host and not host.startswith("["):
+    host = f"[{host}]"
+hostport = f"{host}:{parts.port}" if parts.port is not None else host
+netloc = f"{quote(guser, safe='-._~')}:{quote(gpass, safe='-._~')}@{hostport}"
 q = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != 'options']
 q.append(('options', f'-c search_path={schema}'))
-print(urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(q), parts.fragment)), end='')
+print(urlunsplit((parts.scheme, netloc, parts.path, urlencode(q), parts.fragment)), end='')
 PY
 )"
-  else
-    local sep="?"
-    [[ "$dsn" == *"?"* ]] && sep="&"
-    gemini_dsn="${dsn}${sep}options=-c%20search_path%3D${GEMINI_PG_SCHEMA}"
+
+  # Verify least-privilege enforcement on the newly provisioned role before writing env file.
+  local priv_check=""
+  priv_check="$(psql "$gemini_dsn" -Atqc "SELECT current_user, has_schema_privilege(current_user, 'public', 'USAGE'), has_schema_privilege(current_user, 'public', 'CREATE'), has_schema_privilege(current_user, '${esc_gschema}', 'CREATE');" 2>/dev/null | tr -d '[:space:]' || true)"
+  if [ "$priv_check" != "${GEMINI_PG_USER}|f|f|t" ]; then
+    warn "最小权限角色自检未通过（expected=${GEMINI_PG_USER}|f|f|t, actual=${priv_check:-empty}），拒绝写入 ${GEMINI_PG_ENV_FILE}"
+    return 0
   fi
 
   mkdir -p "$(dirname "$GEMINI_PG_ENV_FILE")"
@@ -1731,7 +1879,7 @@ PY
   chmod 0600 "$tmp_env"
   mv -f "$tmp_env" "$GEMINI_PG_ENV_FILE"
   GEMINI_PG_SYNCED=1
-  ok "已同步 Gemini Host PG18 配置（独立 schema=${GEMINI_PG_SCHEMA}）: ${GEMINI_PG_ENV_FILE}"
+  ok "已同步 Gemini Host PG18 最小权限配置（role=${GEMINI_PG_USER}, schema=${GEMINI_PG_SCHEMA}, public=revoked）: ${GEMINI_PG_ENV_FILE}"
 
   if systemctl is-active --quiet vm2api-gemini.service 2>/dev/null; then
     systemctl restart vm2api-gemini.service || warn "重启 vm2api-gemini.service 失败，请手动执行 systemctl restart vm2api-gemini.service"
@@ -2023,13 +2171,16 @@ show_status() {
   echo "DB 驱动:    ${driver:-auto}"
   echo "SQLite 文件: ${sqlite_file} ($([ -f "$sqlite_file" ] && ls -lh "$sqlite_file" | awk '{print $5}' || echo '不存在'))"
   echo "宿主依赖:   psql=$(command -v psql >/dev/null 2>&1 && echo ok || echo missing) pg_dump=$(command -v pg_dump >/dev/null 2>&1 && echo ok || echo missing) docker=$(command -v docker >/dev/null 2>&1 && echo ok || echo missing) node=$(command -v node >/dev/null 2>&1 && node -v || echo missing)"
-  if [ -f "${INSTALL_DIR}/src/lib/db/pg/pg-sync-db.mjs" ]; then
-    if grep -q 'PG_SYNC_PROTOCOL_ERROR' "${INSTALL_DIR}/src/lib/db/pg/pg-sync-db.mjs" 2>/dev/null; then
+  local status_sync status_pool
+  status_sync="$(resolve_host_pg_module pg-sync-db.mjs)"
+  status_pool="$(resolve_host_pg_module pg-pool.mjs)"
+  if [ -f "$status_sync" ]; then
+    if grep -q 'PG_SYNC_PROTOCOL_ERROR' "$status_sync" 2>/dev/null; then
       echo "PG 同步桥:  safe (已含 #1905 RPC 关联与虚假唤醒修复)"
     else
       echo "PG 同步桥:  UNSAFE (缺少 #1905 修复，请立即升级控制面至 >= v1.4.227)"
     fi
-  elif [ -f "${INSTALL_DIR}/src/lib/db/pg/pg-pool.mjs" ]; then
+  elif [ -f "$status_pool" ]; then
     echo "PG 驱动:    native-async (纯异步 PG18 运行时)"
   fi
   if [ -f "$SYSTEMD_DROPIN_FILE" ]; then
@@ -2118,7 +2269,7 @@ MIGRATOR_RUNNER=""
 if [ "$MODE" = "systemd" ]; then
   ensure_host_node_pg_deps "$MODE"
   MIGRATOR_RUNNER="host"
-elif [ -f "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" ] && [ -f "${INSTALL_DIR}/src/lib/db/pg/config.mjs" ] && node_supports_sqlite; then
+elif [ -f "$(resolve_host_migrator_script)" ] && [ -f "$(resolve_host_pg_module config.mjs)" ] && node_supports_sqlite; then
   if host_has_pg_npm_deps; then
     MIGRATOR_RUNNER="host"
     ok "将使用宿主机 Node 运行时（pg + ioredis + node:sqlite 已就绪）"
@@ -2548,7 +2699,7 @@ MIGRATE_FLAGS=(--verify --rollup)
 
 info "执行流式全量迁移与一致性校验（执行器=${MIGRATOR_RUNNER}）..."
 if [ "$MIGRATOR_RUNNER" = "host" ]; then
-  node "${INSTALL_DIR}/scripts/migrate-sqlite-to-pg.mjs" \
+  node "$(resolve_host_migrator_script)" \
     --sqlite "$SRC_SQLITE" \
     --pg-url "$TARGET_DSN" \
     "${MIGRATE_FLAGS[@]}"
@@ -2556,8 +2707,9 @@ else
   # Docker image-only install: honor custom --sqlite path via read-only bind mount
   DEFAULT_SQLITE="${HOST_DATA_DIR}/kin.db"
   if [ "$SRC_SQLITE" = "$DEFAULT_SQLITE" ]; then
-    migrator_compose_cmd run --rm --no-deps --entrypoint node "$SERVICE_NAME" \
-      /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
+    migrator_compose_cmd run --rm --no-deps --entrypoint sh "$SERVICE_NAME" -c \
+      'm=/opt/vm2api/legacy/scripts/migrate-sqlite-to-pg.mjs; [ -f "$m" ] || m=/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs; exec node "$m" "$@"' \
+      -- \
       --sqlite /opt/vm2api/data/kin.db \
       --pg-url "$TARGET_DSN" \
       "${MIGRATE_FLAGS[@]}"
@@ -2566,8 +2718,9 @@ else
     SRC_BASE="$(basename "$SRC_SQLITE")"
     migrator_compose_cmd run --rm --no-deps \
       -v "${SRC_DIR}:/tmp/vm2api-migrate-src:ro" \
-      --entrypoint node "$SERVICE_NAME" \
-      /opt/vm2api/scripts/migrate-sqlite-to-pg.mjs \
+      --entrypoint sh "$SERVICE_NAME" -c \
+      'm=/opt/vm2api/legacy/scripts/migrate-sqlite-to-pg.mjs; [ -f "$m" ] || m=/opt/vm2api/scripts/migrate-sqlite-to-pg.mjs; exec node "$m" "$@"' \
+      -- \
       --sqlite "/tmp/vm2api-migrate-src/${SRC_BASE}" \
       --pg-url "$TARGET_DSN" \
       "${MIGRATE_FLAGS[@]}"

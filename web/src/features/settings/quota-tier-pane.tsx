@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type {
   DailySessionTierKey,
@@ -18,14 +18,6 @@ import {
 import { validTimezone, zoneNowLabel } from '@/lib/timezone'
 import { isCodexVm } from '@/lib/vm-kind'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { vmsListQueryOptions } from '@/features/vm/queries'
@@ -50,7 +42,6 @@ import {
   formatRpm,
   normalizeDailySessionGate,
   numberOf,
-  quotaDialogClass,
   recordOf,
 } from './quota-values'
 import { exhaustionGuardOrderError } from './routing-draft'
@@ -60,6 +51,8 @@ import {
   SliderSetting,
   StepperSetting,
 } from './scheduler-controls'
+import { SettingsDialog } from './settings-dialog'
+import { useSettingsDialog } from './use-settings-dialog'
 
 type DialogKind = 'gates' | 'concurrency' | 'rpm' | 'daily_sessions' | 'details'
 
@@ -312,7 +305,7 @@ function ClaudeGates({
         <SliderSetting
           id='claude-critical-band'
           label='临界带宽'
-          desc='闸线下这一段与超出量一起构成临近闸线区：不再优先给新会话开席位，并按单笔冷缓存风险判断。'
+          desc='闸线下这一段与超出量一起构成临近闸线区：不再优先给新会话开会话占位，并按单笔冷缓存风险判断。'
           value={Math.round(numberOf(quota.critical_band, 0.05) * 100)}
           min={0}
           max={15}
@@ -423,7 +416,7 @@ function ClaudeConcurrency({
       <TierTabs tier={tier} onTier={onTier} />
       <StepperSetting
         id={`claude-${tier}-concurrency`}
-        label='执行并发'
+        label='同时请求数'
         desc='每个账号的在飞请求数；Claude 分档至少保留 1 个。'
         value={value}
         min={1}
@@ -432,7 +425,7 @@ function ClaudeConcurrency({
         onChange={(max_concurrency) => onChange({ max_concurrency })}
       />
       <ChipGroup
-        label='Claude 执行并发常用值'
+        label='同时请求数常用值'
         value={value}
         options={withCurrent(
           CONC_STEPS.filter(([next]) => next > 0),
@@ -699,7 +692,6 @@ export function QuotaTierPane({
   >
 }) {
   const list = useQuery(vmsListQueryOptions(5000))
-  const [dialog, setDialog] = useState<DialogKind | null>(null)
   const [tier, setTier] = useState<QuotaTierKey>('default')
   const [draftTiers, setDraftTiers] = useState<
     Record<QuotaTierKey, QuotaTierPolicy>
@@ -708,37 +700,20 @@ export function QuotaTierPane({
     cloneQuotaDraft(quota)
   )
   const [weeklyExpanded, setWeeklyExpanded] = useState(false)
-  const triggerRefs = useRef<
-    Partial<Record<DialogKind, HTMLButtonElement | null>>
-  >({})
-  const previousDialog = useRef<DialogKind | null>(null)
 
-  useEffect(() => {
-    if (previousDialog.current && !dialog) {
-      triggerRefs.current[previousDialog.current]?.focus()
+  const { dialog, openDialog, dialogProps } = useSettingsDialog<DialogKind>(
+    saving,
+    () => {
+      setDraftTiers(cloneTiers(tiers))
+      setDraftQuota(cloneQuotaDraft(quota))
+      setTier('default')
+      setWeeklyExpanded(false)
     }
-    previousDialog.current = dialog
-  }, [dialog])
-
-  const openDialog = (kind: DialogKind) => {
-    if (saving) return
-    setDraftTiers(cloneTiers(tiers))
-    setDraftQuota(cloneQuotaDraft(quota))
-    setTier('default')
-    setWeeklyExpanded(false)
-    setDialog(kind)
-  }
-  const closeDialog = () => {
-    if (!saving) setDialog(null)
-  }
+  )
   const gatesOrderError = exhaustionGuardOrderError(draftQuota)
   const dailySessionError = dailySessionGateError(draftQuota)
   const apply = () => {
-    if (!dialog || saving) return
-    if (dialog === 'details') {
-      closeDialog()
-      return
-    }
+    if (!dialog || dialog === 'details' || saving) return
     if (dialog === 'gates') {
       if (gatesOrderError) return
       TIERS.forEach(({ key }) => {
@@ -808,7 +783,6 @@ export function QuotaTierPane({
         ),
       })
     }
-    setDialog(null)
   }
 
   const claudeItems = (list.data?.items || []).filter((vm) => !isCodexVm(vm))
@@ -816,7 +790,7 @@ export function QuotaTierPane({
     dialog === 'gates'
       ? '配额闸线'
       : dialog === 'concurrency'
-        ? '执行并发'
+        ? '同时请求数'
         : dialog === 'rpm'
           ? '请求速率'
           : dialog === 'daily_sessions'
@@ -840,15 +814,12 @@ export function QuotaTierPane({
             })}
             desc='5h / 7d，本地软闸'
             pending={pendingCards ? !!pendingCards.gates : pending}
-            buttonRef={(node) => {
-              triggerRefs.current.gates = node
-            }}
             disabled={saving}
-            onClick={() => openDialog('gates')}
+            onClick={openDialog('gates')}
           />
           <QuotaSummary
             icon={ServerCog}
-            title='执行并发'
+            title='同时请求数'
             value={tierSummary(
               tiers,
               (policy, key) =>
@@ -856,11 +827,8 @@ export function QuotaTierPane({
             )}
             desc='每个账号的在飞请求数'
             pending={pendingCards ? !!pendingCards.concurrency : pending}
-            buttonRef={(node) => {
-              triggerRefs.current.concurrency = node
-            }}
             disabled={saving}
-            onClick={() => openDialog('concurrency')}
+            onClick={openDialog('concurrency')}
           />
           <QuotaSummary
             icon={Gauge}
@@ -870,11 +838,8 @@ export function QuotaTierPane({
             )}
             desc='满后排队，不切号；0 = 不限'
             pending={pendingCards ? !!pendingCards.rpm : pending}
-            buttonRef={(node) => {
-              triggerRefs.current.rpm = node
-            }}
             disabled={saving}
-            onClick={() => openDialog('rpm')}
+            onClick={openDialog('rpm')}
           />
           <QuotaSummary
             icon={MessageSquare}
@@ -882,22 +847,16 @@ export function QuotaTierPane({
             value={formatDailySessionGateSummary(quota.daily_session_gate)}
             desc='按账号等级限制 Anthropic 单实例每日新建主会话数；0 = 不限'
             pending={pendingCards ? !!pendingCards.dailySessions : pending}
-            buttonRef={(node) => {
-              triggerRefs.current.daily_sessions = node
-            }}
             disabled={saving}
-            onClick={() => openDialog('daily_sessions')}
+            onClick={openDialog('daily_sessions')}
           />
         </div>
         <Button
-          ref={(node) => {
-            triggerRefs.current.details = node
-          }}
           type='button'
           variant='ghost'
           disabled={saving}
           className='mt-3 h-auto min-h-11 w-full items-start justify-start gap-2 px-2 py-3 text-left whitespace-normal'
-          onClick={() => openDialog('details')}
+          onClick={openDialog('details')}
         >
           <Info className='size-4 text-muted-foreground' aria-hidden />
           <span className='min-w-0 flex-1'>
@@ -912,125 +871,88 @@ export function QuotaTierPane({
         </Button>
       </PaneSection>
 
-      <Dialog
-        open={dialog !== null}
-        onOpenChange={(next) => {
-          if (!next && !saving) closeDialog()
-        }}
+      <SettingsDialog
+        {...dialogProps}
+        title={title}
+        className={
+          dialog === 'gates' || dialog === 'daily_sessions'
+            ? 'h-[90dvh]'
+            : undefined
+        }
+        applyDisabled={
+          (dialog === 'gates' && !!gatesOrderError) ||
+          (dialog === 'daily_sessions' && !!dailySessionError)
+        }
+        onApply={dialog === 'details' ? undefined : apply}
       >
-        <DialogContent
-          showCloseButton={!saving}
-          className={quotaDialogClass(
-            dialog ?? '',
-            dialog === 'gates' || dialog === 'daily_sessions'
-          )}
-        >
-          <DialogHeader>
-            <DialogTitle>{title}</DialogTitle>
-            <DialogDescription>
-              应用到草稿后，全局保存才会生效；运行中的账号状态始终来自实时 VM
-              数据。
-            </DialogDescription>
-          </DialogHeader>
-          <fieldset
-            disabled={saving}
-            className='min-h-0 min-w-0 flex-1 space-y-4 overflow-y-auto pr-1'
-          >
-            {dialog === 'gates' ? (
-              <ClaudeGates
-                tier={tier}
-                tiers={draftTiers}
-                quota={draftQuota}
-                weeklyExpanded={weeklyExpanded}
-                onTier={setTier}
-                onTierChange={(patch) =>
-                  setDraftTiers((current) => ({
-                    ...current,
-                    [tier]: { ...current[tier], ...patch },
-                  }))
-                }
-                onQuotaChange={(patch) =>
-                  setDraftQuota((current) => ({
-                    ...current,
-                    ...patch,
-                  }))
-                }
-                onWeeklyExpanded={setWeeklyExpanded}
-              />
-            ) : null}
-            {dialog === 'concurrency' ? (
-              <ClaudeConcurrency
-                tier={tier}
-                tiers={draftTiers}
-                onTier={setTier}
-                onChange={(patch) =>
-                  setDraftTiers((current) => ({
-                    ...current,
-                    [tier]: { ...current[tier], ...patch },
-                  }))
-                }
-              />
-            ) : null}
-            {dialog === 'rpm' ? (
-              <ClaudeRpm
-                tier={tier}
-                tiers={draftTiers}
-                onTier={setTier}
-                onChange={(patch) =>
-                  setDraftTiers((current) => ({
-                    ...current,
-                    [tier]: { ...current[tier], ...patch },
-                  }))
-                }
-              />
-            ) : null}
-            {dialog === 'daily_sessions' ? (
-              <ClaudeDailySessionGate
-                quota={draftQuota}
-                onGateChange={(daily_session_gate) =>
-                  setDraftQuota((current) => ({
-                    ...current,
-                    daily_session_gate,
-                  }))
-                }
-              />
-            ) : null}
-            {dialog === 'details' ? (
-              <PlatformAccountList
-                platform='claude'
-                items={claudeItems}
-                loading={list.isLoading}
-                error={list.error}
-              />
-            ) : null}
-          </fieldset>
-          <DialogFooter>
-            <Button
-              type='button'
-              variant='outline'
-              disabled={saving}
-              className='min-h-11'
-              onClick={closeDialog}
-            >
-              {dialog === 'details' ? '关闭' : '取消'}
-            </Button>
-            {dialog !== 'details' ? (
-              <Button
-                type='button'
-                disabled={
-                  saving ||
-                  (dialog === 'gates' && !!gatesOrderError) ||
-                  (dialog === 'daily_sessions' && !!dailySessionError)
-                }
-                className='min-h-11'
-                onClick={apply}
-              >
-                应用到草稿
-              </Button>
-            ) : null}
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+        {dialog === 'gates' ? (
+          <ClaudeGates
+            tier={tier}
+            tiers={draftTiers}
+            quota={draftQuota}
+            weeklyExpanded={weeklyExpanded}
+            onTier={setTier}
+            onTierChange={(patch) =>
+              setDraftTiers((current) => ({
+                ...current,
+                [tier]: { ...current[tier], ...patch },
+              }))
+            }
+            onQuotaChange={(patch) =>
+              setDraftQuota((current) => ({
+                ...current,
+                ...patch,
+              }))
+            }
+            onWeeklyExpanded={setWeeklyExpanded}
+          />
+        ) : null}
+        {dialog === 'concurrency' ? (
+          <ClaudeConcurrency
+            tier={tier}
+            tiers={draftTiers}
+            onTier={setTier}
+            onChange={(patch) =>
+              setDraftTiers((current) => ({
+                ...current,
+                [tier]: { ...current[tier], ...patch },
+              }))
+            }
+          />
+        ) : null}
+        {dialog === 'rpm' ? (
+          <ClaudeRpm
+            tier={tier}
+            tiers={draftTiers}
+            onTier={setTier}
+            onChange={(patch) =>
+              setDraftTiers((current) => ({
+                ...current,
+                [tier]: { ...current[tier], ...patch },
+              }))
+            }
+          />
+        ) : null}
+        {dialog === 'daily_sessions' ? (
+          <ClaudeDailySessionGate
+            quota={draftQuota}
+            onGateChange={(daily_session_gate) =>
+              setDraftQuota((current) => ({
+                ...current,
+                daily_session_gate,
+              }))
+            }
+          />
+        ) : null}
+        {dialog === 'details' ? (
+          <PlatformAccountList
+            platform='claude'
+            items={claudeItems}
+            loading={list.isLoading}
+            error={list.error}
+          />
+        ) : null}
+      </SettingsDialog>
     </div>
   )
 }

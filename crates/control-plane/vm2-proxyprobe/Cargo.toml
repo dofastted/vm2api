@@ -1,0 +1,46 @@
+[package]
+name = "vm2-proxyprobe"
+description = "vm2d proxy pool probes (plan PROBE): SOCKS5 / HTTP CONNECT handshakes, local-forwarder TLS/DNS checks, per-machine verdicts (control plane vs cluster nodes), egress helper check and repair, HTTPS latency, api.anthropic.com reachability and exit geolocation, ported from vm/proxy-pool.mjs:2011-2960 and its helpers"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Own crate: the probe loop owns pool state (node measurements, control-plane advisory, the
+# api.anthropic.com answers) that neither vm2-slot (pure verdicts, no I/O) nor vm2-panel (routes)
+# should carry, and it needs a TLS client + SOCKS/HTTP tunnels that no slot-side crate has.
+# vm2-hostports / vm2-jobports implement other packages' traits over Docker; this one is the
+# network side of the proxy pool. No new third-party crates (all in the workspace / Cargo.lock):
+# - vm2-slot: Pool + apply_probe_result (S5 verdicts), socks/naming helpers, egress helper status.
+# - vm2-panel: the `ProxyNet` trait and `ProxyService` (the one exit controller) it plugs into.
+# - vm2-slotjobs: `ProxyProbePort` for the proxy-pool-probe job.
+# - vm2-cluster: node link state and SSH exec for node-side measurements.
+# - vm2-core: `validTimezone` (ICU table) for geo answers.
+# - tokio-rustls / rustls / rustls-pki-types / webpki-roots: TLS handshakes through the tunnel
+#   (forwarder liveness without verification; latency / anthropic / geo with verification).
+# - url: WHATWG URL parsing of proxy and target URLs (same as Node's `new URL`).
+# - httparse / flate2: the node-fetch–shaped HTTP/1.1 GET (latency, geo) and gzip bodies.
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+flate2.workspace = true
+httparse.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+rustls.workspace = true
+rustls-pki-types = { workspace = true, features = ["std"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+url.workspace = true
+vm2-cluster.workspace = true
+vm2-core.workspace = true
+vm2-panel.workspace = true
+vm2-slot.workspace = true
+vm2-slotjobs.workspace = true
+webpki-roots.workspace = true
+
+[lints]
+workspace = true

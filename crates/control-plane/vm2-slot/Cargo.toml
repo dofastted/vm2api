@@ -1,0 +1,33 @@
+[package]
+name = "vm2-slot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "vm2 slot control plane: the byte-compatible layer between the Rust control plane and existing slot runtimes"
+
+[dependencies]
+# deadpool-postgres / tokio-postgres: the PG `vms` mirror (pg_mirror.rs), same versions as vm2-store.
+deadpool-postgres.workspace = true
+# base64: kin-slot-agent payloads (content_b64); httparse: Engine API responses on the docker socket.
+base64.workspace = true
+hex.workspace = true
+httparse.workspace = true
+hmac.workspace = true
+libc.workspace = true
+regex.workspace = true
+# serde_json (S6b): json_bridge.rs converts losslessly to the serde_json values vm2-oauth's credential/import
+# entry points take.
+serde_json.workspace = true
+sha1.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+url.workspace = true
+# vm2-oauth (S6b): the slot package reads/writes credentials through vm2-oauth's credential/import entry points.
+vm2-oauth.workspace = true
+
+[lints]
+workspace = true

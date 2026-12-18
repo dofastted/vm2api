@@ -54,7 +54,7 @@ describe('system prompt save body', () => {
       persona_preset: 'official_full',
       craggemini_persona_preset: 'zero',
     })
-    expect(googleZero).toBe('已保存 · Google · 0注入 · 首条用户消息内嵌')
+    expect(googleZero).toBe('已保存 · Google · 零注入')
     expect(googleZero).not.toMatch(/crag|antigravity|agy/i)
 
     const googleOfficial = systemPromptSaveToast('google', {
@@ -120,6 +120,7 @@ describe('system prompt save body', () => {
       '0-inject',
       '0inject',
       'replace',
+      'zero-inject',
     ]) {
       expect(
         cragGeminiPersonaFromCompat({ craggemini_persona_preset: alias })
@@ -134,7 +135,7 @@ describe('system prompt save body', () => {
       systemPromptSaveToast('google', {
         craggemini_persona_preset: 'zero_inject',
       })
-    ).toBe('已保存 · Google · 0注入 · 首条用户消息内嵌')
+    ).toBe('已保存 · Google · 零注入')
   })
 
   it('round-trips usage_passthrough_presets ON -> OFF cleanly with compatibilityPatch', () => {
@@ -237,15 +238,15 @@ describe('system prompt save body', () => {
       craggemini_persona_preset: 'official_full',
       craggemini_inbound_system_mode: 'strict_pure',
     })
-    expect(strictToast).toBe('已保存 · Google · 官方提示词 · 严格纯净模式')
+    expect(strictToast).toBe('已保存 · Google · 官方提示词 · 严格纯净')
     expect(strictToast).not.toMatch(/crag|antigravity|agy/i)
 
     const keywordToast = systemPromptSaveToast('google', {
-      craggemini_persona_preset: 'zero',
+      craggemini_persona_preset: 'official_full',
       craggemini_inbound_system_mode: 'keyword_replace',
     })
     expect(keywordToast).toBe(
-      '已保存 · Google · 0注入 · 关键字过滤 · 首条用户消息内嵌'
+      '已保存 · Google · 官方提示词 · 关键字过滤 · 首条用户消息内嵌'
     )
     expect(keywordToast).not.toMatch(/crag|antigravity|agy/i)
   })
@@ -269,6 +270,41 @@ describe('system prompt save body', () => {
     expect(compatibilityPatch(server, server).compatibility).toEqual({
       persona_preset: 'official_full',
       persona_inject: 'official_full',
+    })
+
+    // Custom agent profile diff-only serialization: trims, restores default on blank, omits unchanged
+    const serverZero = {
+      persona_preset: 'official_full',
+      craggemini_persona_preset: 'zero',
+      craggemini_custom_agent_profile: 'coding-agent',
+    }
+    expect(compatibilityPatch(serverZero, serverZero).compatibility).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+    })
+    expect(
+      compatibilityPatch(
+        { ...serverZero, craggemini_custom_agent_profile: ' team-helper ' },
+        serverZero
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_custom_agent_profile: 'team-helper',
+    })
+    const serverCustom = {
+      ...serverZero,
+      craggemini_custom_agent_profile: 'team-helper',
+    }
+    expect(
+      compatibilityPatch(
+        { ...serverCustom, craggemini_custom_agent_profile: '' },
+        serverCustom
+      ).compatibility
+    ).toEqual({
+      persona_preset: 'official_full',
+      persona_inject: 'official_full',
+      craggemini_custom_agent_profile: 'coding-agent',
     })
 
     // Switching system_prompt_append -> contents sends only the changed placement key
@@ -337,14 +373,22 @@ describe('system prompt save body', () => {
     expect(contentsDefaultToast).not.toMatch(/crag|antigravity|agy/i)
 
     const contentsKeywordToast = systemPromptSaveToast('google', {
-      craggemini_persona_preset: 'zero',
+      craggemini_persona_preset: 'official_full',
       craggemini_inbound_system_mode: 'keyword_replace',
       craggemini_system_placement: 'contents',
     })
     expect(contentsKeywordToast).toBe(
-      '已保存 · Google · 0注入 · 关键字过滤 · 首条用户消息内嵌'
+      '已保存 · Google · 官方提示词 · 关键字过滤 · 首条用户消息内嵌'
     )
     expect(contentsKeywordToast).not.toMatch(/crag|antigravity|agy/i)
+
+    // Zero mode ignores inbound mode & placement in save toast
+    const zeroIgnoredToast = systemPromptSaveToast('google', {
+      craggemini_persona_preset: 'zero',
+      craggemini_inbound_system_mode: 'keyword_replace',
+      craggemini_system_placement: 'contents',
+    })
+    expect(zeroIgnoredToast).toBe('已保存 · Google · 零注入')
 
     // strict_pure overrides contents so toast omits placement suffix
     const strictOverriddenToast = systemPromptSaveToast('google', {
@@ -353,7 +397,7 @@ describe('system prompt save body', () => {
       craggemini_system_placement: 'contents',
     })
     expect(strictOverriddenToast).toBe(
-      '已保存 · Google · 官方提示词 · 严格纯净模式'
+      '已保存 · Google · 官方提示词 · 严格纯净'
     )
   })
 
@@ -475,5 +519,49 @@ describe('system prompt save body', () => {
       'extra_setting' in (changed.anthropic as Record<string, unknown>)
     ).toBe(false)
     expect('anthropic_brand_catalog' in changed).toBe(false)
+  })
+
+  it('links craggemini_persona_preset to zero when global persona_preset transitions to zero, without clobbering Google tab overrides', () => {
+    // 1. Transitioning global persona_preset official_full -> zero without craggemini_persona_preset sets zero
+    const linked = compatibilityPatch(
+      { persona_preset: 'zero' },
+      {
+        persona_preset: 'official_full',
+        craggemini_persona_preset: 'official_full',
+      }
+    )
+    expect(linked.compatibility.persona_preset).toBe('zero')
+    expect(linked.compatibility.craggemini_persona_preset).toBe('zero')
+
+    // 2. Transitioning to zero while explicitly keeping Google on official_full preserves official_full
+    const explicitOfficial = compatibilityPatch(
+      {
+        persona_preset: 'zero',
+        craggemini_persona_preset: 'official_full',
+      },
+      {
+        persona_preset: 'official_full',
+        craggemini_persona_preset: 'official_full',
+      }
+    )
+    expect(explicitOfficial.compatibility.persona_preset).toBe('zero')
+    expect(explicitOfficial.compatibility.craggemini_persona_preset).toBe(
+      'official_full'
+    )
+
+    // 3. When server is already on zero, toggling Google tab to official_full is not overwritten
+    const googleToggle = compatibilityPatch(
+      {
+        persona_preset: 'zero',
+        craggemini_persona_preset: 'official_full',
+      },
+      {
+        persona_preset: 'zero',
+        craggemini_persona_preset: 'zero',
+      }
+    )
+    expect(googleToggle.compatibility.craggemini_persona_preset).toBe(
+      'official_full'
+    )
   })
 })

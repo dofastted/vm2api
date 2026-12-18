@@ -31,6 +31,60 @@ ACCOUNT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 VALID_WIRE_PROTOCOLS = frozenset(
     {"raw", "gemini", "anthropic", "openai-responses", "openai-chat"}
 )
+_CUSTOM_AGENT_PROFILE_RE = re.compile(r"\A[a-z0-9][a-z0-9_-]{0,63}\Z")
+# Shared vectors: test/fixtures/gemini-custom-agent-profile-golden.json (aliases mean "default agent").
+_CUSTOM_AGENT_RESERVED_NAMES = frozenset(
+    {
+        "all",
+        "default",
+        "coordinator",
+        "zero",
+        "general",
+        "software",
+        "terminal",
+        "shell",
+        "coding",
+    }
+)
+_CUSTOM_AGENT_FORBIDDEN_TOKENS = (
+    "crag",
+    "claude",
+    "anthropic",
+    "codex",
+    "openai",
+    "chatgpt",
+    "gpt-",
+    "gpt4",
+    "gpt5",
+    "cursor",
+    "cline",
+    "windsurf",
+    "copilot",
+    "aider",
+    "deepseek",
+    "kimi",
+    "qwen",
+    "minimax",
+    "grok",
+    "mistral",
+    "llama",
+    "workbuddy",
+    "opencode",
+    "openclaw",
+    "roocode",
+    "kilocode",
+)
+
+
+def _valid_custom_agent_profile(value):
+    if not isinstance(value, str):
+        return False
+    slug = value.strip()
+    if not _CUSTOM_AGENT_PROFILE_RE.fullmatch(slug):
+        return False
+    if slug in _CUSTOM_AGENT_RESERVED_NAMES or slug.startswith("coordinator-"):
+        return False
+    return not any(tok in slug for tok in _CUSTOM_AGENT_FORBIDDEN_TOKENS)
 MAX_WORKER_STDERR = 4096
 LAUNCHER_EXIT_FILE = "launcher-exit"
 LAUNCHER_EXIT_REASONS = frozenset(
@@ -1397,6 +1451,7 @@ def open_worker_stream(
     *,
     startup_timeout=45,
     turn_timeout=TURN_TIMEOUT,
+    deadline=None,
     gateway_policy=None,
     restart_resume=False,
     wire_protocol=None,
@@ -1442,6 +1497,14 @@ def open_worker_stream(
     def _is_cancelled():
         return handle_cancel_event is not None and handle_cancel_event.is_set()
 
+    def budget(limit):
+        if deadline is None:
+            return limit
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise NativeFailure("gemini_inference_timeout", 504)
+        return min(limit, remaining)
+
     def _sync_handle(req_id, conn_obj):
         if handle is None:
             return
@@ -1483,7 +1546,7 @@ def open_worker_stream(
         return cancelled
 
     def _wait_worker_ready():
-        start_deadline = time.monotonic() + startup_timeout
+        start_deadline = time.monotonic() + budget(startup_timeout)
         while time.monotonic() < start_deadline:
             if _is_cancelled():
                 raise NativeFailure("gemini_inference_cancelled", 499)
@@ -1505,7 +1568,7 @@ def open_worker_stream(
                 if outcome is not None:
                     raise launcher_exit_failure(outcome)
                 raise NativeFailure("gemini_native_worker_unavailable", 503)
-            status = worker_status(socket_path, token, timeout=0.25)
+            status = worker_status(socket_path, token, timeout=budget(0.25))
             if status and status.get("license_valid") is False:
                 lic = status.get("license") if isinstance(status.get("license"), dict) else {}
                 lic_code = lic.get("code") if isinstance(lic.get("code"), str) and lic.get("code") in LICENSE_ERROR_CODES else "license_required"
@@ -1522,10 +1585,15 @@ def open_worker_stream(
 
     wire_body = body_obj
     system_prompt_mode = body_obj.get("system_prompt_mode")
-    if system_prompt_mode is not None:
-        if system_prompt_mode not in ("official_full", "zero"):
+    custom_agent_profile = body_obj.get("custom_agent_profile")
+    if system_prompt_mode is not None or custom_agent_profile is not None:
+        if system_prompt_mode is not None and system_prompt_mode not in ("official_full", "zero"):
             raise NativeFailure("gemini_inference_bad_input", 400)
-        wire_body = {k: v for k, v in body_obj.items() if k != "system_prompt_mode"}
+        wire_body = {
+            k: v
+            for k, v in body_obj.items()
+            if k not in ("system_prompt_mode", "custom_agent_profile")
+        }
     envelope = {
         "request_id": request_id,
         "stream": True,
@@ -1535,6 +1603,8 @@ def open_worker_stream(
         envelope["restart_resume"] = True
     if system_prompt_mode == "zero":
         envelope["system_prompt_mode"] = "zero"
+        if _valid_custom_agent_profile(custom_agent_profile):
+            envelope["custom_agent_profile"] = custom_agent_profile.strip()
     if wire_protocol is not None and wire_protocol not in VALID_WIRE_PROTOCOLS:
         raise NativeFailure("gemini_inference_bad_input", 400)
     conv_id = conversation_id or wire_body.get("conversation_id") or wire_body.get("conversationId")
@@ -1590,7 +1660,7 @@ def open_worker_stream(
     while True:
         if _is_cancelled():
             raise NativeFailure("gemini_inference_cancelled", 499)
-        connection = _UnixHTTPConnection(socket_path, turn_timeout)
+        connection = _UnixHTTPConnection(socket_path, budget(turn_timeout))
         try:
             diag_code = poll_diagnostic(diagnostic, include_advisory=False)
             if diag_code is not None:
@@ -1604,7 +1674,7 @@ def open_worker_stream(
                 payload,
             )
             if diagnostic is not None and connection.sock is not None:
-                header_deadline = time.monotonic() + turn_timeout
+                header_deadline = time.monotonic() + budget(turn_timeout)
                 while time.monotonic() < header_deadline:
                     if _is_cancelled():
                         connection.close()
@@ -1625,6 +1695,8 @@ def open_worker_stream(
                     )
                     if readable:
                         break
+            if deadline is not None and connection.sock is not None:
+                connection.sock.settimeout(budget(turn_timeout))
             response.begin()
             ct = (response.getheader("Content-Type") or "").split(";", 1)[0].strip().lower()
             if response.status != 200 or ct != "text/event-stream":
@@ -1649,6 +1721,7 @@ def open_worker_stream(
             _sync_handle(active_request_id, connection)
             return connection, response
         except NativeFailure:
+            connection.close()
             raise
         except (OSError, TimeoutError, HTTPException):
             sent_request = connection.sent

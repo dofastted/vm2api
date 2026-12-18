@@ -1,0 +1,551 @@
+//! Cost columns of the slot list: `accountWindowsForBilling`, `indexBillingAccounts`,
+//! `lookupBilling`, `applyCostFields`, `windowEstimates`, `applyLifetimeUsage`, `stampVmBilling`
+//! (src/lib/admin/panel-api.mjs:3493-3730), `estimateWindow` (admin/window-estimate.mjs:27) and
+//! `cacheHitStats` (admin/cache-metrics.mjs:7).
+
+use super::js::{at, date_parse, num, number, number_or0, or, string, truthy};
+use super::quota::{parse_reset_ms, quota_from_account, to_percent_used};
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+
+fn billing_row_score(r: &Value) -> f64 {
+    number_or0(r.get("today_requests"))
+        + number_or0(super::js::path(Some(r), &["today", "requests"]))
+        + number_or0(r.get("today_cache_read_tokens"))
+        + number_or0(super::js::path(Some(r), &["today", "cache_read_tokens"]))
+        + number_or0(r.get("requests"))
+}
+
+fn is_leftover_billing_row(r: &Value) -> bool {
+    let id = string(Some(r.get("account_id").unwrap_or(&json!(""))));
+    let id = if r.get("account_id").is_some_and(|v| truthy(Some(v))) {
+        id
+    } else {
+        String::new()
+    };
+    let vm = if truthy(r.get("vm_id")) {
+        string(r.get("vm_id"))
+    } else {
+        String::new()
+    };
+    let vm_like = id.len() > 3
+        && id[..3].eq_ignore_ascii_case("vm-")
+        && id[3..].bytes().all(|b| b.is_ascii_digit());
+    !vm.is_empty() && (id == vm || vm_like) && billing_row_score(r) == 0.0
+}
+
+/// `indexBillingAccounts(billing)`.
+pub fn index_billing_accounts(billing: &Value) -> HashMap<String, Value> {
+    let mut map: HashMap<String, Value> = HashMap::new();
+    let mut set = |key: String, row: &Value| match map.get(&key) {
+        None => {
+            map.insert(key, row.clone());
+        }
+        Some(prev) => {
+            if is_leftover_billing_row(row) && !is_leftover_billing_row(prev) {
+                return;
+            }
+            if is_leftover_billing_row(prev) && !is_leftover_billing_row(row) {
+                map.insert(key, row.clone());
+                return;
+            }
+            if billing_row_score(row) >= billing_row_score(prev) {
+                map.insert(key, row.clone());
+            }
+        }
+    };
+    if let Some(Value::Array(rows)) = billing.get("accounts") {
+        for row in rows {
+            if truthy(row.get("account_id")) {
+                set(format!("id:{}", string(row.get("account_id"))), row);
+            }
+            if truthy(row.get("vm_id")) {
+                set(format!("vm:{}", string(row.get("vm_id"))), row);
+            }
+        }
+    }
+    map
+}
+
+/// `lookupBilling(index, accOrVm)`.
+pub fn lookup_billing<'a>(index: &'a HashMap<String, Value>, v: &Value) -> Option<&'a Value> {
+    let k = |p: &str, f: &str| truthy(v.get(f)).then(|| format!("{p}{}", string(v.get(f))));
+    let keys = [
+        k("id:", "account_id"),
+        k("id:", "account_uuid"),
+        k("vm:", "vm_id"),
+        k("vm:", "id"),
+        k("id:", "id"),
+        k("vm:", "account_id"),
+        k("vm:", "account_uuid"),
+    ];
+    let mut leftover = None;
+    for key in keys.into_iter().flatten() {
+        let Some(row) = index.get(&key) else {
+            continue;
+        };
+        if is_leftover_billing_row(row) {
+            leftover = leftover.or(Some(row));
+            continue;
+        }
+        return Some(row);
+    }
+    leftover
+}
+
+/// `billingWindowOf(accountId, vmId, vm, q)` (Claude).
+fn billing_window_of(
+    account_id: Option<&Value>,
+    vm_id: Option<&Value>,
+    vm: &Value,
+    q: &Value,
+) -> Value {
+    let codex = super::summary::is_codex_vm_val(vm);
+    let q = if codex {
+        &vm["codex_usage"]["quota"]
+    } else {
+        q
+    };
+    json!({
+        "account_id": account_id.cloned(),
+        "vm_id": vm_id.cloned(),
+        "reset_5h": super::js::or_null(&[q.get("reset_5h"), vm.get("reset_5h")]),
+        "reset_7d": super::js::or_null(&[q.get("reset_7d"), vm.get("reset_7d")]),
+        "reset_7d_oi": if codex { Value::Null } else { super::js::or_null(&[q.get("reset_7d_oi"), vm.get("reset_7d_oi")]) },
+    })
+}
+
+/// `accountWindowsForBilling(accountQuota, vms, snap)`.
+pub fn account_windows_for_billing(accounts: &[Value], vms: &[Value], now: f64) -> Vec<Value> {
+    let by_vm: HashMap<String, &Value> = vms.iter().map(|v| (string(v.get("id")), v)).collect();
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let s = |v: Option<&Value>| if truthy(v) { string(v) } else { String::new() };
+    for acc in accounts {
+        let vm_id = acc.get("vm_id");
+        let fallback = if truthy(vm_id) {
+            json!({ "id": vm_id.cloned() })
+        } else {
+            json!({})
+        };
+        let vm = by_vm.get(&string(vm_id)).copied().unwrap_or(&fallback);
+        let q = quota_from_account(Some(acc), None, now);
+        seen.insert(format!("{}\0{}", s(acc.get("account_id")), s(vm_id)));
+        out.push(billing_window_of(acc.get("account_id"), vm_id, vm, &q));
+    }
+    for vm in vms {
+        let key_a = format!(
+            "{}\0{}",
+            s(or(&[vm.get("account_uuid"), vm.get("id")])),
+            s(vm.get("id"))
+        );
+        let key_b = format!("{}\0{}", s(vm.get("account_uuid")), s(vm.get("id")));
+        if seen.contains(&key_a) || seen.contains(&key_b) {
+            continue;
+        }
+        let acc = super::view::find_account(accounts, vm);
+        let q = quota_from_account(acc, None, now);
+        let id = or(&[
+            super::js::at(acc, "account_id"),
+            vm.get("account_uuid"),
+            vm.get("id"),
+        ])
+        .cloned();
+        out.push(billing_window_of(id.as_ref(), vm.get("id"), vm, &q));
+    }
+    out
+}
+
+fn round_to(v: f64, digits: i32) -> f64 {
+    let f = 10f64.powi(digits);
+    super::js::round(v * f) / f
+}
+
+/// `estimateWindow({...})`.
+#[allow(clippy::too_many_arguments)]
+pub fn estimate_window(
+    spent: Option<&Value>,
+    tokens: Option<&Value>,
+    used_ratio: Option<f64>,
+    reset: Option<&Value>,
+    window_start: Option<&Value>,
+    covered_since: Option<&Value>,
+    unpriced: Option<&Value>,
+    now: f64,
+) -> Value {
+    let spent = number_or0(spent);
+    let mut base = Map::new();
+    base.insert("spent_usd".into(), num(round_to(spent, 6)));
+    base.insert("total_usd".into(), Value::Null);
+    base.insert("remaining_usd".into(), Value::Null);
+    base.insert("total_tokens".into(), Value::Null);
+    base.insert("used_ratio".into(), Value::Null);
+    let with = |status: &str, base: &Map<String, Value>| {
+        let mut m = Map::new();
+        m.insert("status".into(), json!(status));
+        for (k, v) in base {
+            m.insert(k.clone(), v.clone());
+        }
+        Value::Object(m)
+    };
+    let Some(r) = used_ratio.filter(|r| r.is_finite()) else {
+        return with("no_data", &base);
+    };
+    let ratio = r.clamp(0.0, 1.0);
+    base.insert("used_ratio".into(), num(round_to(ratio, 4)));
+    let reset_ms = parse_reset_ms(reset);
+    if !reset_ms.is_finite() || reset_ms <= now {
+        return with("no_reset", &base);
+    }
+    let start = date_parse(&super::js::string_or_empty(window_start)).unwrap_or(f64::NAN);
+    let covered = date_parse(&super::js::string_or_empty(covered_since)).unwrap_or(f64::NAN);
+    if !start.is_finite() || !covered.is_finite() || covered > start {
+        return with("log_gap", &base);
+    }
+    if ratio < 0.05 {
+        return with("low_usage", &base);
+    }
+    if number(unpriced) > 0.0 {
+        return with("unpriced", &base);
+    }
+    if spent <= 0.0 {
+        return with("log_gap", &base);
+    }
+    let total = spent / ratio;
+    base.insert("total_usd".into(), num(round_to(total, 6)));
+    base.insert(
+        "remaining_usd".into(),
+        num(round_to((total - spent).max(0.0), 6)),
+    );
+    base.insert(
+        "total_tokens".into(),
+        num(super::js::round(number_or0(tokens) / ratio)),
+    );
+    with("ok", &base)
+}
+
+fn used_ratio_of(v: Option<&Value>) -> Option<f64> {
+    to_percent_used(v).map(|p| p / 100.0)
+}
+
+fn token_total(c: Option<&Value>) -> f64 {
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+    ]
+    .iter()
+    .map(|k| number_or0(at(c, k)))
+    .sum()
+}
+
+/// `applyCostFields(target, cost, { coveredSince })` + `windowEstimates`.
+pub fn apply_cost_fields(
+    target: &mut Map<String, Value>,
+    cost: Option<&Value>,
+    covered_since: Option<&Value>,
+    now: f64,
+) {
+    let today = at(cost, "today").filter(|v| v.is_object());
+    let pick = |flat: &str, nested: &str| {
+        let f = at(cost, flat);
+        if super::js::present(f) {
+            number(f)
+        } else {
+            number_or0(at(today, nested))
+        }
+    };
+    let ti = pick("today_input_tokens", "input_tokens");
+    let tr = pick("today_cache_read_tokens", "cache_read_tokens");
+    let tw = pick("today_cache_creation_tokens", "cache_creation_tokens");
+    let to = pick("today_output_tokens", "output_tokens");
+    let co = |k: &str| super::js::coalesce(&[at(cost, k)]).cloned();
+    target.insert(
+        "today_cost".into(),
+        co("today_cost")
+            .or_else(|| at(today, "total_cost").filter(|v| !v.is_null()).cloned())
+            .unwrap_or(json!(0)),
+    );
+    target.insert(
+        "total_cost".into(),
+        or(&[at(cost, "total_cost")])
+            .filter(|v| truthy(Some(v)))
+            .cloned()
+            .unwrap_or(json!(0)),
+    );
+    target.insert("total_tokens".into(), num(token_total(cost)));
+    target.insert(
+        "today_requests".into(),
+        co("today_requests")
+            .or_else(|| at(today, "requests").filter(|v| !v.is_null()).cloned())
+            .unwrap_or(json!(0)),
+    );
+    target.insert("today_tokens".into(), num(ti + to + tr + tw));
+    target.insert("today_input_tokens".into(), num(ti));
+    target.insert("today_cache_read_tokens".into(), num(tr));
+    target.insert("today_cache_creation_tokens".into(), num(tw));
+    let prompt = ti + tr + tw;
+    target.insert(
+        "cache_hit_rate".into(),
+        if prompt > 0.0 {
+            num((tr / prompt).min(1.0))
+        } else {
+            Value::Null
+        },
+    );
+    for k in [
+        "window_5h_cost",
+        "window_5h_requests",
+        "window_5h_tokens",
+        "window_7d_cost",
+        "window_7d_requests",
+        "window_7d_success",
+        "window_7d_errors",
+        "window_7d_tokens",
+    ] {
+        target.insert(
+            k.into(),
+            or(&[at(cost, k)])
+                .filter(|v| truthy(Some(v)))
+                .cloned()
+                .unwrap_or(json!(0)),
+        );
+    }
+    target.insert(
+        "health_24h".into(),
+        match at(cost, "health_24h") {
+            Some(a @ Value::Array(_)) => a.clone(),
+            _ => Value::Null,
+        },
+    );
+    let q = Value::Object(target.clone());
+    let fable = at(cost, "window_fable").filter(|v| truthy(Some(v)));
+    let has_fable = super::js::present(q.get("utilization_7d_oi")) || truthy(q.get("reset_7d_oi"));
+    target.insert(
+        "window_fable_cost".into(),
+        num(number_or0(at(fable, "cost"))),
+    );
+    target.insert(
+        "estimate_5h".into(),
+        estimate_window(
+            at(cost, "window_5h_cost"),
+            at(cost, "window_5h_tokens"),
+            used_ratio_of(q.get("utilization_5h")),
+            q.get("reset_5h"),
+            at(cost, "window_5h_start"),
+            covered_since,
+            at(cost, "window_5h_unpriced"),
+            now,
+        ),
+    );
+    target.insert(
+        "estimate_7d".into(),
+        estimate_window(
+            at(cost, "window_7d_cost"),
+            at(cost, "window_7d_tokens"),
+            used_ratio_of(q.get("utilization_7d")),
+            q.get("reset_7d"),
+            at(cost, "window_7d_start"),
+            covered_since,
+            at(cost, "window_7d_unpriced"),
+            now,
+        ),
+    );
+    target.insert(
+        "estimate_fable".into(),
+        if has_fable {
+            estimate_window(
+                at(fable, "cost"),
+                at(fable, "tokens"),
+                used_ratio_of(q.get("utilization_7d_oi")),
+                q.get("reset_7d_oi"),
+                at(fable, "start"),
+                covered_since,
+                at(fable, "unpriced"),
+                now,
+            )
+        } else {
+            Value::Null
+        },
+    );
+}
+
+pub(crate) fn index_lifetime_accounts(billing: &Value) -> Option<HashMap<String, &Value>> {
+    Some(
+        billing
+            .get("lifetime_accounts")?
+            .as_array()?
+            .iter()
+            .map(|row| (string(row.get("account_id")), row))
+            .collect(),
+    )
+}
+
+/// `applyLifetimeUsage(vm, index)`.
+pub(crate) fn apply_lifetime_usage(vm: &mut Map<String, Value>, index: &HashMap<String, &Value>) {
+    let key = if truthy(vm.get("has_token")) {
+        if super::summary::is_codex_vm_val(&Value::Object(vm.clone())) {
+            truthy(vm.get("org_uuid")).then(|| format!("openai:{}", string(vm.get("org_uuid"))))
+        } else {
+            truthy(vm.get("account_uuid")).then(|| string(vm.get("account_uuid")))
+        }
+    } else {
+        None
+    };
+    let row = key.and_then(|key| index.get(&key).copied());
+    let archive_has_usage = row.is_some_and(|r| {
+        number_or0(r.get("total_cost")) > 0.0 || number_or0(r.get("total_tokens")) > 0.0
+    });
+    let lifecycle = vm.get("credential_lifecycle").filter(|lc| {
+        truthy(Some(lc))
+            && (!archive_has_usage
+                || ["requests", "total_cost", "total_tokens"]
+                    .iter()
+                    .any(|key| number_or0(lc.get(key)) > 0.0))
+    });
+    let usage = match lifecycle {
+        Some(lc) => json!({
+                "cost": num(number_or0(lc.get("total_cost"))),
+                "tokens": num(number_or0(lc.get("total_tokens"))),
+                "requests": num(number_or0(lc.get("requests"))),
+        }),
+        None => json!({
+            "cost": num(number_or0(row.and_then(|r| r.get("total_cost")))),
+            "tokens": num(number_or0(row.and_then(|r| r.get("total_tokens")))),
+        }),
+    };
+    vm.insert("lifetime_usage".into(), usage);
+}
+
+/// `stampVmBilling(vms, billing, accounts)` (the return value is not used by the list).
+pub fn stamp_vm_billing(items: &mut [Value], billing: Option<&Value>, now: f64) {
+    let Some(billing) = billing.filter(|b| truthy(Some(b))) else {
+        return;
+    };
+    let index = index_billing_accounts(billing);
+    let lifetime = index_lifetime_accounts(billing);
+    let covered = billing.get("log_coverage_start");
+    for item in items.iter_mut() {
+        let row = lookup_billing(&index, item).cloned();
+        if let Value::Object(m) = item {
+            apply_cost_fields(m, row.as_ref(), covered, now);
+            if let Some(l) = &lifetime {
+                apply_lifetime_usage(m, l);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::handlers::slots::{
+        detail::{DetailFacts, build_vm_detail},
+        view::ListInputs,
+    };
+    use crate::p10::dashboard::stamp_vm_billing_pub;
+
+    #[test]
+    fn legacy_probe_and_live_header_keep_independent_clocks_and_billing_resets() {
+        let acc = json!({"account_id":"a", "vm_id":"slot", "unified":{
+            "quota_observed_at":{"official":{"5h":1800000002000_i64,"7d":1800000001000_i64}},
+            "official":{"5h":{"utilization":0.55,"reset":"2027-01-15T10:00:00Z"},
+                        "7d":{"utilization":1,"reset":"2027-01-16T11:00:00Z"}},
+            "headers":{"5h":{"utilization":0.12,"sampled_at":1800000001000_i64,"reset":"2027-01-15T09:00:00Z"},
+                       "7d":{"utilization":0,"sampled_at":1800000002000_i64,"reset":"2027-01-17T11:00:00Z"}}
+        }});
+        let now = 1_800_000_003_000.0;
+        let quota = quota_from_account(Some(&acc), None, now);
+        let windows = account_windows_for_billing(&[acc], &[], now);
+        assert_eq!(quota["utilization_5h"], 0.55);
+        assert_eq!(quota["utilization_7d"], 0);
+        assert_eq!(windows[0]["reset_5h"], "2027-01-15T10:00:00Z");
+        assert_eq!(windows[0]["reset_7d"], "2027-01-17T11:00:00Z");
+    }
+
+    #[test]
+    fn list_detail_and_dashboard_agree_on_credential_and_account_totals() {
+        let billing = json!({
+            "lifetime_accounts": [
+                {"account_id": "claude-account", "total_cost": 12.5, "total_tokens": 900},
+                {"account_id": "openai:codex-account", "total_cost": 20.5, "total_tokens": 1000},
+                {"account_id": "codex-account", "total_cost": 99, "total_tokens": 9999},
+                {"account_id": "vm-01", "total_cost": 99, "total_tokens": 9999},
+            ]
+        });
+        let inputs = ListInputs {
+            billing: Some(billing.clone()),
+            ..Default::default()
+        };
+        for (raw, archived) in [
+            (
+                json!({"id": "vm-01", "claude": {"has_access": true, "account_uuid": "claude-account"}}),
+                json!({"cost": 12.5, "tokens": 900}),
+            ),
+            (
+                json!({"id": "vm-01", "platform": "openai", "codex": {"has_access": true, "chatgpt_account_id": "codex-account"}}),
+                json!({"cost": 20.5, "tokens": 1000}),
+            ),
+        ] {
+            for (lifecycle, expected) in [
+                (Value::Null, archived.clone()),
+                (
+                    json!({"requests": 0, "total_cost": 0, "total_tokens": 0}),
+                    archived,
+                ),
+                (
+                    json!({"requests": 3}),
+                    json!({"cost": 0, "tokens": 0, "requests": 3}),
+                ),
+                (
+                    json!({"total_cost": 2.5, "total_tokens": 180, "requests": 5}),
+                    json!({"cost": 2.5, "tokens": 180, "requests": 5}),
+                ),
+            ] {
+                let facts = DetailFacts {
+                    lifecycle_detail: Some(json!({"credential_lifecycle": lifecycle})),
+                    ..Default::default()
+                };
+                let detail = build_vm_detail(
+                    "vm-01",
+                    Some(&raw),
+                    &[],
+                    &inputs,
+                    &facts,
+                    "admin",
+                    None,
+                    true,
+                    0.0,
+                )
+                .unwrap();
+                let detail_vm = &detail["data"]["vm"];
+                assert_eq!(detail_vm["lifetime_usage"], expected);
+
+                let mut vm = detail_vm.clone();
+                vm.as_object_mut().unwrap().remove("lifetime_usage");
+                let mut list = [vm.clone()];
+                let mut dashboard = [vm];
+                stamp_vm_billing(&mut list, Some(&billing), 0.0);
+                stamp_vm_billing_pub(&mut dashboard, Some(&billing), &[], 0);
+                assert_eq!(list[0]["lifetime_usage"], expected);
+                assert_eq!(dashboard[0]["lifetime_usage"], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn unbound_slot_does_not_inherit_account_usage() {
+        let mut vms = [json!({"platform": "openai", "org_uuid": "org", "has_token": false})];
+        let billing =
+            json!({"lifetime_accounts": [{"account_id": "openai:org", "total_cost": 25}]});
+        stamp_vm_billing(&mut vms, Some(&billing), 0.0);
+        assert_eq!(vms[0]["lifetime_usage"], json!({"cost": 0, "tokens": 0}));
+        vms[0]["credential_lifecycle"] = json!({});
+        stamp_vm_billing(&mut vms, Some(&billing), 0.0);
+        assert_eq!(
+            vms[0]["lifetime_usage"],
+            json!({"cost": 0, "tokens": 0, "requests": 0})
+        );
+    }
+}

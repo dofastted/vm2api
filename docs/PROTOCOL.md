@@ -26,7 +26,7 @@
 
 - **`vm2api` 负责（网关控制面与 CRAG 入口整流）**：
   - 负责协议转译（OpenAI/Gemini → Anthropic）、第三方 `system` / `messages[].role=system|developer` 纯文本搬迁、工具名重写与响应/SSE 反向还原、模型策略、封控、限流、多租户计费、账号池调度与故障转移。
-  - **CRAG 最终出口 `2.1.321` 结构整流（SSOT：`src/lib/protocol/crag-321-rectifier.mjs`）**：在 `kernel-request.mjs::prepareCragRequest`（`/v1/messages`，覆盖 `strictPassthrough: true` 与非严格双分支）以及 `user-count-tokens.mjs` / `go-worker-client.mjs::countTokensViaKernel`（`/v1/messages/count_tokens`，覆盖官方与第三方）统一执行：
+  - **CRAG 最终出口 `2.1.321` 结构整流（SSOT：`src/lib/protocol/crag-321-rectifier.mjs`）**：在 `kernel-request.mjs::prepareCragRequest`（`/v1/messages`，覆盖 `strictPassthrough: true` 与非严格双分支）统一执行（`/v1/messages/count_tokens` 等全部计数入口现已在网关前置门禁后统一本地估算短路，不再转发至 CRAG 或上游）：
     - **合法零修改快路径**：已满足 Claude Code `2.1.321` 结构与 `cache_control` 不变量的请求原引用返回（0 分配、0 改动，保留官方缓存前缀、续传哈希、未来官方扩展字段与 `scope`/`evict_on_complete`）。
     - **非法/版本漂移载荷就地修复为合法 `2.1.321` 结构**（即使开启 `crag_strict_passthrough: true` 也强制检查，应对入站官方客户端版本与槽内 `2.1.321` 不一致的场景）：
       1. `messages[0]` 携带非指令 `role: "system"`：`tool_addition(tool_definition)` 提升至顶层 `tools[]`（按 `name` 去重，重名覆盖项延后至首条 `user` 后）；无 `clear_at` 前导文本提升至顶层 `system[]`；`tool_removal` / `tool_reference` / `clear_at` 延后至首条 `user` 后。
@@ -34,7 +34,7 @@
       3. 非 `system`（`user`/`assistant`）中非法内嵌的 `tool_addition`/`tool_removal` 抽离到合法 `role: "system"` 轮次；`role: "developer"` 归一为 `system`；空 `system` 壳（含空 `clear_at`）丢弃（全空消息集仍 fail-closed 400）。
       4. `thinking.budgetTokens` → 整型 `budget_tokens`、清理/小写化 `output_config.effort`、补齐 `output_config.format` `additionalProperties: false`、剥离 `annotations`，并在消息重排后执行 `repairCacheBreakpoints` 消除 `thinking` 断点、超 4 断点与 `5m → 1h` 倒挂。
 - **`CRAG`（`crag-v2`）负责（槽内原生执行与线协议合成）**：
-  - 负责槽内许可验签、官方 `claude-code-2.1.321` Headless Bridge 桥接、`PromptSpec v1` 渲染与 Self-Probe、**唯一 `anthropic-beta` 合成真值源（`wire.rs`）**（覆盖 `/v1/messages` 与 `/v1/messages/count_tokens`，含 `inline-tools-2026-09-15`、顶层 `cache_control`、Haiku 5.5、`diagnostics`/`fast-mode`/`compact`/`prompt-caching-scope` 门控与防 `extra_betas` 污染）、工具续接已校验快照恢复与 `native_handoff_v1` / `provider_result_v2`。
+  - 负责槽内许可验签、官方 `claude-code-2.1.321` Headless Bridge 桥接、`PromptSpec v1` 渲染与 Self-Probe、**唯一 `anthropic-beta` 合成真值源（`wire.rs`）**（覆盖 `/v1/messages`，历史 `/v1/messages/count_tokens` 线协议支持仅作兼容保留，网关现统一本地短路计数；含 `inline-tools-2026-09-15`、顶层 `cache_control`、Haiku 5.5、`diagnostics`/`fast-mode`/`compact`/`prompt-caching-scope` 门控与防 `extra_betas` 污染）、工具续接已校验快照恢复与 `native_handoff_v1` / `provider_result_v2`。
   - CRAG **不做**跨轮次消息角色重排、不做第三方提示词搬迁或工具改名、不做账号池故障转移；对未通过 `protocol.rs` 硬约束的字段保持 fail-closed 400。
 
 ### 历史 CRAG 载荷升级策略（V4 `3.1.26`–`3.1.30` → `3.1.31` / v1.5 `5.0.0`）
@@ -69,6 +69,8 @@
 | `overlay_preset` | `off` | 不向首条 user 注入 overlay |
 | `persona_park` | `false` | 与 `overlay_preset=off` 对齐 |
 | `cache_ttl` | `1h` | 非透传请求缺失 TTL 与平台新增 marker 的缺省 TTL；`x-kin-cache-ttl` 参与首次会话选择。调用方显式 `1h`、`5m`、`1h → 5m` 保留；官方透传保留调用方缺失 TTL |
+
+**第三方零缓存信号（#4129）**：`cache_ttl` 只决定 TTL，不算调用方的缓存意图。第三方 Anthropic `/v1/messages`（非官方 Claude Code、非 `count_tokens`）若没有 `x-kin-cache-ttl` 请求头，`tools` / `system` / `messages` / 内容块 / 顶层都没有任何 `cache_control`，且目标 CRAG 槽位在能力里声明了 `request_cache_ttl_none`，网关向 CRAG 发送 `cache_ttl: "none"`（`preserve_cache_breakpoints: true`），自身也不再补滚动断点和固定 system 断点，最终上游 POST 不含任何缓存断点。未声明该能力的旧 CRAG 槽位、带任意调用方 marker 或 TTL 请求头的请求、官方 Claude Code 流量都保持原行为。`"none"` 不能通过请求头或 `compatibility.cache_ttl` 选择。
 
 **official / official_full 模板**统一采用 2.1.303 OAuth 抓包中的 harness + guidance；顶层 `system` 只装提示词与调用方 `caller_system`。Environment 放入 `messages[].role=system`，不打缓存点，不混入顶层提示词。身份和 billing 入口跟随 `cc_entrypoint`。所有档位均使用 2.1.303，不再提供单独的 `official_303` 选项；旧值读写时归一为 `official_full`，旧开关和模板迁移到完整版，已有明确的完整版配置优先。
 
@@ -244,7 +246,7 @@ native CLI 对已有缓存 marker 的 wire system 直接保留块边界、显式
 
 `routing.codex.skip_session_gate` 为布尔开关，缺省 `false`，可通过 `PUT /api/panel/routing` 局部保存（例如 `{"codex":{"skip_session_gate":true}}`），热生效；非布尔保存值返回 400，旧配置文件的非法值归一为 `false`。启用后，Codex Responses 及转换到 Responses 的兼容入口（Chat、Completions，以及已允许的跨协议入口）仅在请求 body 与内部会话均未携带 `previous_response_id` 时跳过 Rust SessionGate 的单会话 FIFO；任一处携带该字段仍串行。会话粘性选槽、出站 `outbound_session_id` 与缓存复用保持原样，席位计数、节点并发及子代理上限仍生效。独立搜索和图片入口不受此开关影响。
 
-Codex 目录客户端 `auto` 跟随官方 npm 发布；网络不可用且没有缓存时使用已核实的 `0.177.3`。面板手动测试的入站 UA 使用解析后的目录客户端版本。推理 UA 单独配置：手动填写优先覆盖；留空或 `auto` 使用内核内置版本（不跟随 npm 目录高版本），已部署机既有的自定义 UA 保持不变。内核保留所选画像的 originator/version，忽略下游伪造的身份与设备证明头。
+Codex 目录客户端 `auto` 跟随官方 npm 发布；网络不可用且没有缓存时使用已核实的 `0.180.0`。面板手动测试的入站 UA 使用解析后的目录客户端版本。推理 UA 单独配置：手动填写优先覆盖；留空或 `auto` 使用内核内置版本（不跟随 npm 目录高版本），已部署机既有的自定义 UA 保持不变。内核保留所选画像的 originator/version，忽略下游伪造的身份与设备证明头。
 
 GPT 模型以账号返回的 `/backend-api/codex/models` 为准，新增 ID 不在网关改名，也不按型号猜测能力、可用性或价格。静态回退目录补齐官方参考目录中的 `gpt-6.3-astra`、`gpt-6.2-astra`、`gpt-6.2-sol`、`gpt-6-astra`、`gpt-6.1-sol`、`gpt-6.1-terra` 与 `gpt-5.6-sol/terra/luna`，这些 ID 默认启用，账号目录确认后立即可调度；回退目录之外、同步新发现的陌生 ID 仍默认关闭，管理员启用后才调度。回退目录的新增代次由 `gpt_model_policy.seed_version` 守护，对已同步过的实例一次性补齐，不整体合并回退目录，以免复活上游已下线的旧型号。`gpt-6.3-astra` 尚无官方公布价目，内置价表不臆造，其用量按未计价处理。Responses、Chat 和 Completions 的 `ultra` 推理档位原样保留；Completions 也保留显式 `reasoning` / `reasoning_effort`。槽位测试、定时计划和日志支持该档位，具体模型是否接受由上游判断。
 
@@ -300,6 +302,30 @@ Node 兼容入口收到上一轮带显式 ID 的多工具调用结果时，要�
 - **Fail-Closed 400 准入**：单轮合并 `user` 文本上限 `190,000` UTF-8 字节（超限返回 `400 gemini_invalid_request`，`reason: "prompt_part_too_long"`）；仅允许内联 base64 图片（`image/png`、`image/jpeg`、`image/webp`、`image/gif`），PDF、音视频、BMP、外链 URL、`fileData`/`file_id`、`resource_link`、`item_reference`、孤立工具结果、非图片生成模型的 `candidateCount > 1` / `n > 1`、`logprobs`、`logit_bias`、`prediction`、`background: true`、顶层 `prompt` 与不支持的服务端工具均在选号前返回 `400`，不产生上游 hop 或账号熔断。未知顶层扩展字段按 7 天观测窗口剥离并记入 `hop_meta.acp_calibration.unknown_top_fields_observed`。
   仅 `/v1/responses` 的流式请求在尚未输出时，若 `400 gemini_invalid_request` 的 `details.reason = "prompt_part_too_long"` 且 `limit`、`actual` 均为安全整数、`actual > limit`，（本地预准入与 CRAGGemini 的 `prompt_part_too_long` 信封里的顶层 `limit` / `actual` 都映射成这组 `details`；缺少或非整数则保持原 HTTP 400）改以 HTTP 200 SSE 返回唯一的 `response.failed`（`response.error.code = "context_length_exceeded"`），供客户端压缩历史后重试；不返回 `response.completed` 或 `[DONE]`，仍记失败且不生成用量、不计费。
 - **会话与回包一致性**：无显式会话种子、无客户端工具且非状态化 `/v1/responses`（`store: false` 或非 Responses 协议）的单轮请求附带 `X-Craggemini-Session-Ephemeral: 1`，不污染常驻会话池；`/v1/responses` 携带 `previous_response_id` 且仅提交增量输入时，若映射缺失/过期或跨账号无完整历史，立即返回 `404 conversation_not_found`（`retryable: false`），不静默丢失前序上下文。直连透传与回退双路径统一强制 `stopSequences`、`maxOutputTokens`、`thinking.display = "omitted"`、`disableParallelTools` 与 `stream_options.include_usage` 口径，绝不向客户端暴露底层原生会话 ID。
+
+### Rust 网关：音视频多模态
+
+本节只描述 Rust 网关（`crates/gateway/`）。上文 Node 兼容入口的 `antigravity` 预准入仍拒绝音视频。
+
+- **入站识别**：
+  - OpenAI Chat：`input_audio`（别名 `audio`，裸 base64 或 `data:` URL）、`audio_url`、`video_url`。
+  - OpenAI Responses：官方 Codex 形态 `{"type":"input_audio","audio_url":"data:…"}` 与 `{"type":"input_audio","file_id":"…"}`，在 user 消息与 `function_call_output` 中均可用，并兼容 Chat 的 `input_audio{data,format}`；另有 `audio_url` / `video_url` / `input_video`。
+  - Chat `file` 与 Responses `input_file` 按声明的 MIME、再按文件名扩展名归为音频、视频或文档。
+  - Gemini：保留 Part 级 `videoMetadata`（`startOffset` / `endOffset` / `fps`，数字偏移写成 `"<n>s"`）与 `mediaResolution`，camelCase 与 snake_case 都接受。
+- **本地文件一律拒绝**：`file:`、绝对/相对路径（`/`、`./`、`../`、`~/`）、UNC（`\\`）、盘符路径（`C:\`、`C:/`）作为媒体引用时不读盘、不外发；`file_data` 只接受 base64 或 `data:` URL，其他 `scheme://` 拒绝。
+- **Codex 出站**：
+  - 音频 base64 发 `{"type":"input_audio","audio_url":"data:<mime>;base64,…"}`。MIME 归一为 `audio/wav`、`audio/mpeg`、`audio/mp4`、`audio/webm`、`audio/ogg` 五种；超过 50 MiB 或 base64 非法时，改发官方占位文本。
+  - 音频 `file_id` 发 `{"type":"input_audio","file_id":"…"}`；通过网关 `POST /v1/files` 上传的 `file_id` 由进程内有界 TTL 归属表强制同 Key 校验（跨 Key 返回 `403 file_access_denied`）并钉选回原上传 Codex 账号。
+  - 工具结果中的音频留在 `function_call_output` 的输出数组里。
+  - 视频没有 `input_video`，按 `input_file` 发送。
+- **Codex 内核 ABI 2 `/files` 与 `/realtime` 桥接**：
+  - UDS 客户端在派发前探测 `/internal/v1/describe` 能力（`files_upload` / `realtime_calls`），缺失能力明确返回 `501` 而不静默降级；ABI 1 走 `/internal/v1/codex/{files,realtime/calls}`，ABI 2 共享模式走 `/internal/v1/accounts/{ref}/{files,realtime/calls}` 并透传 `x-kin-account-ref` / `x-kin-env-generation` / `x-kin-binding-generation`（仅 `409 account_generation_mismatch` 且 `x-kin-upstream-sent: 0` 时单次刷新代次重试）。
+  - Realtime Sideband 在独立 UDS HTTP/1.1 连接上完成 WebSocket Upgrade 并双向透传帧；`call_id` 归属表采用 1 小时有界 TTL + 单调登记序号防陈旧挂断误删复用的 `call_id`，`sideband` 与 `hangup` 均强制比对 `api_key_id` 防止跨租户劫持或挂断。
+- **Gemini 出站**：
+  - 音视频 MIME 归一后发 `inlineData`（base64）或 `fileData`（远程 URI / `file_id`），并带上 `videoMetadata` / `mediaResolution`。
+  - CRAGGemini 通道不接受 `videoMetadata` / `mediaResolution` 与外链 `fileData`：这两个键不下发，远程引用改成一段文字标注 `[Attached <mime> by reference (not fetched by this channel): <url>]`，不静默丢弃。音视频 `inlineData` 原样下发，但当前 CRAGGemini 仅放行图片 `inlineData`，会返回 400。
+  - Google AI Plan 与 Gemini API Key 直连完整下发上述字段。
+- **视频首包超时**：CRAGGemini 请求含视频（消息或工具结果附件）时，首包超时按配置值 ×2 计算，上限与流空闲超时上限相同（1 小时）；不含视频时仍用原配置（默认 180s）。
 
 ### Google 思考签名
 

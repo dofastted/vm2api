@@ -45,7 +45,7 @@ function describeRetentionReason(windows: ActiveUsageRetainedWindow[]): string {
 }
 
 export type ActiveUsageOutcomeView = {
-  kind: 'reconciled' | 'settle_conflict' | 'retained'
+  kind: 'reconciled' | 'settle_conflict' | 'retained' | 'unconfirmed'
   message: string
   canForceReconcile: boolean
   retainedWindows: ActiveUsageRetainedWindow[]
@@ -59,10 +59,16 @@ export function describeActiveUsageOutcome(
   const retained = Array.isArray(data?.retained_windows)
     ? data.retained_windows
     : []
-  if (!data || data.reconciled !== false || retained.length === 0) {
+  if (!data || retained.length === 0) {
+    const confirmed =
+      data?.reconciled === true && !!data.reconciled_windows?.length
     return {
-      kind: 'reconciled',
-      message: forced ? '已按官方读数校准额度' : '已更新官方额度',
+      kind: confirmed ? 'reconciled' : 'unconfirmed',
+      message: !confirmed
+        ? '查询完成，未确认有额度窗口更新'
+        : forced
+          ? '已按官方读数校准额度'
+          : '已更新官方额度',
       canForceReconcile: false,
       retainedWindows: [],
       settleRemainingSec: 0,

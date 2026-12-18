@@ -140,7 +140,7 @@ export function CragCloudOrdersPanel({
   const [renewError, setRenewError] = useState('')
 
   const hostId = ordersQuery.data?.host_id || hostIdOverride || host?.host_id
-  const unitLabel = isGemini ? '席位' : '槽位'
+  const unitLabel = isGemini ? '授权名额' : '槽位'
   const orders = ordersQuery.data?.orders ?? []
   const vouchers = ordersQuery.data?.vouchers ?? []
   const activeVouchers = vouchers.filter(

@@ -1,0 +1,464 @@
+//! Proxy binding: Gemini seats per proxy row (`claimGeminiSeat`, routes.mjs:3477-3503),
+//! `resolveProxyGeoAndIp` (:1949-1970), `normalizeExplicitIp` / `normalizeExplicitGeo`, and
+//! `PUT /environments/:id/proxy` (:6169-6271).
+
+use super::GeminiPanel;
+use super::envs::ToEnvOpts;
+use crate::answer::{fail_code, obj, ok};
+use crate::envview::{ProxyForOpts, environment_view, proxy_for, proxy_record_for};
+use crate::error::PanelError;
+use crate::jsv::{to_js_string, trim, truthy};
+use crate::request::PanelRequest;
+use serde_json::{Map, Value};
+use std::net::IpAddr;
+use std::sync::Arc;
+
+/// `normalizeExplicitIp(raw)`.
+pub fn normalize_explicit_ip(raw: Option<&Value>) -> Option<String> {
+    let t = trim(raw?.as_str()?);
+    if t.is_empty() || crate::jsv::len16(t) > 64 {
+        return None;
+    }
+    let unwrapped = if t.starts_with('[') && t.ends_with(']') && t.len() >= 2 {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    };
+    unwrapped
+        .parse::<IpAddr>()
+        .ok()
+        .map(|_| unwrapped.to_owned())
+}
+
+/// `normalizeExplicitGeo(raw)`.
+pub fn normalize_explicit_geo(raw: Option<&Value>) -> Value {
+    match raw {
+        Some(v @ Value::Object(_)) => v.clone(),
+        _ => Value::Null,
+    }
+}
+
+pub(super) use crate::envview::proxy_geo_of;
+
+impl GeminiPanel {
+    /// `claimGeminiSeat(proxyId, envId)`: holds one seat on the row; the returned guard
+    /// releases it. No limit configured -> no host call, nothing held.
+    pub(crate) async fn claim_seat(
+        self: &Arc<Self>,
+        proxy_id: &str,
+        env_id: Option<&str>,
+    ) -> Result<SeatHold, PanelError> {
+        let Some(limit) = self
+            .deps
+            .proxy_pool
+            .as_ref()
+            .and_then(|p| p.bind_limit_gemini())
+        else {
+            return Ok(SeatHold::none());
+        };
+        let listed = self.deps.host.call("list", crate::jsv::empty()).await?;
+        let holders: Vec<String> = listed
+            .get("environments")
+            .and_then(Value::as_array)
+            .map(|l| {
+                l.iter()
+                    .filter(|e| {
+                        e.get("proxy_id").and_then(Value::as_str).map(trim) == Some(proxy_id)
+                    })
+                    .map(|e| {
+                        e.get("id")
+                            .map(to_js_string)
+                            .unwrap_or_else(|| "undefined".into())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(id) = env_id
+            && holders.iter().any(|h| h == id)
+        {
+            return Ok(SeatHold::none());
+        }
+        let mut pending = self.pending_seats.lock();
+        let in_flight = pending.get(proxy_id).copied().unwrap_or(0);
+        if (holders.len() + in_flight) as f64 >= limit {
+            return Err(PanelError::host("gemini_proxy_seat_taken", 409));
+        }
+        *pending.entry(proxy_id.to_owned()).or_insert(0) += 1;
+        Ok(SeatHold {
+            panel: Some(self.clone()),
+            proxy_id: proxy_id.to_owned(),
+        })
+    }
+
+    /// `resolveProxyGeoAndIp(pool, proxyId, { ownerUserId, explicitIp, autoDetect: true })`.
+    pub(crate) async fn proxy_geo_and_ip(
+        &self,
+        proxy_id: &str,
+        owner: Option<&str>,
+        explicit_ip: Option<&Value>,
+    ) -> (Value, Option<String>) {
+        let pool = self.deps.proxy_pool.as_deref();
+        let proxy = pool.and_then(|p| proxy_record_for(p, proxy_id, owner));
+        let raw_auth = pool.and_then(|p| p.with_auth(proxy_id));
+        let mut geo = proxy
+            .as_ref()
+            .and_then(|p| p.get("geo"))
+            .filter(|g| matches!(g, Value::Object(_) | Value::Array(_)))
+            .cloned()
+            .or_else(|| proxy_geo_of(proxy.as_ref()))
+            .or_else(|| proxy_geo_of(raw_auth.as_ref()));
+        let incomplete = |g: &Option<Value>| match g {
+            None => true,
+            Some(g) => {
+                !g.get("ip").is_some_and(truthy)
+                    || (!g.get("timezone").is_some_and(truthy)
+                        && !g.get("country").is_some_and(truthy)
+                        && !g.get("country_code").is_some_and(truthy))
+                    || g.get("error").is_some_and(truthy)
+            }
+        };
+        if incomplete(&geo)
+            && let Some(d) = self.deps.geo.as_ref()
+            && let Some(detected) = d.detect_geo(proxy_id).await
+            && matches!(detected, Value::Object(_) | Value::Array(_))
+        {
+            geo = Some(detected);
+        }
+        let usable = geo.filter(|g| !g.get("error").is_some_and(truthy));
+        let ip = normalize_explicit_ip(explicit_ip)
+            .or_else(|| normalize_explicit_ip(usable.as_ref().and_then(|g| g.get("ip"))));
+        (usable.unwrap_or(Value::Null), ip)
+    }
+
+    /// `PUT /environments/:id/proxy` (routes.mjs:6169-6271).
+    pub(super) async fn proxy_route(
+        self: &Arc<Self>,
+        req: &PanelRequest,
+        id: &str,
+    ) -> Result<crate::answer::PanelAnswer, PanelError> {
+        let body = req.read_body(4096)?;
+        let Some(proxy_id) = body
+            .get("proxy_id")
+            .and_then(Value::as_str)
+            .filter(|p| super::valid_id(p))
+        else {
+            return Ok(fail_code(400, "gemini_invalid_proxy_id"));
+        };
+        let proxy_id = proxy_id.to_owned();
+        let raw = self
+            .deps
+            .host
+            .call("get", obj([("id", Value::from(id))]))
+            .await?;
+        let bare = crate::envview::EnvViewInput {
+            id: Some(id),
+            ..crate::envview::EnvViewInput::bare(
+                self.deps.catalog.as_ref(),
+                self.deps.profiles.as_ref(),
+                self.now(),
+            )
+        };
+        let environment = environment_view(&raw, &bare)?;
+        let owner = self.env_owner_of(id);
+        let url = proxy_for(
+            self.deps.proxy_pool.as_deref(),
+            &proxy_id,
+            ProxyForOpts {
+                owner: owner.as_deref(),
+                for_binding: true,
+                ..ProxyForOpts::default()
+            },
+        )?;
+        let egress = self.egress_options_for(&proxy_id, owner.as_deref());
+        let seat = self.claim_seat(&proxy_id, Some(id)).await?;
+        let identity = self.deps.identity.clone();
+        let existing_profile = raw
+            .get("computer_profile")
+            .filter(|p| truthy(p))
+            .cloned()
+            .or_else(|| identity.as_ref().and_then(|i| i.read_profile(id)));
+        let explicit_ip = body
+            .get("egress_ip")
+            .filter(|v| !v.is_null())
+            .or_else(|| body.get("request_ip_address"));
+        let explicit_geo = normalize_explicit_geo(body.get("geo"));
+        let mut synced: Option<(Value, Value, Option<String>, bool)> = None;
+        let mut backfilled: Option<Value> = None;
+        let attempt: Result<Value, PanelError> = async {
+            if let Some(profile) = &existing_profile {
+                let (geo, ip) = self
+                    .proxy_geo_and_ip(&proxy_id, owner.as_deref(), explicit_ip)
+                    .await;
+                let dir_exists = identity.as_ref().is_some_and(|i| i.computer_dir_exists(id));
+                let args = obj([
+                    ("computerDir", Value::Bool(dir_exists)),
+                    ("existingProfile", profile.clone()),
+                    ("requestIp", ip.clone().map_or(Value::Null, Value::from)),
+                    ("proxyGeo", geo.clone()),
+                    ("explicitGeo", explicit_geo.clone()),
+                    ("fallbackSeed", Value::from(id)),
+                    ("persist", Value::Bool(false)),
+                ]);
+                let net = match identity.as_ref() {
+                    Some(i) => i.sync_network(id, &args)?,
+                    None => Value::Null,
+                };
+                synced = Some((net, geo, ip, dir_exists));
+            } else if identity.as_ref().is_some_and(|i| i.must_build()) {
+                let Some(i) = identity.as_ref().filter(|i| i.can_build()) else {
+                    return Err(PanelError::host("gemini_computer_unavailable", 503));
+                };
+                let (geo, ip) = self
+                    .proxy_geo_and_ip(&proxy_id, owner.as_deref(), explicit_ip)
+                    .await;
+                let pref = self.deps.prefs.resolved(id);
+                let args = obj([
+                    ("boundIp", ip.clone().map_or(Value::Null, Value::from)),
+                    ("requestIp", ip.clone().map_or(Value::Null, Value::from)),
+                    ("proxyGeo", geo),
+                    ("explicitGeo", explicit_geo.clone()),
+                    ("fingerprintRev", Value::from(1)),
+                    (
+                        "telemetryEnabled",
+                        pref["effective_telemetry_enabled"].clone(),
+                    ),
+                    // routes.mjs:6227 telemetryModeOf(pref.telemetry_enabled)
+                    (
+                        "telemetryMode",
+                        Value::from(match pref["telemetry_enabled"].as_bool() {
+                            Some(true) => "enabled",
+                            Some(false) => "disabled",
+                            None => "inherit",
+                        }),
+                    ),
+                    (
+                        "account",
+                        raw.get("account")
+                            .filter(|a| truthy(a))
+                            .cloned()
+                            .unwrap_or_else(crate::jsv::empty),
+                    ),
+                ]);
+                backfilled = Some(i.create(id, &args)?);
+            }
+            let identity_sync = synced
+                .as_ref()
+                .map(|(n, ..)| n.clone())
+                .filter(truthy)
+                .or_else(|| backfilled.clone());
+            let mut payload = Map::new();
+            payload.insert("id".into(), Value::from(id));
+            payload.insert("previous_proxy_id".into(), environment["proxy_id"].clone());
+            payload.insert("proxy_id".into(), Value::from(proxy_id.as_str()));
+            payload.insert("proxy_url".into(), Value::from(url.as_str()));
+            if let Some(e) = &egress {
+                payload.insert("egress_options".into(), e.clone());
+            }
+            if let Some(sync) = identity_sync {
+                payload.insert(
+                    "computer_profile".into(),
+                    sync.get("profile").cloned().unwrap_or(Value::Null),
+                );
+                payload.insert(
+                    "system_files".into(),
+                    sync.get("systemFiles").cloned().unwrap_or(Value::Null),
+                );
+            }
+            self.deps
+                .host
+                .call("proxy-bind", Value::Object(payload))
+                .await
+        }
+        .await;
+        drop(seat);
+        let result = match attempt {
+            Ok(r) => r,
+            Err(e) => {
+                if backfilled.is_some() {
+                    self.deps.computers.remove_computer_dir(id);
+                }
+                return Err(e);
+            }
+        };
+        if let (Some((net, geo, ip, true)), Some(i)) = (&synced, identity.as_ref())
+            && truthy(net)
+        {
+            let args = obj([
+                ("computerDir", Value::Bool(true)),
+                (
+                    "existingProfile",
+                    net.get("profile").cloned().unwrap_or(Value::Null),
+                ),
+                ("requestIp", ip.clone().map_or(Value::Null, Value::from)),
+                ("proxyGeo", geo.clone()),
+                ("explicitGeo", explicit_geo),
+                ("fallbackSeed", Value::from(id)),
+                ("persist", Value::Bool(true)),
+            ]);
+            let _ = i.sync_network(id, &args);
+        }
+        self.deps.prefs.clear_unschedulable(id);
+        self.deps.scheduler.clear_restriction(id).await;
+        self.deps.scheduler.invalidate_catalog_cache();
+        self.deps.scheduler.sync_config_now("gemini_proxy").await;
+        let view = self.to_env_view(
+            &result,
+            ToEnvOpts {
+                id: Some(id),
+                proxy_id: Some(proxy_id.as_str()),
+                owner_user_id: Some(owner),
+                ..ToEnvOpts::default()
+            },
+        )?;
+        Ok(ok(view))
+    }
+}
+
+impl GeminiPanel {
+    /// `POST /environments/:id/fingerprint/reset` (routes.mjs:6122-6168).
+    pub(super) async fn fingerprint_reset(
+        &self,
+        req: &PanelRequest,
+        id: &str,
+    ) -> Result<crate::answer::PanelAnswer, PanelError> {
+        let body = match req.read_body(4096) {
+            Ok(v @ Value::Object(_)) => v,
+            _ => crate::jsv::empty(),
+        };
+        let Some(identity) = self.deps.identity.clone().filter(|i| i.can_build()) else {
+            return Ok(crate::error::host_fail("gemini_computer_unavailable"));
+        };
+        let current = self
+            .deps
+            .host
+            .call("get", obj([("id", Value::from(id))]))
+            .await?;
+        let owner = self.env_owner_of(id);
+        let proxy_id = current
+            .get("proxy_id")
+            .map(to_js_string)
+            .unwrap_or_default();
+        let explicit_ip = body
+            .get("egress_ip")
+            .filter(|v| !v.is_null())
+            .or_else(|| body.get("request_ip_address"));
+        let (geo, egress_ip) = self
+            .proxy_geo_and_ip(&proxy_id, owner.as_deref(), explicit_ip)
+            .await;
+        let prev = current
+            .get("computer_profile")
+            .filter(|p| truthy(p))
+            .cloned()
+            .or_else(|| identity.read_profile(id));
+        let prev_rev = crate::jsv::to_number(prev.as_ref().and_then(|p| p.get("fingerprint_rev")));
+        let next_rev = if prev_rev.is_finite() && prev_rev.fract() == 0.0 && prev_rev >= 1.0 {
+            prev_rev + 1.0
+        } else {
+            2.0
+        };
+        let bound = egress_ip.clone().or_else(|| {
+            prev.as_ref()
+                .and_then(|p| p.get("egress"))
+                .and_then(|e| e.get("bound_ip"))
+                .filter(|v| truthy(v))
+                .map(to_js_string)
+        });
+        let pref = self.deps.prefs.resolved(id);
+        let account = prev
+            .as_ref()
+            .and_then(|p| p.get("account"))
+            .filter(|a| truthy(a))
+            .or_else(|| current.get("account").filter(|a| truthy(a)))
+            .cloned()
+            .unwrap_or_else(crate::jsv::empty);
+        let args = obj([
+            ("boundIp", bound.clone().map_or(Value::Null, Value::from)),
+            (
+                "requestIp",
+                egress_ip.or(bound).map_or(Value::Null, Value::from),
+            ),
+            ("proxyGeo", geo),
+            ("explicitGeo", normalize_explicit_geo(body.get("geo"))),
+            ("fingerprintRev", crate::jsv::number(next_rev)),
+            (
+                "telemetryEnabled",
+                pref["effective_telemetry_enabled"].clone(),
+            ),
+            (
+                "telemetryMode",
+                Value::from(match pref["telemetry_enabled"].as_bool() {
+                    Some(true) => "enabled",
+                    Some(false) => "disabled",
+                    None => "inherit",
+                }),
+            ),
+            ("account", account),
+            ("force", Value::Bool(true)),
+        ]);
+        let created = identity.create(id, &args)?;
+        let updated = self
+            .deps
+            .host
+            .call(
+                "fingerprint-reset",
+                obj([
+                    ("id", Value::from(id)),
+                    (
+                        "computer_profile",
+                        created.get("profile").cloned().unwrap_or(Value::Null),
+                    ),
+                    (
+                        "system_files",
+                        created.get("systemFiles").cloned().unwrap_or(Value::Null),
+                    ),
+                    (
+                        "telemetry_enabled",
+                        pref["effective_telemetry_enabled"].clone(),
+                    ),
+                ]),
+            )
+            .await?;
+        self.deps.scheduler.invalidate_catalog_cache();
+        let view = self.to_env_view(
+            &updated,
+            ToEnvOpts {
+                id: Some(id),
+                owner_user_id: Some(owner),
+                ..ToEnvOpts::default()
+            },
+        )?;
+        Ok(ok(view))
+    }
+}
+
+/// One held Gemini seat (`release()` on drop).
+pub struct SeatHold {
+    panel: Option<Arc<GeminiPanel>>,
+    proxy_id: String,
+}
+
+impl SeatHold {
+    fn none() -> Self {
+        Self {
+            panel: None,
+            proxy_id: String::new(),
+        }
+    }
+}
+
+impl Drop for SeatHold {
+    fn drop(&mut self) {
+        let Some(p) = self.panel.take() else { return };
+        let mut pending = p.pending_seats.lock();
+        let left = pending
+            .get(&self.proxy_id)
+            .copied()
+            .unwrap_or(1)
+            .saturating_sub(1);
+        if left > 0 {
+            pending.insert(self.proxy_id.clone(), left);
+        } else {
+            pending.remove(&self.proxy_id);
+        }
+    }
+}

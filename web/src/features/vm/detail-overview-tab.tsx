@@ -1,5 +1,6 @@
 import type { Dashboard } from '@/types/panel-overview'
 import type {
+  CredentialLifecycleSummary,
   Vm,
   VmBillingModelRow,
   VmDetailPayload,
@@ -17,18 +18,18 @@ import { isCodexVm } from '@/lib/vm-kind'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { TabsContent } from '@/components/ui/tabs'
 import { VmCostByModel } from '@/features/vm/detail-cost-by-model'
+import { VmLifetimeMetric } from '@/features/vm/detail-section-primitives'
 import { VmStatusBoard } from '@/features/vm/detail-status-board'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { VmPersonaEditor } from '@/features/vm/persona-editor'
 
 type VmOverviewTabProps = {
   vm: Vm
+  lifecycle?: CredentialLifecycleSummary | null
   kernel?: VmKernelSnapshot | null
   acc: Record<string, unknown>
   proxy: VmProxySnap
   dash: { data: Dashboard | undefined }
-  u5: number
-  u7: number
   now: number
   cost: VmCostSummary
   split: WeeklySplitSummary | null
@@ -58,8 +59,12 @@ export function periodOf(
 
 function OpenaiWindowStats({
   billing,
+  vm,
+  lifecycle,
 }: {
   billing?: Record<string, unknown> | null
+  vm: Vm
+  lifecycle?: CredentialLifecycleSummary | null
 }) {
   const windows = [
     ['5h', periodOf(billing, 'window_5h')],
@@ -71,10 +76,10 @@ function OpenaiWindowStats({
       <CardHeader className='pb-2'>
         <CardTitle className='text-sm'>计费窗口</CardTitle>
         <p className='text-xs text-muted-foreground'>
-          官方价 · 5 小时、7 天和今日
+          官方价 · 5 小时、7 天、今日和全生命周期
         </p>
       </CardHeader>
-      <CardContent className='grid gap-3 sm:grid-cols-3'>
+      <CardContent className='grid gap-3 sm:grid-cols-4'>
         {windows.map(([label, row]) => (
           <div key={label} className='rounded-md border px-3 py-2'>
             <div className='text-xs text-muted-foreground'>{label}</div>
@@ -92,17 +97,31 @@ function OpenaiWindowStats({
             </div>
           </div>
         ))}
+        <VmLifetimeMetric
+          vm={vm}
+          lifecycle={lifecycle}
+          label='全生命周期'
+          className='rounded-md border px-3 py-2'
+        />
       </CardContent>
     </Card>
   )
 }
 
 export function VmOverviewTab(props: VmOverviewTabProps) {
-  const { vm, kernel, costByModel, billing, ...board } = props
+  const { vm, lifecycle, kernel, costByModel, billing, ...board } = props
   return (
     <TabsContent value='overview' className='space-y-3 pt-3'>
-      <VmStatusBoard vm={vm} kernel={kernel} billing={billing} {...board} />
-      {isCodexVm(vm) ? <OpenaiWindowStats billing={billing} /> : null}
+      <VmStatusBoard
+        vm={vm}
+        lifecycle={lifecycle}
+        kernel={kernel}
+        billing={billing}
+        {...board}
+      />
+      {isCodexVm(vm) ? (
+        <OpenaiWindowStats vm={vm} lifecycle={lifecycle} billing={billing} />
+      ) : null}
       <VmCostByModel rows={costByModel} />
       {isCodexVm(vm) ? null : <VmPersonaEditor id={vm.id} vm={vm} />}
     </TabsContent>

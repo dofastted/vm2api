@@ -5,27 +5,26 @@ import type {
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import * as switchModule from '@/components/ui/switch'
 import {
-  addSideRequestPath,
-  DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST,
   GEMINI_DEFAULTS,
   GeminiConfigPane,
-  normalizeSideRequestBlockList,
   normalizeUsageProbeAccountIds,
   normalizeUsageProbeIntervalSecs,
-  removeSideRequestPath,
   resolveGeminiPerformanceTier,
   resolveGeminiProtocolPatch,
   toggleUsageProbeAccountId,
-  validateSideRequestPath,
 } from './gemini-config-pane'
 import {
+  DEFAULT_GOOGLE_AI_PLAN_CONFIG,
   formatTransportLabel,
   GoogleAiPlanAccountCard,
   normalizeGoogleAiPlanStatus,
   resolveOAuthPollOutcome,
 } from './google-ai-plan-section'
 import { SETTINGS_NAV_GROUPS, SETTINGS_TABS, settingsTabId } from './navigation'
+import { updatePanelRouting } from './queries'
+import { buildRoutingSavePayload } from './routing-draft'
 
 const slotFixture = vi.hoisted(() => ({
   unknown: false,
@@ -263,6 +262,14 @@ describe('settings Gemini entry & scheduling config pane', () => {
     expect(idleSlice).toContain('>5 分钟</button>')
     expect(idleSlice).toContain('>10 分钟</button>')
     expect(idleSlice).not.toContain('>15 秒</button>')
+  })
+
+  it('defaults the Gemini first-byte timeout and the Google AI Plan header timeout to 180s', () => {
+    expect(GEMINI_DEFAULTS.pool.first_byte_timeout_ms).toBe(180_000)
+    expect(DEFAULT_GOOGLE_AI_PLAN_CONFIG.header_timeout_ms).toBe(180_000)
+    expect(
+      normalizeGoogleAiPlanStatus({ config: {} })?.config.header_timeout_ms
+    ).toBe(180_000)
   })
 
   it('aligns GEMINI_DEFAULTS, slider ceilings, protocol mode preservation, and custom shm state (#2906, #2913)', () => {
@@ -556,6 +563,10 @@ it('renders Rust Google AI Plan standalone section, endpoints, and per-account t
   expect(paneHtml).toContain('/v1/google-ai-plan/v1/messages')
   expect(paneHtml).toContain('/v1/google-ai-plan/v1/chat/completions')
   expect(paneHtml).toContain('新增独立账号')
+  expect(paneHtml).toContain('仅参与内置虚拟池调度')
+  expect(paneHtml).toContain('暂不支持加入自建分组池')
+  expect(paneHtml).toContain('strict_pool')
+  expect(paneHtml).toContain('legacy_scope')
 
   const accountCardHtml = renderToStaticMarkup(
     <GoogleAiPlanAccountCard envId='gem-oauth-1' />
@@ -593,87 +604,68 @@ it('renders Rust Google AI Plan standalone section, endpoints, and per-account t
   })
 })
 
-describe('GeminiConfigPane side-request interception controls', () => {
-  it('renders default side-request toggle and blocklist, reflects disabled & custom lists', () => {
-    const defaultHtml = renderToStaticMarkup(
-      <GeminiConfigPane value={{ enabled: true }} onChange={vi.fn()} />
-    )
-    expect(defaultHtml).toContain('旁路请求拦截')
-    expect(defaultHtml).toContain('拦截路径列表')
-    expect(defaultHtml).toContain('/v1internal:writeTrajectoryAcls')
-    expect(defaultHtml).toContain('1 条')
-    expect(defaultHtml).toContain('添加路径')
-    expect(defaultHtml).not.toContain('恢复默认')
-
-    const customDisabledHtml = renderToStaticMarkup(
-      <GeminiConfigPane
-        value={{
-          enabled: true,
-          intercept_side_requests: false,
-          side_request_block_list: ['/v1internal:customSide'],
-        }}
-        onChange={vi.fn()}
-      />
-    )
-    expect(customDisabledHtml).toContain('已关闭：CRAGGemini 不拦截旁路请求')
-    expect(customDisabledHtml).toContain('/v1internal:customSide')
-    expect(customDisabledHtml).toContain('恢复默认')
-
-    const emptyListHtml = renderToStaticMarkup(
-      <GeminiConfigPane
-        value={{
-          enabled: true,
-          intercept_side_requests: true,
-          side_request_block_list: [],
-        }}
-        onChange={vi.fn()}
-      />
-    )
-    expect(emptyListHtml).toContain('当前拦截列表为空')
-    expect(emptyListHtml).toContain('0 条')
-    expect(emptyListHtml).toContain('恢复默认')
-  })
-
-  it('validates, deduplicates, adds, and removes side-request blocklist paths safely', () => {
-    expect(GEMINI_DEFAULTS.intercept_side_requests).toBe(true)
-    expect(GEMINI_DEFAULTS.side_request_block_list).toEqual([
-      ...DEFAULT_GEMINI_SIDE_REQUEST_BLOCK_LIST,
-    ])
-    expect(normalizeSideRequestBlockList(undefined)).toEqual([
-      '/v1internal:writeTrajectoryAcls',
-    ])
-    expect(
-      normalizeSideRequestBlockList([
-        ' /v1internal:a ',
-        '/v1internal:a',
-        'no-leading-slash',
-        '/internal/v1/policy',
-        '/v1internal:has space',
-      ])
-    ).toEqual(['/v1internal:a'])
-
-    expect(validateSideRequestPath('')).toContain('请输入')
-    expect(validateSideRequestPath('v1internal:foo')).toContain('必须以 / 开头')
-    expect(validateSideRequestPath('/internal/v1/policy')).toContain(
-      '/internal/*'
-    )
-    expect(validateSideRequestPath('/v1internal:foo bar')).toContain('空白')
-    expect(
-      validateSideRequestPath('/v1internal:writeTrajectoryAcls')
-    ).toBeNull()
-
-    const added = addSideRequestPath(
-      ['/v1internal:writeTrajectoryAcls'],
-      ' /v1internal:telemetryPing '
-    )
-    expect(added).toEqual({
-      next: ['/v1internal:writeTrajectoryAcls', '/v1internal:telemetryPing'],
-      error: null,
+describe('GeminiConfigPane native side-request controls', () => {
+  it('renders the simplified native side-request card without legacy interception controls and preserves backend fields on save', async () => {
+    expect(GEMINI_DEFAULTS.attach_native_side_requests).toBe(true)
+    const switches = vi.spyOn(switchModule, 'Switch')
+    const onChange = vi.fn()
+    const put = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async () =>
+        Response.json({ gemini_sync: { ok: true } })
+      )
+    vi.stubGlobal('location', { hostname: 'localhost' })
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) =>
+        key.includes('token') ? 'test-panel-token' : null,
     })
-    const dup = addSideRequestPath(added.next, '/v1internal:telemetryPing')
-    expect(dup.error).toContain('已在拦截列表中')
-    expect(
-      removeSideRequestPath(added.next, '/v1internal:writeTrajectoryAcls')
-    ).toEqual(['/v1internal:telemetryPing'])
+    const legacyFields = {
+      intercept_side_requests: true,
+      side_request_block_list: ['/v1internal:customSide'],
+    }
+    let value: Record<string, unknown> = legacyFields
+
+    for (const checked of [true, false]) {
+      switches.mockClear()
+      const html = renderToStaticMarkup(
+        <GeminiConfigPane value={value} onChange={onChange} />
+      )
+      const card = html
+        .split('data-slot="card"')
+        .find((part) => part.includes('原生旁路请求'))
+      expect(card).toBeDefined()
+      expect(card).toContain('附加完整原生旁路请求')
+      expect(card).toContain(
+        'data-testid="gemini-attach-native-side-requests-switch"'
+      )
+      expect(card).toContain(checked ? '已开启' : '已关闭')
+      expect(card).toContain('查看原生会话激活顺序（9 步）')
+      expect(card).toContain('fetchConfig')
+      expect(html).not.toContain('旁路请求拦截')
+      expect(html).not.toContain('aria-label="拦截旁路请求"')
+      expect(html).not.toContain('拦截路径列表')
+      expect(html).not.toContain('添加路径')
+      const toggle = switches.mock.calls.find(
+        ([props]) => props['aria-label'] === '附加完整原生旁路请求'
+      )?.[0]
+      expect(toggle?.checked).toBe(checked)
+      toggle?.onCheckedChange?.(!checked)
+      const next = onChange.mock.lastCall?.[0]
+      const { body } = buildRoutingSavePayload(
+        { gemini: next },
+        { gemini: value }
+      )
+      await updatePanelRouting(body)
+      expect(put).toHaveBeenLastCalledWith(
+        '/api/panel/routing',
+        expect.objectContaining({
+          method: 'PUT',
+          body: JSON.stringify({
+            gemini: { ...legacyFields, attach_native_side_requests: !checked },
+          }),
+        })
+      )
+      value = next
+    }
   })
 })

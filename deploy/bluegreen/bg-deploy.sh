@@ -74,7 +74,15 @@ LOG=$BG_STATE_DIR/deploy.log
 
 log() { echo "[bg $(date -u +%FT%TZ)] $*" | tee -a "$LOG" >&2; }
 hap() { echo "$1" | socat - "UNIX-CONNECT:$BG_HAPROXY_SOCK"; }
-hap_set() { hap "set server $BG_HAPROXY_BACKEND/$1 state $2" >/dev/null; }
+hap_set() {
+  # socat can exit 0 even when HAProxy rejects the command. Success is silent.
+  local reply
+  reply=$(hap "set server $BG_HAPROXY_BACKEND/$1 state $2") || return 1
+  if [[ $reply =~ [^[:space:]] ]]; then
+    log "HAProxy rejected $BG_HAPROXY_BACKEND/$1 state $2: $reply"
+    return 1
+  fi
+}
 hap_has_colors() { # admin socket answers and the backend has servers blue and green
   local s
   s=$(hap "show servers state $BG_HAPROXY_BACKEND" 2>/dev/null) || return 1
@@ -295,8 +303,8 @@ entry=$(awk '$1 == "source:" {src = $2} $1 == "target:" && $2 == "/usr/local/bin
 # 新表/小表建索引或 *_notx.sql CONCURRENTLY 索引，见 migration-guard.mjs）照常蓝绿；
 # 其余破坏性/阻塞性迁移或 BG_ADDITIVE_MIGRATIONS=0 时退回停机重启
 dc "$new" pull -q "$BG_SERVICE" || true
-mig_old=$(docker exec "$(cname "$old")" sh -c 'ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
-mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c 'ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
+mig_old=$(docker exec "$(cname "$old")" sh -c 'ls /opt/vm2api/migrations 2>/dev/null || ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
+mig_new=$(dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c 'ls /opt/vm2api/migrations 2>/dev/null || ls /opt/vm2api/src/lib/db/pg/pg-migrations 2>/dev/null' | sort)
 added=$(comm -13 <(echo "$mig_old") <(echo "$mig_new"))
 if [[ -n $added ]]; then
   log "new image adds migrations: $(echo "$added" | tr '\n' ' ')"
@@ -306,10 +314,19 @@ if [[ -n $added ]]; then
   if [[ $BG_ADDITIVE_MIGRATIONS == 1 ]]; then
     mapfile -t added_args <<<"$added"
     guard_err_file=$(mktemp)
-    verdict=$(dc "$new" run --rm --no-deps -T -e BG_MIGRATION_GUARD_CLI=1 \
-      -e BG_MIGRATION_INDEX_MAX_ROWS="$BG_MIGRATION_INDEX_MAX_ROWS" \
-      --entrypoint node "$BG_SERVICE" --no-warnings --input-type=module - "${added_args[@]}" \
-      <"$KIT_DIR/migration-guard.mjs" 2>"$guard_err_file") || guard_rc=$?
+    if dc "$new" run --rm --no-deps -T --entrypoint sh "$BG_SERVICE" -c \
+      'test -x /opt/vm2api/image-bin/kin-gateway && LC_ALL=C grep -qaF BG_MIGRATION_INDEX_MAX_ROWS /opt/vm2api/image-bin/kin-gateway' \
+      >/dev/null 2>&1; then
+      verdict=$(dc "$new" run --rm --no-deps -T \
+        -e BG_MIGRATION_INDEX_MAX_ROWS="$BG_MIGRATION_INDEX_MAX_ROWS" \
+        --entrypoint /opt/vm2api/image-bin/kin-gateway "$BG_SERVICE" migration-guard "${added_args[@]}" \
+        2>"$guard_err_file") || guard_rc=$?
+    else
+      verdict=$(dc "$new" run --rm --no-deps -T -e BG_MIGRATION_GUARD_CLI=1 \
+        -e BG_MIGRATION_INDEX_MAX_ROWS="$BG_MIGRATION_INDEX_MAX_ROWS" \
+        --entrypoint node "$BG_SERVICE" --no-warnings --input-type=module - "${added_args[@]}" \
+        <"$KIT_DIR/migration-guard.mjs" 2>"$guard_err_file") || guard_rc=$?
+    fi
     guard_err=$(cat "$guard_err_file" 2>/dev/null || true)
     rm -f "$guard_err_file"
   else

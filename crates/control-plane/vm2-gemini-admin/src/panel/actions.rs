@@ -1,0 +1,1261 @@
+//! Per-environment actions (routes.mjs:5763-6110, :6111-6121, :6272-6298, :6374-6570,
+//! :6627-6664): auto-stop cancel, schedulable, prefs, recover, owner, health, stats, test-chat
+//! run reads, concurrency, proxy probe, models, terminal ticket, delete, disable, enable,
+//! refresh, credential JSON.
+
+use super::GeminiPanel;
+use super::envs::ToEnvOpts;
+use crate::answer::{PanelAnswer, fail, fail_code, obj, ok};
+use crate::envview::{ProxyForOpts, parse_concurrency, proxy_for};
+use crate::error::PanelError;
+use crate::inventory::normalize_owner_id;
+use crate::jsv::{self, to_js_string, truthy};
+use crate::prefs::{
+    normalize_subscription_account_key, parse_display_name, parse_schedule_level,
+    parse_subscription_expires_at, parse_telemetry_enabled, parse_weight,
+    resolve_effective_telemetry, summarize_auto_stop,
+};
+use crate::reconcile::{
+    ReconcileCtx, cancel_pending_auto_stop, gemini_slot_id, reconcile_account_check,
+};
+use crate::request::PanelRequest;
+use crate::view::{gemini_email_of, is_env_credential_healthy, probe_view};
+use serde_json::{Map, Value};
+
+const CONFIRMED_BAN: &[&str] = &["account_suspended", "account_tos_disabled", "permanent_ban"];
+
+fn id_payload(id: &str) -> Value {
+    obj([("id", Value::from(id))])
+}
+
+fn telemetry_mode(v: Option<bool>) -> &'static str {
+    match v {
+        Some(true) => "enabled",
+        Some(false) => "disabled",
+        None => "inherit",
+    }
+}
+
+fn period_view(row: Option<&Value>) -> Value {
+    let Some(r) = row.filter(|r| matches!(r, Value::Object(_) | Value::Array(_))) else {
+        return Value::Null;
+    };
+    let mut m = Map::new();
+    for k in [
+        "requests",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_creation_tokens",
+        "total_cost",
+    ] {
+        m.insert(k.into(), jsv::number(jsv::num_or0(r.get(k))));
+    }
+    Value::Object(m)
+}
+
+impl GeminiPanel {
+    pub(crate) fn reconcile_ctx(&self) -> ReconcileCtx<'_> {
+        ReconcileCtx {
+            prefs: &self.deps.prefs,
+            scheduler: self.deps.scheduler.as_ref(),
+            slot_sync: self.deps.slot_sync.as_ref(),
+            reaper: self.deps.reaper.as_deref(),
+            routing: (self.deps.routing)(),
+            now_ms: self.now(),
+        }
+    }
+
+    /// `proxyEgressOptionsFor(pool, proxyId, { ownerUserId })` (routes.mjs:1761-1800).
+    pub(crate) fn egress_options_for(&self, proxy_id: &str, owner: Option<&str>) -> Option<Value> {
+        let pool = self.deps.proxy_pool.as_deref()?;
+        crate::envview::proxy_egress_options_for(
+            pool,
+            proxy_id,
+            owner,
+            self.deps.dns_upstream.as_deref(),
+        )
+    }
+
+    /// `boundProxy(proxyPool, environment, options)` -> `{ proxy_id, proxy_url, egress_options? }`.
+    pub(crate) fn bound_proxy(
+        &self,
+        proxy_id: &str,
+        opts: ProxyForOpts<'_>,
+    ) -> Result<Map<String, Value>, PanelError> {
+        let egress = self.egress_options_for(proxy_id, opts.owner);
+        let url = proxy_for(self.deps.proxy_pool.as_deref(), proxy_id, opts)?;
+        let mut m = Map::new();
+        m.insert("proxy_id".into(), Value::from(proxy_id));
+        m.insert("proxy_url".into(), Value::from(url));
+        if let Some(e) = egress {
+            m.insert("egress_options".into(), e);
+        }
+        Ok(m)
+    }
+
+    /// `readEnvironment(callHost, id)` = `environmentView(await callHost('get', { id }), { id })`
+    /// (bare options: only validation matters to the callers).
+    async fn read_environment(&self, id: &str) -> Result<Value, PanelError> {
+        let raw = self.deps.host.call("get", id_payload(id)).await?;
+        let bare = crate::envview::EnvViewInput {
+            id: Some(id),
+            ..crate::envview::EnvViewInput::bare(
+                self.deps.catalog.as_ref(),
+                self.deps.profiles.as_ref(),
+                self.now(),
+            )
+        };
+        crate::envview::environment_view(&raw, &bare)
+    }
+
+    fn cancel_auto_stop(
+        &self,
+        id: &str,
+        actor: &str,
+        reason: &str,
+        email: Option<&str>,
+        owner: Option<Option<String>>,
+        clear: bool,
+    ) -> (bool, Value) {
+        let owner = match owner {
+            Some(o) => o,
+            None => self.env_owner_of(id),
+        };
+        cancel_pending_auto_stop(
+            &self.reconcile_ctx(),
+            id,
+            actor,
+            reason,
+            email,
+            owner,
+            clear,
+        )
+    }
+
+    fn lifecycle_state_change(&self, id: &str, healthy: bool) {
+        self.deps.slot_sync.lifecycle_event(obj([
+            ("fn", Value::from("onCredentialStateChange")),
+            ("slotId", Value::from(gemini_slot_id(id))),
+            ("provider", Value::from("gemini")),
+            ("isHealthy", Value::Bool(healthy)),
+            (
+                "state",
+                Value::from(if healthy { "authorized" } else { "disabled" }),
+            ),
+        ]));
+    }
+
+    fn sync_slot(
+        &self,
+        env: &Value,
+        loaded: bool,
+        owner: Option<Option<String>>,
+        source: Option<&str>,
+        actor: Option<&str>,
+    ) {
+        let mut m = Map::new();
+        m.insert("loaded".into(), Value::Bool(loaded));
+        if let Some(o) = owner {
+            m.insert("ownerUserId".into(), o.map_or(Value::Null, Value::from));
+        }
+        if let Some(s) = source {
+            m.insert("loadSource".into(), Value::from(s));
+        }
+        if let Some(a) = actor {
+            m.insert("actor".into(), Value::from(a));
+        }
+        self.deps
+            .slot_sync
+            .sync_slot_and_lifecycle(env, &Value::Object(m));
+    }
+
+    /// Re-load a missing lifecycle for a healthy environment (schedulable / recover).
+    async fn reload_lifecycle_if_missing(&self, id: &str, source: &str, actor: &str) {
+        if !self.deps.slot_sync.has_lifecycle()
+            || self.deps.slot_sync.lifecycle_summary(id).is_some()
+        {
+            return;
+        }
+        if let Ok(env) = self.deps.host.call("get", id_payload(id)).await
+            && is_env_credential_healthy(&env)
+        {
+            self.sync_slot(&env, true, None, Some(source), Some(actor));
+        }
+    }
+
+    /// The `/environments/:id/<action>` routes ported here; `Ok(None)` = not one of them.
+    pub(super) async fn env_action(
+        self: &std::sync::Arc<Self>,
+        req: &PanelRequest,
+        id: &str,
+        action: Option<&str>,
+        run_id: Option<&str>,
+    ) -> Result<Option<PanelAnswer>, PanelError> {
+        let method = req.method.as_str();
+        let actor = req.identity.actor();
+        let sched = self.deps.scheduler.clone();
+        match action {
+            Some("auto-stop/cancel") => {
+                if run_id.is_some() || method != "POST" {
+                    return Ok(Some(fail_code(404, "not_found")));
+                }
+                let env_owner = normalize_owner_id(self.env_owner_of(id).as_deref());
+                if req.identity.role == "user" {
+                    let req_owner = normalize_owner_id(req.identity.user_id.as_deref());
+                    if req_owner.is_none() || env_owner != req_owner {
+                        return Ok(Some(fail(
+                            404,
+                            "gemini_environment_not_found",
+                            "Gemini 环境不存在",
+                        )));
+                    }
+                }
+                let mut email = None;
+                match self.deps.host.call("get", id_payload(id)).await {
+                    Ok(env) => email = gemini_email_of(&env),
+                    Err(e)
+                        if e.code() == "gemini_environment_not_found"
+                            || e.status() == Some(404) =>
+                    {
+                        return Ok(Some(fail(
+                            404,
+                            "gemini_environment_not_found",
+                            "Gemini 环境不存在",
+                        )));
+                    }
+                    Err(_) => {}
+                }
+                let (cancelled, auto_stop) = self.cancel_auto_stop(
+                    id,
+                    &actor,
+                    "operator_cancel",
+                    email.as_deref(),
+                    Some(env_owner),
+                    false,
+                );
+                return Ok(Some(ok(obj([
+                    ("cancelled", Value::Bool(cancelled)),
+                    (
+                        "auto_stop",
+                        summarize_auto_stop(Some(&auto_stop), self.now()),
+                    ),
+                ]))));
+            }
+            Some("schedulable") => {
+                if run_id.is_some() || method != "POST" {
+                    return Ok(Some(fail_code(404, "not_found")));
+                }
+                let body = req.read_body(1024)?;
+                let Some(schedulable) = body.get("schedulable").and_then(Value::as_bool) else {
+                    return Ok(Some(fail(
+                        400,
+                        "invalid_request",
+                        "schedulable 必须为布尔值",
+                    )));
+                };
+                if schedulable {
+                    self.cancel_auto_stop(id, &actor, "schedule_reopened", None, None, true);
+                }
+                let mut patch = Map::new();
+                patch.insert("schedulable".into(), Value::Bool(schedulable));
+                let saved = self
+                    .deps
+                    .prefs
+                    .patch(id, &patch)
+                    .unwrap_or_else(|_| self.deps.prefs.resolved(id));
+                if schedulable {
+                    sched.clear_permanent_ban(id).await;
+                }
+                let healthy = saved.get("schedulable") != Some(&Value::Bool(false))
+                    && !saved.get("unschedulable").is_some_and(truthy);
+                if healthy {
+                    let clear_ban = body
+                        .get("clear_ban")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    sched.unrest_env(id, clear_ban).await;
+                    self.reload_lifecycle_if_missing(id, "schedule_reopened", &actor)
+                        .await;
+                }
+                self.lifecycle_state_change(id, healthy);
+                sched.invalidate_catalog_cache();
+                sched.sync_config_now("gemini_schedulable").await;
+                let mut m = Map::new();
+                m.insert("id".into(), Value::from(id));
+                crate::panel::spread_into(&mut m, &saved);
+                return Ok(Some(ok(Value::Object(m))));
+            }
+            Some("import") => {
+                if run_id.is_some() || method != "POST" {
+                    return Ok(Some(fail_code(404, "not_found")));
+                }
+                return self.import_environment(req, id).await.map(Some);
+            }
+            Some("supplier") => {
+                if run_id.is_some() || !matches!(method, "PATCH" | "PUT") {
+                    return Ok(Some(fail_code(404, "not_found")));
+                }
+                return self.supplier_route(req, id).await.map(Some);
+            }
+            Some("prefs") => {
+                if run_id.is_some() || method != "PATCH" {
+                    return Ok(Some(fail_code(404, "not_found")));
+                }
+                return self.prefs_route(req, id, &actor).await.map(Some);
+            }
+            Some("recover") => {
+                if run_id.is_some() || method != "POST" {
+                    return Ok(Some(fail_code(404, "not_found")));
+                }
+                let body = req.read_body(4096).unwrap_or(Value::Null);
+                let clear_ban = body
+                    .get("clear_ban")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.cancel_auto_stop(id, &actor, "manual_recover", None, None, true);
+                self.deps.prefs.clear_unschedulable(id);
+                sched.clear_restriction(id).await;
+                sched.unrest_env(id, clear_ban).await;
+                self.reload_lifecycle_if_missing(id, "manual_recover", &actor)
+                    .await;
+                sched.invalidate_catalog_cache();
+                sched.sync_config_now("gemini_recover").await;
+                return Ok(Some(ok(obj([
+                    ("id", Value::from(id)),
+                    ("cleared", Value::Bool(true)),
+                ]))));
+            }
+            Some("owner") => {
+                if run_id.is_some() || method != "PATCH" {
+                    return Ok(Some(fail_code(404, "not_found")));
+                }
+                let body = req.read_body(4096)?;
+                let raw = match body.get("user_id") {
+                    Some(v) if body.is_object() => Some(v.clone()),
+                    _ => body.get("owner_user_id").cloned(),
+                };
+                let next = match &raw {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(s)) if s.is_empty() => None,
+                    Some(v) => normalize_owner_id(Some(&owner_string(v))),
+                };
+                let raw_given = !matches!(&raw, None | Some(Value::Null))
+                    && raw.as_ref().and_then(Value::as_str) != Some("");
+                if raw_given && next.is_none() {
+                    return Ok(Some(fail(400, "invalid_request", "无效的租户用户 ID")));
+                }
+                if let (Some(n), Some(users)) = (&next, self.deps.panel_users.as_ref())
+                    && !users.exists(n)
+                {
+                    return Ok(Some(fail(404, "user_not_found", "user not found")));
+                }
+                if let Some(o) = self.deps.owners.as_ref() {
+                    match &next {
+                        Some(n) => o.set_owner(id, Some(n)),
+                        None => o.remove(id),
+                    }
+                }
+                sched.sync_config_now("gemini_owner").await;
+                return Ok(Some(ok(obj([
+                    ("id", Value::from(id)),
+                    ("owner_user_id", next.map_or(Value::Null, Value::from)),
+                ]))));
+            }
+            Some("health") => {
+                if run_id.is_some() || method != "GET" {
+                    return Ok(Some(fail_code(404, "not_found")));
+                }
+                let Some(log) = self
+                    .deps
+                    .billing
+                    .as_ref()
+                    .filter(|l| l.has_health_buckets())
+                else {
+                    return Ok(Some(fail(
+                        503,
+                        "request_log_unavailable",
+                        "request log unavailable",
+                    )));
+                };
+                let range = if req.query("range").as_deref() == Some("7d") {
+                    "7d"
+                } else {
+                    "24h"
+                };
+                let (slots, slot_min) = if range == "7d" { (84, 120) } else { (48, 30) };
+                let vm_id = format!("gemini:{id}");
+                let now = self.now();
+                let start = jsv::iso((now - slots * slot_min * 60_000) as f64).unwrap_or_default();
+                let buckets = log
+                    .health_buckets(&vm_id, now, slots, slot_min)
+                    .unwrap_or(Value::Null);
+                let top = log
+                    .top_errors(&vm_id, &start)
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                return Ok(Some(ok(obj([
+                    ("range", Value::from(range)),
+                    ("slot_min", Value::from(slot_min)),
+                    ("start", Value::from(start)),
+                    ("buckets", buckets),
+                    ("top_errors", top),
+                ]))));
+            }
+            Some("stats") => {
+                if run_id.is_some() || method != "GET" {
+                    return Ok(Some(fail_code(404, "not_found")));
+                }
+                let Some(log) = self.deps.billing.as_ref() else {
+                    return Ok(Some(fail(
+                        503,
+                        "request_log_unavailable",
+                        "request log unavailable",
+                    )));
+                };
+                let vm_id = format!("gemini:{id}");
+                let index = self.billing_index(false, &[id.to_owned()]).await;
+                let cost = index.get(id);
+                // `try { byModel = requestLog.costByModel?.({ vmId }) || [] } catch {}` /
+                // `try { usageStats = requestLog.vmUsageStats?.({ vmId, days: 30 }) || null } catch {}`
+                // (gemini/routes.mjs:6036-6043).
+                let by_model = log
+                    .cost_by_model(&vm_id)
+                    .await
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                let usage_stats = log.vm_usage_stats(&vm_id, 30).await.unwrap_or(Value::Null);
+                let billing = obj([
+                    ("by_model", by_model),
+                    ("usage_stats", usage_stats),
+                    (
+                        "window_5h",
+                        period_view(cost.and_then(|c| c.get("window_5h"))),
+                    ),
+                    (
+                        "window_7d",
+                        period_view(cost.and_then(|c| c.get("window_7d"))),
+                    ),
+                    ("prev_window_5h", Value::Null),
+                    ("prev_window_7d", Value::Null),
+                    ("window_5h_projection", Value::Null),
+                ]);
+                return Ok(Some(ok(obj([("billing", billing)]))));
+            }
+            _ => {}
+        }
+        if let Some(a) = action.filter(|a| a.starts_with("crag-license")) {
+            return self.crag_license_route(req, id, a, run_id).await.map(Some);
+        }
+        match (method, action, run_id) {
+            ("GET", Some("onboarding"), None) => {
+                return self.onboarding_status(id).await.map(Some);
+            }
+            ("POST", Some("onboarding/retry"), None) => {
+                return self.onboarding_retry(req, id).await.map(Some);
+            }
+            (_, Some("onboarding" | "onboarding/retry"), _) => {
+                return Ok(Some(fail_code(404, "not_found")));
+            }
+            _ => {}
+        }
+        if let Some(run) = run_id {
+            if action != Some("test-chat") || !matches!(method, "GET" | "DELETE") {
+                return Ok(Some(fail_code(404, "not_found")));
+            }
+            if !super::valid_run_id(run) {
+                return Ok(Some(fail_code(400, "gemini_invalid_run_id")));
+            }
+            if method == "GET" {
+                if let Some(r) = self.test_runs.get(id, run) {
+                    return Ok(Some(ok(crate::view::run_view(&r.result())?)));
+                }
+            } else if self.test_runs.cancel(id, run) {
+                return Ok(Some(ok(obj([("cancelled", Value::Bool(true))]))));
+            }
+            return Err(PanelError::host("gemini_run_not_found", 404));
+        }
+        match (method, action) {
+            ("PUT", Some("concurrency")) => {
+                let body = req.read_body(1024)?;
+                let Some(max) = parse_concurrency(body.get("max_concurrency")) else {
+                    return Ok(Some(crate::error::host_fail("gemini_invalid_concurrency")));
+                };
+                let result = self
+                    .deps
+                    .host
+                    .call(
+                        "concurrency-set",
+                        obj([
+                            ("id", Value::from(id)),
+                            ("max_concurrency", Value::from(max)),
+                        ]),
+                    )
+                    .await?;
+                sched.invalidate_catalog_cache();
+                sched.sync_config_now("gemini_concurrency").await;
+                let view = self.to_env_view(
+                    &result,
+                    ToEnvOpts {
+                        id: Some(id),
+                        ..ToEnvOpts::default()
+                    },
+                )?;
+                Ok(Some(ok(view)))
+            }
+            ("POST", Some("proxy/probe")) => {
+                let env = self.read_environment(id).await?;
+                let owner = self.env_owner_of(id);
+                let target = self.bound_proxy(
+                    env["proxy_id"].as_str().unwrap_or(""),
+                    ProxyForOpts {
+                        allow_unhealthy: true,
+                        owner: owner.as_deref(),
+                        ..ProxyForOpts::default()
+                    },
+                )?;
+                let mut payload = Map::new();
+                payload.insert("id".into(), Value::from(id));
+                payload.extend(target);
+                let result = self
+                    .deps
+                    .host
+                    .call("proxy-probe", Value::Object(payload))
+                    .await?;
+                Ok(Some(ok(probe_view(&result)?)))
+            }
+            ("POST", Some("models")) => {
+                let env = self.read_environment(id).await?;
+                let owner = self.env_owner_of(id);
+                let proxy_id = env["proxy_id"].as_str().unwrap_or("").to_owned();
+                let target = self.bound_proxy(
+                    &proxy_id,
+                    ProxyForOpts {
+                        owner: owner.as_deref(),
+                        ..ProxyForOpts::default()
+                    },
+                )?;
+                let mut payload = Map::new();
+                payload.insert("id".into(), Value::from(id));
+                payload.extend(target);
+                let mut result = self
+                    .deps
+                    .host
+                    .call("models", Value::Object(payload))
+                    .await?;
+                if env.get("auth_method").and_then(Value::as_str) == Some("oauth")
+                    && let Some(sub) = self.deps.subscription.as_ref()
+                    && sub.ensure_environment_seat(id, &result).await
+                {
+                    result = self.deps.host.call("get", id_payload(id)).await?;
+                }
+                self.sync_slot(&result, false, None, None, None);
+                self.deps.catalog_sync.sync_discovered_models(&result);
+                let view = self.to_env_view(
+                    &result,
+                    ToEnvOpts {
+                        id: Some(id),
+                        proxy_id: Some(proxy_id.as_str()),
+                        ..ToEnvOpts::default()
+                    },
+                )?;
+                sched.invalidate_catalog_cache();
+                sched.sync_config_now("gemini_models").await;
+                if view
+                    .get("models")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+                {
+                    return Err(PanelError::host("gemini_models_empty", 503));
+                }
+                Ok(Some(ok(view)))
+            }
+            ("POST", Some("terminal-ticket")) => {
+                let Some(t) = self.deps.terminal.as_ref() else {
+                    return Err(PanelError::host("gemini_terminal_unavailable", 503));
+                };
+                let login = crate::terminal::login_requested(req);
+                Ok(Some(ok(t.issue_ticket(id, login).await?)))
+            }
+            ("DELETE", None) => {
+                self.cancel_auto_stop(id, &actor, "env_deleted", None, None, true);
+                let mut seat_release: Option<Value> = None;
+                if let Some(sub) = self.deps.subscription.as_ref() {
+                    seat_release = Some(sub.release_environment(id, true, true).await?);
+                }
+                self.deps.host.call("delete", id_payload(id)).await?;
+                self.deps.computers.remove_computer_dir(id);
+                if let Some(o) = self.deps.owners.as_ref() {
+                    o.remove(id);
+                }
+                self.deps.prefs.remove(id);
+                if let Some(s) = self.deps.supplier_tags.as_ref() {
+                    s.set(id, None);
+                }
+                if let Some(p) = self.deps.pools.as_ref() {
+                    p.remove_vm(id);
+                }
+                self.deps.slot_sync.lifecycle_event(obj([
+                    ("fn", Value::from("onCredentialEnded")),
+                    ("slotId", Value::from(gemini_slot_id(id))),
+                    ("provider", Value::from("gemini")),
+                    ("status", Value::from("deleted")),
+                    ("reason", Value::from("env_deleted")),
+                    ("actor", Value::from(actor.as_str())),
+                ]));
+                self.deps.slot_sync.lifecycle_event(obj([
+                    ("fn", Value::from("markSlotInactive")),
+                    ("rawId", Value::from(id)),
+                    ("provider", Value::from("gemini")),
+                ]));
+                sched.clear_restriction(id).await;
+                sched.invalidate_catalog_cache();
+                sched.sync_config_now("gemini_delete").await;
+                let mut m = Map::new();
+                m.insert("deleted".into(), Value::Bool(true));
+                if let Some(r) = seat_release.filter(truthy) {
+                    m.insert(
+                        "seat_released".into(),
+                        Value::Bool(r.get("released") == Some(&Value::Bool(true))),
+                    );
+                    if r.get("reclaim_pending").is_some_and(truthy) {
+                        m.insert("reclaim_pending".into(), Value::Bool(true));
+                    }
+                }
+                Ok(Some(ok(Value::Object(m))))
+            }
+            ("POST", Some("disable")) => {
+                let mut seat_release: Option<Value> = None;
+                if let Some(sub) = self.deps.subscription.as_ref() {
+                    seat_release = sub.release_environment(id, true, false).await.ok();
+                }
+                self.deps.host.call("disable", id_payload(id)).await?;
+                self.cancel_auto_stop(id, &actor, "manual_disable", None, None, true);
+                self.deps.slot_sync.lifecycle_event(obj([
+                    ("fn", Value::from("onCredentialEnded")),
+                    ("slotId", Value::from(gemini_slot_id(id))),
+                    ("provider", Value::from("gemini")),
+                    ("status", Value::from("disabled")),
+                    ("reason", Value::from("env_disabled")),
+                    ("actor", Value::from(actor.as_str())),
+                ]));
+                sched.invalidate_catalog_cache();
+                sched.sync_config_now("gemini_disable").await;
+                let mut m = Map::new();
+                m.insert("disabled".into(), Value::Bool(true));
+                if let Some(r) = seat_release.filter(truthy) {
+                    m.insert(
+                        "seat_released".into(),
+                        Value::Bool(r.get("released") == Some(&Value::Bool(true))),
+                    );
+                }
+                Ok(Some(ok(Value::Object(m))))
+            }
+            ("POST", Some("enable")) => self.enable(id, &actor).await.map(Some),
+            ("PUT", Some("proxy")) => self.proxy_route(req, id).await.map(Some),
+            ("POST", Some("fingerprint/reset")) => self.fingerprint_reset(req, id).await.map(Some),
+            (_, Some("authorization")) => self.authorization_route(req, id).await.map(Some),
+            ("POST", Some("usage")) => self.manual_usage_probe(id).await.map(Some),
+            ("POST", Some("refresh")) => self.refresh(id, &actor).await.map(Some),
+            (_, Some("credential-json")) => {
+                if method != "GET" {
+                    return Ok(Some(fail_code(405, "method_not_allowed")));
+                }
+                if req.identity.role != "admin" {
+                    return Ok(Some(fail(
+                        403,
+                        "forbidden",
+                        "只有管理员可以下载 Gemini 原始凭据 JSON",
+                    )));
+                }
+                // Node sets these headers before the host call, so error answers carry them too.
+                let mut answer = match self.credential_json(id).await {
+                    Ok(a) => a,
+                    Err(e) => crate::error::catch_answer(&e),
+                };
+                answer.set_header("Pragma", "no-cache".into());
+                answer.set_header("X-Content-Type-Options", "nosniff".into());
+                Ok(Some(answer))
+            }
+            // Node's in-route method checks and the final 404.
+            (_, Some("package")) => {
+                if run_id.is_some() || method != "GET" {
+                    return Ok(Some(fail_code(405, "method_not_allowed")));
+                }
+                if req.identity.role != "admin" {
+                    return Ok(Some(fail(
+                        403,
+                        "forbidden",
+                        "只有管理员可以导出 Gemini 完整环境包",
+                    )));
+                }
+                // Node sets these headers before the host calls, so error answers carry them too.
+                let mut answer = match self.export_package(id).await {
+                    Ok(a) => a,
+                    Err(e) => crate::error::catch_answer(&e),
+                };
+                answer.set_header("Pragma", "no-cache".into());
+                answer.set_header("X-Content-Type-Options", "nosniff".into());
+                Ok(Some(answer))
+            }
+            ("POST", Some("test-chat")) => self.test_chat(req, id).await.map(Some),
+            ("POST", Some("import")) => self.import_environment(req, id).await.map(Some),
+            ("PATCH", None) => self.patch_environment(req, id).await.map(Some),
+            (_, Some("usage")) => Ok(Some(fail_code(405, "method_not_allowed"))),
+            _ => Ok(Some(fail_code(404, "not_found"))),
+        }
+    }
+
+    async fn credential_json(&self, id: &str) -> Result<PanelAnswer, PanelError> {
+        let exported = self
+            .deps
+            .host
+            .call("credential-json", id_payload(id))
+            .await?;
+        if !exported
+            .get("credential")
+            .is_some_and(|c| truthy(c) && matches!(c, Value::Object(_) | Value::Array(_)))
+        {
+            return Err(PanelError::protocol());
+        }
+        let pref = self.deps.prefs.get(id);
+        let slot_code = pref
+            .get("slot_code")
+            .filter(|v| truthy(v))
+            .cloned()
+            .or_else(|| {
+                self.deps
+                    .slot_sync
+                    .slot_identity(id)
+                    .and_then(|i| i.get("slot_code").filter(|v| truthy(v)).cloned())
+            })
+            .unwrap_or(Value::Null);
+        let or_default = |k: &str, d: &str| {
+            exported
+                .get(k)
+                .filter(|v| truthy(v))
+                .cloned()
+                .unwrap_or_else(|| Value::from(d))
+        };
+        Ok(ok(obj([
+            ("id", Value::from(id)),
+            ("slot_code", slot_code),
+            ("auth_method", or_default("auth_method", "oauth")),
+            ("format", or_default("format", "antigravity_oauth_token")),
+            (
+                "has_refresh_token",
+                Value::Bool(exported.get("has_refresh_token") == Some(&Value::Bool(true))),
+            ),
+            ("credential", exported["credential"].clone()),
+        ])))
+    }
+
+    /// The owner a body asks for (`user_id` / `owner_user_id`): `Ok(None)` = not given,
+    /// `Ok(Some(owner))` = given (owner may be cleared), `Err(answer)` = invalid / unknown user.
+    pub(crate) fn body_owner(&self, body: &Value) -> Result<Option<Option<String>>, PanelAnswer> {
+        let Some(b) = body.as_object() else {
+            return Ok(None);
+        };
+        if !b.contains_key("user_id") && !b.contains_key("owner_user_id") {
+            return Ok(None);
+        }
+        let raw = if b.contains_key("user_id") {
+            b.get("user_id")
+        } else {
+            b.get("owner_user_id")
+        };
+        let next = match raw {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.is_empty() => None,
+            Some(v) => normalize_owner_id(Some(&owner_string(v))),
+        };
+        let given =
+            !matches!(raw, None | Some(Value::Null)) && raw.and_then(Value::as_str) != Some("");
+        if given && next.is_none() {
+            return Err(fail(400, "invalid_request", "无效的租户用户 ID"));
+        }
+        if let (Some(n), Some(users)) = (&next, self.deps.panel_users.as_ref())
+            && !users.exists(n)
+        {
+            return Err(fail(404, "user_not_found", "user not found"));
+        }
+        Ok(Some(next))
+    }
+
+    /// `PATCH|PUT /environments/:id/supplier` (routes.mjs:5444-5486).
+    async fn supplier_route(
+        &self,
+        req: &PanelRequest,
+        id: &str,
+    ) -> Result<PanelAnswer, PanelError> {
+        let body = req.read_body(16 * 1024)?;
+        if !body.is_object() {
+            return Ok(fail(
+                400,
+                "invalid_json",
+                "Request body must be a JSON object",
+            ));
+        }
+        // Node projects the answer from `readEnvironment`'s view (a projection of a projection).
+        let existing = self.read_environment(id).await?;
+        let owner_change = match self.body_owner(&body) {
+            Ok(o) => o,
+            Err(answer) => return Ok(answer),
+        };
+        let next_owner = match &owner_change {
+            Some(o) => o.clone(),
+            None => self.env_owner_of(id),
+        };
+        let mut saved: Option<Value> = None;
+        if let Some(store) = self.deps.supplier_tags.as_ref() {
+            match store.apply_from_body(id, &body, next_owner.as_deref(), "manual") {
+                Ok(t) => saved = t,
+                Err(e) => return Ok(fail(e.status, e.code, e.message)),
+            }
+        }
+        if let (Some(o), Some(owners)) = (&owner_change, self.deps.owners.as_ref()) {
+            match o {
+                Some(n) => owners.set_owner(id, Some(n)),
+                None => owners.remove(id),
+            }
+        }
+        let view = self.to_env_view(
+            &existing,
+            ToEnvOpts {
+                id: Some(id),
+                owner_user_id: Some(next_owner.clone()),
+                supplier_tag: Some(saved.clone()),
+                ..ToEnvOpts::default()
+            },
+        )?;
+        let mut m = Map::new();
+        m.insert("id".into(), Value::from(id));
+        for (k, v) in crate::supplier::supplier_fields(saved.as_ref(), self.now()) {
+            m.insert(k, v);
+        }
+        m.insert(
+            "owner_user_id".into(),
+            next_owner.map_or(Value::Null, Value::from),
+        );
+        m.insert("environment".into(), view);
+        Ok(ok(Value::Object(m)))
+    }
+
+    /// `POST /environments/:id/test-chat` (routes.mjs:6299-6373).
+    async fn test_chat(&self, req: &PanelRequest, id: &str) -> Result<PanelAnswer, PanelError> {
+        let body = req.read_body(32 * 1024)?;
+        let Some(model) = crate::view::model_name(body.get("model")) else {
+            return Ok(fail_code(400, "gemini_invalid_model"));
+        };
+        if !crate::testchat::valid_prompt(body.get("prompt")) {
+            return Ok(fail_code(400, "gemini_invalid_prompt"));
+        }
+        let prompt = body["prompt"].as_str().unwrap_or("").to_owned();
+        let (raw_effort, thinking_disabled) = crate::testchat::effort_of(&body);
+        let models = self.deps.test_chat_models.clone();
+        let requested = if thinking_disabled || raw_effort == "auto" {
+            None
+        } else {
+            models
+                .as_ref()
+                .and_then(|m| m.normalize_effort(&raw_effort))
+        };
+        let raw = self.deps.host.call("get", id_payload(id)).await?;
+        let bare = crate::envview::EnvViewInput {
+            id: Some(id),
+            ..crate::envview::EnvViewInput::bare(
+                self.deps.catalog.as_ref(),
+                self.deps.profiles.as_ref(),
+                self.now(),
+            )
+        };
+        let env = crate::envview::environment_view(&raw, &bare)?;
+        let owner = self.env_owner_of(id);
+        self.bound_proxy(
+            env["proxy_id"].as_str().unwrap_or(""),
+            ProxyForOpts {
+                owner: owner.as_deref(),
+                ..ProxyForOpts::default()
+            },
+        )?;
+        let resolved = models
+            .as_ref()
+            .and_then(|m| m.resolve(&model, requested.as_deref(), thinking_disabled, &raw, &env));
+        let (Some(target), Some(post)) =
+            (self.deps.loopback.clone(), self.deps.loopback_post.clone())
+        else {
+            return Err(PanelError::host("gemini_loopback_unavailable", 503));
+        };
+        if env.get("auth_state").and_then(Value::as_str) != Some("authorized")
+            || env.get("oauth_imported") == Some(&Value::Bool(true))
+        {
+            return Err(PanelError::host("gemini_environment_not_ready", 409));
+        }
+        let (Some((public_id, effort)), Some(models)) = (resolved, models) else {
+            return Err(PanelError::host("gemini_model_unavailable", 409));
+        };
+        let payload = models.payload(&public_id, &prompt, effort.as_deref(), thinking_disabled);
+        let run_id = self.test_runs.start(
+            id,
+            &public_id,
+            payload,
+            &target,
+            post,
+            (self.deps.run_id_gen)(),
+        );
+        Ok(ok(obj([("run_id", Value::from(run_id))])))
+    }
+
+    /// `PATCH /environments/:id/prefs` (routes.mjs:5840-5955).
+    async fn prefs_route(
+        &self,
+        req: &PanelRequest,
+        id: &str,
+        actor: &str,
+    ) -> Result<PanelAnswer, PanelError> {
+        let body = req.read_body(4096)?;
+        let Some(b) = body.as_object() else {
+            return Ok(fail(400, "invalid_request", "无效的配置请求"));
+        };
+        let mut patch = Map::new();
+        if b.contains_key("name") {
+            match parse_display_name(b.get("name")) {
+                Ok(v) => {
+                    patch.insert("display_name".into(), v.map_or(Value::Null, Value::from));
+                }
+                Err(_) => {
+                    return Ok(fail(
+                        400,
+                        "gemini_invalid_name",
+                        "环境名称长度不能超过 80 个字符",
+                    ));
+                }
+            }
+        }
+        if b.contains_key("schedule_level") {
+            match parse_schedule_level(b.get("schedule_level")) {
+                Ok(v) => {
+                    patch.insert("schedule_level".into(), v.map_or(Value::Null, Value::from));
+                }
+                Err(_) => {
+                    return Ok(fail(
+                        400,
+                        "gemini_invalid_schedule_level",
+                        "调度优先级必须为 1–10 的整数或自动",
+                    ));
+                }
+            }
+        }
+        if b.contains_key("weight") {
+            match parse_weight(b.get("weight")) {
+                Ok(v) => {
+                    patch.insert("weight".into(), v.map_or(Value::Null, Value::from));
+                }
+                Err(_) => {
+                    return Ok(fail(
+                        400,
+                        "gemini_invalid_weight",
+                        "权重必须为 1–100 的整数或 null",
+                    ));
+                }
+            }
+        }
+        if b.contains_key("schedulable") {
+            let Some(s) = b.get("schedulable").and_then(Value::as_bool) else {
+                return Ok(fail(400, "invalid_request", "schedulable 必须为布尔值"));
+            };
+            patch.insert("schedulable".into(), Value::Bool(s));
+        }
+        let mut telemetry: Option<Option<bool>> = None;
+        if b.contains_key("telemetry_enabled") {
+            match parse_telemetry_enabled(b.get("telemetry_enabled")) {
+                Ok(v) => {
+                    telemetry = Some(v);
+                    patch.insert(
+                        "telemetry_enabled".into(),
+                        v.map_or(Value::Null, Value::Bool),
+                    );
+                }
+                Err(_) => {
+                    return Ok(fail(
+                        400,
+                        "invalid_request",
+                        "telemetry_enabled 必须为布尔值或 null",
+                    ));
+                }
+            }
+        }
+        let has_sub = b.contains_key("subscription_expires_at");
+        if has_sub {
+            match parse_subscription_expires_at(b.get("subscription_expires_at")) {
+                Ok(v) => {
+                    patch.insert(
+                        "subscription_expires_at".into(),
+                        v.map_or(Value::Null, Value::from),
+                    );
+                }
+                Err(msg) => return Ok(fail(400, "invalid_subscription_expires_at", msg)),
+            }
+        }
+        let mut max_conc = None;
+        if b.contains_key("max_concurrency") {
+            max_conc = parse_concurrency(b.get("max_concurrency"));
+            if max_conc.is_none() {
+                return Ok(crate::error::host_fail("gemini_invalid_concurrency"));
+            }
+        }
+        let mut host_env: Option<Value> = None;
+        if let Some(mc) = max_conc {
+            host_env = Some(
+                self.deps
+                    .host
+                    .call(
+                        "concurrency-set",
+                        obj([
+                            ("id", Value::from(id)),
+                            ("max_concurrency", Value::from(mc)),
+                        ]),
+                    )
+                    .await?,
+            );
+        }
+        if let Some(t) = telemetry {
+            let eff = resolve_effective_telemetry(t, Some(&self.deps.prefs.get_config()));
+            host_env = Some(
+                self.deps
+                    .host
+                    .call(
+                        "telemetry-set",
+                        obj([
+                            ("id", Value::from(id)),
+                            ("telemetry_enabled", Value::Bool(eff)),
+                            ("telemetry_mode", Value::from(telemetry_mode(t))),
+                        ]),
+                    )
+                    .await?,
+            );
+        }
+        let host_env = match host_env.filter(truthy) {
+            Some(e) => e,
+            None => self.deps.host.call("get", id_payload(id)).await?,
+        };
+        if has_sub {
+            let key = if patch.get("subscription_expires_at").is_some_and(truthy) {
+                normalize_subscription_account_key(
+                    gemini_email_of(&host_env).map(Value::from).as_ref(),
+                )
+            } else {
+                None
+            };
+            patch.insert(
+                "subscription_expires_account".into(),
+                key.map_or(Value::Null, Value::from),
+            );
+        }
+        let sched = self.deps.scheduler.clone();
+        if !patch.is_empty() {
+            let reopened = patch.get("schedulable") == Some(&Value::Bool(true));
+            if reopened {
+                self.cancel_auto_stop(id, actor, "schedule_reopened", None, None, true);
+            }
+            if let Err(e) = self.deps.prefs.patch(id, &patch) {
+                return Err(prefs_error(e));
+            }
+            if reopened {
+                sched.clear_permanent_ban(id).await;
+            }
+            if patch.contains_key("display_name") {
+                let name = patch
+                    .get("display_name")
+                    .filter(|v| truthy(v))
+                    .cloned()
+                    .or_else(|| host_env.get("name").filter(|v| truthy(v)).cloned())
+                    .unwrap_or(Value::Null);
+                self.deps.slot_sync.lifecycle_event(obj([
+                    ("fn", Value::from("syncSlotMetadata")),
+                    ("rawId", Value::from(id)),
+                    ("provider", Value::from("gemini")),
+                    ("displayName", name),
+                ]));
+            }
+            if patch.contains_key("schedulable") {
+                let now = self.deps.prefs.resolved(id);
+                let healthy = now.get("schedulable") != Some(&Value::Bool(false))
+                    && !now.get("unschedulable").is_some_and(truthy);
+                self.lifecycle_state_change(id, healthy);
+            }
+        }
+        sched.invalidate_catalog_cache();
+        sched.sync_config_now("gemini_prefs").await;
+        Ok(ok(self.to_env_view(
+            &host_env,
+            ToEnvOpts {
+                id: Some(id),
+                ..ToEnvOpts::default()
+            },
+        )?))
+    }
+
+    /// `POST /environments/:id/enable` (routes.mjs:6446-6524).
+    async fn enable(&self, id: &str, actor: &str) -> Result<PanelAnswer, PanelError> {
+        let owner = self.env_owner_of(id);
+        let enable_res = self.deps.host.call("enable", id_payload(id)).await?;
+        let mut env = match enable_res.get("environment") {
+            Some(e @ (Value::Object(_) | Value::Array(_))) => e.clone(),
+            _ => self.deps.host.call("get", id_payload(id)).await?,
+        };
+        let email = gemini_email_of(&env);
+        self.cancel_auto_stop(
+            id,
+            actor,
+            "manual_enable",
+            email.as_deref(),
+            Some(owner.clone()),
+            true,
+        );
+        let prev = self.deps.prefs.get(id)["unschedulable"].clone();
+        let prev = prev.as_object().map(|_| prev.clone());
+        let banned = prev
+            .as_ref()
+            .and_then(|p| p.get("reason"))
+            .filter(|v| truthy(v))
+            .and_then(Value::as_str)
+            .is_some_and(|r| CONFIRMED_BAN.contains(&r));
+        let sched = self.deps.scheduler.clone();
+        if !banned {
+            if prev.is_some() {
+                self.deps.prefs.clear_unschedulable(id);
+            }
+            sched.clear_restriction(id).await;
+        }
+        let authorized =
+            |e: &Value| e.get("auth_state").and_then(Value::as_str) == Some("authorized");
+        if authorized(&env)
+            && !banned
+            && let Some(proxy_id) = env.get("proxy_id").filter(|v| truthy(v)).map(to_js_string)
+        {
+            let attempt = async {
+                let target = self.bound_proxy(
+                    &proxy_id,
+                    ProxyForOpts {
+                        owner: owner.as_deref(),
+                        ..ProxyForOpts::default()
+                    },
+                )?;
+                let mut payload = Map::new();
+                payload.insert("id".into(), Value::from(id));
+                payload.extend(target);
+                self.deps.host.call("refresh", Value::Object(payload)).await
+            };
+            if let Ok(refreshed) = attempt.await
+                && matches!(refreshed, Value::Object(_) | Value::Array(_))
+            {
+                env = refreshed;
+                reconcile_account_check(&self.reconcile_ctx(), id, &env, owner.as_deref(), false);
+            }
+        }
+        if env.get("auth_method").and_then(Value::as_str) == Some("oauth")
+            && authorized(&env)
+            && !banned
+            && let Some(sub) = self.deps.subscription.as_ref()
+            && sub.ensure_environment_seat(id, &env).await
+        {
+            env = self.deps.host.call("get", id_payload(id)).await?;
+        }
+        if authorized(&env) && !banned {
+            self.sync_slot(
+                &env,
+                is_env_credential_healthy(&env),
+                Some(owner.clone()),
+                Some("manual_enable"),
+                Some(actor),
+            );
+            self.deps.catalog_sync.sync_discovered_models(&env);
+        }
+        sched.invalidate_catalog_cache();
+        sched.sync_config_now("gemini_enable").await;
+        let view = self.to_env_view(
+            &env,
+            ToEnvOpts {
+                id: Some(id),
+                owner_user_id: Some(owner),
+                ..ToEnvOpts::default()
+            },
+        )?;
+        Ok(ok(obj([
+            ("enabled", Value::Bool(true)),
+            (
+                "already_enabled",
+                Value::Bool(enable_res.get("already_enabled") == Some(&Value::Bool(true))),
+            ),
+            ("environment", view),
+        ])))
+    }
+
+    /// `POST /environments/:id/refresh` (routes.mjs:6525-6569).
+    async fn refresh(&self, id: &str, actor: &str) -> Result<PanelAnswer, PanelError> {
+        let raw = self.deps.host.call("get", id_payload(id)).await?;
+        let environment = crate::envview::environment_view(
+            &raw,
+            &crate::envview::EnvViewInput::bare(
+                self.deps.catalog.as_ref(),
+                self.deps.profiles.as_ref(),
+                self.now(),
+            ),
+        )?;
+        let owner = self.env_owner_of(id);
+        let proxy_id = environment["proxy_id"].as_str().unwrap_or("").to_owned();
+        let target = self.bound_proxy(
+            &proxy_id,
+            ProxyForOpts {
+                owner: owner.as_deref(),
+                ..ProxyForOpts::default()
+            },
+        )?;
+        let mut payload = Map::new();
+        payload.insert("id".into(), Value::from(id));
+        payload.extend(target);
+        let mut refreshed = self
+            .deps
+            .host
+            .call("refresh", Value::Object(payload))
+            .await?;
+        if environment.get("auth_method").and_then(Value::as_str) == Some("oauth")
+            && let Some(sub) = self.deps.subscription.as_ref()
+            && sub.ensure_environment_seat(id, &refreshed).await
+        {
+            refreshed = self.deps.host.call("get", id_payload(id)).await?;
+        }
+        reconcile_account_check(
+            &self.reconcile_ctx(),
+            id,
+            &refreshed,
+            owner.as_deref(),
+            true,
+        );
+        let refresh_ok = is_env_credential_healthy(&refreshed);
+        self.deps.slot_sync.lifecycle_event(obj([
+            ("fn", Value::from("onCredentialRefresh")),
+            ("slotId", Value::from(gemini_slot_id(id))),
+            ("provider", Value::from("gemini")),
+            ("ok", Value::Bool(refresh_ok)),
+        ]));
+        self.sync_slot(&refreshed, refresh_ok, Some(owner), None, Some(actor));
+        self.deps.catalog_sync.sync_discovered_models(&refreshed);
+        let sched = self.deps.scheduler.clone();
+        sched.invalidate_catalog_cache();
+        sched.sync_config_now("gemini_refresh").await;
+        Ok(ok(self.to_env_view(&refreshed, ToEnvOpts::default())?))
+    }
+}
+
+/// `normalizeOwnerId(raw)` input: `String(raw || '')`.
+pub(crate) fn owner_string(v: &Value) -> String {
+    if truthy(v) {
+        to_js_string(v)
+    } else {
+        String::new()
+    }
+}
+
+fn prefs_error(e: crate::prefs::PrefsError) -> PanelError {
+    crate::gemini_host::GeminiError::with_message(e.code, 400, &e.message).into()
+}

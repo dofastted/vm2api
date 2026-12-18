@@ -1,9 +1,14 @@
 # runtime
+config/test.key
+config/gateway-v2.json
+config/gateway-v2.public.json
 src/config/test.key
 src/config/gateway-v2.json
 src/config/gateway-v2.public.json
 src/captures/
 src/data/
+legacy/node/src/captures/
+legacy/node/src/data/
 /data/
 vms/
 hypervisor/*.env
@@ -27,9 +32,7 @@ hypervisor/*.env
 !/share/wrap-cli/SAMPLE.json
 .workflow/
 __pycache__/
-crates/
-!/scheduler/crates/
-/scheduler/target
+/target
 patches/*
 !/patches/kernel-6.12/
 .local/
@@ -37,6 +40,7 @@ patches/*
 /skills/
 
 # keep example
+!config/gateway-v2.example.json
 !src/config/gateway-v2.example.json
 
 # local / editor / agent trees — never publish
@@ -72,6 +76,7 @@ patches/*
 /pnpm-workspace.yaml
 /web/pnpm-workspace.yaml
 /src/lib/oauth/auth.js
+/legacy/node/src/lib/oauth/auth.js
 /docs/auto-mode
 /docs/jev.md
 /docs/AFO_INTEGRATION.md

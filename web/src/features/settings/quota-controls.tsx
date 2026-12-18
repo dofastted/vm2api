@@ -1,4 +1,4 @@
-import { type ReactNode } from 'react'
+import type { MouseEventHandler, ReactNode } from 'react'
 import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
 import { CircleAlert, type LucideIcon } from 'lucide-react'
@@ -57,7 +57,6 @@ export function QuotaSummary({
   value,
   desc,
   pending,
-  buttonRef,
   disabled,
   onClick,
 }: {
@@ -66,13 +65,11 @@ export function QuotaSummary({
   value: ReactNode
   desc: string
   pending: boolean
-  buttonRef: (node: HTMLButtonElement | null) => void
   disabled: boolean
-  onClick: () => void
+  onClick: MouseEventHandler<HTMLButtonElement>
 }) {
   return (
     <Button
-      ref={buttonRef}
       type='button'
       variant='outline'
       disabled={disabled}

@@ -8,10 +8,12 @@ import {
   type AnthropicBrandSanitizerConfig,
 } from './anthropic-brand'
 import {
+  cragGeminiCustomAgentProfileFromCompat,
   cragGeminiInboundModeFromCompat,
   cragGeminiPersonaFromCompat,
   cragGeminiSystemPlacementFromCompat,
   cragGeminiSystemPromptRulesFromCompat,
+  cragGeminiSystemPromptTagFromCompat,
   geminiWafConfigFromRouting,
   normalizeGeminiWafConfig,
   type GeminiWafSanitizerConfig,
@@ -27,13 +29,14 @@ export function systemPromptSaveToast(
   sync?: { updated?: number } | null
 ): string {
   if (brand === 'google') {
-    const label =
-      cragGeminiPersonaFromCompat(compat) === 'zero' ? '0注入' : '官方提示词'
+    if (cragGeminiPersonaFromCompat(compat) === 'zero') {
+      return '已保存 · Google · 零注入'
+    }
     const inboundMode = cragGeminiInboundModeFromCompat(compat)
     const placement = cragGeminiSystemPlacementFromCompat(compat)
     const inboundSuffix =
       inboundMode === 'strict_pure'
-        ? ' · 严格纯净模式'
+        ? ' · 严格纯净'
         : inboundMode === 'keyword_replace'
           ? ' · 关键字过滤'
           : ''
@@ -41,7 +44,7 @@ export function systemPromptSaveToast(
       inboundMode !== 'strict_pure' && placement === 'contents'
         ? ' · 首条用户消息内嵌'
         : ''
-    return `已保存 · Google · ${label}${inboundSuffix}${placementSuffix}`
+    return `已保存 · Google · 官方提示词${inboundSuffix}${placementSuffix}`
   }
   const label = anthropicPresetLabel(personaPresetFromCompat(compat))
   if (sync && typeof sync.updated === 'number') {
@@ -62,10 +65,22 @@ export function compatibilityPatch(
   server: Compat | undefined
 ): { compatibility: Compat } {
   const preset = personaPresetFromCompat(draft)
+  const serverPreset = personaPresetFromCompat(server)
+  const transitioningToZero = preset === 'zero' && serverPreset !== 'zero'
   const full: Compat = {
     ...draft,
     persona_preset: preset,
     persona_inject: personaInjectFromPreset(preset, draft.persona_inject),
+  }
+  if (
+    transitioningToZero &&
+    (!Object.prototype.hasOwnProperty.call(
+      draft,
+      'craggemini_persona_preset'
+    ) ||
+      draft.craggemini_persona_preset === undefined)
+  ) {
+    full.craggemini_persona_preset = 'zero'
   }
   if (
     Object.prototype.hasOwnProperty.call(
@@ -80,6 +95,25 @@ export function compatibilityPatch(
   ) {
     full.craggemini_system_placement =
       cragGeminiSystemPlacementFromCompat(draft)
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(draft, 'craggemini_system_prompt_tag')
+  ) {
+    // Send the normalized bare tag (angle brackets stripped). Invalid/reserved drafts are blocked
+    // earlier by `cragGeminiPromptProblem`, and the server re-validates fail-closed.
+    full.craggemini_system_prompt_tag =
+      cragGeminiSystemPromptTagFromCompat(draft)
+  }
+  if (
+    Object.prototype.hasOwnProperty.call(
+      draft,
+      'craggemini_custom_agent_profile'
+    )
+  ) {
+    // Send the trimmed custom agent name (blank restores default `coding-agent`). Invalid drafts
+    // are blocked earlier by `cragGeminiPromptProblem`, and the server re-validates fail-closed.
+    full.craggemini_custom_agent_profile =
+      cragGeminiCustomAgentProfileFromCompat(draft)
   }
   if (
     Object.prototype.hasOwnProperty.call(
@@ -98,6 +132,9 @@ export function compatibilityPatch(
   }
   out.persona_preset = full.persona_preset
   out.persona_inject = full.persona_inject
+  if (transitioningToZero) {
+    out.craggemini_persona_preset = cragGeminiPersonaFromCompat(full)
+  }
   return { compatibility: out }
 }
 

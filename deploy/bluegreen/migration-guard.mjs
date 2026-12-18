@@ -221,8 +221,16 @@ export function checkAdditive({
   return { additive: reasons.length === 0, engine, reasons, files: report }
 }
 
+function resolvePgConfigModule(root) {
+  const primary = path.join(root, 'legacy/node/src/lib/db/pg/config.mjs')
+  if (fs.existsSync(primary)) return primary
+  const fallback = path.join(root, 'src/lib/db/pg/config.mjs')
+  if (fs.existsSync(fallback)) return fallback
+  return primary
+}
+
 export async function resolveEngine(root, env = process.env) {
-  const configPath = path.join(root, 'src/lib/db/pg/config.mjs')
+  const configPath = resolvePgConfigModule(root)
   if (!fs.existsSync(configPath)) {
     throw new Error(`postgres config module not found: ${configPath}`)
   }
@@ -252,7 +260,7 @@ function collectTablesFromFiles(files) {
 }
 
 async function buildPgInspector(root, tables, indexMaxRows) {
-  const configPath = path.join(root, 'src/lib/db/pg/config.mjs')
+  const configPath = resolvePgConfigModule(root)
   const { resolvePgConfig } = await import(pathToFileURL(configPath).href)
   const pgConfig = resolvePgConfig({ env: process.env })
   if (!pgConfig) throw new Error('postgres connection is not configured for migration guard')
@@ -301,7 +309,8 @@ async function main() {
   const root = process.env.BG_PROJECT_ROOT || '/opt/vm2api'
   const indexMaxRows = parseIndexMaxRows(process.env.BG_MIGRATION_INDEX_MAX_ROWS)
   const engine = await resolveEngine(root)
-  const migDir = path.join(root, 'src/lib/db/pg/pg-migrations')
+  const rootMigDir = path.join(root, 'migrations')
+  const migDir = fs.existsSync(rootMigDir) ? rootMigDir : path.join(root, 'src/lib/db/pg/pg-migrations')
   const names = process.argv.slice(2).filter((n) => /^\d+.*\.sql$/.test(n))
   const files = names
     .filter((n) => fs.existsSync(path.join(migDir, n)))

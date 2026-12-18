@@ -1,0 +1,975 @@
+{
+ "version": 1,
+ "seed_version": 5,
+ "updated_at": "__NOW__",
+ "source": "seed",
+ "platform": "google",
+ "allow_third_party_models": true,
+ "models": {
+  "gemini-4-neon": {
+   "id": "gemini-4-neon",
+   "display_name": "Gemini 4 Neon",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 10,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "level",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": true
+     },
+     "max": {
+      "supported": true
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-4-argon": {
+   "id": "gemini-4-argon",
+   "display_name": "Gemini 4 Argon",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 12,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "level",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-4-hydrogen": {
+   "id": "gemini-4-hydrogen",
+   "display_name": "Gemini 4 Hydrogen",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 14,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "level",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": true
+     },
+     "max": {
+      "supported": true
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-4-carbon": {
+   "id": "gemini-4-carbon",
+   "display_name": "Gemini 4 Carbon",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 15,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "level",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-3.8-flash": {
+   "id": "gemini-3.8-flash",
+   "display_name": "Gemini 3.8 Flash",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 20,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "level",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-3.7-flash": {
+   "id": "gemini-3.7-flash",
+   "display_name": "Gemini 3.7 Flash",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 22,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "level",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-3.6-flash": {
+   "id": "gemini-3.6-flash",
+   "display_name": "Gemini 3.6 Flash",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 24,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "level",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-3.1-pro": {
+   "id": "gemini-3.1-pro",
+   "display_name": "Gemini 3.1 Pro",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 26,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "level",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-3.1-flash-image": {
+   "id": "gemini-3.1-flash-image",
+   "display_name": "Nano Banana 2",
+   "family": "gemini",
+   "enabled": true,
+   "sort": 30,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "none",
+    "supports_thinking": false,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": false,
+    "supports_context_management": false,
+    "supported_efforts": [],
+    "min_effort": "",
+    "thinking": {
+     "supported": false,
+     "types": {
+      "adaptive": {
+       "supported": false
+      },
+      "enabled": {
+       "supported": false
+      }
+     }
+    },
+    "effort": {
+     "supported": false,
+     "low": {
+      "supported": false
+     },
+     "medium": {
+      "supported": false
+     },
+     "high": {
+      "supported": false
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "off"
+   },
+   "aliases": [
+    "nano-banana-2"
+   ],
+   "effort_overrides": {}
+  },
+  "anti-claude-opus-4-6": {
+   "id": "anti-claude-opus-4-6",
+   "display_name": "Claude Opus 4.6",
+   "family": "claude",
+   "enabled": true,
+   "sort": 32,
+   "capabilities": {
+    "context_window": 200000,
+    "supports_1m": false,
+    "thinking_mode": "adaptive_or_enabled",
+    "supports_thinking": true,
+    "supports_adaptive": true,
+    "requires_adaptive": false,
+    "supports_interleaved": true,
+    "supports_effort": true,
+    "supports_context_management": true,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high",
+     "xhigh"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": true
+     },
+     "max": {
+      "supported": true
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "anti-claude-sonnet-4-6": {
+   "id": "anti-claude-sonnet-4-6",
+   "display_name": "Claude Sonnet 4.6",
+   "family": "claude",
+   "enabled": true,
+   "sort": 34,
+   "capabilities": {
+    "context_window": 200000,
+    "supports_1m": false,
+    "thinking_mode": "adaptive_or_enabled",
+    "supports_thinking": true,
+    "supports_adaptive": true,
+    "requires_adaptive": false,
+    "supports_interleaved": true,
+    "supports_effort": true,
+    "supports_context_management": true,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "anti-claude-haiku-4-5": {
+   "id": "anti-claude-haiku-4-5",
+   "display_name": "Claude Haiku 4.5",
+   "family": "claude",
+   "enabled": true,
+   "sort": 36,
+   "capabilities": {
+    "context_window": 200000,
+    "supports_1m": false,
+    "thinking_mode": "enabled_only",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": true,
+    "supports_effort": false,
+    "supports_context_management": false,
+    "supported_efforts": [],
+    "min_effort": "",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": false
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": false,
+     "low": {
+      "supported": false
+     },
+     "medium": {
+      "supported": false
+     },
+     "high": {
+      "supported": false
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "off"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "ag-gpt-oss-120b-medium": {
+   "id": "ag-gpt-oss-120b-medium",
+   "display_name": "GPT-OSS 120B (Medium)",
+   "family": "openai",
+   "enabled": true,
+   "sort": 38,
+   "capabilities": {
+    "context_window": 131072,
+    "supports_1m": false,
+    "thinking_mode": "effort_only",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": false
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-2.5-pro": {
+   "id": "gemini-2.5-pro",
+   "display_name": "Gemini 2.5 Pro",
+   "family": "gemini",
+   "enabled": false,
+   "sort": 50,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "budget",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "low",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-2.5-flash": {
+   "id": "gemini-2.5-flash",
+   "display_name": "Gemini 2.5 Flash",
+   "family": "gemini",
+   "enabled": false,
+   "sort": 52,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "budget",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "minimal",
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "minimal",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "minimal": {
+      "supported": true
+     },
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  },
+  "gemini-2.5-flash-lite": {
+   "id": "gemini-2.5-flash-lite",
+   "display_name": "Gemini 2.5 Flash Lite",
+   "family": "gemini",
+   "enabled": false,
+   "sort": 54,
+   "capabilities": {
+    "context_window": 1000000,
+    "supports_1m": true,
+    "thinking_mode": "budget",
+    "supports_thinking": true,
+    "supports_adaptive": false,
+    "requires_adaptive": false,
+    "supports_interleaved": false,
+    "supports_effort": true,
+    "supports_context_management": false,
+    "supported_efforts": [
+     "minimal",
+     "low",
+     "medium",
+     "high"
+    ],
+    "min_effort": "minimal",
+    "thinking": {
+     "supported": true,
+     "types": {
+      "adaptive": {
+       "supported": true
+      },
+      "enabled": {
+       "supported": true
+      }
+     }
+    },
+    "effort": {
+     "supported": true,
+     "minimal": {
+      "supported": true
+     },
+     "low": {
+      "supported": true
+     },
+     "medium": {
+      "supported": true
+     },
+     "high": {
+      "supported": true
+     },
+     "xhigh": {
+      "supported": false
+     },
+     "max": {
+      "supported": false
+     }
+    }
+   },
+   "params": {
+    "max_tokens_default": 16384,
+    "max_tokens_cap": 65536,
+    "default_effort": "medium"
+   },
+   "aliases": [],
+   "effort_overrides": {}
+  }
+ }
+}

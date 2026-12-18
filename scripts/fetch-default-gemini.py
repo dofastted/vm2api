@@ -771,7 +771,9 @@ def check_cached(dest, assets):
 
 
 def verify_signed_payload(dest, version):
-    verifier = Path(__file__).resolve().with_name("install-gemini-payload.mjs")
+    verifier = Path(__file__).resolve().parent.parent / "legacy/scripts/install-gemini-payload.mjs"
+    if not verifier.exists():
+        verifier = Path(__file__).resolve().with_name("install-gemini-payload.mjs")
     result = subprocess.run(
         [
             "node",

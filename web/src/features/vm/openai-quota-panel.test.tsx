@@ -152,9 +152,11 @@ describe('openai-credits formatting and state', () => {
 describe('OpenaiQuotaPanel and OpenaiQuotaActions', () => {
   it('renders fresh positive credits separately from 0 reset vouchers with clarified button labels', () => {
     const panelHtml = renderToStaticMarkup(
-      <OpenaiQuotaPanel vm={makeVm()} u5={100} u7={16} now={NOW} />
+      <OpenaiQuotaPanel vm={makeVm()} now={NOW} />
     )
     expect(panelHtml).toContain('Codex 积分余额')
+    expect(panelHtml.match(/未探测/g)).toHaveLength(2)
+    expect(panelHtml).not.toContain('>0%<')
     expect(panelHtml).toContain('62,408.90 积分')
     expect(panelHtml).toContain('可用于续跑')
     expect(panelHtml).toContain('2 分钟前')
@@ -185,7 +187,7 @@ describe('OpenaiQuotaPanel and OpenaiQuotaActions', () => {
       },
     })
     const panelHtml = renderToStaticMarkup(
-      <OpenaiQuotaPanel vm={staleVm} u5={100} u7={16} now={NOW} />
+      <OpenaiQuotaPanel vm={staleVm} now={NOW} />
     )
     expect(panelHtml).toContain('62,408.90 积分')
     expect(panelHtml).toContain('余额待刷新（上次查询余额，待刷新）')
@@ -209,7 +211,7 @@ describe('OpenaiQuotaPanel and OpenaiQuotaActions', () => {
       },
     })
     const panelHtml = renderToStaticMarkup(
-      <OpenaiQuotaPanel vm={unlimitedVm} u5={100} u7={16} now={NOW} />
+      <OpenaiQuotaPanel vm={unlimitedVm} now={NOW} />
     )
     expect(panelHtml).toContain('无限')
     expect(panelHtml).toContain('可用于续跑')
@@ -280,8 +282,6 @@ describe('OpenAI 24h window rendering (#1744)', () => {
             ],
           },
         })}
-        u5={0}
-        u7={0}
         now={NOW}
       />
     )

@@ -1,5 +1,6 @@
 import type { Dashboard } from '@/types/panel-overview'
 import type {
+  CredentialLifecycleSummary,
   Vm,
   VmClosedWindow,
   VmDetailPayload,
@@ -46,6 +47,7 @@ import {
   Meter,
   quotaWindowHint,
   ResetAt,
+  VmLifetimeMetric,
 } from '@/features/vm/detail-section-primitives'
 import type { VmTodayCounts } from '@/features/vm/detail-today'
 import { HealthScopePills } from '@/features/vm/health-status-badges'
@@ -57,18 +59,18 @@ import { RuntimeChip } from '@/features/vm/runtime-chip'
 import { ClaudeQuotaObservations } from '@/features/vm/usage-windows'
 import { VmMemoryBlock } from '@/features/vm/vm-memory-block'
 import { useVmPerms } from '@/features/vm/vm-perms'
+import { vmWindows } from '@/features/vm/vm-rack-model'
 import { VmSchedulingBlock } from '@/features/vm/vm-scheduling'
 import { telemetryEnabled } from './telemetry-policy'
 import { telemetryStatusLabel } from './telemetry-status'
 
 type Props = {
   vm: Vm
+  lifecycle?: CredentialLifecycleSummary | null
   kernel?: VmKernelSnapshot | null
   acc: Record<string, unknown>
   proxy: VmProxySnap
   dash: { data: Dashboard | undefined }
-  u5: number
-  u7: number
   now: number
   cost: VmCostSummary
   split: WeeklySplitSummary | null
@@ -192,12 +194,11 @@ export function VmStatusBoard(props: Props) {
   const perms = useVmPerms()
   const {
     vm,
+    lifecycle,
     kernel,
     acc,
     proxy,
     dash,
-    u5,
-    u7,
     now,
     cost,
     split,
@@ -209,10 +210,13 @@ export function VmStatusBoard(props: Props) {
   const verdict = slotVerdict(vm, kernel, proxy)
   const proxyH = proxyHealthOf(vm, proxy)
   const fable = fableCardInfo(vm, fableCap(dash.data))
-  const reset5 = acc.reset_5h ?? vm.reset_5h
-  const reset7 = acc.reset_7d ?? vm.reset_7d
-  const cost5 = money(acc.window_5h_cost ?? vm.window_5h_cost ?? cost.w)
-  const cost7 = money(acc.window_7d_cost ?? vm.window_7d_cost)
+  const windows = vmWindows(vm, now)
+  const five = windows.find((w) => w.key === '5h')
+  const seven = windows.find((w) => w.key === '7d')
+  const u5 = five?.pct ?? null
+  const u7 = seven?.pct ?? null
+  const cost5 = money(vm.window_5h_cost ?? acc.window_5h_cost ?? cost.w)
+  const cost7 = money(vm.window_7d_cost ?? acc.window_7d_cost)
   const fableCost = money(acc.window_fable_cost ?? vm.window_fable_cost)
   const live5 = formatWindowSpend(cost5, vm.estimate_5h)
   const proj5 = billing?.window_5h_projection
@@ -345,8 +349,6 @@ export function VmStatusBoard(props: Props) {
               <>
                 <OpenaiQuotaPanel
                   vm={vm}
-                  u5={u5}
-                  u7={u7}
                   now={now}
                   cost5={cost5}
                   cost7={cost7}
@@ -362,7 +364,9 @@ export function VmStatusBoard(props: Props) {
                     vm.quota_policy ? vm.quota_policy.limit_5h * 100 : undefined
                   }
                   hint={[
-                    quotaWindowHint(u5, reset5, now),
+                    u5 == null
+                      ? (five?.note ?? '未探测')
+                      : quotaWindowHint(u5, five?.reset, now),
                     spend5.costText,
                     spend5.remainText,
                   ]
@@ -377,7 +381,9 @@ export function VmStatusBoard(props: Props) {
                     vm.quota_policy ? vm.quota_policy.limit_7d * 100 : undefined
                   }
                   hint={[
-                    quotaWindowHint(u7, reset7, now),
+                    u7 == null
+                      ? (seven?.note ?? '未探测')
+                      : quotaWindowHint(u7, seven?.reset, now),
                     spend7.costText,
                     spend7.remainText,
                   ]
@@ -461,6 +467,11 @@ export function VmStatusBoard(props: Props) {
                 {fmtNum(cost.tok)} tok
               </div>
             </div>
+            <VmLifetimeMetric
+              vm={vm}
+              lifecycle={lifecycle}
+              className='col-span-2'
+            />
           </div>
           <div className='mt-3 divide-y'>
             <Field label='代理' compact>
@@ -516,10 +527,10 @@ export function VmStatusBoard(props: Props) {
                   </Field>
                 ) : null}
                 <Field label='5h 重置' compact>
-                  <ResetAt value={reset5} now={now} />
+                  <ResetAt value={five?.reset} now={now} />
                 </Field>
                 <Field label='7d 重置' compact>
-                  <ResetAt value={reset7} now={now} />
+                  <ResetAt value={seven?.reset} now={now} />
                 </Field>
               </>
             )}

@@ -59,7 +59,7 @@ export function proxySurfaceClass(tone: ProxyFieldTone): string {
 }
 
 /**
- * 健康档 → 图形色（席位格、分段条）。用 solid 变体：非文本图形 3:1 即可。
+ * 健康档 → 图形色（槽位格、分段条）。用 solid 变体：非文本图形 3:1 即可。
  * 未测走中性灰，禁用也走灰 —— 它们不是故障，不该占红色。
  */
 export const PROXY_HEALTH_SOLID: Record<ProxyHealthKey, string> = {

@@ -1,0 +1,491 @@
+//! vm2-schedcfg (TOPO): the scheduler topology builder of vm2d.
+//!
+//! Ports Node `SchedulerRuntime.buildConfigSnapshot` (src/lib/scheduler/scheduler-runtime.mjs:3024)
+//! and the helpers it calls, as one pure function [`build_config_snapshot`] over a [`TopologyInput`]
+//! (slot summaries, Gemini environments, pools, accounts, routing, the risk-audit setting, a clock).
+//! The output is scheduler-proto's [`ConfigSnapshot`] as JSON with Node's field order, so a golden
+//! sample compares field by field with what Node pushes to the engine.
+//!
+//! It also ports the pieces of the runtime that decide *when* to rebuild:
+//! [`drift`] (`#computeAutoTierSignature` :4385, `#collectGeminiMembersById` :2739,
+//! `#needsGeminiMembersConfigSync` :2751, the daily-session-gate comparison in `pushTelemetryNow`
+//! :4453).
+//!
+//! Why a separate crate: the builder reads slot records, pool rows, account rows and routing, all
+//! already typed by vm2-slot / vm2-store / vm2-panel; keeping it out of vm2d means the golden tests
+//! run without the process (no PG, no sockets), and vm2d only gathers the inputs and pushes.
+//!
+//! Scope (Node v2.0.203+): all four node types — Claude slots (KVM / CRAG), Codex slots
+//! (`codex_vm`, merged with their `codex_slot_runtime` row), Gemini environments and API direct
+//! endpoints — and the five virtual pools `__virtual_{claude,codex,gemini,api,all}__`, plus the
+//! pool 031 / 032 columns, `gemini_turn_bindings` and the `credential_health` policy.
+
+pub mod api;
+pub mod claude;
+pub mod codex;
+pub mod credential_weight;
+pub mod drift;
+pub mod gate;
+pub mod gemini;
+pub mod gemini_envs;
+pub mod gemini_models;
+pub mod js;
+pub mod pools;
+pub mod telemetry;
+pub mod tier;
+
+use crate::js::{clamp_int, is_integer_number, is_nullish, n, optional_positive_int, path, prop};
+use serde_json::{Map, Value, json};
+
+pub use scheduler_proto::ConfigSnapshot;
+
+/// `PLATFORM_OWNER_SENTINEL` (scheduler-runtime.mjs:134).
+pub const PLATFORM_OWNER_SENTINEL: &str = "__platform__";
+
+/// What one build produced besides the snapshot: the state Node keeps for its drift checks.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BuildOutput {
+    /// The snapshot as JSON, Node's key order (`JSON.stringify` of Node's object).
+    pub snapshot: Value,
+    /// `#lastAutoTierSignature` (`<resetPriority 1|0>|<node_key:level,...>`).
+    pub auto_tier_signature: String,
+    /// `#lastGeminiMembersById` (`#collectGeminiMembersById(geminiEnvs)`, :2739).
+    pub gemini_members: Vec<(String, bool)>,
+    /// `#hasClaudeNodes`.
+    pub has_claude_nodes: bool,
+    /// `#hasCodexNodes`.
+    pub has_codex_nodes: bool,
+}
+
+impl BuildOutput {
+    /// The engine's typed snapshot.
+    pub fn config_snapshot(&self) -> Result<ConfigSnapshot, serde_json::Error> {
+        serde_json::from_value(self.snapshot.clone())
+    }
+}
+
+/// `listVms(projectRoot, routing)` over raw slot records: `summarizeVm` (vm-registry.mjs:180, the
+/// panel package's port) of every record with an id, Claude and Codex alike, in the given
+/// (file-name) order; the builder branches on `isCodexVm` per record like Node. A Codex record
+/// gets the Codex branch of `summarizeVm` for the fields the builder reads (see
+/// [`codex_summary_overlay`]).
+pub fn list_vms(records: &[Value], routing: &Value, now_ms: f64) -> Vec<Value> {
+    records
+        .iter()
+        .filter(|r| r.get("id").is_some_and(|id| crate::js::truthy(Some(id))))
+        .map(|r| {
+            let mut summary = vm2_sched_helpers::panel::slots::summary::summarize_vm(r, now_ms);
+            if codex::is_codex_vm(r) {
+                codex_summary_overlay(&mut summary, r, routing);
+            }
+            summary
+        })
+        .collect()
+}
+
+/// `normalizeOpenAIQuotaPolicy(routing.codex.quota)` integer field (pool/openai-quota-policy.mjs:38,
+/// non-strict): a JS number that is an integer, clamped to `[min, max]`, else the default.
+fn openai_policy_int(routing: &Value, key: &str, min: f64, max: f64, default: f64) -> f64 {
+    let q = crate::js::path(Some(routing), &["codex", "quota"]).filter(|v| v.is_object());
+    match crate::js::prop(q, key) {
+        Some(Value::Number(n)) => match n.as_f64() {
+            Some(x) if x.is_finite() && x.fract() == 0.0 => x.clamp(min, max),
+            _ => default,
+        },
+        _ => default,
+    }
+}
+
+/// `openAIConcurrencyOf` / `openAIRpmOf` / `openAISessionsOf` (pool/openai-quota-policy.mjs:85-104):
+/// the slot's own integer when it is not explicitly un-pinned, else the global policy.
+fn openai_own(vm: &Value, raw_keys: [&[&str]; 2], own_keys: &[&[&str]], global: f64) -> f64 {
+    let v = Some(vm);
+    let raw = crate::js::coalesce(&[
+        crate::js::path(v, raw_keys[0]),
+        crate::js::path(v, raw_keys[1]),
+    ]);
+    let own = crate::js::coalesce(
+        &own_keys
+            .iter()
+            .map(|k| crate::js::path(v, k))
+            .collect::<Vec<_>>(),
+    );
+    match raw {
+        Some(Value::Number(n)) if own != Some(&Value::Bool(false)) => match n.as_f64() {
+            Some(x) if x.fract() == 0.0 && x >= 0.0 => x,
+            _ => global,
+        },
+        _ => global,
+    }
+}
+
+/// The Codex branch of `summarizeVm` (vm-registry.mjs:186-300) for the fields
+/// `buildConfigSnapshot` / `buildTelemetryBatch` read off a Codex summary: identity
+/// (`codex_kernel`, `email`, `account_uuid`, `org_uuid`, `account_tier`), the effective OpenAI
+/// policy (`effectiveOpenAIPolicy(vm, normalizeOpenAIQuotaPolicy(routing.codex.quota))`) and the
+/// Claude-only fields Codex nulls out. `codex_usage` (`summarizeCodexSlot` reads the slot's
+/// credential files) is not produced: the builder takes Codex usage from the merged
+/// `codex_slot_runtime` row instead (`mergeCodexRuntimeIntoVm`).
+pub fn codex_summary_overlay(summary: &mut Value, raw: &Value, routing: &Value) {
+    let Value::Object(m) = summary else {
+        return;
+    };
+    let r = Some(raw);
+    let g_conc = openai_policy_int(routing, "max_concurrency", 1.0, 256.0, 2.0);
+    let g_rpm = openai_policy_int(routing, "max_rpm", 0.0, 1_000_000.0, 0.0);
+    let g_sess = openai_policy_int(routing, "max_sessions", 0.0, 256.0, 0.0);
+    let conc = openai_own(
+        raw,
+        [&["policy", "maxConcurrency"], &["max_concurrency"]],
+        &[
+            &["policy", "concurrencyOverride"],
+            &["concurrency_override"],
+            &["max_concurrency_override"],
+        ],
+        g_conc,
+    );
+    // `return raw || 2` for an own `0`.
+    let conc = if conc == 0.0 { 2.0 } else { conc };
+    let rpm = openai_own(
+        raw,
+        [&["policy", "maxRpm"], &["max_rpm"]],
+        &[
+            &["policy", "rpmOverride"],
+            &["rpm_override"],
+            &["max_rpm_override"],
+        ],
+        g_rpm,
+    );
+    let sess = openai_own(
+        raw,
+        [&["policy", "maxSessions"], &["max_sessions"]],
+        &[&["policy", "sessionsOverride"], &["max_sessions_override"]],
+        g_sess,
+    );
+    let p = |k: &str| crate::js::path(r, &["policy", k]);
+    let is_true = |v: Option<&Value>| v == Some(&Value::Bool(true));
+    let int_pos = |v: Option<&Value>, ne: Option<f64>| {
+        v.and_then(Value::as_f64)
+            .is_some_and(|x| x.fract() == 0.0 && x > 0.0 && ne != Some(x))
+    };
+    let conc_override = is_true(p("concurrencyOverride"))
+        || is_true(crate::js::prop(r, "max_concurrency_override"))
+        || is_true(crate::js::prop(r, "concurrency_override"))
+        || (crate::js::is_nullish(p("concurrencyOverride"))
+            && int_pos(p("maxConcurrency"), Some(g_conc)));
+    let rpm_override = is_true(p("rpmOverride"))
+        || is_true(crate::js::prop(r, "max_rpm_override"))
+        || is_true(crate::js::prop(r, "rpm_override"))
+        || (crate::js::is_nullish(p("rpmOverride"))
+            && p("maxRpm")
+                .and_then(Value::as_f64)
+                .is_some_and(|x| x.fract() == 0.0 && x != g_rpm));
+    let sess_override = is_true(p("sessionsOverride"))
+        || is_true(crate::js::prop(r, "max_sessions_override"))
+        || (crate::js::is_nullish(p("sessionsOverride")) && int_pos(p("maxSessions"), None));
+    let codex_obj = crate::js::prop(r, "codex");
+    let email = crate::js::or(
+        crate::js::prop(codex_obj, "email"),
+        crate::js::prop(r, "email"),
+    )
+    .filter(|v| crate::js::truthy(Some(v)))
+    .cloned()
+    .unwrap_or(Value::Null);
+    let org = crate::js::prop(codex_obj, "chatgpt_account_id")
+        .filter(|v| crate::js::truthy(Some(v)))
+        .cloned()
+        .unwrap_or(Value::Null);
+    m.insert("codex_kernel".into(), Value::Bool(true));
+    m.insert("email".into(), email);
+    m.insert("account_uuid".into(), Value::Null);
+    m.insert("org_uuid".into(), org);
+    m.insert("account_tier".into(), json!("codex"));
+    m.insert("subscription_type".into(), Value::Null);
+    m.insert("rate_limit_tier".into(), Value::Null);
+    m.insert("max_concurrency".into(), n(conc));
+    m.insert("max_concurrency_override".into(), json!(conc_override));
+    m.insert("max_rpm".into(), n(rpm));
+    m.insert("max_rpm_override".into(), json!(rpm_override));
+    m.insert("max_sessions".into(), n(sess));
+    m.insert("max_sessions_override".into(), json!(sess_override));
+    m.insert("session_slots".into(), Value::Null);
+    m.insert("session_slots_override".into(), json!(false));
+    m.insert("max_primary_sessions".into(), Value::Null);
+    m.insert("max_primary_sessions_override".into(), json!(false));
+    m.insert("max_subagents_per_session".into(), Value::Null);
+    m.insert("max_subagents_per_session_override".into(), json!(false));
+    m.insert(
+        "quota_override".into(),
+        vm2_sched_helpers::panel::slots::summary::codex_window_override(raw).unwrap_or(Value::Null),
+    );
+}
+
+/// `process.arch` of the control plane, for the CRAG manifest lookup.
+pub fn process_arch() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x64"
+    }
+}
+
+/// `buildConfigSnapshot({ configVersion, dbPools, riskAuditPolicy })` (scheduler-runtime.mjs:3024).
+pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
+    let routing = &input.routing;
+    let r = Some(routing);
+    let pool_routing = prop(r, "pool");
+    let conc_routing = prop(r, "concurrency");
+    let reset_priority = prop(pool_routing, "reset_priority") != Some(&Value::Bool(false));
+    let now = input.now_ms;
+    let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(routing);
+    let default_vm_conc = clamp_int(
+        prop(conc_routing, "default_max_per_account"),
+        1.0,
+        256.0,
+        4.0,
+    );
+    let default_vm_rpm = optional_positive_int(prop(conc_routing, "default_max_rpm"));
+    let default_primary = optional_positive_int(prop(pool_routing, "max_primary_sessions"));
+    let raw_subagents = prop(pool_routing, "max_subagents_per_session");
+    let default_subagents = (!is_nullish(raw_subagents) && is_integer_number(raw_subagents))
+        .then(|| crate::js::to_number(raw_subagents).max(0.0));
+
+    let mut nodes: Vec<Value> = Vec::new();
+    let mut auto_parts: Vec<String> = Vec::new();
+    let mut claude_members: Vec<Value> = Vec::new();
+    let mut codex_members: Vec<Value> = Vec::new();
+    let mut gemini_members: Vec<Value> = Vec::new();
+    let mut api_members: Vec<Value> = Vec::new();
+
+    let slot_ctx = claude::SlotCtx {
+        routing,
+        routing_js: &routing_js,
+        env: &input.slot_env,
+        project_root: &input.project_root,
+        process_arch: process_arch(),
+        manifest_fs: input.manifest_fs.as_ref(),
+        health: input.kernel_health.as_ref(),
+        now,
+        reset_priority,
+        default_vm_conc,
+        default_vm_rpm,
+        default_primary_sessions: default_primary,
+        default_subagents,
+    };
+    // One loop over `listVms` like Node (:3223): `member_order` is the index in the full list.
+    for (i, vm) in input.vms.iter().enumerate() {
+        let acct = claude::find_account_for_vm(vm, &input.accounts);
+        let id = vm
+            .get("id")
+            .filter(|v| crate::js::truthy(Some(v)))
+            .map(|v| crate::js::to_js_string(Some(v)))
+            .unwrap_or_default();
+        if codex::is_codex_vm(vm) {
+            let live_reset = input
+                .live_reset_7d_ms
+                .get(&claude::format_node_key("codex_vm", &id))
+                .copied();
+            let runtime = input.codex_runtime.get(&id);
+            if let Some(out) = codex::build_codex_node(vm, runtime, i, acct, live_reset, &slot_ctx)
+            {
+                if let Some(p) = out.auto_tier_part {
+                    auto_parts.push(p);
+                }
+                nodes.push(out.node);
+                codex_members.push(out.member);
+            }
+            continue;
+        }
+        let live_reset = input
+            .live_reset_7d_ms
+            .get(&claude::format_node_key("claude_vm", &id))
+            .copied();
+        if let Some(out) = claude::build_claude_node(vm, i, acct, live_reset, &slot_ctx) {
+            if let Some(p) = out.auto_tier_part {
+                auto_parts.push(p);
+            }
+            nodes.push(out.node);
+            claude_members.push(out.member);
+        }
+    }
+
+    // normalizeGeminiRouting(routing.gemini).pool; v203 default concurrency is 10 (:3376).
+    let gemini_routing =
+        vm2_core::routing::normalize::normalize_gemini_routing(path(r, &["gemini"]));
+    let gpool = gemini_routing.get("pool");
+    let default_gemini_conc =
+        clamp_int(prop(gpool, "max_concurrency_per_account"), 1.0, 256.0, 10.0);
+    let default_gemini_sessions = clamp_int(
+        prop(gpool, "max_sessions_per_account"),
+        1.0,
+        256.0,
+        default_gemini_conc,
+    );
+    let gctx = gemini::GeminiCtx {
+        prefs: &input.gemini_prefs,
+        owners: input.gemini_owners.as_deref(),
+        now,
+        reset_priority,
+        default_conc: default_gemini_conc,
+        default_sessions: default_gemini_sessions,
+        default_primary_sessions: default_primary,
+        default_subagents,
+    };
+    let gemini_allowlists = gemini_models::gemini_env_model_allowlists(&input.gemini_envs);
+    let allowlist_of = |id: &str| -> Option<&[String]> {
+        gemini_allowlists
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, v)| v.as_slice())
+    };
+    let mut gemini_turn_bindings = Map::new();
+    for (i, env) in input.gemini_envs.iter().enumerate() {
+        let id = gemini::env_node_id(env);
+        if id.is_empty() {
+            continue;
+        }
+        gemini_turn_bindings.insert(
+            claude::format_node_key("gemini_env", &id),
+            gemini::gemini_turn_binding(env),
+        );
+        if let Some(out) = gemini::build_gemini_node(env, i, &gctx, allowlist_of(&id)) {
+            if let Some(p) = out.auto_tier_part {
+                auto_parts.push(p);
+            }
+            nodes.push(out.node);
+            gemini_members.push(out.member);
+        }
+    }
+
+    for (i, ep) in input.api_endpoints.iter().enumerate() {
+        if let Some(out) = api::build_api_endpoint_node(ep, i) {
+            nodes.push(out.node);
+            api_members.push(out.member);
+        }
+    }
+
+    let mut pools: Vec<Value> = input
+        .db_pools
+        .iter()
+        .map(|p| pools::map_db_pool(p, pool_routing))
+        .collect();
+    let trusted = pools::trusted_downgrade_ids(&pools, routing, input.risk_audit_policy.as_ref());
+    let has_claude_nodes = !claude_members.is_empty();
+    let has_codex_nodes = !codex_members.is_empty();
+    let vcfg = pools::VirtualCfg::from_routing(routing);
+    for vp in vcfg.virtual_pools(claude_members, codex_members, gemini_members, api_members) {
+        let id = vp.get("id").cloned();
+        if !pools.iter().any(|p| p.get("id") == id.as_ref()) {
+            pools.push(vp);
+        }
+    }
+
+    let mut snap = Map::new();
+    snap.insert("config_version".into(), n(input.config_version as f64));
+    snap.insert(
+        "global_prompt_policy".into(),
+        pools::resolve_global_prompt_policy(routing),
+    );
+    snap.insert("trusted_downgrade_pool_ids".into(), json!(trusted));
+    snap.insert("pools".into(), Value::Array(pools));
+    snap.insert("nodes".into(), Value::Array(nodes));
+    snap.insert(
+        "gemini_turn_bindings".into(),
+        Value::Object(gemini_turn_bindings),
+    );
+    snap.insert("codex_quota".into(), pools::codex_quota(routing));
+    snap.insert(
+        "anthropic_quota".into(),
+        pools::anthropic_quota_policy(routing, input.daily_gate.as_ref()),
+    );
+    snap.insert(
+        "credential_health".into(),
+        pools::credential_health_policy(routing),
+    );
+    BuildOutput {
+        snapshot: Value::Object(snap),
+        auto_tier_signature: format!(
+            "{}|{}",
+            if reset_priority { "1" } else { "0" },
+            auto_parts.join(",")
+        ),
+        gemini_members: input
+            .gemini_envs
+            .iter()
+            .filter_map(drift::gemini_member)
+            .fold(Vec::new(), drift::upsert),
+        has_claude_nodes,
+        has_codex_nodes,
+    }
+}
+
+/// Shared handle to the injected CRAG manifest reader (defaults to "no manifests on disk").
+#[derive(Clone)]
+pub struct ManifestFsHandle(pub std::sync::Arc<dyn ManifestFs + Send + Sync>);
+
+impl Default for ManifestFsHandle {
+    fn default() -> Self {
+        Self(std::sync::Arc::new(
+            vm2_sched_helpers::slot::kernel_config::NoManifestFs,
+        ))
+    }
+}
+
+impl std::fmt::Debug for ManifestFsHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ManifestFsHandle")
+    }
+}
+
+impl AsRef<dyn ManifestFs> for ManifestFsHandle {
+    fn as_ref(&self) -> &(dyn ManifestFs + 'static) {
+        &*self.0
+    }
+}
+
+pub use vm2_sched_helpers::slot::kernel_config::ManifestFs;
+
+/// Everything `buildConfigSnapshot` reads, gathered by the caller.
+#[derive(Clone, Debug, Default)]
+pub struct TopologyInput {
+    /// `listVms(projectRoot, routing)`: the slot summaries (vm-registry.mjs:180 `summarizeVm`, see
+    /// [`list_vms`]), Claude and Codex, in file-name order.
+    pub vms: Vec<Value>,
+    /// `#resolveCodexRuntime(vmId)`: the decoded `codex_slot_runtime` row per Codex slot id (shape
+    /// documented on [`codex::build_codex_node`]).
+    pub codex_runtime: std::collections::HashMap<String, Value>,
+    /// `liveResetByKey` (:3189): the engine's live `quota_reset_7d_at_ms` per node key (> 0 only).
+    pub live_reset_7d_ms: std::collections::HashMap<String, f64>,
+    /// `#loadApiEndpoints()`: the API direct endpoints in Node's `ep` shape (see [`api`]).
+    pub api_endpoints: Vec<Value>,
+    /// `accountQuota.snapshot().accounts` (account-quota.mjs:2508 `_formatSnapshot`).
+    pub accounts: Vec<Value>,
+    /// `geminiScheduler.listEnvironments()` (gemini/scheduler.mjs:4633).
+    pub gemini_envs: Vec<Value>,
+    /// `gemini_environment_owners` (`env_id -> owner_user_id`), `None` = no owners repo.
+    pub gemini_owners: Option<Vec<(String, String)>>,
+    /// `geminiSlotPrefs.all()` (id -> prefs object).
+    pub gemini_prefs: serde_json::Map<String, Value>,
+    /// `listSchedulerPoolsPgAsync` rows (scheduler-pools-repo.mjs:135 `rowToPool` shape, members
+    /// included).
+    pub db_pools: Vec<Value>,
+    /// The loaded routing.json.
+    pub routing: Value,
+    /// `settings.risk_audit_policy` (`None` when absent / unreadable).
+    pub risk_audit_policy: Option<Value>,
+    /// `dailySessionGate.getConfig()` (`None` = no gate wired; the routing value is used).
+    pub daily_gate: Option<Value>,
+    /// `this.#cfg.paths.project` (cold-start CRAG manifest fallback for capabilities).
+    pub project_root: String,
+    /// The slot layer's environment (`KIN_SLOT_CAPACITY_DEFAULT_ENABLED`, `KIN_OS_RUNTIME_MODE`, ...).
+    pub slot_env: vm2_sched_helpers::slot::env::SlotEnv,
+    /// Reader for the CRAG manifest cold-start capability fallback (`activeCragManifestForSlot`).
+    /// The caller injects a filesystem implementation; this crate does no IO.
+    pub manifest_fs: ManifestFsHandle,
+    /// Cached kernel health per slot id (`peekRustHealth(…, 60_000)`), `None` = no cache.
+    pub kernel_health: Option<Map<String, Value>>,
+    /// The config version to stamp.
+    pub config_version: u64,
+    /// `Date.now()`.
+    pub now_ms: f64,
+}

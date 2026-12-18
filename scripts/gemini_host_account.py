@@ -154,13 +154,22 @@ ANTIGRAVITY_FALLBACK_USER_AGENTS = build_hub_fallback_user_agents("linux")
 GEMINI_API = "https://generativelanguage.googleapis.com/v1beta"
 GEMINI_MODELS = GEMINI_API + "/models?pageSize=1000"
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/bin", "LANG": "C.UTF-8"}
-TOKEN_FILE = "home/.gemini/antigravity-cli/antigravity-oauth-token"
+TOKEN_DIR = "home/.gemini/antigravity-cli"
+TOKEN_NAME = "antigravity-oauth-token"
+# AGY >= 1.5.2x writes unified consumer OAuth to `antigravity-oauth-token-unified`,
+# older builds (and our own imports) to the legacy name. Mirrors gemini-host.py's
+# TOKEN_NAMES so the account module reads and refreshes the same file the host
+# discovers, legacy first (#4392).
+TOKEN_NAME_UNIFIED = f"{TOKEN_NAME}-unified"
+TOKEN_NAMES = (TOKEN_NAME, TOKEN_NAME_UNIFIED)
+TOKEN_FILE = f"{TOKEN_DIR}/{TOKEN_NAME}"
 
 
-def read_token(profile):
+def _read_token_file(profile, name):
+    """Read one token file by name under `<profile>/home/.gemini/antigravity-cli`."""
     try:
         descriptor = os.open(
-            os.path.join(profile, TOKEN_FILE),
+            os.path.join(profile, TOKEN_DIR, name),
             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
         )
         with os.fdopen(descriptor, "rb") as stream:
@@ -178,10 +187,36 @@ def read_token(profile):
         return None
 
 
-def _write_token(profile, token_doc):
-    target = os.path.join(profile, TOKEN_FILE)
-    parent = os.path.dirname(target)
-    staging = os.path.join(parent, f".antigravity-oauth-token.{os.getpid()}.{time.time_ns()}")
+def read_token(profile, *, with_name=False):
+    """First readable, well-formed token document, legacy name first (#4392).
+
+    A missing or malformed file never hides the other name, matching
+    `gemini-host.py:profile_secrets`.
+    """
+    for name in TOKEN_NAMES:
+        data = _read_token_file(profile, name)
+        if data is not None:
+            return (data, name) if with_name else data
+    return (None, None) if with_name else None
+
+
+def profile_token_name(profile, *, default=TOKEN_NAME):
+    """Name of the token file already present in a profile, else `default`.
+
+    Refreshed bytes go back under the name they were read from, so a refresh never
+    leaves a second, stale token file for AGY to pick instead (#4392).
+    """
+    for name in TOKEN_NAMES:
+        if _read_token_file(profile, name) is not None:
+            return name
+    return default
+
+
+def _write_token(profile, token_doc, *, name=None):
+    token_name = name if name in TOKEN_NAMES else profile_token_name(profile)
+    parent = os.path.join(profile, TOKEN_DIR)
+    target = os.path.join(parent, token_name)
+    staging = os.path.join(parent, f".{token_name}.{os.getpid()}.{time.time_ns()}")
     try:
         fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -853,6 +888,19 @@ def probe_oauth_refresh_import(proxy_url, oauth_token, *, oauth_clients=None, pl
     )
     if refreshed.get("state") == "ok" and isinstance(refreshed.get("token_doc"), dict):
         token_doc = refreshed["token_doc"]
+        # Which OAuth client accepted the refresh does not identify the account type.
+        # An imported unified consumer token must stay `consumer` even when the cloud
+        # client is the one that refreshed it, or AGY reports "not logged in" (#4392).
+        declared_method = (
+            auth_method.strip() if isinstance(auth_method, str) and auth_method.strip() else None
+        )
+        unified_hint = oauth_token.get("unified") is True
+        if declared_method:
+            token_doc["auth_method"] = declared_method
+        elif unified_hint:
+            token_doc["auth_method"] = "consumer"
+        if unified_hint:
+            token_doc["unified"] = True
         if oauth_client_id_hint and not token_doc.get("oauth_client_id"):
             token_doc["oauth_client_id"] = oauth_client_id_hint
         if isinstance(is_gcp_tos, bool) and "is_gcp_tos" not in token_doc:
@@ -956,7 +1004,7 @@ _BLOCKING_INELIGIBLE_REASONS = frozenset(
     {"VALIDATION_REQUIRED", "UNSUPPORTED_REGION", "UNSUPPORTED_CLIENT", "TOS_VIOLATION"}
 )
 _ONBOARD_BLOCKING_REASONS = frozenset(
-    {"VALIDATION_REQUIRED", "UNSUPPORTED_REGION"}
+    {"VALIDATION_REQUIRED", "UNSUPPORTED_REGION", "TOS_VIOLATION"}
 )
 _GOOGLE_VALIDATION_URL = re.compile(
     r"https://accounts\.google\.com/[A-Za-z0-9._~:/?\[\]@!$&'()*+,;=%-]{1,2000}\Z"
@@ -1267,8 +1315,15 @@ def probe_api_key(proxy_url, api_key, *, chat_only=False):
 def _merge_refreshed_token_doc(existing_token, refreshed_doc):
     merged = dict(existing_token) if isinstance(existing_token, dict) else {}
     merged["token"] = dict(refreshed_doc["token"])
-    if isinstance(refreshed_doc.get("auth_method"), str) and refreshed_doc["auth_method"]:
-        merged["auth_method"] = refreshed_doc["auth_method"]
+    # The account type is a property of the account, not of whichever OAuth client
+    # happened to accept the refresh. A unified consumer token can be refreshed by the
+    # cloud client, and overwriting `auth_method` with that client's tag flips a
+    # `consumer` account to `gcp`, which AGY then rejects as "not logged in" (#4392).
+    # Keep a recorded auth_method; only fill it in when we have none.
+    existing_method = merged.get("auth_method")
+    if not (isinstance(existing_method, str) and existing_method.strip()):
+        if isinstance(refreshed_doc.get("auth_method"), str) and refreshed_doc["auth_method"]:
+            merged["auth_method"] = refreshed_doc["auth_method"]
     for extra_key in (
         "wif_provider",
         "saved_wif_provider",
@@ -1356,7 +1411,7 @@ def _profile_refresh_lock(profile):
                     pass
 
 
-def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None):
+def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None, token_name=None):
     credential = token.get("token") if isinstance(token, dict) else None
     if not isinstance(credential, dict):
         return None, None
@@ -1375,7 +1430,7 @@ def _refresh_profile_token(proxy_url, profile, token, *, oauth_clients=None):
     )
     if refreshed.get("state") == "ok" and isinstance(refreshed.get("token_doc"), dict):
         merged = _merge_refreshed_token_doc(token, refreshed["token_doc"])
-        if not _write_token(profile, merged):
+        if not _write_token(profile, merged, name=token_name):
             return None, {
                 "state": "error",
                 "error": "token_write_failed",
@@ -1398,8 +1453,11 @@ def _refresh_profile_token_locked(
     stale_access_token=None,
 ):
     with _profile_refresh_lock(profile):
-        latest = read_token(profile)
+        # Re-read under the lock, remembering which file won: a concurrent refresh may
+        # have rotated the token already, and the write-back must stay on that name (#4392).
+        latest, latest_name = read_token(profile, with_name=True)
         current = latest if isinstance(latest, dict) else fallback_token
+        token_name = latest_name or profile_token_name(profile)
         if not isinstance(current, dict):
             return None, None, False
         if not force:
@@ -1410,7 +1468,11 @@ def _refresh_profile_token_locked(
             elif not _token_needs_refresh(current, skew_seconds=skew_seconds):
                 return current, None, False
         merged, refresh_res = _refresh_profile_token(
-            proxy_url, profile, current, oauth_clients=oauth_clients
+            proxy_url,
+            profile,
+            current,
+            oauth_clients=oauth_clients,
+            token_name=token_name,
         )
         if merged is not None:
             return merged, refresh_res, True
@@ -1932,7 +1994,8 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
             )
     onboard_project = None
     onboard_rate_limited = None
-    if assist_status == 200 and not imported:
+    onboard_auth_error = None
+    if assist_status == 200:
         onboard_tier = select_onboard_tier(assist_data)
         if onboard_tier:
             onboard_body = {"tierId": onboard_tier, "metadata": metadata["metadata"]}
@@ -1950,6 +2013,12 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
             )
             if onboard_status == 429:
                 onboard_rate_limited = (onboard_status, onboard_data)
+            elif onboard_status == 401 or (
+                imported
+                and onboard_status == 403
+                and not _is_proxy_edge_response(onboard_status, onboard_data)
+            ):
+                onboard_auth_error = (onboard_status, onboard_data)
             elif onboard_status == 200 and isinstance(onboard_data, dict):
                 response_obj = onboard_data.get("response")
                 if isinstance(response_obj, dict):
@@ -1967,11 +2036,32 @@ def probe_oauth_token(proxy_url, token, *, imported=False, platform=None):
                     assist_base + "loadCodeAssist",
                     code_assist_headers,
                     metadata,
+                    timeout=10,
                 )
                 if assist_status2 == 429:
                     onboard_rate_limited = (assist_status2, assist_data2)
+                elif assist_status2 == 401 or (
+                    imported
+                    and assist_status2 == 403
+                    and not _is_proxy_edge_response(assist_status2, assist_data2)
+                ):
+                    onboard_auth_error = (assist_status2, assist_data2)
                 elif assist_status2 == 200 and isinstance(assist_data2, dict):
                     assist_data = assist_data2
+    if onboard_auth_error is not None:
+        err_info = classify_http_error(onboard_auth_error[0], onboard_auth_error[1])
+        reauth_extra = {
+            key: err_info[key]
+            for key in ("eligibility", "upstream_reason", "validation_url", "appeal_url")
+            if err_info.get(key)
+        }
+        return checked(
+            "reauth_required",
+            error_code=err_info["error_code"],
+            error_message=err_info["error_message"],
+            http_status=err_info["http_status"],
+            **reauth_extra,
+        )
     project = (
         project_id_of(assist_data.get("cloudaicompanionProject"))
         or onboard_project

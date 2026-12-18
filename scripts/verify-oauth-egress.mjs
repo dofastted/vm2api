@@ -20,8 +20,8 @@ import path from 'node:path'
 import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import pg from 'pg'
-import { resolveDbDriver, resolvePgConfig } from '../src/lib/db/pg/config.mjs'
-import { resolveSlotOAuthProxy } from '../src/lib/vm/proxy-resolve.mjs'
+import { resolveDbDriver, resolvePgConfig } from '../legacy/node/src/lib/db/pg/config.mjs'
+import { resolveSlotOAuthProxy } from '../legacy/node/src/lib/vm/proxy-resolve.mjs'
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const argv = process.argv.slice(2)

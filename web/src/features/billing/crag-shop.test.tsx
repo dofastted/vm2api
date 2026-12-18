@@ -949,7 +949,7 @@ describe('CRAG buyer presentation and activation wire', () => {
     )
     const html = render()
     expect(html).toContain('已自动识别为 CRAGGemini 兑换码')
-    expect(html).toContain('席位额度 10，可用席位 10')
+    expect(html).toContain('授权额度 10，可用授权名额 10')
     expect(html).not.toContain(code)
     expect(state.hostInput?.value).toBe('')
     expect(state.setQueryData).not.toHaveBeenCalled()

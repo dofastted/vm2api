@@ -1,3 +1,4 @@
+import { isValidElement, type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { readFileSync } from 'node:fs'
 import { renderToStaticMarkup } from 'react-dom/server'
@@ -15,6 +16,7 @@ import {
 } from './quota-values'
 import { RedactionPane } from './redaction-pane'
 import {
+  BUILTIN_CODEX_CLIENT_VERSION,
   DEFAULT_CODEX_USER_AGENT as DEFAULT_USER_AGENT,
   FAILOVER_DEFAULTS,
   POOL_DEFAULTS,
@@ -23,12 +25,15 @@ import {
   buildRoutingSavePayload,
   changedRoutingSections,
   codexCatalogVersionError,
+  compareSemver,
   computePendingCards,
   computeSettingsBlockedReason,
   dailySessionGateError,
   dirtySettingsTabLabels,
   effectiveSeatCap,
   exhaustionGuardOrderError,
+  extractCodexUserAgentVersion,
+  inspectCodexUserAgent,
   normalizeDailySessionGate,
   settingsSaveToast,
   validateLoggingDraft,
@@ -208,7 +213,27 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
       server.compatibility.cache_breakpoints
     )
     expect(compat.count_tokens).toBe(true)
-    expect(compat.count_tokens_mode).toBe('calibrated')
+    expect(compat.count_tokens_mode).toBe('local')
+
+    for (const legacyMode of ['calibrated', 'passthrough']) {
+      const legacyServer = {
+        ...server,
+        compatibility: {
+          ...server.compatibility,
+          count_tokens_mode: legacyMode,
+        },
+      }
+      const legacyDraft = {
+        ...legacyServer,
+        compatibility: {
+          ...legacyServer.compatibility,
+          count_tokens: true,
+        },
+      }
+      const legacyCompat = buildRoutingSavePayload(legacyDraft, legacyServer)
+        .body.compatibility as Record<string, unknown>
+      expect(legacyCompat.count_tokens_mode).toBe('local')
+    }
     expect(compat.preserve_pruned_tool_results).toBe(false)
     expect(compat.tool_result_prune_cache_mib).toBe(32)
   })
@@ -293,6 +318,7 @@ describe('P1-01 & P2-01: routing draft normalization, preservation, and cross-ta
         session_idle_ttl_seconds: 900,
       },
       gemini: {
+        attach_native_side_requests: true,
         pool: { accounts_per_daemon: 2 },
       },
       oauth: {
@@ -340,8 +366,8 @@ describe('P1-02: StickyPane copy distinguishes routing affinity from seat occupa
         onChange={() => {}}
       />
     )
-    expect(html).toContain('单轮结束即释放并发位')
-    expect(html).toContain('仅记忆 session → 实例路由亲和，不占并发位')
+    expect(html).toContain('单轮结束即释放会话占位')
+    expect(html).toContain('仅记忆 session → 实例路由亲和，不占会话占位')
     expect(html).toContain('协议 → 实例空闲超时')
     expect(html).not.toContain('session 占着的槽位跟这个绑定一起留')
     expect(html).not.toContain('也是请求结束后 session 继续占槽的时间')
@@ -353,7 +379,7 @@ describe('P1-03, P2-04 & P2-05: PoolPane defaults, seatCap, no dead pool keys, r
     expect(FAILOVER_DEFAULTS.max_account_switches).toBe(3)
     const shipped = JSON.parse(
       readFileSync(
-        new URL('../../../../src/config/routing.json', import.meta.url),
+        new URL('../../../../config/routing.json', import.meta.url),
         'utf8'
       )
     )
@@ -506,6 +532,152 @@ describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallbac
       </QueryClientProvider>
     )
     expect(html).toContain('仅支持 auto 或语义版本号')
+  })
+
+  it('inspects codex.user_agent semver, warns on stale/manual overrides, omits warning on auto, and restores auto on click', () => {
+    expect(BUILTIN_CODEX_CLIENT_VERSION).toBe('0.180.0')
+    expect(extractCodexUserAgentVersion('auto')).toBeNull()
+    expect(
+      extractCodexUserAgentVersion('codex_cli_rs/0.170.0 (linux x86_64)')
+    ).toBe('0.170.0')
+    expect(
+      extractCodexUserAgentVersion('codex_cli_rs/0.180.0 (Mac OS 15.2.0)')
+    ).toBe('0.180.0')
+    expect(extractCodexUserAgentVersion('custom-client/v0.181.2')).toBe(
+      '0.181.2'
+    )
+    expect(extractCodexUserAgentVersion('custom-ua')).toBeNull()
+
+    expect(compareSemver('0.170.0', '0.180.0')).toBe(-1)
+    expect(compareSemver('0.180.0', '0.180.0')).toBe(0)
+    expect(compareSemver('0.181.0', '0.180.0')).toBe(1)
+
+    expect(inspectCodexUserAgent('auto')).toEqual({
+      kind: 'auto',
+      raw: 'auto',
+      version: null,
+    })
+    expect(inspectCodexUserAgent('')).toEqual({
+      kind: 'auto',
+      raw: 'auto',
+      version: null,
+    })
+    expect(
+      inspectCodexUserAgent('codex_cli_rs/0.170.0 (linux x86_64)')
+    ).toEqual({
+      kind: 'stale_override',
+      raw: 'codex_cli_rs/0.170.0 (linux x86_64)',
+      version: '0.170.0',
+    })
+    expect(
+      inspectCodexUserAgent('codex_cli_rs/0.180.0 (linux x86_64)')
+    ).toEqual({
+      kind: 'manual_override',
+      raw: 'codex_cli_rs/0.180.0 (linux x86_64)',
+      version: '0.180.0',
+    })
+    expect(
+      inspectCodexUserAgent('codex_cli_rs/0.181.0 (linux x86_64)')
+    ).toEqual({
+      kind: 'manual_override',
+      raw: 'codex_cli_rs/0.181.0 (linux x86_64)',
+      version: '0.181.0',
+    })
+
+    const renderPane = (userAgent: unknown) =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <OpenaiPane
+            websocket={{ enabled: true }}
+            codex={{ catalog_client_version: 'auto', user_agent: userAgent }}
+            onWebsocketChange={() => {}}
+            onCodexChange={() => {}}
+          />
+        </QueryClientProvider>
+      )
+
+    for (const autoVal of ['auto', 'AUTO', '', null, undefined]) {
+      const autoHtml = renderPane(autoVal)
+      expect(autoHtml).not.toContain('data-slot="alert"')
+      expect(autoHtml).not.toContain('检测到旧版本 User-Agent 手填覆盖')
+      expect(autoHtml).not.toContain('已启用自定义 User-Agent 手填覆盖')
+      expect(autoHtml).not.toContain('>恢复 auto</button>')
+    }
+
+    const staleHtml = renderPane('codex_cli_rs/0.170.0 (linux x86_64)')
+    expect(staleHtml).toContain('检测到旧版本 User-Agent 手填覆盖')
+    expect(staleHtml).toContain('0.170.0')
+    expect(staleHtml).toContain('0.180.0')
+    expect(staleHtml).toContain('gpt-6.3-astra')
+    expect(staleHtml).toContain('恢复 auto')
+
+    const currentManualHtml = renderPane('codex_cli_rs/0.180.0 (linux x86_64)')
+    expect(currentManualHtml).toContain('已启用自定义 User-Agent 手填覆盖')
+    expect(currentManualHtml).toContain('不低于当前内置默认版本')
+    expect(currentManualHtml).not.toContain('检测到旧版本 User-Agent 手填覆盖')
+    expect(currentManualHtml).not.toContain('gpt-6.3-astra')
+    expect(currentManualHtml).toContain('恢复 auto')
+
+    const newerManualHtml = renderPane('codex_cli_rs/0.181.0 (linux x86_64)')
+    expect(newerManualHtml).toContain('已启用自定义 User-Agent 手填覆盖')
+    expect(newerManualHtml).toContain('0.181.0')
+    expect(newerManualHtml).not.toContain('检测到旧版本 User-Agent 手填覆盖')
+    expect(newerManualHtml).toContain('恢复 auto')
+
+    // Click the "恢复 auto" button and verify codex.user_agent is reset to 'auto'
+    const onCodexChange = vi.fn()
+    const tree = OpenaiPane({
+      websocket: { enabled: true },
+      codex: {
+        catalog_client_version: 'auto',
+        user_agent: 'codex_cli_rs/0.170.0 (linux x86_64)',
+        enabled: true,
+      },
+      onWebsocketChange: () => {},
+      onCodexChange,
+    })
+    const textContent = (node: ReactNode): string => {
+      if (typeof node === 'string' || typeof node === 'number') {
+        return String(node)
+      }
+      if (Array.isArray(node)) return node.map(textContent).join('')
+      if (isValidElement<{ children?: ReactNode }>(node)) {
+        return textContent(node.props.children)
+      }
+      return ''
+    }
+    const findClickByText = (
+      node: ReactNode,
+      label: string
+    ): (() => void) | undefined => {
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findClickByText(item, label)
+          if (hit) return hit
+        }
+        return undefined
+      }
+      if (
+        isValidElement<{ children?: ReactNode; onClick?: () => void }>(node)
+      ) {
+        if (
+          typeof node.props.onClick === 'function' &&
+          textContent(node.props.children).trim() === label
+        ) {
+          return node.props.onClick
+        }
+        return findClickByText(node.props.children, label)
+      }
+      return undefined
+    }
+    const restoreClick = findClickByText(tree, '恢复 auto')
+    expect(restoreClick).toBeTypeOf('function')
+    restoreClick?.()
+    expect(onCodexChange).toHaveBeenCalledWith({
+      catalog_client_version: 'auto',
+      user_agent: 'auto',
+      enabled: true,
+    })
   })
 })
 

@@ -1,8 +1,6 @@
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
 import { credTypeLabel, credTypeOf } from '@/lib/cred-type'
-import { usedPctOf } from '@/lib/format'
-import { windowProbed } from '@/lib/pool-quota'
 import { subscriptionSortKey } from '@/lib/subscription-expiry'
 import {
   compareSlotOrder,
@@ -20,10 +18,14 @@ import {
   vmCredDead,
   vmFailedAt,
 } from '@/lib/vm-status'
-import { vmCacheHitPct, vmTotalCost, vmWindowCosts } from '@/lib/vm-usage'
+import { vmCacheHitPct, vmTotalCost } from '@/lib/vm-usage'
 import { Button } from '@/components/ui/button'
 import { PlatformChip } from '@/components/platform-chip'
-import { zoneOf, type VmZoneFilter } from '@/features/vm/vm-rack-model'
+import {
+  vmWindows,
+  zoneOf,
+  type VmZoneFilter,
+} from '@/features/vm/vm-rack-model'
 
 export { VmOpsSummaryStrip, VmTable } from './vm-list-table'
 
@@ -74,19 +76,26 @@ export function sortVms(
   accounts?: UsageAccountRow[]
 ): Vm[] {
   const sign = dir === 'asc' ? 1 : -1
+  const remain = new Map<Vm, number>()
+  if (key === 'remain') {
+    const now = Date.now()
+    for (const vm of vms) {
+      const used = vmWindows(vm, now).find((w) => w.key === '5h')?.pct
+      if (used != null) remain.set(vm, 100 - used)
+    }
+  }
   const val = (vm: Vm): number | string => {
     switch (key) {
       case 'today':
         return Number(vm.today_cost || 0)
       case 'cost7':
-        return vmWindowCosts(vm, accounts).d7
       case 'total':
         return vmTotalCost(vm, accounts)
       // null (no prompt tokens) sorts below a real 0% hit rate
       case 'cache':
         return vmCacheHitPct(vm, accounts) ?? -1
       case 'remain':
-        return 100 - usedPctOf(vm, '5h')
+        return remain.get(vm) ?? 0
       case 'status':
         return statusRank(vm)
       default:
@@ -122,8 +131,8 @@ export function sortVms(
       return sign * compareSlotOrder(a, b)
     }
     if (key === 'remain') {
-      const ua = Boolean(a.gemini && !windowProbed(a, '5h'))
-      const ub = Boolean(b.gemini && !windowProbed(b, '5h'))
+      const ua = !remain.has(a)
+      const ub = !remain.has(b)
       if (ua !== ub) return ua ? 1 : -1
       if (ua && ub) return deadCmp(a, b)
     }

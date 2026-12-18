@@ -1,0 +1,20 @@
+[package]
+name = "vm2-catalog"
+description = "vm2 model catalog (CATALOG): the Claude / Gemini model policy store with one live snapshot shared by the control plane"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+parking_lot.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+vm2-core.workspace = true
+vm2-jscompat.workspace = true
+vm2-sched-helpers.workspace = true
+
+[lints]
+workspace = true

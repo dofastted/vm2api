@@ -1,0 +1,282 @@
+//! `codex_slot_runtime`: dedicated high-frequency runtime/quota/health state table for Codex VMs.
+//!
+//! Port of `src/lib/db/repos/codex-runtime-repo.mjs` (`013_codex_slot_runtime.sql`).
+//! OAuth `access_token`, `refresh_token`, and `id_token` are NEVER persisted here.
+
+use super::{Committed, committed, committed_if};
+use crate::Store;
+use crate::error::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+const SECRET_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "accessToken",
+    "refreshToken",
+    "idToken",
+];
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CodexSlotRuntimeRecord {
+    pub vm_id: String,
+    pub chatgpt_account_id: Option<String>,
+    pub email: Option<String>,
+    pub plan_type: Option<String>,
+    pub chatgpt_plan_type: Option<String>,
+    pub subscription_active_until: Option<String>,
+    pub extra: Value,
+    pub credits: Option<Value>,
+    pub reset_credits: Option<Value>,
+    pub window_history: Option<Value>,
+    pub used_5h_pct: Option<f64>,
+    pub used_7d_pct: Option<f64>,
+    pub reset_5h_at: Option<String>,
+    pub reset_7d_at: Option<String>,
+    pub limited_until_ms: Option<i64>,
+    pub temp_unschedulable_until_ms: Option<i64>,
+    pub temp_unschedulable_reason: Option<String>,
+    pub refresh_error: Option<String>,
+    pub refresh_error_at: Option<String>,
+    pub usage_updated_at: Option<String>,
+    pub updated_at: String,
+}
+
+fn sanitize_json(val: &Value, depth: usize) -> Value {
+    if depth > 12 {
+        return Value::Null;
+    }
+    match val {
+        Value::Array(arr) => {
+            Value::Array(arr.iter().map(|v| sanitize_json(v, depth + 1)).collect())
+        }
+        Value::Object(obj) => {
+            let mut out = Map::new();
+            for (k, v) in obj {
+                if SECRET_KEYS.contains(&k.as_str())
+                    || matches!(k.as_str(), "__proto__" | "constructor" | "prototype")
+                {
+                    continue;
+                }
+                out.insert(k.clone(), sanitize_json(v, depth + 1));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn clean_opt_str(v: Option<&str>) -> Option<String> {
+    v.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn clean_pct(v: Option<f64>) -> Option<f64> {
+    let n = v?;
+    if !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    Some(((n * 10.0).round() / 10.0).clamp(0.0, 100.0))
+}
+
+fn decode_row(row: &tokio_postgres::Row) -> CodexSlotRuntimeRecord {
+    let extra_raw: String = row.get(6);
+    let credits_raw: Option<String> = row.get(7);
+    let reset_credits_raw: Option<String> = row.get(8);
+    let window_history_raw: Option<String> = row.get(9);
+    CodexSlotRuntimeRecord {
+        vm_id: row.get(0),
+        chatgpt_account_id: row.get(1),
+        email: row.get(2),
+        plan_type: row.get(3),
+        chatgpt_plan_type: row.get(4),
+        subscription_active_until: row.get(5),
+        extra: serde_json::from_str(&extra_raw).unwrap_or_else(|_| Value::Object(Map::new())),
+        credits: credits_raw.and_then(|s| serde_json::from_str(&s).ok()),
+        reset_credits: reset_credits_raw.and_then(|s| serde_json::from_str(&s).ok()),
+        window_history: window_history_raw.and_then(|s| serde_json::from_str(&s).ok()),
+        used_5h_pct: row.get(10),
+        used_7d_pct: row.get(11),
+        reset_5h_at: row.get(12),
+        reset_7d_at: row.get(13),
+        limited_until_ms: row.get(14),
+        temp_unschedulable_until_ms: row.get(15),
+        temp_unschedulable_reason: row.get(16),
+        refresh_error: row.get(17),
+        refresh_error_at: row.get(18),
+        usage_updated_at: row.get(19),
+        updated_at: row.get(20),
+    }
+}
+
+pub struct CodexSlotRuntimeRepo {
+    store: Store,
+}
+
+impl CodexSlotRuntimeRepo {
+    pub fn new(store: Store) -> Self {
+        Self { store }
+    }
+
+    pub async fn get(&self, vm_id: &str) -> Result<Option<CodexSlotRuntimeRecord>> {
+        let id = vm_id.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let c = self.store.db().hot().await?;
+        let row = c
+            .query_opt(
+                "SELECT vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
+                 subscription_active_until, extra_json, credits_json, reset_credits_json, \
+                 window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at, \
+                 limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason, \
+                 refresh_error, refresh_error_at, usage_updated_at, updated_at \
+                 FROM codex_slot_runtime WHERE vm_id = $1",
+                &[&id],
+            )
+            .await?;
+        Ok(row.as_ref().map(decode_row))
+    }
+
+    pub async fn upsert(
+        &self,
+        rec: &CodexSlotRuntimeRecord,
+    ) -> Result<Committed<CodexSlotRuntimeRecord>> {
+        let vm_id = rec.vm_id.trim().to_owned();
+        let updated_at = if rec.updated_at.trim().is_empty() {
+            self.store.now_iso()
+        } else {
+            rec.updated_at.trim().to_owned()
+        };
+        let extra_sanitized = match sanitize_json(&rec.extra, 0) {
+            Value::Object(m) => Value::Object(m),
+            _ => Value::Object(Map::new()),
+        };
+        let extra_json = extra_sanitized.to_string();
+        let credits_json = rec
+            .credits
+            .as_ref()
+            .map(|v| sanitize_json(v, 0).to_string());
+        let reset_credits_json = rec
+            .reset_credits
+            .as_ref()
+            .map(|v| sanitize_json(v, 0).to_string());
+        let window_history_json = rec
+            .window_history
+            .as_ref()
+            .map(|v| sanitize_json(v, 0).to_string());
+        let chatgpt_account_id = clean_opt_str(rec.chatgpt_account_id.as_deref());
+        let email = clean_opt_str(rec.email.as_deref());
+        let plan_type = clean_opt_str(rec.plan_type.as_deref());
+        let chatgpt_plan_type = clean_opt_str(rec.chatgpt_plan_type.as_deref());
+        let subscription_active_until = clean_opt_str(rec.subscription_active_until.as_deref());
+        let used_5h_pct = clean_pct(rec.used_5h_pct);
+        let used_7d_pct = clean_pct(rec.used_7d_pct);
+        let reset_5h_at = clean_opt_str(rec.reset_5h_at.as_deref());
+        let reset_7d_at = clean_opt_str(rec.reset_7d_at.as_deref());
+        let limited_until_ms = rec.limited_until_ms.filter(|v| *v > 0);
+        let temp_unschedulable_until_ms = rec.temp_unschedulable_until_ms.filter(|v| *v > 0);
+        let temp_unschedulable_reason = clean_opt_str(rec.temp_unschedulable_reason.as_deref());
+        let refresh_error = clean_opt_str(rec.refresh_error.as_deref());
+        let refresh_error_at = clean_opt_str(rec.refresh_error_at.as_deref());
+        let usage_updated_at = clean_opt_str(rec.usage_updated_at.as_deref());
+
+        let c = self.store.db().write().await?;
+        c.execute(
+            "INSERT INTO codex_slot_runtime ( \
+               vm_id, chatgpt_account_id, email, plan_type, chatgpt_plan_type, \
+               subscription_active_until, extra_json, credits_json, reset_credits_json, \
+               window_history_json, used_5h_pct, used_7d_pct, reset_5h_at, reset_7d_at, \
+               limited_until_ms, temp_unschedulable_until_ms, temp_unschedulable_reason, \
+               refresh_error, refresh_error_at, usage_updated_at, updated_at \
+             ) VALUES ( \
+               $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21 \
+             ) \
+             ON CONFLICT (vm_id) DO UPDATE SET \
+               chatgpt_account_id = EXCLUDED.chatgpt_account_id, \
+               email = EXCLUDED.email, \
+               plan_type = EXCLUDED.plan_type, \
+               chatgpt_plan_type = EXCLUDED.chatgpt_plan_type, \
+               subscription_active_until = EXCLUDED.subscription_active_until, \
+               extra_json = EXCLUDED.extra_json, \
+               credits_json = EXCLUDED.credits_json, \
+               reset_credits_json = EXCLUDED.reset_credits_json, \
+               window_history_json = EXCLUDED.window_history_json, \
+               used_5h_pct = EXCLUDED.used_5h_pct, \
+               used_7d_pct = EXCLUDED.used_7d_pct, \
+               reset_5h_at = EXCLUDED.reset_5h_at, \
+               reset_7d_at = EXCLUDED.reset_7d_at, \
+               limited_until_ms = EXCLUDED.limited_until_ms, \
+               temp_unschedulable_until_ms = EXCLUDED.temp_unschedulable_until_ms, \
+               temp_unschedulable_reason = EXCLUDED.temp_unschedulable_reason, \
+               refresh_error = EXCLUDED.refresh_error, \
+               refresh_error_at = EXCLUDED.refresh_error_at, \
+               usage_updated_at = EXCLUDED.usage_updated_at, \
+               updated_at = EXCLUDED.updated_at \
+             WHERE codex_slot_runtime.updated_at <= EXCLUDED.updated_at",
+            &[
+                &vm_id,
+                &chatgpt_account_id,
+                &email,
+                &plan_type,
+                &chatgpt_plan_type,
+                &subscription_active_until,
+                &extra_json,
+                &credits_json,
+                &reset_credits_json,
+                &window_history_json,
+                &used_5h_pct,
+                &used_7d_pct,
+                &reset_5h_at,
+                &reset_7d_at,
+                &limited_until_ms,
+                &temp_unschedulable_until_ms,
+                &temp_unschedulable_reason,
+                &refresh_error,
+                &refresh_error_at,
+                &usage_updated_at,
+                &updated_at,
+            ],
+        )
+        .await?;
+
+        let saved = CodexSlotRuntimeRecord {
+            vm_id,
+            chatgpt_account_id,
+            email,
+            plan_type,
+            chatgpt_plan_type,
+            subscription_active_until,
+            extra: extra_sanitized,
+            credits: rec.credits.as_ref().map(|v| sanitize_json(v, 0)),
+            reset_credits: rec.reset_credits.as_ref().map(|v| sanitize_json(v, 0)),
+            window_history: rec.window_history.as_ref().map(|v| sanitize_json(v, 0)),
+            used_5h_pct,
+            used_7d_pct,
+            reset_5h_at,
+            reset_7d_at,
+            limited_until_ms,
+            temp_unschedulable_until_ms,
+            temp_unschedulable_reason,
+            refresh_error,
+            refresh_error_at,
+            usage_updated_at,
+            updated_at,
+        };
+        Ok(committed(saved, &["codex_slot_runtime"]))
+    }
+
+    pub async fn delete(&self, vm_id: &str) -> Result<Committed<bool>> {
+        let id = vm_id.trim();
+        if id.is_empty() {
+            return Ok(Committed::new(false, super::Invalidation::none()));
+        }
+        let c = self.store.db().write().await?;
+        let n = c
+            .execute("DELETE FROM codex_slot_runtime WHERE vm_id = $1", &[&id])
+            .await?;
+        Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
+    }
+}

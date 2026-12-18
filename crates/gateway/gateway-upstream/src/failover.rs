@@ -1,0 +1,1047 @@
+use crate::api_direct::{ApiDirectClient, UpstreamTlsMode};
+use crate::codex_uds::CodexUdsClient;
+use crate::crag_uds::CragUdsClient;
+use crate::craggemini_client::CragGeminiClient;
+use crate::google_ai_plan::GoogleAiPlanClient;
+use crate::pricing::PriceCatalog;
+use crate::quota_headers::{
+    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent, extract_anthropic_quota_persist_event,
+    extract_codex_runtime_persist_event,
+};
+use bytes::Bytes;
+use compact_str::CompactString;
+use dashmap::DashMap;
+use gateway_proto::{CacheTtl, ClaudeCodeSpec, SpecRegistry, SseMode, global_spec_registry};
+use gateway_risk::PreDispatchGate;
+use gateway_store::{
+    AuthStore, CredentialLifecycleDelta, EVIDENCE_KIND_AUTH_EVENT, EVIDENCE_KIND_REFUSAL,
+    EVIDENCE_KIND_SESSION_SNAPSHOT, EvidenceCaptureInput, FleetSnapshotStore, LogSink,
+    SidebandObservabilitySink, UsageLogRow, is_account_auth_event_evidence,
+    is_upstream_refusal_evidence,
+};
+use http::header::{CONTENT_TYPE, HeaderValue, RETRY_AFTER};
+use http::{HeaderMap, StatusCode};
+use scheduler_core::SchedulerEngine;
+use scheduler_proto::{AcquireResponse, AffinityWhy, ErrorClass, NodeKey, NodeType};
+use std::collections::HashSet;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+
+pub const MAX_ACCOUNTS_PER_REQUEST_CAP: usize = 16;
+pub const DEFAULT_MAX_ACCOUNTS_PER_REQUEST: usize = 4;
+pub const STREAM_IDLE_TIMEOUT_MIN_MS: u64 = 30_000;
+pub const STREAM_IDLE_TIMEOUT_MAX_MS: u64 = 3_600_000;
+/// Gemini sampling/encoding of `video/*` input delays the first byte far beyond text turns.
+pub const GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER: u64 = 2;
+
+/// A 429 whose only rejected window is Fable's `7d_oi` (`classify_upstream_http_response` reason
+/// `fable_rate_limited`) must cool just the Fable family, never the whole node (#3626).
+fn is_fable_rate_limited(reason: &str) -> bool {
+    reason == "fable_rate_limited"
+}
+
+pub(crate) fn fable_cooldown_scope(reason: &str) -> Option<CompactString> {
+    is_fable_rate_limited(reason).then(|| CompactString::const_new("group:fable"))
+}
+const MAX_STICKY_BETA_ACCOUNTS: usize = 4096;
+
+/// `routing.gemini.pool.first_byte_timeout_ms` default (`DEFAULT_GEMINI_ROUTING` /
+/// `vm2-core` routing normalize): a Gemini turn without an explicit pool value waits 180s for its
+/// first byte, not the generic 600s `failover.first_byte_timeout_ms`.
+pub const GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS: u64 = 180_000;
+
+#[derive(Debug)]
+pub struct GatewayStreamResponse {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body_rx: mpsc::Receiver<Bytes>,
+    pub selected_node: Option<NodeKey>,
+}
+
+/// Failover & streaming orchestration configuration (aligned 1:1 with `failover-runner.mjs`).
+#[derive(Clone, Debug)]
+pub struct FailoverConfig {
+    /// Capped at `MAX_ACCOUNTS_PER_REQUEST_CAP` (16; default 4).
+    pub max_accounts_per_request: usize,
+    pub max_account_switches: usize,
+    pub max_total_attempts: usize,
+    pub max_same_account_retries: usize,
+    pub same_account_retry_delay_ms: u64,
+    pub same_account_retry_max_hop_ms: u64,
+    pub total_retry_deadline_ms: u64,
+    pub delivery_mode: SseMode,
+    pub first_byte_timeout_ms: u64,
+    pub stream_idle_timeout_ms: u64,
+    pub stream_channel_capacity: usize,
+    pub controller_epoch: CompactString,
+    pub min_config_version: u64,
+    pub native_handoff_v1: bool,
+    pub provider_result_v2: bool,
+    pub tls_mode: UpstreamTlsMode,
+    pub keep_session_home: bool,
+    pub signature_repair: bool,
+    pub home_slot_busy_retry_ms: u64,
+    pub home_slot_busy_max_wait_ms: u64,
+}
+
+impl Default for FailoverConfig {
+    fn default() -> Self {
+        Self {
+            max_accounts_per_request: DEFAULT_MAX_ACCOUNTS_PER_REQUEST,
+            max_account_switches: 3,
+            max_total_attempts: 12,
+            max_same_account_retries: 1,
+            same_account_retry_delay_ms: 500,
+            same_account_retry_max_hop_ms: 10_000,
+            total_retry_deadline_ms: 120_000,
+            delivery_mode: SseMode::Realtime,
+            first_byte_timeout_ms: 600_000,
+            stream_idle_timeout_ms: 180_000,
+            stream_channel_capacity: 64,
+            controller_epoch: CompactString::default(),
+            min_config_version: 0,
+            native_handoff_v1: false,
+            provider_result_v2: true,
+            tls_mode: UpstreamTlsMode::Default,
+            keep_session_home: false,
+            signature_repair: false,
+            home_slot_busy_retry_ms: 2_000,
+            home_slot_busy_max_wait_ms: 0,
+        }
+    }
+}
+
+fn json_nonneg_u64(v: &serde_json::Value) -> Option<u64> {
+    if let Some(n) = v.as_u64() {
+        return Some(n);
+    }
+    let f = v.as_f64()?;
+    if f.is_finite() && f >= 0.0 && f <= (u64::MAX as f64) {
+        Some(f.round() as u64)
+    } else {
+        None
+    }
+}
+
+fn json_positive_u64(v: &serde_json::Value) -> Option<u64> {
+    json_nonneg_u64(v).filter(|&n| n > 0)
+}
+
+impl FailoverConfig {
+    #[inline]
+    pub fn effective_account_cap(&self) -> usize {
+        self.max_accounts_per_request
+            .clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP)
+    }
+
+    /// Overlay live `routing.json` `failover.*` panel settings onto `self`, keeping
+    /// `self.<field>` when omitted or invalid (matches `src/lib/core/config.mjs` and
+    /// `src/lib/pool/failover-runner.mjs`).
+    pub fn resolve_with_routing(&self, routing: &serde_json::Value) -> Self {
+        let mut out = self.clone();
+        let Some(fo) = routing.get("failover").and_then(|v| v.as_object()) else {
+            return out;
+        };
+        let switches_present = fo.get("max_account_switches").and_then(json_nonneg_u64);
+        if let Some(n) = switches_present {
+            out.max_account_switches = usize::try_from(n).unwrap_or(usize::MAX);
+        }
+        if let Some(n) = fo
+            .get("max_accounts_per_request")
+            .and_then(json_positive_u64)
+        {
+            out.max_accounts_per_request = (n as usize).clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP);
+        } else if switches_present.is_some() {
+            out.max_accounts_per_request = out
+                .max_account_switches
+                .saturating_add(1)
+                .clamp(1, MAX_ACCOUNTS_PER_REQUEST_CAP);
+        }
+        if let Some(n) = fo.get("max_total_attempts").and_then(json_positive_u64) {
+            out.max_total_attempts = usize::try_from(n).unwrap_or(usize::MAX).max(1);
+        }
+        if let Some(n) = fo.get("max_same_account_retries").and_then(json_nonneg_u64) {
+            out.max_same_account_retries = usize::try_from(n).unwrap_or(usize::MAX);
+        }
+        if let Some(n) = fo
+            .get("same_account_retry_delay_ms")
+            .and_then(json_nonneg_u64)
+        {
+            out.same_account_retry_delay_ms = n;
+        }
+        if let Some(n) = fo
+            .get("same_account_retry_max_hop_ms")
+            .and_then(json_positive_u64)
+        {
+            out.same_account_retry_max_hop_ms = n;
+        }
+        if let Some(n) = fo
+            .get("total_retry_deadline_ms")
+            .and_then(json_positive_u64)
+        {
+            out.total_retry_deadline_ms = n;
+        }
+        if let Some(n) = fo.get("first_byte_timeout_ms").and_then(json_positive_u64) {
+            out.first_byte_timeout_ms = n.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS);
+        }
+        if let Some(n) = fo.get("stream_idle_timeout_ms").and_then(json_positive_u64) {
+            out.stream_idle_timeout_ms =
+                n.clamp(STREAM_IDLE_TIMEOUT_MIN_MS, STREAM_IDLE_TIMEOUT_MAX_MS);
+        }
+        if let Some(mode) = fo.get("delivery_mode").and_then(|v| v.as_str()) {
+            match mode.trim().to_ascii_lowercase().as_str() {
+                "realtime" => out.delivery_mode = SseMode::Realtime,
+                "verified" => out.delivery_mode = SseMode::Verified,
+                _ => {}
+            }
+        }
+        if let Some(b) = fo.get("keep_session_home").and_then(|v| v.as_bool()) {
+            out.keep_session_home = b;
+        }
+        if let Some(enabled) = fo
+            .get("signature_repair")
+            .and_then(serde_json::Value::as_bool)
+        {
+            out.signature_repair = enabled;
+        }
+        if let Some(n) = fo.get("home_slot_busy_retry_ms").and_then(json_nonneg_u64) {
+            out.home_slot_busy_retry_ms = n;
+        }
+        if let Some(n) = fo
+            .get("home_slot_busy_max_wait_ms")
+            .and_then(json_nonneg_u64)
+        {
+            out.home_slot_busy_max_wait_ms = n;
+        }
+        out
+    }
+
+    /// Resolve `(first_byte_timeout_ms, stream_idle_timeout_ms)` for `GeminiCrag`,
+    /// preferring `routing.gemini.pool.{first_byte_timeout_ms, idle_timeout_ms}`
+    /// (`100..=3_600_000`, matching `src/lib/gemini/routing-config.mjs`).
+    pub fn resolve_gemini_timeouts_ms(&self, routing: &serde_json::Value) -> (u64, u64) {
+        let pool = routing
+            .get("gemini")
+            .and_then(|g| g.get("pool"))
+            .and_then(|p| p.as_object());
+        let fb = pool
+            .and_then(|p| p.get("first_byte_timeout_ms"))
+            .and_then(json_positive_u64)
+            .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
+            .unwrap_or_else(|| {
+                // An explicit `routing.failover.first_byte_timeout_ms` still applies (already
+                // resolved into `self`); otherwise the Gemini pool default, not the generic 600s.
+                let explicit_failover = routing
+                    .get("failover")
+                    .and_then(|f| f.get("first_byte_timeout_ms"))
+                    .and_then(json_positive_u64)
+                    .is_some();
+                if explicit_failover {
+                    self.first_byte_timeout_ms
+                } else {
+                    GEMINI_DEFAULT_FIRST_BYTE_TIMEOUT_MS
+                }
+            });
+        let idle = pool
+            .and_then(|p| p.get("idle_timeout_ms"))
+            .and_then(json_positive_u64)
+            .map(|ms| ms.clamp(100, STREAM_IDLE_TIMEOUT_MAX_MS))
+            .unwrap_or(self.stream_idle_timeout_ms);
+        (fb, idle)
+    }
+
+    /// Video-weighted Gemini first-byte budget: a turn carrying `video/*` media gets
+    /// `GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER`x the resolved budget (e.g. 180s -> 360s), capped at
+    /// `STREAM_IDLE_TIMEOUT_MAX_MS`; anything else keeps the configured budget unchanged.
+    pub fn weight_gemini_first_byte_ms(first_byte_ms: u64, has_video: bool) -> u64 {
+        if has_video {
+            first_byte_ms
+                .saturating_mul(GEMINI_VIDEO_FIRST_BYTE_MULTIPLIER)
+                .min(STREAM_IDLE_TIMEOUT_MAX_MS)
+                .max(first_byte_ms)
+        } else {
+            first_byte_ms
+        }
+    }
+
+    /// Resolve `max_account_switches` for Gemini: inherit `settings/pool` (`routing.failover`)
+    /// as SSOT, allowing an explicit non-null `routing.gemini.failover.max_account_switches` override.
+    pub fn resolve_gemini_max_switches(&self, routing: &serde_json::Value) -> usize {
+        routing
+            .get("gemini")
+            .and_then(|g| g.get("failover"))
+            .and_then(|f| f.get("max_account_switches"))
+            .filter(|v| !v.is_null())
+            .and_then(json_nonneg_u64)
+            .map(|n| usize::try_from(n).unwrap_or(usize::MAX))
+            .unwrap_or(self.max_account_switches)
+    }
+}
+
+/// Non-blocking callback receiving parsed Codex response runtime snapshots for async PG write-behind.
+pub type CodexRuntimePersistHook = Arc<dyn Fn(CodexRuntimePersistEvent) + Send + Sync>;
+
+/// Non-blocking callback receiving passive Anthropic unified quota snapshots for write-behind into
+/// `accounts.extra` (#4016). Must never block the response path.
+pub type AnthropicQuotaPersistHook = Arc<dyn Fn(AnthropicQuotaPersistEvent) + Send + Sync>;
+
+/// Outcome of an in-request ABI 1 per-slot Codex OAuth 401 refresh attempt.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CodexAccessRefreshOutcome {
+    /// Access token rotated and persisted to `vms/<id>/codex-credentials.json`; replay once on same slot.
+    Rotated,
+    /// OAuth token endpoint reported explicit revocation/dead grant; park slot and fail over.
+    GrantDead { reason: CompactString },
+    /// Refresh skipped (e.g. shared kernel mode, missing RT, or transient network failure).
+    Skipped { reason: CompactString },
+}
+
+/// Async singleflight-coalesced hook refreshing a per-slot Codex VM's OAuth access token on 401 `token_expired`.
+pub type CodexPerSlotRefreshHook = Arc<
+    dyn Fn(
+            String,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = CodexAccessRefreshOutcome> + Send>>
+        + Send
+        + Sync,
+>;
+
+pub struct FailoverRunner {
+    engine: Arc<SchedulerEngine>,
+    auth_store: Arc<dyn AuthStore>,
+    fleet_store: Arc<dyn FleetSnapshotStore>,
+    log_sink: Arc<dyn LogSink>,
+    pre_dispatch: Arc<dyn PreDispatchGate>,
+    crag_client: Arc<CragUdsClient>,
+    codex_client: Arc<CodexUdsClient>,
+    gemini_client: Arc<CragGeminiClient>,
+    google_ai_plan_client: Option<Arc<GoogleAiPlanClient>>,
+    api_direct_client: Arc<ApiDirectClient>,
+    spec_registry: Arc<SpecRegistry>,
+    price_catalog: Arc<PriceCatalog>,
+    observability: Option<Arc<dyn SidebandObservabilitySink>>,
+    sticky_rejected_betas: DashMap<CompactString, HashSet<String>>,
+    unfit_cache: Arc<gateway_platform::UnfitFeatureCache>,
+    sanitizer_prefix_cache: Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>>,
+    conversation_cache_ttl_pin: Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>>,
+    pub(crate) quota_reads: Arc<crate::unified::quota_reads::QuotaReads>,
+    previous_responses: Arc<crate::unified::PreviousResponseStore>,
+    gemini_tool_continuations: Arc<crate::unified::GeminiToolContinuationStore>,
+    gemini_session_presets: Arc<crate::unified::GeminiSessionPresetStore>,
+    codex_files: Arc<crate::codex_uds::CodexFileOwnershipRegistry>,
+    codex_realtime: Arc<crate::codex_uds::CodexRealtimeCallRegistry>,
+    codex_runtime_persist_hook: Option<CodexRuntimePersistHook>,
+    anthropic_quota_persist_hook: Option<AnthropicQuotaPersistHook>,
+    codex_per_slot_refresh_hook: Option<CodexPerSlotRefreshHook>,
+    config: FailoverConfig,
+}
+
+impl FailoverRunner {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        engine: Arc<SchedulerEngine>,
+        auth_store: Arc<dyn AuthStore>,
+        fleet_store: Arc<dyn FleetSnapshotStore>,
+        log_sink: Arc<dyn LogSink>,
+        pre_dispatch: Arc<dyn PreDispatchGate>,
+        crag_client: Arc<CragUdsClient>,
+        api_direct_client: Arc<ApiDirectClient>,
+    ) -> Self {
+        Self::with_config(
+            engine,
+            auth_store,
+            fleet_store,
+            log_sink,
+            pre_dispatch,
+            crag_client,
+            api_direct_client,
+            FailoverConfig::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_config(
+        engine: Arc<SchedulerEngine>,
+        auth_store: Arc<dyn AuthStore>,
+        fleet_store: Arc<dyn FleetSnapshotStore>,
+        log_sink: Arc<dyn LogSink>,
+        pre_dispatch: Arc<dyn PreDispatchGate>,
+        crag_client: Arc<CragUdsClient>,
+        api_direct_client: Arc<ApiDirectClient>,
+        config: FailoverConfig,
+    ) -> Self {
+        let project_root = std::env::var("KIN_PROJECT_ROOT")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let codex_client = Arc::new(CodexUdsClient::new(
+            project_root.clone(),
+            Arc::clone(&fleet_store),
+            Arc::clone(&api_direct_client),
+        ));
+        let gemini_client = Arc::new(CragGeminiClient::new(
+            project_root,
+            Arc::clone(&fleet_store),
+            Arc::clone(&api_direct_client),
+        ));
+        Self {
+            engine,
+            auth_store,
+            fleet_store,
+            log_sink,
+            pre_dispatch,
+            crag_client,
+            codex_client,
+            gemini_client,
+            google_ai_plan_client: None,
+            api_direct_client,
+            spec_registry: Arc::clone(global_spec_registry()),
+            price_catalog: Arc::new(PriceCatalog::new()),
+            observability: None,
+            sticky_rejected_betas: DashMap::new(),
+            unfit_cache: Arc::new(gateway_platform::UnfitFeatureCache::default()),
+            sanitizer_prefix_cache: Arc::new(std::sync::Mutex::new(
+                gateway_proto::SanitizerPrefixCache::new(),
+            )),
+            conversation_cache_ttl_pin: Arc::new(std::sync::Mutex::new(
+                gateway_proto::ConversationCacheTtlPin::default(),
+            )),
+            quota_reads: Arc::default(),
+            previous_responses: Arc::new(crate::unified::PreviousResponseStore::new()),
+            gemini_tool_continuations: Arc::new(crate::unified::GeminiToolContinuationStore::new()),
+            gemini_session_presets: Arc::new(crate::unified::GeminiSessionPresetStore::new()),
+            codex_files: Arc::new(crate::codex_uds::CodexFileOwnershipRegistry::default()),
+            codex_realtime: Arc::new(crate::codex_uds::CodexRealtimeCallRegistry::default()),
+            codex_runtime_persist_hook: None,
+            anthropic_quota_persist_hook: None,
+            codex_per_slot_refresh_hook: None,
+            config,
+        }
+    }
+
+    pub fn with_codex_client(mut self, codex_client: Arc<CodexUdsClient>) -> Self {
+        self.codex_client = codex_client;
+        self
+    }
+
+    pub fn with_gemini_client(mut self, gemini_client: Arc<CragGeminiClient>) -> Self {
+        self.gemini_client = gemini_client;
+        self
+    }
+
+    pub fn with_google_ai_plan_client(
+        mut self,
+        google_ai_plan_client: Arc<GoogleAiPlanClient>,
+    ) -> Self {
+        self.google_ai_plan_client = Some(google_ai_plan_client);
+        self
+    }
+
+    pub fn with_codex_runtime_persist_hook(mut self, hook: CodexRuntimePersistHook) -> Self {
+        self.codex_runtime_persist_hook = Some(hook);
+        self
+    }
+
+    pub fn with_anthropic_quota_persist_hook(mut self, hook: AnthropicQuotaPersistHook) -> Self {
+        self.anthropic_quota_persist_hook = Some(hook);
+        self
+    }
+
+    pub fn with_codex_per_slot_refresh_hook(mut self, hook: CodexPerSlotRefreshHook) -> Self {
+        self.codex_per_slot_refresh_hook = Some(hook);
+        self
+    }
+
+    /// Emit parsed Codex runtime telemetry (`x-codex-*` windows/credits/park) to the non-blocking
+    /// PG `codex_slot_runtime` write-behind channel (`P1-1`).
+    pub fn record_codex_runtime_response(
+        &self,
+        vm_id: &str,
+        status: StatusCode,
+        headers: &HeaderMap,
+        body_snippet: Option<&str>,
+    ) {
+        let Some(ref hook) = self.codex_runtime_persist_hook else {
+            return;
+        };
+        let now_ms = self.engine.now_ms();
+        if let Some(ev) =
+            extract_codex_runtime_persist_event(vm_id, status, headers, body_snippet, now_ms)
+        {
+            hook(ev);
+        }
+    }
+
+    /// Emit the passive `anthropic-ratelimit-unified-*` snapshot of an Anthropic upstream response
+    /// to the non-blocking `accounts.extra` write-behind (#4016). The account is the node's
+    /// configured `account_session_key` at dispatch time (the scheduler's passive sample key);
+    /// nodes without one fall back to the slot id like `resolveAccountSessionKey`.
+    pub fn record_anthropic_quota_response(
+        &self,
+        node_key: &str,
+        vm_id: &str,
+        status: StatusCode,
+        headers: &HeaderMap,
+        request_started_at_ms: u64,
+    ) {
+        let Some(ref hook) = self.anthropic_quota_persist_hook else {
+            return;
+        };
+        let snapshot = self.engine.config_snapshot();
+        let account = snapshot
+            .get_node(node_key)
+            .and_then(|n| n.account_session_key.as_deref())
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or(vm_id);
+        if let Some(ev) = extract_anthropic_quota_persist_event(
+            vm_id,
+            account,
+            status,
+            headers,
+            self.engine.now_ms(),
+            request_started_at_ms,
+        ) {
+            hook(ev);
+        }
+    }
+
+    /// Attempt in-request OAuth access token rotation for ABI 1 (`per-slot`) Codex VMs ONLY (`P0-15`).
+    /// Never runs for ABI 2 shared kernel targets so the shared kernel remains the sole credential writer.
+    pub async fn refresh_codex_per_slot_if_eligible(
+        &self,
+        vm: &gateway_store::VmRuntimeRecord,
+    ) -> CodexAccessRefreshOutcome {
+        if self.codex_client.is_shared_target(vm) {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("shared_kernel_single_writer"),
+            };
+        }
+        let Some(ref hook) = self.codex_per_slot_refresh_hook else {
+            return CodexAccessRefreshOutcome::Skipped {
+                reason: CompactString::const_new("no_refresh_hook"),
+            };
+        };
+        hook(vm.vm_id.to_string()).await
+    }
+
+    pub fn codex_client(&self) -> &Arc<CodexUdsClient> {
+        &self.codex_client
+    }
+
+    pub fn gemini_client(&self) -> &Arc<CragGeminiClient> {
+        &self.gemini_client
+    }
+
+    pub fn google_ai_plan_client(&self) -> Option<&Arc<GoogleAiPlanClient>> {
+        self.google_ai_plan_client.as_ref()
+    }
+
+    pub fn unfit_cache(&self) -> &Arc<gateway_platform::UnfitFeatureCache> {
+        &self.unfit_cache
+    }
+
+    pub fn sanitizer_prefix_cache(
+        &self,
+    ) -> &Arc<std::sync::Mutex<gateway_proto::SanitizerPrefixCache>> {
+        &self.sanitizer_prefix_cache
+    }
+
+    pub fn conversation_cache_ttl_pin(
+        &self,
+    ) -> &Arc<std::sync::Mutex<gateway_proto::ConversationCacheTtlPin>> {
+        &self.conversation_cache_ttl_pin
+    }
+
+    pub fn gemini_tool_continuations(&self) -> &Arc<crate::unified::GeminiToolContinuationStore> {
+        &self.gemini_tool_continuations
+    }
+
+    pub fn gemini_session_presets(&self) -> &Arc<crate::unified::GeminiSessionPresetStore> {
+        &self.gemini_session_presets
+    }
+
+    pub fn codex_file_registry(&self) -> &Arc<crate::codex_uds::CodexFileOwnershipRegistry> {
+        &self.codex_files
+    }
+
+    pub fn codex_realtime_registry(&self) -> &Arc<crate::codex_uds::CodexRealtimeCallRegistry> {
+        &self.codex_realtime
+    }
+
+    /// Resolves prompt cache TTL following Node SSOT (`src/lib/protocol/cache-ttl.mjs`):
+    /// `x-kin-cache-ttl` header -> first explicit `5m`/`1h` in inbound body
+    /// (`tools -> system -> messages -> root`) -> `routing.compatibility.cache_ttl` -> `1h`,
+    /// then pins per-conversation via [`gateway_proto::ConversationCacheTtlPin`].
+    pub fn resolve_and_pin_cache_ttl(
+        &self,
+        headers: &HeaderMap,
+        body: Option<&serde_json::Value>,
+        routing_raw: &serde_json::Value,
+        conversation_key: &str,
+    ) -> CacheTtl {
+        let header_override = headers.get("x-kin-cache-ttl").and_then(|v| v.to_str().ok());
+        let empty = serde_json::Value::Object(serde_json::Map::new());
+        let wanted = gateway_proto::resolve_cache_ttl(
+            header_override,
+            body.unwrap_or(&empty),
+            Some(routing_raw),
+        );
+        let now_ms = self.engine.now_ms();
+        self.conversation_cache_ttl_pin
+            .lock()
+            .unwrap()
+            .pin(conversation_key, wanted, now_ms)
+    }
+
+    pub fn previous_responses(&self) -> &Arc<crate::unified::PreviousResponseStore> {
+        &self.previous_responses
+    }
+
+    pub fn with_spec_registry(mut self, spec_registry: Arc<SpecRegistry>) -> Self {
+        self.spec_registry = spec_registry;
+        self
+    }
+
+    pub fn spec_registry(&self) -> &Arc<SpecRegistry> {
+        &self.spec_registry
+    }
+
+    pub fn with_price_catalog(mut self, price_catalog: Arc<PriceCatalog>) -> Self {
+        self.price_catalog = price_catalog;
+        self
+    }
+
+    pub fn price_catalog(&self) -> &Arc<PriceCatalog> {
+        &self.price_catalog
+    }
+
+    pub fn with_observability(mut self, observability: Arc<dyn SidebandObservabilitySink>) -> Self {
+        self.observability = Some(observability);
+        self
+    }
+
+    pub fn observability(&self) -> Option<&Arc<dyn SidebandObservabilitySink>> {
+        self.observability.as_ref()
+    }
+
+    pub fn record_sticky_rejected_beta(
+        &self,
+        account_key: impl Into<CompactString>,
+        beta: impl Into<String>,
+    ) {
+        let beta_clean = beta.into().trim().to_owned();
+        if beta_clean.is_empty() {
+            return;
+        }
+        let key = account_key.into();
+        if !self.sticky_rejected_betas.contains_key(&key)
+            && self.sticky_rejected_betas.len() >= MAX_STICKY_BETA_ACCOUNTS
+        {
+            if let Some(first) = self
+                .sticky_rejected_betas
+                .iter()
+                .next()
+                .map(|e| e.key().clone())
+            {
+                self.sticky_rejected_betas.remove(&first);
+            }
+        }
+        self.sticky_rejected_betas
+            .entry(key)
+            .or_default()
+            .insert(beta_clean);
+    }
+
+    pub fn sticky_rejected_betas_for(&self, account_key: &str) -> Vec<String> {
+        self.sticky_rejected_betas
+            .get(account_key)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_sticky_rejected_betas(&self, account_key: &str) {
+        self.sticky_rejected_betas.remove(account_key);
+    }
+
+    pub fn engine(&self) -> &Arc<SchedulerEngine> {
+        &self.engine
+    }
+
+    pub fn auth_store(&self) -> &Arc<dyn AuthStore> {
+        &self.auth_store
+    }
+
+    pub fn fleet_store(&self) -> &Arc<dyn FleetSnapshotStore> {
+        &self.fleet_store
+    }
+
+    pub fn log_sink(&self) -> &Arc<dyn LogSink> {
+        &self.log_sink
+    }
+
+    pub fn pre_dispatch(&self) -> &Arc<dyn PreDispatchGate> {
+        &self.pre_dispatch
+    }
+
+    pub fn crag_client(&self) -> &Arc<CragUdsClient> {
+        &self.crag_client
+    }
+
+    pub fn api_direct_client(&self) -> &Arc<ApiDirectClient> {
+        &self.api_direct_client
+    }
+
+    pub fn config(&self) -> &FailoverConfig {
+        &self.config
+    }
+
+    pub(crate) fn resolve_exit_id(
+        &self,
+        selected: &scheduler_proto::SelectedNodeInfo,
+    ) -> Option<String> {
+        if selected.node_type == NodeType::ApiEndpoint {
+            self.fleet_store
+                .get_api_endpoint(selected.node_id.as_str())
+                .and_then(|ep| ep.exit_id())
+        } else {
+            self.fleet_store
+                .get_vm(selected.node_id.as_str())
+                .and_then(|vm| vm.exit_id())
+        }
+    }
+}
+
+/// Returns `true` when `AcquireResponse` shows an existing live session pin
+/// (`explain.affinity.why` or `notes` matching `acquiredWithSessionPin` in `failover-runner.mjs`).
+pub(crate) fn acquired_with_session_pin(acq: &AcquireResponse) -> bool {
+    let aff = &acq.explain.affinity;
+    if matches!(
+        aff.why,
+        Some(
+            AffinityWhy::SessionHit
+                | AffinityWhy::SessionHitAfterWait
+                | AffinityWhy::SessionStandInHit
+                | AffinityWhy::SessionSpillBusy
+                | AffinityWhy::SessionNodeUnavailable
+        )
+    ) {
+        return true;
+    }
+    aff.notes.iter().any(|n| {
+        matches!(
+            n.why,
+            AffinityWhy::SessionHit
+                | AffinityWhy::SessionHitAfterWait
+                | AffinityWhy::SessionStandInHit
+                | AffinityWhy::SessionSpillBusy
+                | AffinityWhy::SessionNodeUnavailable
+        )
+    })
+}
+
+/// Returns `true` for zero-execution slot-busy kernel rejections (`isZeroExecutionSlotBusyReason`).
+pub(crate) fn is_zero_execution_slot_busy(
+    error_class: ErrorClass,
+    signature: Option<&str>,
+) -> bool {
+    error_class == ErrorClass::KernelBusy
+        || signature.is_some_and(|s| {
+            matches!(
+                s,
+                "slot_busy"
+                    | "runtime_queue_full"
+                    | "runtime_queue_timeout"
+                    | "acp_tool_conflict_worker_cap"
+                    | "acp_worker_capacity_exhausted"
+                    | "acp_mcp_bridge_not_ready"
+                    | "queue_full"
+                    | "input_busy"
+            )
+        })
+}
+
+/// Builds the parity `529 pool_overloaded` (`reason: "session_home_slot_busy"`) HTTP payload.
+pub(crate) fn build_session_home_slot_busy_payload(
+    attempt_count: u32,
+) -> (StatusCode, HeaderMap, Bytes) {
+    let status = StatusCode::from_u16(529).unwrap_or(StatusCode::SERVICE_UNAVAILABLE);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    headers.insert(RETRY_AFTER, HeaderValue::from_static("1"));
+    let body = Bytes::from(
+        serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "overloaded_error",
+                "code": "pool_overloaded",
+                "message": "Pool capacity is currently overloaded; please retry shortly.",
+                "details": {
+                    "reason": "session_home_slot_busy",
+                    "attempt_count": attempt_count,
+                }
+            }
+        })
+        .to_string(),
+    );
+    (status, headers, body)
+}
+
+/// Emit sideband observability streams (`credential_lifecycles` and problem/snapshot
+/// `evidence_files`) from a completed `UsageLogRow` (SSOT helper).
+/// Redis `live:recent` + `live:recent:req:{id}` is written exclusively by `GatewayLogSink`.
+pub fn emit_sideband_observability(
+    obs: &Arc<dyn SidebandObservabilitySink>,
+    row: &UsageLogRow,
+    _now_ms: u64,
+    inbound_body_json: Option<&serde_json::Value>,
+) {
+    if let Some(delta) = CredentialLifecycleDelta::from_usage_log(row) {
+        obs.record_lifecycle_delta(delta);
+    }
+
+    let status_u16 = row.status.unwrap_or(0).clamp(0, u16::MAX as i32) as u16;
+    let error_class = if row.final_state.as_deref() == Some("refusal")
+        || row.stop_reason.as_deref() == Some("refusal")
+    {
+        Some("refusal")
+    } else {
+        None
+    };
+    let account_id = row
+        .final_account_id
+        .as_deref()
+        .or(row.account_id.as_deref());
+    let session_key = row
+        .session_id
+        .as_deref()
+        .or(row.outbound_session_id.as_deref());
+
+    let capture_kind = if is_upstream_refusal_evidence(
+        row.status,
+        row.error_code.as_deref(),
+        error_class,
+        row.error_details.as_deref(),
+    ) {
+        Some(EVIDENCE_KIND_REFUSAL)
+    } else if is_account_auth_event_evidence(
+        account_id,
+        row.status,
+        row.error_code.as_deref(),
+        row.upstream_type.as_deref(),
+        row.error_message.as_deref(),
+    ) {
+        Some(EVIDENCE_KIND_AUTH_EVENT)
+    } else if (200..300).contains(&status_u16)
+        && row.error_code.is_none()
+        && session_key.is_some()
+        && inbound_body_json.is_some()
+    {
+        Some(EVIDENCE_KIND_SESSION_SNAPSHOT)
+    } else {
+        None
+    };
+
+    if let Some(kind) = capture_kind {
+        if let Some(body) = inbound_body_json {
+            let summary_json = serde_json::to_value(row).unwrap_or_else(|_| serde_json::json!({}));
+            obs.record_evidence_capture(EvidenceCaptureInput {
+                kind: kind.to_owned(),
+                request_id: row.request_id.clone(),
+                account_id: account_id.map(str::to_owned),
+                vm_id: row.vm_id.clone(),
+                session_key: session_key.map(str::to_owned),
+                status: row.status,
+                error_code: row.error_code.clone(),
+                error_class: error_class.map(str::to_owned),
+                summary_json,
+                inbound_body_json: body.clone(),
+                created_at: row.created_at.clone(),
+            });
+        }
+    }
+}
+
+pub(crate) fn extract_rejected_betas_from_error_body(
+    body_text: &str,
+    spec: &ClaudeCodeSpec,
+) -> Vec<String> {
+    let lower = body_text.to_ascii_lowercase();
+    if !(lower.contains("anthropic-beta")
+        || (lower.contains("beta")
+            && (lower.contains("unexpected")
+                || lower.contains("invalid")
+                || lower.contains("unsupported")
+                || lower.contains("unknown"))))
+    {
+        return Vec::new();
+    }
+    let mut found: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for beta in spec
+        .wire_defaults
+        .known_betas
+        .iter()
+        .chain(spec.tools.tool_field_betas.values())
+    {
+        let b = beta.trim();
+        if !b.is_empty() && body_text.contains(b) && seen.insert(b.to_owned()) {
+            found.push(b.to_owned());
+        }
+    }
+    // Also catch date-stamped 2.1.337 beta tokens (`<feature>-20YY-MM-DD`) in case a newer
+    // beta token is rejected before appearing in `spec.wire_defaults.known_betas`.
+    for tok in body_text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        if tok.len() >= 14 {
+            let suffix = &tok[tok.len() - 11..];
+            let looks_dated = suffix.starts_with("-20")
+                && suffix.as_bytes()[5] == b'-'
+                && suffix.as_bytes()[8] == b'-'
+                && suffix[1..5].bytes().all(|b| b.is_ascii_digit())
+                && suffix[6..8].bytes().all(|b| b.is_ascii_digit())
+                && suffix[9..11].bytes().all(|b| b.is_ascii_digit());
+            if looks_dated && seen.insert(tok.to_owned()) {
+                found.push(tok.to_owned());
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod keep_session_home_tests {
+    use super::*;
+    use scheduler_proto::{
+        AffinityExplain, AffinityNote, DecisionExplain, PoolId, Provider, ResolvedPromptPolicy,
+        SelectedNodeInfo,
+    };
+
+    fn make_stub_acquire_response(
+        why: Option<AffinityWhy>,
+        notes: Vec<AffinityNote>,
+    ) -> AcquireResponse {
+        AcquireResponse {
+            lease_id: CompactString::const_new("lease-stub"),
+            lease_ttl_ms: 120_000,
+            selected_node: SelectedNodeInfo {
+                node_key: NodeKey::from("claude_vm:vm1"),
+                node_type: NodeType::ClaudeVm,
+                node_id: CompactString::const_new("vm1"),
+                provider: Provider::Anthropic,
+                effective_weight_tier: 1,
+                sub_weight: 10,
+            },
+            resolved_pool_id: PoolId::from("__virtual_claude__"),
+            prompt_policy: ResolvedPromptPolicy::default(),
+            stood_in: false,
+            preserve_machine_home: false,
+            session_gate_wait_ms: 0,
+            prior_node_key: None,
+            prior_generation: 0,
+            keep_session_pin: false,
+            parent_node_key: None,
+            reset_generation: 0,
+            sticky_generation: 0,
+            explain: DecisionExplain {
+                affinity: AffinityExplain {
+                    why,
+                    notes,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn only_fable_rate_limited_reason_scopes_the_cooldown_to_group_fable() {
+        assert_eq!(
+            fable_cooldown_scope("fable_rate_limited").as_deref(),
+            Some("group:fable")
+        );
+        for other in [
+            "account_quota_exhausted",
+            "rate_limited_429",
+            "overloaded_529",
+            "fable_timeout",
+            "",
+        ] {
+            assert_eq!(fable_cooldown_scope(other), None, "{other}");
+            assert!(!is_fable_rate_limited(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn failover_config_parses_keep_session_home_and_slot_busy_settings() {
+        let base = FailoverConfig::default();
+        assert!(!base.keep_session_home);
+        assert!(!base.signature_repair);
+        assert_eq!(base.home_slot_busy_retry_ms, 2_000);
+        assert_eq!(base.home_slot_busy_max_wait_ms, 0);
+
+        let resolved = base.resolve_with_routing(&serde_json::json!({
+            "failover": {
+                "keep_session_home": true,
+                "signature_repair": true,
+                "home_slot_busy_retry_ms": 250,
+                "home_slot_busy_max_wait_ms": 4500
+            }
+        }));
+        assert!(resolved.keep_session_home);
+        assert!(resolved.signature_repair);
+        assert_eq!(resolved.home_slot_busy_retry_ms, 250);
+        assert_eq!(resolved.home_slot_busy_max_wait_ms, 4500);
+    }
+
+    #[test]
+    fn session_pin_and_slot_busy_predicates_match_node_contract() {
+        let acq_empty = make_stub_acquire_response(None, Vec::new());
+        assert!(!acquired_with_session_pin(&acq_empty));
+        let acq_ranked = make_stub_acquire_response(Some(AffinityWhy::TierRanked), Vec::new());
+        assert!(!acquired_with_session_pin(&acq_ranked));
+
+        for why in [
+            AffinityWhy::SessionHit,
+            AffinityWhy::SessionHitAfterWait,
+            AffinityWhy::SessionStandInHit,
+        ] {
+            let acq = make_stub_acquire_response(Some(why), Vec::new());
+            assert!(acquired_with_session_pin(&acq));
+        }
+        let acq_spill = make_stub_acquire_response(
+            Some(AffinityWhy::TierRanked),
+            vec![AffinityNote {
+                why: AffinityWhy::SessionSpillBusy,
+                node: NodeKey::from("claude_vm:vm1"),
+            }],
+        );
+        assert!(acquired_with_session_pin(&acq_spill));
+
+        assert!(is_zero_execution_slot_busy(ErrorClass::KernelBusy, None));
+        assert!(is_zero_execution_slot_busy(
+            ErrorClass::Server5xx,
+            Some("runtime_queue_full")
+        ));
+        assert!(!is_zero_execution_slot_busy(
+            ErrorClass::Server5xx,
+            Some("internal_error")
+        ));
+
+        let (status, headers, body) = build_session_home_slot_busy_payload(3);
+        assert_eq!(status.as_u16(), 529);
+        assert_eq!(
+            headers.get(RETRY_AFTER).and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["error"]["code"], "pool_overloaded");
+        assert_eq!(
+            parsed["error"]["details"]["reason"],
+            "session_home_slot_busy"
+        );
+        assert_eq!(parsed["error"]["details"]["attempt_count"], 3);
+    }
+}

@@ -1,0 +1,798 @@
+"""Host-side post-login onboarding state machine (scripts/gemini-host.py).
+
+Covers: the gate goes up at terminal-start(login) and the token_exchange step completes at
+commit_login_terminal (no silent background provisioning); onboarding-step runs init /
+probe_models / smoke_chat through the bound proxy (digest mandatory), persists every step,
+keeps the credential on failure, resumes from the failed step after onboarding-reset; a stale
+step result (re-authorized meanwhile) is discarded; a restart turns `running` into an
+interrupted failure; legacy environments without `onboarding` are never gated; nothing secret
+reaches the persisted state or the view.
+"""
+
+import hashlib
+import json
+import tempfile
+import threading
+import time
+from importlib.util import module_from_spec, spec_from_file_location
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[4]
+spec = spec_from_file_location("gemini_host_onboarding", ROOT / "scripts/gemini-host.py")
+host_mod = module_from_spec(spec)
+spec.loader.exec_module(host_mod)
+
+ENV_ID = "gemini-" + "c" * 24
+LEGACY_ID = "gemini-" + "d" * 24
+PROFILE_A = "1" * 32
+PROFILE_B = "2" * 32
+PROXY = "socks5h://fixture:private-proxy@192.0.2.11:1080"
+PROXY_SHA = hashlib.sha256(PROXY.encode()).hexdigest()
+ACCESS = "ya29.secret-access-token"
+REFRESH = "1//secret-refresh-token-abcdef"
+AUTH_CODE = "4/0AeanS-secret-auth-code"
+ID_TOKEN = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.fake-id-token-payload.sig"
+
+
+class FixtureHost(host_mod.Host):
+    def payload_config(self):
+        return self.payload, True, self.public_key, None, "0.3.0"
+
+    def payload_identity(self, source, public_key, digest):
+        return digest
+
+    def verify_payload(self, source, public_key, install=False):
+        return "0.3.0"
+
+    def recover_network(self, env_dir, slot):
+        pass
+
+    def oauth_runtime_issue(self):
+        return None
+
+    def ensure_payload(self, legacy_install=True):
+        return None
+
+    def _run_with_maintenance_lock(self, fn):
+        return fn()
+
+
+def fake_profile_secrets(profile, uid, *, include_raw=False):
+    raw = json.dumps({"token": {"access_token": ACCESS, "refresh_token": REFRESH}}).encode()
+    secrets_ = (ACCESS, REFRESH)
+    return (secrets_, raw) if include_raw else secrets_
+
+
+def make_host(directory, records):
+    args = SimpleNamespace(
+        state=directory,
+        uid_base=1000,
+        payload=directory / "payload",
+        payload_source=None,
+        public_key=None,
+        default_public_key=None,
+        default_release_verifier=None,
+        release_verifier=None,
+        egress=directory / "kin-egress",
+    )
+    (directory / "environments.json").write_text(json.dumps(records))
+    for env in records.values():
+        if env.get("profile"):
+            (directory / env["id"] / env["profile"]).mkdir(parents=True, exist_ok=True)
+    return FixtureHost(args)
+
+
+def env_record(identifier, slot, *, auth_state="authorized", profile=PROFILE_A, **extra):
+    return {
+        "id": identifier,
+        "name": "env",
+        "proxy_id": "px-1",
+        "auth_state": auth_state,
+        "auth_method": "oauth",
+        **({"profile": profile} if profile else {}),
+        "updated_at": "2030-01-01T00:00:00+00:00",
+        "slot": slot,
+        **extra,
+    }
+
+
+def step_body(step, **extra):
+    return {
+        "id": ENV_ID,
+        "proxy_id": "px-1",
+        "proxy_url": PROXY,
+        "proxy_sha256": PROXY_SHA,
+        "step": step,
+        **extra,
+    }
+
+
+def assert_no_secret(value):
+    text = json.dumps(value)
+    for needle in (ACCESS, REFRESH, ID_TOKEN, "private-proxy", AUTH_CODE, "ya29.", "1//"):
+        assert needle not in text, "credential appeared in public or persisted output"
+
+
+class FakeSession:
+    def __init__(self, frames, *, fail=None):
+        self.frames = frames
+        self.fail = fail
+        self.cancelled = []
+
+    def open_stream(self, request_id, body, *, model=None, deadline=None, turn_handle=None):
+        assert 0 < deadline - time.monotonic() <= host_mod.ONBOARDING_SMOKE_TIMEOUT
+        assert body["toolConfig"] == {"functionCallingConfig": {"mode": "NONE"}}
+        assert body["contents"][0]["parts"][0]["text"] == host_mod.ONBOARDING_SMOKE_PROMPT
+        if self.fail is not None:
+            raise self.fail
+        data = b"".join(self.frames)
+
+        class Resp:
+            def __init__(self):
+                self.buf = data
+
+            def read1(self, n):
+                chunk, self.buf = self.buf[:n], self.buf[n:]
+                return chunk
+
+        class Conn:
+            def close(self):
+                pass
+
+            def abort(self):
+                pass
+
+        return Conn(), Resp()
+
+    def cancel_turn(self, request_id):
+        self.cancelled.append(request_id)
+
+
+def sse(text):
+    payload = {
+        "response": {
+            "candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1, "totalTokenCount": 4},
+        }
+    }
+    return [b"data: " + json.dumps(payload).encode() + b"\n\n"]
+
+
+def test_login_flow_gates_then_runs_three_steps_and_releases():
+    with tempfile.TemporaryDirectory(prefix="gemini-onb-") as tmp:
+        directory = Path(tmp)
+        records = {
+            ENV_ID: env_record(ENV_ID, 0, auth_state="reauth_required"),
+            LEGACY_ID: env_record(LEGACY_ID, 1, call_models=["gemini-3-flash"]),
+        }
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+            patch.object(host_mod, "Terminal") as term_cls,
+        ):
+            host = make_host(directory, records)
+            # Legacy environment: no onboarding, never gated.
+            assert "onboarding" not in host.view(host.environments[LEGACY_ID])
+            assert not host_mod.onboarding_gated(host.environments[LEGACY_ID])
+
+            session_id = "d" * 32
+            term = term_cls.return_value
+            term.attempt = PROFILE_B
+            term.session_id = session_id
+            term.deadline = float("inf")
+            term.proxy_url = PROXY
+            term.login = True
+            term.login_committed = False
+            term.directory = directory / ENV_ID / PROFILE_B
+            term.directory.mkdir(parents=True, exist_ok=True)
+            term.relay.return_value = ""
+            term.login_ready.return_value = False
+            with patch.object(host, "_schedule_warm_locked"):
+                host._request(
+                    "terminal-start",
+                    {
+                        "id": ENV_ID,
+                        "session_id": session_id,
+                        "cols": 80,
+                        "rows": 24,
+                        "login": True,
+                        "proxy_id": "px-1",
+                        "proxy_url": PROXY,
+                        "proxy_sha256": PROXY_SHA,
+                    },
+                )
+                ob = host.environments[ENV_ID]["onboarding"]
+                assert ob["status"] == "running"
+                assert ob["steps"]["token_exchange"]["status"] == "running"
+                assert host_mod.onboarding_gated(host.environments[ENV_ID])
+
+                term.login_ready.return_value = True
+                with patch.object(host, "_schedule_provision_locked") as provision:
+                    done = host._request(
+                        "terminal-io", {"id": ENV_ID, "session_id": session_id}
+                    )
+                    provision.assert_not_called()
+            assert done["login_complete"] is True
+            view_ob = done["environment"]["onboarding"]
+            assert view_ob["status"] == "pending"
+            assert view_ob["current_step"] == "init"
+            assert view_ob["steps"]["token_exchange"]["status"] == "completed"
+            assert "attempt" not in view_ob
+            assert host.environments[ENV_ID]["profile"] == PROFILE_B
+            # Background provisioning and warming never run for a gated environment.
+            assert host._schedule_provision_locked(ENV_ID, PROXY) is False
+            assert host._can_keep_resident(host.environments[ENV_ID]) is False
+            assert host.warm_environment(host.environments[ENV_ID], PROXY) == {
+                "warmed": False,
+                "runtime_ready": False,
+                "warming": False,
+            }
+
+            # Step 2: init (loadCodeAssist / onboardUser inside read_account, bound proxy).
+            seen_proxy = []
+
+            def fake_read_account(uid, proxy_url, method, **kwargs):
+                seen_proxy.append((proxy_url, method))
+                return {
+                    "state": "ok",
+                    "email": "fresh@example.test",
+                    "project_id": "proj-onboarded-1",
+                    "plan": "Google AI Pro",
+                    "plan_id": "g1-pro-tier",
+                    "checked_at": host_mod.now(),
+                }
+
+            written = []
+            with (
+                patch.object(host_mod, "read_account", side_effect=fake_read_account),
+                patch.object(
+                    host,
+                    "_write_onboarding_caches",
+                    side_effect=lambda env, profile_dir, project: written.append(
+                        (profile_dir.name, project)
+                    ),
+                ),
+                patch.object(host, "_schedule_warm_locked"),
+            ):
+                res = host.request("onboarding-step", step_body("init"))
+            assert seen_proxy == [(PROXY, "oauth")]
+            assert written == [(PROFILE_B, "proj-onboarded-1")]
+            init = res["onboarding"]["steps"]["init"]
+            assert init["status"] == "completed"
+            assert init["project_id"] == "proj-onboarded-1"
+            assert init["email"] == "fresh@example.test"
+            assert res["onboarding"]["current_step"] == "probe_models"
+            assert host.environments[ENV_ID]["account"]["plan"] == "Google AI Pro"
+
+            # Step 3: probe_models (agy models through the bound proxy).
+            def fake_pull(env, proxy_url, **kwargs):
+                assert proxy_url == PROXY
+                host.save_environment(
+                    env, {**env, "call_models": ["gemini-3-flash", "gemini-3-pro", "gemini-3-pro-image"]}
+                )
+                return host.view(env)
+
+            with patch.object(host, "pull_models", side_effect=fake_pull):
+                res = host.request("onboarding-step", step_body("probe_models"))
+            probe = res["onboarding"]["steps"]["probe_models"]
+            assert probe["status"] == "completed"
+            assert probe["models_count"] == 3
+            assert res["onboarding"]["current_step"] == "smoke_chat"
+            assert res["environment"]["onboarding"]["status"] == "pending"
+
+            # Step 4: smoke_chat (one real tool-free turn on the env's own native session).
+            fake_session = FakeSession(sse("OK"))
+            seen_ctx = []
+
+            def fake_acquire(ctx):
+                seen_ctx.append(ctx)
+                return fake_session
+
+            with (
+                patch.object(host_mod, "native_module", return_value=FAKE_NATIVE),
+                patch.object(host, "_acquire_native_session", side_effect=fake_acquire),
+                patch.object(host, "_schedule_warm_locked") as warm,
+            ):
+                res = host.request("onboarding-step", step_body("smoke_chat"))
+            assert seen_ctx[0]["proxy_url"] == PROXY
+            assert seen_ctx[0]["model"] == "gemini-3-flash", "light text model, never image"
+            smoke = res["onboarding"]["steps"]["smoke_chat"]
+            assert smoke["status"] == "completed"
+            assert smoke["reply_preview"] == "OK"
+            assert smoke["model"] == "gemini-3-flash"
+            assert res["onboarding"]["status"] == "completed"
+            assert not host_mod.onboarding_gated(host.environments[ENV_ID])
+            warm.assert_called()
+            assert res["environment"]["last_inference"]["state"] == "completed"
+            assert host.environments[ENV_ID]["account"].get("eligibility_verified_at")
+
+            persisted = json.loads((directory / "environments.json").read_text())
+            assert persisted[ENV_ID]["onboarding"]["status"] == "completed"
+            assert_no_secret(persisted[ENV_ID]["onboarding"])
+            assert_no_secret(res)
+            host.close()
+
+
+def test_init_validation_required_keeps_credential_and_retry_resumes():
+    with tempfile.TemporaryDirectory(prefix="gemini-onb-") as tmp:
+        directory = Path(tmp)
+        records = {ENV_ID: env_record(ENV_ID, 0)}
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+        ):
+            host = make_host(directory, records)
+            with host.lock:
+                host._onboarding_begin_locked(host.environments[ENV_ID], token_exchange="completed")
+
+            def blocked(uid, proxy_url, method, **kwargs):
+                return {
+                    "state": "ok",
+                    "email": "v@example.test",
+                    "eligibility": "verification_required",
+                    "validation_url": "https://accounts.google.com/signin/continue?sarp=1",
+                    "error_message": f"Verify your account Bearer {ACCESS} refresh={REFRESH} id_token={ID_TOKEN} proxy={PROXY} code={AUTH_CODE}",
+                    "checked_at": host_mod.now(),
+                }
+
+            with patch.object(host_mod, "read_account", side_effect=blocked):
+                res = host.request("onboarding-step", step_body("init"))
+            init = res["onboarding"]["steps"]["init"]
+            assert init["status"] == "failed"
+            assert init["error_code"] == "gemini_account_verification_required"
+            assert init["upstream_reason"] == "VALIDATION_REQUIRED"
+            assert init["validation_url"].startswith("https://accounts.google.com/")
+            assert res["onboarding"]["status"] == "failed"
+            assert host.environments[ENV_ID]["profile"] == PROFILE_A, "credential kept"
+            assert host_mod.onboarding_gated(host.environments[ENV_ID])
+            assert_no_secret(res)
+            assert_no_secret(json.loads((directory / "environments.json").read_text()))
+
+            # A step that is not the current one is refused.
+            try:
+                host.request("onboarding-step", step_body("probe_models"))
+                raise AssertionError("expected conflict")
+            except host_mod.Failure as err:
+                assert err.code == "gemini_environment_conflict"
+
+            # Retry from the failed step: init again, now usable.
+            res = host.request(
+                "onboarding-reset",
+                {"id": ENV_ID, "proxy_id": "px-1", "proxy_url": PROXY, "proxy_sha256": PROXY_SHA},
+            )
+            assert res["onboarding"]["current_step"] == "init"
+            assert res["onboarding"]["status"] == "pending"
+
+            def ok(uid, proxy_url, method, **kwargs):
+                return {"state": "ok", "project_id": "proj-2", "checked_at": host_mod.now()}
+
+            with (
+                patch.object(host_mod, "read_account", side_effect=ok),
+                patch.object(host, "_write_onboarding_caches"),
+            ):
+                res = host.request("onboarding-step", step_body("init"))
+            assert res["onboarding"]["steps"]["init"]["status"] == "completed"
+            assert res["onboarding"]["current_step"] == "probe_models"
+            host.close()
+
+
+def test_seat_unavailable_and_empty_models_fail_without_touching_credential():
+    with tempfile.TemporaryDirectory(prefix="gemini-onb-") as tmp:
+        directory = Path(tmp)
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+        ):
+            host = make_host(directory, {ENV_ID: env_record(ENV_ID, 0)})
+            with host.lock:
+                host._onboarding_begin_locked(host.environments[ENV_ID], token_exchange="completed")
+            with patch.object(host_mod, "read_account") as read:
+                res = host.request(
+                    "onboarding-step",
+                    step_body(
+                        "init",
+                        seat={
+                            "bound": False,
+                            "error_code": "gemini_onboarding_seat_unavailable",
+                            "error_message": "no seat",
+                        },
+                    ),
+                )
+                read.assert_not_called()
+            assert res["onboarding"]["steps"]["init"]["error_code"] == "gemini_onboarding_seat_unavailable"
+            assert host.environments[ENV_ID]["profile"] == PROFILE_A
+
+            # Skip to probe_models via a successful init, then an empty model list.
+            host.request(
+                "onboarding-reset",
+                {"id": ENV_ID, "proxy_id": "px-1", "proxy_url": PROXY, "proxy_sha256": PROXY_SHA},
+            )
+            with (
+                patch.object(
+                    host_mod,
+                    "read_account",
+                    return_value={"state": "ok", "project_id": "p", "checked_at": host_mod.now()},
+                ),
+                patch.object(host, "_write_onboarding_caches"),
+            ):
+                res = host.request("onboarding-step", step_body("init", seat={"bound": True}))
+            assert res["onboarding"]["steps"]["init"]["seat_bound"] is True
+            with patch.object(
+                host, "pull_models", side_effect=host_mod.Failure(502, "gemini_models_empty")
+            ):
+                res = host.request("onboarding-step", step_body("probe_models"))
+            probe = res["onboarding"]["steps"]["probe_models"]
+            assert probe["status"] == "failed"
+            assert probe["error_code"] == "gemini_models_empty"
+            assert res["onboarding"]["status"] == "failed"
+            assert host.environments[ENV_ID]["profile"] == PROFILE_A
+            host.close()
+
+
+def test_smoke_failure_then_retry_from_failed_step_passes():
+    with tempfile.TemporaryDirectory(prefix="gemini-onb-") as tmp:
+        directory = Path(tmp)
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+        ):
+            host = make_host(
+                directory,
+                {ENV_ID: env_record(ENV_ID, 0, call_models=["gemini-3-pro", "imagen-4", "gemini-3-flash"])},
+            )
+            with host.lock:
+                ob = host._onboarding_begin_locked(
+                    host.environments[ENV_ID], token_exchange="completed"
+                )
+                for name in ("init", "probe_models"):
+                    ob["steps"][name]["status"] = "completed"
+                ob["current_step"] = "smoke_chat"
+            with (
+                patch.object(host_mod, "native_module", return_value=FAKE_NATIVE),
+                patch.object(
+                    host,
+                    "_acquire_native_session",
+                    return_value=FakeSession([], fail=NativeFailure("gemini_quota_exhausted")),
+                ),
+            ):
+                res = host.request("onboarding-step", step_body("smoke_chat"))
+            smoke = res["onboarding"]["steps"]["smoke_chat"]
+            assert smoke["status"] == "failed"
+            assert smoke["error_code"] == "gemini_quota_exhausted"
+            assert res["onboarding"]["status"] == "failed"
+            assert host_mod.onboarding_gated(host.environments[ENV_ID])
+            assert host.environments[ENV_ID]["profile"] == PROFILE_A
+
+            # Empty / pseudo-200 reply is a failure, never a pass.
+            host.request(
+                "onboarding-reset",
+                {"id": ENV_ID, "proxy_id": "px-1", "proxy_url": PROXY, "proxy_sha256": PROXY_SHA},
+            )
+            with (
+                patch.object(host_mod, "native_module", return_value=FAKE_NATIVE),
+                patch.object(host, "_acquire_native_session", return_value=FakeSession(sse("   "))),
+            ):
+                res = host.request("onboarding-step", step_body("smoke_chat"))
+            assert res["onboarding"]["steps"]["smoke_chat"]["error_code"] == "gemini_inference_invalid_output"
+
+            res = host.request(
+                "onboarding-reset",
+                {"id": ENV_ID, "proxy_id": "px-1", "proxy_url": PROXY, "proxy_sha256": PROXY_SHA},
+            )
+            assert res["onboarding"]["current_step"] == "smoke_chat", "resumes at the failed step"
+            assert res["onboarding"]["steps"]["init"]["status"] == "completed"
+            with (
+                patch.object(host_mod, "native_module", return_value=FAKE_NATIVE),
+                patch.object(host, "_acquire_native_session", return_value=FakeSession(sse("OK"))),
+                patch.object(host, "_schedule_warm_locked"),
+            ):
+                res = host.request("onboarding-step", step_body("smoke_chat"))
+            assert res["onboarding"]["status"] == "completed"
+            assert res["onboarding"]["steps"]["smoke_chat"]["model"] == "gemini-3-flash"
+            host.close()
+
+
+def test_proxy_digest_is_mandatory_and_stale_results_are_discarded():
+    with tempfile.TemporaryDirectory(prefix="gemini-onb-") as tmp:
+        directory = Path(tmp)
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+        ):
+            host = make_host(directory, {ENV_ID: env_record(ENV_ID, 0)})
+            with host.lock:
+                host._onboarding_begin_locked(host.environments[ENV_ID], token_exchange="completed")
+            for bad in (
+                {k: v for k, v in step_body("init").items() if k != "proxy_sha256"},
+                {**step_body("init"), "proxy_sha256": "0" * 64},
+                {**step_body("init"), "proxy_id": "px-other"},
+            ):
+                try:
+                    host.request("onboarding-step", bad)
+                    raise AssertionError("expected refusal")
+                except host_mod.Failure as err:
+                    assert err.status == 409, err.code
+            assert host.environments[ENV_ID]["onboarding"]["steps"]["init"]["status"] == "pending"
+
+            # The environment is re-authorized while init runs: the late result is discarded.
+            def reauthorize_during(uid, proxy_url, method, **kwargs):
+                with host.lock:
+                    env = host.environments[ENV_ID]
+                    host._onboarding_token_exchanged_locked(env)
+                    env["profile"] = PROFILE_B
+                return {"state": "ok", "project_id": "p", "checked_at": host_mod.now()}
+
+            with (
+                patch.object(host_mod, "read_account", side_effect=reauthorize_during),
+                patch.object(host, "_write_onboarding_caches"),
+            ):
+                try:
+                    host.request("onboarding-step", step_body("init"))
+                    raise AssertionError("expected stale conflict")
+                except host_mod.Failure as err:
+                    assert err.code == "gemini_environment_conflict"
+            ob = host.environments[ENV_ID]["onboarding"]
+            assert ob["steps"]["init"]["status"] == "pending"
+            assert ob["status"] == "pending"
+            host.close()
+
+
+def test_restart_marks_running_onboarding_interrupted():
+    with tempfile.TemporaryDirectory(prefix="gemini-onb-") as tmp:
+        directory = Path(tmp)
+        running = {
+            "attempt": "a" * 32,
+            "status": "running",
+            "current_step": "probe_models",
+            "steps": {
+                "token_exchange": {"status": "completed"},
+                "init": {"status": "completed"},
+                "probe_models": {"status": "running"},
+                "smoke_chat": {"status": "pending"},
+            },
+        }
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+        ):
+            host = make_host(directory, {ENV_ID: env_record(ENV_ID, 0, onboarding=running)})
+            ob = host.environments[ENV_ID]["onboarding"]
+            assert ob["status"] == "failed"
+            assert ob["steps"]["probe_models"]["error_code"] == "gemini_onboarding_interrupted"
+            view = host.view(host.environments[ENV_ID])["onboarding"]
+            assert view["current_step"] == "probe_models"
+            # Not stuck busy: a retry resumes at the interrupted step.
+            res = host.request(
+                "onboarding-reset",
+                {"id": ENV_ID, "proxy_id": "px-1", "proxy_url": PROXY, "proxy_sha256": PROXY_SHA},
+            )
+            assert res["onboarding"]["current_step"] == "probe_models"
+            host.close()
+
+
+def test_closing_login_terminal_before_commit_fails_token_exchange_and_keeps_old_profile():
+    with tempfile.TemporaryDirectory(prefix="gemini-onb-") as tmp:
+        directory = Path(tmp)
+        with (
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+            patch.object(host_mod, "Terminal") as term_cls,
+        ):
+            host = make_host(directory, {ENV_ID: env_record(ENV_ID, 0)})
+            term = term_cls.return_value
+            term.session_id = "e" * 32
+            term.login = True
+            term.login_committed = False
+            with patch.object(host, "_schedule_warm_locked"):
+                host._request(
+                    "terminal-start",
+                    {
+                        "id": ENV_ID,
+                        "session_id": "e" * 32,
+                        "cols": 80,
+                        "rows": 24,
+                        "login": True,
+                        "proxy_id": "px-1",
+                        "proxy_url": PROXY,
+                        "proxy_sha256": PROXY_SHA,
+                    },
+                )
+                host._request("terminal-stop", {"id": ENV_ID, "session_id": "e" * 32})
+            term.close.assert_called()
+            ob = host.environments[ENV_ID]["onboarding"]
+            assert ob["status"] == "failed"
+            assert ob["steps"]["token_exchange"]["error_code"] == "gemini_onboarding_interrupted"
+            assert host.environments[ENV_ID]["profile"] == PROFILE_A
+            host.close()
+
+
+def test_pick_onboarding_chat_model_is_deterministic_text_only():
+    pick = host_mod.pick_onboarding_chat_model
+    assert pick(["gemini-3-pro", "gemini-3-flash", "gemini-3-flash-image"]) == "gemini-3-flash"
+    assert pick(["imagen-4", "gemini-3-pro-image", "gemini-embedding-1"]) is None
+    assert pick(["gemini-3-pro", "claude-sonnet-4-6"]) == "gemini-3-pro"
+    assert pick(["gemini-3-pro", "gemini-3-flash"], "gemini-3-pro") == "gemini-3-pro"
+    assert pick(["gemini-3-pro"], "imagen-4") == "gemini-3-pro"
+    assert pick(["gemini-2.5-flash-lite", "gemini-2.5-flash"]) == "gemini-2.5-flash"
+
+
+class NativeFailure(Exception):
+    def __init__(self, code, message=None, upstream_reason=None, validation_url=None):
+        super().__init__(code)
+        self.code = code
+        self.message = message
+        self.upstream_reason = upstream_reason
+        self.validation_url = validation_url
+
+
+def parse_sse(frames):
+    text = []
+    finished = False
+    for frame in frames:
+        for line in frame.split(b"\n"):
+            if line.startswith(b"data: "):
+                payload = json.loads(line[6:])
+                for cand in payload["response"]["candidates"]:
+                    for part in cand["content"]["parts"]:
+                        text.append(part["text"])
+                    finished = finished or cand.get("finishReason") == "STOP"
+    joined = "".join(text)
+    if not finished or not joined.strip():
+        raise NativeFailure("gemini_inference_invalid_output")
+    return {"state": "completed", "text": joined, "usage": {"total_tokens": 4}}
+
+
+# Stands in for gemini_host_native (a root-owned trusted module on a real host).
+FAKE_NATIVE = SimpleNamespace(NativeFailure=NativeFailure, MAX_SSE=1 << 20, parse_sse=parse_sse)
+
+
+def expect_conflict(call):
+    try:
+        call()
+    except host_mod.Failure as error:
+        assert error.status == 409
+        return error.code
+    raise AssertionError("gated operation was accepted")
+
+
+def test_live_gate_contract_and_attempt_exclusion():
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        patch.object(host_mod, "check_root_owned"),
+        patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+    ):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        env = host.environments[ENV_ID]
+        body = step_body("init", from_failed=False, model="gemini-3-pro", internal=True)
+        with patch.object(host, "oauth_runtime_issue", return_value="gemini_sandbox_unavailable"):
+            assert host.request("get", body)["oauth_runtime_issue"] == host.request("list", {})["oauth_runtime_issue"]
+        login = dict(body, login=True, session_id="a" * 32, cols=80, rows=24)
+        for digest in (None, "0" * 64):
+            login["proxy_sha256"] = digest
+            assert expect_conflict(lambda: host.request("terminal-start", login)) == "gemini_proxy_calibration_mismatch"
+        assert host.request("infer-admit", body)["allowed"]
+        ob = host._onboarding_begin_locked(env, token_exchange="completed")
+        ob.update(status="completed", current_step=None)
+        assert host.request("infer-admit", body)["allowed"]
+        for status in ("running", "pending"):
+            if status == "running":
+                host._onboarding_begin_locked(env, token_exchange="running")
+            else:
+                host._onboarding_token_exchanged_locked(env)
+                host.request("onboarding-reset", body)
+            for op in ("infer-target", "infer-admit", "token-refresh", "usage-probe", "test-chat"):
+                expect_conflict(lambda: host.request(op, body))
+            expect_conflict(lambda: host._begin_infer(body))
+            assert not host._clear_eligibility_on_inference_success_locked(ENV_ID, force_verify=True)
+
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold(*args):
+            entered.set()
+            assert release.wait(5)
+            raise TypeError("fixture")
+
+        from concurrent.futures import ThreadPoolExecutor
+        with patch.object(host, "_onboarding_init", side_effect=hold), ThreadPoolExecutor(1) as pool:
+            result = pool.submit(host.request, "onboarding-step", body)
+            try:
+                assert entered.wait(2) and host.running(ENV_ID)
+                for op in ("disable", "proxy-bind", "authorize-rt", "onboarding-reset", "infer-admit"):
+                    expect_conflict(lambda: host.request(op, body))
+                expect_conflict(lambda: host.request("terminal-start", login))
+            finally:
+                release.set()
+            try:
+                result.result(timeout=2)
+            except TypeError:
+                pass  # injected exception must leave a resumable failure
+        assert not host.running(ENV_ID)
+        assert env["onboarding"]["status"] == "failed"
+        env["onboarding"]["status"] = "running"
+        assert host.request("onboarding-reset", body)["onboarding"]["status"] == "pending"
+
+
+def test_secret_vectors_at_rest_and_on_wire():
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        env = host.environments[ENV_ID]
+        host._onboarding_begin_locked(env, token_exchange="completed")
+        for key in ("id_token", "access_token", "refresh_token", "code"):
+            raw = json.dumps({key: "SENTINEL"})
+            host._merge_onboarding_account_locked(env, {
+                "email": PROXY, "principal_email": PROXY, "plan": raw, "region": raw,
+                "project_id": ID_TOKEN, "error_message": raw, "plan_id": ACCESS,
+                "validation_url": "https://accounts.google.com/check?%2563ode=SENTINEL",
+                "appeal_url": "https://support.google.com/check?continue=SENTINEL",
+            })
+            host.save()
+            for data in (host.request("onboarding-get", {"id": ENV_ID}), json.loads(host.state_file.read_text())):
+                assert_no_secret(data)
+                assert "SENTINEL" not in json.dumps(data)
+            assert "SENTINEL" not in host_mod._onboarding_summary_value("reply_preview", raw)
+        assert host_mod._safe_error_action_url("https://accounts.google.com/signin/continue?plt=abc&sarp=1")
+
+
+def test_smoke_deadline_includes_session_start_and_headers():
+    for phase in ("session", "headers", "read"):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(host_mod, "check_root_owned"),
+            patch.object(host_mod, "profile_secrets", side_effect=fake_profile_secrets),
+            patch.object(host_mod, "native_module", return_value=FAKE_NATIVE),
+            patch.object(host_mod, "ONBOARDING_SMOKE_TIMEOUT", 0.1),
+        ):
+            host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0, call_models=["gemini-3-flash"])})
+            env = host.environments[ENV_ID]
+            ob = host._onboarding_begin_locked(env, token_exchange="completed")
+            ob["current_step"] = "smoke_chat"
+            release = threading.Event()
+            session = FakeSession(sse("OK"))
+            opened = session.open_stream
+
+            def acquire(ctx):
+                if phase == "session":
+                    release.wait(2)
+                return session
+
+            def open_stream(*args, **kwargs):
+                conn, resp = opened(*args, **kwargs)
+                conn.abort = release.set
+                kwargs["turn_handle"]["conn"] = conn
+                if phase == "headers":
+                    release.wait(2)
+                if phase == "read":
+                    resp.read1 = lambda _: release.wait(2) and b""
+                return conn, resp
+
+            started = time.monotonic()
+            with patch.object(host, "_acquire_native_session", side_effect=acquire), patch.object(session, "open_stream", side_effect=open_stream):
+                result = host.request("onboarding-step", step_body("smoke_chat"))
+                assert time.monotonic() - started < 1
+                assert result["onboarding"]["steps"]["smoke_chat"]["error_code"] == "gemini_inference_timeout"
+                assert json.loads(host.state_file.read_text())[ENV_ID]["onboarding"]["status"] == "failed"
+                if phase != "session":
+                    assert release.is_set()
+                release.set()
+                while host.running(ENV_ID) and time.monotonic() - started < 1:
+                    time.sleep(0.005)
+                assert not host.running(ENV_ID) and session.cancelled
+                assert host_mod.onboarding_gated(env)
+
+
+if __name__ == "__main__":
+    test_live_gate_contract_and_attempt_exclusion()
+    test_secret_vectors_at_rest_and_on_wire()
+    test_smoke_deadline_includes_session_start_and_headers()
+    test_pick_onboarding_chat_model_is_deterministic_text_only()
+    test_login_flow_gates_then_runs_three_steps_and_releases()
+    test_init_validation_required_keeps_credential_and_retry_resumes()
+    test_seat_unavailable_and_empty_models_fail_without_touching_credential()
+    test_smoke_failure_then_retry_from_failed_step_passes()
+    test_proxy_digest_is_mandatory_and_stale_results_are_discarded()
+    test_restart_marks_running_onboarding_interrupted()
+    test_closing_login_terminal_before_commit_fails_token_exchange_and_keeps_old_profile()
+    print("gemini-host-onboarding: ALL PASS")
