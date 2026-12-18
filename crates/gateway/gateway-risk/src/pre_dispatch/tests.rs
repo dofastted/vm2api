@@ -2399,3 +2399,80 @@ fn vm2_engine_downgrade_clears_block_intercept_while_block_and_pass_preserve_it(
         Some(r#"{"kind":"pass","by":"jev","keyword":"","rule":""}"#)
     );
 }
+
+#[test]
+fn commercial_400_notice_presets_distinguish_unblocked_and_blocked_upstream_400() {
+    let presets = [
+        "commercial_warn",
+        "gentle",
+        "concise",
+        "support",
+        "bilingual",
+        "unknown_preset_fallback",
+    ];
+    for preset in presets {
+        let policy = RiskCopyPolicy {
+            session_block_minutes: 10,
+            commercial_400_notice_enabled: true,
+            commercial_400_preset: preset.to_owned(),
+        };
+
+        let unblocked = resolve_session_block_copy(
+            "upstream_400:tool_pair_broken",
+            None,
+            &policy,
+            false,
+            false,
+        );
+        assert!(
+            unblocked.contains("工具调用历史配对损坏"),
+            "preset {preset} unblocked copy should preserve category label: {unblocked}"
+        );
+        for forbidden in ["封锁", "封禁", "临时保护拦截", "blocked"] {
+            assert!(
+                !unblocked.to_ascii_lowercase().contains(forbidden),
+                "preset {preset} unblocked copy must not claim block ({forbidden}): {unblocked}"
+            );
+        }
+
+        let unblocked_unknown =
+            resolve_session_block_copy("upstream_400:unknown", None, &policy, false, false);
+        assert!(
+            unblocked_unknown.contains("其他上游 400 请求错误"),
+            "preset {preset} unblocked unknown copy should preserve label: {unblocked_unknown}"
+        );
+        for forbidden in ["封锁", "封禁", "临时保护拦截", "blocked"] {
+            assert!(
+                !unblocked_unknown.to_ascii_lowercase().contains(forbidden),
+                "preset {preset} unblocked unknown copy must not claim block ({forbidden}): {unblocked_unknown}"
+            );
+        }
+
+        let blocked =
+            resolve_session_block_copy("upstream_400:tool_pair_broken", None, &policy, true, false);
+        let expected_blocked_marker = match preset {
+            "commercial_warn" | "unknown_preset_fallback" => "临时封锁当前会话",
+            "gentle" => "已临时封锁",
+            "concise" => "已临时封锁",
+            "support" => "已进入临时保护拦截",
+            "bilingual" => "temporarily blocked",
+            _ => unreachable!(),
+        };
+        assert!(
+            blocked.contains(expected_blocked_marker),
+            "preset {preset} blocked copy must preserve original wording ({expected_blocked_marker}): {blocked}"
+        );
+
+        let temp_banned = resolve_session_block_copy(
+            "upstream_400:tool_pair_broken",
+            Some(1_765_620_000_000),
+            &policy,
+            false,
+            false,
+        );
+        assert!(
+            temp_banned.contains(expected_blocked_marker),
+            "preset {preset} timed-ban copy must preserve original wording ({expected_blocked_marker}): {temp_banned}"
+        );
+    }
+}

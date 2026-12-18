@@ -3233,3 +3233,553 @@ pub(super) async fn upstream_refusal_stalled_risk_store_retains_inflight_token_a
 
     srv.abort();
 }
+
+pub(super) async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_risk_store() {
+    use gateway_risk::{UPSTREAM_400_BLOCK_SETTING, UnifiedPreDispatchGate};
+    use gateway_store::{
+        BanRecord, RefusalPolicySnapshot, RiskDataStore, RiskPrincipal, ViolationEvent,
+    };
+    use scheduler_core::{EngineOptions, SchedulerEngine};
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+        PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+    };
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    struct ControllableRiskStore {
+        snapshot: Arc<RefusalPolicySnapshot>,
+        gate_open: Arc<AtomicBool>,
+        gate_notify: Arc<tokio::sync::Notify>,
+        recorded_bans: Arc<Mutex<Vec<String>>>,
+        session_ban_done: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl RiskDataStore for ControllableRiskStore {
+        fn refusal_policy_snapshot(&self) -> Arc<RefusalPolicySnapshot> {
+            Arc::clone(&self.snapshot)
+        }
+        async fn find_device_or_session_ban(
+            &self,
+            _: &RiskPrincipal,
+        ) -> Result<Option<BanRecord>, gateway_store::StoreError> {
+            Ok(None)
+        }
+        async fn record_violation(
+            &self,
+            _: ViolationEvent,
+        ) -> Result<Option<BanRecord>, gateway_store::StoreError> {
+            Ok(None)
+        }
+        async fn record_session_ban(
+            &self,
+            _principal: &RiskPrincipal,
+            session_id: &str,
+            _request_id: &str,
+            reason: &str,
+            ttl_ms: u64,
+            now_ms: u64,
+        ) -> Result<Option<BanRecord>, gateway_store::StoreError> {
+            loop {
+                let notified = self.gate_notify.notified();
+                if self.gate_open.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+            self.recorded_bans
+                .lock()
+                .unwrap()
+                .push(format!("{session_id}:{reason}"));
+            self.session_ban_done.fetch_add(1, Ordering::SeqCst);
+            Ok(Some(BanRecord {
+                scope: CompactString::const_new("session"),
+                key: CompactString::from(session_id),
+                reason: reason.to_owned(),
+                http_status: 400,
+                expires_at_ms: Some(now_ms + ttl_ms),
+            }))
+        }
+    }
+
+    struct StubLicense;
+    impl gateway_risk::CragLicenseVerifier for StubLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    let (base_url, srv_handle) = spawn_qa_mock_server(move |_req| async move {
+        let err_body = serde_json::json!({
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "messages.1: `tool_use` ids were found without `tool_result` blocks immediately after: toolu_01timeout"
+            }
+        });
+        http::Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header("content-type", "application/json")
+            .body(http_body_util::Full::new(Bytes::from(
+                serde_json::to_vec(&err_body).unwrap(),
+            )))
+            .unwrap()
+    })
+    .await;
+
+    let build_runner = |snap: RefusalPolicySnapshot,
+                        gate_open: Arc<AtomicBool>,
+                        gate_notify: Arc<tokio::sync::Notify>,
+                        recorded_bans: Arc<Mutex<Vec<String>>>,
+                        session_ban_done: Arc<AtomicUsize>| {
+        let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+        engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-400-timeout-copy"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("api_endpoint:ant-timeout-copy"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ant-timeout-copy"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 4,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("api_endpoint:ant-timeout-copy"),
+                        node_type: NodeType::ApiEndpoint,
+                        node_id: CompactString::const_new("ant-timeout-copy"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let fleet = Arc::new(QaTestFleetStore {
+            routing: json!({
+                "failover": {
+                    "max_account_switches": 0,
+                    "total_retry_deadline_ms": 150
+                }
+            }),
+            endpoints: vec![make_qa_endpoint(
+                "ant-timeout-copy",
+                &base_url,
+                "anthropic",
+                true,
+            )],
+        });
+        let risk_store = Arc::new(ControllableRiskStore {
+            snapshot: Arc::new(snap),
+            gate_open,
+            gate_notify,
+            recorded_bans,
+            session_ban_done,
+        });
+        FailoverRunner::new(
+            engine,
+            Arc::new(QaTestAuthStore),
+            fleet.clone(),
+            Arc::new(QaTestLogSink),
+            Arc::new(UnifiedPreDispatchGate::new(
+                risk_store as Arc<dyn RiskDataStore>,
+            )),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(StubLicense),
+            )),
+            Arc::new(crate::api_direct::ApiDirectClient::new(
+                Duration::from_secs(5),
+            )),
+        )
+    };
+
+    let make_req = |req_id: &str, sess_id: Option<&str>| {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+        if let Some(sid) = sess_id {
+            hdrs.insert(
+                "x-claude-code-session-id",
+                HeaderValue::from_str(sid).unwrap(),
+            );
+        }
+        UnifiedRequestContext {
+            request_id: CompactString::from(req_id),
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            headers: hdrs,
+            raw_body: Bytes::from(
+                serde_json::to_vec(&json!({
+                    "model": "claude-sonnet-4-6",
+                    "stream": false,
+                    "max_tokens": 64,
+                    "messages": [{ "role": "user", "content": "Hello" }]
+                }))
+                .unwrap(),
+            ),
+            api_key: ApiKeyAuthRecord {
+                id: CompactString::const_new("ak-timeout-copy"),
+                status: CompactString::const_new("active"),
+                tier_policy: Some(json!({ "category": "api" })),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+                ..Default::default()
+            },
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        }
+    };
+
+    // 1) Stalled risk store (timeout) with session_id + session blocking enabled (default):
+    //    background task will still write the session ban, so copy MUST treat session as blocked
+    //    instead of telling the user to retry in the same session.
+    let gate_open = Arc::new(AtomicBool::new(false));
+    let gate_notify = Arc::new(tokio::sync::Notify::new());
+    let recorded_bans = Arc::new(Mutex::new(Vec::new()));
+    let session_ban_done = Arc::new(AtomicUsize::new(0));
+    let mut stalled_snap = RefusalPolicySnapshot::default();
+    stalled_snap.settings.insert(
+        "risk_audit_policy".to_owned(),
+        json!({ "commercial_400_notice_enabled": false }),
+    );
+    let stalled_runner = build_runner(
+        stalled_snap,
+        Arc::clone(&gate_open),
+        Arc::clone(&gate_notify),
+        Arc::clone(&recorded_bans),
+        Arc::clone(&session_ban_done),
+    );
+    let res_stalled = stalled_runner
+        .execute_unified(make_req("req-u400-stalled", Some("sess-stalled-1")))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(imm_stalled) = res_stalled else {
+        panic!("expected immediate 400 on stalled refusal store");
+    };
+    assert_eq!(imm_stalled.status, StatusCode::BAD_REQUEST);
+    let body_stalled = String::from_utf8_lossy(&imm_stalled.body);
+    assert!(
+        body_stalled
+            .contains("此会话因上游 400 错误（工具调用历史配对损坏）已被封锁，请开启新会话。"),
+        "timed-out refusal write with session_id must use blocked copy, got: {body_stalled}"
+    );
+    assert_eq!(session_ban_done.load(Ordering::SeqCst), 0);
+    gate_open.store(true, Ordering::SeqCst);
+    gate_notify.notify_waiters();
+    let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while session_ban_done.load(Ordering::SeqCst) == 0
+        && tokio::time::Instant::now() < wait_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        recorded_bans.lock().unwrap().as_slice(),
+        &["sess-stalled-1:upstream_400:tool_pair_broken".to_owned()]
+    );
+
+    // 2) Confirmed unblocked (upstream 400 session block disabled) with commercial notice OFF:
+    let mut unblocked_off_snap = RefusalPolicySnapshot::default();
+    unblocked_off_snap
+        .settings
+        .insert(UPSTREAM_400_BLOCK_SETTING.to_owned(), json!(false));
+    unblocked_off_snap.settings.insert(
+        "risk_audit_policy".to_owned(),
+        json!({ "commercial_400_notice_enabled": false }),
+    );
+    let unblocked_off_runner = build_runner(
+        unblocked_off_snap,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let res_unblocked_off = unblocked_off_runner
+        .execute_unified(make_req("req-u400-unblocked-off", Some("sess-unblocked-1")))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(imm_unblocked_off) = res_unblocked_off else {
+        panic!("expected immediate 400 on unblocked refusal");
+    };
+    let body_unblocked_off = String::from_utf8_lossy(&imm_unblocked_off.body);
+    assert!(
+        body_unblocked_off.contains(
+            "本次请求因上游 400 错误（工具调用历史配对损坏）被拒绝，请调整请求或开启新会话后重试。"
+        ),
+        "confirmed unblocked copy should not claim session block, got: {body_unblocked_off}"
+    );
+
+    // 3) Confirmed unblocked with commercial notice ON:
+    let mut unblocked_on_snap = RefusalPolicySnapshot::default();
+    unblocked_on_snap
+        .settings
+        .insert(UPSTREAM_400_BLOCK_SETTING.to_owned(), json!(false));
+    unblocked_on_snap.settings.insert(
+        "risk_audit_policy".to_owned(),
+        json!({
+            "commercial_400_notice_enabled": true,
+            "commercial_400_preset": "commercial_warn"
+        }),
+    );
+    let unblocked_on_runner = build_runner(
+        unblocked_on_snap,
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(tokio::sync::Notify::new()),
+        Arc::new(Mutex::new(Vec::new())),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let res_unblocked_on = unblocked_on_runner
+        .execute_unified(make_req("req-u400-unblocked-on", Some("sess-unblocked-2")))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(imm_unblocked_on) = res_unblocked_on else {
+        panic!("expected immediate 400 on commercial unblocked refusal");
+    };
+    let body_unblocked_on = String::from_utf8_lossy(&imm_unblocked_on.body);
+    assert!(
+        body_unblocked_on.contains("工具调用历史配对损坏"),
+        "commercial unblocked copy should keep category label: {body_unblocked_on}"
+    );
+    for forbidden in ["封锁", "封禁", "临时保护拦截", "blocked"] {
+        assert!(
+            !body_unblocked_on.to_ascii_lowercase().contains(forbidden),
+            "commercial unblocked copy must not claim block ({forbidden}): {body_unblocked_on}"
+        );
+    }
+
+    // 4) Stalled risk store (timeout) with commercial notice ON and session blocking enabled:
+    //    background write will persist the session ban, so commercial copy MUST keep blocked wording.
+    let comm_gate_open = Arc::new(AtomicBool::new(false));
+    let comm_gate_notify = Arc::new(tokio::sync::Notify::new());
+    let comm_recorded_bans = Arc::new(Mutex::new(Vec::new()));
+    let comm_ban_done = Arc::new(AtomicUsize::new(0));
+    let mut stalled_comm_snap = RefusalPolicySnapshot::default();
+    stalled_comm_snap.settings.insert(
+        "risk_audit_policy".to_owned(),
+        json!({
+            "commercial_400_notice_enabled": true,
+            "commercial_400_preset": "commercial_warn"
+        }),
+    );
+    let stalled_comm_runner = build_runner(
+        stalled_comm_snap,
+        Arc::clone(&comm_gate_open),
+        Arc::clone(&comm_gate_notify),
+        Arc::clone(&comm_recorded_bans),
+        Arc::clone(&comm_ban_done),
+    );
+    let res_stalled_comm = stalled_comm_runner
+        .execute_unified(make_req("req-u400-stalled-comm", Some("sess-stalled-comm")))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(imm_stalled_comm) = res_stalled_comm else {
+        panic!("expected immediate 400 on stalled commercial refusal");
+    };
+    let body_stalled_comm = String::from_utf8_lossy(&imm_stalled_comm.body);
+    assert!(
+        body_stalled_comm.contains("临时封锁当前会话"),
+        "timed-out commercial refusal with session blocking enabled must use blocked copy, got: {body_stalled_comm}"
+    );
+    comm_gate_open.store(true, Ordering::SeqCst);
+    comm_gate_notify.notify_waiters();
+    let comm_wait_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while comm_ban_done.load(Ordering::SeqCst) == 0
+        && tokio::time::Instant::now() < comm_wait_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        comm_recorded_bans.lock().unwrap().as_slice(),
+        &["sess-stalled-comm:upstream_400:tool_pair_broken".to_owned()]
+    );
+
+    // 5) Timed-out gate when policy has upstream 400 session blocking disabled:
+    //    fallback respects policy intent (`upstream_400_session_block_enabled == false`) and
+    //    keeps unblocked copy.
+    struct StalledBlockDisabledGate {
+        gate_open: Arc<AtomicBool>,
+        gate_notify: Arc<tokio::sync::Notify>,
+    }
+    #[async_trait::async_trait]
+    impl gateway_risk::PreDispatchGate for StalledBlockDisabledGate {
+        async fn evaluate(
+            &self,
+            _: &gateway_risk::PreDispatchInput<'_>,
+        ) -> Result<PreDispatchDecision, gateway_risk::RiskError> {
+            Ok(PreDispatchDecision::Allow)
+        }
+        async fn record_upstream_400_refusal_or_session_ban(
+            &self,
+            _: &gateway_store::RiskPrincipal,
+            _: &str,
+            _: u16,
+            _: Option<&str>,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<Option<gateway_store::BanRecord>, gateway_risk::RiskError> {
+            loop {
+                let notified = self.gate_notify.notified();
+                if self.gate_open.load(Ordering::SeqCst) {
+                    break;
+                }
+                notified.await;
+            }
+            Ok(None)
+        }
+        fn upstream_400_session_block_enabled(&self, _is_policy_refusal: bool) -> bool {
+            false
+        }
+    }
+    let disabled_gate_open = Arc::new(AtomicBool::new(false));
+    let disabled_gate_notify = Arc::new(tokio::sync::Notify::new());
+    let disabled_engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    disabled_engine.set_dataplane_owned_node_types(&[NodeType::ApiEndpoint]);
+    disabled_engine.bootstrap(BootstrapRequest {
+        controller_epoch: CompactString::const_new("ep-400-timeout-disabled"),
+        role: Role::Leader,
+        config_version: Some(1),
+        config_snapshot: ConfigSnapshot {
+            config_version: 1,
+            nodes: vec![BackendNodeConfig {
+                node_key: NodeKey::from("api_endpoint:ant-timeout-disabled"),
+                node_type: NodeType::ApiEndpoint,
+                node_id: CompactString::const_new("ant-timeout-disabled"),
+                provider: Provider::Anthropic,
+                protocol: Some(CompactString::const_new("anthropic")),
+                owner_id: None,
+                plan_tier: None,
+                weight_tier_mode: WeightTierMode::Manual,
+                weight_tier: 1,
+                auto_weight_tier: None,
+                sub_weight: 10,
+                supported_models: vec![],
+                capacity: NodeCapacityConfig {
+                    max_concurrency: 4,
+                    ..Default::default()
+                },
+                enabled: true,
+                temp_unschedulable_until_ms: None,
+                temp_unschedulable_reason: None,
+                quota_override: None,
+                model_allowlist: vec![],
+                active_hours_window: None,
+                account_session_key: None,
+                has_spendable_credits: None,
+                codex_credits_expires_at_ms: None,
+                codex_credits_balance: None,
+            }],
+            pools: vec![PoolConfig {
+                id: CompactString::const_new("__virtual_claude__"),
+                members: vec![PoolMemberConfig {
+                    node_key: NodeKey::from("api_endpoint:ant-timeout-disabled"),
+                    node_type: NodeType::ApiEndpoint,
+                    node_id: CompactString::const_new("ant-timeout-disabled"),
+                    enabled: true,
+                    member_role: MemberRole::Active,
+                    weight_tier_override: None,
+                    sub_weight_override: None,
+                    prompt_mask_override: None,
+                    member_order: 1,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let disabled_fleet = Arc::new(QaTestFleetStore {
+        routing: json!({
+            "failover": {
+                "max_account_switches": 0,
+                "total_retry_deadline_ms": 150
+            }
+        }),
+        endpoints: vec![make_qa_endpoint(
+            "ant-timeout-disabled",
+            &base_url,
+            "anthropic",
+            true,
+        )],
+    });
+    let disabled_runner = FailoverRunner::new(
+        disabled_engine,
+        Arc::new(QaTestAuthStore),
+        disabled_fleet.clone(),
+        Arc::new(QaTestLogSink),
+        Arc::new(StalledBlockDisabledGate {
+            gate_open: Arc::clone(&disabled_gate_open),
+            gate_notify: Arc::clone(&disabled_gate_notify),
+        }),
+        Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::path::PathBuf::from("/virtual"),
+            disabled_fleet,
+            Arc::new(StubLicense),
+        )),
+        Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        )),
+    );
+    let res_disabled = disabled_runner
+        .execute_unified(make_req(
+            "req-u400-timeout-disabled",
+            Some("sess-disabled-1"),
+        ))
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Immediate(imm_disabled) = res_disabled else {
+        panic!("expected immediate 400 on stalled disabled refusal");
+    };
+    let body_disabled = String::from_utf8_lossy(&imm_disabled.body);
+    assert!(
+        body_disabled.contains(
+            "本次请求因上游 400 错误（工具调用历史配对损坏）被拒绝，请调整请求或开启新会话后重试。"
+        ),
+        "timed-out refusal with session blocking disabled should use unblocked copy, got: {body_disabled}"
+    );
+    disabled_gate_open.store(true, Ordering::SeqCst);
+    disabled_gate_notify.notify_waiters();
+
+    srv_handle.abort();
+}

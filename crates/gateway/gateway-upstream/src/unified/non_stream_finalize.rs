@@ -333,7 +333,7 @@ impl FailoverRunner {
                 .await;
             if self.pre_dispatch().has_vm2_engine() {
                 let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
                 self.remember_vm2_upstream_refusal_bounded(
                     inbound_body_json.clone(),
                     flatten_headers_lowercase(&ctx.headers),
@@ -603,7 +603,7 @@ impl FailoverRunner {
                 .await;
             if self.pre_dispatch().has_vm2_engine() {
                 let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
                 self.remember_vm2_upstream_refusal_bounded(
                     inbound_body_json.clone(),
                     flatten_headers_lowercase(&ctx.headers),
