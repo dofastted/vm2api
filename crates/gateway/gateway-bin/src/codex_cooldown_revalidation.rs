@@ -1152,7 +1152,12 @@ mod tests {
     fn boot_codex_engine() -> SchedulerEngine {
         let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
         engine.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
-        engine.bootstrap(scheduler_proto::BootstrapRequest {
+        engine.bootstrap(codex_bootstrap_request());
+        engine
+    }
+
+    fn codex_bootstrap_request() -> scheduler_proto::BootstrapRequest {
+        scheduler_proto::BootstrapRequest {
             controller_epoch: CompactString::const_new("ep-quota-reval-test"),
             role: scheduler_proto::Role::Leader,
             config_version: Some(1),
@@ -1208,8 +1213,35 @@ mod tests {
             initial_telemetry: vec![],
             sticky_reset_watermarks: vec![],
             ..Default::default()
-        });
-        engine
+        }
+    }
+
+    /// A store whose PG is unreachable: every runtime row read fails.
+    fn unreachable_store() -> vm2_store::Store {
+        let pool = gateway_store::build_pg_pool("postgres://127.0.0.1:1/nonexistent", 1)
+            .expect("lazy deadpool");
+        vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool),
+            std::sync::Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        )
+    }
+
+    /// A vms dir holding one slot record; removed by the caller.
+    fn vms_dir_with(tag: &str, vm: &Value) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("codex-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = vm["id"].as_str().unwrap();
+        std::fs::write(
+            dir.join(format!("{id}.json")),
+            serde_json::to_vec(vm).unwrap(),
+        )
+        .unwrap();
+        dir
     }
 
     /// Install a passive traffic reading, the shape that put the slot behind the quota gate.
@@ -1643,28 +1675,9 @@ mod tests {
             1
         );
 
-        let dir = std::env::temp_dir().join(format!(
-            "codex-promotion-reseed-{}-{now}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
         let newer = persisted_codex_vm("vm-test", now - 60_000, 88.0, 41.0);
-        std::fs::write(
-            dir.join("vm-test.json"),
-            serde_json::to_vec(&newer).unwrap(),
-        )
-        .unwrap();
-        let pool = gateway_store::build_pg_pool("postgres://127.0.0.1:1/nonexistent", 1)
-            .expect("lazy deadpool");
-        let store = vm2_store::Store::new(
-            vm2_store::pool::Db::from_pool(pool),
-            std::sync::Arc::new(vm2_store::time::SystemClock),
-            vm2_store::config::CacheConfig {
-                disabled: true,
-                ..vm2_store::config::CacheConfig::from_env()
-            },
-            vm2_store::secure::SecretBox::new(None),
-        );
+        let dir = vms_dir_with("promotion-reseed", &newer);
+        let store = unreachable_store();
         let dataplane = crate::config::DataplanePlatforms {
             codex: true,
             ..crate::config::DataplanePlatforms::off()
@@ -1713,6 +1726,49 @@ mod tests {
         let node = live_node(&engine);
         assert!(
             node.quota_util_5h_pct.abs() < 0.01,
+            "5h: {}",
+            node.quota_util_5h_pct
+        );
+    }
+
+    /// The initial topology sync failed (PG down at boot), so the scheduler has no Codex node
+    /// when the startup seed runs: the seed must land once the topology arrives instead of
+    /// seeding nothing and never retrying.
+    #[tokio::test]
+    async fn startup_seed_waits_for_the_first_topology() {
+        let engine = std::sync::Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::CodexVm]);
+        let now = engine.now_ms();
+        let vm = persisted_codex_vm("vm-test", now - 60_000, 63.0, 29.0);
+        let dir = vms_dir_with("startup-seed-wait", &vm);
+
+        let seed = tokio::spawn(
+            crate::control_plane::seed_scheduler_codex_quota_when_topology_ready(
+                std::sync::Arc::clone(&engine),
+                unreachable_store(),
+                dir.to_str().unwrap().to_owned(),
+            ),
+        );
+        // Long enough for the (refused) runtime row read; a seed that does not wait for the
+        // topology has finished by now, with nothing seeded.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !seed.is_finished(),
+            "the seed must wait for the first topology"
+        );
+        engine.bootstrap(codex_bootstrap_request());
+        let seeded = tokio::time::timeout(std::time::Duration::from_secs(5), seed)
+            .await
+            .expect("seed finishes once the topology is applied")
+            .unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert_eq!(seeded, 1);
+        let node = live_node(&engine);
+        assert!(
+            (node.quota_util_5h_pct - 63.0).abs() < 0.01,
             "5h: {}",
             node.quota_util_5h_pct
         );

@@ -226,7 +226,11 @@ fn seed_scheduler_quota(engine: &SchedulerEngine, book: &AccountQuotaBook) {
 
 /// While the Rust dataplane owns Codex the control plane omits dynamic Codex quota telemetry:
 /// re-enter each slot's persisted GPT quota reading (vm.json merged with `codex_slot_runtime`).
-async fn seed_scheduler_codex_quota(engine: &SchedulerEngine, store: &Vm2Store, vms_dir: &str) {
+async fn seed_scheduler_codex_quota(
+    engine: &SchedulerEngine,
+    store: &Vm2Store,
+    vms_dir: &str,
+) -> usize {
     let runtime_repo = store.codex_slot_runtime();
     let mut slots = Vec::new();
     for (_, rec) in scan_vm_records(vms_dir).0 {
@@ -253,6 +257,33 @@ async fn seed_scheduler_codex_quota(engine: &SchedulerEngine, store: &Vm2Store, 
         seeded,
         "[quota] persisted Codex readings seeded into the scheduler"
     );
+    seeded
+}
+
+/// Whether the scheduler has applied a topology yet (bootstrap or config sync).
+fn scheduler_topology_applied(engine: &SchedulerEngine) -> bool {
+    engine.config_snapshot().config_version() > 0
+}
+
+/// Startup seed of the persisted Codex readings. It only reaches nodes the scheduler already
+/// has, so when the initial topology sync failed (PG down at boot) it waits for the first
+/// topology the retry applies instead of seeding nothing.
+pub(crate) async fn seed_scheduler_codex_quota_when_topology_ready(
+    engine: Arc<SchedulerEngine>,
+    store: Vm2Store,
+    vms_dir: String,
+) -> usize {
+    // Subscribe before checking so a topology applied in between is not missed.
+    let Ok((_, mut events)) = engine.subscribe_events(None) else {
+        return 0;
+    };
+    while !scheduler_topology_applied(&engine) {
+        if let Err(tokio::sync::broadcast::error::RecvError::Closed) = events.recv().await {
+            return 0;
+        }
+    }
+    drop(events);
+    seed_scheduler_codex_quota(&engine, &store, &vms_dir).await
 }
 
 /// Blue-green promotion: re-enter the persisted quota readings the old leader left behind into
@@ -270,7 +301,7 @@ pub(crate) async fn reseed_scheduler_quota_on_promotion(
         seed_scheduler_quota(engine, book);
     }
     if dataplane.codex {
-        seed_scheduler_codex_quota(engine, store, vms_dir).await;
+        let _ = seed_scheduler_codex_quota(engine, store, vms_dir).await;
     }
 }
 
@@ -620,7 +651,17 @@ impl ControlPlaneRuntime {
             seed_scheduler_quota(&engine, &account_quota_book);
         }
         if cfg.dataplane_platforms.codex {
-            seed_scheduler_codex_quota(&engine, &vm2_store, &vm_store.vms_dir()).await;
+            let seed = seed_scheduler_codex_quota_when_topology_ready(
+                Arc::clone(&engine),
+                vm2_store.clone(),
+                vm_store.vms_dir(),
+            );
+            if scheduler_topology_applied(&engine) {
+                seed.await;
+            } else {
+                info!("[quota] no scheduler topology yet; Codex seed deferred to the first sync");
+                tokio::spawn(seed);
+            }
         }
         let _ = routing_hooks.usage_plane.set(Arc::clone(&usage_plane));
         {
