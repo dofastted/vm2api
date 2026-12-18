@@ -979,6 +979,13 @@ const GOOGLE_AI_PLAN_SECTION_TITLE = '官方转发链路（Google AI Plan / pi �
 const GOOGLE_AI_PLAN_SECTION_DESC =
   '纯 Rust 网关实现 Google Interactions API (:createPerUserQuota) 与 PKCE + ES256 DPoP 授权，可作为独立接入点使用，也支持每个 Gemini 账号独立选择官方转发或原生 CRAGGemini。'
 
+function StaticSkeleton({
+  className,
+  ...props
+}: React.ComponentProps<typeof Skeleton>) {
+  return <Skeleton className={cn('animate-none', className)} {...props} />
+}
+
 function GoogleAiPlanLoadingSkeleton() {
   return (
     <div id='gemini-google-ai-plan' aria-busy='true'>
@@ -989,15 +996,15 @@ function GoogleAiPlanLoadingSkeleton() {
         aside={
           <div className='flex items-center gap-1.5'>
             <Badge variant='secondary'>Rust Native</Badge>
-            <Skeleton className='h-5 w-16 rounded-full' />
+            <StaticSkeleton className='h-5 w-16 rounded-full' />
           </div>
         }
       >
         <div className='space-y-4'>
           <div className='space-y-2 rounded-lg border bg-background/60 p-3'>
             <div className='flex flex-wrap items-center justify-between gap-2'>
-              <Skeleton className='h-4 w-72 max-w-full' />
-              <Skeleton className='h-4 w-56 max-w-full' />
+              <StaticSkeleton className='h-4 w-72 max-w-full' />
+              <StaticSkeleton className='h-4 w-56 max-w-full' />
             </div>
             <div className='grid gap-1.5'>
               {Array.from({ length: 6 }).map((_, index) => (
@@ -1005,8 +1012,8 @@ function GoogleAiPlanLoadingSkeleton() {
                   key={`gap-endpoint-skeleton-${index}`}
                   className='flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5'
                 >
-                  <Skeleton className='h-4 w-64 max-w-full' />
-                  <Skeleton className='h-6 w-12 shrink-0' />
+                  <StaticSkeleton className='h-4 w-64 max-w-full' />
+                  <StaticSkeleton className='h-6 w-12 shrink-0' />
                 </div>
               ))}
             </div>
@@ -1014,78 +1021,78 @@ function GoogleAiPlanLoadingSkeleton() {
 
           <div className='flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3'>
             <div className='min-w-32 flex-1 space-y-1.5'>
-              <Skeleton className='h-4 w-28' />
-              <Skeleton className='h-4 w-96 max-w-full' />
+              <StaticSkeleton className='h-4 w-28' />
+              <StaticSkeleton className='h-4 w-96 max-w-full' />
             </div>
-            <Skeleton className='ms-auto h-5 w-9 shrink-0 rounded-full' />
+            <StaticSkeleton className='ms-auto h-5 w-9 shrink-0 rounded-full' />
           </div>
 
           <div className='flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-3'>
             <div className='min-w-32 flex-1 space-y-1.5'>
-              <Skeleton className='h-4 w-28' />
-              <Skeleton className='h-4 w-72 max-w-full' />
+              <StaticSkeleton className='h-4 w-28' />
+              <StaticSkeleton className='h-4 w-72 max-w-full' />
             </div>
             <div className='ms-auto flex flex-wrap gap-1.5'>
-              <Skeleton className='h-7 w-24' />
-              <Skeleton className='h-7 w-24' />
-              <Skeleton className='h-7 w-24' />
+              <StaticSkeleton className='h-7 w-24' />
+              <StaticSkeleton className='h-7 w-24' />
+              <StaticSkeleton className='h-7 w-24' />
             </div>
           </div>
 
           <div className='grid gap-3 md:grid-cols-2'>
             {Array.from({ length: 4 }).map((_, index) => (
               <div key={`gap-field-skeleton-${index}`} className='space-y-1.5'>
-                <Skeleton className='h-4 w-44 max-w-full' />
-                <Skeleton className='h-8 w-full' />
+                <StaticSkeleton className='h-4 w-44 max-w-full' />
+                <StaticSkeleton className='h-8 w-full' />
               </div>
             ))}
           </div>
 
           <div className='space-y-2'>
-            <Skeleton className='h-4 w-36' />
+            <StaticSkeleton className='h-4 w-36' />
             <div className='flex flex-wrap gap-1.5'>
-              <Skeleton className='h-7 w-20' />
-              <Skeleton className='h-7 w-20' />
-              <Skeleton className='h-7 w-20' />
-              <Skeleton className='h-7 w-20' />
+              <StaticSkeleton className='h-7 w-20' />
+              <StaticSkeleton className='h-7 w-20' />
+              <StaticSkeleton className='h-7 w-20' />
+              <StaticSkeleton className='h-7 w-20' />
             </div>
           </div>
 
           <div className='space-y-1.5'>
-            <Skeleton className='h-4 w-64 max-w-full' />
-            <Skeleton className='h-16 w-full' />
+            <StaticSkeleton className='h-4 w-64 max-w-full' />
+            <StaticSkeleton className='h-16 w-full' />
           </div>
 
           <div className='grid gap-3 md:grid-cols-3'>
             <div className='space-y-1'>
-              <Skeleton className='h-4 w-28' />
-              <Skeleton className='h-3.5 w-48 max-w-full' />
-              <Skeleton className='h-8 w-full' />
+              <StaticSkeleton className='h-4 w-28' />
+              <StaticSkeleton className='h-3.5 w-48 max-w-full' />
+              <StaticSkeleton className='h-8 w-full' />
             </div>
             <div className='space-y-1'>
-              <Skeleton className='h-4 w-28' />
-              <Skeleton className='h-8 w-full' />
+              <StaticSkeleton className='h-4 w-28' />
+              <StaticSkeleton className='h-8 w-full' />
             </div>
             <div className='space-y-1'>
-              <Skeleton className='h-4 w-28' />
-              <Skeleton className='h-8 w-full' />
+              <StaticSkeleton className='h-4 w-28' />
+              <StaticSkeleton className='h-8 w-full' />
             </div>
           </div>
 
           <div className='flex justify-end'>
-            <Skeleton className='h-8 w-32' />
+            <StaticSkeleton className='h-8 w-32' />
           </div>
 
           <div className='space-y-3 border-t pt-4'>
             <div className='space-y-1.5'>
-              <Skeleton className='h-5 w-72 max-w-full' />
-              <Skeleton className='h-4 w-96 max-w-full' />
-              <Skeleton className='h-14 w-full rounded-md' />
+              <StaticSkeleton className='h-5 w-72 max-w-full' />
+              <StaticSkeleton className='h-4 w-96 max-w-full' />
+              <StaticSkeleton className='h-14 w-full rounded-md' />
             </div>
             <div className='flex flex-wrap gap-2'>
-              <Skeleton className='h-8 min-w-44 flex-1' />
-              <Skeleton className='h-8 min-w-60 flex-1' />
-              <Skeleton className='h-8 w-28' />
+              <StaticSkeleton className='h-8 min-w-44 flex-1' />
+              <StaticSkeleton className='h-8 min-w-60 flex-1' />
+              <StaticSkeleton className='h-8 w-28' />
             </div>
           </div>
         </div>

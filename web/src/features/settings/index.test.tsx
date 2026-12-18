@@ -86,6 +86,23 @@ describe('settings log boundary', () => {
       queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
     }
   })
+
+  it('uses static skeleton wrapper without 2s pulse animation while routing is loading', () => {
+    queryMockState.tab = 'sticky'
+    queryMockState.isLoading = true
+    queryMockState.data = undefined
+    try {
+      const html = renderToStaticMarkup(<SettingsPage />)
+      expect(html).toContain('data-slot="skeleton"')
+      expect(html).toContain(
+        '[&amp;_[data-slot=&#x27;skeleton&#x27;]]:animate-none'
+      )
+    } finally {
+      queryMockState.tab = 'logs'
+      queryMockState.isLoading = false
+      queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
+    }
+  })
 })
 
 describe('PoolLivePanel queue depth deduplication and 0-based schedule_rank', () => {

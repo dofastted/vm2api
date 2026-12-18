@@ -121,6 +121,14 @@ const ThinkingSignaturesPane = lazy(() =>
   }))
 )
 
+function StaticSettingsSkeleton() {
+  return (
+    <div className="[&_[data-slot='skeleton']]:animate-none">
+      <SettingsSkeleton />
+    </div>
+  )
+}
+
 export function SettingsPage() {
   const { tab: raw } = useParams({ from: '/_authenticated/settings/$tab' })
   const tab = settingsTabId(raw)
@@ -288,9 +296,9 @@ export function SettingsPage() {
           <QueryGate
             loading={!isNonRoutingTab && routing.isLoading}
             error={isNonRoutingTab ? null : routing.error}
-            skeleton={<SettingsSkeleton />}
+            skeleton={<StaticSettingsSkeleton />}
           >
-            <Suspense fallback={<SettingsSkeleton />}>
+            <Suspense fallback={<StaticSettingsSkeleton />}>
               <div
                 key={`${tab}:${discardKey}`}
                 className='animate-settings-pane-in space-y-3'
