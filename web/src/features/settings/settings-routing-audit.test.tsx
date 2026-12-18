@@ -482,6 +482,30 @@ describe('P2-06 & P2-07: QuotaTierPane exhaustion ordering and KIN_MAX_BODY ceil
     expect(html).toContain('KIN_MAX_BODY 上限（32 MiB）')
     expect(html).toContain('codex-kernel 在下次空闲请求时应用新上限')
   })
+
+  it.each([
+    [128, 128, true],
+    [128, undefined, true],
+    [128, 64, false],
+    [64, 128, false],
+  ] as const)(
+    'shows the CRAG SHM limit only above 64 MiB (setting %s, process %s)',
+    (configured, ceiling, visible) => {
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={new QueryClient()}>
+          <RequestSizePane
+            failover={{ max_request_mib: configured }}
+            maxBodyMib={ceiling}
+            onFailoverChange={() => {}}
+          />
+        </QueryClientProvider>
+      )
+      expect(html.includes('Claude CRAG 的 SHM 传输上限为 64 MiB')).toBe(
+        visible
+      )
+      if (visible) expect(html).toContain('128 MiB')
+    }
+  )
 })
 
 describe('P2-08: OpenaiPane catalog version validation and empty-on-blur fallback', () => {
