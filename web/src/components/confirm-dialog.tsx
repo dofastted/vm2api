@@ -49,9 +49,8 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
 
   const contentRef = useRef<HTMLDivElement>(null)
   const restoreFocusRef = useRef<HTMLElement | null>(null)
-  const explicitReturnFocusRef = useRef<React.RefObject<HTMLElement | null> | null>(
-    null
-  )
+  const explicitReturnFocusRef =
+    useRef<React.RefObject<HTMLElement | null> | null>(null)
   const fallbackFocusRef = useRef<HTMLElement[]>([])
 
   useEffect(() => {
@@ -161,7 +160,10 @@ function isFocusableTarget(
   ) {
     return false
   }
-  if (typeof el.getClientRects === 'function' && el.getClientRects().length === 0)
+  if (
+    typeof el.getClientRects === 'function' &&
+    el.getClientRects().length === 0
+  )
     return false
   if (
     typeof getComputedStyle === 'function' &&

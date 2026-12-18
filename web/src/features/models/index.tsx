@@ -124,6 +124,13 @@ export function ModelsPage() {
     setSavedSnap(JSON.stringify(pol))
   }, [q.data])
 
+  useEffect(() => {
+    activePlatformTabRef.current =
+      platformTabsRef.current?.querySelector<HTMLElement>(
+        '[role="tab"][aria-selected="true"]'
+      ) ?? null
+  }, [catalogPlatform, pageTab, q.isLoading])
+
   const all = useMemo(() => listModelEntries(draft), [draft])
   const effectiveIds = useMemo(() => {
     const ids = new Set<string>()
@@ -364,6 +371,10 @@ export function ModelsPage() {
   }
 
   function applyPlatformSwitch(next: ModelPlatform) {
+    const nextTab = platformTabsRef.current?.querySelector<HTMLElement>(
+      `[data-platform="${next}"]`
+    )
+    if (nextTab) activePlatformTabRef.current = nextTab
     setCatalogPlatform(next)
     setQtext('')
     setFamily('all')
@@ -377,7 +388,7 @@ export function ModelsPage() {
       activePlatformTabRef.current =
         platformTabsRef.current?.querySelector<HTMLElement>(
           '[role="tab"][aria-selected="true"]'
-        ) ?? null
+        ) ?? activePlatformTabRef.current
       setPendingConfirm({ kind: 'platform', next })
       return
     }
@@ -560,18 +571,21 @@ export function ModelsPage() {
                       <TabsList ref={platformTabsRef} aria-label='模型平台'>
                         <TabsTrigger
                           value='anthropic'
+                          data-platform='anthropic'
                           className='cursor-pointer px-4'
                         >
                           Anthropic
                         </TabsTrigger>
                         <TabsTrigger
                           value='openai'
+                          data-platform='openai'
                           className='cursor-pointer px-4'
                         >
                           OpenAI
                         </TabsTrigger>
                         <TabsTrigger
                           value='google'
+                          data-platform='google'
                           className='cursor-pointer px-4'
                         >
                           Google

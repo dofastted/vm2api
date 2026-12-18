@@ -40,7 +40,13 @@ const modelsHarness = vi.hoisted(() => ({
     onOpenChange: (open: boolean) => void
     handleConfirm?: () => void
   }>,
+  renderClosingContent: false,
+  alertOpenChange: null as null | ((open: boolean) => void),
+  alertOpenAutoFocus: null as
+    null | ((event: { preventDefault: () => void }) => void),
   alertCloseAutoFocus: null as
+    null | ((event: { preventDefault: () => void }) => void),
+  alertEscapeKeyDown: null as
     null | ((event: { preventDefault: () => void }) => void),
   buttonClicks: [] as Array<{
     label: string
@@ -179,19 +185,33 @@ vi.mock('@/components/confirm-dialog', async (importOriginal) => {
 vi.mock('@/components/ui/alert-dialog', () => ({
   AlertDialog: ({
     open,
+    onOpenChange,
     children,
   }: {
     open?: boolean
+    onOpenChange?: (open: boolean) => void
     children?: ReactNode
-  }) => (open ? <div data-slot='alert-dialog'>{children}</div> : null),
+  }) => {
+    modelsHarness.alertOpenChange = onOpenChange ?? null
+    if (open) return <div data-slot='alert-dialog'>{children}</div>
+    return modelsHarness.renderClosingContent ? (
+      <div data-slot='alert-dialog-closing'>{children}</div>
+    ) : null
+  },
   AlertDialogContent: ({
     children,
+    onOpenAutoFocus,
     onCloseAutoFocus,
+    onEscapeKeyDown,
   }: {
     children?: ReactNode
+    onOpenAutoFocus?: (event: { preventDefault: () => void }) => void
     onCloseAutoFocus?: (event: { preventDefault: () => void }) => void
+    onEscapeKeyDown?: (event: { preventDefault: () => void }) => void
   }) => {
+    modelsHarness.alertOpenAutoFocus = onOpenAutoFocus ?? null
     modelsHarness.alertCloseAutoFocus = onCloseAutoFocus ?? null
+    modelsHarness.alertEscapeKeyDown = onEscapeKeyDown ?? null
     return <div data-slot='alert-dialog-content'>{children}</div>
   },
   AlertDialogHeader: ({ children }: { children?: ReactNode }) => (
@@ -587,11 +607,60 @@ describe('Google Gemini model row', () => {
     })
     client.setQueryData(['panel', 'pricing'], { policy: {} })
 
-    const activeTabNode = { id: 'tab-anthropic' }
+    class FakeTabEl {
+      id: string
+      isConnected = true
+      disabled = false
+      onFocusActivate?: () => void
+      focus = vi.fn()
+      constructor(id: string) {
+        this.id = id
+      }
+      hasAttribute() {
+        return false
+      }
+      getAttribute() {
+        return null
+      }
+      getClientRects() {
+        return [{}]
+      }
+    }
+    const anthropicTabEl = new FakeTabEl('tab-anthropic')
+    const openaiTabEl = new FakeTabEl('tab-openai')
+    const googleTabEl = new FakeTabEl('tab-google')
+    let currentPlatform: 'anthropic' | 'openai' | 'google' = 'anthropic'
+    let activeEl: FakeTabEl = anthropicTabEl
+    for (const tab of [anthropicTabEl, openaiTabEl, googleTabEl]) {
+      tab.focus = vi.fn(() => {
+        activeEl = tab
+        tab.onFocusActivate?.()
+      })
+    }
+    vi.stubGlobal('HTMLElement', FakeTabEl)
+    vi.stubGlobal('getComputedStyle', () => ({ visibility: 'visible' }))
+    vi.stubGlobal('document', {
+      body: new FakeTabEl('body'),
+      get activeElement() {
+        return activeEl
+      },
+      querySelectorAll: () => [],
+      getElementById: () => null,
+      querySelector: () => null,
+    })
+
     modelsHarness.platformTabsElement = {
-      querySelector: vi.fn((selector: string) =>
-        selector === '[role="tab"][aria-selected="true"]' ? activeTabNode : null
-      ),
+      querySelector: vi.fn((selector: string) => {
+        if (selector === '[data-platform="anthropic"]') return anthropicTabEl
+        if (selector === '[data-platform="openai"]') return openaiTabEl
+        if (selector === '[data-platform="google"]') return googleTabEl
+        if (selector === '[role="tab"][aria-selected="true"]') {
+          if (currentPlatform === 'openai') return openaiTabEl
+          if (currentPlatform === 'google') return googleTabEl
+          return anthropicTabEl
+        }
+        return null
+      }),
     }
     modelsHarness.hooks = {
       values: [],
@@ -607,7 +676,7 @@ describe('Google Gemini model row', () => {
     modelsHarness.proceedSpy.mockReset()
     modelsHarness.resetSpy.mockReset()
 
-    const renderPage = () => {
+    const renderPage = (opts?: { closingFrame?: boolean }) => {
       modelsHarness.hooks!.cursor = 0
       modelsHarness.hooks!.refCursor = 0
       modelsHarness.hooks!.effectCursor = 0
@@ -616,16 +685,37 @@ describe('Google Gemini model row', () => {
       modelsHarness.dialogs.length = 0
       modelsHarness.tabsProps.length = 0
       modelsHarness.mutations.length = 0
+      modelsHarness.renderClosingContent = Boolean(opts?.closingFrame)
       const html = renderToStaticMarkup(
         <QueryClientProvider client={client}>
           <ModelsPage />
         </QueryClientProvider>
       )
+      modelsHarness.renderClosingContent = false
+      const plat = modelsHarness.tabsProps.find((t) =>
+        ['anthropic', 'openai', 'google'].includes(t.value ?? '')
+      )?.value
+      if (plat === 'anthropic' || plat === 'openai' || plat === 'google') {
+        currentPlatform = plat
+      }
       while (modelsHarness.pendingEffects.length > 0) {
         const fx = modelsHarness.pendingEffects.shift()
         fx?.()
       }
       return html
+    }
+
+    const platformTabs = () =>
+      modelsHarness.tabsProps.find((t) =>
+        ['anthropic', 'openai', 'google'].includes(t.value ?? '')
+      )
+    openaiTabEl.onFocusActivate = () => {
+      if (currentPlatform !== 'openai')
+        platformTabs()?.onValueChange?.('openai')
+    }
+    googleTabEl.onFocusActivate = () => {
+      if (currentPlatform !== 'google')
+        platformTabs()?.onValueChange?.('google')
     }
 
     const assertDialogButtonDisabled = (html: string, label: string) => {
@@ -669,24 +759,66 @@ describe('Google Gemini model row', () => {
       renderPage()
       expect(modelsHarness.dialogs[1]?.open).toBe(true)
 
-      // 2. Platform switch confirmation cancels back to active tab ref, or confirms switch
-      const platformTabs = () =>
-        modelsHarness.tabsProps.find((t) =>
-          ['anthropic', 'openai', 'google'].includes(t.value ?? '')
-        )
+      // 2. Platform switch confirmation cancels back to active tab ref on closing frame, or confirms to new active tab
+      activeEl = openaiTabEl
       platformTabs()?.onValueChange?.('openai')
-      renderPage()
+      const openSwitchHtml = renderPage()
       expect(apiSpy).not.toHaveBeenCalled()
+      expect(openSwitchHtml.match(/data-slot="alert-dialog"/g)?.length).toBe(1)
       const platformDialog = modelsHarness.confirmDialogs.find(
         (d) => d.title === '切换号池？'
       )
       expect(platformDialog?.open).toBe(true)
       expect(platformDialog?.confirmText).toBe('切换号池')
-      expect(platformDialog?.returnFocusRef?.current).toBe(activeTabNode)
+      expect(platformDialog?.returnFocusRef?.current).toBe(anthropicTabEl)
       expect(platformTabs()?.value).toBe('anthropic')
-      platformDialog?.onOpenChange(false)
+      modelsHarness.alertOpenAutoFocus?.({ preventDefault: vi.fn() })
+
+      // Cancel once: simulate real closing frame (returnFocusRef becomes undefined) and execute closing onCloseAutoFocus
+      anthropicTabEl.focus.mockClear()
+      openaiTabEl.focus.mockClear()
+      modelsHarness.alertOpenChange?.(false)
+      renderPage({ closingFrame: true })
+      const cancelClosingDialog = modelsHarness.confirmDialogs[0]
+      expect(cancelClosingDialog?.open).toBe(false)
+      expect(cancelClosingDialog?.returnFocusRef).toBeUndefined()
+      const cancelCloseEvent = { preventDefault: vi.fn() }
+      modelsHarness.alertCloseAutoFocus?.(cancelCloseEvent)
+      expect(cancelCloseEvent.preventDefault).toHaveBeenCalled()
+      expect(anthropicTabEl.focus).toHaveBeenCalledWith({
+        preventScroll: true,
+      })
+      expect(openaiTabEl.focus).not.toHaveBeenCalled()
+
+      const afterCancelHtml = renderPage()
+      expect(afterCancelHtml).not.toContain('data-slot="alert-dialog"')
+      expect(afterCancelHtml).toContain('有未保存更改')
+      expect(platformTabs()?.value).toBe('anthropic')
+      expect(activeEl).toBe(anthropicTabEl)
+
+      // Confirm platform switch: open again -> confirm -> closing frame focuses newly selected OpenAI tab
+      activeEl = openaiTabEl
+      platformTabs()?.onValueChange?.('openai')
       renderPage()
-      expect(platformTabs()?.value).toBe('anthropic')
+      modelsHarness.alertOpenAutoFocus?.({ preventDefault: vi.fn() })
+      openaiTabEl.focus.mockClear()
+      modelsHarness.confirmDialogs
+        .find((d) => d.title === '切换号池？')
+        ?.handleConfirm?.()
+      renderPage({ closingFrame: true })
+      modelsHarness.alertCloseAutoFocus?.({ preventDefault: vi.fn() })
+      expect(openaiTabEl.focus).toHaveBeenCalledWith({ preventScroll: true })
+      expect(activeEl).toBe(openaiTabEl)
+      const afterConfirmHtml = renderPage()
+      expect(afterConfirmHtml).not.toContain('data-slot="alert-dialog"')
+      expect(platformTabs()?.value).toBe('openai')
+
+      // Switch back to anthropic (now clean) and make dirty again for reset / sync checks
+      platformTabs()?.onValueChange?.('anthropic')
+      renderPage()
+      renderPage()
+      modelsHarness.buttonClicks.find((b) => b.label === '反选')?.onClick?.()
+      renderPage()
 
       // 3. Reset confirmation & dialog-scoped isLoading lock
       modelsHarness.buttonClicks
@@ -969,7 +1101,7 @@ describe('Google Gemini model row', () => {
     }
   })
 
-  it('ConfirmDialog restores focus to trigger, adjacent sibling when removed, or explicit returnFocusRef', async () => {
+  it('ConfirmDialog restores focus to trigger, adjacent sibling or main when removed, explicit returnFocusRef on closing frame, and blocks Esc while loading', () => {
     class FakeEl {
       isConnected = true
       visible = true
@@ -1016,69 +1148,109 @@ describe('Google Gemini model row', () => {
 
     const renderDlg = (
       open: boolean,
-      returnFocusRef?: React.RefObject<HTMLElement | null>
+      returnFocusRef?: React.RefObject<HTMLElement | null>,
+      opts?: {
+        closingFrame?: boolean
+        isLoading?: boolean
+        onOpenChange?: (next: boolean) => void
+      }
     ) => {
       modelsHarness.hooks!.cursor = 0
       modelsHarness.hooks!.refCursor = 0
       modelsHarness.hooks!.effectCursor = 0
+      modelsHarness.alertOpenChange = null
+      modelsHarness.alertOpenAutoFocus = null
       modelsHarness.alertCloseAutoFocus = null
-      renderToStaticMarkup(
+      modelsHarness.alertEscapeKeyDown = null
+      modelsHarness.renderClosingContent = Boolean(opts?.closingFrame)
+      const html = renderToStaticMarkup(
         <ConfirmDialog
           open={open}
-          onOpenChange={() => {}}
+          onOpenChange={opts?.onOpenChange ?? (() => {})}
           title='确认操作'
           desc='描述'
+          isLoading={opts?.isLoading}
           returnFocusRef={returnFocusRef}
           handleConfirm={() => {}}
         />
       )
+      modelsHarness.renderClosingContent = false
       while (modelsHarness.pendingEffects.length > 0) {
         const fx = modelsHarness.pendingEffects.shift()
         fx?.()
       }
+      return html
     }
 
     try {
-      // Case 1: returns focus to active trigger on close
+      // Case 1: returns focus to active trigger on closing frame
       renderDlg(false)
       activeEl = triggerEl
       focusableList = [triggerEl, siblingEl]
       renderDlg(true)
-      const closeFn1 = modelsHarness.alertCloseAutoFocus
-      renderDlg(false)
+      modelsHarness.alertOpenAutoFocus?.({ preventDefault: vi.fn() })
+      renderDlg(false, undefined, { closingFrame: true })
       const preventDefault = vi.fn()
-      closeFn1?.({ preventDefault })
-      await new Promise((r) => queueMicrotask(() => r(undefined)))
+      modelsHarness.alertCloseAutoFocus?.({ preventDefault })
       expect(preventDefault).toHaveBeenCalled()
-      expect(triggerEl.focus).toHaveBeenCalledTimes(1)
+      expect(triggerEl.focus).toHaveBeenCalledWith({ preventScroll: true })
 
-      // Case 2: trigger removed from DOM -> falls back to adjacent sibling
+      // Case 2: trigger removed from DOM -> falls back to adjacent sibling, then main when siblings gone
       triggerEl.focus.mockClear()
       triggerEl.isConnected = true
+      siblingEl.isConnected = true
       renderDlg(true)
-      const closeFn2 = modelsHarness.alertCloseAutoFocus
+      modelsHarness.alertOpenAutoFocus?.({ preventDefault: vi.fn() })
       triggerEl.isConnected = false
-      renderDlg(false)
-      closeFn2?.({ preventDefault: vi.fn() })
-      await new Promise((r) => queueMicrotask(() => r(undefined)))
+      renderDlg(false, undefined, { closingFrame: true })
+      modelsHarness.alertCloseAutoFocus?.({ preventDefault: vi.fn() })
       expect(triggerEl.focus).not.toHaveBeenCalled()
-      expect(siblingEl.focus).toHaveBeenCalledTimes(1)
+      expect(siblingEl.focus).toHaveBeenCalledWith({ preventScroll: true })
 
-      // Case 3: explicit returnFocusRef overrides activeElement (platform tabs case)
+      siblingEl.isConnected = false
+      triggerEl.isConnected = true
+      renderDlg(true)
+      modelsHarness.alertOpenAutoFocus?.({ preventDefault: vi.fn() })
+      triggerEl.isConnected = false
+      renderDlg(false, undefined, { closingFrame: true })
+      modelsHarness.alertCloseAutoFocus?.({ preventDefault: vi.fn() })
+      expect(mainEl.focus).toHaveBeenCalledWith({ preventScroll: true })
+
+      // Case 3: explicit returnFocusRef captured at open still works when closing frame receives undefined
       const explicitRef = {
         current: explicitTabEl as unknown as HTMLElement,
       }
+      activeEl = triggerEl
       renderDlg(true, explicitRef)
-      const closeFn3 = modelsHarness.alertCloseAutoFocus
-      renderDlg(false, explicitRef)
-      closeFn3?.({ preventDefault: vi.fn() })
-      await new Promise((r) => queueMicrotask(() => r(undefined)))
-      expect(explicitTabEl.focus).toHaveBeenCalledTimes(1)
+      modelsHarness.alertOpenAutoFocus?.({ preventDefault: vi.fn() })
+      renderDlg(false, undefined, { closingFrame: true })
+      modelsHarness.alertCloseAutoFocus?.({ preventDefault: vi.fn() })
+      expect(explicitTabEl.focus).toHaveBeenCalledWith({ preventScroll: true })
+
+      // Case 4: while isLoading, button is disabled and Esc/onOpenChange(false) are blocked
+      const onOpenChange = vi.fn()
+      const loadingHtml = renderDlg(true, undefined, {
+        isLoading: true,
+        onOpenChange,
+      })
+      const confirmBtn = loadingHtml
+        .match(/<button\b[^>]*>[\s\S]*?<\/button>/g)
+        ?.find((b) => b.includes('确认'))
+      expect(confirmBtn).toContain('disabled=""')
+      const escEvent = { preventDefault: vi.fn() }
+      modelsHarness.alertEscapeKeyDown?.(escEvent)
+      expect(escEvent.preventDefault).toHaveBeenCalledTimes(1)
+      modelsHarness.alertOpenChange?.(false)
+      expect(onOpenChange).not.toHaveBeenCalled()
     } finally {
       modelsHarness.hooks = null
       modelsHarness.runEffects = false
       modelsHarness.pendingEffects.length = 0
+      modelsHarness.renderClosingContent = false
+      modelsHarness.alertOpenChange = null
+      modelsHarness.alertOpenAutoFocus = null
       modelsHarness.alertCloseAutoFocus = null
+      modelsHarness.alertEscapeKeyDown = null
       vi.unstubAllGlobals()
     }
   })
