@@ -2198,15 +2198,15 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
 
     let sse_win_restore = concat!(
         "event: message_start\n",
-        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s3\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s3\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"container\":{\"id\":\"cntr_s3_01\",\"expires_at\":\"2026-12-31T00:00:00Z\"},\"stop_details\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
         "event: content_block_start\n",
         "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
         "event: content_block_delta\n",
-        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked /home/kvmdev/work/win-repo/src/lib.rs, memory /home/kvmdev/.claude/projects/-home-kvmdev-work-win-repo/memory/MEMORY.md and /home/kvmdev/.claude/projects/-home-kvmdev/memory/MEMORY.md\"}}\n\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checked /home/kvmdev/work/win-repo/src/lib.rs, memory /home/kvmdev/.claude/projects/-home-kvmdev-work-win-repo/memory/MEMORY.md, legacy workRoot /home/kvmdev/.claude/projects/-home-kvmdev-work/memory/MEMORY.md and /home/kvmdev/.claude/projects/-home-kvmdev/memory/MEMORY.md\"}}\n\n",
         "event: content_block_stop\n",
         "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
         "event: content_block_start\n",
-        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01s3\",\"name\":\"Read\",\"input\":{}}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01s3\",\"name\":\"Read\",\"input\":{},\"caller\":{\"type\":\"direct\"}}}\n\n",
         "event: content_block_delta\n",
         "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/home/kvmdev/work/win-\"}}\n\n",
         "event: content_block_delta\n",
@@ -2214,7 +2214,7 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         "event: content_block_stop\n",
         "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
         "event: message_delta\n",
-        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":12}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null,\"stop_details\":{\"type\":\"end_turn\",\"category\":\"normal\"}},\"context_management\":{\"applied_edits\":[{\"type\":\"clear_tool_uses_20250919\"}]},\"usage\":{\"output_tokens\":12}}\n\n",
         "event: message_stop\n",
         "data: {\"type\":\"message_stop\"}\n\n",
     );
@@ -2383,7 +2383,7 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
         serde_json::to_vec(&json!({
             "model": "claude-sonnet-4-6",
             "stream": false,
-            "max_tokens": 512,
+            "max_tokens": 64000,
             "system": [
                 { "type": "text", "text": "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32\n - Timezone: Europe/Berlin\n - Language: de-DE" },
                 { "type": "text", "text": "# Memory\n\nYou have a persistent file-based memory at `C:\\Users\\bob\\.claude\\projects\\C--Users-bob-win-repo\\memory\\`." }
@@ -2399,7 +2399,7 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             method: "POST".to_owned(),
             path: "/v1/messages".to_owned(),
             endpoint_kind: InboundEndpointKind::AnthropicMessages,
-            headers: leak_hdrs,
+            headers: leak_hdrs.clone(),
             raw_body: win_body,
             api_key: api_key.clone(),
             client_ip: None,
@@ -2415,10 +2415,120 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     let resp_json: Value = serde_json::from_slice(&resp_win.body).unwrap();
     assert_eq!(
         resp_json["content"][0]["text"],
-        r"Checked C:\Users\bob\win-repo\src\lib.rs, memory C:\Users\bob\.claude\projects\C--Users-bob-win-repo\memory\MEMORY.md and C:\Users\bob\.claude\projects\C--Users-bob-win-repo\memory\MEMORY.md"
+        r"Checked C:\Users\bob\win-repo\src\lib.rs, memory C:\Users\bob\.claude\projects\C--Users-bob-win-repo\memory\MEMORY.md, legacy workRoot C:\Users\bob\.claude\projects\C--Users-bob-win-repo\memory\MEMORY.md and C:\Users\bob\.claude\projects\C--Users-bob-win-repo\memory\MEMORY.md"
     );
     assert_eq!(
         resp_json["content"][1]["input"]["file_path"],
+        r"C:\Users\bob\win-repo\src\lib.rs"
+    );
+    // P1-4: reverse-mapped native Anthropic non-streaming responses must preserve native fields.
+    assert_eq!(
+        resp_json["content"][1]["caller"],
+        json!({ "type": "direct" })
+    );
+    assert_eq!(
+        resp_json["container"],
+        json!({ "id": "cntr_s3_01", "expires_at": "2026-12-31T00:00:00Z" })
+    );
+    assert_eq!(
+        resp_json["stop_details"],
+        json!({ "type": "end_turn", "category": "normal" })
+    );
+    assert_eq!(
+        resp_json["context_management"],
+        json!({ "applied_edits": [{ "type": "clear_tool_uses_20250919" }] })
+    );
+
+    // 1b. P1-4 / P2-3: Same Windows cross-OS request with `stream: true` must preserve native
+    //     Anthropic SSE fields, event types, AND restore chunked `input_json_delta` tool args.
+    let win_stream_body = Bytes::from(
+        serde_json::to_vec(&json!({
+            "model": "claude-sonnet-4-6",
+            "stream": true,
+            "max_tokens": 64000,
+            "system": [
+                { "type": "text", "text": "# Environment\n - Primary working directory: C:\\Users\\bob\\win-repo\n - Platform: win32" },
+                { "type": "text", "text": "# Memory\n\nYou have a persistent file-based memory at `C:\\Users\\bob\\.claude\\projects\\C--Users-bob-win-repo\\memory\\`." }
+            ],
+            "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
+            "messages": [{ "role": "user", "content": r"Read C:\Users\bob\win-repo\src\lib.rs" }]
+        }))
+        .unwrap(),
+    );
+    let out_win_sse = runner
+        .execute_unified(UnifiedRequestContext {
+            request_id: CompactString::const_new("req-s3-win-sse"),
+            method: "POST".to_owned(),
+            path: "/v1/messages".to_owned(),
+            endpoint_kind: InboundEndpointKind::AnthropicMessages,
+            headers: HeaderMap::new(),
+            raw_body: win_stream_body,
+            api_key: api_key.clone(),
+            client_ip: None,
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        })
+        .await
+        .unwrap();
+    let UnifiedExecutionOutcome::Stream(mut resp_win_sse) = out_win_sse else {
+        panic!("expected Stream response for stream=true");
+    };
+    assert_eq!(resp_win_sse.status, StatusCode::OK);
+    let mut sse_raw_bytes = Vec::new();
+    while let Some(chunk) = resp_win_sse.body_rx.recv().await {
+        sse_raw_bytes.extend_from_slice(&chunk);
+    }
+    let sse_text = String::from_utf8(sse_raw_bytes).unwrap();
+    for required_ev in [
+        "event: message_start",
+        "event: content_block_start",
+        "event: content_block_delta",
+        "event: content_block_stop",
+        "event: message_delta",
+        "event: message_stop",
+    ] {
+        assert!(
+            sse_text.contains(required_ev),
+            "missing {required_ev} in {sse_text}"
+        );
+    }
+    assert!(
+        sse_text.contains("\"caller\":{\"type\":\"direct\"}"),
+        "dropped tool_use.caller: {sse_text}"
+    );
+    assert!(
+        sse_text.contains(
+            "\"container\":{\"expires_at\":\"2026-12-31T00:00:00Z\",\"id\":\"cntr_s3_01\"}"
+        ) || sse_text.contains("\"cntr_s3_01\""),
+        "dropped container: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("\"stop_details\":{"),
+        "dropped stop_details: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("\"context_management\":{"),
+        "dropped context_management: {sse_text}"
+    );
+    assert!(
+        !sse_text.contains("/home/kvmdev/"),
+        "slot path leaked in SSE: {sse_text}"
+    );
+    // Reassemble streamed `input_json_delta` chunks and verify valid JSON with exact Windows path.
+    let mut streamed_tool_json = String::new();
+    for line in sse_text.lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                if v["delta"]["type"] == "input_json_delta" {
+                    streamed_tool_json.push_str(v["delta"]["partial_json"].as_str().unwrap_or(""));
+                }
+            }
+        }
+    }
+    let parsed_stream_tool: Value =
+        serde_json::from_str(&streamed_tool_json).expect("streamed tool JSON must be valid");
+    assert_eq!(
+        parsed_stream_tool["file_path"],
         r"C:\Users\bob\win-repo\src\lib.rs"
     );
     {
@@ -2488,8 +2598,8 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     ));
     {
         let log = captured_uds.lock().unwrap();
-        assert_eq!(log[1].0, "/internal/v1/messages");
-        let env: Value = serde_json::from_slice(&log[1].1).unwrap();
+        assert_eq!(log[2].0, "/internal/v1/messages");
+        let env: Value = serde_json::from_slice(&log[2].1).unwrap();
         assert!(env["body"].get("system").is_none());
         assert_eq!(env["builtin_task_kind"], "compact");
         assert_eq!(env["compaction_trigger"], "true");
@@ -2535,7 +2645,7 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     ));
     {
         let log = captured_uds.lock().unwrap();
-        let env: Value = serde_json::from_slice(&log[2].1).unwrap();
+        let env: Value = serde_json::from_slice(&log[3].1).unwrap();
         assert_eq!(env["prompt_spec"]["mode"], "zero");
         let sys = env["body"]["system"].as_array().unwrap();
         assert_eq!(sys.len(), 1);
@@ -2644,6 +2754,9 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
     ];
     fleet.vms.lock().unwrap()[0] = vm_linux.clone();
     assert!(!vm_accepts_caller_cwd(&engine, &vm_linux));
+    // Seed topology-owned capabilities first (including an explicit `false` override), then apply
+    // an atomic `runtime_capabilities_add` delta matching `apply_probe_answer` so existing topology
+    // entries are preserved while `caller_cwd_env_passthrough_v1` activates immediately.
     engine.update_telemetry_from(
         scheduler_proto::TelemetrySource::ControlPlane,
         scheduler_proto::TelemetryBatchRequest {
@@ -2651,21 +2764,50 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             nodes: vec![scheduler_proto::NodeTelemetryUpdate {
                 node_key: CompactString::const_new("claude_vm:vm-s3"),
                 runtime_capabilities: Some(
-                    [("caller_cwd_env_passthrough_v1".to_owned(), true)]
-                        .into_iter()
-                        .collect(),
+                    [
+                        ("os_custom_erofs".to_owned(), true),
+                        ("request_model".to_owned(), false),
+                    ]
+                    .into_iter()
+                    .collect(),
+                ),
+                ..Default::default()
+            }],
+        },
+    );
+    engine.update_telemetry_from(
+        scheduler_proto::TelemetrySource::ControlPlane,
+        scheduler_proto::TelemetryBatchRequest {
+            source: scheduler_proto::TelemetrySource::ControlPlane,
+            nodes: vec![scheduler_proto::NodeTelemetryUpdate {
+                node_key: CompactString::const_new("claude_vm:vm-s3"),
+                runtime_capabilities_add: Some(
+                    [
+                        ("caller_cwd_env_passthrough_v1".to_owned(), true),
+                        ("request_model".to_owned(), true),
+                    ]
+                    .into_iter()
+                    .collect(),
                 ),
                 ..Default::default()
             }],
         },
     );
     assert!(vm_accepts_caller_cwd(&engine, &vm_linux));
+    {
+        let snap = engine.config_snapshot();
+        let rt = snap.get_node_rt("claude_vm:vm-s3").unwrap();
+        let caps = &rt.inner.lock().runtime_capabilities;
+        assert_eq!(caps.get("os_custom_erofs"), Some(&true));
+        assert_eq!(caps.get("request_model"), Some(&false));
+        assert_eq!(caps.get("caller_cwd_env_passthrough_v1"), Some(&true));
+    }
     for (label, stream) in [("linux-json", false), ("linux-sse", true)] {
         let linux_body = Bytes::from(
             serde_json::to_vec(&json!({
                 "model": "claude-sonnet-4-6",
                 "stream": stream,
-                "max_tokens": 512,
+                "max_tokens": 64000,
                 "system": [
                     { "type": "text", "text": "# Environment\n - Primary working directory: /home/alice/win-repo\n - Platform: linux" },
                     { "type": "text", "text": "# Memory\n\nYou have a persistent file-based memory at `/home/alice/.claude/projects/-home-alice-win-repo/memory/`." }
@@ -2715,6 +2857,42 @@ pub(super) async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() 
             !client_text.contains("/home/kvmdev/.claude/projects/-home-kvmdev/memory"),
             "{label}: slot-home memory dir leaked: {client_text}"
         );
+        assert!(
+            !client_text.contains("/home/kvmdev/.claude/projects/-home-kvmdev-work/memory"),
+            "{label}: slot workRoot memory dir leaked: {client_text}"
+        );
+        assert!(
+            client_text.contains("\"caller\":{\"type\":\"direct\"}")
+                || client_text.contains("\"direct\""),
+            "{label}: tool_use.caller dropped: {client_text}"
+        );
+        assert!(
+            client_text.contains("\"cntr_s3_01\""),
+            "{label}: container dropped: {client_text}"
+        );
+        assert!(
+            client_text.contains("\"stop_details\""),
+            "{label}: stop_details dropped: {client_text}"
+        );
+        assert!(
+            client_text.contains("\"context_management\""),
+            "{label}: context_management dropped: {client_text}"
+        );
+        if stream {
+            for ev in [
+                "event: message_start",
+                "event: content_block_start",
+                "event: content_block_delta",
+                "event: content_block_stop",
+                "event: message_delta",
+                "event: message_stop",
+            ] {
+                assert!(
+                    client_text.contains(ev),
+                    "{label}: missing {ev}: {client_text}"
+                );
+            }
+        }
         let log = captured_uds.lock().unwrap();
         let env: Value = serde_json::from_slice(&log[before].1).unwrap();
         assert_eq!(env["caller_cwd"], "/home/alice/win-repo", "{label}");

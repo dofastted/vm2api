@@ -302,7 +302,16 @@ fn apply_probe_answer(engine: &SchedulerEngine, update: Value) {
             return;
         }
     };
-    merge_live_runtime_capabilities(engine, &mut health);
+    // Convert probe `runtime_capabilities` into an atomic additive delta so the merge happens
+    // inside `NodeRuntimeInner::apply_telemetry` under the node lock (never clobbering concurrent
+    // topology updates or explicit `false` overrides with a stale full-map snapshot).
+    if let Some(live) = health.runtime_capabilities.take() {
+        let add: std::collections::BTreeMap<String, bool> =
+            live.into_iter().filter(|(_, on)| *on).collect();
+        if !add.is_empty() {
+            health.runtime_capabilities_add = Some(add);
+        }
+    }
     let send = |source, node| {
         engine.update_telemetry(TelemetryBatchRequest {
             source,
@@ -328,31 +337,6 @@ fn apply_probe_answer(engine: &SchedulerEngine, update: Value) {
     } else {
         send(TelemetrySource::ControlPlane, health);
         send(TelemetrySource::DataPlane, capacity);
-    }
-}
-
-/// The engine replaces `runtime_capabilities` wholesale, and the topology push owns the full set
-/// (OS flags, record booleans, health). A probe only adds what the kernel advertises now and the
-/// node does not know yet, so it is merged into the node's current map (an explicit `false` from
-/// the record stays); it is dropped when it adds nothing.
-fn merge_live_runtime_capabilities(engine: &SchedulerEngine, health: &mut NodeTelemetryUpdate) {
-    let Some(live) = health.runtime_capabilities.take() else {
-        return;
-    };
-    let snap = engine.config_snapshot();
-    let mut merged = snap
-        .get_node_rt(health.node_key.as_str())
-        .map(|rt| rt.inner.lock().runtime_capabilities.clone())
-        .unwrap_or_default();
-    let mut added = false;
-    for (cap, on) in live {
-        if on && !merged.contains_key(&cap) {
-            merged.insert(cap, true);
-            added = true;
-        }
-    }
-    if added {
-        health.runtime_capabilities = Some(merged);
     }
 }
 
@@ -809,6 +793,430 @@ mod health_probe_update_tests {
             ..vm
         };
         assert!(!wrap.accepts_caller_cwd_with_runtime(&caps));
+    }
+
+    /// P2-1 regression: concurrent health probes and topology pushes must never clobber newly
+    /// pushed topology `false` entries or newly added topology capabilities with stale snapshots.
+    #[test]
+    fn health_probe_atomic_delta_never_clobbers_concurrent_topology_updates() {
+        let engine = Arc::new(crag_engine());
+        engine.update_telemetry(TelemetryBatchRequest {
+            source: TelemetrySource::ControlPlane,
+            nodes: vec![
+                serde_json::from_value(json!({
+                    "node_key": "claude_vm:vm1",
+                    "runtime_capabilities": {
+                        "os_custom_erofs": true,
+                        "request_model": false
+                    }
+                }))
+                .unwrap(),
+            ],
+        });
+
+        let eng_probe = Arc::clone(&engine);
+        let probe_thread = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let kept = json!({
+                    "ok": true, "healthy": true, "ready": true, "ready_slots": 2,
+                    "capabilities": ["caller_cwd_env_passthrough_v1", "request_model"]
+                });
+                let u = health_probe_update("claude_vm:vm1", DataPath::Direct, &kept);
+                apply_probe_answer(&eng_probe, u);
+            }
+        });
+        let eng_topo = Arc::clone(&engine);
+        let topo_thread = std::thread::spawn(move || {
+            for i in 0..200 {
+                let mut caps = std::collections::BTreeMap::new();
+                caps.insert("os_custom_erofs".to_owned(), true);
+                caps.insert("request_model".to_owned(), false);
+                caps.insert("topology_pinned_cap".to_owned(), true);
+                if i % 2 == 0 {
+                    caps.insert("caller_cwd_env_passthrough_v1".to_owned(), true);
+                }
+                eng_topo.update_telemetry(TelemetryBatchRequest {
+                    source: TelemetrySource::ControlPlane,
+                    nodes: vec![NodeTelemetryUpdate {
+                        node_key: "claude_vm:vm1".into(),
+                        runtime_capabilities: Some(caps),
+                        ..Default::default()
+                    }],
+                });
+            }
+        });
+        probe_thread.join().unwrap();
+        topo_thread.join().unwrap();
+
+        // Final probe after topology settles must add probe caps while preserving topology caps
+        // and explicit `false` overrides.
+        let kept = json!({
+            "ok": true, "healthy": true, "ready": true, "ready_slots": 2,
+            "capabilities": ["caller_cwd_env_passthrough_v1", "request_model"]
+        });
+        apply_probe_answer(
+            &engine,
+            health_probe_update("claude_vm:vm1", DataPath::Direct, &kept),
+        );
+        let caps = live_caps(&engine);
+        assert_eq!(caps.get("os_custom_erofs"), Some(&true));
+        assert_eq!(caps.get("topology_pinned_cap"), Some(&true));
+        assert_eq!(caps.get("request_model"), Some(&false));
+        assert_eq!(caps.get("caller_cwd_env_passthrough_v1"), Some(&true));
+    }
+
+    /// P2-3 E2E regression: exercise the real `health_probe_update` -> `apply_probe_answer`
+    /// pipeline end-to-end into `FailoverRunner::execute_unified` on a CRAG slot whose record
+    /// lacks `caller_cwd*`, asserting both `stream: false` and `stream: true` preserve `caller_cwd`,
+    /// restore legacy `workRoot` memory + chunked `input_json_delta` tool calls, emit canonical
+    /// SSE event types, and preserve native Anthropic fields (`caller`, `container`,
+    /// `context_management`, `stop_details`).
+    #[tokio::test]
+    async fn health_probe_update_enables_caller_cwd_end_to_end_through_failover_runner() {
+        use bytes::Bytes;
+        use compact_str::CompactString;
+        use gateway_store::{ApiEndpointRecord, ApiKeyAuthRecord, FleetSnapshotStore};
+        use gateway_upstream::{
+            ApiDirectClient, CragUdsClient, EnabledTargetPlatforms, FailoverRunner,
+            InboundEndpointKind, UnifiedExecutionOutcome, UnifiedRequestContext,
+        };
+        use http::{HeaderMap, StatusCode};
+        use http_body_util::BodyExt;
+        use hyper::server::conn::http1 as srv_http1;
+        use hyper::service::service_fn;
+        use hyper_util::rt::TokioIo;
+        use scheduler_proto::{NodeType, Role};
+
+        struct ProbeAuthStore;
+        #[async_trait::async_trait]
+        impl gateway_store::AuthStore for ProbeAuthStore {
+            async fn authenticate_api_key(
+                &self,
+                _: &str,
+            ) -> Result<Option<ApiKeyAuthRecord>, gateway_store::StoreError> {
+                Ok(None)
+            }
+            async fn acquire_concurrency(
+                &self,
+                key_id: &str,
+                _: u32,
+            ) -> Result<gateway_store::ConcurrencyPermit, gateway_store::StoreError> {
+                Ok(gateway_store::ConcurrencyPermit::new(
+                    key_id, "slot-1", None,
+                ))
+            }
+            async fn record_billing_delta(
+                &self,
+                _: gateway_store::BillingDelta,
+            ) -> Result<(), gateway_store::StoreError> {
+                Ok(())
+            }
+        }
+        struct ProbeLogSink;
+        #[async_trait::async_trait]
+        impl gateway_store::LogSink for ProbeLogSink {
+            fn enqueue_usage(&self, _: gateway_store::UsageLogRow) {}
+            fn enqueue_attempt(&self, _: gateway_store::RequestAttemptRow) {}
+            fn enqueue_debug(&self, _: gateway_store::RequestDebugRow) {}
+            fn mark_inflight(&self, _: &str, _: &gateway_store::InflightMeta) {}
+            fn clear_inflight(&self, _: &str) {}
+            async fn drain(
+                &self,
+                _: Duration,
+            ) -> Result<gateway_store::DrainStats, gateway_store::StoreError> {
+                Ok(gateway_store::DrainStats::default())
+            }
+        }
+        struct ProbeAllowGate;
+        #[async_trait::async_trait]
+        impl gateway_risk::PreDispatchGate for ProbeAllowGate {
+            async fn evaluate(
+                &self,
+                _: &gateway_risk::PreDispatchInput<'_>,
+            ) -> Result<gateway_risk::PreDispatchDecision, gateway_risk::RiskError> {
+                Ok(gateway_risk::PreDispatchDecision::Allow)
+            }
+        }
+        struct ProbeLicense;
+        impl gateway_risk::CragLicenseVerifier for ProbeLicense {
+            fn check_slot(
+                &self,
+                _: &std::path::Path,
+                _: &gateway_store::VmRuntimeRecord,
+                _: i64,
+            ) -> gateway_risk::CragLicenseVerdict {
+                gateway_risk::CragLicenseVerdict::Allowed
+            }
+        }
+        struct ProbeFleet(gateway_store::VmRuntimeRecord);
+        impl FleetSnapshotStore for ProbeFleet {
+            fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+                Arc::new(gateway_store::RoutingSnapshot::default())
+            }
+            fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+                (self.0.vm_id.as_str() == id).then(|| Arc::new(self.0.clone()))
+            }
+            fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+                vec![Arc::new(self.0.clone())]
+            }
+            fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+                None
+            }
+            fn read_token_cached(
+                &self,
+                _: &std::path::Path,
+            ) -> Result<Arc<str>, gateway_store::StoreError> {
+                Ok(Arc::from("uds-probe-tok"))
+            }
+        }
+        struct TempSock(std::path::PathBuf);
+        impl Drop for TempSock {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let uds_path =
+            std::env::temp_dir().join(format!("crag-probe-e2e-{}.sock", uuid::Uuid::new_v4()));
+        let _ = std::fs::remove_file(&uds_path);
+        let _sock_guard = TempSock(uds_path.clone());
+        let listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
+        let captured: Arc<std::sync::Mutex<Vec<Bytes>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let sse_body = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_pe2e\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"container\":{\"id\":\"cntr_pe2e\"},\"stop_details\":null,\"usage\":{\"input_tokens\":8,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Legacy /home/kvmdev/.claude/projects/-home-kvmdev-work/memory/MEMORY.md\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01pe2e\",\"name\":\"Read\",\"input\":{},\"caller\":{\"type\":\"direct\"}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"file_path\\\":\\\"/home/kvmdev/.claude/projects/-home-kvmdev-\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"work/memory/user.md\\\"}\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null,\"stop_details\":{\"type\":\"end_turn\",\"category\":\"normal\"}},\"context_management\":{\"applied_edits\":[]},\"usage\":{\"output_tokens\":10}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let srv_handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cap = Arc::clone(&captured_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                        let cap = Arc::clone(&cap);
+                        async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            cap.lock().unwrap().push(body);
+                            let resp = http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(http_body_util::Full::new(Bytes::from_static(
+                                    sse_body.as_bytes(),
+                                )))
+                                .unwrap();
+                            Ok::<_, std::convert::Infallible>(resp)
+                        }
+                    });
+                    let _ = srv_http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let engine = Arc::new(SchedulerEngine::new(
+            scheduler_core::EngineOptions::default(),
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        engine.bootstrap(scheduler_proto::BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-probe-e2e"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: serde_json::from_value(json!({
+                "config_version": 1,
+                "nodes": [{
+                    "node_key": "claude_vm:vm-pe2e",
+                    "node_type": "claude_vm",
+                    "node_id": "vm-pe2e",
+                    "provider": "anthropic",
+                    "protocol": "anthropic",
+                    "capacity": { "max_concurrency": 8 }
+                }],
+                "pools": [{
+                    "id": "__virtual_claude__",
+                    "members": [{
+                        "node_key": "claude_vm:vm-pe2e",
+                        "node_type": "claude_vm",
+                        "node_id": "vm-pe2e",
+                        "enabled": true,
+                        "member_role": "active",
+                        "member_order": 1
+                    }]
+                }]
+            }))
+            .unwrap(),
+            ..Default::default()
+        });
+
+        // Apply the REAL `health_probe_update` -> `apply_probe_answer` pipeline.
+        let kept = json!({
+            "ok": true, "healthy": true, "ready": true, "ready_slots": 4,
+            "capabilities": ["caller_cwd", "caller_cwd_env_passthrough_v1"]
+        });
+        let probe_upd = health_probe_update("claude_vm:vm-pe2e", DataPath::Direct, &kept);
+        apply_probe_answer(&engine, probe_upd);
+
+        // Slot record intentionally omits `caller_cwd*` (stale 6.0.33/6.0.34 manifest).
+        let vm = gateway_store::VmRuntimeRecord {
+            vm_id: CompactString::const_new("vm-pe2e"),
+            node_key: CompactString::const_new("claude_vm:vm-pe2e"),
+            account_id: Some(CompactString::const_new(
+                "11111111-1111-4111-8111-444444444444",
+            )),
+            dataplane: CompactString::const_new("crag"),
+            is_kvm: true,
+            slot_os_family: Some(CompactString::const_new("linux")),
+            slot_work_root: Some("/home/kvmdev/work".to_owned()),
+            persona_preset: Some("official_full".to_owned()),
+            kernel_socket: Some(uds_path.clone()),
+            worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+            kernel_capabilities: vec![
+                CompactString::const_new("headless_claude_bridge_v1"),
+                CompactString::const_new("prompt_spec_v1"),
+            ],
+            ..Default::default()
+        };
+        let fleet = Arc::new(ProbeFleet(vm));
+        let runner = FailoverRunner::new(
+            Arc::clone(&engine),
+            Arc::new(ProbeAuthStore),
+            fleet.clone(),
+            Arc::new(ProbeLogSink),
+            Arc::new(ProbeAllowGate),
+            Arc::new(CragUdsClient::new(
+                std::path::PathBuf::from("/virtual"),
+                fleet,
+                Arc::new(ProbeLicense),
+            )),
+            Arc::new(ApiDirectClient::new(Duration::from_secs(5))),
+        );
+        let api_key = ApiKeyAuthRecord {
+            id: CompactString::const_new("ak-pe2e"),
+            status: CompactString::const_new("active"),
+            tier_policy: Some(json!({ "category": "api" })),
+            allowed_pool_ids: vec![CompactString::const_new("__virtual_claude__")],
+            ..Default::default()
+        };
+
+        for (label, stream) in [("json", false), ("sse", true)] {
+            let body = Bytes::from(
+                serde_json::to_vec(&json!({
+                    "model": "claude-sonnet-4-6",
+                    "stream": stream,
+                    "max_tokens": 64000,
+                    "system": [
+                        { "type": "text", "text": "# Environment\n - Primary working directory: /home/alice/repo\n - Platform: linux" },
+                        { "type": "text", "text": "# Memory\n\nYou have a persistent file-based memory at `/home/alice/.claude/projects/-home-alice-repo/memory/`." }
+                    ],
+                    "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
+                    "messages": [{ "role": "user", "content": "Read /home/alice/repo/src/lib.rs" }]
+                }))
+                .unwrap(),
+            );
+            let before = captured.lock().unwrap().len();
+            let out = runner
+                .execute_unified(UnifiedRequestContext {
+                    request_id: CompactString::from(format!("req-pe2e-{label}")),
+                    method: "POST".to_owned(),
+                    path: "/v1/messages".to_owned(),
+                    endpoint_kind: InboundEndpointKind::AnthropicMessages,
+                    headers: HeaderMap::new(),
+                    raw_body: body,
+                    api_key: api_key.clone(),
+                    client_ip: None,
+                    device_id: None,
+                    enabled_platforms: EnabledTargetPlatforms::all(),
+                })
+                .await
+                .unwrap();
+
+            let env: Value = serde_json::from_slice(&captured.lock().unwrap()[before]).unwrap();
+            assert_eq!(env["caller_cwd"], "/home/alice/repo", "{label}");
+
+            match out {
+                UnifiedExecutionOutcome::Immediate(r) => {
+                    assert_eq!(r.status, StatusCode::OK);
+                    let v: Value = serde_json::from_slice(&r.body).unwrap();
+                    assert_eq!(
+                        v["content"][0]["text"],
+                        "Legacy /home/alice/.claude/projects/-home-alice-repo/memory/MEMORY.md"
+                    );
+                    assert_eq!(
+                        v["content"][1]["input"]["file_path"],
+                        "/home/alice/.claude/projects/-home-alice-repo/memory/user.md"
+                    );
+                    assert_eq!(v["content"][1]["caller"], json!({ "type": "direct" }));
+                    assert_eq!(v["container"], json!({ "id": "cntr_pe2e" }));
+                    assert_eq!(
+                        v["stop_details"],
+                        json!({ "type": "end_turn", "category": "normal" })
+                    );
+                    assert_eq!(v["context_management"], json!({ "applied_edits": [] }));
+                }
+                UnifiedExecutionOutcome::Stream(mut r) => {
+                    assert_eq!(r.status, StatusCode::OK);
+                    let mut raw = Vec::new();
+                    while let Some(c) = r.body_rx.recv().await {
+                        raw.extend_from_slice(&c);
+                    }
+                    let txt = String::from_utf8(raw).unwrap();
+                    for ev in [
+                        "event: message_start",
+                        "event: content_block_start",
+                        "event: content_block_delta",
+                        "event: content_block_stop",
+                        "event: message_delta",
+                        "event: message_stop",
+                    ] {
+                        assert!(txt.contains(ev), "missing {ev} in {txt}");
+                    }
+                    assert!(!txt.contains("/home/kvmdev/"), "slot path leaked: {txt}");
+                    assert!(txt.contains("\"caller\":{\"type\":\"direct\"}"), "{txt}");
+                    assert!(txt.contains("\"cntr_pe2e\""), "{txt}");
+                    assert!(txt.contains("\"stop_details\""), "{txt}");
+                    assert!(txt.contains("\"context_management\""), "{txt}");
+                    let mut tool_json = String::new();
+                    for line in txt.lines() {
+                        if let Some(d) = line.strip_prefix("data: ") {
+                            if let Ok(v) = serde_json::from_str::<Value>(d) {
+                                if v["delta"]["type"] == "input_json_delta" {
+                                    tool_json.push_str(
+                                        v["delta"]["partial_json"].as_str().unwrap_or(""),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    let parsed: Value = serde_json::from_str(&tool_json).unwrap();
+                    assert_eq!(
+                        parsed["file_path"],
+                        "/home/alice/.claude/projects/-home-alice-repo/memory/user.md"
+                    );
+                }
+                UnifiedExecutionOutcome::FallbackToNode => panic!("unexpected fallback"),
+            }
+        }
+        srv_handle.abort();
     }
 
     #[test]

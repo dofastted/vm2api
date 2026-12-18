@@ -179,6 +179,7 @@ impl AttemptIdMap {
             && self.tool_names.is_empty()
             && self.tool_params_to_upstream.is_empty()
             && self.virtual_paths.is_empty()
+            && self.virtual_paths.upstream_to_client.is_empty()
             && self.git_shas.is_empty()
             && self.redaction_placeholder_to_secret.is_empty()
             && self.tool_id_seed.is_none()
@@ -249,7 +250,9 @@ impl AttemptIdMap {
     }
 
     pub fn has_text_path_rewrites(&self) -> bool {
-        !self.virtual_paths.is_empty() || !self.git_shas.is_empty()
+        !self.virtual_paths.is_empty()
+            || !self.virtual_paths.upstream_to_client.is_empty()
+            || !self.git_shas.is_empty()
     }
 
     // --- Tool Parameter Names (e.g. Gemini agy bridge `toolSummary` collision avoidance) ---
@@ -532,6 +535,52 @@ impl AttemptIdMap {
         }
         let table = self.get_or_compile_git_shas_ac();
         apply_compiled_ac(text, &table, true).unwrap_or_else(|| text.to_owned())
+    }
+
+    /// Finds the earliest byte offset in `text` that begins a trailing incomplete virtual-path
+    /// prefix (or exact match followed by `.`), bounded by `max_hold`.
+    pub fn find_trailing_incomplete_virtual_path_start(
+        &self,
+        text: &str,
+        max_hold: usize,
+    ) -> Option<usize> {
+        if text.is_empty() || max_hold == 0 {
+            return None;
+        }
+        let min_scan = text.len().saturating_sub(max_hold.saturating_add(1));
+        let mut scan_start = min_scan;
+        while scan_start < text.len() && !text.is_char_boundary(scan_start) {
+            scan_start += 1;
+        }
+        for (rel, _) in text[scan_start..].char_indices() {
+            let pos = scan_start + rel;
+            if self.is_incomplete_virtual_path_prefix(&text[pos..]) {
+                return Some(pos);
+            }
+        }
+        None
+    }
+
+    /// Finds the byte offset of a trailing hex run that could be a prefix or exact match of a
+    /// recorded slot Git SHA.
+    pub fn find_trailing_candidate_git_sha_start(&self, text: &str) -> Option<usize> {
+        let bytes = text.as_bytes();
+        let mut hex_len = 0usize;
+        while hex_len < bytes.len() && bytes[bytes.len() - 1 - hex_len].is_ascii_hexdigit() {
+            hex_len += 1;
+            if hex_len > 64 {
+                return None;
+            }
+        }
+        if hex_len == 0 {
+            return None;
+        }
+        let start = bytes.len() - hex_len;
+        if self.is_candidate_git_sha_prefix_or_exact(&text[start..]) {
+            Some(start)
+        } else {
+            None
+        }
     }
 
     /// Maximum byte length of any recorded slot-side `virtual_path` token.
@@ -1285,5 +1334,107 @@ impl AttemptDraft {
         self.items()
             .iter()
             .position(|it| it.role == crate::model::FlatRole::Assistant)
+    }
+}
+
+/// Incremental streaming restorer for virtual slot paths and masked Git SHAs across arbitrary
+/// SSE delta chunk boundaries (including fragmented `input_json_delta` tool arguments and
+/// cross-OS separator normalization).
+#[derive(Clone, Debug, Default)]
+pub struct StreamingPathAndShaRestorer {
+    buf: String,
+}
+
+impl StreamingPathAndShaRestorer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.buf.is_empty()
+    }
+
+    pub fn push(&mut self, chunk: &str, id_map: &AttemptIdMap, is_json_args: bool) -> String {
+        if chunk.is_empty() && self.buf.is_empty() {
+            return String::new();
+        }
+        self.buf.push_str(chunk);
+
+        let max_vp_hold = id_map.max_virtual_path_hold_bytes();
+        if max_vp_hold > 0 {
+            let vp_hold = id_map
+                .find_trailing_incomplete_virtual_path_start(&self.buf, max_vp_hold)
+                .into_iter()
+                .chain(
+                    id_map
+                        .find_trailing_unterminated_cross_os_virtual_path(&self.buf, is_json_args),
+                )
+                .min();
+            match vp_hold {
+                Some(pos) if pos > 0 => {
+                    let head = if is_json_args {
+                        id_map.restore_virtual_paths_in_json(&self.buf[..pos])
+                    } else {
+                        id_map.restore_virtual_paths_in_text(&self.buf[..pos])
+                    };
+                    let tail = self.buf[pos..].to_owned();
+                    self.buf.clear();
+                    self.buf.push_str(&head);
+                    self.buf.push_str(&tail);
+                }
+                Some(_) => {}
+                None => {
+                    self.buf = if is_json_args {
+                        id_map.restore_virtual_paths_in_json(&self.buf)
+                    } else {
+                        id_map.restore_virtual_paths_in_text(&self.buf)
+                    };
+                }
+            }
+        }
+
+        let mut hold_start: Option<usize> = None;
+        let mut merge_hold = |cand: Option<usize>| {
+            if let Some(pos) = cand {
+                hold_start = Some(match hold_start {
+                    Some(cur) => cur.min(pos),
+                    None => pos,
+                });
+            }
+        };
+
+        if max_vp_hold > 0 {
+            merge_hold(id_map.find_trailing_incomplete_virtual_path_start(&self.buf, max_vp_hold));
+            merge_hold(
+                id_map.find_trailing_unterminated_cross_os_virtual_path(&self.buf, is_json_args),
+            );
+        }
+        if id_map.has_git_shas() {
+            merge_hold(id_map.find_trailing_candidate_git_sha_start(&self.buf));
+        }
+
+        let (ready_raw, held_tail) = match hold_start {
+            Some(pos) => (self.buf[..pos].to_owned(), self.buf[pos..].to_owned()),
+            None => (std::mem::take(&mut self.buf), String::new()),
+        };
+        self.buf = held_tail;
+
+        if ready_raw.is_empty() {
+            return String::new();
+        }
+        id_map.restore_git_shas_in_text(&ready_raw)
+    }
+
+    pub fn flush(&mut self, id_map: &AttemptIdMap, is_json_args: bool) -> String {
+        if self.buf.is_empty() {
+            return String::new();
+        }
+        let raw = std::mem::take(&mut self.buf);
+        let restored = if is_json_args {
+            id_map.restore_virtual_paths_in_json(&raw)
+        } else {
+            id_map.restore_virtual_paths_in_text(&raw)
+        };
+        id_map.restore_git_shas_in_text(&restored)
     }
 }

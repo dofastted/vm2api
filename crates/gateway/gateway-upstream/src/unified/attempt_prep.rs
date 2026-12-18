@@ -623,6 +623,9 @@ impl FailoverRunner {
                 .or_else(|| v.is_kvm.then_some(CompactString::const_new("linux")))
         });
         let effective_work_root = vm_rec.as_ref().and_then(|v| v.slot_work_root.clone());
+        let crag_memory_aligns_to_caller_cwd = vm_rec.as_ref().is_some_and(|v| {
+            super::request_prep::vm_supports_caller_cwd_memory_align(self.engine(), v)
+        });
         let api_model_override = if matches!(target_channel, TargetChannel::ApiDirect(_)) {
             ep_rec.as_ref().map(|ep| {
                 CompactString::from(
@@ -663,6 +666,7 @@ impl FailoverRunner {
             virtual_cwd,
             slot_os_family,
             effective_work_root,
+            crag_memory_aligns_to_caller_cwd,
             persona_preset: resolved_persona_preset,
             model_override: api_model_override.map(|s| s.to_string()).or_else(|| {
                 (target_channel == TargetChannel::CodexOAuth)

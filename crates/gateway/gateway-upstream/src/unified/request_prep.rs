@@ -2580,6 +2580,24 @@ pub(crate) fn vm_supports_count_tokens_prompt_spec(
     }
 }
 
+/// True when this slot is a CRAG kernel advertising `caller_cwd_memory_align_v1` in record or
+/// live scheduler runtime capabilities.
+pub(crate) fn vm_supports_caller_cwd_memory_align(
+    engine: &SchedulerEngine,
+    vm: &gateway_store::VmRuntimeRecord,
+) -> bool {
+    if !vm.dataplane.eq_ignore_ascii_case("crag") {
+        return false;
+    }
+    let snap = engine.config_snapshot();
+    match snap.get_node_rt(vm.node_key.as_str()) {
+        Some(rt) => {
+            vm.supports_caller_cwd_memory_align_with_runtime(&rt.inner.lock().runtime_capabilities)
+        }
+        None => vm.supports_caller_cwd_memory_align_with_runtime(&BTreeMap::new()),
+    }
+}
+
 pub(super) fn resolve_target_channel(
     node_type: NodeType,
     inbound_proto: WireProtocol,
