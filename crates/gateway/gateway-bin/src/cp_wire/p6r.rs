@@ -2083,6 +2083,7 @@ impl P6Runtime {
         };
         let store_e = i.store.clone();
         let store_sync = i.store.clone();
+        let store_release = i.store.clone();
         let proxies_c = i.slots.proxies.clone();
         let create_host = Arc::new(vm2_hostports::create_env::HostCreateEnv {
             kvm: host.kvm_probe.clone(),
@@ -2110,6 +2111,19 @@ impl P6Runtime {
                     });
                 },
             )),
+            // A rolled-back create gives its registry row back (inactive, code kept for a
+            // retry under the same id). Synchronous like `ensure_slot`, before the id is free
+            // again, so it can never land on the row a retry has just activated.
+            release_slot: Some(Arc::new(move |id: &str, provider: &str| {
+                let st = store_release.clone();
+                let slot_id = vm2_slot::slot_code::canonical_slot_id(id, provider);
+                let _g = REGISTRY_LOCK.lock();
+                let _ = block(async move {
+                    if let Ok(c) = st.slot_identities().mark_inactive(&slot_id, None).await {
+                        c.publish(st.cache().as_ref());
+                    }
+                });
+            })),
             proxy_row: Arc::new({
                 let svc = proxies_c.clone();
                 move |proxy_id: &str| {

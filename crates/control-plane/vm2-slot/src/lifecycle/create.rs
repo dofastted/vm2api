@@ -145,6 +145,10 @@ pub trait CreateEnv: Send + Sync {
     }
     /// `slotRegistry.syncSlotMetadata({ rawId, provider, displayName })`.
     fn sync_slot_display_name(&self, _id: &str, _provider: &str, _display_name: &str) {}
+    /// Give back the registry row [`Self::ensure_slot_for_provider`] activated for a create
+    /// that was rolled back (`slotRegistry.markSlotInactive(id, provider)`): the code stays
+    /// with the id, and a retry under the same id reactivates it.
+    fn release_slot(&self, _id: &str, _provider: &str) {}
     /// `ensureVmSlotMachineProfile(vm, { timezoneHint })` for a new Claude slot that chose a
     /// computer system: its profile is drawn at create time, so the first kernel.json already
     /// carries it. Hosts without the identity half leave the record as it is.
@@ -1185,6 +1189,100 @@ impl BodyFactory<'_> {
         if !built.host_codex {
             self.env.discard_computer(id, !built.fresh_slot_dir);
         }
+        // Every create activated the id's registry row (`ensure_slot_for_provider`).
+        self.env
+            .release_slot(id, SlotLifecycle::provider_of(&built.record));
+    }
+}
+
+/// Rolls a create back once its record is built, until it is handed to the slot's queue job:
+/// on an error ([`Self::run`]) and when the create future is dropped at any await (`Drop`). No
+/// record, no PG row, no computer, no pinned copy, no exit, no active registry row is left, and
+/// the id is free again afterwards.
+struct CreateUndo<'a> {
+    lc: std::sync::Arc<SlotLifecycle>,
+    factory: &'a dyn RecordFactory,
+    built: &'a BuiltRecord,
+    reservation: Reservation<'a>,
+    /// `vms/<id>.json` may exist (this create holds the slot's queue, so it is its own).
+    wrote: bool,
+    /// The PG row may exist.
+    mirrored: bool,
+    armed: bool,
+}
+
+impl CreateUndo<'_> {
+    /// Everything but the PG row (synchronous, so `Drop` can run it).
+    fn undo_local(&self) {
+        let id = self.reservation.id.as_str();
+        if self.wrote {
+            let _ = std::fs::remove_file(self.lc.deps.store.record_path(id));
+        }
+        self.factory.discard(id, self.built);
+        if self.built.record.contains_key("computer_spec_snapshot") {
+            ComputerSpecStore::new(crate::identity::custom_spec::computer_specs_root(
+                &self.lc.deps.project_root,
+                &self.lc.deps.env,
+            ))
+            .unpin_slot(id);
+        }
+        self.lc.deps.exit.release_create(id);
+    }
+
+    /// The rollback of a step that failed.
+    async fn run(mut self) {
+        if self.mirrored {
+            if self
+                .lc
+                .deps
+                .mirror
+                .delete(&self.reservation.id)
+                .await
+                .is_err()
+            {
+                self.lc
+                    .mirror_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.mirrored = false;
+        }
+        self.undo_local();
+        self.armed = false;
+        self.reservation.release();
+    }
+
+    /// The record and the machine-id are written: the queue job owns the slot from here.
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.reservation.release();
+    }
+}
+
+impl Drop for CreateUndo<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.undo_local();
+        if !self.mirrored {
+            return;
+        }
+        // The PG delete is async: it runs on the runtime, and the id stays reserved until it
+        // is done, so a retry under the same id cannot have its fresh row deleted.
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let lc = self.lc.clone();
+            let id = self.reservation.id.clone();
+            self.reservation.held = false;
+            rt.spawn(async move {
+                if lc.deps.mirror.delete(&id).await.is_err() {
+                    lc.mirror_failures
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Ok(mut s) = lc.reserved.lock() {
+                    s.remove(&id);
+                }
+            });
+        }
     }
 }
 
@@ -1298,36 +1396,13 @@ impl SlotLifecycle {
             id: id.clone(),
             held: true,
         };
-        let live = self.live_records();
-        let built = factory
-            .build_with_cluster(&id, idx, &live, self.deps.cluster.as_deref())
-            .await?;
-        // Roll back: no record (nor its PG row), no computer, no exit, no pinned spec copy, id
-        // free again. Every step up to the guest machine-id goes through it. `wrote`: this
-        // create got as far as writing the record (a create the queue refused never touches
-        // `vms/<id>.json`, which may belong to the job that owns the queue).
-        let rollback = async |wrote: bool, mirrored: bool| {
-            if wrote {
-                let _ = std::fs::remove_file(self.deps.store.record_path(&id));
-            }
-            if mirrored && self.deps.mirror.delete(&id).await.is_err() {
-                self.mirror_failures
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-            factory.discard(&id, &built);
-            if built.record.contains_key("computer_spec_snapshot") {
-                ComputerSpecStore::new(crate::identity::custom_spec::computer_specs_root(
-                    &self.deps.project_root,
-                    &self.deps.env,
-                ))
-                .unpin_slot(&id);
-            }
-            self.deps.exit.release_create(&id);
-        };
-        // The record is written on the slot's queue (Codex round 3 P1-4): the job is queued
-        // first and holds the queue while this future writes the record and the machine-id,
-        // then runs the steps after them. A queue that refuses the job (an exclusive job owns
-        // the id) refuses the create before anything is written; nothing is left to clean up.
+        // The whole create runs on the slot's queue (Codex round 3 P1-4, round 4 P2-1): the
+        // job is queued first and holds the queue while this future builds the record (the
+        // computer, the pinned spec copy, the slot-code registry row), writes it and the
+        // machine-id, then runs the steps after them. A queue that refuses the job (an
+        // exclusive job owns the id), or a caller that goes away while it waits, refuses the
+        // create before anything is built: nothing is left to clean up. `build_with_cluster`
+        // never submits to this slot's queue itself (no deadlock).
         let (in_tx, in_rx) = tokio::sync::oneshot::channel::<()>();
         let (go_tx, go_rx) = tokio::sync::oneshot::channel::<AfterWrite>();
         let job = {
@@ -1350,7 +1425,6 @@ impl SlotLifecycle {
         let slot_job_failed =
             |e: &dyn std::fmt::Display| StepError::new(500, "slot_job_failed", &e.to_string());
         if in_rx.await.is_err() {
-            rollback(false, false).await;
             reservation.release();
             return Err(match job.await {
                 Ok(Err(e)) => slot_job_failed(&e),
@@ -1358,16 +1432,38 @@ impl SlotLifecycle {
                 Err(e) => slot_job_failed(&e),
             });
         }
+        // A build that fails (or is cancelled) undoes its own steps (`PinGuard`,
+        // `ComputerGuard`); dropping `go_tx` lets the queued job end.
+        let live = self.live_records();
+        let built = factory
+            .build_with_cluster(&id, idx, &live, self.deps.cluster.as_deref())
+            .await?;
+        // From here every failure, and the caller dropping this future at any await, rolls the
+        // create back (round 4 P2-1): no record (nor its PG row), no computer, no exit, no
+        // pinned spec copy, no active registry row; the id is free again. Disarmed only when
+        // the record and the machine-id are written, right before the hand-over.
+        let mut undo = CreateUndo {
+            lc: self.clone(),
+            factory,
+            built: &built,
+            reservation,
+            wrote: false,
+            mirrored: false,
+            armed: true,
+        };
+        // `write` stores the record, then mirrors it: either may be done when it is cancelled.
+        undo.wrote = true;
+        undo.mirrored = true;
         if let Err(e) = self.write(&id, &built.record).await {
-            rollback(true, false).await;
-            reservation.release();
+            // The record write failed before the mirror was reached.
+            undo.mirrored = false;
+            undo.run().await;
             return Err(e);
         }
         if let Some(mid) = &built.machine_id {
             let p = crate::naming::guest_machine_id_path(&self.deps.project_root, &id);
             if let Err(e) = factory.write_machine_id(&p, mid) {
-                rollback(true, true).await;
-                reservation.release();
+                undo.run().await;
                 return Err(StepError::new(
                     500,
                     "machine_id_write_failed",
@@ -1375,8 +1471,7 @@ impl SlotLifecycle {
                 ));
             }
         }
-        reservation.release();
-        drop(reservation);
+        undo.disarm();
         // `create_after_write` answers 200 with `start_error` when only the boot failed.
         let _ = go_tx.send(merge_spec(&spec, &built));
         match job.await {
