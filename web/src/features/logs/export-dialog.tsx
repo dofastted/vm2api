@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import { Download } from 'lucide-react'
 import { ERROR_CLASS_IDS, ERROR_CLASS_META } from '@/lib/log-mute'
 import { Button } from '@/components/ui/button'
@@ -55,19 +55,27 @@ function ScopeOption({
   desc?: string
   children?: React.ReactNode
 }) {
+  const itemId = useId()
   return (
-    <Label className='flex cursor-pointer items-start gap-2.5 rounded-lg border border-border/60 p-3 font-normal transition-colors hover:border-border has-data-[state=checked]:border-primary/50 has-data-[state=checked]:bg-primary/5'>
-      <RadioGroupItem value={value} className='mt-0.5' />
-      <span className='min-w-0 flex-1 space-y-1'>
-        <span className='block text-sm leading-none font-medium'>{title}</span>
-        {desc ? (
-          <span className='block text-xs leading-snug break-words text-muted-foreground'>
-            {desc}
+    <div className='rounded-lg border border-border/60 p-3 transition-colors hover:border-border has-data-[state=checked]:border-primary/50 has-data-[state=checked]:bg-primary/5'>
+      <Label
+        htmlFor={itemId}
+        className='flex cursor-pointer items-start gap-2.5 font-normal'
+      >
+        <RadioGroupItem id={itemId} value={value} className='mt-0.5' />
+        <span className='min-w-0 flex-1 space-y-1'>
+          <span className='block text-sm leading-none font-medium'>
+            {title}
           </span>
-        ) : null}
-        {children}
-      </span>
-    </Label>
+          {desc ? (
+            <span className='block text-xs leading-snug break-words text-muted-foreground'>
+              {desc}
+            </span>
+          ) : null}
+        </span>
+      </Label>
+      {children ? <div className='mt-2 pl-6'>{children}</div> : null}
+    </div>
   )
 }
 
@@ -97,6 +105,12 @@ export function ExportDialog({
   const [includeMuted, setIncludeMuted] = useState(false)
   const [limit, setLimit] = useState(5000)
   const [exporting, setExporting] = useState(false)
+  const windowSelectId = useId()
+  const windowHintId = useId()
+  const limitSelectId = useId()
+  const includeMutedId = useId()
+  const jsonlId = useId()
+  const csvId = useId()
 
   async function handleConfirm() {
     setExporting(true)
@@ -118,10 +132,10 @@ export function ExportDialog({
           </DialogDescription>
         </DialogHeader>
         <div className='space-y-4'>
-          <div className='space-y-2'>
-            <div className='text-xs font-medium text-muted-foreground'>
+          <fieldset className='space-y-2'>
+            <legend className='text-xs font-medium text-muted-foreground'>
               范围
-            </div>
+            </legend>
             <RadioGroup
               value={scope}
               onValueChange={(v) => setScope(v as ExportScope)}
@@ -145,8 +159,8 @@ export function ExportDialog({
                   >
                     <SelectTrigger
                       size='sm'
-                      className='mt-1.5 w-full sm:w-44'
-                      onClick={(e) => e.preventDefault()}
+                      aria-label='选择导出的错误类'
+                      className='w-full sm:w-44'
                     >
                       <SelectValue placeholder='错误类' />
                     </SelectTrigger>
@@ -162,14 +176,20 @@ export function ExportDialog({
                 ) : null}
               </ScopeOption>
             </RadioGroup>
-          </div>
+          </fieldset>
           <div className='grid grid-cols-1 gap-3 sm:grid-cols-2'>
             <div className='space-y-2'>
               <div className='space-y-1'>
-                <div className='text-xs font-medium text-muted-foreground'>
+                <Label
+                  htmlFor={windowSelectId}
+                  className='text-xs font-medium text-muted-foreground'
+                >
                   时间窗
-                </div>
-                <p className='text-[11px] leading-snug text-muted-foreground'>
+                </Label>
+                <p
+                  id={windowHintId}
+                  className='text-[11px] leading-snug text-muted-foreground'
+                >
                   {scope === 'current'
                     ? '预设只替换起始时间，不改截止'
                     : '预设只设置起始时间，不设置截止'}
@@ -181,7 +201,12 @@ export function ExportDialog({
                   setWindow(v === 'all' ? '' : (v as ExportWindow))
                 }
               >
-                <SelectTrigger size='sm' className='w-full'>
+                <SelectTrigger
+                  id={windowSelectId}
+                  aria-describedby={windowHintId}
+                  size='sm'
+                  className='w-full'
+                >
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -196,14 +221,17 @@ export function ExportDialog({
               </Select>
             </div>
             <div className='space-y-2'>
-              <div className='text-xs font-medium text-muted-foreground'>
+              <Label
+                htmlFor={limitSelectId}
+                className='text-xs font-medium text-muted-foreground'
+              >
                 条数上限
-              </div>
+              </Label>
               <Select
                 value={String(limit)}
                 onValueChange={(v) => setLimit(Number(v))}
               >
-                <SelectTrigger size='sm' className='w-full'>
+                <SelectTrigger id={limitSelectId} size='sm' className='w-full'>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -226,34 +254,46 @@ export function ExportDialog({
                 按所选错误类导出，不受屏蔽设置影响
               </p>
             ) : (
-              <Label className='flex cursor-pointer items-center justify-between gap-3 font-normal'>
-                <span className='text-sm'>包含已屏蔽的错误类</span>
+              <div className='flex items-center justify-between gap-3'>
+                <Label
+                  htmlFor={includeMutedId}
+                  className='cursor-pointer text-sm font-normal'
+                >
+                  包含已屏蔽的错误类
+                </Label>
                 <Switch
+                  id={includeMutedId}
                   checked={includeMuted}
                   onCheckedChange={setIncludeMuted}
                 />
-              </Label>
+              </div>
             )
           ) : null}
-          <div className='space-y-2'>
-            <div className='text-xs font-medium text-muted-foreground'>
+          <fieldset className='space-y-2'>
+            <legend className='text-xs font-medium text-muted-foreground'>
               格式
-            </div>
+            </legend>
             <RadioGroup
               value={format}
               onValueChange={(v) => setFormat(v as 'jsonl' | 'csv')}
               className='flex gap-4'
             >
-              <Label className='flex cursor-pointer items-center gap-2 font-normal'>
-                <RadioGroupItem value='jsonl' />
+              <Label
+                htmlFor={jsonlId}
+                className='flex cursor-pointer items-center gap-2 font-normal'
+              >
+                <RadioGroupItem id={jsonlId} value='jsonl' />
                 <span className='text-sm'>JSONL</span>
               </Label>
-              <Label className='flex cursor-pointer items-center gap-2 font-normal'>
-                <RadioGroupItem value='csv' />
+              <Label
+                htmlFor={csvId}
+                className='flex cursor-pointer items-center gap-2 font-normal'
+              >
+                <RadioGroupItem id={csvId} value='csv' />
                 <span className='text-sm'>CSV</span>
               </Label>
             </RadioGroup>
-          </div>
+          </fieldset>
         </div>
         <DialogFooter>
           <Button

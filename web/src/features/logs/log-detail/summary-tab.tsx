@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import {
@@ -78,13 +78,16 @@ function MetricCard({
   bgClass,
   label,
   value,
+  tooltip,
 }: {
   icon: typeof Zap
   iconClass: string
   bgClass: string
   label: string
   value: string
+  tooltip?: string
 }) {
+  const [tipOpen, setTipOpen] = useState(false)
   return (
     <div className='flex min-w-0 items-center gap-2.5 rounded-lg border bg-card p-2.5 sm:gap-3 sm:p-3'>
       <div
@@ -93,10 +96,31 @@ function MetricCard({
           bgClass
         )}
       >
-        <Icon className={cn('h-4 w-4', iconClass)} />
+        <Icon className={cn('h-4 w-4', iconClass)} aria-hidden='true' />
       </div>
-      <div className='min-w-0 overflow-hidden'>
-        <div className='truncate text-xs text-muted-foreground'>{label}</div>
+      <div className='min-w-0 flex-1 overflow-hidden'>
+        <div className='flex items-center gap-1'>
+          <span className='truncate text-xs text-muted-foreground'>
+            {label}
+          </span>
+          {tooltip ? (
+            <Tooltip open={tipOpen} onOpenChange={setTipOpen}>
+              <TooltipTrigger asChild>
+                <button
+                  type='button'
+                  onClick={() => setTipOpen((o) => !o)}
+                  aria-label={`${label}说明`}
+                  className='relative inline-flex size-6 shrink-0 cursor-help items-center justify-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:-inset-2'
+                >
+                  <InfoIcon className='h-3.5 w-3.5' aria-hidden='true' />
+                </button>
+              </TooltipTrigger>
+              <TooltipContent className='max-w-xs text-xs'>
+                {tooltip}
+              </TooltipContent>
+            </Tooltip>
+          ) : null}
+        </div>
         <div className='font-mono text-sm font-semibold'>{value}</div>
       </div>
     </div>
@@ -350,6 +374,8 @@ export function SummaryTab({
   row: UsageLogRow
   scrollToRedirect: boolean
 }) {
+  const [cacheTipOpen, setCacheTipOpen] = useState(false)
+  const [mismatchTipOpen, setMismatchTipOpen] = useState(false)
   const audit = resolveModelAuditDisplay(row)
   const inFlight = isInFlightLog(row)
   const live = inFlight ? resolveLiveMeta(row) : null
@@ -435,7 +461,10 @@ export function SummaryTab({
           )}
         >
           {inFlight ? (
-            <Loader2 className='h-6 w-6 animate-spin text-sky-600' />
+            <Loader2
+              className='h-6 w-6 animate-spin text-sky-600 motion-reduce:animate-none'
+              aria-hidden='true'
+            />
           ) : committedFailure ? (
             <AlertCircle className='h-6 w-6 text-orange-600' />
           ) : success ? (
@@ -558,22 +587,14 @@ export function SummaryTab({
               />
             ) : null}
             {rate != null ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <div className='min-w-0'>
-                    <MetricCard
-                      icon={Zap}
-                      iconClass='text-amber-600'
-                      bgClass='bg-amber-100 dark:bg-amber-900/30'
-                      label='输出速率'
-                      value={`${rate.toFixed(1)} tok/s`}
-                    />
-                  </div>
-                </TooltipTrigger>
-                <TooltipContent>
-                  输出 tokens / 上游输出窗口（含不可见推理）
-                </TooltipContent>
-              </Tooltip>
+              <MetricCard
+                icon={Zap}
+                iconClass='text-amber-600'
+                bgClass='bg-amber-100 dark:bg-amber-900/30'
+                label='输出速率'
+                value={`${rate.toFixed(1)} tok/s`}
+                tooltip='输出 tokens / 上游输出窗口（含不可见推理）'
+              />
             ) : null}
           </div>
         </div>
@@ -586,21 +607,29 @@ export function SummaryTab({
             缓存表现
           </SectionTitle>
           <div className='grid grid-cols-1 gap-3 sm:grid-cols-3'>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <div className='cursor-help rounded-lg border bg-card p-3'>
-                  <div className='text-xs text-muted-foreground'>
-                    实际缓存率
-                  </div>
-                  <div className='font-mono text-sm font-semibold'>
-                    {(cacheRate * 100).toFixed(1)}%
-                  </div>
-                </div>
-              </TooltipTrigger>
-              <TooltipContent>
-                缓存读取 / 输入侧总量（输入 + 缓存读 + 缓存写）
-              </TooltipContent>
-            </Tooltip>
+            <div className='rounded-lg border bg-card p-3'>
+              <div className='flex items-center gap-1 text-xs text-muted-foreground'>
+                <span>实际缓存率</span>
+                <Tooltip open={cacheTipOpen} onOpenChange={setCacheTipOpen}>
+                  <TooltipTrigger asChild>
+                    <button
+                      type='button'
+                      onClick={() => setCacheTipOpen((o) => !o)}
+                      aria-label='实际缓存率说明'
+                      className='relative inline-flex size-6 shrink-0 cursor-help items-center justify-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:-inset-2'
+                    >
+                      <InfoIcon className='h-3.5 w-3.5' aria-hidden='true' />
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent className='max-w-xs text-xs'>
+                    缓存读取 / 输入侧总量（输入 + 缓存读 + 缓存写）
+                  </TooltipContent>
+                </Tooltip>
+              </div>
+              <div className='font-mono text-sm font-semibold'>
+                {(cacheRate * 100).toFixed(1)}%
+              </div>
+            </div>
             <div className='rounded-lg border bg-card p-3'>
               <div className='text-xs text-muted-foreground'>缓存读取</div>
               <div className='font-mono text-sm font-semibold'>
@@ -883,9 +912,16 @@ export function SummaryTab({
           <Settings2 className='h-4 w-4 text-slate-600' />
           模型
           {audit.hasActualMismatch ? (
-            <Tooltip>
+            <Tooltip open={mismatchTipOpen} onOpenChange={setMismatchTipOpen}>
               <TooltipTrigger asChild>
-                <InfoIcon className='h-3.5 w-3.5 text-muted-foreground' />
+                <button
+                  type='button'
+                  onClick={() => setMismatchTipOpen((o) => !o)}
+                  aria-label='实际响应模型与请求模型不一致说明'
+                  className='relative inline-flex size-6 cursor-help items-center justify-center rounded-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:-inset-2'
+                >
+                  <InfoIcon className='h-3.5 w-3.5' aria-hidden='true' />
+                </button>
               </TooltipTrigger>
               <TooltipContent className='max-w-xs'>
                 上游实际返回的模型与请求的模型不一致。计费仍然基于请求模型。

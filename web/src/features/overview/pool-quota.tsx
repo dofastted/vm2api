@@ -4,6 +4,11 @@ import { statusColorForPct } from '@/lib/fable-status'
 import { fmtCountdown, fmtUsd } from '@/lib/format'
 import { poolQuota, type PoolWindow } from '@/lib/pool-quota'
 import { useNow } from '@/hooks/use-now'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { PanelCard } from '@/features/overview/panel-card'
 
 /**
@@ -26,33 +31,52 @@ function SegBar({
   live: boolean
   delayMs: number
 }) {
+  const [open, setOpen] = useState(false)
   const cost =
     lifetimeCost > 0 ? ` · 全周期总消耗 ${fmtUsd(lifetimeCost, 2)}` : ''
+  const label = probed
+    ? `${name} · 已用 ${usedPct.toFixed(0)}%${cost}`
+    : `${name} · 未探测${cost}`
   if (!probed) {
     return (
-      <i
-        title={`${name} · 未探测${cost}`}
-        className='h-full min-w-1 flex-1 rounded-[2px] border border-dashed border-[color:var(--status-none)] opacity-60'
-        style={{ maxWidth: 18 }}
-      />
+      <Tooltip open={open} onOpenChange={setOpen}>
+        <TooltipTrigger asChild>
+          <button
+            type='button'
+            aria-label={label}
+            onClick={() => setOpen((o) => !o)}
+            className='relative h-full min-w-1 flex-1 cursor-pointer rounded-[2px] border border-dashed border-[color:var(--status-none)] opacity-60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:-inset-y-1'
+            style={{ maxWidth: 18 }}
+          />
+        </TooltipTrigger>
+        <TooltipContent className='text-xs'>{label}</TooltipContent>
+      </Tooltip>
     )
   }
   const scale = Math.max(0, Math.min(1, usedPct / 100))
   return (
-    <i
-      title={`${name} · 已用 ${usedPct.toFixed(0)}%${cost}`}
-      className='relative h-full min-w-1 flex-1 overflow-hidden rounded-[2px] bg-muted'
-      style={{ maxWidth: 18 }}
-    >
-      <i
-        className='absolute inset-x-0 bottom-0 block h-full origin-bottom transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none'
-        style={{
-          transform: `scaleY(${live ? scale : 0})`,
-          background: statusColorForPct(usedPct),
-          transitionDelay: `${delayMs}ms`,
-        }}
-      />
-    </i>
+    <Tooltip open={open} onOpenChange={setOpen}>
+      <TooltipTrigger asChild>
+        <button
+          type='button'
+          aria-label={label}
+          onClick={() => setOpen((o) => !o)}
+          className='relative h-full min-w-1 flex-1 cursor-pointer overflow-hidden rounded-[2px] bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:-inset-y-1'
+          style={{ maxWidth: 18 }}
+        >
+          <i
+            aria-hidden='true'
+            className='absolute inset-x-0 bottom-0 block h-full origin-bottom transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none'
+            style={{
+              transform: `scaleY(${live ? scale : 0})`,
+              background: statusColorForPct(usedPct),
+              transitionDelay: `${delayMs}ms`,
+            }}
+          />
+        </button>
+      </TooltipTrigger>
+      <TooltipContent className='text-xs'>{label}</TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -65,6 +89,7 @@ function WindowCell({
   live: boolean
   now: number
 }) {
+  const [resetTipOpen, setResetTipOpen] = useState(false)
   const usedPoolPct = 100 - win.remainPct
   // 最早的未来重置 = 池容量下一次回血的时刻。已到点未刷新的不选，
   // 免得倒计时钉死在 0；后端刷新窗口后自然跳到下一张。
@@ -80,6 +105,10 @@ function WindowCell({
     win.capacity && usedPoolPct >= 85
       ? statusColorForPct(usedPoolPct)
       : undefined
+  const resetText = next ? `最早重置 ${fmtCountdown(next.at - now)}` : ''
+  const resetDetail = next
+    ? `${next.name} · ${new Date(next.at).toLocaleString()}`
+    : ''
   return (
     <div className='min-w-0 bg-card px-4 py-3'>
       <div className='flex items-baseline justify-between gap-2'>
@@ -110,15 +139,25 @@ function WindowCell({
           <div className='mt-0.5 flex items-baseline justify-between gap-2 text-[11px] text-muted-foreground tabular-nums'>
             <span>已耗 {win.usedAccounts.toFixed(1)} 账号当量</span>
             {next ? (
-              <span
-                title={`${next.name} · ${new Date(next.at).toLocaleString()}`}
-              >
-                最早重置 {fmtCountdown(next.at - now)}
-              </span>
+              <Tooltip open={resetTipOpen} onOpenChange={setResetTipOpen}>
+                <TooltipTrigger asChild>
+                  <button
+                    type='button'
+                    onClick={() => setResetTipOpen((o) => !o)}
+                    aria-label={`${resetText}（${resetDetail}）`}
+                    className='relative cursor-help rounded-xs underline decoration-dotted underline-offset-2 hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:-inset-y-2'
+                  >
+                    {resetText}
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent className='text-xs'>
+                  {resetDetail}
+                </TooltipContent>
+              </Tooltip>
             ) : null}
           </div>
           <div
-            role='img'
+            role='group'
             aria-label={`${win.label} 剩余 ${win.remainPct.toFixed(0)}%，已耗 ${win.usedAccounts.toFixed(1)} / ${win.capacity} 账号`}
             className='mt-2 flex h-9 items-stretch gap-[2px]'
           >

@@ -249,7 +249,7 @@ describe('SummaryTab structured error diagnostics (#1845)', () => {
       </TooltipProvider>
     )
     expect(html).toMatch(
-      /总令牌数<\/div><div class="font-mono text-sm font-semibold">12\.43K<\/div>/
+      /总令牌数<\/span><\/div><div class="font-mono text-sm font-semibold">12\.43K<\/div>/
     )
     expect(html).toContain('13 tokens')
     expect(html).toContain('实际加载输入（含注入提示词，不计费）')

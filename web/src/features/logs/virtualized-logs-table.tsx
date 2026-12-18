@@ -35,10 +35,12 @@ import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import type { LogsTableColumn } from './column-visibility'
 import { CostTooltipContent } from './cost-tooltip'
 import {
+  LOG_FOCUS_RING as FOCUS_RING,
   ModelDisplayWithRedirect,
   StatusBadge,
   ThinkingEffortBadge,
   ThinkingEffortDisplay,
+  TooltipButton,
 } from './log-cells'
 import {
   cacheReadTokenStyle,
@@ -53,6 +55,7 @@ import {
   logRowKey,
   resolveLiveMeta,
   resolveModelAuditDisplay,
+  statusTooltip,
 } from './log-display'
 import {
   DEFAULT_LOGS_APPEARANCE,
@@ -143,6 +146,32 @@ export type OpenDetail = (
   opts?: { tab?: DetailTab; chainIndex?: number; scrollToRedirect?: boolean }
 ) => void
 
+const CELL_BTN = `relative z-10 min-h-6 cursor-pointer rounded-xs ${FOCUS_RING}`
+const MONO_CELL_BTN = `logs-text-mono w-full truncate text-left font-mono hover:underline ${CELL_BTN}`
+const CELL_BTN_COL = `${CELL_BTN} flex w-full flex-col items-end leading-tight tabular-nums`
+const DETAIL_BTN_CLASS = `inline-flex min-h-6 max-w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-xs text-left after:absolute after:inset-0 after:z-0 ${FOCUS_RING}`
+
+const TOOL_CONTINUATIONS_BTN_CLASS = `${CELL_BTN} inline-flex shrink-0 items-center rounded-md border border-cyan-300 bg-cyan-50 px-1.5 py-0 text-[10px] leading-tight font-medium text-cyan-800 hover:bg-cyan-100 dark:border-cyan-800 dark:bg-cyan-950/30 dark:text-cyan-300 dark:hover:bg-cyan-950/50 pointer-coarse:after:absolute pointer-coarse:after:-inset-2`
+
+function ToolContinuationsButton({
+  count,
+  onClick,
+}: {
+  count: number
+  onClick: () => void
+}) {
+  return (
+    <button
+      type='button'
+      data-slot='tool-continuations-badge'
+      onClick={onClick}
+      className={TOOL_CONTINUATIONS_BTN_CLASS}
+    >
+      工具续接 ×{count}
+    </button>
+  )
+}
+
 const FAST_BADGE =
   'text-[10px] leading-tight px-1 bg-orange-50 text-orange-700 border-orange-200 dark:bg-orange-950/30 dark:text-orange-300 dark:border-orange-800'
 const CONTEXT_1M_BADGE =
@@ -181,6 +210,7 @@ function HeadCell({
     <div
       data-col={col}
       style={style}
+      role='columnheader'
       className={cn('relative flex h-full items-center px-1.5', className)}
     >
       <span
@@ -251,6 +281,52 @@ function CostBadges({ row }: { row: UsageLogRow }) {
   return null
 }
 
+function rowInlineError(row: UsageLogRow, inFlight: boolean): string | null {
+  if (inFlight) return null
+  const isErr =
+    (row.statusCode != null && row.statusCode >= 400) ||
+    isCommittedFailure(row.statusCode, row.finalState)
+  return isErr ? row.errorLabel || row.errorCode || null : null
+}
+
+function RowDetailButton({
+  row,
+  inFlight,
+  live,
+  inlineError,
+  onClick,
+}: {
+  row: UsageLogRow
+  inFlight: boolean
+  live: ReturnType<typeof resolveLiveMeta> | null
+  inlineError: string | null | undefined
+  onClick: () => void
+}) {
+  return (
+    <TooltipButton
+      content={statusTooltip(row, inFlight, live)}
+      onClick={onClick}
+      buttonClassName={DETAIL_BTN_CLASS}
+    >
+      <span className='sr-only'>详情：</span>
+      <StatusBadge
+        statusCode={row.statusCode}
+        finalState={row.finalState}
+        inFlight={inFlight}
+        livePhase={live?.phase}
+      />
+      {inlineError ? (
+        <span
+          className='logs-text-meta min-w-0 truncate font-medium text-muted-foreground'
+          title={inlineError}
+        >
+          {inlineError}
+        </span>
+      ) : null}
+    </TooltipButton>
+  )
+}
+
 const LogRow = memo(function LogRow({
   row,
   hidden,
@@ -291,11 +367,7 @@ const LogRow = memo(function LogRow({
     inFlight && !effectiveInputTokens && !row.outputTokens
   const hidePendingCache =
     inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
-  const committedFail = isCommittedFailure(row.statusCode, row.finalState)
-  const isErrorRow =
-    !inFlight &&
-    ((row.statusCode != null && row.statusCode >= 400) || committedFail)
-  const inlineError = isErrorRow ? row.errorLabel || row.errorCode : null
+  const inlineError = rowInlineError(row, inFlight)
   const toolContinuations = row.toolContinuations ?? []
   const mergedToolNames = Array.from(
     new Set(toolContinuations.flatMap((c) => c.tools).filter(Boolean))
@@ -305,12 +377,14 @@ const LogRow = memo(function LogRow({
       sum + (c.durationMs != null && c.durationMs > 0 ? c.durationMs : 0),
     0
   )
+  const openRow = () => onOpenDetail(row)
 
   return (
     <>
       <div
         data-col='time'
         style={columnStyles.time}
+        role='cell'
         className='logs-text-mono truncate pr-1.5 pl-3 font-mono'
       >
         <RelativeTime date={row.createdAt} mode={timeMode} fallback='-' />
@@ -319,6 +393,7 @@ const LogRow = memo(function LogRow({
         <div
           data-col='user'
           style={columnStyles.user}
+          role='cell'
           className='logs-text-body truncate px-1.5'
           title={row.userName ?? undefined}
         >
@@ -329,6 +404,7 @@ const LogRow = memo(function LogRow({
         <div
           data-col='key'
           style={columnStyles.key}
+          role='cell'
           className='logs-text-mono truncate px-1.5 font-mono'
           title={row.keyName ?? undefined}
         >
@@ -339,30 +415,31 @@ const LogRow = memo(function LogRow({
         <div
           data-col='sessionId'
           style={columnStyles.sessionId}
+          role='cell'
           className='px-1.5'
         >
           {row.sessionId ? (
-            <Tooltip delayDuration={300}>
-              <TooltipTrigger asChild>
-                <button
-                  type='button'
-                  className='logs-text-mono w-full cursor-pointer truncate text-left font-mono hover:underline'
-                  onClick={() => row.sessionId && void copyText(row.sessionId)}
-                >
-                  {row.sessionId}
-                </button>
-              </TooltipTrigger>
-              <TooltipContent side='bottom' className='max-w-[500px] space-y-1'>
-                <span className='block font-mono text-xs break-all'>
-                  出站 {row.sessionId}
-                </span>
-                {clientSession && clientSession !== row.sessionId ? (
-                  <span className='block font-mono text-xs break-all opacity-70'>
-                    客户端 {clientSession}
+            <TooltipButton
+              delayDuration={300}
+              side='bottom'
+              buttonClassName={MONO_CELL_BTN}
+              contentClassName='max-w-[500px] space-y-1'
+              onClick={() => void copyText(row.sessionId!)}
+              content={
+                <>
+                  <span className='block font-mono text-xs break-all'>
+                    出站 {row.sessionId}
                   </span>
-                ) : null}
-              </TooltipContent>
-            </Tooltip>
+                  {clientSession && clientSession !== row.sessionId ? (
+                    <span className='block font-mono text-xs break-all opacity-70'>
+                      客户端 {clientSession}
+                    </span>
+                  ) : null}
+                </>
+              }
+            >
+              {row.sessionId}
+            </TooltipButton>
           ) : (
             <span className='logs-text-mono font-mono text-muted-foreground'>
               -
@@ -374,14 +451,15 @@ const LogRow = memo(function LogRow({
         <div
           data-col='ip'
           style={columnStyles.ip}
+          role='cell'
           className='overflow-hidden px-1.5'
         >
           {row.clientIp ? (
             <button
               type='button'
               title='点击复制'
-              className='logs-text-mono block w-full max-w-full min-w-0 cursor-pointer truncate text-left font-mono hover:underline'
-              onClick={() => row.clientIp && void copyText(row.clientIp)}
+              className={MONO_CELL_BTN}
+              onClick={() => void copyText(row.clientIp!)}
             >
               {row.clientIp}
             </button>
@@ -396,6 +474,7 @@ const LogRow = memo(function LogRow({
         <div
           data-col='provider'
           style={columnStyles.provider}
+          role='cell'
           className='logs-text-body px-1.5'
         >
           <ProviderCell
@@ -409,28 +488,19 @@ const LogRow = memo(function LogRow({
       <div
         data-col='model'
         style={columnStyles.model}
+        role='cell'
         className='logs-text-mono px-1.5 font-mono'
       >
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <div className='flex min-w-0 cursor-help items-center gap-1 truncate'>
-              <ModelDisplayWithRedirect
-                row={row}
-                onRedirectClick={() =>
-                  onOpenDetail(row, { scrollToRedirect: true })
-                }
-              />
-            </div>
-          </TooltipTrigger>
-          <TooltipContent>
-            <p className='text-xs'>{row.originalModel || row.model || '-'}</p>
-          </TooltipContent>
-        </Tooltip>
+        <ModelDisplayWithRedirect
+          row={row}
+          onRedirectClick={() => onOpenDetail(row, { scrollToRedirect: true })}
+        />
       </div>
       {hidden('reasoningEffort') ? null : (
         <div
           data-col='reasoningEffort'
           style={columnStyles.reasoningEffort}
+          role='cell'
           className='logs-text-mono relative z-20 overflow-visible px-1.5 font-mono'
         >
           <ThinkingEffortDisplay
@@ -444,55 +514,60 @@ const LogRow = memo(function LogRow({
         <div
           data-col='tokens'
           style={columnStyles.tokens}
+          role='cell'
           className='logs-text-mono px-1.5 text-right font-mono'
         >
           {hidePendingTokens ? (
             <span className='text-muted-foreground'>-</span>
           ) : (
-            <Tooltip delayDuration={250}>
-              <TooltipTrigger asChild>
-                <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
-                  <span>
-                    <span className='logs-text-meta mr-0.5 text-muted-foreground/75'>
-                      ↑
-                    </span>
-                    {formatTokenAmount(effectiveInputTokens)}
-                  </span>
-                  <span className='text-muted-foreground'>
-                    <span className='logs-text-meta mr-0.5 opacity-75'>↓</span>
-                    {formatTokenAmount(row.outputTokens)}
-                  </span>
-                </div>
-              </TooltipTrigger>
-              <TooltipContent align='end' className='space-y-1 text-xs'>
-                <div>实际输入: {formatTokenAmount(effectiveInputTokens)}</div>
-                {effectiveInputTokens !== row.inputTokens ? (
-                  <>
-                    <div className='pl-2 text-muted-foreground'>
-                      未缓存输入: {formatTokenAmount(row.inputTokens)}
-                    </div>
-                    {(row.cacheCreationInputTokens ?? 0) > 0 ? (
+            <TooltipButton
+              align='end'
+              onClick={openRow}
+              buttonClassName={CELL_BTN_COL}
+              contentClassName='space-y-1 text-xs'
+              content={
+                <>
+                  <div>实际输入: {formatTokenAmount(effectiveInputTokens)}</div>
+                  {effectiveInputTokens !== row.inputTokens ? (
+                    <>
                       <div className='pl-2 text-muted-foreground'>
-                        缓存写入:{' '}
-                        {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
+                        未缓存输入: {formatTokenAmount(row.inputTokens)}
                       </div>
-                    ) : null}
-                    {row.cacheReadInputTokens > 0 ? (
-                      <div className='pl-2 text-muted-foreground'>
-                        缓存读取: {formatTokenAmount(row.cacheReadInputTokens)}
-                      </div>
-                    ) : null}
-                    {hiddenPromptTokens > 0 ? (
-                      <div className='pl-2 text-muted-foreground'>
-                        注入提示词(不计费):{' '}
-                        {formatTokenAmount(hiddenPromptTokens)}
-                      </div>
-                    ) : null}
-                  </>
-                ) : null}
-                <div>输出: {formatTokenAmount(row.outputTokens)}</div>
-              </TooltipContent>
-            </Tooltip>
+                      {(row.cacheCreationInputTokens ?? 0) > 0 ? (
+                        <div className='pl-2 text-muted-foreground'>
+                          缓存写入:{' '}
+                          {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
+                        </div>
+                      ) : null}
+                      {row.cacheReadInputTokens > 0 ? (
+                        <div className='pl-2 text-muted-foreground'>
+                          缓存读取:{' '}
+                          {formatTokenAmount(row.cacheReadInputTokens)}
+                        </div>
+                      ) : null}
+                      {hiddenPromptTokens > 0 ? (
+                        <div className='pl-2 text-muted-foreground'>
+                          注入提示词(不计费):{' '}
+                          {formatTokenAmount(hiddenPromptTokens)}
+                        </div>
+                      ) : null}
+                    </>
+                  ) : null}
+                  <div>输出: {formatTokenAmount(row.outputTokens)}</div>
+                </>
+              }
+            >
+              <span>
+                <span className='logs-text-meta mr-0.5 text-muted-foreground/75'>
+                  ↑
+                </span>
+                {formatTokenAmount(effectiveInputTokens)}
+              </span>
+              <span className='text-muted-foreground'>
+                <span className='logs-text-meta mr-0.5 opacity-75'>↓</span>
+                {formatTokenAmount(row.outputTokens)}
+              </span>
+            </TooltipButton>
           )}
         </div>
       )}
@@ -500,53 +575,61 @@ const LogRow = memo(function LogRow({
         <div
           data-col='cache'
           style={columnStyles.cache}
+          role='cell'
           className='logs-text-mono px-1.5 text-right font-mono'
         >
           {hidePendingCache ? (
             <span className='text-muted-foreground'>-</span>
           ) : (
-            <Tooltip delayDuration={250}>
-              <TooltipTrigger asChild>
-                <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
-                  <div className='flex w-full items-center gap-1'>
-                    {row.cacheTtlApplied ? (
-                      <Badge variant='outline' className={TTL_BADGE}>
-                        {row.cacheTtlApplied}
-                      </Badge>
-                    ) : null}
-                    <span className='ml-auto'>
-                      <span className='logs-text-meta mr-0.5 font-sans text-muted-foreground/75'>
-                        写
-                      </span>
-                      {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
-                    </span>
+            <TooltipButton
+              align='end'
+              onClick={openRow}
+              buttonClassName={CELL_BTN_COL}
+              contentClassName='space-y-1 text-xs'
+              content={
+                <>
+                  <div className='font-medium'>缓存写入</div>
+                  <div className='pl-2'>
+                    5m: {formatTokenAmount(cache.fiveM)}
                   </div>
-                  <span
-                    data-cache-read-tier={cacheReadStyle.tier}
-                    className={cacheReadStyle.className}
-                  >
-                    <span className='logs-text-meta mr-0.5 font-sans opacity-75'>
-                      读
-                    </span>
+                  <div className='pl-2'>
+                    1h: {formatTokenAmount(cache.oneH)}
+                  </div>
+                  <div className='mt-1 font-medium'>缓存读取</div>
+                  <div className='pl-2'>
                     {formatTokenAmount(row.cacheReadInputTokens)}
+                    {cacheReadStyle.tier !== 'none' ? (
+                      <span className='ml-1 text-muted-foreground'>
+                        ({cacheReadStyle.label})
+                      </span>
+                    ) : null}
+                  </div>
+                </>
+              }
+            >
+              <div className='flex w-full items-center gap-1'>
+                {row.cacheTtlApplied ? (
+                  <Badge variant='outline' className={TTL_BADGE}>
+                    {row.cacheTtlApplied}
+                  </Badge>
+                ) : null}
+                <span className='ml-auto'>
+                  <span className='logs-text-meta mr-0.5 font-sans text-muted-foreground/75'>
+                    写
                   </span>
-                </div>
-              </TooltipTrigger>
-              <TooltipContent align='end' className='space-y-1 text-xs'>
-                <div className='font-medium'>缓存写入</div>
-                <div className='pl-2'>5m: {formatTokenAmount(cache.fiveM)}</div>
-                <div className='pl-2'>1h: {formatTokenAmount(cache.oneH)}</div>
-                <div className='mt-1 font-medium'>缓存读取</div>
-                <div className='pl-2'>
-                  {formatTokenAmount(row.cacheReadInputTokens)}
-                  {cacheReadStyle.tier !== 'none' ? (
-                    <span className='ml-1 text-muted-foreground'>
-                      ({cacheReadStyle.label})
-                    </span>
-                  ) : null}
-                </div>
-              </TooltipContent>
-            </Tooltip>
+                  {formatTokenAmount(row.cacheCreationInputTokens ?? 0)}
+                </span>
+              </div>
+              <span
+                data-cache-read-tier={cacheReadStyle.tier}
+                className={cacheReadStyle.className}
+              >
+                <span className='logs-text-meta mr-0.5 font-sans opacity-75'>
+                  读
+                </span>
+                {formatTokenAmount(row.cacheReadInputTokens)}
+              </span>
+            </TooltipButton>
           )}
         </div>
       )}
@@ -554,22 +637,22 @@ const LogRow = memo(function LogRow({
         <div
           data-col='cost'
           style={columnStyles.cost}
+          role='cell'
           className='logs-text-mono px-1.5 text-right font-mono'
         >
           {nonBilling || row.costUsd == null ? (
             '-'
           ) : (
-            <Tooltip delayDuration={250}>
-              <TooltipTrigger asChild>
-                <span className='inline-flex cursor-help items-center gap-1'>
-                  {formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
-                  <CostBadges row={row} />
-                </span>
-              </TooltipTrigger>
-              <TooltipContent align='end' className='max-w-[320px] p-3'>
-                <CostTooltipContent row={row} />
-              </TooltipContent>
-            </Tooltip>
+            <TooltipButton
+              align='end'
+              onClick={openRow}
+              buttonClassName={`inline-flex items-center gap-1 ${CELL_BTN}`}
+              contentClassName='max-w-[320px] p-3'
+              content={<CostTooltipContent row={row} />}
+            >
+              {formatCurrency(row.actualCostUsd ?? row.costUsd, 6)}
+              <CostBadges row={row} />
+            </TooltipButton>
           )}
         </div>
       )}
@@ -577,129 +660,112 @@ const LogRow = memo(function LogRow({
         <div
           data-col='performance'
           style={columnStyles.performance}
+          role='cell'
           className='logs-text-mono px-1.5 text-right font-mono'
         >
-          <Tooltip delayDuration={250}>
-            <TooltipTrigger asChild>
-              <div className='flex cursor-help flex-col items-end leading-tight tabular-nums'>
-                {inFlight && live?.startedAtMs != null ? (
-                  <LiveElapsedDuration
-                    startedAtMs={live.startedAtMs}
-                    fallbackDurationMs={row.durationMs}
-                  />
-                ) : (
-                  <span>{formatDuration(row.durationMs)}</span>
-                )}
-                {(effectiveTtftMs != null && effectiveTtftMs > 0) ||
-                showRate ? (
-                  <span className='logs-text-meta truncate text-muted-foreground'>
-                    {[
-                      effectiveTtftMs != null && effectiveTtftMs > 0
-                        ? `TTFT ${formatDuration(effectiveTtftMs)}`
-                        : null,
-                      showRate ? `${rate.toFixed(0)} t/s` : null,
-                    ]
-                      .filter(Boolean)
-                      .join(' · ')}
-                  </span>
+          <TooltipButton
+            align='end'
+            onClick={openRow}
+            buttonClassName={CELL_BTN_COL}
+            contentClassName='space-y-1 text-xs'
+            content={
+              <>
+                <div>
+                  {inFlight ? '已耗时' : '总耗时'}:{' '}
+                  {inFlight && live?.startedAtMs != null ? (
+                    <LiveElapsedDuration
+                      startedAtMs={live.startedAtMs}
+                      fallbackDurationMs={row.durationMs}
+                    />
+                  ) : (
+                    formatDuration(row.durationMs)
+                  )}
+                </div>
+                {row.firstByteMs != null ? (
+                  <div>
+                    首字节时间（TTFB）: {formatDuration(row.firstByteMs)}
+                  </div>
                 ) : null}
-              </div>
-            </TooltipTrigger>
-            <TooltipContent align='end' className='space-y-1 text-xs'>
-              <div>
-                {inFlight ? '已耗时' : '总耗时'}:{' '}
-                {inFlight && live?.startedAtMs != null ? (
-                  <LiveElapsedDuration
-                    startedAtMs={live.startedAtMs}
-                    fallbackDurationMs={row.durationMs}
-                  />
-                ) : (
-                  formatDuration(row.durationMs)
-                )}
-              </div>
-              {row.firstByteMs != null ? (
-                <div>首字节时间（TTFB）: {formatDuration(row.firstByteMs)}</div>
-              ) : null}
-              {effectiveTtftMs != null ? (
-                <div>
-                  首 Token 时间（TTFT）: {formatDuration(effectiveTtftMs)}
-                </div>
-              ) : null}
-              {row.generationMs != null && row.generationMs > 0 ? (
-                <div>
-                  上游输出时间（含推理）: {formatDuration(row.generationMs)}
-                </div>
-              ) : null}
-              {showRate ? <div>输出速率: {rate.toFixed(1)} tok/s</div> : null}
-            </TooltipContent>
-          </Tooltip>
+                {effectiveTtftMs != null ? (
+                  <div>
+                    首 Token 时间（TTFT）: {formatDuration(effectiveTtftMs)}
+                  </div>
+                ) : null}
+                {row.generationMs != null && row.generationMs > 0 ? (
+                  <div>
+                    上游输出时间（含推理）: {formatDuration(row.generationMs)}
+                  </div>
+                ) : null}
+                {showRate ? <div>输出速率: {rate.toFixed(1)} tok/s</div> : null}
+              </>
+            }
+          >
+            {inFlight && live?.startedAtMs != null ? (
+              <LiveElapsedDuration
+                startedAtMs={live.startedAtMs}
+                fallbackDurationMs={row.durationMs}
+              />
+            ) : (
+              <span>{formatDuration(row.durationMs)}</span>
+            )}
+            {(effectiveTtftMs != null && effectiveTtftMs > 0) || showRate ? (
+              <span className='logs-text-meta truncate text-muted-foreground'>
+                {[
+                  effectiveTtftMs != null && effectiveTtftMs > 0
+                    ? `TTFT ${formatDuration(effectiveTtftMs)}`
+                    : null,
+                  showRate ? `${rate.toFixed(0)} t/s` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            ) : null}
+          </TooltipButton>
         </div>
       )}
       <div
         data-col='status'
         style={columnStyles.status}
+        role='cell'
         className='logs-text-body truncate pr-3 pl-1.5'
       >
-        <Button
-          type='button'
-          variant='ghost'
-          className='h-auto max-w-full p-0 font-normal hover:bg-transparent'
-          onClick={() => onOpenDetail(row)}
-        >
-          <span className='flex max-w-full items-center gap-1.5'>
-            <StatusBadge
-              statusCode={row.statusCode}
-              finalState={row.finalState}
-              errorCode={row.errorCode}
-              errorLabel={row.errorLabel}
-              inFlight={inFlight}
-              livePhase={live?.phase}
-              attemptCount={live?.attemptCount}
-            />
-            {inlineError ? (
-              <span
-                className='logs-text-meta min-w-0 truncate font-medium text-muted-foreground'
-                title={inlineError}
+        <div className='flex max-w-full items-center gap-1.5'>
+          <RowDetailButton
+            row={row}
+            inFlight={inFlight}
+            live={live}
+            inlineError={inlineError}
+            onClick={openRow}
+          />
+          {!inlineError && toolContinuations.length > 0 ? (
+            <Tooltip delayDuration={250}>
+              <TooltipTrigger asChild>
+                <ToolContinuationsButton
+                  count={toolContinuations.length}
+                  onClick={() => onOpenDetail(row, { tab: 'logic-trace' })}
+                />
+              </TooltipTrigger>
+              <TooltipContent
+                side='bottom'
+                className='max-w-xs space-y-1 text-xs'
               >
-                {inlineError}
-              </span>
-            ) : toolContinuations.length > 0 ? (
-              <Tooltip delayDuration={250}>
-                <TooltipTrigger asChild>
-                  <Badge
-                    variant='outline'
-                    data-slot='tool-continuations-badge'
-                    className='shrink-0 cursor-pointer border-cyan-300 bg-cyan-50 px-1.5 py-0 text-[10px] leading-tight text-cyan-800 hover:bg-cyan-100 dark:border-cyan-800 dark:bg-cyan-950/30 dark:text-cyan-300 dark:hover:bg-cyan-950/50'
-                    onClick={(event) => {
-                      event.stopPropagation()
-                      onOpenDetail(row, { tab: 'logic-trace' })
-                    }}
-                  >
-                    工具续接 ×{toolContinuations.length}
-                  </Badge>
-                </TooltipTrigger>
-                <TooltipContent
-                  side='bottom'
-                  className='max-w-xs space-y-1 text-xs'
-                >
-                  <div className='font-medium'>
-                    已合并 {toolContinuations.length} 次零 Token 工具调用
+                <div className='font-medium'>
+                  已合并 {toolContinuations.length} 次零 Token 工具调用
+                </div>
+                {mergedToolNames.length > 0 ? (
+                  <div className='font-mono text-[11px] text-muted-foreground'>
+                    工具: {mergedToolNames.join(', ')}
                   </div>
-                  {mergedToolNames.length > 0 ? (
-                    <div className='font-mono text-[11px] text-muted-foreground'>
-                      工具: {mergedToolNames.join(', ')}
-                    </div>
-                  ) : null}
-                  {mergedToolDurationMs > 0 ? (
-                    <div className='text-muted-foreground'>
-                      续接耗时: {formatDuration(mergedToolDurationMs)}
-                    </div>
-                  ) : null}
-                </TooltipContent>
-              </Tooltip>
-            ) : null}
-          </span>
-        </Button>
+                ) : null}
+                {mergedToolDurationMs > 0 ? (
+                  <div className='text-muted-foreground'>
+                    续接耗时: {formatDuration(mergedToolDurationMs)}
+                  </div>
+                ) : null}
+              </TooltipContent>
+            </Tooltip>
+          ) : null}
+        </div>
       </div>
     </>
   )
@@ -731,11 +797,7 @@ const MobileLogRow = memo(function MobileLogRow({
   const hidePendingCache =
     inFlight && !row.cacheCreationInputTokens && !row.cacheReadInputTokens
   const cacheReadStyle = cacheReadTokenStyle(row.cacheReadInputTokens)
-  const committedFail = isCommittedFailure(row.statusCode, row.finalState)
-  const isErrorRow =
-    !inFlight &&
-    ((row.statusCode != null && row.statusCode >= 400) || committedFail)
-  const inlineError = isErrorRow ? row.errorLabel || row.errorCode : null
+  const inlineError = rowInlineError(row, inFlight)
   const toolContinuations = row.toolContinuations ?? []
 
   return (
@@ -745,35 +807,19 @@ const MobileLogRow = memo(function MobileLogRow({
     >
       <div className='flex min-w-0 items-center justify-between gap-2'>
         <div className='flex min-w-0 flex-1 items-center gap-1.5'>
-          <StatusBadge
-            statusCode={row.statusCode}
-            finalState={row.finalState}
-            errorCode={row.errorCode}
-            errorLabel={row.errorLabel}
+          <RowDetailButton
+            row={row}
             inFlight={inFlight}
-            livePhase={live?.phase}
-            attemptCount={live?.attemptCount}
+            live={live}
+            inlineError={inlineError}
+            onClick={() => onOpenDetail(row)}
           />
-          {inlineError ? (
-            <span
-              className='logs-text-meta min-w-0 truncate font-medium text-muted-foreground'
-              title={inlineError}
-            >
-              {inlineError}
-            </span>
-          ) : toolContinuations.length > 0 ? (
-            <Badge
-              variant='outline'
-              data-slot='tool-continuations-badge'
-              className='shrink-0 cursor-pointer border-cyan-300 bg-cyan-50 px-1.5 py-0 text-[10px] leading-tight text-cyan-800 dark:border-cyan-800 dark:bg-cyan-950/30 dark:text-cyan-300'
-              onClick={(event) => {
-                event.stopPropagation()
-                onOpenDetail(row, { tab: 'logic-trace' })
-              }}
-            >
-              工具续接 ×{toolContinuations.length}
-            </Badge>
-          ) : row.userName ? (
+          {!inlineError && toolContinuations.length > 0 ? (
+            <ToolContinuationsButton
+              count={toolContinuations.length}
+              onClick={() => onOpenDetail(row, { tab: 'logic-trace' })}
+            />
+          ) : !inlineError && row.userName ? (
             <span className='logs-text-body min-w-0 truncate text-muted-foreground'>
               {row.userName}
             </span>
@@ -806,7 +852,7 @@ const MobileLogRow = memo(function MobileLogRow({
           ) : null}
         </div>
         {hidden('provider') ? null : (
-          <div className='max-w-[42%] shrink-0 overflow-hidden'>
+          <div className='relative z-10 max-w-[42%] shrink-0 overflow-hidden'>
             <ProviderCell
               row={row}
               onChainItemClick={(chainIndex) =>
@@ -1172,7 +1218,7 @@ export function VirtualizedLogsTable({
   if (query.isLoading) {
     return (
       <div className='flex items-center justify-center py-12'>
-        <Loader2 className='h-6 w-6 animate-spin text-muted-foreground' />
+        <Loader2 className='h-6 w-6 animate-spin text-muted-foreground motion-reduce:animate-none' />
         <span className='ml-2 text-muted-foreground'>加载中...</span>
       </div>
     )
@@ -1213,7 +1259,7 @@ export function VirtualizedLogsTable({
             'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
         )}
       >
-        <Loader2 className='h-6 w-6 animate-spin' />
+        <Loader2 className='h-6 w-6 animate-spin motion-reduce:animate-none' />
         <span className='ml-2'>正在查找符合条件的日志…</span>
       </div>
     )
@@ -1249,7 +1295,7 @@ export function VirtualizedLogsTable({
             <span>更新中...</span>
           ) : isFetchingNextPage ? (
             <span className='flex items-center gap-1.5'>
-              <Loader2 className='h-3 w-3 animate-spin' />
+              <Loader2 className='h-3 w-3 animate-spin motion-reduce:animate-none' />
               加载更多中...
             </span>
           ) : hasNextPage ? (
@@ -1262,20 +1308,33 @@ export function VirtualizedLogsTable({
         </div>
       )}
       <div
+        tabIndex={isMobile ? undefined : 0}
+        role={isMobile ? undefined : 'region'}
+        aria-label={isMobile ? undefined : '请求日志表格'}
         className={cn(
-          !isMobile && 'overflow-x-auto overscroll-y-auto',
+          !isMobile && `overflow-x-auto focus-visible:ring-inset ${FOCUS_RING}`,
           isPlaceholderData &&
             'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
         )}
       >
-        <div style={isMobile ? undefined : { minWidth: `${tableMinWidth}px` }}>
+        <div
+          style={isMobile ? undefined : { minWidth: `${tableMinWidth}px` }}
+          role={isMobile ? undefined : 'table'}
+          aria-rowcount={isMobile ? undefined : allLogs.length + 1}
+          aria-colcount={isMobile ? undefined : visibleCols.length}
+        >
           {/* Same scrollbar gutter as the body below so flex columns resolve to the same widths. */}
           {isMobile ? null : (
             <div
               data-logs-header=''
+              role='rowgroup'
               className='sticky top-0 z-10 [scrollbar-gutter:stable] overflow-y-hidden border-b'
             >
-              <div className='logs-text-meta flex h-8 items-center font-medium tracking-wide'>
+              <div
+                role='row'
+                aria-rowindex={1}
+                className='logs-text-meta flex h-8 items-center font-medium tracking-wide'
+              >
                 <HeadCell
                   col='time'
                   style={columnStyles.time}
@@ -1457,13 +1516,15 @@ export function VirtualizedLogsTable({
             ref={parentRef}
             className={cn(
               isMobile
-                ? 'h-[min(65dvh,600px)] overflow-x-hidden overflow-y-auto overscroll-y-auto sm:h-[600px]'
-                : 'h-[min(65dvh,600px)] [scrollbar-gutter:stable] overflow-auto overscroll-y-auto sm:h-[600px]',
+                ? 'h-[min(65dvh,600px)] scroll-pb-14 overflow-x-hidden overflow-y-auto overscroll-y-auto sm:h-[600px]'
+                : 'h-[min(65dvh,600px)] scroll-pb-14 [scrollbar-gutter:stable] overflow-auto overscroll-y-auto sm:h-[600px]',
               bodyClassName
             )}
             onScroll={handleScroll}
           >
             <div
+              role={isMobile ? 'list' : 'rowgroup'}
+              aria-label={isMobile ? '请求日志列表' : undefined}
               style={{
                 height: `${rowVirtualizer.getTotalSize()}px`,
                 width: '100%',
@@ -1485,9 +1546,12 @@ export function VirtualizedLogsTable({
                     <div
                       key='loader'
                       style={style}
+                      role={isMobile ? 'listitem' : 'row'}
                       className='flex items-center justify-center'
                     >
-                      <Loader2 className='h-4 w-4 animate-spin text-muted-foreground' />
+                      <div role={isMobile ? undefined : 'cell'}>
+                        <Loader2 className='h-4 w-4 animate-spin text-muted-foreground motion-reduce:animate-none' />
+                      </div>
                     </div>
                   )
                 }
@@ -1509,8 +1573,8 @@ export function VirtualizedLogsTable({
                   <div
                     key={rowKey}
                     style={style}
-                    role='button'
-                    tabIndex={0}
+                    role={isMobile ? 'listitem' : 'row'}
+                    aria-rowindex={isMobile ? undefined : virtualRow.index + 2}
                     data-logs-row=''
                     data-row-even={
                       virtualRow.index % 2 === 1 && !isNonBilling
@@ -1522,7 +1586,7 @@ export function VirtualizedLogsTable({
                       isFatalError ? '5xx' : isWarnError ? 'warn' : undefined
                     }
                     className={cn(
-                      'logs-text-body flex cursor-pointer items-center border-b transition-colors outline-none',
+                      'logs-text-body flex cursor-pointer items-center border-b transition-colors outline-none focus-within:bg-accent/50',
                       inFlight && 'bg-sky-50/40 dark:bg-sky-950/20',
                       isFatalError && 'bg-[color:var(--status-bad-bg)]/35',
                       isWarnError && 'bg-[color:var(--status-warn-bg)]/35',
@@ -1532,20 +1596,6 @@ export function VirtualizedLogsTable({
                         isNonBilling &&
                         'bg-muted/30 text-muted-foreground dark:bg-muted/15'
                     )}
-                    onClick={(event) => {
-                      // Cells with their own action (copy, chain popover, redirect) keep it;
-                      // clicks bubbling from portaled popovers are outside the row DOM.
-                      const target = event.target as HTMLElement
-                      if (!event.currentTarget.contains(target)) return
-                      if (target.closest('button, a')) return
-                      onOpenDetail(row)
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.target !== event.currentTarget) return
-                      if (event.key !== 'Enter' && event.key !== ' ') return
-                      event.preventDefault()
-                      onOpenDetail(row)
-                    }}
                   >
                     {isMobile ? (
                       <MobileLogRow

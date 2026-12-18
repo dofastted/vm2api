@@ -96,6 +96,28 @@ export function statusBadgeTooltip(
   return null
 }
 
+export function statusTooltip(
+  row: Pick<
+    UsageLogRow,
+    'statusCode' | 'finalState' | 'errorCode' | 'errorLabel'
+  >,
+  inFlight: boolean,
+  live: Pick<ResolvedLiveMeta, 'phase' | 'attemptCount'> | null
+): string | null {
+  if (inFlight) {
+    const phaseText = livePhaseLabel(live?.phase)
+    return live?.attemptCount != null && live.attemptCount > 1
+      ? `请求进行中 · ${phaseText}（第 ${live.attemptCount} 次尝试）`
+      : `请求进行中 · ${phaseText}`
+  }
+  return statusBadgeTooltip(
+    row.statusCode,
+    row.finalState,
+    row.errorCode,
+    row.errorLabel
+  )
+}
+
 export function isSuccessStatus(statusCode: number | null): boolean {
   return statusCode != null && statusCode >= 200 && statusCode < 300
 }

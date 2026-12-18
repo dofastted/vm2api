@@ -15,32 +15,76 @@ import {
   resolveModelAuditDisplay,
   resolveThinkingEffortDisplay,
   statusBadgeClass,
-  statusBadgeTooltip,
   thinkingEffortBadgeClass,
 } from './log-display'
+
+export const LOG_FOCUS_RING =
+  'focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+
+export function TooltipButton({
+  delayDuration,
+  side,
+  align,
+  content,
+  contentClassName,
+  buttonClassName,
+  dataSlot,
+  onClick,
+  children,
+}: {
+  delayDuration?: number
+  side?: 'top' | 'right' | 'bottom' | 'left'
+  align?: 'start' | 'center' | 'end'
+  content: React.ReactNode
+  contentClassName?: string
+  buttonClassName?: string
+  dataSlot?: string
+  onClick?: () => void
+  children: React.ReactNode
+}) {
+  const btn = (
+    <button
+      type='button'
+      data-slot={dataSlot}
+      onClick={onClick}
+      className={
+        buttonClassName ??
+        `inline-flex cursor-help rounded-xs ${LOG_FOCUS_RING}`
+      }
+    >
+      {children}
+    </button>
+  )
+  if (!content) return btn
+  return (
+    <Tooltip delayDuration={delayDuration ?? 250}>
+      <TooltipTrigger asChild>{btn}</TooltipTrigger>
+      <TooltipContent
+        side={side}
+        align={align}
+        className={contentClassName ?? 'max-w-xs text-xs'}
+      >
+        {content}
+      </TooltipContent>
+    </Tooltip>
+  )
+}
 
 export function StatusBadge({
   statusCode,
   finalState = null,
-  errorCode = null,
-  errorLabel = null,
   inFlight = false,
   livePhase = null,
-  attemptCount = null,
   className,
 }: {
   statusCode: number | null
   finalState?: string | null
-  errorCode?: string | null
-  errorLabel?: string | null
   inFlight?: boolean
   livePhase?: string | null
-  attemptCount?: number | null
   className?: string
 }) {
   if (inFlight) {
-    const phaseText = livePhaseLabel(livePhase)
-    const liveBadge = (
+    return (
       <Badge
         variant='outline'
         data-in-flight='true'
@@ -51,45 +95,21 @@ export function StatusBadge({
           className
         )}
       >
-        <Loader2 className='h-3 w-3 shrink-0 animate-spin' />
-        <span>{phaseText}</span>
+        <Loader2
+          className='h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none'
+          aria-hidden='true'
+        />
+        <span>{livePhaseLabel(livePhase)}</span>
       </Badge>
     )
-    const liveTip =
-      attemptCount != null && attemptCount > 1
-        ? `请求进行中 · ${phaseText}（第 ${attemptCount} 次尝试）`
-        : `请求进行中 · ${phaseText}`
-    return (
-      <Tooltip delayDuration={250}>
-        <TooltipTrigger asChild>
-          <span className='inline-flex'>{liveBadge}</span>
-        </TooltipTrigger>
-        <TooltipContent className='max-w-xs text-xs'>{liveTip}</TooltipContent>
-      </Tooltip>
-    )
   }
-  const badge = (
+  return (
     <Badge
       variant='outline'
       className={cn(statusBadgeClass(statusCode, finalState), className)}
     >
       {statusCode ?? '未知'}
     </Badge>
-  )
-  const title = statusBadgeTooltip(
-    statusCode,
-    finalState,
-    errorCode,
-    errorLabel
-  )
-  if (!title) return badge
-  return (
-    <Tooltip delayDuration={250}>
-      <TooltipTrigger asChild>
-        <span className='inline-flex'>{badge}</span>
-      </TooltipTrigger>
-      <TooltipContent className='max-w-xs text-xs'>{title}</TooltipContent>
-    </Tooltip>
   )
 }
 
@@ -149,21 +169,12 @@ export function ThinkingEffortDisplay({
   })
   if (!info) return <span className='text-muted-foreground'>-</span>
   return (
-    <Tooltip delayDuration={250}>
-      <TooltipTrigger asChild>
-        <span
-          className='relative z-20 inline-flex items-center gap-1 whitespace-nowrap'
-          data-slot='thinking-effort'
-        >
-          <ThinkingEffortBadge
-            effort={effort}
-            actualEffort={actualEffort}
-            actualResponseModel={actualResponseModel}
-          />
-        </span>
-      </TooltipTrigger>
-      <TooltipContent className='max-w-xs space-y-1'>
-        {info.isMapped ? (
+    <TooltipButton
+      dataSlot='thinking-effort'
+      contentClassName='max-w-xs space-y-1'
+      buttonClassName={`relative z-20 inline-flex min-h-6 cursor-help items-center gap-1 rounded-xs whitespace-nowrap ${LOG_FOCUS_RING}`}
+      content={
+        info.isMapped ? (
           <>
             <p className='text-xs font-medium'>
               传入 {info.requested} → 实际 {info.actual}
@@ -178,9 +189,15 @@ export function ThinkingEffortDisplay({
             实际发往槽位的思考强度。调用方带了 effort
             用调用方的；没带则显示模型缺省。不补（off）为空。
           </p>
-        )}
-      </TooltipContent>
-    </Tooltip>
+        )
+      }
+    >
+      <ThinkingEffortBadge
+        effort={effort}
+        actualEffort={actualEffort}
+        actualResponseModel={actualResponseModel}
+      />
+    </TooltipButton>
   )
 }
 
@@ -193,43 +210,41 @@ export function ModelDisplayWithRedirect({
 }) {
   const audit = resolveModelAuditDisplay(row)
   const model = audit.primaryBillingModel
+  const fullModel = row.originalModel || row.model || '-'
   return (
     <div className='flex min-w-0 flex-col'>
       <div className='flex min-w-0 items-center gap-1.5'>
         {model ? <ModelVendorIcon modelId={model} /> : null}
-        <span
-          className='cursor-pointer truncate hover:underline'
-          onClick={(event) => {
-            event.stopPropagation()
-            if (model) void copyText(model)
-          }}
-        >
-          {model || '-'}
-        </span>
-        {audit.hasRedirect ? (
-          <Badge
-            variant='outline'
-            className='shrink-0 cursor-pointer border-blue-300 px-1 text-xs text-blue-700 dark:border-blue-700 dark:text-blue-300'
-            onClick={(event) => {
-              event.stopPropagation()
-              onRedirectClick()
-            }}
+        {model ? (
+          <TooltipButton
+            onClick={() => void copyText(model)}
+            contentClassName='text-xs'
+            content={fullModel}
+            buttonClassName={`relative z-10 min-h-6 min-w-0 cursor-pointer truncate rounded-xs text-left hover:underline ${LOG_FOCUS_RING}`}
           >
-            <ArrowRight className='h-3 w-3' />
-          </Badge>
+            {model}
+          </TooltipButton>
+        ) : (
+          <span className='truncate'>-</span>
+        )}
+        {audit.hasRedirect ? (
+          <button
+            type='button'
+            aria-label='查看模型重定向详情'
+            className={`relative z-10 inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-md border border-blue-300 text-xs text-blue-700 hover:bg-blue-50 dark:border-blue-700 dark:text-blue-300 dark:hover:bg-blue-950/40 pointer-coarse:after:absolute pointer-coarse:after:-inset-2 ${LOG_FOCUS_RING}`}
+            onClick={onRedirectClick}
+          >
+            <ArrowRight className='h-3 w-3' aria-hidden='true' />
+          </button>
         ) : null}
       </div>
       {audit.secondaryActualModel ? (
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <div className='logs-text-meta flex cursor-help items-center gap-1 truncate text-muted-foreground'>
-              ↳ {audit.secondaryActualModel}
-            </div>
-          </TooltipTrigger>
-          <TooltipContent className='max-w-xs'>
-            上游实际返回的模型与请求的模型不一致。计费仍然基于请求模型。
-          </TooltipContent>
-        </Tooltip>
+        <TooltipButton
+          buttonClassName={`logs-text-meta relative z-10 flex max-w-full cursor-help items-center gap-1 truncate rounded-xs text-left text-muted-foreground ${LOG_FOCUS_RING}`}
+          content='上游实际返回的模型与请求的模型不一致。计费仍然基于请求模型。'
+        >
+          ↳ {audit.secondaryActualModel}
+        </TooltipButton>
       ) : null}
     </div>
   )

@@ -157,11 +157,11 @@ export function ActiveFiltersDisplay({
           <span className='font-semibold'>{chip.value}</span>
           <button
             type='button'
-            aria-label='移除筛选'
+            aria-label={`移除${chip.label}筛选`}
             onClick={() => remove(chip.key)}
-            className='ml-1 cursor-pointer rounded-full outline-none hover:bg-muted-foreground/20 focus:ring-2 focus:ring-ring/50'
+            className='relative -my-0.5 -mr-0.5 ml-0.5 inline-flex size-6 cursor-pointer items-center justify-center rounded-full outline-none hover:bg-muted-foreground/20 focus-visible:ring-2 focus-visible:ring-ring/50 pointer-coarse:after:absolute pointer-coarse:after:-inset-2'
           >
-            <X className='h-3 w-3' />
+            <X className='h-3 w-3' aria-hidden='true' />
           </button>
         </Badge>
       ))}
