@@ -1408,6 +1408,7 @@ pub(super) async fn session_home_node_gives_up_the_home_on_every_account_side_fa
             4,
             1,
             4,
+            0,
             now,
             now + Duration::from_secs(30),
             cfg,
@@ -1466,6 +1467,7 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
         pending: &PendingAttemptFailure,
         is_home_node: bool,
         distinct_nodes_count: usize,
+        prior_account_model_unsupported_nodes: usize,
     ) -> UnifiedAttemptFailureAction {
         let mut retries = 0usize;
         let mut lease = None;
@@ -1482,6 +1484,7 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
             4,
             distinct_nodes_count,
             4,
+            prior_account_model_unsupported_nodes,
             now,
             now + Duration::from_secs(30),
             &FailoverConfig::default(),
@@ -1543,16 +1546,16 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
         );
         // A sticky home node and a plain failover both switch to another node.
         assert!(matches!(
-            action(pending, true, 1).await,
+            action(pending, true, 1, 0).await,
             UnifiedAttemptFailureAction::SwitchToNextNode
         ));
         assert!(matches!(
-            action(pending, false, 1).await,
+            action(pending, false, 1, 0).await,
             UnifiedAttemptFailureAction::SwitchToNextNode
         ));
         // No other node can serve the request: the client still gets the original 400.
         let UnifiedAttemptFailureAction::ReturnImmediate(rendered) =
-            action(pending, false, 4).await
+            action(pending, false, 4, 0).await
         else {
             panic!("node cap reached must return the upstream error");
         };
@@ -1563,6 +1566,26 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
                 .as_str()
                 .is_some_and(|m| m.contains(WORDING))
         );
+        // A second distinct account answered the same wording: the model is missing pool-wide
+        // (retired or bare id), so stop the failover even with switch budget left and hand the
+        // client its 400 instead of re-uploading the prompt to every remaining slot.
+        let UnifiedAttemptFailureAction::ReturnImmediate(rendered) =
+            action(pending, false, 1, 1).await
+        else {
+            panic!("second distinct unsupported account must stop the fan-out");
+        };
+        assert_eq!(rendered.status, http::StatusCode::BAD_REQUEST);
+        let body: Value = serde_json::from_slice(&rendered.body).expect("json body");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains(WORDING))
+        );
+        // Home node, second distinct hit: same stop rule.
+        assert!(matches!(
+            action(pending, true, 1, 1).await,
+            UnifiedAttemptFailureAction::ReturnImmediate(_)
+        ));
     }
 
     // The match ignores case.
@@ -1578,7 +1601,7 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
     assert!(!generic.canonical.retryable);
     assert_eq!(generic.scheduler_signature, None);
     assert!(matches!(
-        action(&generic, false, 1).await,
+        action(&generic, false, 1, 0).await,
         UnifiedAttemptFailureAction::ReturnImmediate(_)
     ));
 

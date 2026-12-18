@@ -2872,13 +2872,20 @@ where
                     let _ = tx.send(bytes).await;
                 }
             }
-            PreCommitTail::Stream(mut body_rx) => {
-                while let Some(chunk) = body_rx.recv().await {
-                    if tx.send(chunk).await.is_err() {
-                        return;
+            PreCommitTail::Stream(mut body_rx) => loop {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return,
+                    chunk = body_rx.recv() => match chunk {
+                        Some(chunk) => {
+                            if tx.send(chunk).await.is_err() {
+                                return;
+                            }
+                        }
+                        None => break,
                     }
                 }
-            }
+            },
         }
     });
     PreCommitRace::Committed(rx)
@@ -7279,6 +7286,34 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "dropping the client body must abort the unified task (lease release)"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pre_commit_keepalive_stream_tail_propagates_client_disconnect_immediately() {
+        let (body_tx, body_rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60_000)).await;
+            body_rx
+        });
+        let PreCommitRace::Committed(mut rx) =
+            race_pre_commit_keepalive(task, test_plan(b"event: ping\ndata: {}\n\n"), |res| {
+                PreCommitTail::Stream(res.unwrap())
+            })
+            .await
+        else {
+            panic!("expected commit");
+        };
+        // Consume initial beat, then advance past task completion so bridge enters PreCommitTail::Stream.
+        assert!(rx.recv().await.is_some());
+        tokio::time::advance(std::time::Duration::from_millis(15_000)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        // Client disconnects while upstream body_tx is idle (no chunks being sent).
+        drop(rx);
+        tokio::time::timeout(std::time::Duration::from_millis(50), body_tx.closed())
+            .await
+            .expect("client disconnect must close upstream body_rx immediately without waiting for next chunk");
     }
 
     #[test]

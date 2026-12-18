@@ -2831,10 +2831,16 @@ impl SchedulerEngine {
         self.schedule_node_wakeup_if_needed(&old_lease.node_key, now);
         self.try_handoff_for_node(&old_lease.node_key);
 
-        // If failure made the node hard-unavailable (permanent ban / auth_error / unschedulable),
-        // disconnect all sticky sessions and machine bindings pinned to it immediately.
-        let hard_unavail =
-            self.is_node_hard_unavailable(&old_lease.node_key, Some(failure_snap.as_ref()), now);
+        // If failure made the node permanently/auth-unavailable (permanent ban / auth_error /
+        // unschedulable), disconnect all sticky sessions and machine bindings pinned to it
+        // immediately. A transient ban (30s on 5xx) is a slot switch for *this* request only: the
+        // node comes back by itself, so the other sessions pinned to it keep their affinity. Same
+        // rule as the release path (#4495); the switching lease's own pins are unbound below.
+        let hard_unavail = self.is_node_hard_exclude_unavailable(
+            &old_lease.node_key,
+            Some(failure_snap.as_ref()),
+            now,
+        );
         if hard_unavail {
             self.unbind_sticks_for_unavailable_node(None, &old_lease.node_key);
         }
@@ -3050,20 +3056,6 @@ impl SchedulerEngine {
     /// Tickets currently counted against `pool_id`'s `queue_max`.
     pub fn pool_queue_depth(&self, pool_id: &str) -> u32 {
         self.pool_queues.pool_depth(pool_id)
-    }
-
-    fn is_node_hard_unavailable(
-        &self,
-        node_key: &NodeKey,
-        snap: Option<&IndexedSnapshot>,
-        now_ms: u64,
-    ) -> bool {
-        let Some(rt) = self.nodes.get(node_key) else {
-            return false;
-        };
-        let node_cfg = snap.and_then(|s| s.get_node(node_key));
-        let st = rt.inner.lock();
-        admission::is_node_state_hard_unavailable(&st, node_cfg, now_ms)
     }
 
     fn is_node_hard_exclude_unavailable(

@@ -7925,6 +7925,73 @@ async fn transient_ban_keeps_l1_session_and_l2_pins() {
 }
 
 #[tokio::test]
+async fn switch_after_transient_ban_keeps_other_sessions_pinned() {
+    // Follow-up to #4495: the release path keeps sticky pins across a 30s transient ban, but the
+    // switch (failover) path still dropped every pin on the banned node. A 5xx that retries is the
+    // common case, so the other sessions pinned to the slot must keep their affinity there too.
+    let (eng, _clock) = boot_ban_engine(CredentialHealthMode::Enforce);
+
+    // Two distinct sessions on one node: released sessions are keepers, the first session that
+    // lands on a node which already has a keeper is the one that will fail and switch away.
+    let mut keepers: Vec<CompactString> = Vec::new();
+    let mut switcher: Option<(String, AcquireResponse)> = None;
+    for idx in 0..6 {
+        let rid = format!("sw{idx}");
+        let a = eng.acquire(ban_req(&rid)).await.unwrap();
+        eng.commit(CommitRequest {
+            lease_id: a.lease_id.clone(),
+        });
+        if keepers.iter().any(|n| *n == a.selected_node.node_key) {
+            switcher = Some((rid, a));
+            break;
+        }
+        release_ok(&eng, &a.lease_id);
+        keepers.push(a.selected_node.node_key.clone());
+    }
+    let (sw_rid, sw_lease) = switcher.expect("two fresh sessions must share a node");
+    let home = sw_lease.selected_node.node_key.clone();
+    let session_pins = |node: &CompactString| {
+        eng.query_sticky(&StickyQuery {
+            scope_kind: Some(StickyScopeKind::Session),
+            ..Default::default()
+        })
+        .bindings
+        .iter()
+        .filter(|b| b.node_key == *node)
+        .count()
+    };
+    assert!(session_pins(&home) >= 1, "keeper session is pinned to home");
+
+    // The switching session hits a 5xx: the node gets a 30s transient ban and the request moves
+    // to the other node.
+    let mut next = ban_req(&sw_rid);
+    next.attempt_no = 2;
+    let r2 = eng
+        .switch(SwitchRequest {
+            release_lease_id: sw_lease.lease_id.clone(),
+            failure: FailureReport {
+                http_status: 502,
+                error_class: ErrorClass::Server5xx,
+                retry_after_sec: Some(0),
+                ..Default::default()
+            },
+            next_attempt: next,
+        })
+        .await
+        .unwrap();
+    assert_ne!(r2.selected_node.node_key, home);
+    assert!(
+        eng.transient_ban_snapshot(&home).0 > 0,
+        "5xx bans the node for 30s"
+    );
+    assert_eq!(
+        session_pins(&home),
+        1,
+        "a transient ban on the switch path must not drop the other sessions' sticky pins"
+    );
+}
+
+#[tokio::test]
 async fn auth_error_releases_l1_session_pins_but_keeps_l2_device_binding() {
     // 对照：永久不可调度（封号/鉴权死）仍然解绑粘性。
     let (eng, _clock) = boot_ban_engine(CredentialHealthMode::Enforce);

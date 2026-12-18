@@ -195,7 +195,7 @@ use failure_and_retry::{
     flatten_headers_lowercase, gemini_429_flavour_details_json, insert_gemini_429_flavour_details,
     is_advisor_tool_result_unprocessable_400, is_codex_account_model_unsupported,
     is_gemini_model_capacity_exhausted, is_invalid_encrypted_content_400,
-    is_unsatisfiable_schema_400, pending_from_pre_commit_sse_error,
+    is_unsatisfiable_schema_400, observe_sse_billing_frame, pending_from_pre_commit_sse_error,
     push_pre_commit_auth_dead_telemetry, release_active_lease_with_failure,
     render_pending_terminal_response, render_wire_error_response,
     resolve_unified_pre_commit_failure, selection_notes, should_repair_thinking_signature,
@@ -242,14 +242,14 @@ pub(crate) use request_prep::{
     vm_accepts_caller_cwd, vm_crag_body_caps, vm_supports_count_tokens_prompt_spec,
     vm_supports_request_cache_ttl_none,
 };
-#[cfg(test)]
-use response_stream::decode_upstream_json_events;
 use response_stream::{
     GenericStreamMaskState, MAX_UPSTREAM_JSON_BYTES, UnifiedRawStream,
     collect_full_response_from_upstream, encode_stream_events, flush_stream_tail,
-    hold_until_first_stream_commit, new_upstream_sse_framer, sse_frame_is_substantive_progress,
-    valid_utf8_prefix_len,
+    hold_until_first_stream_commit_with_cancel, new_upstream_sse_framer,
+    sse_frame_is_substantive_progress, valid_utf8_prefix_len,
 };
+#[cfg(test)]
+use response_stream::{decode_upstream_json_events, hold_until_first_stream_commit};
 pub(crate) use session_stores::restore_gemini_idless_continuation_call_ids;
 pub use session_stores::{
     GeminiSessionAcp, GeminiSessionPresetStore, GeminiToolContinuationEntry,
@@ -318,6 +318,11 @@ impl FailoverRunner {
             self.observability().cloned(),
             &ctx,
             started_at,
+        )
+        .with_billing(
+            Arc::clone(self.auth_store()),
+            Arc::clone(self.price_catalog()),
+            inflight_token.clone(),
         );
         // Box the large unified state machine off caller async frames so deep
         // multi-turn callers and Axum handlers stay well within default thread stacks.
@@ -701,6 +706,10 @@ impl FailoverRunner {
             is_derived_session && !gate_derived_sessions && !has_previous_response_id;
         let mut distinct_nodes: HashSet<NodeKey> = HashSet::new();
         let mut gemini_429_nodes_hit: HashSet<NodeKey> = HashSet::new();
+        // Distinct nodes that answered this request with the Codex account-level "model not
+        // supported" wording; a second one stops the failover (see
+        // `resolve_unified_pre_commit_failure`).
+        let mut account_model_unsupported_nodes: usize = 0;
         let mut node_attempt_counts: HashMap<NodeKey, usize> = HashMap::new();
         let mut hard_exclude_nodes: Vec<NodeKey> = Vec::new();
         let mut transient_tried_nodes: Vec<NodeKey> = Vec::new();
@@ -1636,6 +1645,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,
@@ -1847,6 +1857,7 @@ impl FailoverRunner {
                                     max_attempts,
                                     distinct_nodes.len(),
                                     effective_node_cap,
+                                    &mut account_model_unsupported_nodes,
                                     started_at,
                                     deadline,
                                     &eff_cfg,
@@ -2126,6 +2137,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,
@@ -2275,12 +2287,14 @@ impl FailoverRunner {
                         .map(CompactString::from);
                     m.has_tools = Some(attempt_has_tools);
                 });
+                cancel_state.reset_attempt_observed_billing();
                 cancel_state.dispatched = true;
                 cancel_state.logged_vm_id = Some(logged_vm_id.clone());
                 cancel_state.account_id = Some(slot_ctx.account_id.to_string());
                 cancel_state.logged_usage_account_id = Some(logged_usage_account_id.clone());
                 cancel_state.upstream_model = Some(upstream_model.clone());
                 cancel_state.via_str = Some(target_channel_via(target_channel));
+                cancel_state.target_channel = Some(target_channel);
                 cancel_state.attempt_count = attempt_idx as i32;
                 cancel_state.attempt_has_tools = attempt_has_tools;
                 cancel_state.outbound_session_id =
@@ -2289,6 +2303,9 @@ impl FailoverRunner {
                     session_id_for_log(effective_pre_session_id.as_deref());
                 cancel_state.inbound_device_id = session_id_for_log(effective_device_id.as_deref());
                 cancel_state.reasoning_effort = attempt_reasoning_effort.clone();
+                cancel_state.persona_hide = attempt_persona_hide.clone();
+                cancel_state.cache_ttl = attempt_meta.effective_cache_ttl;
+                cancel_state.fast_mode = false;
 
                 // #4496: WebSocket turns report the account windows in-stream
                 // (`codex.rate_limits`), not in per-turn response headers. Observe the body for
@@ -3123,6 +3140,7 @@ impl FailoverRunner {
                         max_attempts,
                         distinct_nodes.len(),
                         effective_node_cap,
+                        &mut account_model_unsupported_nodes,
                         started_at,
                         deadline,
                         &eff_cfg,
@@ -3239,6 +3257,9 @@ impl FailoverRunner {
                         let lower = st.trim().to_ascii_lowercase();
                         lower == "priority" || lower == "fast"
                     });
+                cancel_state.cache_ttl = effective_cache_ttl;
+                cancel_state.fast_mode = effective_fast_mode;
+                cancel_state.persona_hide = attempt_persona_hide.clone();
 
                 // Client-facing `stop_sequences` & smaller `max_tokens` guard for CC native channels
                 // whose outbound payload intentionally strips `stop_sequences` and normalizes
@@ -3301,6 +3322,7 @@ impl FailoverRunner {
                             upstream_is_sse,
                             &mut collection,
                             &mut diagnostics,
+                            cancel_state,
                             non_stream_finalize::NativeAnthropicRestoreCtx {
                                 account_id: slot_ctx.account_id.as_str(),
                                 effective_tool_id_seed: effective_tool_id_seed.as_deref(),
@@ -3312,6 +3334,8 @@ impl FailoverRunner {
 
                         match native_res {
                             Ok(native) => {
+                                cancel_state.observe_usage(&native.usage);
+                                cancel_state.observe_service_tier(native.service_tier.as_deref());
                                 if let Some(read) = pending_read {
                                     read.finish(native.usage);
                                 }
@@ -3331,13 +3355,16 @@ impl FailoverRunner {
                                 }
                                 if let Some((guard, _)) = active_lease.take() {
                                     let _ = guard.commit();
-                                    // 12-17 A2：原生（非流式）尝试结束时上游已产出完整响应用时=本次尝试首字节，交给质量档
-                                    let first_byte = Some(started_at.elapsed().as_millis() as u64);
-                                    let _ = guard.release_ok(first_byte, None, quota_hdrs);
+                                    // A non-streaming attempt has no first token, and `started_at` is the
+                                    // request clock (queue wait + earlier attempts + the whole response).
+                                    // Report no TTFT, so a long non-streaming job cannot look like a slow
+                                    // node in the quality EWMA and trip the sticky escape.
+                                    let _ = guard.release_ok(None, None, quota_hdrs);
                                 }
                                 let rendered = self
                                     .finalize_native_anthropic_non_stream_response(
                                         native,
+                                        cancel_state,
                                         non_stream_finalize::NativeAnthropicFinalizeArgs {
                                             ctx: &ctx,
                                             parsed_inbound: &parsed_inbound,
@@ -3382,6 +3409,7 @@ impl FailoverRunner {
                                 return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                             }
                             Err(err) => {
+                                cancel_state.reset_attempt_observed_billing();
                                 let pending = PendingAttemptFailure::from_canonical(
                                     err,
                                     quota_hdrs.clone(),
@@ -3413,6 +3441,7 @@ impl FailoverRunner {
                                     max_attempts,
                                     distinct_nodes.len(),
                                     effective_node_cap,
+                                    &mut account_model_unsupported_nodes,
                                     started_at,
                                     deadline,
                                     &eff_cfg,
@@ -3465,6 +3494,7 @@ impl FailoverRunner {
                         &draft.id_map,
                         &mut client_output_limiter,
                         collection,
+                        cancel_state,
                     )
                     .await;
 
@@ -3507,9 +3537,11 @@ impl FailoverRunner {
                             }
                             if let Some((guard, _)) = active_lease.take() {
                                 let _ = guard.commit();
-                                // 12-17 A2：原生（非流式）尝试结束时上游已产出完整响应用时=本次尝试首字节，交给质量档
-                                let first_byte = Some(started_at.elapsed().as_millis() as u64);
-                                let _ = guard.release_ok(first_byte, None, quota_hdrs);
+                                // A non-streaming attempt has no first token, and `started_at` is the
+                                // request clock (queue wait + earlier attempts + the whole response).
+                                // Report no TTFT, so a long non-streaming job cannot look like a slow
+                                // node in the quality EWMA and trip the sticky escape.
+                                let _ = guard.release_ok(None, None, quota_hdrs);
                             }
                             let rendered = self
                                 .finalize_collected_non_stream_response(
@@ -3517,6 +3549,7 @@ impl FailoverRunner {
                                     up_service_tier,
                                     extra_billing,
                                     &mut decoder,
+                                    cancel_state,
                                     non_stream_finalize::CollectedNonStreamFinalizeArgs {
                                         ctx: &ctx,
                                         parsed_inbound: &parsed_inbound,
@@ -3568,6 +3601,7 @@ impl FailoverRunner {
                             return Ok(UnifiedExecutionOutcome::Immediate(rendered));
                         }
                         Err(err) => {
+                            cancel_state.reset_attempt_observed_billing();
                             if target_channel == TargetChannel::GoogleAiPlan
                                 && allow_fallback_to_crag
                                 && !auto_fallback_to_crag_used
@@ -3724,6 +3758,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,
@@ -3921,6 +3956,7 @@ impl FailoverRunner {
                                     // as soon as one is queued: the receiver cannot drain this
                                     // bounded channel until the response has been returned.
                                     telemetry.observe(&chunk, &mut diagnostics);
+                                    cancel_state.sync_from_raw_telemetry(&telemetry);
                                     let mut consumed = 0;
                                     for line in chunk.split_inclusive(|byte| *byte == b'\n') {
                                         let proc_ref = processor_opt
@@ -4121,6 +4157,7 @@ impl FailoverRunner {
                         }
 
                         if let Some(sse_err) = pre_commit_sse_err {
+                            cancel_state.reset_attempt_observed_billing();
                             let pending =
                                 pending_from_pre_commit_sse_error(sse_err, quota_hdrs.clone())
                                     .with_sse_timeout_signature(target_channel, true)
@@ -4149,6 +4186,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,
@@ -4193,6 +4231,7 @@ impl FailoverRunner {
                         }
 
                         if let Some(stream_err) = pre_commit_err {
+                            cancel_state.reset_attempt_observed_billing();
                             let canonical = CanonicalStreamError {
                                 code: CompactString::from(stream_err.kind.code()),
                                 message: stream_err.message,
@@ -4235,6 +4274,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,
@@ -4460,19 +4500,27 @@ impl FailoverRunner {
                     }
 
                     // --- Streaming Client (`stream = true`) with `holdWriter` pre-commit guard ---
-                    let hold_res = hold_until_first_stream_commit(
+                    let hold_res = hold_until_first_stream_commit_with_cancel(
                         &mut diagnostics,
                         &mut up_stream,
                         &mut decoder,
                         upstream_is_sse,
                         &upstream_model,
                         deadline,
+                        Some(cancel_state),
                     )
                     .await;
 
-                    let (initial_events, stream_already_eof, framer, utf8_rem) = match hold_res {
+                    let (
+                        initial_events,
+                        stream_already_eof,
+                        framer,
+                        utf8_rem,
+                        initial_extra_billing,
+                    ) = match hold_res {
                         Ok(v) => v,
                         Err(err) => {
+                            cancel_state.reset_attempt_observed_billing();
                             if target_channel == TargetChannel::GoogleAiPlan
                                 && allow_fallback_to_crag
                                 && !auto_fallback_to_crag_used
@@ -4629,6 +4677,7 @@ impl FailoverRunner {
                                 max_attempts,
                                 distinct_nodes.len(),
                                 effective_node_cap,
+                                &mut account_model_unsupported_nodes,
                                 started_at,
                                 deadline,
                                 &eff_cfg,
@@ -4875,6 +4924,7 @@ impl FailoverRunner {
                             generic_persona_hide,
                             record_prev,
                             initial_events,
+                            initial_extra_billing,
                             decoder,
                             encoder,
                             client_output_limiter,
