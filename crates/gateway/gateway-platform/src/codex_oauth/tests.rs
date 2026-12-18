@@ -1,7 +1,8 @@
 use super::*;
+use crate::{DecodeError, UpstreamEventDecoder};
 use gateway_ir::{
-    FlatItem, FlatResultCollector, NormalizedFlatRequest, ReminderWrapper, RoutingFacts,
-    TargetChannel, WireProtocol,
+    FlatItem, FlatResultCollector, FlatStopReason, FlatStreamEvent, NormalizedFlatRequest,
+    ReminderWrapper, RoutingFacts, TargetChannel, WireProtocol,
 };
 
 #[test]
