@@ -695,10 +695,6 @@ export function VmDetailBody({
                 vm={vm}
                 kernel={kernel}
                 proxy={proxy}
-                officialCc={officialCc}
-                credType={credType}
-                canRefresh={canRefresh}
-                refreshBlocked={refreshBlocked}
                 savingTimezone={saveTimezone.isPending}
                 onAction={act}
                 busy={busy}
