@@ -553,7 +553,10 @@ function GeminiDefaultSearchCard({
 }) {
   const qc = useQueryClient()
   const routingQuery = useQuery(routingQueryOptions())
-  const enabled = resolveGeminiDefaultGoogleSearch(routingQuery.data)
+  const hasSnapshot = routingQuery.data !== undefined
+  const enabled = hasSnapshot
+    ? resolveGeminiDefaultGoogleSearch(routingQuery.data)
+    : null
   const toggleMutation = useMutation({
     mutationFn: (default_google_search: boolean) =>
       api<Record<string, unknown>>('/api/panel/routing', {
@@ -595,6 +598,17 @@ function GeminiDefaultSearchCard({
       toast.error(err.message || '更新 Gemini 默认搜索配置失败'),
   })
 
+  const badgeVariant =
+    enabled === null ? 'outline' : enabled ? 'default' : 'secondary'
+  const badgeLabel =
+    enabled === null
+      ? routingQuery.isError
+        ? '状态未知'
+        : '读取中'
+      : enabled
+        ? '已开启'
+        : '已关闭'
+
   return (
     <Card className='min-w-0'>
       <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0'>
@@ -606,9 +620,7 @@ function GeminiDefaultSearchCard({
           <Globe className='size-4 text-muted-foreground' aria-hidden='true' />
           默认联网搜索（Google Search）
         </CardTitle>
-        <Badge variant={enabled ? 'default' : 'secondary'}>
-          {enabled ? '已开启' : '已关闭'}
-        </Badge>
+        <Badge variant={badgeVariant}>{badgeLabel}</Badge>
       </CardHeader>
       <CardContent className='min-w-0 space-y-2 px-4 sm:px-6'>
         <SettingRow
@@ -617,16 +629,42 @@ function GeminiDefaultSearchCard({
         >
           <Switch
             id='gemini-default-google-search'
-            checked={enabled}
-            disabled={routingQuery.isPending || toggleMutation.isPending}
-            onCheckedChange={(checked) => toggleMutation.mutate(checked)}
+            checked={enabled === true}
+            disabled={!hasSnapshot || toggleMutation.isPending}
+            onCheckedChange={(checked) => {
+              if (!hasSnapshot) return
+              toggleMutation.mutate(checked)
+            }}
             aria-label='CRAGGemini 默认携带 Google 搜索'
           />
         </SettingRow>
-        {routingQuery.isError ? (
+        {!hasSnapshot && routingQuery.isPending && !routingQuery.isError ? (
           <p role='status' className='text-xs text-muted-foreground'>
-            未能读取当前路由配置，默认按开启显示；切换开关后将尝试重新保存。
+            正在读取当前路由配置，读取完成前暂不可修改。
           </p>
+        ) : null}
+        {routingQuery.isError ? (
+          <Alert variant='destructive'>
+            <AlertTitle>
+              {hasSnapshot ? '刷新当前路由配置失败' : '无法读取当前路由配置'}
+            </AlertTitle>
+            <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
+              <span>
+                {hasSnapshot
+                  ? '当前显示上次已读取的状态，可继续操作或重试刷新。'
+                  : '当前状态未知，已禁止修改以免覆盖服务端配置，请重试读取。'}
+              </span>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                disabled={routingQuery.isFetching}
+                onClick={() => void routingQuery.refetch()}
+              >
+                {routingQuery.isFetching ? '重试中…' : '重试'}
+              </Button>
+            </AlertDescription>
+          </Alert>
         ) : null}
       </CardContent>
     </Card>

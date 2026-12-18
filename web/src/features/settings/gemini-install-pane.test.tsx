@@ -381,4 +381,71 @@ describe('CRAGGemini one-click download and system install UI', () => {
     expect(onHtml).toContain('已开启')
     expect(onHtml).toContain('aria-checked="true"')
   })
+
+  test('isolates default Google Search card with unknown state, disabled switch, and retry when routing fails while keeping maintenance and download mounted', async () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, retryOnMount: false } },
+    })
+    client.setQueryData(maintenanceQueryOptions.queryKey, baseSnapshot())
+    client.setQueryData(['panel', 'gemini-environments'], {
+      available: true,
+      environments: [],
+    })
+    client.setQueryData(ARTIFACT_ACCESS_QUERY_KEY, {
+      products: {
+        crag: { download_available: false },
+        craggemini: { download_available: true },
+      },
+    })
+    client.setQueryData(artifactCatalogQueryKey('craggemini'), {
+      product: 'craggemini',
+      arch: 'linux-amd64',
+      releases: [],
+    })
+
+    // First: pending with no snapshot -> shows 读取中 and disabled switch, not 已开启.
+    const loadingHtml = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <GeminiInstallPane />
+      </QueryClientProvider>
+    )
+    expect(loadingHtml).toContain('宿主状态与维护')
+    expect(loadingHtml).toContain('CRAGGemini 一键下载与安装')
+    expect(loadingHtml).toContain('读取中')
+    expect(loadingHtml).toMatch(
+      /<button[^>]*disabled=""[^>]*id="gemini-default-google-search"/
+    )
+
+    // Next: routing GET fails (e.g. 503) with no snapshot -> 状态未知, switch disabled, retry alert shown.
+    client
+      .getQueryCache()
+      .build(client, routingQueryOptions())
+      .setState({
+        status: 'error',
+        error: new ApiError('HTTP 503', 503),
+        data: undefined,
+        fetchStatus: 'idle',
+        errorUpdatedAt: Date.now(),
+        errorUpdateCount: 1,
+      })
+
+    try {
+      const errorHtml = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <GeminiInstallPane />
+        </QueryClientProvider>
+      )
+      expect(errorHtml).toContain('宿主状态与维护')
+      expect(errorHtml).toContain('CRAGGemini 一键下载与安装')
+      expect(errorHtml).toContain('状态未知')
+      expect(errorHtml).toContain('无法读取当前路由配置')
+      expect(errorHtml).toContain('重试')
+      expect(errorHtml).not.toContain('>已开启<')
+      expect(errorHtml).toMatch(
+        /<button[^>]*disabled=""[^>]*id="gemini-default-google-search"/
+      )
+    } finally {
+      client.clear()
+    }
+  })
 })
