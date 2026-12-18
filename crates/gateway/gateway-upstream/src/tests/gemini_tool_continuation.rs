@@ -1,7 +1,7 @@
 use super::*;
 
-#[tokio::test]
-async fn gemini_tool_continuation_folds_local_drains_across_all_4_protocols_and_3_meta_shapes() {
+pub(super) async fn gemini_tool_continuation_folds_local_drains_across_all_4_protocols_and_3_meta_shapes()
+ {
     #[derive(Clone)]
     struct MockGemReply {
         headers: Vec<(&'static str, String)>,
@@ -732,8 +732,7 @@ async fn gemini_tool_continuation_folds_local_drains_across_all_4_protocols_and_
     server.abort();
 }
 
-#[tokio::test]
-async fn gemini_tool_continuation_negative_guards_never_false_fold() {
+pub(super) async fn gemini_tool_continuation_negative_guards_never_false_fold() {
     let scripted = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -989,8 +988,7 @@ async fn gemini_tool_continuation_negative_guards_never_false_fold() {
     server.abort();
 }
 
-#[tokio::test]
-async fn gemini_idless_multi_tool_continuation_restores_upstream_call_ids_end_to_end() {
+pub(super) async fn gemini_idless_multi_tool_continuation_restores_upstream_call_ids_end_to_end() {
     let scripted = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
     let captured_bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1387,8 +1385,7 @@ async fn gemini_idless_multi_tool_continuation_restores_upstream_call_ids_end_to
     server.abort();
 }
 
-#[tokio::test]
-async fn gemini_idless_continuation_call_id_restore_negative_guards() {
+pub(super) async fn gemini_idless_continuation_call_id_restore_negative_guards() {
     let scripted = Arc::new(Mutex::new(std::collections::VecDeque::<String>::new()));
     let captured_bodies = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

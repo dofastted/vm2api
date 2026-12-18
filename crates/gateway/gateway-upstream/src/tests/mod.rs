@@ -459,3 +459,318 @@ async fn spawn_mock_http_endpoint(
     });
     (format!("http://{addr}"), handle)
 }
+
+#[tokio::test]
+async fn lease_guard_drop_releases_lease_automatically() {
+    dataplane_telemetry::lease_guard_drop_releases_lease_automatically().await;
+}
+
+#[test]
+fn passive_quota_headers_write_under_dataplane_source() {
+    dataplane_telemetry::passive_quota_headers_write_under_dataplane_source();
+}
+
+#[test]
+fn official_probe_admission_gates_and_recovers() {
+    dataplane_telemetry::official_probe_admission_gates_and_recovers();
+}
+
+#[test]
+fn passive_auth_dead_401_locks_node_against_control_plane_overwrite() {
+    dataplane_telemetry::passive_auth_dead_401_locks_node_against_control_plane_overwrite();
+}
+
+#[test]
+fn control_plane_credential_gate_is_lifted_by_control_plane_after_oauth_import() {
+    dataplane_telemetry::control_plane_credential_gate_is_lifted_by_control_plane_after_oauth_import();
+}
+
+#[test]
+fn bootstrap_hydrated_no_credential_is_lifted_by_control_plane_after_oauth_import() {
+    dataplane_telemetry::bootstrap_hydrated_no_credential_is_lifted_by_control_plane_after_oauth_import();
+}
+
+#[test]
+fn dataplane_auth_dead_after_control_plane_gate_still_locks() {
+    dataplane_telemetry::dataplane_auth_dead_after_control_plane_gate_still_locks();
+}
+
+#[test]
+fn rebootstrap_replay_does_not_lift_a_dataplane_auth_dead_lock() {
+    dataplane_telemetry::rebootstrap_replay_does_not_lift_a_dataplane_auth_dead_lock();
+}
+
+#[test]
+fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly() {
+    dataplane_telemetry::google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly();
+}
+
+#[tokio::test]
+async fn crag_uds_streaming_and_pool_reuse() {
+    crag_uds_and_direct::crag_uds_streaming_and_pool_reuse().await;
+}
+
+#[tokio::test]
+async fn crag_uds_license_denied_is_fail_closed() {
+    crag_uds_and_direct::crag_uds_license_denied_is_fail_closed().await;
+}
+
+#[tokio::test]
+async fn api_direct_streaming_proxy_pool_reuse_and_dataplane_quota_writeback() {
+    crag_uds_and_direct::api_direct_streaming_proxy_pool_reuse_and_dataplane_quota_writeback()
+        .await;
+}
+
+#[tokio::test]
+async fn failover_pre_commit_switch_across_two_nodes_and_account_cap() {
+    failover_lifecycle::failover_pre_commit_switch_across_two_nodes_and_account_cap().await;
+}
+
+#[tokio::test]
+async fn fable_7d_oi_429_cools_only_group_fable_on_the_node_and_fails_over() {
+    failover_lifecycle::fable_7d_oi_429_cools_only_group_fable_on_the_node_and_fails_over().await;
+}
+
+#[tokio::test]
+async fn failover_respects_max_accounts_per_request_cap() {
+    failover_lifecycle::failover_respects_max_accounts_per_request_cap().await;
+}
+
+#[tokio::test]
+async fn failover_post_commit_realtime_stops_switch() {
+    failover_lifecycle::failover_post_commit_realtime_stops_switch().await;
+}
+
+#[tokio::test]
+async fn failover_upstream_400_and_refusal_are_non_retryable() {
+    failover_lifecycle::failover_upstream_400_and_refusal_are_non_retryable().await;
+}
+
+#[tokio::test]
+async fn failover_task_drop_and_client_disconnect_trigger_raii_lease_release() {
+    failover_lifecycle::failover_task_drop_and_client_disconnect_trigger_raii_lease_release().await;
+}
+
+#[tokio::test]
+async fn failover_pre_dispatch_block_short_circuits_before_acquire() {
+    failover_lifecycle::failover_pre_dispatch_block_short_circuits_before_acquire().await;
+}
+
+#[tokio::test]
+async fn crag_uds_stream_idle_timeout_drops_connection() {
+    crag_uds_and_direct::crag_uds_stream_idle_timeout_drops_connection().await;
+}
+
+#[tokio::test]
+async fn failover_crag_uds_end_to_end_and_license_fail_closed() {
+    crag_uds_and_direct::failover_crag_uds_end_to_end_and_license_fail_closed().await;
+}
+
+#[test]
+fn passive_signals_parse_rfc3339_reset_retry_after_and_overloaded() {
+    dataplane_telemetry::passive_signals_parse_rfc3339_reset_retry_after_and_overloaded();
+}
+
+#[test]
+fn classify_upstream_503_runtime_queue_full_returns_kernel_busy_without_same_account_retry() {
+    dataplane_telemetry::classify_upstream_503_runtime_queue_full_returns_kernel_busy_without_same_account_retry();
+}
+
+#[test]
+fn classify_upstream_403_edge_keywords_and_empty_body_do_not_mark_auth_dead() {
+    dataplane_telemetry::classify_upstream_403_edge_keywords_and_empty_body_do_not_mark_auth_dead();
+}
+
+#[test]
+fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush() {
+    failover_lifecycle::pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush();
+}
+
+#[tokio::test]
+async fn failover_records_nonzero_usd_billing_and_force_sync_flush_on_quota_hit() {
+    failover_lifecycle::failover_records_nonzero_usd_billing_and_force_sync_flush_on_quota_hit()
+        .await;
+}
+
+#[tokio::test]
+async fn api_key_scope_enforces_owner_id_allowed_models_and_key_bound_default_pool() {
+    routing_and_policy::api_key_scope_enforces_owner_id_allowed_models_and_key_bound_default_pool()
+        .await;
+}
+
+#[tokio::test]
+async fn solution_a_headless_two_projects_run_concurrently_without_session_gate_collision_and_keep_sticky()
+ {
+    routing_and_policy::solution_a_headless_two_projects_run_concurrently_without_session_gate_collision_and_keep_sticky().await;
+}
+
+#[tokio::test]
+async fn crag_uds_reload_spec_over_real_unix_socket_enforces_token_and_wire_contract() {
+    crag_uds_and_direct::crag_uds_reload_spec_over_real_unix_socket_enforces_token_and_wire_contract().await;
+}
+
+#[tokio::test]
+async fn failover_sticky_rejected_betas_atomic_strip_and_same_account_retry() {
+    failover_lifecycle::failover_sticky_rejected_betas_atomic_strip_and_same_account_retry().await;
+}
+
+#[tokio::test]
+async fn c4_remote_image_materialization_validates_png_dimensions_and_rewrites_to_base64() {
+    routing_and_policy::c4_remote_image_materialization_validates_png_dimensions_and_rewrites_to_base64().await;
+}
+
+#[test]
+fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
+    routing_and_policy::wave3_gemini_cross_pool_routing_and_nano_banana_2();
+}
+
+#[test]
+fn wave3_enabled_platforms_api_direct_symmetry() {
+    routing_and_policy::wave3_enabled_platforms_api_direct_symmetry();
+}
+
+#[tokio::test]
+async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
+    google_and_gemini_failover::wave3_google_429_stop_loss_and_10m_channel_isolated_ban().await;
+}
+
+#[tokio::test]
+async fn inbound_gate_log_claude_code_only_rejection() {
+    inbound_gates_and_count_tokens::inbound_gate_log_claude_code_only_rejection().await;
+}
+
+#[tokio::test]
+async fn inbound_gate_log_blocked_client_rejection() {
+    inbound_gates_and_count_tokens::inbound_gate_log_blocked_client_rejection().await;
+}
+
+#[tokio::test]
+async fn inbound_gate_log_desktop_connection_probe() {
+    inbound_gates_and_count_tokens::inbound_gate_log_desktop_connection_probe().await;
+}
+
+#[tokio::test]
+async fn inbound_gate_log_off_mode_writes_nothing() {
+    inbound_gates_and_count_tokens::inbound_gate_log_off_mode_writes_nothing().await;
+}
+
+#[tokio::test]
+async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates() {
+    inbound_gates_and_count_tokens::wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates()
+        .await;
+}
+
+#[tokio::test]
+async fn count_tokens_modes_all_force_local_with_zero_upstream_hits() {
+    inbound_gates_and_count_tokens::count_tokens_modes_all_force_local_with_zero_upstream_hits()
+        .await;
+}
+
+#[tokio::test]
+async fn count_tokens_local_burst_never_acquires_leases_or_hits_upstream() {
+    inbound_gates_and_count_tokens::count_tokens_local_burst_never_acquires_leases_or_hits_upstream().await;
+}
+
+#[tokio::test]
+async fn count_tokens_returns_200_locally_even_when_no_accounts_are_available() {
+    inbound_gates_and_count_tokens::count_tokens_returns_200_locally_even_when_no_accounts_are_available().await;
+}
+
+#[tokio::test]
+async fn unified_responses_compact_is_gemini_only_routes_to_craggemini_and_falls_back_on_404() {
+    google_and_gemini_failover::unified_responses_compact_is_gemini_only_routes_to_craggemini_and_falls_back_on_404().await;
+}
+
+#[tokio::test]
+async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban() {
+    google_and_gemini_failover::gemini_non_ban_429_http_and_sse_failover_without_session_ban()
+        .await;
+}
+
+#[tokio::test]
+async fn unified_non_retryable_error_bridges_live_recent_via_log_sink_without_observability() {
+    unified_observability_and_codex::unified_non_retryable_error_bridges_live_recent_via_log_sink_without_observability().await;
+}
+
+#[tokio::test]
+async fn unified_enforces_pool_header_acl_group_type_resource_pins_and_api_category_isolation() {
+    routing_and_policy::unified_enforces_pool_header_acl_group_type_resource_pins_and_api_category_isolation().await;
+}
+
+#[test]
+fn failover_config_resolves_live_web_routing_overrides_and_clamps() {
+    failover_lifecycle::failover_config_resolves_live_web_routing_overrides_and_clamps();
+}
+
+#[tokio::test]
+async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poison_abort() {
+    routing_and_policy::execute_unified_wires_exit_id_to_suppress_shared_proxy_poison_abort().await;
+}
+
+#[tokio::test]
+async fn failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint() {
+    failover_lifecycle::failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint().await;
+}
+
+#[tokio::test]
+async fn failover_runner_wires_model_gated_and_continuing_node_keys() {
+    routing_and_policy::failover_runner_wires_model_gated_and_continuing_node_keys().await;
+}
+
+#[tokio::test]
+async fn unified_blocked_crag_license_writes_usage_log_and_live_recent() {
+    unified_observability_and_codex::unified_blocked_crag_license_writes_usage_log_and_live_recent(
+    )
+    .await;
+}
+
+#[test]
+fn crag_uds_resolves_nested_runtime_socket_and_internal_token_fallback() {
+    crag_uds_and_direct::crag_uds_resolves_nested_runtime_socket_and_internal_token_fallback();
+}
+
+#[tokio::test]
+async fn unified_request_log_modes_debug_normal_off_and_header_security_boundary() {
+    unified_observability_and_codex::unified_request_log_modes_debug_normal_off_and_header_security_boundary().await;
+}
+
+#[tokio::test]
+async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnect_and_heartbeat() {
+    unified_observability_and_codex::bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnect_and_heartbeat().await;
+}
+
+#[tokio::test]
+async fn gemini_tool_continuation_folds_local_drains_across_all_4_protocols_and_3_meta_shapes() {
+    gemini_tool_continuation::gemini_tool_continuation_folds_local_drains_across_all_4_protocols_and_3_meta_shapes().await;
+}
+
+#[tokio::test]
+async fn gemini_tool_continuation_negative_guards_never_false_fold() {
+    gemini_tool_continuation::gemini_tool_continuation_negative_guards_never_false_fold().await;
+}
+
+#[tokio::test]
+async fn gemini_idless_multi_tool_continuation_restores_upstream_call_ids_end_to_end() {
+    gemini_tool_continuation::gemini_idless_multi_tool_continuation_restores_upstream_call_ids_end_to_end().await;
+}
+
+#[tokio::test]
+async fn gemini_idless_continuation_call_id_restore_negative_guards() {
+    gemini_tool_continuation::gemini_idless_continuation_call_id_restore_negative_guards().await;
+}
+
+#[tokio::test]
+async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag()
+ {
+    google_and_gemini_failover::unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag().await;
+}
+
+#[tokio::test]
+async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes() {
+    google_and_gemini_failover::unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes().await;
+}
+
+#[tokio::test]
+async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips() {
+    unified_observability_and_codex::codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips().await;
+}

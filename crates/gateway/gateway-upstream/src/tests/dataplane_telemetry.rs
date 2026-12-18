@@ -1,7 +1,6 @@
 use super::*;
 
-#[tokio::test]
-async fn lease_guard_drop_releases_lease_automatically() {
+pub(super) async fn lease_guard_drop_releases_lease_automatically() {
     let engine = sample_engine_with_claude_vm();
     let acquired = engine
         .acquire(AcquireRequest {
@@ -54,8 +53,7 @@ async fn lease_guard_drop_releases_lease_automatically() {
     assert_eq!(engine.health().active_leases, 0);
 }
 
-#[test]
-fn passive_quota_headers_write_under_dataplane_source() {
+pub(super) fn passive_quota_headers_write_under_dataplane_source() {
     let engine = sample_engine_with_claude_vm();
     engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
 
@@ -94,8 +92,7 @@ fn passive_quota_headers_write_under_dataplane_source() {
 /// official window reads rejected/100% (the wrap-kernel path never flows passive headers)
 /// must drive the engine's existing quota gate through a `DataPlane` telemetry batch, and
 /// a later recovery probe must reopen the node.
-#[test]
-fn official_probe_admission_gates_and_recovers() {
+pub(super) fn official_probe_admission_gates_and_recovers() {
     use vm2_sched_helpers::dataplane::quota_oauth::official_quota_admission;
 
     // A dedicated engine whose node carries an account session key: the sample-cache
@@ -268,8 +265,7 @@ fn official_probe_admission_gates_and_recovers() {
     assert!(!vm1.restricted, "gate must reopen");
 }
 
-#[test]
-fn passive_auth_dead_401_locks_node_against_control_plane_overwrite() {
+pub(super) fn passive_auth_dead_401_locks_node_against_control_plane_overwrite() {
     let engine = sample_engine_with_claude_vm();
     engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
 
@@ -336,8 +332,7 @@ fn vm1_state(engine: &SchedulerEngine) -> (bool, Option<String>) {
     )
 }
 
-#[test]
-fn control_plane_credential_gate_is_lifted_by_control_plane_after_oauth_import() {
+pub(super) fn control_plane_credential_gate_is_lifted_by_control_plane_after_oauth_import() {
     // New slot: Node gate reports `no_credential` before the OAuth import, then
     // `schedulable=true` once the credential lands. The reason text contains
     // "credential" but it is the control plane's own verdict, not a dataplane lock.
@@ -354,8 +349,7 @@ fn control_plane_credential_gate_is_lifted_by_control_plane_after_oauth_import()
     assert_eq!(vm1_state(&engine), (true, None));
 }
 
-#[test]
-fn bootstrap_hydrated_no_credential_is_lifted_by_control_plane_after_oauth_import() {
+pub(super) fn bootstrap_hydrated_no_credential_is_lifted_by_control_plane_after_oauth_import() {
     // A scheduler restart between slot creation and the OAuth import replays Node's `initial_telemetry`.
     // That payload is the control plane's own verdict, so the hydrated `no_credential` must be liftable.
     let engine = sample_engine_with_claude_vm_and_telemetry(vec![NodeTelemetryUpdate {
@@ -374,8 +368,7 @@ fn bootstrap_hydrated_no_credential_is_lifted_by_control_plane_after_oauth_impor
     assert_eq!(vm1_state(&engine), (true, None));
 }
 
-#[test]
-fn dataplane_auth_dead_after_control_plane_gate_still_locks() {
+pub(super) fn dataplane_auth_dead_after_control_plane_gate_still_locks() {
     let engine = sample_engine_with_claude_vm();
     engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
 
@@ -396,8 +389,7 @@ fn dataplane_auth_dead_after_control_plane_gate_still_locks() {
     assert_eq!(reason.as_deref(), Some("auth_dead"));
 }
 
-#[test]
-fn rebootstrap_replay_does_not_lift_a_dataplane_auth_dead_lock() {
+pub(super) fn rebootstrap_replay_does_not_lift_a_dataplane_auth_dead_lock() {
     // The data plane locked the node (401 `auth_dead`). A later re-bootstrap replays Node's telemetry, which can
     // carry a different reason (or none); the lock field alone must keep the control plane from lifting it.
     for replayed in [
@@ -440,8 +432,8 @@ fn rebootstrap_replay_does_not_lift_a_dataplane_auth_dead_lock() {
     }
 }
 
-#[test]
-fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly() {
+pub(super) fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_correctly()
+{
     use scheduler_proto::ErrorClass;
 
     let headers = HeaderMap::new();
@@ -566,8 +558,7 @@ fn google_403_auth_dead_and_permanent_ban_bodies_lock_dataplane_and_classify_cor
     assert_eq!(node.unschedulable_reason.as_deref(), Some("auth_dead"));
 }
 
-#[test]
-fn passive_signals_parse_rfc3339_reset_retry_after_and_overloaded() {
+pub(super) fn passive_signals_parse_rfc3339_reset_retry_after_and_overloaded() {
     let mut headers = HeaderMap::new();
     headers.insert(
         "anthropic-ratelimit-unified-5h-reset",
@@ -648,8 +639,8 @@ fn passive_signals_parse_rfc3339_reset_retry_after_and_overloaded() {
     assert!(auth_surfaced.auth_dead);
 }
 
-#[test]
-fn classify_upstream_503_runtime_queue_full_returns_kernel_busy_without_same_account_retry() {
+pub(super) fn classify_upstream_503_runtime_queue_full_returns_kernel_busy_without_same_account_retry()
+ {
     let headers = HeaderMap::new();
     let now_ms = 1_796_500_000_000;
 
@@ -698,8 +689,7 @@ fn classify_upstream_503_runtime_queue_full_returns_kernel_busy_without_same_acc
     assert!(generic_503.retry_same_account);
 }
 
-#[test]
-fn classify_upstream_403_edge_keywords_and_empty_body_do_not_mark_auth_dead() {
+pub(super) fn classify_upstream_403_edge_keywords_and_empty_body_do_not_mark_auth_dead() {
     let headers = HeaderMap::new();
     let now_ms = 1_796_500_000;
 

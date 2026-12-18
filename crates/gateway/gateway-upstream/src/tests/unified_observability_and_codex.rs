@@ -1,7 +1,7 @@
 use super::*;
 
-#[tokio::test]
-async fn unified_non_retryable_error_bridges_live_recent_via_log_sink_without_observability() {
+pub(super) async fn unified_non_retryable_error_bridges_live_recent_via_log_sink_without_observability()
+ {
     use http::{HeaderMap, StatusCode};
     use serde_json::json;
 
@@ -190,8 +190,7 @@ async fn unified_non_retryable_error_bridges_live_recent_via_log_sink_without_ob
     srv.abort();
 }
 
-#[tokio::test]
-async fn unified_blocked_crag_license_writes_usage_log_and_live_recent() {
+pub(super) async fn unified_blocked_crag_license_writes_usage_log_and_live_recent() {
     use http::{HeaderMap, StatusCode};
     use serde_json::json;
 
@@ -355,8 +354,7 @@ async fn unified_blocked_crag_license_writes_usage_log_and_live_recent() {
     assert_eq!(parsed["in_flight"], false);
 }
 
-#[tokio::test]
-async fn unified_request_log_modes_debug_normal_off_and_header_security_boundary() {
+pub(super) async fn unified_request_log_modes_debug_normal_off_and_header_security_boundary() {
     use http::{HeaderMap, HeaderValue, StatusCode};
     use serde_json::{Value, json};
 
@@ -907,8 +905,7 @@ async fn unified_request_log_modes_debug_normal_off_and_header_security_boundary
     srv.abort();
 }
 
-#[tokio::test]
-async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnect_and_heartbeat() {
+pub(super) async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnect_and_heartbeat() {
     use scheduler_proto::{
         BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
         NodeType, PoolConfig, PoolMemberConfig, Provider, Role, SystemPromptMode, WeightTierMode,
@@ -1296,8 +1293,8 @@ async fn bug_q4_q5_q7_auxiliary_side_call_user_id_isolation_disconnect_and_heart
     server.abort();
 }
 
-#[tokio::test]
-async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips() {
+pub(super) async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips()
+{
     let tmp_dir = std::env::temp_dir().join(format!(
         "vm2api-codex-401-test-{}",
         std::process::id() ^ 0x5a5a

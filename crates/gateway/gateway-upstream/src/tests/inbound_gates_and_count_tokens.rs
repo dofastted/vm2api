@@ -81,8 +81,7 @@ async fn assert_inbound_gate_log(
     (usage.clone(), body)
 }
 
-#[tokio::test]
-async fn inbound_gate_log_claude_code_only_rejection() {
+pub(super) async fn inbound_gate_log_claude_code_only_rejection() {
     let (usage, body) = assert_inbound_gate_log(
         "req_cco",
         HeaderMap::new(),
@@ -105,8 +104,7 @@ async fn inbound_gate_log_claude_code_only_rejection() {
     );
 }
 
-#[tokio::test]
-async fn inbound_gate_log_blocked_client_rejection() {
+pub(super) async fn inbound_gate_log_blocked_client_rejection() {
     let (usage, body) = assert_inbound_gate_log(
         "req_client_blocked",
         HeaderMap::new(),
@@ -124,8 +122,7 @@ async fn inbound_gate_log_blocked_client_rejection() {
     assert_eq!(usage.has_tools, Some(1));
 }
 
-#[tokio::test]
-async fn inbound_gate_log_desktop_connection_probe() {
+pub(super) async fn inbound_gate_log_desktop_connection_probe() {
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::USER_AGENT,
@@ -157,8 +154,7 @@ async fn inbound_gate_log_desktop_connection_probe() {
     );
 }
 
-#[tokio::test]
-async fn inbound_gate_log_off_mode_writes_nothing() {
+pub(super) async fn inbound_gate_log_off_mode_writes_nothing() {
     // `logging.mode = off` only silences the log: the reject / local probe answer is unchanged.
     let (body, log_sink) = run_inbound_gate(
         "req_cco_off",
@@ -194,8 +190,7 @@ async fn inbound_gate_log_off_mode_writes_nothing() {
     }
 }
 
-#[tokio::test]
-async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates() {
+pub(super) async fn wave3_sticky_beta_retry_prefix_cache_and_count_tokens_gates() {
     // Slot server: 1st request returns 400 rejecting `cache-diagnosis-2026-04-07`;
     // 2nd+ requests assert `cache-diagnosis-2026-04-07` and body `diagnostics` were stripped and return 200 OK!
     let call_no = Arc::new(AtomicUsize::new(0));
@@ -623,8 +618,7 @@ fn count_tokens_request(id: &str) -> UnifiedRequestContext {
     }
 }
 
-#[tokio::test]
-async fn count_tokens_modes_all_force_local_with_zero_upstream_hits() {
+pub(super) async fn count_tokens_modes_all_force_local_with_zero_upstream_hits() {
     let ct_hits = Arc::new(AtomicUsize::new(0));
     let (addr, srv) = count_tokens_upstream(
         Arc::clone(&ct_hits),
@@ -714,8 +708,7 @@ async fn count_tokens_modes_all_force_local_with_zero_upstream_hits() {
     srv.abort();
 }
 
-#[tokio::test]
-async fn count_tokens_local_burst_never_acquires_leases_or_hits_upstream() {
+pub(super) async fn count_tokens_local_burst_never_acquires_leases_or_hits_upstream() {
     use futures_util::stream::{FuturesUnordered, StreamExt};
 
     let hits = Arc::new(AtomicUsize::new(0));
@@ -746,8 +739,7 @@ async fn count_tokens_local_burst_never_acquires_leases_or_hits_upstream() {
     srv.abort();
 }
 
-#[tokio::test]
-async fn count_tokens_returns_200_locally_even_when_no_accounts_are_available() {
+pub(super) async fn count_tokens_returns_200_locally_even_when_no_accounts_are_available() {
     for telemetry in [
         NodeTelemetryUpdate {
             schedulable: Some(false),

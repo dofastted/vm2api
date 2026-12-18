@@ -1,7 +1,6 @@
 use super::*;
 
-#[tokio::test]
-async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
+pub(super) async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
     use gateway_risk::{GEMINI_429_BLOCK_MESSAGE, UnifiedPreDispatchGate};
     use gateway_store::{
         BanRecord, RefusalPolicySnapshot, RiskDataStore, RiskPrincipal, ViolationEvent,
@@ -720,8 +719,8 @@ async fn wave3_google_429_stop_loss_and_10m_channel_isolated_ban() {
     cvm_srv.abort();
 }
 
-#[tokio::test]
-async fn unified_responses_compact_is_gemini_only_routes_to_craggemini_and_falls_back_on_404() {
+pub(super) async fn unified_responses_compact_is_gemini_only_routes_to_craggemini_and_falls_back_on_404()
+ {
     use gateway_proto::wire::openai_responses::decode_compaction_summary;
     use http::{HeaderMap, StatusCode};
     use serde_json::{Value, json};
@@ -1017,8 +1016,7 @@ async fn unified_responses_compact_is_gemini_only_routes_to_craggemini_and_falls
     srv.abort();
 }
 
-#[tokio::test]
-async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban() {
+pub(super) async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban() {
     use gateway_risk::{GEMINI_429_BLOCK_MESSAGE, UnifiedPreDispatchGate};
     use gateway_store::{
         BanRecord, CredentialLifecycleDelta, EvidenceCaptureInput, RefusalPolicySnapshot,
@@ -1617,8 +1615,7 @@ async fn gemini_non_ban_429_http_and_sse_failover_without_session_ban() {
     }
 }
 
-#[tokio::test]
-async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag()
+pub(super) async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health_without_routing_flag()
  {
     use serde_json::{Value, json};
 
@@ -1895,8 +1892,8 @@ async fn unified_gemini_zero_auto_negotiates_acp_custom_agent_from_worker_health
     srv.abort();
 }
 
-#[tokio::test]
-async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes() {
+pub(super) async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_worker_changes()
+ {
     use serde_json::{Value, json};
 
     // Mock CRAGGemini HTTP dataplane worker whose `/internal/health` changes over time:

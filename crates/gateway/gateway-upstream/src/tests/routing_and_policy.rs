@@ -1,7 +1,6 @@
 use super::*;
 
-#[tokio::test]
-async fn api_key_scope_enforces_owner_id_allowed_models_and_key_bound_default_pool() {
+pub(super) async fn api_key_scope_enforces_owner_id_allowed_models_and_key_bound_default_pool() {
     let h_other = Arc::new(AtomicUsize::new(0));
     let h_own = Arc::new(AtomicUsize::new(0));
     let ok_chunks: Vec<&'static [u8]> = vec![
@@ -246,8 +245,7 @@ async fn api_key_scope_enforces_owner_id_allowed_models_and_key_bound_default_po
     t_own.abort();
 }
 
-#[tokio::test]
-async fn solution_a_headless_two_projects_run_concurrently_without_session_gate_collision_and_keep_sticky()
+pub(super) async fn solution_a_headless_two_projects_run_concurrently_without_session_gate_collision_and_keep_sticky()
  {
     let release_a1 = Arc::new(tokio::sync::Notify::new());
     let a1_entered = Arc::new(tokio::sync::Notify::new());
@@ -417,8 +415,8 @@ async fn solution_a_headless_two_projects_run_concurrently_without_session_gate_
     t2.abort();
 }
 
-#[tokio::test]
-async fn c4_remote_image_materialization_validates_png_dimensions_and_rewrites_to_base64() {
+pub(super) async fn c4_remote_image_materialization_validates_png_dimensions_and_rewrites_to_base64()
+ {
     use gateway_ir::{
         FlatBlock, FlatItem, FlatMedia, FlatRole, MediaKind, MediaSource, NormalizedFlatRequest,
         RoutingFacts, WireProtocol,
@@ -566,8 +564,7 @@ async fn c4_remote_image_materialization_validates_png_dimensions_and_rewrites_t
     assert_eq!(waf_cfg.system_prompt_rules.len(), 1);
 }
 
-#[test]
-fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
+pub(super) fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
     let gem_claude_ep = InboundEndpointKind::Gemini {
         path_and_query: "/v1beta/models/claude-sonnet-4-6:generateContent".to_owned(),
     };
@@ -638,8 +635,7 @@ fn wave3_gemini_cross_pool_routing_and_nano_banana_2() {
     }
 }
 
-#[test]
-fn wave3_enabled_platforms_api_direct_symmetry() {
+pub(super) fn wave3_enabled_platforms_api_direct_symmetry() {
     use gateway_ir::{TargetChannel, WireProtocol};
 
     // `PLATFORMS=anthropic,gemini` (without explicit `,api`) MUST automatically own
@@ -670,8 +666,8 @@ fn wave3_enabled_platforms_api_direct_symmetry() {
     assert!(api_only.allows_target_channel(TargetChannel::ApiDirect(WireProtocol::Gemini)));
 }
 
-#[tokio::test]
-async fn unified_enforces_pool_header_acl_group_type_resource_pins_and_api_category_isolation() {
+pub(super) async fn unified_enforces_pool_header_acl_group_type_resource_pins_and_api_category_isolation()
+ {
     use http::{HeaderMap, HeaderValue, StatusCode};
     use serde_json::{Value, json};
 
@@ -1108,8 +1104,7 @@ async fn unified_enforces_pool_header_acl_group_type_resource_pins_and_api_categ
     vip_srv.abort();
 }
 
-#[tokio::test]
-async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poison_abort() {
+pub(super) async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poison_abort() {
     use scheduler_proto::{ApiKeyScope, ReleaseOutcome, ReleaseRequest};
     use serde_json::json;
 
@@ -1410,8 +1405,7 @@ async fn execute_unified_wires_exit_id_to_suppress_shared_proxy_poison_abort() {
     }
 }
 
-#[tokio::test]
-async fn failover_runner_wires_model_gated_and_continuing_node_keys() {
+pub(super) async fn failover_runner_wires_model_gated_and_continuing_node_keys() {
     // 1. Static `model_denied_until` + `continuing_node_keys` on `claude_vm:vm1` -> skips vm1
     //    for denied model `claude-sonnet-4-6` and lands on healthy `claude_vm:vm2`.
     let sock1 = unique_uds_path("mg-vm1");

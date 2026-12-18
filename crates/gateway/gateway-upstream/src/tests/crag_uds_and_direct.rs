@@ -1,7 +1,6 @@
 use super::*;
 
-#[tokio::test]
-async fn crag_uds_streaming_and_pool_reuse() {
+pub(super) async fn crag_uds_streaming_and_pool_reuse() {
     let sock_guard = unique_uds_path("stream");
     let listener = UnixListener::bind(&sock_guard.0).expect("bind uds");
     let hits = Arc::new(AtomicUsize::new(0));
@@ -145,8 +144,7 @@ async fn crag_uds_streaming_and_pool_reuse() {
     server_task.abort();
 }
 
-#[tokio::test]
-async fn crag_uds_license_denied_is_fail_closed() {
+pub(super) async fn crag_uds_license_denied_is_fail_closed() {
     let sock_guard = unique_uds_path("license-deny");
     let listener = UnixListener::bind(&sock_guard.0).expect("bind uds");
     let hits = Arc::new(AtomicUsize::new(0));
@@ -223,8 +221,7 @@ async fn crag_uds_license_denied_is_fail_closed() {
     server_task.abort();
 }
 
-#[tokio::test]
-async fn api_direct_streaming_proxy_pool_reuse_and_dataplane_quota_writeback() {
+pub(super) async fn api_direct_streaming_proxy_pool_reuse_and_dataplane_quota_writeback() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen_headers = Arc::new(Mutex::new(HeaderMap::new()));
@@ -367,8 +364,7 @@ async fn api_direct_streaming_proxy_pool_reuse_and_dataplane_quota_writeback() {
     server_task.abort();
 }
 
-#[tokio::test]
-async fn crag_uds_stream_idle_timeout_drops_connection() {
+pub(super) async fn crag_uds_stream_idle_timeout_drops_connection() {
     use tokio::io::AsyncWriteExt;
 
     let sock_guard = unique_uds_path("idle-timeout");
@@ -455,8 +451,7 @@ async fn crag_uds_stream_idle_timeout_drops_connection() {
     server_task.abort();
 }
 
-#[tokio::test]
-async fn failover_crag_uds_end_to_end_and_license_fail_closed() {
+pub(super) async fn failover_crag_uds_end_to_end_and_license_fail_closed() {
     let sock_guard = unique_uds_path("failover-crag");
     let listener = UnixListener::bind(&sock_guard.0).expect("bind uds");
     let hits = Arc::new(AtomicUsize::new(0));
@@ -589,8 +584,7 @@ async fn failover_crag_uds_end_to_end_and_license_fail_closed() {
     server_task.abort();
 }
 
-#[tokio::test]
-async fn crag_uds_reload_spec_over_real_unix_socket_enforces_token_and_wire_contract() {
+pub(super) async fn crag_uds_reload_spec_over_real_unix_socket_enforces_token_and_wire_contract() {
     let sock_guard = unique_uds_path("spec-reload");
     let listener = UnixListener::bind(&sock_guard.0).expect("bind uds");
     let seen_requests = Arc::new(Mutex::new(Vec::<(String, String, serde_json::Value)>::new()));
@@ -729,8 +723,7 @@ async fn crag_uds_reload_spec_over_real_unix_socket_enforces_token_and_wire_cont
     server_task.abort();
 }
 
-#[test]
-fn crag_uds_resolves_nested_runtime_socket_and_internal_token_fallback() {
+pub(super) fn crag_uds_resolves_nested_runtime_socket_and_internal_token_fallback() {
     let tmp = std::env::temp_dir().join(format!(
         "gateway-upstream-crag-uds-nested-{}",
         std::process::id()

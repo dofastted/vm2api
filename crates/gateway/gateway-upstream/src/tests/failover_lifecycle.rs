@@ -1,7 +1,6 @@
 use super::*;
 
-#[tokio::test]
-async fn failover_pre_commit_switch_across_two_nodes_and_account_cap() {
+pub(super) async fn failover_pre_commit_switch_across_two_nodes_and_account_cap() {
     let h1 = Arc::new(AtomicUsize::new(0));
     let h2 = Arc::new(AtomicUsize::new(0));
     let h3 = Arc::new(AtomicUsize::new(0));
@@ -127,8 +126,7 @@ async fn failover_pre_commit_switch_across_two_nodes_and_account_cap() {
     t3.abort();
 }
 
-#[tokio::test]
-async fn fable_7d_oi_429_cools_only_group_fable_on_the_node_and_fails_over() {
+pub(super) async fn fable_7d_oi_429_cools_only_group_fable_on_the_node_and_fails_over() {
     let h1 = Arc::new(AtomicUsize::new(0));
     let h2 = Arc::new(AtomicUsize::new(0));
     let reset = "4102444800"; // 2100-01-01T00:00:00Z, far beyond any ladder step
@@ -234,8 +232,7 @@ async fn fable_7d_oi_429_cools_only_group_fable_on_the_node_and_fails_over() {
     t2.abort();
 }
 
-#[tokio::test]
-async fn failover_respects_max_accounts_per_request_cap() {
+pub(super) async fn failover_respects_max_accounts_per_request_cap() {
     let h1 = Arc::new(AtomicUsize::new(0));
     let h2 = Arc::new(AtomicUsize::new(0));
     let h3 = Arc::new(AtomicUsize::new(0));
@@ -323,8 +320,7 @@ async fn failover_respects_max_accounts_per_request_cap() {
     t3.abort();
 }
 
-#[tokio::test]
-async fn failover_post_commit_realtime_stops_switch() {
+pub(super) async fn failover_post_commit_realtime_stops_switch() {
     use tokio::io::AsyncWriteExt;
 
     // ep1 writes HTTP 200 chunked headers + first SSE chunk, then drops TCP mid-chunk (invalid EOF)!
@@ -441,8 +437,7 @@ async fn failover_post_commit_realtime_stops_switch() {
     t2.abort();
 }
 
-#[tokio::test]
-async fn failover_upstream_400_and_refusal_are_non_retryable() {
+pub(super) async fn failover_upstream_400_and_refusal_are_non_retryable() {
     let h1 = Arc::new(AtomicUsize::new(0));
     let h2 = Arc::new(AtomicUsize::new(0));
     let (url1, t1) = spawn_mock_http_endpoint(
@@ -578,8 +573,7 @@ async fn failover_upstream_400_and_refusal_are_non_retryable() {
     tr2.abort();
 }
 
-#[tokio::test]
-async fn failover_task_drop_and_client_disconnect_trigger_raii_lease_release() {
+pub(super) async fn failover_task_drop_and_client_disconnect_trigger_raii_lease_release() {
     use tokio::io::AsyncWriteExt;
 
     // Server A: accepts connection and hangs BEFORE writing response headers.
@@ -729,8 +723,7 @@ async fn failover_task_drop_and_client_disconnect_trigger_raii_lease_release() {
     t_slow.abort();
 }
 
-#[tokio::test]
-async fn failover_pre_dispatch_block_short_circuits_before_acquire() {
+pub(super) async fn failover_pre_dispatch_block_short_circuits_before_acquire() {
     let engine = engine_with_api_endpoints(&["ep1"]);
     let fleet_arc: Arc<dyn FleetSnapshotStore> = Arc::new(MockFleetStore::default());
     let log_sink = Arc::new(MockLogSink::default());
@@ -776,8 +769,7 @@ async fn failover_pre_dispatch_block_short_circuits_before_acquire() {
     assert_eq!(usage[0].final_state.as_deref(), Some("rejected"));
 }
 
-#[test]
-fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush() {
+pub(super) fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush() {
     use gateway_proto::CacheTtl;
     use gateway_store::WindowQuotaState;
 
@@ -849,8 +841,7 @@ fn pricing_calculates_usd_rate_multiplier_long_context_and_sync_flush() {
     assert!(!should_force_sync_flush(&key, 0.02, now_ms));
 }
 
-#[tokio::test]
-async fn failover_records_nonzero_usd_billing_and_force_sync_flush_on_quota_hit() {
+pub(super) async fn failover_records_nonzero_usd_billing_and_force_sync_flush_on_quota_hit() {
     let hits = Arc::new(AtomicUsize::new(0));
     let (url1, t1) = spawn_mock_http_endpoint(
         StatusCode::OK,
@@ -945,8 +936,7 @@ async fn failover_records_nonzero_usd_billing_and_force_sync_flush_on_quota_hit(
     t1.abort();
 }
 
-#[tokio::test]
-async fn failover_sticky_rejected_betas_atomic_strip_and_same_account_retry() {
+pub(super) async fn failover_sticky_rejected_betas_atomic_strip_and_same_account_retry() {
     let sock_guard = unique_uds_path("sticky-rejected-beta");
     let listener = UnixListener::bind(&sock_guard.0).expect("bind uds");
     let seen_betas = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1093,8 +1083,7 @@ async fn failover_sticky_rejected_betas_atomic_strip_and_same_account_retry() {
     server_task.abort();
 }
 
-#[test]
-fn failover_config_resolves_live_web_routing_overrides_and_clamps() {
+pub(super) fn failover_config_resolves_live_web_routing_overrides_and_clamps() {
     let base = FailoverConfig::default();
     let empty = base.resolve_with_routing(&serde_json::json!({}));
     assert_eq!(
@@ -1187,8 +1176,7 @@ fn failover_config_resolves_live_web_routing_overrides_and_clamps() {
     );
 }
 
-#[tokio::test]
-async fn failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint() {
+pub(super) async fn failover_anthropic_api_endpoint_sub_key_failover_without_switching_endpoint() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
