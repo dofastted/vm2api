@@ -94,6 +94,40 @@ describe('slot name wording', () => {
     expect(html).toContain('并发跟随设置里的全局默认')
   })
 
+  it('hides the exit selector for non-admin users in the create dialog', () => {
+    const exitDraft = {
+      ...draft,
+      pinnedAfter: false,
+      after: 'proxy',
+      setAfter: () => {},
+      wantsExit: true,
+      exit: {
+        visible: false,
+        value: '__auto__',
+        setValue: () => {},
+        options: [],
+        poolLimit: 5,
+        labelOpts: { revealNode: false },
+        proxyId: null,
+      },
+    }
+    const userHtml = renderToStaticMarkup(
+      <CreateVmForm
+        draft={{ ...exitDraft, isAdmin: false } as never}
+        variant='dialog'
+      />
+    )
+    expect(userHtml).not.toContain('aria-label="出口"')
+
+    const adminHtml = renderToStaticMarkup(
+      <CreateVmForm
+        draft={{ ...exitDraft, isAdmin: true } as never}
+        variant='dialog'
+      />
+    )
+    expect(adminHtml).toContain('aria-label="出口"')
+  })
+
   it('lists crag-debian13 in import flow with explicit CRAG slot occupancy notice and locks CRAG dataplane when selected', () => {
     expect(isCragDebian13Kernel('crag-debian13')).toBe(true)
     expect(isCragDebian13Kernel('debian-13')).toBe(true)

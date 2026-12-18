@@ -2,6 +2,7 @@ import { type ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { useCreateExit } from './create-exit-field'
 import { VmDetailBody, VmDetailPage } from './detail-page'
 import { VmListPage } from './list-page'
 import {
@@ -277,5 +278,40 @@ describe('VM today sort wording and query convergence', () => {
     expect(findQuery(['panel', 'vm', 'vm-01', 'official-cc'])?.enabled).toBe(
       false
     )
+  })
+
+  it('gates /api/panel/proxies in useCreateExit to admin users only', () => {
+    function Probe() {
+      const exit = useCreateExit('')
+      return <span>{exit.visible ? 'admin' : 'auto'}</span>
+    }
+
+    const renderWithRole = (role: string) => {
+      recordedQueries.length = 0
+      const client = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      })
+      client.setQueryData(['panel', 'me'], { role })
+      const html = renderToStaticMarkup(
+        <QueryClientProvider client={client}>
+          <Probe />
+        </QueryClientProvider>
+      )
+      return {
+        html,
+        proxiesQuery: recordedQueries.find(
+          (q) =>
+            JSON.stringify(q.queryKey) === JSON.stringify(['panel', 'proxies'])
+        ),
+      }
+    }
+
+    const userRes = renderWithRole('user')
+    expect(userRes.html).toContain('auto')
+    expect(userRes.proxiesQuery?.enabled).toBe(false)
+
+    const adminRes = renderWithRole('admin')
+    expect(adminRes.html).toContain('admin')
+    expect(adminRes.proxiesQuery?.enabled).toBe(true)
   })
 })
