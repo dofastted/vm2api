@@ -235,7 +235,7 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
     let r = Some(routing);
     let pool_routing = prop(r, "pool");
     let conc_routing = prop(r, "concurrency");
-    let reset_priority = prop(pool_routing, "reset_priority") != Some(&Value::Bool(false));
+    let reset_priority = prop(pool_routing, "reset_priority") == Some(&Value::Bool(true));
     let now = input.now_ms;
     let routing_js = vm2_sched_helpers::slot::json_bridge::from_serde(routing);
     let default_vm_conc = clamp_int(

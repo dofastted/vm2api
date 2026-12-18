@@ -219,13 +219,18 @@ impl GeminiPanel {
             return Ok(fail(400, "invalid_request", "无效的租户用户 ID"));
         }
         if let (Some(o), Some(users)) = (&owner, self.deps.panel_users.as_ref())
+            && !self.allow_external_owner_ids()
             && !users.exists(o)
         {
             return Ok(fail(404, "user_not_found", "user not found"));
         }
         if self.deps.supplier_tags.is_some()
-            && let Err(e) =
-                crate::supplier::parse_tag_input(&opts, owner.as_deref(), "manual", self.now())
+            && let Err(e) = crate::supplier::parse_tag_input(
+                &opts,
+                owner.as_deref(),
+                self.afo_default_source(),
+                self.now(),
+            )
         {
             return Ok(fail(e.status, e.code, e.message));
         }
@@ -758,10 +763,24 @@ impl GeminiPanel {
         let mut saved_supplier = None;
         if let Some(s) = self.deps.supplier_tags.as_ref() {
             saved_supplier = s
-                .apply_from_body(&created_id, options, owner.as_deref(), "manual")
+                .apply_from_body(
+                    &created_id,
+                    options,
+                    owner.as_deref(),
+                    self.afo_default_source(),
+                )
                 .ok()
                 .flatten();
         }
+        crate::supplier::apply_supplier_default_schedule_level(
+            &self.deps.prefs,
+            &created_id,
+            None,
+            None,
+            saved_supplier.as_ref(),
+            owner.as_deref(),
+            Some(options),
+        );
         if method == "oauth"
             && normalized.is_some()
             && let Some(sub) = self.deps.subscription.as_ref()

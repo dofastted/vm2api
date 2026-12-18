@@ -50,9 +50,11 @@ pub struct TransportInfo {
     pub encrypted: bool,
 }
 
-/// Paths this router owns (`p.startsWith('/admin') || p.startsWith('/api/panel')`).
+/// Paths this router owns (`p.startsWith('/admin') || p.startsWith('/api/panel')` + pool-share pages).
 pub fn is_panel_path(path: &str) -> bool {
-    path.starts_with("/admin") || path.starts_with("/api/panel")
+    path.starts_with("/admin")
+        || path.starts_with("/api/panel")
+        || crate::pool_share::is_pool_share_path(path)
 }
 
 /// The panel as a service: the gate wraps the routing table so URL normalization happens before
@@ -423,6 +425,26 @@ async fn admit(state: &PanelState, meta: &RequestMeta, delegated: bool, upgrade:
                         ),
                     ));
                 }
+                let retire_exempt = (m == "DELETE" && p == format!("/api/panel/vms/{id}"))
+                    || (m == "POST"
+                        && (p == format!("/api/panel/vms/{id}/retire")
+                            || p == format!("/api/panel/vms/{id}/retire/cancel")));
+                if !retire_exempt
+                    && is_valid_vm_id(id)
+                    && let Some(svc) = state.slots.as_ref()
+                    && let Some(lc) = svc.lifecycle.as_ref()
+                    && let Ok(Some(rec)) = lc.deps.store.read(id)
+                    && rec
+                        .get("lifecycle")
+                        .and_then(|l| l.get("state"))
+                        .and_then(vm2_slot::jscompat_local::json::JsValue::as_str)
+                        == Some("retiring")
+                {
+                    return Pre::Respond(json(
+                        StatusCode::CONFLICT,
+                        &crate::response::fail_body("slot_retiring", "槽位正在退役中，暂不能修改"),
+                    ));
+                }
             }
         }
     }
@@ -494,7 +516,7 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
         return finish(post_json(&state, &headers, &method, res).await, false);
     }
 
-    let meta = RequestMeta {
+    let mut meta = RequestMeta {
         method: method.clone(),
         raw_url: raw_url.clone(),
         path: path.clone(),
@@ -504,7 +526,23 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
         encrypted: transport.encrypted,
     };
 
-    let auth = match admit(&state, &meta, delegated, upgrade).await {
+    // Pool share links (`/cc/pool-share`, `/cc/pool-enter`, `/api/panel/pool-share*`) handle their
+    // own X-Pool-Share / panel auth and exact security/CSP headers.
+    if crate::pool_share::is_pool_share_path(&path) {
+        let res =
+            crate::pool_share::handle_pool_share(&state, &meta, delegated, req.into_body()).await;
+        let is_html = res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/html"));
+        if is_html {
+            return res;
+        }
+        return finish(post_json(&state, &headers, &method, res).await, false);
+    }
+
+    let mut auth = match admit(&state, &meta, delegated, upgrade).await {
         Pre::Respond(res) => return finish(post_json(&state, &headers, &method, res).await, false),
         Pre::Continue(ctx) => ctx,
     };
@@ -513,6 +551,40 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
     if !matches!(method.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE") {
         let res = crate::routes::not_found_for(&path);
         return finish(post_json(&state, &headers, &method, res).await, false);
+    }
+
+    // Viewer roles (`gemini_viewer` / `pool_viewer`): prepare key scope & bypass 304 ETag on
+    // routes whose sanitized output carries viewer-specific fields.
+    let viewer_role = auth.as_ref().map(|c| c.identity().role);
+    let viewer_user = auth.as_ref().and_then(|c| c.identity().user);
+    let sanitize_viewer = !delegated
+        && !crate::gemini_viewer::is_gemini_viewer_path(&path)
+        && matches!(
+            viewer_role,
+            Some(PanelRole::GeminiViewer | PanelRole::PoolViewer)
+        );
+    let mut pool_viewer_vm_ids: Option<std::collections::HashSet<String>> = None;
+    if sanitize_viewer {
+        match viewer_role {
+            Some(PanelRole::PoolViewer) => {
+                let scope = crate::pool_share::pool_viewer_scope(&state).await;
+                if let Some(ctx) = auth.as_mut() {
+                    ctx.key_scope = Some(scope.keys);
+                }
+                pool_viewer_vm_ids = Some(scope.vm_ids);
+                if path == "/api/panel/vms" || path == "/api/panel/gemini" {
+                    meta.headers.remove("if-none-match");
+                    req.headers_mut().remove(header::IF_NONE_MATCH);
+                }
+            }
+            Some(PanelRole::GeminiViewer) => {
+                if path == "/api/panel/vms" {
+                    meta.headers.remove("if-none-match");
+                    req.headers_mut().remove(header::IF_NONE_MATCH);
+                }
+            }
+            _ => {}
+        }
     }
 
     // Route on the normalized URL.
@@ -533,6 +605,72 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
     if let Some(ticket) = stream_ticket {
         let body = std::mem::take(res.body_mut());
         *res.body_mut() = crate::sse::guard_body(ticket, body);
+    }
+
+    // Sanitize successful JSON payloads for read-only viewer roles before compression.
+    if sanitize_viewer && res.status().as_u16() < 400 && res.status() != StatusCode::NOT_MODIFIED {
+        let is_json = res.extensions().get::<JsonBody>().is_some()
+            || res
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.contains("application/json"));
+        if is_json {
+            let (mut parts, body) = res.into_parts();
+            if let Ok(collected) = body.collect().await {
+                let raw = collected.to_bytes();
+                if let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(&raw) {
+                    let proxy_map = if path == "/api/panel/gemini" {
+                        Some(crate::handlers::proxies::admin_proxy_map(&state).await)
+                    } else {
+                        None
+                    };
+                    let sanitized = match viewer_role {
+                        Some(PanelRole::PoolViewer) => {
+                            crate::pool_viewer::sanitize_pool_viewer_payload(
+                                &path,
+                                parsed,
+                                pool_viewer_vm_ids.as_ref(),
+                                proxy_map.as_ref(),
+                            )
+                        }
+                        Some(PanelRole::GeminiViewer) => {
+                            let vu = if path == "/api/panel/vms" {
+                                Some(
+                                    crate::gemini_viewer::viewer_usage(
+                                        &state,
+                                        viewer_user.as_deref(),
+                                    )
+                                    .await,
+                                )
+                            } else {
+                                None
+                            };
+                            crate::gemini_viewer::sanitize_viewer_payload(
+                                &path,
+                                parsed,
+                                vu,
+                                proxy_map.as_ref(),
+                                false,
+                            )
+                        }
+                        _ => parsed,
+                    };
+                    let out_bytes = serde_json::to_vec(&sanitized).unwrap_or_else(|_| raw.to_vec());
+                    parts.headers.remove(header::ETAG);
+                    parts.headers.remove(header::CONTENT_LENGTH);
+                    parts.headers.remove(header::CONTENT_ENCODING);
+                    if let Ok(v) = HeaderValue::from_str(&out_bytes.len().to_string()) {
+                        parts.headers.insert(header::CONTENT_LENGTH, v);
+                    }
+                    res = Response::from_parts(parts, Body::from(out_bytes));
+                } else {
+                    res = Response::from_parts(parts, Body::from(raw));
+                }
+            } else {
+                res = Response::from_parts(parts, Body::empty());
+            }
+        }
     }
 
     if res.status().as_u16() < 400 {

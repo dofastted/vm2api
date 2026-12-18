@@ -207,10 +207,15 @@ impl Where {
     }
     fn owner(&mut self, owner: Option<&str>) {
         if let Some((_, id)) = owner_pred_pg(owner, 1) {
-            let p = self.bind(id);
-            self.parts.push(format!(
-                "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
-            ));
+            if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(&id) {
+                let p = self.bind(scoped);
+                self.parts.push(format!("api_key_id = ANY({p}::text[])"));
+            } else {
+                let p = self.bind(id);
+                self.parts.push(format!(
+                    "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
+                ));
+            }
         }
     }
 }
@@ -357,14 +362,25 @@ async fn repo_list_debug(
         None => c
             .query("SELECT record_json FROM request_log_debug ORDER BY ts DESC LIMIT $1", &[&n])
             .await,
-        Some((_, id)) => c
-            .query(
-                "SELECT d.record_json FROM request_log_debug d JOIN usage_logs u ON u.request_id = d.request_id \
-                 WHERE (u.user_id = $1 OR u.api_key_id IN (SELECT id FROM api_keys WHERE user_id = $1 AND deleted_at IS NULL) OR u.vm_owner_user_id = $1) \
-                 ORDER BY d.ts DESC LIMIT $2",
-                &[&id, &n],
-            )
-            .await,
+        Some((_, id)) => {
+            if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(&id) {
+                c.query(
+                    "SELECT d.record_json FROM request_log_debug d JOIN usage_logs u ON u.request_id = d.request_id \
+                     WHERE u.api_key_id = ANY($1::text[]) \
+                     ORDER BY d.ts DESC LIMIT $2",
+                    &[&scoped, &n],
+                )
+                .await
+            } else {
+                c.query(
+                    "SELECT d.record_json FROM request_log_debug d JOIN usage_logs u ON u.request_id = d.request_id \
+                     WHERE (u.user_id = $1 OR u.api_key_id IN (SELECT id FROM api_keys WHERE user_id = $1 AND deleted_at IS NULL) OR u.vm_owner_user_id = $1) \
+                     ORDER BY d.ts DESC LIMIT $2",
+                    &[&id, &n],
+                )
+                .await
+            }
+        }
     }
     .map_err(|e| e.to_string())?;
     Ok(rows
@@ -498,6 +514,14 @@ async fn evidence_belongs(d: &UsageDeps, s: &Value, owner: &str) -> bool {
     if owner.is_empty() {
         return true;
     }
+    if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(owner) {
+        let kid = s
+            .get("api_key_id")
+            .filter(|v| truthy(v))
+            .map(to_js_string)
+            .unwrap_or_default();
+        return !kid.is_empty() && scoped.iter().any(|k| k == &kid);
+    }
     let is = |k: &str| {
         s.get(k)
             .filter(|v| !v.is_null())
@@ -528,13 +552,21 @@ async fn belongs_to_owner(d: &UsageDeps, id: &str, owner: &str) -> Result<bool, 
         return Ok(false);
     }
     let c = d.store.db().heavy().await.map_err(|e| e.to_string())?;
-    let hit = c
-        .query_opt(
+    let hit = if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(owner) {
+        c.query_opt(
+            "SELECT 1 AS ok FROM usage_logs WHERE request_id = $1 AND api_key_id = ANY($2::text[]) LIMIT 1",
+            &[&id, &scoped],
+        )
+        .await
+        .map_err(|e| e.to_string())?
+    } else {
+        c.query_opt(
             "SELECT 1 AS ok FROM usage_logs WHERE request_id = $1 AND (user_id = $2 OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = $2 AND deleted_at IS NULL) OR vm_owner_user_id = $2) LIMIT 1",
             &[&id, &owner],
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+    };
     drop(c);
     if hit.is_some() {
         return Ok(true);
@@ -1557,10 +1589,15 @@ pub async fn window_stats(
             let p = att.bind(iso_from_ms(ms));
             sub.push(format!("created_at <= {p}"));
         }
-        let p = att.bind(o.clone());
-        sub.push(format!(
-            "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
-        ));
+        if let Some(scoped) = vm2_store::usage_logs_view::owner_key_scope(o) {
+            let p = att.bind(scoped);
+            sub.push(format!("api_key_id = ANY({p}::text[])"));
+        } else {
+            let p = att.bind(o.clone());
+            sub.push(format!(
+                "(user_id = {p} OR api_key_id IN (SELECT id FROM api_keys WHERE user_id = {p} AND deleted_at IS NULL) OR vm_owner_user_id = {p})"
+            ));
+        }
         att.parts.push(format!(
             "request_id IN (SELECT request_id FROM usage_logs WHERE {})",
             sub.join(" AND ")

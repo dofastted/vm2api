@@ -902,6 +902,20 @@ async fn list_keys(
     } else {
         None
     };
+    let filter_afo_user_id = if admin {
+        search_param(&meta.search, "afo_user_id")
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let filter_afo_key_role = if admin {
+        search_param(&meta.search, "afo_key_role")
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
     let bypass = search_param(&meta.search, "refresh").as_deref() == Some("1");
     let cache_key = stable_stringify(&json!({
         "delegated": is_delegated(&auth),
@@ -909,6 +923,8 @@ async fn list_keys(
         "role": ident.role.as_str(),
         "panelUserId": normalize_owner_id(auth.user_id.as_ref().map(|s| json!(s)).as_ref()),
         "filterOwner": filter_owner,
+        "filterAfoUserId": filter_afo_user_id,
+        "filterAfoKeyRole": filter_afo_key_role,
     }));
     let now = state.now();
     if !bypass {
@@ -920,7 +936,15 @@ async fn list_keys(
             }
             if age <= 15_000 {
                 // Node refreshes in the background and serves the stale copy.
-                let fresh = build_key_list(data, &auth, filter_owner.as_deref()).await;
+                let fresh = build_key_list(
+                    &state,
+                    data,
+                    &auth,
+                    filter_owner.as_deref(),
+                    filter_afo_user_id.as_deref(),
+                    filter_afo_key_role.as_deref(),
+                )
+                .await;
                 if let Ok(v) = &fresh {
                     let etag = compute_etag(v);
                     data.key_list_cache.entries.lock().insert(
@@ -936,7 +960,16 @@ async fn list_keys(
             }
         }
     }
-    let value = match build_key_list(data, &auth, filter_owner.as_deref()).await {
+    let value = match build_key_list(
+        &state,
+        data,
+        &auth,
+        filter_owner.as_deref(),
+        filter_afo_user_id.as_deref(),
+        filter_afo_key_role.as_deref(),
+    )
+    .await
+    {
         Ok(v) => v,
         Err(r) => return r.into_response(),
     };
@@ -952,13 +985,47 @@ async fn list_keys(
     send_cached(&meta, &value, &etag, if bypass { "bypass" } else { "miss" })
 }
 
+async fn is_afo_mode_enabled(state: &PanelState) -> bool {
+    if let Some(env_mode) = state.config.env.get("VM2API_BACKEND_MODE") {
+        let m = env_mode.trim().to_ascii_lowercase();
+        if m == "afo" {
+            return true;
+        }
+        if m == "standalone" {
+            return false;
+        }
+    }
+    state
+        .settings
+        .get("afo_backend_mode")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|v| {
+            v.get("mode")
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case("afo"))
+        })
+        .unwrap_or(false)
+}
+
+fn invalidate_afo_cache(data: &PanelData) {
+    data.store
+        .cache()
+        .invalidate(vm2_store::cache::Invalidation::prefixes(["afo:"]));
+}
+
 async fn build_key_list(
+    state: &PanelState,
     data: &PanelData,
     auth: &AuthContext,
     filter_owner: Option<&str>,
+    filter_afo_user_id: Option<&str>,
+    filter_afo_key_role: Option<&str>,
 ) -> Result<Value, NoData> {
     // `liveInflightByKey` is collected before the key rows are read (panel-routes.mjs:3655).
     let live_inflight = data.key_inflight.live_inflight_by_key();
+    let afo_meta_map = state.afo_key_meta.get_all_map(false).await;
     let rows = data.store.api_keys().list().await.map_err(|_| NoData)?;
     let mut legacy_names: Option<HashMap<String, String>> = None;
     let mut raw_by_id = HashMap::new();
@@ -969,8 +1036,23 @@ async fn build_key_list(
             continue;
         }
         let mut view = public_key_view(&rec, false, data);
+        let afo_meta = afo_meta_map.get(&r.id);
         if let Some(f) = filter_owner {
             if normalize_owner_id(view.get("owner_id")).as_deref() != Some(f) {
+                continue;
+            }
+        }
+        if let Some(want_uid) = filter_afo_user_id {
+            let got = afo_meta
+                .and_then(|m| m.get("afo_user_id"))
+                .and_then(Value::as_str);
+            if got != Some(want_uid) {
+                continue;
+            }
+        }
+        if let Some(want_role) = filter_afo_key_role {
+            let got = afo_meta.and_then(|m| m.get("role")).and_then(Value::as_str);
+            if got != Some(want_role) {
                 continue;
             }
         }
@@ -1000,7 +1082,18 @@ async fn build_key_list(
         raw_by_id.insert(r.id.clone(), rec);
         mine.push(view);
     }
-    let keys = enrich_with_pools(data, mine, &raw_by_id).await;
+    let keys: Vec<Map<String, Value>> = enrich_with_pools(data, mine, &raw_by_id)
+        .await
+        .into_iter()
+        .map(|k| {
+            let id = k.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            match crate::afo_key_meta::attach_afo_key_meta(Value::Object(k), afo_meta_map.get(&id))
+            {
+                Value::Object(m) => m,
+                _ => Map::new(),
+            }
+        })
+        .collect();
     let active = keys
         .iter()
         .filter(|k| k.get("status") == Some(&json!("active")))
@@ -1172,6 +1265,9 @@ async fn delete_key(
         Ok(false) => return not_found(),
         Err(_) => return crate::response::internal_error(),
     }
+    // Archive AFO key metadata before returning so historical attribution stays intact.
+    state.afo_key_meta.archive(&id).await;
+    invalidate_afo_cache(data);
     // `try { deleteBindingsForKey } catch {}`
     if let Ok(c) = data
         .store
@@ -1405,6 +1501,81 @@ async fn create_inner(
     body: &Value,
     input: &Value,
 ) -> Result<Response, KeyError> {
+    let afo_enabled = is_afo_mode_enabled(state).await;
+    let default_afo_uid =
+        normalize_owner_id(get(body, "owner_id").or_else(|| get(input, "user_id")));
+    let parsed_afo_meta =
+        crate::afo_key_meta::parse_afo_key_meta_input(body, None, default_afo_uid.as_deref())
+            .map_err(|e| KeyError::new(e.code, e.message).with_status(e.status))?;
+    if parsed_afo_meta.present && !afo_enabled {
+        return Err(KeyError::new(
+            "afo_mode_required",
+            "afo_key_role requires backend_mode=afo",
+        )
+        .with_status(403));
+    }
+    let mut body_owned = body.clone();
+    let mut input_owned = input.clone();
+    if let Some(meta) = parsed_afo_meta.meta.as_ref() {
+        let role = meta.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "buyer" {
+            let has_pool = get(body, "vm_pool_id")
+                .is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""))
+                || get(body, "default_pool_id")
+                    .is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""))
+                || get(body, "allowed_pool_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+            if has_pool {
+                return Err(KeyError::new(
+                    "scope_owner_mismatch",
+                    "AFO 买家密钥不能绑定平台调度池或 VM 池",
+                )
+                .with_status(403));
+            }
+            let Some(buyer_uid) = meta
+                .get("afo_user_id")
+                .and_then(Value::as_str)
+                .and_then(crate::afo_key_meta::afo_buyer_owner_id)
+            else {
+                return Err(KeyError::new(
+                    "key_owner_required",
+                    "buyer key requires a non-empty afo_user_id",
+                )
+                .with_status(400));
+            };
+            if let Some(m) = body_owned.as_object_mut() {
+                m.insert("owner_id".into(), json!(buyer_uid));
+                m.insert("permission_tier".into(), json!("tenant"));
+            }
+            if let Some(m) = input_owned.as_object_mut() {
+                m.insert("owner_id".into(), json!(buyer_uid));
+                m.insert("permission_tier".into(), json!("tenant"));
+            }
+        }
+        let has_format = has_own(body, "format");
+        let has_cat =
+            get(body, "category").is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""));
+        let (reconciled_cat, auto_sel) = crate::afo_key_meta::reconcile_afo_format_category(
+            get(body, "format"),
+            None,
+            has_format,
+            get(body, "category"),
+            has_cat,
+            None,
+        )
+        .map_err(|e| KeyError::new(e.code, e.message).with_status(e.status))?;
+        if auto_sel && let Some(cat) = reconciled_cat {
+            if let Some(m) = body_owned.as_object_mut() {
+                m.insert("category".into(), json!(cat));
+            }
+            if let Some(m) = input_owned.as_object_mut() {
+                m.insert("category".into(), json!(cat));
+            }
+        }
+    }
+    let body = &body_owned;
+    let input = &input_owned;
     let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
     let sched_exists = |id: &str| sched_ids.iter().any(|p| p == id);
     let has_unified = has_own(body, "pool_binding_mode")
@@ -1649,13 +1820,26 @@ async fn create_inner(
     if let Some(o) = latest_json.as_object_mut() {
         o.insert("_plain_key".into(), json!(plain));
     }
+    let saved_afo_meta = if parsed_afo_meta.present {
+        let out = if let Some(ref meta) = parsed_afo_meta.meta {
+            state.afo_key_meta.set(&latest.id, meta).await
+        } else {
+            state.afo_key_meta.remove(&latest.id).await
+        };
+        invalidate_afo_cache(data);
+        out
+    } else {
+        None
+    };
     let view = public_key_view(&latest_json, true, data);
     let raw = HashMap::from([(latest.id.clone(), rec_json(&latest))]);
     let item = enrich_with_pools(data, vec![view], &raw)
         .await
         .into_iter()
         .next()
-        .map(Value::Object)
+        .map(|v| {
+            crate::afo_key_meta::attach_afo_key_meta(Value::Object(v), saved_afo_meta.as_ref())
+        })
         .unwrap_or(Value::Null);
     Ok(json(
         StatusCode::CREATED,
@@ -1885,13 +2069,14 @@ async fn update_key(
     if !admin && (cat == "api" || cat == "all") {
         return forbidden("key_category_forbidden", "只有管理员可以创建 API 直连密钥");
     }
-    match update_inner(data, &auth, admin, &id, &current, &body).await {
+    match update_inner(&state, data, &auth, admin, &id, &current, &body).await {
         Ok(r) => r,
         Err(e) => key_failure(e, None),
     }
 }
 
 async fn update_inner(
+    state: &PanelState,
     data: &PanelData,
     auth: &AuthContext,
     admin: bool,
@@ -1899,6 +2084,86 @@ async fn update_inner(
     current: &Value,
     body: &Value,
 ) -> Result<Response, KeyError> {
+    let afo_enabled = is_afo_mode_enabled(state).await;
+    let existing_afo_meta = state.afo_key_meta.get(id).await;
+    let parsed_afo_meta = crate::afo_key_meta::parse_afo_key_meta_input(
+        body,
+        existing_afo_meta.as_ref(),
+        normalize_owner_id(get(current, "owner_id").or_else(|| get(current, "user_id"))).as_deref(),
+    )
+    .map_err(|e| KeyError::new(e.code, e.message).with_status(e.status))?;
+    if parsed_afo_meta.present && !afo_enabled {
+        return Err(KeyError::new(
+            "afo_mode_required",
+            "afo_key_role requires backend_mode=afo",
+        )
+        .with_status(403));
+    }
+    let mut body_owned = body.clone();
+    let effective_meta = if parsed_afo_meta.present {
+        parsed_afo_meta.meta.as_ref()
+    } else {
+        existing_afo_meta.as_ref()
+    };
+    if let Some(meta) = effective_meta {
+        let role = meta.get("role").and_then(Value::as_str).unwrap_or("");
+        if role == "buyer" {
+            let has_pool = get(body, "vm_pool_id")
+                .is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""))
+                || get(body, "default_pool_id")
+                    .is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""))
+                || get(body, "allowed_pool_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty());
+            if has_pool {
+                return Err(KeyError::new(
+                    "scope_owner_mismatch",
+                    "AFO 买家密钥不能绑定平台调度池或 VM 池",
+                )
+                .with_status(403));
+            }
+            if parsed_afo_meta.present {
+                let Some(buyer_uid) = meta
+                    .get("afo_user_id")
+                    .and_then(Value::as_str)
+                    .and_then(crate::afo_key_meta::afo_buyer_owner_id)
+                else {
+                    return Err(KeyError::new(
+                        "key_owner_required",
+                        "buyer key requires a non-empty afo_user_id",
+                    )
+                    .with_status(400));
+                };
+                if let Some(m) = body_owned.as_object_mut() {
+                    m.insert("owner_id".into(), json!(buyer_uid));
+                    m.insert("permission_tier".into(), json!("tenant"));
+                }
+            }
+        }
+        if parsed_afo_meta.present || has_own(body, "category") {
+            let has_format = has_own(body, "format");
+            let has_cat = get(body, "category")
+                .is_some_and(|v| !is_nullish(Some(v)) && v.as_str() != Some(""));
+            let (reconciled_cat, auto_sel) = crate::afo_key_meta::reconcile_afo_format_category(
+                get(body, "format"),
+                existing_afo_meta
+                    .as_ref()
+                    .and_then(|m| m.get("format"))
+                    .and_then(Value::as_str),
+                has_format,
+                get(body, "category"),
+                has_cat,
+                get(current, "category").and_then(Value::as_str),
+            )
+            .map_err(|e| KeyError::new(e.code, e.message).with_status(e.status))?;
+            if auto_sel && let Some(cat) = reconciled_cat {
+                if let Some(m) = body_owned.as_object_mut() {
+                    m.insert("category".into(), json!(cat));
+                }
+            }
+        }
+    }
+    let body = &body_owned;
     let (sched_ids, legacy_ids) = pool_exists_maps(data).await?;
     let sched_exists = |pid: &str| sched_ids.iter().any(|p| p == pid);
     let pools = data.store.scheduler_pools();
@@ -2168,6 +2433,19 @@ async fn update_inner(
             }
         }
     }
+    let saved_afo_meta = if parsed_afo_meta.present {
+        let out = if parsed_afo_meta.clear {
+            state.afo_key_meta.remove(&rec_id).await
+        } else if let Some(ref meta) = parsed_afo_meta.meta {
+            state.afo_key_meta.set(&rec_id, meta).await
+        } else {
+            existing_afo_meta
+        };
+        invalidate_afo_cache(data);
+        out
+    } else {
+        existing_afo_meta
+    };
     let latest = load(data, &rec_id).await.ok().flatten().unwrap_or(rec);
     let view = public_key_view(&latest, false, data);
     let raw = HashMap::from([(rec_id, latest)]);
@@ -2175,7 +2453,9 @@ async fn update_inner(
         .await
         .into_iter()
         .next()
-        .map(Value::Object)
+        .map(|v| {
+            crate::afo_key_meta::attach_afo_key_meta(Value::Object(v), saved_afo_meta.as_ref())
+        })
         .unwrap_or(Value::Null);
     Ok(json(StatusCode::OK, &json!({ "ok": true, "item": item })))
 }

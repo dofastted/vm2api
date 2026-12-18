@@ -1539,9 +1539,12 @@ pub async fn build(i: GeminiInputs<'_>) -> GeminiPlane {
     deps.computers = identity;
 
     deps.routing = Arc::clone(&i.routing);
-    deps.supplier_tags = Some(Arc::new(vm2_hostports::stores::GeminiSupplierTags(
-        Arc::clone(&i.host.tags),
-    )));
+    deps.supplier_tags = Some(Arc::new(
+        vm2_hostports::stores::GeminiSupplierTags::with_afo(
+            Arc::clone(&i.host.tags),
+            Arc::clone(&i.host.afo),
+        ),
+    ));
     let proxy_view = Arc::new(ServiceProxyView {
         svc: Arc::clone(&i.slots.proxies),
     });
@@ -1959,6 +1962,7 @@ mod tests {
             vm_create_quota: None,
             buyer_owner: None,
             token: String::new(),
+            key_scope: None,
         }
     }
 

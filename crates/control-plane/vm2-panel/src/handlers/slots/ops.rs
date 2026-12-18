@@ -77,6 +77,10 @@ pub trait SlotOpsRuntime: Send + Sync {
     fn supplier_tags(&self, kind: &str) -> Vec<(String, Value)>;
     /// `listGeminiEnvs()` (environments with `id` and an optional `supplier`).
     async fn gemini_envs(&self) -> Vec<Value>;
+    /// API endpoints (`id`, `name`, `kind`, `protocol`) for `GET /api/panel/suppliers`.
+    async fn api_endpoints(&self) -> Vec<Value> {
+        Vec::new()
+    }
     /// `supplierTagStore.applyFromBody('vm', id, body, opts)` → the stored tag or `null`.
     fn supplier_apply(
         &self,
@@ -413,12 +417,24 @@ pub async fn afo_mode_put(State(state): State<PanelState>, body: Body) -> Respon
     }
 }
 
-/// `supplierTagStore.aggregateCatalog({ vms, geminiEnvs })`.
+/// `supplierTagStore.aggregateCatalog({ vms, geminiEnvs, apiEndpoints })`.
 pub fn aggregate_catalog(
     vms: &[Value],
     vm_tags: &[(String, Value)],
     gemini_envs: &[Value],
     gemini_tags: &[(String, Value)],
+) -> Vec<Value> {
+    aggregate_catalog_with_endpoints(vms, vm_tags, gemini_envs, gemini_tags, &[], &[])
+}
+
+/// `supplierTagStore.aggregateCatalog({ vms, geminiEnvs, apiEndpoints })` including API endpoints.
+pub fn aggregate_catalog_with_endpoints(
+    vms: &[Value],
+    vm_tags: &[(String, Value)],
+    gemini_envs: &[Value],
+    gemini_tags: &[(String, Value)],
+    api_endpoints: &[Value],
+    endpoint_tags: &[(String, Value)],
 ) -> Vec<Value> {
     let mut rows: Vec<Map<String, Value>> = Vec::new();
     let lookup = |tags: &[(String, Value)], id: &str| -> Option<Value> {
@@ -475,6 +491,7 @@ pub fn aggregate_catalog(
             "vm_count",
             "gemini_count",
             "gemini_env_count",
+            "endpoint_count",
             "total_count",
         ] {
             row.insert(k.into(), json!(0));
@@ -513,6 +530,17 @@ pub fn aggregate_catalog(
             &mut rows[i],
             &["gemini_count", "gemini_env_count", "total_count"],
         );
+    }
+    for ep in api_endpoints {
+        let Some(id) = ep.get("id").filter(|v| truthy(Some(v))) else {
+            continue;
+        };
+        let id = super::js::string(Some(id));
+        let tag = super::view::sanitize_stored_tag(ep.get("supplier"))
+            .or_else(|| lookup(endpoint_tags, &id));
+        let Some(tag) = tag else { continue };
+        let i = ensure(&tag, &mut rows);
+        bump(&mut rows[i], &["endpoint_count", "total_count"]);
     }
     let label = |r: &Map<String, Value>| {
         let n = r.get("supplier_name").filter(|v| truthy(Some(v)));
@@ -557,11 +585,14 @@ pub async fn suppliers(State(state): State<PanelState>) -> Response {
         .map(|r| summarize_vm(r, now))
         .collect();
     let envs = rt.gemini_envs().await;
-    let list = aggregate_catalog(
+    let endpoints = rt.api_endpoints().await;
+    let list = aggregate_catalog_with_endpoints(
         &vms,
         &rt.supplier_tags("vm"),
         &envs,
         &rt.supplier_tags("gemini"),
+        &endpoints,
+        &rt.supplier_tags("endpoint"),
     );
     let total = list.len();
     json(

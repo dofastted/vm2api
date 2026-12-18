@@ -443,6 +443,37 @@ async fn outbound_profile(State(state): State<PanelState>) -> Response {
     )
 }
 
+pub async fn admin_proxy_map(state: &PanelState) -> HashMap<String, Value> {
+    let mut map = HashMap::new();
+    let Ok(c) = ctx(state) else {
+        return map;
+    };
+    let vms = facts_vms(&c.deps).await;
+    let nodes = c.svc.nodes.nodes();
+    let ctl = c.svc.ctl.lock().await;
+    let anthropic = |p: &JsObject| anthropic_of(&c.svc, p);
+    let input = SnapshotInput {
+        rows: ctl.pool.rows(),
+        config: &ctl.pool.config,
+        facts: SlotFacts {
+            vms: &vms,
+            nodes: &nodes,
+        },
+        probing: false,
+        anthropic: &anthropic,
+    };
+    let snap = panel_snapshot(&input, "admin", None);
+    drop(ctl);
+    if let Some(arr) = snap.get("proxies").and_then(Value::as_array) {
+        for p in arr {
+            if let Some(id) = p.get("id").and_then(Value::as_str) {
+                map.insert(id.to_owned(), p.clone());
+            }
+        }
+    }
+    map
+}
+
 /// `GET /api/panel/proxies`.
 async fn list(
     State(state): State<PanelState>,

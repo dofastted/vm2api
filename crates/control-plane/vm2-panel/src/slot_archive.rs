@@ -1,0 +1,403 @@
+//! Slot archive persistence and lifecycle view projection.
+//!
+//! Ports `2.0.214-slot-lifecycle/vm/slot-archive.mjs` and the `lifecycleView` / `isRetiring` /
+//! `isQuarantined` helpers from `slot-retire.mjs`.
+
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Default retention age for slot archives (180 days).
+pub const DEFAULT_ARCHIVE_MAX_AGE_DAYS: u64 = 180;
+/// Default max total archive footprint (2 GiB).
+pub const DEFAULT_ARCHIVE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Recent window for `GET /api/panel/vms?include=archived` (7 days).
+pub const RECENT_ARCHIVED_WINDOW_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Root archive directory under `<data_dir>/archive/slots`.
+pub fn slot_archive_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("archive").join("slots")
+}
+
+/// Whether `vm.lifecycle.state == "retiring"`.
+pub fn is_retiring(vm: &Value) -> bool {
+    vm.get("lifecycle")
+        .and_then(|l| l.get("state"))
+        .and_then(Value::as_str)
+        == Some("retiring")
+}
+
+/// Whether `vm.lifecycle.state == "quarantined"`.
+pub fn is_quarantined(vm: &Value) -> bool {
+    vm.get("lifecycle")
+        .and_then(|l| l.get("state"))
+        .and_then(Value::as_str)
+        == Some("quarantined")
+}
+
+/// Normalized public lifecycle summary for a VM record (`lifecycleView(vm)`).
+pub fn lifecycle_view(vm: &Value) -> Option<Value> {
+    let lc = vm.get("lifecycle")?.as_object()?;
+    let state = lc.get("state").and_then(Value::as_str)?;
+    if state.is_empty() {
+        return None;
+    }
+    let mut out = Map::new();
+    out.insert("state".into(), json!(state));
+    out.insert(
+        "since".into(),
+        lc.get("since").cloned().unwrap_or(Value::Null),
+    );
+    if let Some(reason) = lc.get("reason").filter(|v| !v.is_null()) {
+        out.insert("reason".into(), reason.clone());
+    }
+    if let Some(note) = lc.get("note").filter(|v| !v.is_null()) {
+        out.insert("note".into(), note.clone());
+    }
+    if let Some(retire) = lc.get("retire").filter(|v| v.is_object()) {
+        out.insert("retire".into(), retire.clone());
+    }
+    Some(Value::Object(out))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    hex::encode(h.finalize())
+}
+
+fn redact_value(v: &Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, val) in map {
+                let lower = k.to_ascii_lowercase();
+                if matches!(
+                    lower.as_str(),
+                    "access_token"
+                        | "accesstoken"
+                        | "refresh_token"
+                        | "refreshtoken"
+                        | "api_key"
+                        | "apikey"
+                        | "password"
+                        | "client_secret"
+                        | "session_key"
+                        | "token"
+                ) && val.as_str().is_some_and(|s| !s.is_empty())
+                {
+                    out.insert(k.clone(), json!("[redacted]"));
+                } else {
+                    out.insert(k.clone(), redact_value(val));
+                }
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_value).collect()),
+        other => other.clone(),
+    }
+}
+
+fn yyyymmdd_utc(ms: i64) -> String {
+    let secs = (ms / 1000).max(0);
+    let days = secs / 86_400;
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}{m:02}{d:02}")
+}
+
+fn iso_utc(ms: i64) -> String {
+    crate::jscompat_local::iso_from_ms(ms)
+}
+
+#[cfg(unix)]
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &Path, _mode: u32) {}
+
+fn write_verified(path: &Path, bytes: &[u8]) -> Result<String, String> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    set_mode(&tmp, 0o600);
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    let expected = sha256_hex(bytes);
+    let readback = fs::read(path).map_err(|e| format!("readback {}: {e}", path.display()))?;
+    if sha256_hex(&readback) != expected {
+        return Err(format!("sha256 mismatch on {}", path.display()));
+    }
+    Ok(expected)
+}
+
+/// Output of archiving a single slot.
+#[derive(Clone, Debug)]
+pub struct ArchiveResult {
+    pub dir: PathBuf,
+    pub record_sha256: String,
+    pub credential_sha256: Option<String>,
+    pub missing: Vec<String>,
+    pub bytes: u64,
+}
+
+/// Archive a slot's redacted record and credential snapshot under `<data_dir>/archive/slots/<YYYYMMDD>/<id>-<ms>/`.
+pub fn archive_slot(
+    project_root: &Path,
+    data_dir: &Path,
+    vm: &Value,
+    proxy: Option<&Value>,
+    retire_meta: &Value,
+    now_ms: i64,
+) -> Result<ArchiveResult, String> {
+    let id = vm
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing vm id".to_owned())?;
+    let root = slot_archive_root(data_dir);
+    let day_dir = root.join(yyyymmdd_utc(now_ms));
+    let target_dir = day_dir.join(format!("{id}-{now_ms}"));
+    fs::create_dir_all(&target_dir).map_err(|e| format!("mkdir {}: {e}", target_dir.display()))?;
+    set_mode(&day_dir, 0o700);
+    set_mode(&target_dir, 0o700);
+
+    let mut missing = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    // Best-effort credential backup from slot home.
+    let claude_cred = project_root
+        .join("vms")
+        .join(id)
+        .join("cli-home")
+        .join(".claude")
+        .join(".credentials.json");
+    let codex_cred = project_root
+        .join("vms")
+        .join(id)
+        .join("codex")
+        .join("auth.json");
+    let cred_path = if claude_cred.is_file() {
+        Some(&claude_cred)
+    } else if codex_cred.is_file() {
+        Some(&codex_cred)
+    } else {
+        None
+    };
+
+    let credential_sha256 = if let Some(src) = cred_path {
+        let raw = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
+        let pkg = json!({
+            "slot_id": id,
+            "archived_at": iso_utc(now_ms),
+            "source_file": src.file_name().and_then(|n| n.to_str()).unwrap_or("credentials.json"),
+            "payload": serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_| json!(String::from_utf8_lossy(&raw).to_string())),
+        });
+        let bytes = serde_json::to_vec_pretty(&pkg).map_err(|e| e.to_string())?;
+        total_bytes += bytes.len() as u64;
+        Some(write_verified(
+            &target_dir.join("credential.pkg.json"),
+            &bytes,
+        )?)
+    } else {
+        missing.push("credential".into());
+        None
+    };
+
+    let record = json!({
+        "slot_id": id,
+        "retired_at": iso_utc(now_ms),
+        "retired_at_ms": now_ms,
+        "retire": retire_meta,
+        "vm": redact_value(vm),
+        "proxy": proxy.map(redact_value).unwrap_or(Value::Null),
+        "missing": missing,
+        "credential_sha256": credential_sha256,
+        "bytes": total_bytes,
+    });
+    let rec_bytes = serde_json::to_vec_pretty(&record).map_err(|e| e.to_string())?;
+    total_bytes += rec_bytes.len() as u64;
+    let record_sha256 = write_verified(&target_dir.join("record.json"), &rec_bytes)?;
+
+    Ok(ArchiveResult {
+        dir: target_dir,
+        record_sha256,
+        credential_sha256,
+        missing,
+        bytes: total_bytes,
+    })
+}
+
+/// One parsed entry from `<data_dir>/archive/slots/`.
+#[derive(Clone, Debug)]
+pub struct ArchiveEntry {
+    pub slot_id: String,
+    pub at_ms: i64,
+    pub dir: PathBuf,
+    pub record: Value,
+    pub bytes: u64,
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    rd.filter_map(Result::ok)
+        .filter_map(|e| e.metadata().ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+fn parse_archive_dir_name(name: &str) -> Option<(String, i64)> {
+    let idx = name.rfind('-')?;
+    let ts: i64 = name[idx + 1..].parse().ok()?;
+    let id = name[..idx].to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    Some((id, ts))
+}
+
+/// List archived slot records (newest first when `newest_first` is true).
+pub fn list_slot_archive_records(
+    root: &Path,
+    newest_first: bool,
+    limit: usize,
+) -> Vec<ArchiveEntry> {
+    let Ok(days) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for day in days.filter_map(Result::ok) {
+        if !day.path().is_dir() {
+            continue;
+        }
+        let Ok(slots) = fs::read_dir(day.path()) else {
+            continue;
+        };
+        for slot in slots.filter_map(Result::ok) {
+            let path = slot.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let Some((slot_id, at_ms)) = parse_archive_dir_name(name) else {
+                continue;
+            };
+            let rec_path = path.join("record.json");
+            let record = fs::read_to_string(&rec_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .unwrap_or_else(|| json!({ "slot_id": slot_id }));
+            let bytes = dir_size_bytes(&path);
+            entries.push(ArchiveEntry {
+                slot_id,
+                at_ms,
+                dir: path,
+                record,
+                bytes,
+            });
+        }
+    }
+    if newest_first {
+        entries.sort_by(|a, b| b.at_ms.cmp(&a.at_ms));
+    } else {
+        entries.sort_by(|a, b| a.at_ms.cmp(&b.at_ms));
+    }
+    if limit > 0 && entries.len() > limit {
+        entries.truncate(limit);
+    }
+    entries
+}
+
+/// Summarize total archive count and footprint.
+pub fn slot_archive_usage(root: &Path) -> Value {
+    let all = list_slot_archive_records(root, true, 0);
+    let total_bytes: u64 = all.iter().map(|e| e.bytes).sum();
+    json!({
+        "count": all.len(),
+        "bytes": total_bytes,
+        "max_bytes": DEFAULT_ARCHIVE_MAX_BYTES,
+        "max_age_days": DEFAULT_ARCHIVE_MAX_AGE_DAYS,
+    })
+}
+
+/// Prune archive directories older than `max_age_days` or exceeding `max_bytes`.
+pub fn prune_slot_archives(
+    root: &Path,
+    now_ms: i64,
+    max_age_days: u64,
+    max_bytes: u64,
+) -> (usize, u64) {
+    let cutoff = now_ms.saturating_sub((max_age_days as i64) * 86_400 * 1000);
+    let mut entries = list_slot_archive_records(root, false, 0); // oldest first
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    let mut remaining_bytes: u64 = entries.iter().map(|e| e.bytes).sum();
+    for entry in entries.drain(..) {
+        if entry.at_ms < cutoff || remaining_bytes > max_bytes {
+            if fs::remove_dir_all(&entry.dir).is_ok() {
+                removed += 1;
+                freed += entry.bytes;
+                remaining_bytes = remaining_bytes.saturating_sub(entry.bytes);
+            }
+        }
+    }
+    (removed, freed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_round_trip_redacts_secrets_and_lists_newest_first() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-archive-test-{}-{}",
+            std::process::id(),
+            crate::jscompat_local::now_ms()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let vm = json!({
+            "id": "vm-arch-1",
+            "name": "test-slot",
+            "claude": { "email": "u@example.com", "access_token": "secret-tok" },
+            "proxy": { "id": "px-1", "password": "pw" },
+            "lifecycle": { "state": "retiring", "since": "2026-01-01T00:00:00Z" }
+        });
+        assert!(is_retiring(&vm));
+        assert!(!is_quarantined(&vm));
+        let res = archive_slot(
+            &tmp,
+            &tmp,
+            &vm,
+            vm.get("proxy"),
+            &json!({ "actor": "admin", "source": "test" }),
+            1_750_000_000_000,
+        )
+        .unwrap();
+        assert!(res.dir.join("record.json").is_file());
+        let listed = list_slot_archive_records(&slot_archive_root(&tmp), true, 10);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].slot_id, "vm-arch-1");
+        assert_eq!(
+            listed[0].record["vm"]["claude"]["access_token"],
+            json!("[redacted]")
+        );
+        assert_eq!(listed[0].record["proxy"]["password"], json!("[redacted]"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -71,6 +71,11 @@ impl NodeHeaders {
     }
 
     /// `req.headers[name]` (`undefined` -> `None`).
+    /// Case-insensitive remove (used when viewer roles strip `if-none-match`).
+    pub fn remove(&mut self, name: &str) {
+        self.map.remove(&name.to_ascii_lowercase());
+    }
+
     pub fn get(&self, name: &str) -> Option<&str> {
         self.map.get(name).map(String::as_str)
     }

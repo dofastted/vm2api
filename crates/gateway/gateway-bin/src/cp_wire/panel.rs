@@ -1359,6 +1359,14 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     .visible_slots(Arc::new(OwnedSlots {
         vm_store: i.slots.vm_store.clone(),
     }))
+    .gemini_panel_envs(Arc::new(GeminiPanelLoader(i.gemini_panel.clone())))
+    .slot_lifecycle(crate::cp_wire::slot_lifecycle::build_slot_lifecycle_bundle(
+        i.slots.clone(),
+        i.host.clone(),
+        i.store.clone(),
+        i.engine.clone(),
+        i.data_dir.clone(),
+    ))
     .build();
     let _ = scope_slots.state.set(state.clone());
     let _ = i.panel_state_slot.set(state.clone());
@@ -1379,6 +1387,35 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         router,
         backup,
         shop,
+    }
+}
+
+struct GeminiPanelLoader(Arc<vm2_gemini_admin::panel::GeminiPanel>);
+
+#[async_trait::async_trait]
+impl vm2_panel::state::GeminiPanelEnvsLoader for GeminiPanelLoader {
+    async fn load_environments(&self) -> Vec<serde_json::Value> {
+        let mut req = vm2_gemini_admin::request::PanelRequest::new("GET", "/api/panel/gemini");
+        req.identity = vm2_gemini_admin::request::PanelIdentity {
+            role: "admin".to_owned(),
+            user: Some("master".to_owned()),
+            user_id: None,
+        };
+        req.api_key_master = true;
+        let Some(ans) = self.0.handle(&req).await else {
+            return Vec::new();
+        };
+        if ans.status >= 400 {
+            return Vec::new();
+        }
+        let Some(body) = ans.body else {
+            return Vec::new();
+        };
+        body.pointer("/data/environments")
+            .or_else(|| body.get("environments"))
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 

@@ -918,6 +918,7 @@ mod tests {
             vm_create_quota: None,
             buyer_owner: None,
             token: String::new(),
+            key_scope: None,
         }
     }
 

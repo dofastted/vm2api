@@ -1,0 +1,1672 @@
+//! Read-only pool share links & panel-mode entry, ported 1:1 from `pool-share.mjs`.
+//!
+//! Public / X-Pool-Share routes (no panel session):
+//! - `GET/HEAD /cc/pool-share`
+//! - `GET/HEAD /cc/pool-enter`
+//! - `GET  /api/panel/pool-share/data` (`X-Pool-Share`)
+//! - `GET  /api/panel/pool-share/request?id=` (`X-Pool-Share`)
+//! - `POST /api/panel/pool-share/session` (`X-Pool-Share`, mode=panel, single-use nonce)
+//!
+//! Authenticated routes (admin / super / master):
+//! - `POST /api/panel/pool-share` (mint)
+//! - `GET  /api/panel/pool-share/slots/:code`
+//!
+//! Admin-only routes (admin / master):
+//! - `POST /api/panel/pool-share/revoke-all`
+//! - `GET  /api/panel/pool-share/config`
+//! - `PUT  /api/panel/pool-share/config`
+
+use crate::acl::PanelRole;
+use crate::auth::{AuthContext, AuthMode, AuthOutcome, AuthRequest, authenticate};
+use crate::body::read_json_body;
+use crate::gemini_viewer::numeric_compare;
+use crate::handlers::RequestMeta;
+use crate::jscompat_local::{iso_from_ms, js_trim, parse_iso_ms, random_bytes};
+use crate::pool_share_page::{POOL_ENTER_PAGE_HTML, POOL_SHARE_PAGE_HTML};
+use crate::pool_viewer::{
+    POOL_VIEWER_DEFAULT_USER, POOL_VIEWER_ROLE, POOL_VIEWER_USER_KEY, derive_pool_viewer_key,
+    sign_pool_viewer_token,
+};
+use crate::response::json;
+use crate::security::{panel_cookie_secure, panel_session_cookie_with_max_age};
+use crate::state::PanelState;
+use crate::usage::Query;
+use axum::body::Body;
+use axum::response::Response;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, Mac};
+use http::{HeaderValue, StatusCode, header};
+use parking_lot::Mutex;
+use regex::Regex;
+use serde_json::{Map, Value, json};
+use sha2::Sha256;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+use subtle::ConstantTimeEq;
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const POOL_SHARE_PAGE_PATH: &str = "/cc/pool-share";
+pub const POOL_ENTER_PAGE_PATH: &str = "/cc/pool-enter";
+pub const POOL_SHARE_API: &str = "/api/panel/pool-share";
+pub const POOL_VIEWER_SESSION_TTL_MS: i64 = 60 * 60_000;
+const SCOPE_CACHE_MS: i64 = 60_000;
+const POOL_CACHE_MS: i64 = 20_000;
+pub const POOL_SHARE_TOKEN_HEADER: &str = "x-pool-share";
+pub const POOL_SHARE_SECRET_KEY: &str = "pool_share.secret";
+pub const POOL_SHARE_NOT_BEFORE_KEY: &str = "pool_share.not_before";
+pub const POOL_SHARE_KEYS_KEY: &str = "pool_share.keys";
+pub const POOL_SHARE_PUBLIC_BASE_KEY: &str = "pool_share.public_base";
+
+const TOKEN_PREFIX: &str = "ps1";
+const DEFAULT_TTL_S: i64 = 3600;
+const MAX_TTL_S: i64 = 30 * 86_400;
+const DEFAULT_PUBLIC_BASE: &str = "https://h1.claudify.top";
+pub const DEFAULT_POOL_KEYS: &[&str] = &[
+    "key_36b709b64ec7",
+    "key_ced9ddfd1ffc",
+    "key_1db5a2431987",
+    "key_0097f3523ef3",
+];
+const DAY_MS: i64 = 86_400_000;
+const MAX_GATEWAY_HOPS: usize = 6;
+const TRACE_LIMIT: u32 = 60;
+const TRACE_WINDOW_MS: i64 = 10 * 60_000;
+
+static SLOT_CODE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$").unwrap());
+static KEY_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_\-:.]{1,128}$").unwrap());
+static REQUEST_ID_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{7,127}$").unwrap());
+static PUBLIC_BASE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^https?://[^\s/]+$").unwrap());
+static HOP_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"-(\d{1,3})$").unwrap());
+static SLOT_ROUTE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^/api/panel/pool-share/slots/([^/]+)$").unwrap());
+
+pub fn is_pool_share_path(path: &str) -> bool {
+    path == POOL_SHARE_PAGE_PATH
+        || path == POOL_ENTER_PAGE_PATH
+        || path == POOL_SHARE_API
+        || path.starts_with("/api/panel/pool-share/")
+}
+
+// ---------------------------------------------------------------------------
+// Token signing & verification (`ps1.<b64u>.<b64u hmac-sha256>`)
+
+fn hmac_bytes(secret: &str, data: &str) -> [u8; 32] {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key size");
+    mac.update(data.as_bytes());
+    let res = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&res);
+    out
+}
+
+pub fn sign_share_token(payload: &Value, secret: &str) -> String {
+    let body = URL_SAFE_NO_PAD.encode(serde_json::to_vec(payload).unwrap_or_default());
+    let sig = URL_SAFE_NO_PAD.encode(hmac_bytes(secret, &format!("{TOKEN_PREFIX}.{body}")));
+    format!("{TOKEN_PREFIX}.{body}.{sig}")
+}
+
+#[derive(Debug)]
+pub enum ShareVerifyResult {
+    Ok(Value),
+    Err(&'static str),
+}
+
+pub fn verify_share_token(
+    token: &str,
+    secret: &str,
+    now_ms: i64,
+    not_before_ms: i64,
+) -> ShareVerifyResult {
+    if secret.is_empty() {
+        return ShareVerifyResult::Err("invalid");
+    }
+    let parts: Vec<&str> = js_trim(token).split('.').collect();
+    if parts.len() != 3 || parts[0] != TOKEN_PREFIX {
+        return ShareVerifyResult::Err("invalid");
+    }
+    let want = hmac_bytes(secret, &format!("{}.{}", parts[0], parts[1]));
+    let Ok(got) = URL_SAFE_NO_PAD.decode(parts[2]) else {
+        return ShareVerifyResult::Err("invalid");
+    };
+    if got.len() != want.len() || !bool::from(got.as_slice().ct_eq(want.as_slice())) {
+        return ShareVerifyResult::Err("invalid");
+    }
+    let Ok(raw_body) = URL_SAFE_NO_PAD.decode(parts[1]) else {
+        return ShareVerifyResult::Err("invalid");
+    };
+    let Ok(payload) = serde_json::from_slice::<Value>(&raw_body) else {
+        return ShareVerifyResult::Err("invalid");
+    };
+    let Some(obj) = payload.as_object() else {
+        return ShareVerifyResult::Err("invalid");
+    };
+    if obj.get("v").and_then(Value::as_i64) != Some(1) {
+        return ShareVerifyResult::Err("invalid");
+    }
+    let Some(exp) = obj
+        .get("exp")
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite())
+    else {
+        return ShareVerifyResult::Err("invalid");
+    };
+    let Some(iat) = obj
+        .get("iat")
+        .and_then(Value::as_f64)
+        .filter(|x| x.is_finite())
+    else {
+        return ShareVerifyResult::Err("invalid");
+    };
+    if (exp * 1000.0) as i64 <= now_ms {
+        return ShareVerifyResult::Err("expired");
+    }
+    if not_before_ms > 0 && ((iat * 1000.0) as i64) < not_before_ms {
+        return ShareVerifyResult::Err("revoked");
+    }
+    ShareVerifyResult::Ok(payload)
+}
+
+// ---------------------------------------------------------------------------
+// Projections
+
+fn num_opt(v: Option<&Value>) -> Option<f64> {
+    match v? {
+        Value::Number(n) => n.as_f64().filter(|x| x.is_finite()),
+        Value::String(s) if !s.trim().is_empty() => {
+            s.trim().parse::<f64>().ok().filter(|x| x.is_finite())
+        }
+        _ => None,
+    }
+}
+
+fn num_json(v: Option<&Value>) -> Value {
+    match num_opt(v) {
+        Some(n) if n.fract() == 0.0 && n >= i64::MIN as f64 && n <= i64::MAX as f64 => {
+            Value::from(n as i64)
+        }
+        Some(n) => Value::from(n),
+        None => Value::Null,
+    }
+}
+
+fn iso_opt(v: Option<&Value>) -> Value {
+    match v {
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .map(|x| Value::String(iso_from_ms(x as i64)))
+            .unwrap_or(Value::Null),
+        Some(Value::String(s)) if !s.is_empty() => parse_iso_ms(s)
+            .map(|ms| Value::String(iso_from_ms(ms)))
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+fn str_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| match x {
+                    Value::String(s) if !s.is_empty() => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pct(v: Option<&Value>) -> Value {
+    let Some(n) = num_opt(v) else {
+        return Value::Null;
+    };
+    let p = ((n * 1000.0).round() / 10.0).clamp(0.0, 100.0);
+    if p.fract() == 0.0 {
+        Value::from(p as i64)
+    } else {
+        Value::from(p)
+    }
+}
+
+pub fn claude_plan_label(vm: &Value) -> Option<&'static str> {
+    let tier = vm
+        .get("rate_limit_tier")
+        .or_else(|| vm.pointer("/verified_subscription/rate_limit_tier"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if tier.contains("max_20x") {
+        return Some("Claude Max 20x");
+    }
+    if tier.contains("max_5x") {
+        return Some("Claude Max 5x");
+    }
+    let sub = vm
+        .get("subscription_type")
+        .or_else(|| vm.pointer("/verified_subscription/subscription_type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    match sub.as_str() {
+        "max" => return Some("Claude Max"),
+        "pro" => return Some("Claude Pro"),
+        "team" => return Some("Claude Team"),
+        "enterprise" => return Some("Claude Enterprise"),
+        _ => {}
+    }
+    let acct = vm
+        .get("account_tier")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match acct.as_str() {
+        "max" => Some("Claude Max"),
+        "pro" => Some("Claude Pro"),
+        _ => None,
+    }
+}
+
+const DEAD_REASONS: &[&str] = &[
+    "auth_dead",
+    "permanent_ban",
+    "oauth_revoked",
+    "revoked",
+    "banned",
+];
+const OFFLINE_REASONS: &[&str] = &["offline", "disabled"];
+
+pub fn claude_state(vm: &Value, now_ms: i64) -> &'static str {
+    let reasons = str_list(vm.get("unavailable_reasons"));
+    if reasons.iter().any(|r| DEAD_REASONS.contains(&r.as_str()))
+        || vm.pointer("/lifecycle/state").and_then(Value::as_str) == Some("quarantined")
+    {
+        return "invalid";
+    }
+    if reasons
+        .iter()
+        .any(|r| OFFLINE_REASONS.contains(&r.as_str()))
+    {
+        return "offline";
+    }
+    let limited = vm.get("status_5h").and_then(Value::as_str) == Some("rejected")
+        || vm.get("status_7d").and_then(Value::as_str) == Some("rejected")
+        || num_opt(vm.get("utilization_5h")).unwrap_or(0.0) >= 1.0
+        || num_opt(vm.get("utilization_7d")).unwrap_or(0.0) >= 1.0;
+    let cooldown = vm
+        .get("cooldown_until")
+        .and_then(Value::as_str)
+        .and_then(parse_iso_ms)
+        .is_some_and(|t| t > now_ms);
+    if vm.get("availability_state").and_then(Value::as_str) == Some("available")
+        && vm.get("schedulable").and_then(Value::as_bool) != Some(false)
+    {
+        return if limited { "limited" } else { "available" };
+    }
+    if limited || cooldown {
+        return "limited";
+    }
+    if vm.get("schedule_state").and_then(Value::as_str) == Some("off") {
+        return "paused";
+    }
+    "unavailable"
+}
+
+pub fn gemini_state(env: &Value) -> &'static str {
+    let reasons = str_list(env.get("unavailable_reasons"));
+    let status = env.get("status").and_then(Value::as_str).unwrap_or("");
+    if status == "banned" || reasons.iter().any(|r| DEAD_REASONS.contains(&r.as_str())) {
+        return "invalid";
+    }
+    if status == "disabled"
+        || reasons
+            .iter()
+            .any(|r| OFFLINE_REASONS.contains(&r.as_str()))
+    {
+        return "offline";
+    }
+    if env.pointer("/quota_status/state").and_then(Value::as_str) == Some("exhausted") {
+        return "limited";
+    }
+    if env.get("availability_state").and_then(Value::as_str) == Some("available")
+        || status == "ready"
+    {
+        return if env.get("schedulable").and_then(Value::as_bool) == Some(false) {
+            "paused"
+        } else {
+            "available"
+        };
+    }
+    "unavailable"
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SlotTraffic {
+    pub requests_24h: i64,
+    pub success_24h: i64,
+    pub requests_7d: i64,
+    pub last_success_at: Option<String>,
+    pub hourly: [i64; 24],
+    pub hourly_ok: [i64; 24],
+}
+
+impl SlotTraffic {
+    fn to_json(&self) -> Value {
+        json!({
+            "requests_24h": self.requests_24h,
+            "success_24h": self.success_24h,
+            "requests_7d": self.requests_7d,
+            "last_success_at": self.last_success_at,
+            "hourly": self.hourly,
+            "hourly_ok": self.hourly_ok,
+        })
+    }
+}
+
+pub fn project_claude_slot(vm: &Value, traffic: &SlotTraffic, now_ms: i64) -> Value {
+    json!({
+        "slot": vm.get("slot_code").cloned().unwrap_or(Value::Null),
+        "platform": "claude",
+        "plan": claude_plan_label(vm),
+        "state": claude_state(vm, now_ms),
+        "usage": {
+            "h5": { "pct": pct(vm.get("utilization_5h")), "reset_at": iso_opt(vm.get("reset_5h")) },
+            "d7": { "pct": pct(vm.get("utilization_7d")), "reset_at": iso_opt(vm.get("reset_7d")) },
+        },
+        "quota": null,
+        "loaded_at": iso_opt(vm.get("created_at")),
+        "traffic": traffic.to_json(),
+    })
+}
+
+pub fn project_gemini_env(env: &Value, traffic: &SlotTraffic) -> Value {
+    let q = env.get("quota_status").and_then(Value::as_object);
+    let plan = env
+        .pointer("/account/plan")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let quota_json = match q {
+        Some(qo) => json!({
+            "state": qo.get("state").cloned().unwrap_or(Value::Null),
+            "model_count": num_json(qo.get("model_count")),
+            "available_count": num_json(qo.get("available_count")),
+            "reset_at": iso_opt(qo.get("reset_at")),
+        }),
+        None => Value::Null,
+    };
+    json!({
+        "slot": env.get("slot_code").cloned().unwrap_or(Value::Null),
+        "platform": "gemini",
+        "plan": plan,
+        "state": gemini_state(env),
+        "usage": null,
+        "quota": quota_json,
+        "loaded_at": iso_opt(env.get("created_at")),
+        "traffic": traffic.to_json(),
+    })
+}
+
+fn state_order(s: &str) -> u8 {
+    match s {
+        "available" => 0,
+        "limited" => 1,
+        "paused" => 2,
+        "unavailable" => 3,
+        "offline" => 4,
+        "invalid" => 5,
+        _ => 9,
+    }
+}
+
+fn sort_slots(list: &mut [Value]) {
+    list.sort_by(|a, b| {
+        let sa = state_order(a.get("state").and_then(Value::as_str).unwrap_or(""));
+        let sb = state_order(b.get("state").and_then(Value::as_str).unwrap_or(""));
+        sa.cmp(&sb)
+            .then_with(|| {
+                let ta = a
+                    .pointer("/traffic/requests_24h")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let tb = b
+                    .pointer("/traffic/requests_24h")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                tb.cmp(&ta)
+            })
+            .then_with(|| {
+                let ca = a.get("slot").and_then(Value::as_str).unwrap_or("");
+                let cb = b.get("slot").and_then(Value::as_str).unwrap_or("");
+                numeric_compare(ca, cb)
+            })
+    });
+}
+
+fn summarize(list: &[Value]) -> Value {
+    let mut counts: HashMap<&str, i64> = HashMap::new();
+    let mut req_24h = 0i64;
+    let mut ok_24h = 0i64;
+    for s in list {
+        if let Some(st) = s.get("state").and_then(Value::as_str) {
+            *counts.entry(st).or_insert(0) += 1;
+        }
+        req_24h += s
+            .pointer("/traffic/requests_24h")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        ok_24h += s
+            .pointer("/traffic/success_24h")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+    }
+    json!({
+        "total": list.len(),
+        "available": counts.get("available").copied().unwrap_or(0),
+        "limited": counts.get("limited").copied().unwrap_or(0),
+        "paused": counts.get("paused").copied().unwrap_or(0),
+        "unavailable": counts.get("unavailable").copied().unwrap_or(0),
+        "offline": counts.get("offline").copied().unwrap_or(0),
+        "invalid": counts.get("invalid").copied().unwrap_or(0),
+        "requests_24h": req_24h,
+        "success_24h": ok_24h,
+    })
+}
+
+pub fn build_pool_view(
+    vms: &[Value],
+    envs: &[Value],
+    traffic: &HashMap<String, SlotTraffic>,
+    now_ms: i64,
+) -> Value {
+    let mut claude = Vec::new();
+    for vm in vms {
+        let Some(id) = vm
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if vm
+            .get("slot_code")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.is_empty())
+        {
+            continue;
+        }
+        let Some(t) = traffic.get(id) else {
+            continue;
+        };
+        if let Some(plat) = vm.get("platform").and_then(Value::as_str) {
+            if !plat.is_empty() && plat != "anthropic" {
+                continue;
+            }
+        }
+        claude.push(project_claude_slot(vm, t, now_ms));
+    }
+    let mut gemini = Vec::new();
+    for env in envs {
+        let Some(raw_id) = env
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if env
+            .get("slot_code")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.is_empty())
+        {
+            continue;
+        }
+        let id = format!(
+            "gemini:{}",
+            raw_id.strip_prefix("gemini:").unwrap_or(raw_id)
+        );
+        let Some(t) = traffic.get(&id) else {
+            continue;
+        };
+        gemini.push(project_gemini_env(env, t));
+    }
+    sort_slots(&mut claude);
+    sort_slots(&mut gemini);
+    let claude_summary = summarize(&claude);
+    let gemini_summary = summarize(&gemini);
+    json!({
+        "generated_at": iso_from_ms(now_ms),
+        "window": { "traffic": "24h", "membership": "7d" },
+        "summary": { "claude": claude_summary, "gemini": gemini_summary },
+        "claude": claude,
+        "gemini": gemini,
+    })
+}
+
+pub fn normalize_key_ids(raw: Option<&Value>) -> Vec<String> {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for v in arr {
+        let s = match v {
+            Value::String(s) => s.trim().to_owned(),
+            Value::Number(n) => n.to_string(),
+            _ => continue,
+        };
+        if KEY_ID_RE.is_match(&s) && seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+pub fn request_id_candidates(raw: Option<&str>) -> Vec<String> {
+    let id = js_trim(raw.unwrap_or(""));
+    if !REQUEST_ID_RE.is_match(id) {
+        return Vec::new();
+    }
+    let base = HOP_SUFFIX_RE.replace(id, "").to_string();
+    let mut out = vec![id.to_owned()];
+    if REQUEST_ID_RE.is_match(&base) {
+        if !out.contains(&base) {
+            out.push(base.clone());
+        }
+        for n in 2..=MAX_GATEWAY_HOPS {
+            let cand = format!("{base}-{n}");
+            if !out.contains(&cand) {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+fn hop_number(request_id: &str) -> i64 {
+    HOP_SUFFIX_RE
+        .captures(request_id)
+        .and_then(|c| c[1].parse::<i64>().ok())
+        .unwrap_or(1)
+}
+
+fn attempt_outcome(action: Option<&str>, terminal: Option<&str>) -> &'static str {
+    if action == Some("complete") || terminal == Some("verified") {
+        return "answered";
+    }
+    if action == Some("switch") || terminal == Some("switch") {
+        return "switched";
+    }
+    "failed"
+}
+
+pub fn project_trace_hop(row: &Value) -> Value {
+    let request_id = row.get("requestId").and_then(Value::as_str).unwrap_or("");
+    let chain = row
+        .get("providerChain")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let attempts: Vec<Value> = chain
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            json!({
+                "attempt": num_opt(a.get("attemptNumber")).map(|n| n as i64).unwrap_or((i + 1) as i64),
+                "slot": a.get("vmCode").and_then(Value::as_str).filter(|s| !s.is_empty()),
+                "status": num_json(a.get("upstreamStatus")),
+                "outcome": attempt_outcome(
+                    a.get("action").and_then(Value::as_str),
+                    a.get("terminalState").and_then(Value::as_str),
+                ),
+            })
+        })
+        .collect();
+    json!({
+        "request_id": request_id,
+        "hop": hop_number(request_id),
+        "created_at": iso_opt(row.get("createdAt")),
+        "model": row.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()),
+        "response_model": row.get("actualResponseModel").and_then(Value::as_str).filter(|s| !s.is_empty()),
+        "status": num_json(row.get("statusCode")),
+        "duration_ms": num_json(row.get("durationMs")),
+        "first_token_ms": num_json(row.get("ttftMs")),
+        "slot": row.get("vmCode").and_then(Value::as_str).filter(|s| !s.is_empty()),
+        "usage": {
+            "input": num_opt(row.get("inputTokens")).map(|n| n as i64).unwrap_or(0),
+            "output": num_opt(row.get("outputTokens")).map(|n| n as i64).unwrap_or(0),
+            "cache_read": num_opt(row.get("cacheReadInputTokens")).map(|n| n as i64).unwrap_or(0),
+            "cache_write": num_opt(row.get("cacheCreationInputTokens")).map(|n| n as i64).unwrap_or(0),
+        },
+        "attempts": attempts,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// PoolShareState (in-process caches, single-use nonces, trace budgets)
+
+#[derive(Clone, Default)]
+pub struct PoolViewerScope {
+    pub keys: Vec<String>,
+    pub vm_ids: HashSet<String>,
+}
+
+type InvCacheEntry = (i64, Vec<Value>, Vec<Value>);
+
+#[derive(Default)]
+pub struct PoolShareState {
+    pool_cache: Mutex<Option<(i64, Value)>>,
+    inv_cache: Mutex<Option<InvCacheEntry>>,
+    scope_cache: Mutex<Option<(i64, PoolViewerScope)>>,
+    used_nonces: Mutex<HashMap<String, i64>>,
+    trace_budget: Mutex<HashMap<String, (i64, u32)>>,
+}
+
+impl PoolShareState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn consume_nonce(&self, nonce: &str, exp_s: i64, now_ms: i64) -> bool {
+        if nonce.is_empty() {
+            return false;
+        }
+        let mut guard = self.used_nonces.lock();
+        guard.retain(|_, exp| *exp * 1000 >= now_ms);
+        if guard.contains_key(nonce) {
+            return false;
+        }
+        guard.insert(nonce.to_owned(), exp_s);
+        true
+    }
+
+    fn trace_allowed(&self, nonce: &str, now_ms: i64) -> bool {
+        let mut guard = self.trace_budget.lock();
+        guard.retain(|_, (start, _)| now_ms - *start <= TRACE_WINDOW_MS);
+        let entry = guard.entry(nonce.to_owned()).or_insert((now_ms, 0));
+        entry.1 += 1;
+        entry.1 <= TRACE_LIMIT
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings / DB helpers
+
+pub async fn get_or_create_secret(state: &PanelState) -> Option<String> {
+    if let Ok(Some(Value::String(s))) = state.settings.get(POOL_SHARE_SECRET_KEY).await {
+        if s.len() >= 32 {
+            return Some(s);
+        }
+    }
+    let fresh = URL_SAFE_NO_PAD.encode(random_bytes::<32>());
+    let now_iso = iso_from_ms(state.now());
+    let _ = state
+        .settings
+        .set(
+            POOL_SHARE_SECRET_KEY,
+            &Value::String(fresh.clone()),
+            &now_iso,
+        )
+        .await;
+    // Re-read in case another instance raced us.
+    match state.settings.get(POOL_SHARE_SECRET_KEY).await {
+        Ok(Some(Value::String(s))) if s.len() >= 32 => Some(s),
+        _ => Some(fresh),
+    }
+}
+
+pub async fn get_not_before_ms(state: &PanelState) -> i64 {
+    match state.settings.get(POOL_SHARE_NOT_BEFORE_KEY).await {
+        Ok(Some(Value::Number(n))) => n.as_i64().unwrap_or(0),
+        Ok(Some(Value::String(s))) => s.trim().parse::<i64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+pub async fn get_pool_keys(state: &PanelState) -> Vec<String> {
+    if let Ok(Some(raw)) = state.settings.get(POOL_SHARE_KEYS_KEY).await {
+        let keys = normalize_key_ids(Some(&raw));
+        if !keys.is_empty() {
+            return keys;
+        }
+    }
+    DEFAULT_POOL_KEYS.iter().map(|s| (*s).to_owned()).collect()
+}
+
+async fn get_public_base(state: &PanelState) -> String {
+    if let Ok(Some(Value::String(v))) = state.settings.get(POOL_SHARE_PUBLIC_BASE_KEY).await {
+        let s = v.trim().trim_end_matches('/');
+        if PUBLIC_BASE_RE.is_match(s) {
+            return s.to_owned();
+        }
+    }
+    DEFAULT_PUBLIC_BASE.to_owned()
+}
+
+/// `poolViewerScope()`: cached 60s scope of keys + 7-day vm_ids that answered them.
+pub async fn pool_viewer_scope(state: &PanelState) -> PoolViewerScope {
+    let now = state.now();
+    if let Some((at, scope)) = state.pool_share.scope_cache.lock().clone() {
+        if now - at < SCOPE_CACHE_MS {
+            return scope;
+        }
+    }
+    let keys = get_pool_keys(state).await;
+    let mut vm_ids = HashSet::new();
+    if !keys.is_empty() {
+        if let Some(usage) = state.usage.as_ref() {
+            if let Ok(c) = usage.store.db().heavy().await {
+                let since = iso_from_ms(now - 7 * DAY_MS);
+                if let Ok(rows) = c
+                    .query(
+                        "SELECT DISTINCT vm_id FROM usage_logs \
+                         WHERE api_key_id = ANY($1::text[]) AND created_at >= $2 \
+                           AND vm_id IS NOT NULL AND vm_id <> ''",
+                        &[&keys, &since],
+                    )
+                    .await
+                {
+                    for r in rows {
+                        if let Ok(Some(id)) = r.try_get::<_, Option<String>>("vm_id") {
+                            if !id.is_empty() {
+                                vm_ids.insert(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let scope = PoolViewerScope { keys, vm_ids };
+    *state.pool_share.scope_cache.lock() = Some((now, scope.clone()));
+    scope
+}
+
+async fn load_traffic(
+    state: &PanelState,
+    keys: &[String],
+    now_ms: i64,
+) -> HashMap<String, SlotTraffic> {
+    let mut map: HashMap<String, SlotTraffic> = HashMap::new();
+    if keys.is_empty() {
+        return map;
+    }
+    let Some(usage) = state.usage.as_ref() else {
+        return map;
+    };
+    let Ok(c) = usage.store.db().heavy().await else {
+        return map;
+    };
+    let since_7d = iso_from_ms(now_ms - 7 * DAY_MS);
+    let since_24h = iso_from_ms(now_ms - DAY_MS);
+    if let Ok(rows) = c
+        .query(
+            "SELECT vm_id, COUNT(*)::bigint AS requests_7d, \
+               COALESCE(SUM(CASE WHEN created_at >= $3 THEN 1 ELSE 0 END), 0)::bigint AS requests_24h, \
+               COALESCE(SUM(CASE WHEN created_at >= $3 AND status = 200 THEN 1 ELSE 0 END), 0)::bigint AS success_24h, \
+               MAX(CASE WHEN status = 200 THEN created_at END) AS last_success_at \
+             FROM usage_logs \
+             WHERE api_key_id = ANY($1::text[]) AND created_at >= $2 \
+               AND vm_id IS NOT NULL AND vm_id <> '' \
+             GROUP BY vm_id",
+            &[&keys, &since_7d, &since_24h],
+        )
+        .await
+    {
+        for r in rows {
+            let Ok(Some(vm_id)) = r.try_get::<_, Option<String>>("vm_id") else {
+                continue;
+            };
+            if vm_id.is_empty() {
+                continue;
+            }
+            let last_raw: Option<String> = r.try_get("last_success_at").ok().flatten();
+            let t = SlotTraffic {
+                requests_7d: r.try_get::<_, i64>("requests_7d").unwrap_or(0),
+                requests_24h: r.try_get::<_, i64>("requests_24h").unwrap_or(0),
+                success_24h: r.try_get::<_, i64>("success_24h").unwrap_or(0),
+                last_success_at: last_raw.as_deref().and_then(parse_iso_ms).map(iso_from_ms),
+                hourly: [0; 24],
+                hourly_ok: [0; 24],
+            };
+            map.insert(vm_id, t);
+        }
+    }
+    let current_hour = now_ms.div_euclid(3_600_000);
+    let since_hour = iso_from_ms((current_hour - 23) * 3_600_000);
+    if let Ok(rows) = c
+        .query(
+            "SELECT vm_id, SUBSTR(created_at, 1, 13) AS hour, COUNT(*)::bigint AS requests, \
+               COALESCE(SUM(CASE WHEN status = 200 THEN 1 ELSE 0 END), 0)::bigint AS success \
+             FROM usage_logs \
+             WHERE api_key_id = ANY($1::text[]) AND created_at >= $2 \
+               AND vm_id IS NOT NULL AND vm_id <> '' \
+             GROUP BY vm_id, SUBSTR(created_at, 1, 13)",
+            &[&keys, &since_hour],
+        )
+        .await
+    {
+        for r in rows {
+            let Ok(Some(vm_id)) = r.try_get::<_, Option<String>>("vm_id") else {
+                continue;
+            };
+            let Some(t) = map.get_mut(&vm_id) else {
+                continue;
+            };
+            let Ok(Some(hour_str)) = r.try_get::<_, Option<String>>("hour") else {
+                continue;
+            };
+            let Some(h_ms) = parse_iso_ms(&format!("{hour_str}:00:00.000Z")) else {
+                continue;
+            };
+            let idx = 23 - (current_hour - h_ms.div_euclid(3_600_000));
+            if (0..=23).contains(&idx) {
+                t.hourly[idx as usize] += r.try_get::<_, i64>("requests").unwrap_or(0);
+                t.hourly_ok[idx as usize] += r.try_get::<_, i64>("success").unwrap_or(0);
+            }
+        }
+    }
+    map
+}
+
+async fn load_slot_requests(
+    state: &PanelState,
+    keys: &[String],
+    vm_id: &str,
+    now_ms: i64,
+) -> Vec<Value> {
+    if keys.is_empty() || vm_id.is_empty() {
+        return Vec::new();
+    }
+    let Some(usage) = state.usage.as_ref() else {
+        return Vec::new();
+    };
+    let Ok(c) = usage.store.db().heavy().await else {
+        return Vec::new();
+    };
+    let since = iso_from_ms(now_ms - DAY_MS);
+    let rows = c
+        .query(
+            "SELECT request_id, created_at, model, status FROM usage_logs \
+             WHERE api_key_id = ANY($1::text[]) AND vm_id = $2 AND created_at >= $3 \
+               AND request_id IS NOT NULL \
+             ORDER BY created_at DESC LIMIT 200",
+            &[&keys, &vm_id, &since],
+        )
+        .await
+        .unwrap_or_default();
+    rows.into_iter()
+        .filter_map(|r| {
+            let rid = r
+                .try_get::<_, Option<String>>("request_id")
+                .ok()
+                .flatten()?;
+            if rid.is_empty() {
+                return None;
+            }
+            let created_raw: Option<String> = r.try_get("created_at").ok().flatten();
+            let model: Option<String> = r.try_get("model").ok().flatten();
+            let status: Option<i32> = r.try_get("status").ok().flatten();
+            Some(json!({
+                "request_id": rid,
+                "created_at": created_raw.as_deref().and_then(parse_iso_ms).map(iso_from_ms),
+                "model": model.filter(|s| !s.is_empty()),
+                "status": status,
+            }))
+        })
+        .collect()
+}
+
+async fn read_inventory(state: &PanelState) -> (Vec<Value>, Vec<Value>) {
+    let now = state.now();
+    if let Some((at, vms, envs)) = state.pool_share.inv_cache.lock().clone() {
+        if now - at < POOL_CACHE_MS {
+            return (vms, envs);
+        }
+    }
+    let vms = if let Some(slots) = state.slots.as_ref() {
+        crate::handlers::slots::list::load_admin_vms_snapshot(slots).await
+    } else {
+        Vec::new()
+    };
+    let envs = if let Some(loader) = state.gemini_panel_envs.as_ref() {
+        loader.load_environments().await
+    } else if let Some(slots) = state.slots.as_ref() {
+        if let Some(ops) = slots.ops_runtime.as_ref() {
+            ops.gemini_envs().await
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    *state.pool_share.inv_cache.lock() = Some((now, vms.clone(), envs.clone()));
+    (vms, envs)
+}
+
+async fn pool_view_cached(state: &PanelState) -> Value {
+    let now = state.now();
+    if let Some((at, view)) = state.pool_share.pool_cache.lock().clone() {
+        if now - at < POOL_CACHE_MS {
+            return view;
+        }
+    }
+    let keys = get_pool_keys(state).await;
+    let ((vms, envs), traffic) =
+        tokio::join!(read_inventory(state), load_traffic(state, &keys, now));
+    let view = build_pool_view(&vms, &envs, &traffic, now);
+    *state.pool_share.pool_cache.lock() = Some((now, view.clone()));
+    view
+}
+
+// ---------------------------------------------------------------------------
+// Response helpers & entrypoint (called from vm2-panel `gate` / router)
+
+fn html_response(body: &'static str, csp: &'static str) -> Response {
+    let bytes = body.as_bytes();
+    let mut res = Response::new(Body::from(bytes));
+    *res.status_mut() = StatusCode::OK;
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&bytes.len().to_string()) {
+        h.insert(header::CONTENT_LENGTH, v);
+    }
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert("x-frame-options", HeaderValue::from_static("DENY"));
+    h.insert("content-security-policy", HeaderValue::from_static(csp));
+    res
+}
+
+fn no_store_json(status: StatusCode, body: &Value) -> Response {
+    let mut res = json(status, body);
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
+}
+
+fn err_msg_for_code(code: &'static str) -> &'static str {
+    match code {
+        "expired" => "链接已过期，请向分享人重新索取",
+        "revoked" => "链接已失效，请向分享人重新索取",
+        "missing" => "缺少链接令牌",
+        _ => "链接无效",
+    }
+}
+
+async fn verify_header_share_token(
+    state: &PanelState,
+    meta: &RequestMeta,
+) -> Result<Value, Response> {
+    let token = meta
+        .headers
+        .get(POOL_SHARE_TOKEN_HEADER)
+        .map(js_trim)
+        .unwrap_or("");
+    if token.is_empty() {
+        let msg = err_msg_for_code("missing");
+        return Err(crate::auth::pool_share_unauthorized(
+            &json!({ "ok": false, "error": { "code": "missing", "message": msg } }),
+        ));
+    }
+    let secret = get_or_create_secret(state).await.unwrap_or_default();
+    let not_before = get_not_before_ms(state).await;
+    match verify_share_token(token, &secret, state.now(), not_before) {
+        ShareVerifyResult::Ok(payload) => Ok(payload),
+        ShareVerifyResult::Err(code) => {
+            let msg = err_msg_for_code(code);
+            Err(crate::auth::pool_share_unauthorized(
+                &json!({ "ok": false, "error": { "code": code, "message": msg } }),
+            ))
+        }
+    }
+}
+
+fn can_mint(auth: &AuthContext) -> bool {
+    if auth.is_master_kind() {
+        return true;
+    }
+    let ident = auth.identity();
+    auth.user.as_deref().is_some_and(|u| !u.is_empty())
+        && matches!(ident.role, PanelRole::Admin | PanelRole::Super)
+}
+
+fn is_admin(auth: &AuthContext) -> bool {
+    if auth.is_master_kind() {
+        return true;
+    }
+    let ident = auth.identity();
+    auth.user.as_deref().is_some_and(|u| !u.is_empty()) && ident.role == PanelRole::Admin
+}
+
+/// Dispatch any `/cc/pool-share`, `/cc/pool-enter`, or `/api/panel/pool-share*` request.
+pub async fn handle_pool_share(
+    state: &PanelState,
+    meta: &RequestMeta,
+    delegated: bool,
+    body: Body,
+) -> Response {
+    let p = meta.path.as_str();
+    let m = meta.method.as_str();
+
+    // 1. Public HTML pages
+    if p == POOL_SHARE_PAGE_PATH {
+        if m != "GET" && m != "HEAD" {
+            return no_store_json(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "ok": false, "error": { "code": "method_not_allowed" } }),
+            );
+        }
+        return html_response(
+            POOL_SHARE_PAGE_HTML,
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        );
+    }
+    if p == POOL_ENTER_PAGE_PATH {
+        if m != "GET" && m != "HEAD" {
+            return no_store_json(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "ok": false, "error": { "code": "method_not_allowed" } }),
+            );
+        }
+        return html_response(
+            POOL_ENTER_PAGE_HTML,
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        );
+    }
+
+    // 2. X-Pool-Share public data / trace / panel-mode session swap
+    if p == "/api/panel/pool-share/data" {
+        if m != "GET" {
+            return no_store_json(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "ok": false, "error": { "code": "method_not_allowed" } }),
+            );
+        }
+        let payload = match verify_header_share_token(state, meta).await {
+            Ok(p) => p,
+            Err(res) => return res,
+        };
+        let mut view = pool_view_cached(state).await;
+        if let Some(obj) = view.as_object_mut() {
+            obj.insert(
+                "highlight".to_owned(),
+                payload.get("hl").cloned().unwrap_or(Value::Null),
+            );
+            obj.insert(
+                "request".to_owned(),
+                payload.get("rq").cloned().unwrap_or(Value::Null),
+            );
+            let exp_ms =
+                (payload.get("exp").and_then(Value::as_f64).unwrap_or(0.0) * 1000.0) as i64;
+            obj.insert("expires_at".to_owned(), Value::String(iso_from_ms(exp_ms)));
+        }
+        return no_store_json(StatusCode::OK, &json!({ "ok": true, "data": view }));
+    }
+
+    if p == "/api/panel/pool-share/request" {
+        if m != "GET" {
+            return no_store_json(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "ok": false, "error": { "code": "method_not_allowed" } }),
+            );
+        }
+        let payload = match verify_header_share_token(state, meta).await {
+            Ok(p) => p,
+            Err(res) => return res,
+        };
+        let q = Query::from_meta(meta);
+        let ids = request_id_candidates(q.get("id"));
+        if ids.is_empty() {
+            return no_store_json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": { "code": "bad_request_id", "message": "请求号格式不对，请粘贴完整的请求号" } }),
+            );
+        }
+        let nonce = payload.get("n").and_then(Value::as_str).unwrap_or("");
+        if !state.pool_share.trace_allowed(nonce, state.now()) {
+            return no_store_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                &json!({ "ok": false, "error": { "code": "too_many", "message": "查询太频繁，请稍后再试" } }),
+            );
+        }
+        let keys = get_pool_keys(state).await;
+        let Some(usage) = state.usage.as_ref() else {
+            return no_store_json(
+                StatusCode::BAD_GATEWAY,
+                &json!({ "ok": false, "error": { "code": "unavailable", "message": "号池数据暂时取不到，请稍后刷新" } }),
+            );
+        };
+        let Ok(c) = usage.store.db().heavy().await else {
+            return no_store_json(
+                StatusCode::BAD_GATEWAY,
+                &json!({ "ok": false, "error": { "code": "unavailable", "message": "号池数据暂时取不到，请稍后刷新" } }),
+            );
+        };
+        let found = c
+            .query(
+                "SELECT request_id FROM usage_logs \
+                 WHERE request_id = ANY($1::text[]) AND api_key_id = ANY($2::text[]) \
+                 ORDER BY created_at ASC LIMIT 7",
+                &[&ids, &keys],
+            )
+            .await
+            .unwrap_or_default();
+        drop(c);
+        let mut hops = Vec::new();
+        for r in found {
+            let Ok(Some(rid)) = r.try_get::<_, Option<String>>("request_id") else {
+                continue;
+            };
+            if rid.is_empty() {
+                continue;
+            }
+            let mut fl = Map::new();
+            fl.insert("request_id".to_owned(), Value::String(rid.clone()));
+            fl.insert("limit".to_owned(), Value::from(1));
+            if let Ok(page) = usage
+                .store
+                .usage_logs_view(Some(usage.muted()))
+                .list_batch(&fl)
+                .await
+            {
+                if let Some(row) = page.rows.into_iter().find(|l| {
+                    l.get("request_id")
+                        .or_else(|| l.get("requestId"))
+                        .and_then(Value::as_str)
+                        == Some(rid.as_str())
+                }) {
+                    hops.push(project_trace_hop(&row));
+                }
+            }
+        }
+        if hops.is_empty() {
+            return no_store_json(
+                StatusCode::NOT_FOUND,
+                &json!({ "ok": false, "error": { "code": "not_found", "message": "没查到这条请求" } }),
+            );
+        }
+        hops.sort_by_key(|h| h.get("hop").and_then(Value::as_i64).unwrap_or(1));
+        let view = pool_view_cached(state).await;
+        let mut by_slot: HashMap<String, Value> = HashMap::new();
+        for key in ["claude", "gemini"] {
+            if let Some(arr) = view.get(key).and_then(Value::as_array) {
+                for s in arr {
+                    if let Some(code) = s.get("slot").and_then(Value::as_str) {
+                        by_slot.insert(
+                            code.to_owned(),
+                            json!({
+                                "platform": s.get("platform"),
+                                "plan": s.get("plan"),
+                                "state": s.get("state"),
+                            }),
+                        );
+                    }
+                }
+            }
+        }
+        let mut accounts = Map::new();
+        for h in &hops {
+            if let Some(code) = h.get("slot").and_then(Value::as_str) {
+                if let Some(a) = by_slot.get(code) {
+                    accounts.entry(code.to_owned()).or_insert_with(|| a.clone());
+                }
+            }
+            if let Some(atts) = h.get("attempts").and_then(Value::as_array) {
+                for att in atts {
+                    if let Some(code) = att.get("slot").and_then(Value::as_str) {
+                        if let Some(a) = by_slot.get(code) {
+                            accounts.entry(code.to_owned()).or_insert_with(|| a.clone());
+                        }
+                    }
+                }
+            }
+        }
+        return no_store_json(
+            StatusCode::OK,
+            &json!({ "ok": true, "data": { "query": ids[0], "hops": hops, "accounts": accounts } }),
+        );
+    }
+
+    if p == "/api/panel/pool-share/session" {
+        if m != "POST" {
+            return no_store_json(
+                StatusCode::METHOD_NOT_ALLOWED,
+                &json!({ "ok": false, "error": { "code": "method_not_allowed" } }),
+            );
+        }
+        let payload = match verify_header_share_token(state, meta).await {
+            Ok(p) => p,
+            Err(res) => return res,
+        };
+        if payload.get("m").and_then(Value::as_str) != Some("panel") {
+            return no_store_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "ok": false, "error": { "code": "not_panel_link", "message": "这个链接只能看号池页，不能进入后台" } }),
+            );
+        }
+        let configured = match state.settings.get(POOL_VIEWER_USER_KEY).await {
+            Ok(Some(Value::String(s))) if !s.trim().is_empty() => s.trim().to_owned(),
+            _ => POOL_VIEWER_DEFAULT_USER.to_owned(),
+        };
+        let rec = match state.users.get_by_username(&configured).await {
+            Ok(Some(r)) => r,
+            Ok(None) => {
+                // Auto-create the pool_viewer account with random unusable password, matching Node.
+                let rand_pw = URL_SAFE_NO_PAD.encode(random_bytes::<32>());
+                let id = format!("usr_{}", hex::encode(random_bytes::<6>()));
+                let pw_hash = crate::password::hash_password(&rand_pw);
+                if let Some(data) = state.data.as_ref() {
+                    let _ = data
+                        .store
+                        .users()
+                        .insert(&vm2_store::repos::users::UserInput {
+                            id,
+                            email: None,
+                            username: configured.clone(),
+                            password_hash: Some(pw_hash),
+                            role: Some(POOL_VIEWER_ROLE.to_owned()),
+                            balance: None,
+                            concurrency: None,
+                            vm_create_quota: Some(0),
+                            status: Some("active".to_owned()),
+                            enabled: Some(true),
+                            notes: None,
+                            ..Default::default()
+                        })
+                        .await;
+                }
+                match state.users.get_by_username(&configured).await {
+                    Ok(Some(r)) => r,
+                    _ => {
+                        return no_store_json(
+                            StatusCode::FORBIDDEN,
+                            &json!({ "ok": false, "error": { "code": "viewer_unavailable", "message": "后台入口暂时不可用，请稍后再试" } }),
+                        );
+                    }
+                }
+            }
+            Err(_) => {
+                return no_store_json(
+                    StatusCode::FORBIDDEN,
+                    &json!({ "ok": false, "error": { "code": "viewer_unavailable", "message": "后台入口暂时不可用，请稍后再试" } }),
+                );
+            }
+        };
+        if rec.role != POOL_VIEWER_ROLE {
+            return no_store_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "ok": false, "error": { "code": "viewer_role", "message": "后台入口暂时不可用，请稍后再试" } }),
+            );
+        }
+        if !rec.enabled {
+            return no_store_json(
+                StatusCode::FORBIDDEN,
+                &json!({ "ok": false, "error": { "code": "viewer_disabled", "message": "只读入口已停用" } }),
+            );
+        }
+        let nonce = payload.get("n").and_then(Value::as_str).unwrap_or("");
+        let exp_s = payload.get("exp").and_then(Value::as_i64).unwrap_or(0);
+        let now = state.now();
+        if !state.pool_share.consume_nonce(nonce, exp_s, now) {
+            return no_store_json(
+                StatusCode::CONFLICT,
+                &json!({ "ok": false, "error": { "code": "used", "message": "这个链接已经用过了，请回商务站重新打开" } }),
+            );
+        }
+        let secret = get_or_create_secret(state).await.unwrap_or_default();
+        let key = derive_pool_viewer_key(&secret);
+        let iat = now.div_euclid(1000);
+        let ttl_s = POOL_VIEWER_SESSION_TTL_MS / 1000;
+        let claims = json!({
+            "u": rec.username,
+            "uid": rec.id,
+            "iat": iat,
+            "exp": iat + ttl_s,
+            "n": nonce,
+        });
+        let token = sign_pool_viewer_token(&claims, &key);
+        let next = enter_target(state, &payload).await;
+        let secure = panel_cookie_secure(&meta.headers, meta.encrypted, &state.config.env);
+        let mut res = no_store_json(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "data": {
+                    "token": token,
+                    "user": rec.username,
+                    "role": POOL_VIEWER_ROLE,
+                    "expires_in": ttl_s,
+                    "next": next,
+                }
+            }),
+        );
+        if let Ok(v) = HeaderValue::from_str(&panel_session_cookie_with_max_age(
+            &token,
+            secure,
+            ttl_s as u64,
+        )) {
+            res.headers_mut().insert(header::SET_COOKIE, v);
+        }
+        return res;
+    }
+
+    // 3. Authenticated endpoints (admin / super / master)
+    let auth = if delegated {
+        AuthContext::integration()
+    } else {
+        let areq = AuthRequest {
+            headers: &meta.headers,
+            raw_url: &meta.raw_url,
+            method: m,
+            path: p,
+        };
+        match authenticate(state, &areq, AuthMode::Standard, state.now()).await {
+            AuthOutcome::Authenticated(ctx) => ctx,
+            AuthOutcome::Anonymous => return crate::auth::missing_credentials(),
+            AuthOutcome::Rejected(r) => return r,
+        }
+    };
+    if !can_mint(&auth) {
+        return no_store_json(
+            StatusCode::FORBIDDEN,
+            &json!({ "ok": false, "error": { "code": "forbidden", "message": "当前权限无法分享号池" } }),
+        );
+    }
+
+    if p == POOL_SHARE_API && m == "POST" {
+        let parsed = read_json_body(body, 4096)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let ttl_raw = parsed
+            .get("ttl_seconds")
+            .and_then(|v| num_opt(Some(v)))
+            .map(|x| x.floor() as i64)
+            .filter(|&x| x > 0)
+            .unwrap_or(DEFAULT_TTL_S);
+        let ttl = ttl_raw.min(MAX_TTL_S);
+        let now = state.now();
+        let iat = now.div_euclid(1000);
+        let by: String = auth
+            .user
+            .as_deref()
+            .unwrap_or("master")
+            .chars()
+            .take(64)
+            .collect();
+        let nonce = URL_SAFE_NO_PAD.encode(random_bytes::<6>());
+        let mut payload = Map::new();
+        payload.insert("v".to_owned(), Value::from(1));
+        payload.insert("iat".to_owned(), Value::from(iat));
+        payload.insert("exp".to_owned(), Value::from(iat + ttl));
+        payload.insert("by".to_owned(), Value::String(by));
+        payload.insert("n".to_owned(), Value::String(nonce));
+        if let Some(hl) = parsed
+            .get("highlight")
+            .and_then(Value::as_str)
+            .map(str::trim)
+        {
+            if SLOT_CODE_RE.is_match(hl) {
+                payload.insert("hl".to_owned(), Value::String(hl.to_owned()));
+            }
+        }
+        if let Some(rq) = parsed.get("request").and_then(Value::as_str).map(str::trim) {
+            if REQUEST_ID_RE.is_match(rq) {
+                payload.insert("rq".to_owned(), Value::String(rq.to_owned()));
+            }
+        }
+        let panel_mode = parsed.get("mode").and_then(Value::as_str) == Some("panel");
+        if panel_mode {
+            payload.insert("m".to_owned(), Value::String("panel".to_owned()));
+        }
+        let secret = get_or_create_secret(state).await.unwrap_or_default();
+        let token = sign_share_token(&Value::Object(payload), &secret);
+        let base = get_public_base(state).await;
+        let path_part = if panel_mode {
+            POOL_ENTER_PAGE_PATH
+        } else {
+            POOL_SHARE_PAGE_PATH
+        };
+        let url = format!("{base}{path_part}#{token}");
+        return no_store_json(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "data": {
+                    "url": url,
+                    "expires_at": iso_from_ms((iat + ttl) * 1000),
+                    "ttl_seconds": ttl,
+                }
+            }),
+        );
+    }
+
+    if let Some(caps) = SLOT_ROUTE_RE.captures(p) {
+        if m == "GET" {
+            let code = crate::jscompat_local::decode_uri_component(&caps[1])
+                .unwrap_or_else(|| caps[1].to_owned());
+            if !SLOT_CODE_RE.is_match(&code) {
+                return no_store_json(
+                    StatusCode::BAD_REQUEST,
+                    &json!({ "ok": false, "error": { "code": "bad_slot", "message": "账号代号不正确" } }),
+                );
+            }
+            let now = state.now();
+            let keys = get_pool_keys(state).await;
+            let (vms, envs) = read_inventory(state).await;
+            let vm = vms
+                .iter()
+                .find(|v| v.get("slot_code").and_then(Value::as_str) == Some(code.as_str()));
+            let env = if vm.is_none() {
+                envs.iter()
+                    .find(|e| e.get("slot_code").and_then(Value::as_str) == Some(code.as_str()))
+            } else {
+                None
+            };
+            if vm.is_none() && env.is_none() {
+                return no_store_json(
+                    StatusCode::NOT_FOUND,
+                    &json!({ "ok": false, "error": { "code": "not_found", "message": "没有这个账号" } }),
+                );
+            }
+            let vm_id = if let Some(v) = vm {
+                v.get("id").and_then(Value::as_str).unwrap_or("").to_owned()
+            } else {
+                let raw = env
+                    .and_then(|e| e.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                format!("gemini:{}", raw.strip_prefix("gemini:").unwrap_or(raw))
+            };
+            let traffic = load_traffic(state, &keys, now).await;
+            let empty = SlotTraffic::default();
+            let tr = traffic.get(&vm_id).unwrap_or(&empty);
+            let account = if let Some(v) = vm {
+                project_claude_slot(v, tr, now)
+            } else {
+                project_gemini_env(env.unwrap(), tr)
+            };
+            let requests = load_slot_requests(state, &keys, &vm_id, now).await;
+            return no_store_json(
+                StatusCode::OK,
+                &json!({ "ok": true, "data": { "account": account, "requests": requests } }),
+            );
+        }
+    }
+
+    // 4. Admin-only config & revoke-all
+    if !is_admin(&auth) {
+        return no_store_json(
+            StatusCode::FORBIDDEN,
+            &json!({ "ok": false, "error": { "code": "forbidden", "message": "只有管理员可以修改分享设置" } }),
+        );
+    }
+
+    if p == "/api/panel/pool-share/revoke-all" && m == "POST" {
+        let at = state.now();
+        let at_iso = iso_from_ms(at);
+        let _ = state
+            .settings
+            .set(POOL_SHARE_NOT_BEFORE_KEY, &Value::from(at), &at_iso)
+            .await;
+        return no_store_json(
+            StatusCode::OK,
+            &json!({ "ok": true, "data": { "not_before": at_iso } }),
+        );
+    }
+
+    if p == "/api/panel/pool-share/config" && m == "GET" {
+        let nb = get_not_before_ms(state).await;
+        let keys = get_pool_keys(state).await;
+        let public_base = get_public_base(state).await;
+        return no_store_json(
+            StatusCode::OK,
+            &json!({
+                "ok": true,
+                "data": {
+                    "keys": keys,
+                    "not_before": (nb > 0).then(|| iso_from_ms(nb)),
+                    "public_base": public_base,
+                }
+            }),
+        );
+    }
+
+    if p == "/api/panel/pool-share/config" && m == "PUT" {
+        let parsed = read_json_body(body, 16 * 1024)
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let keys = normalize_key_ids(parsed.get("keys"));
+        if keys.is_empty() {
+            return no_store_json(
+                StatusCode::BAD_REQUEST,
+                &json!({ "ok": false, "error": { "code": "bad_keys", "message": "keys 不能为空" } }),
+            );
+        }
+        let val = Value::Array(keys.iter().cloned().map(Value::String).collect());
+        let now_iso = iso_from_ms(state.now());
+        let _ = state
+            .settings
+            .set(POOL_SHARE_KEYS_KEY, &val, &now_iso)
+            .await;
+        *state.pool_share.pool_cache.lock() = None;
+        *state.pool_share.scope_cache.lock() = None;
+        return no_store_json(
+            StatusCode::OK,
+            &json!({ "ok": true, "data": { "keys": keys } }),
+        );
+    }
+
+    no_store_json(
+        StatusCode::NOT_FOUND,
+        &json!({ "ok": false, "error": { "code": "not_found", "message": "Not found" } }),
+    )
+}
+
+async fn enter_target(state: &PanelState, payload: &Value) -> String {
+    if let Some(rq) = payload
+        .get("rq")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return format!(
+            "/cc#/logs?q={}",
+            crate::jscompat_local::encode_uri_component(rq)
+        );
+    }
+    if let Some(hl) = payload
+        .get("hl")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        let (vms, envs) = read_inventory(state).await;
+        if let Some(id) = vms
+            .iter()
+            .find(|v| v.get("slot_code").and_then(Value::as_str) == Some(hl))
+            .and_then(|v| v.get("id"))
+            .and_then(Value::as_str)
+        {
+            return format!(
+                "/cc#/logs?vmId={}",
+                crate::jscompat_local::encode_uri_component(id)
+            );
+        }
+        if let Some(raw) = envs
+            .iter()
+            .find(|e| e.get("slot_code").and_then(Value::as_str) == Some(hl))
+            .and_then(|e| e.get("id"))
+            .and_then(Value::as_str)
+        {
+            let id = format!("gemini:{}", raw.strip_prefix("gemini:").unwrap_or(raw));
+            return format!(
+                "/cc#/logs?vmId={}",
+                crate::jscompat_local::encode_uri_component(&id)
+            );
+        }
+    }
+    "/cc#/vm/".to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn share_token_hmac_roundtrip_expiry_and_revocation() {
+        let secret = "0123456789abcdef0123456789abcdef";
+        let iat = 1_700_000_000_i64;
+        let payload = json!({
+            "v": 1,
+            "iat": iat,
+            "exp": iat + 3600,
+            "by": "admin",
+            "n": "nonce1",
+            "hl": "A01",
+        });
+        let tok = sign_share_token(&payload, secret);
+        assert!(tok.starts_with("ps1."));
+        match verify_share_token(&tok, secret, (iat + 10) * 1000, 0) {
+            ShareVerifyResult::Ok(p) => assert_eq!(p["hl"], "A01"),
+            other => panic!("expected Ok, got {other:?}"),
+        }
+        assert!(matches!(
+            verify_share_token(&tok, secret, (iat + 3600) * 1000, 0),
+            ShareVerifyResult::Err("expired")
+        ));
+        assert!(matches!(
+            verify_share_token(&tok, secret, (iat + 10) * 1000, (iat + 1) * 1000),
+            ShareVerifyResult::Err("revoked")
+        ));
+        assert!(matches!(
+            verify_share_token(
+                &tok,
+                "wrong-secret-0123456789abcdef01234",
+                (iat + 10) * 1000,
+                0
+            ),
+            ShareVerifyResult::Err("invalid")
+        ));
+    }
+
+    #[test]
+    fn request_id_candidates_expands_hops() {
+        let c = request_id_candidates(Some("req_abcd1234-2"));
+        assert_eq!(c[0], "req_abcd1234-2");
+        assert!(c.contains(&"req_abcd1234".to_owned()));
+        assert!(c.contains(&"req_abcd1234-6".to_owned()));
+        assert!(request_id_candidates(Some("short")).is_empty());
+    }
+}

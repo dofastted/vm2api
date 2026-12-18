@@ -60,6 +60,8 @@ pub struct CpRoutesState {
     pub desktop: Option<Arc<vm2_hostports::desktop::SlotDesktop>>,
     pub handover: Arc<HandoverCoordinator>,
     pub cooldown_revalidator: Arc<CodexCooldownRevalidator>,
+    pub afo: Arc<vm2_hostports::stores::AfoBackendModeStore>,
+    pub supplier_tags: Arc<vm2_hostports::stores::SupplierTagStore>,
 }
 
 impl CpRoutesState {

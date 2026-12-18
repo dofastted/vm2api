@@ -1149,5 +1149,10 @@ pub fn register(
         }),
     );
 
+    // Group B slot lifecycle leader jobs (judge 60s, reconciler 300s, retire sweep 60s).
+    if let Some(bundle) = i.panel_state.slot_lifecycle.clone() {
+        crate::cp_wire::slot_lifecycle::register_jobs(runner, bundle);
+    }
+
     out
 }

@@ -57,6 +57,7 @@ pub const COLUMNS: &[&str] = &[
     "updated_at",
     "domain_forward",
     "dns_disable_svcb_https",
+    "retired_for",
 ];
 
 const INT_COLUMNS: &[&str] = &[
@@ -246,6 +247,12 @@ fn proxy_column_values(p: &Map<String, Value>) -> Result<Vec<Param>> {
                     }
                 }
             })),
+            "retired_for" => Param::Text(match p.get("retired_for") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if s.trim().is_empty() => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(v) => Some(serde_json::to_string(v).unwrap_or_default()),
+            }),
             _ => {
                 debug_assert!(!INT_COLUMNS.contains(&c));
                 Param::Text(text_param(p.get(c)))

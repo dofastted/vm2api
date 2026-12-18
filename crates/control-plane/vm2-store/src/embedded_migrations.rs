@@ -39,4 +39,5 @@ pub const EMBEDDED_MIGRATIONS: &[(&str, &str)] = &[
     ("036_api_keys_device_id_trust.sql", include_str!("../../../../migrations/036_api_keys_device_id_trust.sql")),
     ("037_client_policy_and_device_cooldowns.sql", include_str!("../../../../migrations/037_client_policy_and_device_cooldowns.sql")),
     ("038_codex_overload_window_notx.sql", include_str!("../../../../migrations/038_codex_overload_window_notx.sql")),
+    ("039_proxies_retired_for.sql", include_str!("../../../../migrations/039_proxies_retired_for.sql")),
 ];

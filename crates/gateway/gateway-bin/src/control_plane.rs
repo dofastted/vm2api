@@ -160,6 +160,7 @@ impl GatewayTopologyTrigger {
 /// the route syncs the scheduler.
 struct GatewayMutationObserver {
     trigger: Arc<GatewayTopologyTrigger>,
+    invalidate_integration_cache: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl GatewayMutationObserver {
@@ -191,6 +192,9 @@ impl MutationObserver for GatewayMutationObserver {
         let inv = Self::invalidation(plan, sync_scheduler);
         if !inv.is_empty() {
             self.trigger.invalidate(inv);
+        }
+        if let Some(f) = self.invalidate_integration_cache.get() {
+            f();
         }
     }
 }
@@ -744,6 +748,8 @@ impl ControlPlaneRuntime {
             desktop: Some(Arc::clone(&host_plane.desktop)),
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
+            afo: Arc::clone(&host_plane.afo),
+            supplier_tags: Arc::clone(&host_plane.tags),
         });
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
         // same `queryOpenaiQuota(rotate)` hop as `openai-quota/refresh`.
@@ -766,9 +772,12 @@ impl ControlPlaneRuntime {
         let event_bridge =
             spawn_event_forwarder(&tokio_handle, Arc::clone(&engine), Arc::clone(&sched_hub));
         let late_monitors = Arc::new(LateMonitors::default());
+        let integration_cache_invalidator: Arc<OnceLock<Arc<dyn Fn() + Send + Sync>>> =
+            Arc::new(OnceLock::new());
         let gate_rebuild = Arc::new(GateRebuild::new(
             Arc::new(GatewayMutationObserver {
                 trigger: Arc::clone(&trigger),
+                invalidate_integration_cache: Arc::clone(&integration_cache_invalidator),
             }),
             Arc::clone(&wired.store),
             wired.vm2_risk_engine(),
@@ -990,6 +999,7 @@ impl ControlPlaneRuntime {
             router.clone(),
             public_base_url.clone(),
         );
+        let _ = integration_cache_invalidator.set(integration.read_cache_invalidator());
 
         info!(
             role = ?initial_gw_role,

@@ -134,6 +134,12 @@ pub async fn schedulable(
                 return json(StatusCode::BAD_REQUEST, &json!({ "ok": false, "error": { "message": "schedulable required" } }));
             };
             let cur = obj_value(&current);
+            if on && crate::slot_archive::is_quarantined(&cur) {
+                return json(
+                    StatusCode::CONFLICT,
+                    &json!({ "ok": false, "error": { "code": "slot_quarantined", "message": "槽位处于隔离状态，请先在生命周期页恢复或重新导入凭证" } }),
+                );
+            }
             let blob = format!(
                 "{} {}",
                 string_or_empty(super::js::path(Some(&cur), &["claude", "refresh_error"])),

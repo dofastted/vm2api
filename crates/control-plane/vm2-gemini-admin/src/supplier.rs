@@ -9,6 +9,68 @@ use std::sync::Arc;
 
 pub const AFO_SUPPLIER_TAGS_KEY: &str = "afo_supplier_tags";
 
+/// Default schedule level for newly created/tagged AFO supplier-owned Gemini accounts
+/// (`legacy/node/src/lib/afo/supplier-priority.mjs`).
+pub const SUPPLIER_DEFAULT_SCHEDULE_LEVEL: i64 = 10;
+
+/// Whether `tag` is an AFO supplier tag whose `supplier_id` matches the environment's owner.
+pub fn is_supplier_owned_tag(tag: Option<&Value>, owner_user_id: Option<&str>) -> bool {
+    let Some(t) = tag else {
+        return false;
+    };
+    let source = t
+        .get("external_source")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let supplier_id = t
+        .get("supplier_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let owner = owner_user_id.map(str::trim).unwrap_or("");
+    source == "afo" && !supplier_id.is_empty() && !owner.is_empty() && supplier_id == owner
+}
+
+/// Port of `applySupplierDefaultScheduleLevel` (`legacy/node/src/lib/afo/supplier-priority.mjs`):
+/// writes `schedule_level: 10` once when an environment first becomes a supplier-owned AFO account
+/// and neither the incoming request nor existing prefs already specify a manual `schedule_level`.
+pub fn apply_supplier_default_schedule_level(
+    slot_prefs: &crate::prefs::SlotPrefs,
+    env_id: &str,
+    previous_tag: Option<&Value>,
+    previous_owner: Option<&str>,
+    next_tag: Option<&Value>,
+    next_owner: Option<&str>,
+    body: Option<&Value>,
+) -> bool {
+    if env_id.is_empty() {
+        return false;
+    }
+    if body
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.contains_key("schedule_level"))
+    {
+        return false;
+    }
+    if !is_supplier_owned_tag(next_tag, next_owner) {
+        return false;
+    }
+    if is_supplier_owned_tag(previous_tag, previous_owner) {
+        return false;
+    }
+    let existing = slot_prefs.get(env_id);
+    if existing.get("schedule_level").is_some_and(|v| !v.is_null()) {
+        return false;
+    }
+    let mut patch = Map::new();
+    patch.insert(
+        "schedule_level".into(),
+        Value::from(SUPPLIER_DEFAULT_SCHEDULE_LEVEL),
+    );
+    slot_prefs.patch(env_id, &patch).is_ok()
+}
+
 type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
 /// `cleanStr` returned `undefined`: the value is neither a string nor a number.
@@ -282,5 +344,54 @@ impl SupplierTagStore {
             return Ok(tag.and_then(|t| self.set(env_id, &t)));
         }
         Ok(self.get(env_id))
+    }
+}
+
+#[cfg(test)]
+mod supplier_priority_tests {
+    use super::*;
+    use crate::prefs::SlotPrefs;
+    use serde_json::json;
+
+    #[test]
+    fn supplier_default_schedule_level_sets_10_once_and_respects_manual_override() {
+        let prefs = SlotPrefs::new(None, Arc::new(|| 1_750_000_000_000));
+        let afo_tag = json!({ "supplier_id": "sup-1", "external_source": "afo" });
+
+        // Platform account (owner != supplier_id): does not write default level.
+        assert!(!apply_supplier_default_schedule_level(
+            &prefs,
+            "env-plat",
+            None,
+            None,
+            Some(&afo_tag),
+            None,
+            Some(&json!({})),
+        ));
+        assert!(prefs.get("env-plat")["schedule_level"].is_null());
+
+        // Supplier-owned AFO account: writes schedule_level = 10.
+        assert!(apply_supplier_default_schedule_level(
+            &prefs,
+            "env-sup",
+            None,
+            None,
+            Some(&afo_tag),
+            Some("sup-1"),
+            Some(&json!({})),
+        ));
+        assert_eq!(prefs.get("env-sup")["schedule_level"], json!(10));
+
+        // Explicit schedule_level in request body wins (does not overwrite).
+        assert!(!apply_supplier_default_schedule_level(
+            &prefs,
+            "env-explicit",
+            None,
+            None,
+            Some(&afo_tag),
+            Some("sup-1"),
+            Some(&json!({ "schedule_level": 5 })),
+        ));
+        assert!(prefs.get("env-explicit")["schedule_level"].is_null());
     }
 }

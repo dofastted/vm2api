@@ -3539,6 +3539,15 @@ impl SlotOpsRuntime for P6Runtime {
             Err(_) => Vec::new(),
         }
     }
+    async fn api_endpoints(&self) -> Vec<Value> {
+        match self.store.api_endpoints().list_hydrated().await {
+            Ok(list) => list
+                .into_iter()
+                .map(|ep| json!({ "id": ep.id, "name": ep.name, "kind": ep.kind, "protocol": ep.protocol }))
+                .collect(),
+            Err(_) => Vec::new(),
+        }
+    }
     fn supplier_apply(
         &self,
         vm_id: &str,

@@ -1363,7 +1363,7 @@ pub fn enrich_vm_with(
             || p.get("node_type").and_then(Value::as_str) == Some(expected_node_type)
     });
     let reset_priority =
-        path(Some(routing), &["pool", "reset_priority"]) != Some(&Value::Bool(false));
+        path(Some(routing), &["pool", "reset_priority"]) == Some(&Value::Bool(true));
     let (level, level_mode) = resolve_credential_schedule_level(
         v.get("schedule_level_manual"),
         at(acc, "unified")

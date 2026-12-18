@@ -9,13 +9,37 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
 pub const PANEL_TOKEN_PREFIX: &str = "kin-panel-";
+/// Stored sessions of read-only panel roles (`gemini_viewer`, `pool_viewer`) carry this prefix
+/// and are keyed by a domain-separated SHA-256 hash so the data-plane gateway can never spend a
+/// viewer session as an API key (`core/security.mjs:READ_ONLY_PANEL_TOKEN_PREFIX`).
+pub const READ_ONLY_PANEL_TOKEN_PREFIX: &str = "kin-panel-ro-";
+pub const READ_ONLY_SESSION_HASH_DOMAIN: &str = "vm2api-panel-ro-session/v1:";
+/// Stateless HMAC-SHA256 signed panel session for `pool_viewer` (`core/security.mjs:STATELESS_PANEL_TOKEN_PREFIX`).
+pub const STATELESS_PANEL_TOKEN_PREFIX: &str = "kin-panel-pv.";
 pub const PANEL_COOKIE: &str = "kin_panel_token";
 pub const LEGACY_PANEL_COOKIE: &str = "kin_console_token";
 pub const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
 
-/// `hashKey(key)` / `panelSessionKey(token)`: lowercase hex SHA-256.
+/// `hashKey(key)`: lowercase hex SHA-256.
 pub fn hash_key(key: &str) -> String {
     hex::encode(Sha256::digest(key.as_bytes()))
+}
+
+/// `panelSessionKey(token)`: domain-separated SHA-256 for `kin-panel-ro-*`, plain SHA-256 otherwise.
+pub fn panel_session_key(token: &str) -> String {
+    if token.starts_with(READ_ONLY_PANEL_TOKEN_PREFIX) {
+        let mut h = Sha256::new();
+        h.update(READ_ONLY_SESSION_HASH_DOMAIN.as_bytes());
+        h.update(token.as_bytes());
+        hex::encode(h.finalize())
+    } else {
+        hash_key(token)
+    }
+}
+
+/// True when `role` is a read-only panel role (`gemini_viewer` / `pool_viewer`).
+pub fn is_read_only_panel_role(role: &str) -> bool {
+    matches!(role, "gemini_viewer" | "pool_viewer")
 }
 
 /// `auth.toLowerCase().startsWith('bearer ') ? auth.slice(7).trim() : None`.
@@ -154,10 +178,15 @@ pub fn panel_cookie_secure(headers: &NodeHeaders, encrypted: bool, env: &Env) ->
 
 /// `panelSessionCookie(token, { secure })` (7 days).
 pub fn panel_session_cookie(token: &str, secure: bool) -> String {
+    panel_session_cookie_with_max_age(token, secure, SESSION_TTL_SECS)
+}
+
+/// `panelSessionCookie(token, { secure, maxAgeSec })`.
+pub fn panel_session_cookie_with_max_age(token: &str, secure: bool, max_age_secs: u64) -> String {
     let mut parts = vec![
         format!("{PANEL_COOKIE}={}", encode_uri_component(token)),
         "Path=/".to_owned(),
-        format!("Max-Age={SESSION_TTL_SECS}"),
+        format!("Max-Age={max_age_secs}"),
         "HttpOnly".to_owned(),
         "SameSite=Lax".to_owned(),
     ];

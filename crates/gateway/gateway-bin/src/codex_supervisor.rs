@@ -459,6 +459,10 @@ pub struct CodexKernelSupervisor {
     /// `GET /internal/v1/accounts` no longer lists idle tombstones.
     generation_floors: Mutex<HashMap<String, u64>>,
     shutting_down: AtomicBool,
+    /// Set when `SIGUSR2`/startup shared Codex reconcile fails (e.g., old color still held
+    /// `codex-shared-kernel.sock` with its old token -> `health_timeout`), ensuring the
+    /// subsequent `SIGHUP` exclusive pass ALWAYS re-triggers shared startup + full-slot reconcile.
+    startup_reconcile_incomplete: AtomicBool,
     stats: SupervisorStats,
     #[cfg(test)]
     bin_override: Option<PathBuf>,
@@ -479,6 +483,7 @@ impl CodexKernelSupervisor {
             account_generations: Mutex::new(HashMap::new()),
             generation_floors: Mutex::new(HashMap::new()),
             shutting_down: AtomicBool::new(false),
+            startup_reconcile_incomplete: AtomicBool::new(false),
             stats: SupervisorStats::default(),
             #[cfg(test)]
             bin_override: None,
@@ -2495,17 +2500,23 @@ impl CodexKernelSupervisor {
             });
         // The old container may have owned the adopted daemon. A matching binary
         // marker can outlive its listener. Never signal the old namespace's PID.
+        // Also recover when the earlier SIGUSR2 startup reconcile failed (e.g. old
+        // color still held `codex-shared-kernel.sock` with its old token -> health_timeout)
+        // or when probing the socket timed out.
+        let startup_incomplete = self.startup_reconcile_incomplete.load(Ordering::Acquire);
         let shared_gone = is_exclusive_leader
             && self.mode == CodexKernelMode::Shared
             && !codex_vms.is_empty()
             && std::env::var("KIN_CRS_MOCK").ok().as_deref() != Some("1")
-            && matches!(
-                tokio::time::timeout(
-                    Duration::from_millis(HEALTH_TIMEOUT_MS),
-                    tokio::net::UnixStream::connect(&shared_paths.sock_path),
-                ).await,
-                Ok(Err(e)) if matches!(e.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound)
-            );
+            && (startup_incomplete
+                || matches!(
+                    tokio::time::timeout(
+                        Duration::from_millis(HEALTH_TIMEOUT_MS),
+                        tokio::net::UnixStream::connect(&shared_paths.sock_path),
+                    )
+                    .await,
+                    Err(_) | Ok(Err(_))
+                ));
         let mut recycled_shared = false;
         let mut failed = Vec::new();
         if shared_gone {
@@ -2515,9 +2526,13 @@ impl CodexKernelSupervisor {
                 .reconcile_shared_codex_accounts_verified(codex_vms, routing, 3)
                 .await;
             if result.ok {
+                self.startup_reconcile_incomplete
+                    .store(false, Ordering::Release);
                 recycled_shared = true;
                 self.stats.recycle_performed.fetch_add(1, Ordering::Relaxed);
             } else {
+                self.startup_reconcile_incomplete
+                    .store(true, Ordering::Release);
                 failed.push("shared".to_owned());
                 warn!(
                     missing = result.missing.len(),
@@ -2781,6 +2796,9 @@ pub fn spawn_startup_shared_reconcile(
         let out = supervisor
             .reconcile_shared_codex_accounts_verified(&codex_vms, &routing, 3)
             .await;
+        supervisor
+            .startup_reconcile_incomplete
+            .store(!out.ok, Ordering::Release);
         if out.ok {
             info!(
                 registered = out.registered,
@@ -2842,6 +2860,73 @@ mod handover_tests {
         assert_eq!(result.failed, ["shared"]);
         assert!(!result.recycled_shared);
         assert!(supervisor.stats.reconcile_runs.load(Ordering::Relaxed) > 0);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sighup_exclusive_reconciles_after_sigusr2_health_timeout_race() {
+        let _exclusive_no_fork = TEST_FORK_LISTENER_GATE.write().await;
+        let root = std::env::temp_dir().join(format!("bg-race-{}", Uuid::new_v4().simple()));
+        let mut supervisor = CodexKernelSupervisor::new(root.clone());
+        supervisor.mode = CodexKernelMode::Shared;
+        let paths = supervisor.shared_paths();
+        fs::create_dir_all(&paths.run_dir).unwrap();
+        let bin = root.join("bin").join(CODEX_KERNEL_BIN);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, b"stub").unwrap();
+        fs::write(
+            &paths.bin_marker_path,
+            supervisor.current_bin_digest().unwrap(),
+        )
+        .unwrap();
+
+        // Step 1: Old color still holds `codex-shared-kernel.sock` on SIGUSR2; our startup
+        // reconcile saw health_timeout / failure and marked `startup_reconcile_incomplete = true`.
+        let old_listener = UnixListener::bind(&paths.sock_path).unwrap();
+        supervisor
+            .startup_reconcile_incomplete
+            .store(true, Ordering::Release);
+        let slots = [json!({"id":"codex-slot-1"})];
+        let routing = json!({});
+
+        // While NOT exclusive leader yet, SIGHUP pass must not recover.
+        let non_exclusive = supervisor
+            .recycle_stale_codex_kernels(false, 0, &slots, &routing)
+            .await;
+        assert!(non_exclusive.failed.is_empty());
+        assert_eq!(supervisor.stats.reconcile_runs.load(Ordering::Relaxed), 0);
+
+        // Step 2: Old color exits (drops listener) or even if socket file lingered, SIGHUP
+        // exclusive pass MUST re-trigger shared startup & full-slot reconcile despite matching
+        // bin digest and even with active_inflight > 0!
+        drop(old_listener);
+        let exclusive_after_exit = supervisor
+            .recycle_stale_codex_kernels(true, 2, &slots, &routing)
+            .await;
+        assert_eq!(exclusive_after_exit.failed, ["shared"]);
+        assert!(
+            supervisor.stats.reconcile_runs.load(Ordering::Relaxed) > 0,
+            "SIGHUP exclusive pass must re-run shared Codex reconcile after SIGUSR2 race"
+        );
+        assert!(
+            supervisor
+                .startup_reconcile_incomplete
+                .load(Ordering::Acquire),
+            "incomplete flag stays armed for retry until reconcile succeeds"
+        );
+
+        // Also verify: even while a socket is STILL bound (e.g. lingering old-token listener),
+        // `startup_reconcile_incomplete == true` still forces reconcile on exclusive SIGHUP!
+        let runs_before = supervisor.stats.reconcile_runs.load(Ordering::Relaxed);
+        let _lingering = UnixListener::bind(&paths.sock_path).unwrap();
+        let exclusive_lingering = supervisor
+            .recycle_stale_codex_kernels(true, 1, &slots, &routing)
+            .await;
+        assert_eq!(exclusive_lingering.failed, ["shared"]);
+        assert!(
+            supervisor.stats.reconcile_runs.load(Ordering::Relaxed) > runs_before,
+            "SIGHUP exclusive pass must re-run reconcile even if a stale socket lingers"
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

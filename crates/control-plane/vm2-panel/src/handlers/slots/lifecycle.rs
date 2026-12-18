@@ -356,6 +356,58 @@ pub async fn delete(
         );
     }
     let force = super::list::query_param(&meta.search, "force").as_deref() == Some("1");
+    if let Some(bundle) = state.slot_lifecycle.as_ref() {
+        let out = bundle
+            .retirer
+            .retire_now(
+                &id,
+                crate::slot_retire::RetireOptions {
+                    actor: actor_of(&auth),
+                    source: "delete".into(),
+                    force,
+                    drain_timeout_sec: if force {
+                        0
+                    } else {
+                        crate::slot_retire::DEFAULT_DRAIN_TIMEOUT_SEC
+                    },
+                },
+            )
+            .await;
+        if !out.ok {
+            return match out.code.as_deref() {
+                Some("vm_not_found") => message_fail(404, "vm not found"),
+                Some("active_vm") => {
+                    message_fail(409, "cannot delete active VM, switch active first")
+                }
+                _ => json(
+                    status(out.status),
+                    &json!({
+                        "ok": false,
+                        "error": {
+                            "code": out.code.unwrap_or_else(|| "retire_failed".into()),
+                            "message": out.error.unwrap_or_else(|| "retire failed".into()),
+                        }
+                    }),
+                ),
+            };
+        }
+        let mut data = Map::new();
+        data.insert("deleted".into(), json!(id));
+        if !out.finished {
+            data.insert("retiring".into(), json!(true));
+            if let Some(r) = out.retire {
+                data.insert("retire".into(), r);
+            }
+            return json(
+                StatusCode::ACCEPTED,
+                &json!({ "ok": true, "data": Value::Object(data) }),
+            );
+        }
+        return json(
+            StatusCode::OK,
+            &json!({ "ok": true, "data": Value::Object(data) }),
+        );
+    }
     match lc
         .execute(
             &id,

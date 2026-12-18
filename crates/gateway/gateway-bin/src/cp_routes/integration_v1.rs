@@ -182,6 +182,12 @@ const API_ENDPOINT_WRITE_ALLOWED: &[&str] = &[
     "risk_review_enabled",
     "owner_user_id",
     "fetched_models",
+    "supplier",
+    "supplier_id",
+    "supplier_name",
+    "supplier_email",
+    "supplier_tier",
+    "external_source",
 ];
 
 const API_KEY_WRITE_ALLOWED: &[&str] = &[
@@ -207,6 +213,11 @@ const API_KEY_WRITE_ALLOWED: &[&str] = &[
     "rate_limit_7d",
     "expires_at",
     "expires_in_days",
+    "afo_key_role",
+    "afo_user_id",
+    "exclude_from_consumption",
+    "format",
+    "dynamic_afo_pool",
 ];
 
 fn now_ms() -> i64 {
@@ -553,8 +564,26 @@ fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
                         "runtime_type": v.get("runtime_type").cloned().unwrap_or(Value::Null),
                         "status": v.get("status").and_then(Value::as_str).unwrap_or("unknown"),
                         "schedulable": v.get("schedulable").and_then(Value::as_bool) != Some(false),
+                        "availability_state": v.get("availability_state").cloned().unwrap_or(Value::Null),
+                        "unavailable_reasons": v
+                            .get("unavailable_reasons")
+                            .filter(|x| x.is_array())
+                            .cloned()
+                            .unwrap_or_else(|| json!([])),
                         "schedule_state": v.get("schedule_state").cloned().unwrap_or(Value::Null),
                         "schedule_disabled_reason": v.get("schedule_disabled_reason").cloned().unwrap_or(Value::Null),
+                        "lifecycle": v
+                            .get("lifecycle")
+                            .and_then(Value::as_object)
+                            .and_then(|l| {
+                                let state = l.get("state").and_then(Value::as_str)?;
+                                Some(json!({
+                                    "state": state,
+                                    "since": l.get("since").cloned().unwrap_or(Value::Null),
+                                    "reason": l.get("reason").cloned().unwrap_or(Value::Null),
+                                }))
+                            })
+                            .unwrap_or(Value::Null),
                         "has_token": v.get("has_token").and_then(Value::as_bool).unwrap_or(false),
                         "has_refresh": v.get("has_refresh").and_then(Value::as_bool).unwrap_or(false),
                         "inflight": v.get("inflight").and_then(Value::as_i64).unwrap_or(0),
@@ -602,10 +631,39 @@ fn project_overview(raw: &Value, backend_mode_view: &Value) -> Value {
         "summary".into(),
         obj.get("summary").cloned().unwrap_or_else(|| json!({})),
     );
-    out.insert(
-        "proxy_pool".into(),
-        obj.get("proxy_pool").cloned().unwrap_or(Value::Null),
-    );
+    let proxy_pool = obj
+        .get("proxy_pool")
+        .and_then(Value::as_object)
+        .map(|pp| {
+            let mut m = pp.clone();
+            if !m.contains_key("enabled") || m.get("enabled").is_some_and(Value::is_null) {
+                m.insert(
+                    "enabled".into(),
+                    pp.get("total").cloned().unwrap_or_else(|| json!(0)),
+                );
+            }
+            if !m.contains_key("online") || m.get("online").is_some_and(Value::is_null) {
+                m.insert(
+                    "online".into(),
+                    pp.get("ok").cloned().unwrap_or_else(|| json!(0)),
+                );
+            }
+            if !m.contains_key("offline") || m.get("offline").is_some_and(Value::is_null) {
+                m.insert(
+                    "offline".into(),
+                    pp.get("dead").cloned().unwrap_or_else(|| json!(0)),
+                );
+            }
+            if !m.contains_key("bound_vms") || m.get("bound_vms").is_some_and(Value::is_null) {
+                m.insert(
+                    "bound_vms".into(),
+                    pp.get("bound").cloned().unwrap_or_else(|| json!(0)),
+                );
+            }
+            Value::Object(m)
+        })
+        .unwrap_or(Value::Null);
+    out.insert("proxy_pool".into(), proxy_pool);
     out.insert("vms".into(), Value::Array(vms));
     out.insert("billing".into(), billing);
     out.insert("ops".into(), obj.get("ops").cloned().unwrap_or(Value::Null));
@@ -798,10 +856,21 @@ fn parse_write_body(raw: &[u8]) -> Result<Value, String> {
     }
 }
 
+#[cfg(test)]
 fn sanitize_api_key_write_body(
     body: &Value,
     is_create: bool,
     allow_global: bool,
+    existing: Option<&Value>,
+) -> Result<Value, SanitizeError> {
+    sanitize_api_key_write_body_with_afo(body, is_create, allow_global, false, existing)
+}
+
+fn sanitize_api_key_write_body_with_afo(
+    body: &Value,
+    is_create: bool,
+    allow_global: bool,
+    afo_enabled: bool,
     existing: Option<&Value>,
 ) -> Result<Value, SanitizeError> {
     let mut out = match pick_allowed(body, API_KEY_WRITE_ALLOWED) {
@@ -809,15 +878,67 @@ fn sanitize_api_key_write_body(
         _ => Map::new(),
     };
 
-    let has_non_empty = |k: &str| {
-        out.get(k).is_some_and(|v| match v {
+    let afo_role = out
+        .get("afo_key_role")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if afo_role.is_some() && !afo_enabled {
+        return Err(SanitizeError {
+            status: StatusCode::FORBIDDEN,
+            code: "afo_mode_required",
+            message: "afo_key_role requires backend_mode=afo",
+        });
+    }
+    if afo_role.as_deref() == Some("buyer") {
+        let has_pool = body
+            .get("vm_pool_id")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+            || body
+                .get("default_pool_id")
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
+            || body
+                .get("allowed_pool_ids")
+                .and_then(Value::as_array)
+                .is_some_and(|a| !a.is_empty());
+        if has_pool {
+            return Err(SanitizeError {
+                status: StatusCode::FORBIDDEN,
+                code: "scope_owner_mismatch",
+                message: "AFO 买家密钥不能绑定平台调度池或 VM 池",
+            });
+        }
+        let Some(buyer_uid) = normalize_owner_id(out.get("afo_user_id"))
+            .and_then(|u| vm2_panel::afo_key_meta::afo_buyer_owner_id(&u))
+        else {
+            return Err(SanitizeError {
+                status: StatusCode::BAD_REQUEST,
+                code: "key_owner_required",
+                message: "buyer key requires a non-empty afo_user_id",
+            });
+        };
+        out.insert("owner_id".into(), json!(buyer_uid));
+        out.insert("permission_tier".into(), json!("tenant"));
+        if is_create && !out.contains_key("exclude_from_consumption") {
+            out.insert("exclude_from_consumption".into(), json!(false));
+        }
+    } else if afo_role.as_deref() == Some("supplier_self")
+        && is_create
+        && !out.contains_key("exclude_from_consumption")
+    {
+        out.insert("exclude_from_consumption".into(), json!(true));
+    }
+
+    let has_non_empty = |m: &Map<String, Value>, k: &str| {
+        m.get(k).is_some_and(|v| match v {
             Value::Null => false,
             Value::String(s) => !s.trim().is_empty(),
             _ => true,
         })
     };
 
-    let has_type = has_non_empty("group_type");
+    let has_type = has_non_empty(&out, "group_type");
     let group_type = if has_type {
         normalize_group_type(out.get("group_type"), None)
     } else if is_create {
@@ -833,7 +954,30 @@ fn sanitize_api_key_write_body(
         });
     }
 
-    let has_cat = has_non_empty("category");
+    let has_format = out.contains_key("format");
+    let has_cat_in = has_non_empty(&out, "category");
+    match vm2_panel::afo_key_meta::reconcile_afo_format_category(
+        out.get("format"),
+        None,
+        has_format,
+        out.get("category"),
+        has_cat_in,
+        None,
+    ) {
+        Ok((Some(cat), true)) => {
+            out.insert("category".into(), json!(cat));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return Err(SanitizeError {
+                status: StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_REQUEST),
+                code: e.code,
+                message: "format=\"api\" is incompatible with category=\"oauth\"",
+            });
+        }
+    }
+
+    let has_cat = has_non_empty(&out, "category");
     let category = if has_cat {
         normalize_key_category(out.get("category"), None)
     } else if is_create {
@@ -850,7 +994,7 @@ fn sanitize_api_key_write_body(
     }
 
     let owner_id = normalize_owner_id(out.get("owner_id"));
-    let has_tier = has_non_empty("permission_tier");
+    let has_tier = has_non_empty(&out, "permission_tier");
     let tier = if has_tier {
         normalize_permission_tier(out.get("permission_tier"), None)
     } else if owner_id.is_some() {
@@ -1710,7 +1854,7 @@ pub struct IntegrationRuntime {
     public_base_url: Option<String>,
     env: PanelEnv,
     last_touch_ms: Mutex<HashMap<String, i64>>,
-    read_cache: Mutex<IntegrationReadCache>,
+    read_cache: Arc<Mutex<IntegrationReadCache>>,
 }
 
 impl IntegrationRuntime {
@@ -1732,8 +1876,19 @@ impl IntegrationRuntime {
             public_base_url,
             env,
             last_touch_ms: Mutex::new(HashMap::new()),
-            read_cache: Mutex::new(IntegrationReadCache::new(cache_enabled)),
+            read_cache: Arc::new(Mutex::new(IntegrationReadCache::new(cache_enabled))),
         }
+    }
+
+    /// Invalidate the shared integration list read cache (called on panel and integration writes).
+    pub fn invalidate_read_cache(&self) {
+        self.read_cache.lock().clear();
+    }
+
+    /// Cheap handle allowing [`MutationObserver`] to clear the integration read cache on panel writes.
+    pub fn read_cache_invalidator(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let cache = Arc::clone(&self.read_cache);
+        Arc::new(move || cache.lock().clear())
     }
 
     async fn read_effective_config(&self) -> EffectiveConfig {
@@ -2225,24 +2380,31 @@ impl IntegrationRuntime {
                         Some(BodySanitizer::ApiEndpointWrite) => {
                             pick_allowed(&parsed, API_ENDPOINT_WRITE_ALLOWED)
                         }
-                        Some(BodySanitizer::ApiKeyCreate) => match sanitize_api_key_write_body(
-                            &parsed,
-                            true,
-                            token.has_scope("keys:global"),
-                            None,
-                        ) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                return err_response(
-                                    e.status,
-                                    e.code,
-                                    e.message,
-                                    None,
-                                    &req_headers,
-                                    self.public_base_url.as_deref(),
-                                );
+                        Some(BodySanitizer::ApiKeyCreate) => {
+                            match sanitize_api_key_write_body_with_afo(
+                                &parsed,
+                                true,
+                                token.has_scope("keys:global"),
+                                self.afo
+                                    .get_config()
+                                    .get("enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                None,
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    return err_response(
+                                        e.status,
+                                        e.code,
+                                        e.message,
+                                        None,
+                                        &req_headers,
+                                        self.public_base_url.as_deref(),
+                                    );
+                                }
                             }
-                        },
+                        }
                         Some(BodySanitizer::ApiKeyPatch(key_id)) => {
                             // A PATCH by a token without keys:global is judged against the stored key it would change.
                             let allow_global = token.has_scope("keys:global");
@@ -2272,10 +2434,15 @@ impl IntegrationRuntime {
                                     }
                                 }
                             };
-                            match sanitize_api_key_write_body(
+                            match sanitize_api_key_write_body_with_afo(
                                 &parsed,
                                 false,
                                 allow_global,
+                                self.afo
+                                    .get_config()
+                                    .get("enabled")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
                                 existing.as_ref(),
                             ) {
                                 Ok(v) => v,
@@ -2789,5 +2956,75 @@ mod tests {
         assert!(
             match_integration_route(&HttpMethod::POST, "/api/integration/v1/afo/usage").is_none()
         );
+    }
+
+    #[test]
+    fn overview_projects_lifecycle_availability_and_proxy_pool_aliases() {
+        let out = project_overview(
+            &json!({
+                "vms": [{
+                    "id": "vm-1",
+                    "status": "running",
+                    "schedulable": true,
+                    "availability_state": "unavailable",
+                    "unavailable_reasons": ["ban_suspected"],
+                    "lifecycle": { "state": "quarantined", "since": "2026-01-01T00:00:00Z", "reason": "manual", "extra": "ignored" }
+                }],
+                "proxy_pool": { "total": 12, "ok": 10, "dead": 2, "bound": 8 }
+            }),
+            &json!({ "backend_mode": "afo" }),
+        );
+        assert_eq!(out["vms"][0]["availability_state"], json!("unavailable"));
+        assert_eq!(
+            out["vms"][0]["unavailable_reasons"],
+            json!(["ban_suspected"])
+        );
+        assert_eq!(out["vms"][0]["lifecycle"]["state"], json!("quarantined"));
+        assert!(out["vms"][0]["lifecycle"].get("extra").is_none());
+        assert_eq!(out["proxy_pool"]["enabled"], json!(12));
+        assert_eq!(out["proxy_pool"]["online"], json!(10));
+        assert_eq!(out["proxy_pool"]["offline"], json!(2));
+        assert_eq!(out["proxy_pool"]["bound_vms"], json!(8));
+    }
+
+    #[test]
+    fn afo_buyer_key_write_sanitizer_enforces_fail_closed_invariants() {
+        // Requires backend_mode=afo
+        let err = sanitize_api_key_write_body_with_afo(
+            &json!({ "name": "b", "afo_key_role": "buyer", "afo_user_id": "u1" }),
+            true,
+            false,
+            false,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "afo_mode_required");
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+
+        // Buyer key with AFO enabled gets fail-closed owner_id & tenant tier, format=api -> category=api
+        let ok = sanitize_api_key_write_body_with_afo(
+            &json!({ "name": "b", "afo_key_role": "buyer", "afo_user_id": "u1", "format": "api" }),
+            true,
+            false,
+            true,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok["owner_id"], json!("afo-buyer:u1"));
+        assert_eq!(ok["permission_tier"], json!("tenant"));
+        assert_eq!(ok["category"], json!("api"));
+        assert_eq!(ok["exclude_from_consumption"], json!(false));
+
+        // Buyer key cannot pin platform pool
+        let pool_err = sanitize_api_key_write_body_with_afo(
+            &json!({ "name": "b", "afo_key_role": "buyer", "afo_user_id": "u1", "default_pool_id": "pool-1" }),
+            true,
+            false,
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(pool_err.code, "scope_owner_mismatch");
+        assert_eq!(pool_err.status, StatusCode::FORBIDDEN);
     }
 }
