@@ -2,6 +2,7 @@ import {
   type InfiniteData,
   type QueryClient,
   infiniteQueryOptions,
+  keepPreviousData,
   queryOptions,
 } from '@tanstack/react-query'
 import type {
@@ -182,6 +183,7 @@ export function usageLogsBatchQueryOptions({
     getNextPageParam: (last) =>
       last.hasMore && last.nextCursor ? last.nextCursor : undefined,
     staleTime: 30_000,
+    placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
     refetchIntervalInBackground: false,
     refetchInterval: (query) => {
@@ -200,6 +202,7 @@ export function usageLogsSummaryQueryOptions(filters: UsageLogFilters) {
       api<UsageLogsSummary>(
         `/api/panel/usage-logs/summary?${usageLogFiltersQuery(filters)}`
       ),
+    placeholderData: keepPreviousData,
     refetchInterval: false,
     refetchOnWindowFocus: false,
   })

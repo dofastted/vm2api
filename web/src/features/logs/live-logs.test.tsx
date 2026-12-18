@@ -1,4 +1,8 @@
-import { QueryClient, type InfiniteData } from '@tanstack/react-query'
+import {
+  QueryClient,
+  keepPreviousData,
+  type InfiniteData,
+} from '@tanstack/react-query'
 import type {
   ActiveSession,
   ActiveSessionsData,
@@ -766,10 +770,47 @@ describe('polling guards, multi-page anti-amplification, and summary decoupling'
     expect(reset.pages[0].logs.map((r) => r.requestId)).toEqual(['req_new_1'])
   })
 
-  it('keeps summary statistics query decoupled from 5s list polling', () => {
+  it('keeps summary statistics query decoupled from 5s list polling and enables keepPreviousData', () => {
     const summaryOpts = usageLogsSummaryQueryOptions({ model: 'claude' })
     expect(summaryOpts.refetchInterval).toBe(false)
     expect(summaryOpts.refetchOnWindowFocus).toBe(false)
+    expect(summaryOpts.placeholderData).toBe(keepPreviousData)
+
+    const batchOpts = usageLogsBatchQueryOptions({
+      filters: { model: 'claude' },
+      pollMs: 5000,
+      shouldPoll: () => false,
+    })
+    expect(batchOpts.placeholderData).toBe(keepPreviousData)
+
+    mockState.infiniteResult = {
+      data: {
+        pages: [
+          {
+            logs: [makeLogRow({ id: 'log_prev', requestId: 'req_prev' })],
+            nextCursor: null,
+            hasMore: false,
+          },
+        ],
+      },
+      error: null,
+      isLoading: false,
+      isPlaceholderData: true,
+      hasNextPage: false,
+      isFetchingNextPage: false,
+      fetchNextPage: () => {},
+    }
+    const html = renderToStaticMarkup(
+      <VirtualizedLogsTable
+        filters={{ model: 'claude' }}
+        autoRefreshEnabled
+        onOpenDetail={() => {}}
+      />
+    )
+    expect(html).toContain('data-placeholder="true"')
+    expect(html).toContain('opacity-60')
+    expect(html).toContain('更新中...')
+    expect(html).toContain('data-logs-header=""')
   })
 })
 

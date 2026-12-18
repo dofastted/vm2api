@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import type { UsageLogFilters } from '@/types/panel-usage-logs'
 import { BarChart3 } from 'lucide-react'
 import { formatCurrency, formatTokenAmount } from '@/lib/usage-format'
+import { cn } from '@/lib/utils'
 import { Skeleton } from '@/components/ui/skeleton'
 import { usageLogsSummaryQueryOptions } from './queries'
 
@@ -41,7 +42,7 @@ function Tile({
  * 后端只聚合最近 5000 条命中行，所以文案不宣称「全部」。
  */
 export function UsageLogsStatsPanel({ filters }: { filters: UsageLogFilters }) {
-  const { data, isLoading, error } = useQuery(
+  const { data, isLoading, error, isPlaceholderData } = useQuery(
     usageLogsSummaryQueryOptions(filters)
   )
   return (
@@ -79,7 +80,14 @@ export function UsageLogsStatsPanel({ filters }: { filters: UsageLogFilters }) {
               {error instanceof Error ? error.message : '加载失败'}
             </div>
           ) : (
-            <div className='grid grid-cols-2 gap-2.5 sm:gap-4 md:grid-cols-4'>
+            <div
+              data-placeholder={isPlaceholderData ? 'true' : undefined}
+              className={cn(
+                'grid grid-cols-2 gap-2.5 sm:gap-4 md:grid-cols-4',
+                isPlaceholderData &&
+                  'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
+              )}
+            >
               <Tile
                 label='总请求数'
                 value={data.totalRequests.toLocaleString()}
