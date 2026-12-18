@@ -1433,7 +1433,16 @@ pub fn enrich_vm_with(
             .or(Some(&json!(0.8))),
     );
     let quota_gate = quota_gate_of(Some(&policy));
-    let seat_row = path(Some(&i.pool), &["seats", &vid]).filter(|x| truthy(Some(x)));
+    let seat_row = if is_codex {
+        None
+    } else {
+        path(Some(&i.pool), &["seats", &vid]).filter(|x| truthy(Some(x)))
+    };
+    let codex_seat_row = if is_codex {
+        path(Some(&i.pool), &["codex_seats", &vid]).filter(|x| truthy(Some(x)))
+    } else {
+        None
+    };
     let hard_block = hard_block_of(rt, now);
     let has_refresh = truthy(v.get("has_refresh")) || truthy(at(worker_cred, "has_refresh"));
     let worker_last_error = or(&[
@@ -1529,12 +1538,34 @@ pub fn enrich_vm_with(
         penalty_reason.as_ref(),
         availability.get("reason"),
     ]);
-    let circuit = circuit_view(i, &v, node_penalty, now);
-    let (lim_primary, lim_sub, _phys, inh_primary, inh_sub) = family_limits(&v, routing);
-    let seats_max = if lim_sub.is_none() {
-        resolve_session_slots(&v, routing)
+    let circuit = if is_codex {
+        Value::Null
     } else {
-        lim_primary.unwrap_or(0.0)
+        circuit_view(i, &v, node_penalty, now)
+    };
+    let (lim_primary, lim_sub, _phys, inh_primary, inh_sub) = family_limits(&v, routing);
+    let codex_session_cap = if is_codex {
+        open_ai_eff
+            .as_ref()
+            .and_then(|eff| eff.get("max_sessions"))
+            .map(|x| number_or0(Some(x)))
+            .filter(|n| *n > 0.0)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+    let codex_active = number_or0(at(codex_seat_row, "seats_used"));
+    let seats_max: Option<f64> = if is_codex {
+        None
+    } else if lim_sub.is_none() {
+        let from_seat = number_or0(at(seat_row, "seats_max"));
+        Some(if from_seat > 0.0 {
+            from_seat
+        } else {
+            resolve_session_slots(&v, routing)
+        })
+    } else {
+        Some(lim_primary.unwrap_or(0.0))
     };
     let is_anthropic = is_anthropic_session_vm(&v);
     let mut daily_vm = v.clone();
@@ -1559,16 +1590,24 @@ pub fn enrich_vm_with(
     } else {
         Value::Null
     };
-    let seats_used = number_or0(at(seat_row, "seats_used"));
+    let seats_used: Option<f64> = if is_codex {
+        None
+    } else {
+        Some(number_or0(at(seat_row, "seats_used")))
+    };
     let triad = resolve_slot_state(&SlotStateIn {
         vm: &v,
         availability: &availability,
         restriction_until: Some(&restriction_until),
         restriction_reason: Some(&restriction_reason),
         kernel_faulted: kernel_fault.is_some(),
-        circuit: Some(&circuit),
-        seats: Some((seats_used, seats_max)),
-        sessions: None,
+        circuit: if is_codex { None } else { Some(&circuit) },
+        seats: seats_used.zip(seats_max),
+        sessions: if is_codex {
+            Some((codex_active, codex_session_cap))
+        } else {
+            None
+        },
         daily_sessions: Some(&daily_sessions),
         now,
     });
@@ -1577,7 +1616,8 @@ pub fn enrich_vm_with(
     } else {
         format!("{expected_node_type}:{}", trim(&vid))
     };
-    let live_node = i.live_nodes.get(&node_key).or(seat_row);
+    let active_seat_row = if is_codex { codex_seat_row } else { seat_row };
+    let live_node = i.live_nodes.get(&node_key).or(active_seat_row);
     let two = project_two_state_status(&triad, live_node);
     let kernel_ready_slots = at(live_node, "kernel_ready_slots").and_then(Value::as_u64);
     let only_new_kernel_sessions =
@@ -2386,34 +2426,55 @@ pub fn enrich_vm_with(
         "revoked_at",
         or_null(&[v.get("revoked_at"), v.get("invalid_at")]),
     )
-    .set("seats_used", num(seats_used))
-    .set("seats_max", num(seats_max))
+    .set("seats_used", seats_used.map(num).unwrap_or(Value::Null))
+    .set("seats_max", seats_max.map(num).unwrap_or(Value::Null))
+    .opt(
+        "sessions",
+        is_codex.then(|| {
+            json!({
+                "active": num(codex_active),
+                "max": num(codex_session_cap),
+                "idle_min": 5,
+            })
+        }),
+    )
+    .opt("session_active", is_codex.then(|| num(codex_active)))
+    .opt("session_max", is_codex.then(|| num(codex_session_cap)))
     .set("kernel_ready_slots", json!(kernel_ready_slots))
     .set(
         "seat_sessions",
-        match at(seat_row, "sessions") {
-            Some(a @ Value::Array(_)) => a.clone(),
-            _ => json!([]),
+        if is_codex {
+            Value::Null
+        } else {
+            match at(seat_row, "sessions") {
+                Some(a @ Value::Array(_)) => a.clone(),
+                _ => json!([]),
+            }
         },
     )
-    .set("queue_depth", num(number_or0(at(seat_row, "queue_depth"))))
+    .set(
+        "queue_depth",
+        num(number_or0(at(active_seat_row, "queue_depth"))),
+    )
     .set(
         "schedule_rank",
-        coalesce(&[at(seat_row, "schedule_rank")])
+        coalesce(&[at(active_seat_row, "schedule_rank")])
             .cloned()
             .unwrap_or(Value::Null),
     )
     .set(
         "schedule_rank_reason",
-        coalesce(&[at(seat_row, "schedule_rank_reason")])
+        coalesce(&[at(active_seat_row, "schedule_rank_reason")])
             .cloned()
             .unwrap_or(Value::Null),
     )
     .set(
         "inflight",
-        num(number(
-            coalesce(&[at(seat_row, "inflight"), at(acc, "inflight")]).or(Some(&json!(0))),
-        )),
+        num(number_or0(if is_codex {
+            coalesce(&[at(codex_seat_row, "inflight"), at(live_node, "in_flight")])
+        } else {
+            coalesce(&[at(seat_row, "inflight"), at(acc, "inflight")])
+        })),
     )
     .set(
         "requests",
@@ -2646,5 +2707,55 @@ mod codex_computer_profile_tests {
             enrich_vm(&claude, &i, "admin", 0.0)["computer_profile"],
             Value::Null
         );
+    }
+
+    #[test]
+    fn codex_slot_reads_codex_seats_and_keeps_claude_seat_fields_null() {
+        let mut i = ListInputs::default();
+        i.pool = json!({
+            "seats": {},
+            "codex_seats": {
+                "vm-c1": {
+                    "inflight": 3,
+                    "seats_used": 2,
+                    "queue_depth": 1,
+                    "schedule_rank": 1,
+                    "schedule_rank_reason": "eligible"
+                }
+            }
+        });
+        let codex = json!({
+            "id": "vm-c1",
+            "platform": "openai",
+            "codex": {},
+            "policy": { "maxSessions": 6, "sessionsOverride": true }
+        });
+        let out = enrich_vm(&codex, &i, "admin", 0.0);
+        assert_eq!(out["inflight"], json!(3));
+        assert_eq!(out["seats_max"], Value::Null);
+        assert_eq!(out["seats_used"], Value::Null);
+        assert_eq!(out["seat_sessions"], Value::Null);
+        assert_eq!(out["queue_depth"], json!(1));
+        assert_eq!(out["schedule_rank"], json!(1));
+        assert_eq!(out["schedule_rank_reason"], json!("eligible"));
+        assert_eq!(out["session_active"], json!(2));
+        assert_eq!(out["session_max"], json!(6));
+        assert_eq!(out["sessions"]["active"], json!(2));
+        assert_eq!(out["sessions"]["max"], json!(6));
+        assert_eq!(out["circuit"], Value::Null);
+    }
+
+    #[test]
+    fn codex_slot_falls_back_to_live_node_inflight_when_codex_seats_absent() {
+        let mut i = ListInputs::default();
+        i.live_nodes.insert(
+            "codex_vm:vm-c2".into(),
+            json!({ "in_flight": 4, "availability_state": "available" }),
+        );
+        let codex = json!({ "id": "vm-c2", "platform": "openai", "codex": {} });
+        let out = enrich_vm(&codex, &i, "admin", 0.0);
+        assert_eq!(out["inflight"], json!(4));
+        assert_eq!(out["seats_max"], Value::Null);
+        assert_eq!(out["seat_sessions"], Value::Null);
     }
 }
