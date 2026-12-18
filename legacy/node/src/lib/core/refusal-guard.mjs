@@ -1700,13 +1700,18 @@ export function resolveSessionBlockCopy({
     }
   }
   if (isUpstream400Reason(ban)) {
+    const sessionBlocked = punishment?.sessionBlocked !== false
     const message = expiresAt
       ? u400Label
         ? `此会话因上游 400 错误（${u400Label}）已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
         : `此会话因上游 400 错误已临时封禁至 ${expiresAt}，请开启新会话或稍后再试。`
-      : u400Label
-        ? `此会话因上游 400 错误（${u400Label}）已被封锁，请开启新会话。`
-        : '此会话因上游 400 错误已被封锁，请开启新会话。'
+      : !sessionBlocked
+        ? u400Label
+          ? `本次请求因上游 400 错误（${u400Label}）被拒绝，请调整请求或开启新会话后重试。`
+          : '本次请求因上游 400 错误被拒绝，请调整请求或开启新会话后重试。'
+        : u400Label
+          ? `此会话因上游 400 错误（${u400Label}）已被封锁，请开启新会话。`
+          : '此会话因上游 400 错误已被封锁，请开启新会话。'
     return { message, scenario, presetId: '', u400Category }
   }
   const message = expiresAt

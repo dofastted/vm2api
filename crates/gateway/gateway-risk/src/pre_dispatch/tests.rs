@@ -2094,6 +2094,34 @@ async fn reasoning_extraction_dynamic_block_duration_and_session_block_copy() {
         resolve_session_block_copy(GEMINI_429_REFUSAL_REASON, None, &on_policy, true, false),
         "此会话不符合google规范,请更换更为标准的请求格式.封禁1分钟"
     );
+    assert_eq!(
+        resolve_session_block_copy(
+            "upstream_400:tool_pair_broken",
+            None,
+            &off_policy,
+            false,
+            false
+        ),
+        "本次请求因上游 400 错误（工具调用历史配对损坏）被拒绝，请调整请求或开启新会话后重试。"
+    );
+    assert_eq!(
+        resolve_session_block_copy("upstream_400:unknown", None, &off_policy, false, false),
+        "本次请求因上游 400 错误（其他上游 400 请求错误）被拒绝，请调整请求或开启新会话后重试。"
+    );
+    assert_eq!(
+        resolve_session_block_copy("upstream_400", None, &off_policy, false, false),
+        "本次请求因上游 400 错误（其他上游 400 请求错误）被拒绝，请调整请求或开启新会话后重试。"
+    );
+    assert_eq!(
+        resolve_session_block_copy(
+            "upstream_400:tool_pair_broken",
+            None,
+            &off_policy,
+            true,
+            false
+        ),
+        "此会话因上游 400 错误（工具调用历史配对损坏）已被封锁，请开启新会话。"
+    );
 
     // 5) Stage 3 DB session ban returns resolved commercial copy instead of generic placeholder
     let key = base_api_key();

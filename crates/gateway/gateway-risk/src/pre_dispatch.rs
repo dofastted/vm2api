@@ -1932,17 +1932,27 @@ pub fn resolve_session_block_copy(
         };
     }
     if ban == UPSTREAM_400_SESSION_REASON || ban.starts_with("upstream_400:") {
-        return match (expires_at.is_empty(), u400_label.is_empty()) {
-            (false, false) => format!(
+        return match (
+            expires_at.is_empty(),
+            session_blocked,
+            u400_label.is_empty(),
+        ) {
+            (false, _, false) => format!(
                 "此会话因上游 400 错误（{u400_label}）已临时封禁至 {expires_at}，请开启新会话或稍后再试。"
             ),
-            (false, true) => {
+            (false, _, true) => {
                 format!("此会话因上游 400 错误已临时封禁至 {expires_at}，请开启新会话或稍后再试。")
             }
-            (true, false) => {
+            (true, false, false) => format!(
+                "本次请求因上游 400 错误（{u400_label}）被拒绝，请调整请求或开启新会话后重试。"
+            ),
+            (true, false, true) => {
+                "本次请求因上游 400 错误被拒绝，请调整请求或开启新会话后重试。".to_owned()
+            }
+            (true, true, false) => {
                 format!("此会话因上游 400 错误（{u400_label}）已被封锁，请开启新会话。")
             }
-            (true, true) => "此会话因上游 400 错误已被封锁，请开启新会话。".to_owned(),
+            (true, true, true) => "此会话因上游 400 错误已被封锁，请开启新会话。".to_owned(),
         };
     }
     if expires_at.is_empty() {
