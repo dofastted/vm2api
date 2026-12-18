@@ -190,6 +190,7 @@ pub(crate) async fn rfc6455_read_server_close_code(stream: &mut tokio::net::TcpS
     }
 }
 
+#[cfg(unix)]
 pub(crate) async fn open_raw_responses_ws(
     ws_state: GatewayHttpState,
     raw_key: &str,

@@ -2,11 +2,13 @@ use super::fixtures::TempDir;
 use super::fixtures::http::resp_json_and_status;
 use super::fixtures::pg::{TestPg, seed_e2e_pg};
 use super::fixtures::ws::{
-    assert_responses_ws_close_reply, open_raw_responses_ws, open_warmed_responses_ws,
-    rfc6455_read_server_text, rfc6455_write_masked_text,
+    assert_responses_ws_close_reply, open_warmed_responses_ws, rfc6455_read_server_text,
+    rfc6455_write_masked_text,
 };
 #[cfg(unix)]
-use super::fixtures::ws::{rfc6455_read_server_close_code, rfc6455_write_masked_binary};
+use super::fixtures::ws::{
+    open_raw_responses_ws, rfc6455_read_server_close_code, rfc6455_write_masked_binary,
+};
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
