@@ -419,7 +419,7 @@ describe('CRAGGemini one-click download and system install UI', () => {
     // Next: routing GET fails (e.g. 503) with no snapshot -> 状态未知, switch disabled, retry alert shown.
     client
       .getQueryCache()
-      .build(client, routingQueryOptions())
+      .build(client, { queryKey: routingQueryOptions().queryKey })
       .setState({
         status: 'error',
         error: new ApiError('HTTP 503', 503),
