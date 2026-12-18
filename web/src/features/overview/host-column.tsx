@@ -60,7 +60,7 @@ export function HostColumn({ host }: { host: HostStats | undefined }) {
   const title = `${h.cpu_count || 0} 核 · load ${h.load1 != null ? Number(h.load1).toFixed(2) : '—'} · ${fmtBytes(h.mem_used)}/${fmtBytes(h.mem_total)} · up ${relMs((h.proc_uptime || 0) * 1000)}`
   return (
     <div
-      className='flex w-full shrink-0 flex-col gap-2 border-t pt-3 sm:w-[220px] sm:border-t-0 sm:border-l sm:pt-0 sm:pl-5'
+      className='flex w-full shrink-0 flex-col gap-2 border-t pt-3 @2xl/content:w-[220px] @2xl/content:border-t-0 @2xl/content:border-l @2xl/content:pt-0 @2xl/content:pl-5'
       title={title}
     >
       <HostRow label='CPU' value={cpu} valueText={`${cpu.toFixed(0)}%`} />

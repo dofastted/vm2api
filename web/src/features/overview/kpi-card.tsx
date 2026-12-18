@@ -77,7 +77,7 @@ export function KpiCard({
     <Card className='gap-0 py-0 shadow-none'>
       <CardContent className='flex h-full items-center gap-3 px-4 py-3.5'>
         {Icon ? (
-          <div className='hidden size-9 shrink-0 place-items-center rounded-lg bg-muted/70 sm:grid'>
+          <div className='hidden size-9 shrink-0 place-items-center rounded-lg bg-muted/70 @2xl/content:grid'>
             <Icon
               className='size-[18px] text-muted-foreground'
               strokeWidth={1.75}

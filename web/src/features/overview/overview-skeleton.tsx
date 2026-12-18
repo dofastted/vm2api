@@ -42,17 +42,17 @@ export function OverviewSkeleton() {
       <Card className='shadow-none'>
         <CardContent className='flex flex-wrap items-center gap-6 pt-6'>
           <Sk className='size-[92px] shrink-0 rounded-full' />
-          <div className='min-w-0 flex-1 space-y-2.5'>
+          <div className='min-w-[min(100%,240px)] flex-1 space-y-2.5'>
             <Sk className='h-2.5 w-full max-w-md rounded-full' />
             <Sk className='h-5 w-40' />
             <div className='flex flex-wrap items-center gap-2'>
+              <Sk className='h-6 w-44' />
               <Sk className='h-6 w-40' />
-              <Sk className='h-6 w-38' />
-              <Sk className='h-6 w-38' />
+              <Sk className='h-6 w-40' />
             </div>
             <Sk className='h-8 w-32 rounded-full' />
           </div>
-          <div className='flex w-full shrink-0 flex-col gap-2 border-t pt-3 sm:w-[220px] sm:border-t-0 sm:border-l sm:pt-0 sm:pl-5'>
+          <div className='flex w-full shrink-0 flex-col gap-2 border-t pt-3 @2xl/content:w-[220px] @2xl/content:border-t-0 @2xl/content:border-l @2xl/content:pt-0 @2xl/content:pl-5'>
             {repeat(3, (i) => (
               <Sk key={i} className='h-4 w-full' />
             ))}
@@ -66,14 +66,14 @@ export function OverviewSkeleton() {
               <Sk className='h-4 w-16' />
               <Sk className='mt-0.5 h-6 w-24' />
               <Sk className={i < 2 ? 'mt-0.5 h-4 w-32' : 'mt-0.5 h-4 w-24'} />
-              {i < 2 ? <Sk className='mt-2 h-9 w-full' /> : null}
+              <Sk className='mt-2 h-9 w-full' />
             </div>
           ))}
         </div>
       </SkPanel>
-      <div className='grid grid-cols-2 gap-3 lg:grid-cols-4'>
+      <div className='grid grid-cols-2 gap-3 @4xl/content:grid-cols-4'>
         {repeat(4, (i) => (
-          <Sk key={i} className='h-26 rounded-xl lg:h-24' />
+          <Sk key={i} className='h-24 rounded-xl' />
         ))}
       </div>
       <SkPanel>

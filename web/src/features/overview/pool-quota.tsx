@@ -144,9 +144,12 @@ function WindowCell({
           </div>
         </>
       ) : (
-        <div className='mt-0.5 text-[11px] text-muted-foreground'>
-          {win.key === 'fable' ? '无 Fable 窗口数据' : '暂无有效凭证'}
-        </div>
+        <>
+          <div className='mt-0.5 text-[11px] text-muted-foreground'>
+            {win.key === 'fable' ? '无 Fable 窗口数据' : '暂无有效凭证'}
+          </div>
+          <div aria-hidden className='mt-2 h-9' />
+        </>
       )}
     </div>
   )

@@ -112,6 +112,7 @@ describe('overview pool quota', () => {
     const html = renderToStaticMarkup(<PoolQuota vms={[]} />)
     expect(html.match(/无 Fable 窗口数据/g)).toHaveLength(1)
     expect(html.match(/暂无有效凭证/g)).toHaveLength(2)
+    expect(html.match(/mt-2 h-9/g)).toHaveLength(3)
   })
 
   it('keeps poolQuota cached across ordinary useNow ticks and invalidates at credential expiry', () => {

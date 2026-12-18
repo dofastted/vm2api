@@ -80,8 +80,11 @@ describe('overview cache wording', () => {
   it('renders static overview skeleton without pulse animation and matches responsive grids', () => {
     const html = renderToStaticMarkup(<OverviewSkeleton />)
     expect(html).not.toContain('animate-pulse')
+    expect(html).toContain('min-w-[min(100%,240px)]')
+    expect(html).toContain('@2xl/content:w-[220px]')
+    expect(html.match(/mt-2 h-9 w-full/g)).toHaveLength(3)
     expect(html).toContain('sm:grid-cols-3')
-    expect(html).toContain('grid-cols-2 gap-3 lg:grid-cols-4')
+    expect(html).toContain('grid-cols-2 gap-3 @4xl/content:grid-cols-4')
     expect(html).toContain('grid-cols-2 gap-px bg-border/60 xl:grid-cols-5')
   })
 })
