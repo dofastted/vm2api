@@ -2684,11 +2684,13 @@ impl PackageCommit<'_> {
             .tenant_owner
             .clone()
             .or_else(|| opts.owner_override.clone());
-        // The computer system a new slot is built as, before its computer and profile exist
-        // (as a create does): the package's `target_computer_os`, else its `computer_os`, `auto`
+        // A new slot whose computer this import builds (no identity in the package).
+        let fresh_identity = create && !imported_identity && !host_codex_create;
+        // The computer system that computer is built as, before it and its profile exist (as a
+        // create does): the package's `target_computer_os`, else its `computer_os`, `auto`
         // resolved by the slot's 3-OS draw; the record then carries both, like a create. Older
-        // packages name none and keep a Linux computer.
-        let pkg_computer_os: Option<&'static str> = if create && !pkg_is_codex {
+        // packages name none and keep a Linux computer; an imported identity keeps its own.
+        let pkg_computer_os: Option<&'static str> = if fresh_identity && !pkg_is_codex {
             let named = |k: &str| {
                 crate::machine_spec::normalize_computer_os(spec.vm.get(k).and_then(JsValue::as_str))
             };
@@ -2704,7 +2706,6 @@ impl PackageCommit<'_> {
         } else {
             None
         };
-        let fresh_identity = create && !imported_identity && !host_codex_create;
         let mut status = "stopped".to_string();
         let mut fingerprint_preserved = false;
         let mut prev_raw: Option<String> = None;
@@ -4145,7 +4146,7 @@ mod computer_system_import_tests {
             fn lifecycle(&self, _: JsObject) {}
         }
 
-        let import = |os: Option<&str>| {
+        let import = |os: Option<&str>, environment: Option<JsObject>| {
             let root = scratch("named-os");
             fs::create_dir_all(root.join("vms")).unwrap();
             let root_str = root.to_string_lossy().to_string();
@@ -4174,9 +4175,10 @@ mod computer_system_import_tests {
             if let Some(os) = os {
                 src.set("computer_os", os);
             }
-            let pkg = crate::package::build_vm_package(&src, None, None, None, None, 0);
+            let has_env = environment.is_some();
+            let pkg = crate::package::build_vm_package(&src, None, None, None, environment, 0);
             let spec = parse_vm_package(&JsValue::Object(pkg), false, true, 0).unwrap();
-            assert!(spec.environment.is_none());
+            assert_eq!(spec.environment.is_some(), has_env);
             let commit = PackageCommit {
                 project_root: &root_str,
                 store: &store,
@@ -4205,7 +4207,7 @@ mod computer_system_import_tests {
             runs[0].get(i + 1).cloned()
         };
 
-        let (mac, runs) = import(Some("macos"));
+        let (mac, runs) = import(Some("macos"), None);
         assert_eq!(os_arg(&runs).as_deref(), Some("macos"));
         assert_eq!(
             mac.get("target_computer_os").and_then(JsValue::as_str),
@@ -4232,7 +4234,7 @@ mod computer_system_import_tests {
         );
 
         // `auto` resolves to the system its profile draw picks, computer and profile agreeing.
-        let (auto, runs) = import(Some("auto"));
+        let (auto, runs) = import(Some("auto"), None);
         let target = auto
             .get("target_computer_os")
             .and_then(JsValue::as_str)
@@ -4251,7 +4253,7 @@ mod computer_system_import_tests {
         );
 
         // An older package: Linux computer, no system, no profile, as before.
-        let (old, runs) = import(None);
+        let (old, runs) = import(None, None);
         assert_eq!(os_arg(&runs), None);
         assert!(!old.contains_key("computer_os") && !old.contains_key("target_computer_os"));
         assert!(
@@ -4260,5 +4262,23 @@ mod computer_system_import_tests {
                 .is_none()
         );
         assert!(!old.contains_key("machine_profile"));
+
+        // A package that carries its identity builds no computer and keeps its own choice:
+        // `auto` is not resolved, no profile is derived for it.
+        let env = JsObject::new().with(
+            "fingerprint",
+            JsObject::new()
+                .with("hostname", "mbp-imported")
+                .with("guest_machine_id", "fedcba9876543210fedcba9876543210"),
+        );
+        let (kept, runs) = import(Some("auto"), Some(env));
+        assert!(runs.is_empty(), "no computer built: {runs:?}");
+        assert_eq!(kept.get("computer_os"), Some(&JsValue::from("auto")));
+        assert!(!kept.contains_key("target_computer_os"));
+        assert!(!kept.contains_key("machine_profile"));
+        assert_eq!(
+            kept.get("fingerprint").and_then(|f| f.get("hostname")),
+            Some(&JsValue::from("mbp-imported"))
+        );
     }
 }
