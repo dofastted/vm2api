@@ -218,6 +218,19 @@ const OUI_RE = /^[0-9a-f]{2}([:-]?)[0-9a-f]{2}\1[0-9a-f]{2}$/i
 const MACOS_VERSION_RE = /^[0-9]{2}\.[0-9]{1,2}(\.[0-9]{1,2})?$/
 const MACOS_BUILD_RE = /^[0-9]{2}[A-Z][0-9]{1,4}[a-z]?$/
 const MAC_SSD_RE = /AP(0256|0512|1024|2048|4096)/
+/** kin-computer `_X64_PART_RE`：Intel Core iN-xxxx 或 Xeon W-xxxx 型号。 */
+const X64_PART_RE = /(?:i\d|W)-\w+/
+/** kin-computer 自带的 macOS 版本池（版本 → Build），池外版本须自带同大版本的 Build。 */
+export const BUNDLED_MACOS_RELEASES: Record<string, string> = {
+  '15.8.2': '24H232',
+  '15.7.3': '24G419',
+  '14.8.4': '23J319',
+}
+const BUNDLED_MAJORS = new Set(
+  Object.keys(BUNDLED_MACOS_RELEASES).map((v) => Number(v.split('.')[0]))
+)
+/** kin-computer `_pc_processor`：只填线程时按 6 核计。 */
+const PC_DEFAULT_CORES = 6
 
 /** 单播 OUI：三字节、组播位为 0。 */
 export function isUnicastOui(raw: string): boolean {
@@ -275,6 +288,9 @@ export function specDraftErrors(d: SpecDraft): Record<string, string> {
     if (arm && chip && !chip.startsWith('Apple M'))
       e['hardware.chip_brand'] =
         'arm64 机型的芯片应为 Apple M 系列（如 Apple M2）'
+    if ((hw.arch ?? '').trim() === 'x64' && chip && !X64_PART_RE.test(chip))
+      e['hardware.chip_brand'] =
+        'x64 机型的芯片应写明 Intel Core iN-xxxx 或 Xeon W-xxxx 型号（如 Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz）'
     if (arm && eff === 0 && !e['hardware.cores_eff'])
       e['hardware.cores_eff'] = 'Apple 芯片至少有 1 个能效核'
     const threads = int(hw.threads)
@@ -297,17 +313,39 @@ export function specDraftErrors(d: SpecDraft): Record<string, string> {
       e['hardware.macos_build'] = '填写 Build 时也要填 macOS 版本'
     else if (build && !MACOS_BUILD_RE.test(build))
       e['hardware.macos_build'] = 'macOS Build 应形如 24G419'
+    // kin-computer `_resolve_version`：池内版本用自己的 Build；池外版本须填同大版本的 Build。
+    if (ver && MACOS_VERSION_RE.test(ver) && !e['hardware.macos_build']) {
+      const pooled = BUNDLED_MACOS_RELEASES[ver]
+      const major = Number(ver.split('.')[0])
+      if (pooled) {
+        if (build && build !== pooled)
+          e['hardware.macos_build'] = `macOS ${ver} 的 Build 是 ${pooled}`
+      } else if (!BUNDLED_MAJORS.has(major)) {
+        e['hardware.macos_version'] =
+          'kin-computer 只带 macOS 14 / 15 的版本数据'
+      } else if (!build) {
+        e['hardware.macos_build'] =
+          '内置版本池以外的 macOS 版本必须填写 Build（如 24G84）'
+      } else if (!build.startsWith(String(major + 9))) {
+        e['hardware.macos_build'] =
+          `Build 与 macOS ${ver} 不匹配（应以 ${major + 9} 开头）`
+      }
+    }
   } else {
     const cores = int(hw.cores)
     const threads = int(hw.threads)
+    const effCores =
+      cores == null ? PC_DEFAULT_CORES : Number.isNaN(cores) ? null : cores
     if (
-      cores != null &&
+      effCores != null &&
       threads != null &&
-      !Number.isNaN(cores) &&
       !Number.isNaN(threads) &&
-      threads < cores
+      threads < effCores
     )
-      e['hardware.threads'] = '线程数不能少于核心数'
+      e['hardware.threads'] =
+        cores == null
+          ? '线程数不能少于核心数（未填核心数时按 6 核计）'
+          : '线程数不能少于核心数'
   }
   if (d.macOui.trim() && !isUnicastOui(d.macOui))
     e.mac_oui = 'MAC 前缀应为三字节十六进制，且组播位为 0'
@@ -529,7 +567,11 @@ export function computerSourceBlockedReason(input: {
     return null
   if (input.source === 'custom_spec') {
     if (!input.specs.length) return '还没有自定义规格，请先到「规格」页添加'
-    return input.specId ? null : '请选择一个自定义规格'
+    if (!input.specId) return '请选择一个自定义规格'
+    // 选中后规格被删除：以最新列表为准，不提交过期 ID。
+    return input.specs.some((s) => s.id === input.specId)
+      ? null
+      : '所选自定义规格已不存在，请重新选择'
   }
   if (databaseCountForOs(input.database, input.computerOs) > 0) return null
   if (input.computerOs === 'macos')
@@ -561,4 +603,40 @@ export function canImportDatabase(
   report: { valid: boolean; entries: number } | null
 ): boolean {
   return !!report && report.valid && report.entries > 0
+}
+
+/**
+ * 建槽载荷里的 `locale`。自定义规格且用户没手动选语言时不发，让规格预设生效
+ * （优先级：本次手选 > 规格预设 > 全局默认）；其余来源与旧版一致，总是发。
+ */
+export function createLocaleField(input: {
+  source: ComputerSource
+  localeOverride: string | null
+  locale: string
+}): { locale?: string } {
+  if (input.source === 'custom_spec' && input.localeOverride == null) return {}
+  return { locale: input.locale }
+}
+
+/** 干跑预览对应的内容 + 导入方式指纹；任一变化，旧预览作废。 */
+export function importPreviewKey(
+  content: string,
+  mode: DatabaseImportMode
+): string {
+  let h = 0x811c9dc5
+  for (let i = 0; i < content.length; i++) {
+    h ^= content.charCodeAt(i)
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+  return `${mode}:${content.length}:${h.toString(16)}`
+}
+
+/** 预览响应仍然有效：是最新一次请求的回包，且内容与方式没变。 */
+export function previewStillCurrent(input: {
+  requestId: number
+  latestId: number
+  key: string
+  currentKey: string
+}): boolean {
+  return input.requestId === input.latestId && input.key === input.currentKey
 }

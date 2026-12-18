@@ -1760,6 +1760,7 @@ impl vm2_slot::package_import::PackageIdentity for PackageRest {
         _locale: &JsValue,
         _runtime: &str,
         _computer_os: Option<&str>,
+        _source: Option<&JsObject>,
     ) -> Result<JsObject, vm2_slot::package_import::PkgError> {
         Err(vm2_slot::package_import::PkgError {
             status: 500,
@@ -2530,8 +2531,17 @@ impl P6Runtime {
         if recent {
             return true;
         }
+        self.sticky_active(&self.node_key(vm_id))
+    }
+
+    /// `usageProbeActive` Codex branch: `hasLiveStickyForNode('codex_vm:<id>')`.
+    pub fn codex_sticky_active(&self, vm_id: &str) -> bool {
+        self.sticky_active(&format!("codex_vm:{vm_id}"))
+    }
+
+    fn sticky_active(&self, node_key: &str) -> bool {
         match serde_json::from_value::<scheduler_proto::StickyQuery>(
-            json!({ "node_key": self.node_key(vm_id), "limit": 1 }),
+            json!({ "node_key": node_key, "limit": 1 }),
         ) {
             Ok(q) => self.engine.query_sticky(&q).total > 0,
             Err(_) => false,
