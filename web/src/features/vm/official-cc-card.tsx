@@ -262,10 +262,10 @@ export function OfficialCcCard({
           body: JSON.stringify({ force: true, manual: true }),
         }
       ),
-    onMutate: async (targetVmId) => {
+    onMutate: (targetVmId) => {
       updateAwaitingStart(true)
       seen.current = ''
-      await qc.cancelQueries({
+      void qc.cancelQueries({
         queryKey: officialCcBootstrapQueryOptions(targetVmId).queryKey,
         exact: true,
       })
