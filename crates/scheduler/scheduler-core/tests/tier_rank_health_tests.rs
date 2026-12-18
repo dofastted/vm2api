@@ -4853,32 +4853,42 @@ async fn gemini_health_403_survives_drain_and_hydration() {
     assert_eq!(batch.credential_health_upserts.len(), 1);
     assert_eq!(batch.penalty_upserts.len(), 1);
     assert_eq!(batch.penalty_upserts[0].reason, "auth_error");
-    let restored = gemini_health_pool(&["a"]);
-    restored.hydrate_credential_health_states(&batch.credential_health_upserts);
-    assert!(!restored.live_snapshot().nodes[0].schedulable);
-    let probe = HealthObserveRequest {
-        node_key: "gemini_env:a".into(),
-        source: "kernel_health".into(),
-        http_status: Some(200),
-        eligibility: Some("eligible".into()),
-        ..Default::default()
-    };
-    restored.observe_health(probe);
-    assert!(!restored.live_snapshot().nodes[0].schedulable);
-    restored.unrest(UnrestRequest {
-        node_key: "gemini_env:a".into(),
-        credential_replaced: true,
-        ..Default::default()
-    });
-    assert!(restored.live_snapshot().nodes[0].schedulable);
-    assert_eq!(
-        restored
-            .drain_persistence(DrainRequest::default())
-            .unwrap()
-            .credential_health_deletes
-            .len(),
-        1
+    assert!(
+        batch.penalty_upserts[0].cooldown_until_ms
+            >= batch.penalty_upserts[0].updated_at_ms + 120_000
     );
+    // An operator may explicitly recover the same credential without replacing
+    // it. A restart must not reapply the old inference finding in either case.
+    for credential_replaced in [false, true] {
+        let restored = gemini_health_pool(&["a"]);
+        restored.hydrate_credential_health_states(&batch.credential_health_upserts);
+        assert!(!restored.live_snapshot().nodes[0].schedulable);
+        let probe = HealthObserveRequest {
+            node_key: "gemini_env:a".into(),
+            source: "kernel_health".into(),
+            http_status: Some(200),
+            eligibility: Some("eligible".into()),
+            observed_at_ms: Some(restored.now_ms()),
+            raw_json: Some(serde_json::json!({"runtime_ready": true})),
+            ..Default::default()
+        };
+        restored.observe_health(probe);
+        assert!(!restored.live_snapshot().nodes[0].schedulable);
+        restored.unrest(UnrestRequest {
+            node_key: "gemini_env:a".into(),
+            credential_replaced,
+            ..Default::default()
+        });
+        assert!(restored.live_snapshot().nodes[0].schedulable);
+        assert_eq!(
+            restored
+                .drain_persistence(DrainRequest::default())
+                .unwrap()
+                .credential_health_deletes
+                .len(),
+            1
+        );
+    }
 }
 
 #[tokio::test]
