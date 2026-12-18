@@ -1,17 +1,16 @@
 //! Model catalog endpoints (`GET /v1/models`, `/models`, `/v1beta/models`, and single-model `GET`).
 
+use super::percent_decode;
 use crate::proxy::{
-    GatewayDataPlane, GatewayHttpState, authenticate_and_peek_quota, current_time_ms,
-    is_model_allowed_by_key, localized_error_response,
+    GatewayDataPlane, GatewayHttpState, authenticate_and_peek_quota, localized_error_response,
 };
 use axum::Json;
-use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
-use gateway_store::{ApiKeyAuthRecord, FleetSnapshotStore};
-use scheduler_proto::{ModelFamily, NodeType, PoolBindingMode, PoolConfig};
+use gateway_store::ApiKeyAuthRecord;
+use scheduler_proto::{NodeType, PoolBindingMode, PoolConfig};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;

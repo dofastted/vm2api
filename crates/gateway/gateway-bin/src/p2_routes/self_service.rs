@@ -1,17 +1,19 @@
 //! Pure-Rust Base64, IANA TZif midnight math, cursor codecs, and `/v1/me/{quota,usage}` routes.
 
 use crate::proxy::{
-    GatewayDataPlane, GatewayHttpState, current_time_ms, extract_api_key_token_with_uri,
-    localized_error_response,
+    GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, current_time_ms,
+    extract_api_key_token_with_uri, localized_error_response,
 };
 use axum::Json;
+use axum::http::header::{self, HeaderValue};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use gateway_ir::WireProtocol;
 use gateway_store::{
-    ApiKeyAuthRecord, KeyRecentCursor, KeyUsagePeriodSpec, WINDOW_1D_MS, WINDOW_5H_MS,
-    WINDOW_7D_MS, check_api_key_quota,
+    ApiKeyAuthRecord, KeyRecentCursor, KeyUsagePeriodSpec, QuotaCheckVerdict, WINDOW_1D_MS,
+    WINDOW_5H_MS, WINDOW_7D_MS, check_api_key_quota,
 };
+use gateway_upstream::format_utc_rfc3339_ms;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -483,7 +485,7 @@ pub(super) fn parse_query_params(query: Option<&str>) -> HashMap<String, String>
     map
 }
 
-fn percent_decode(input: &str) -> String {
+pub(super) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;

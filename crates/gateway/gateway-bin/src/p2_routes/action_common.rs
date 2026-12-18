@@ -4,14 +4,13 @@
 use crate::decompress::{DecompressError, decompress_request_body_if_encoded};
 use crate::handover::InflightGuard;
 use crate::proxy::{
-    GatewayDataPlane, GatewayHttpState, GatewayRateLimiter, current_time_ms,
-    extract_api_key_token_with_uri, extract_client_ip, extract_device_id,
-    flatten_headers_lowercase, localized_error_response,
+    GatewayDataPlane, GatewayHttpState, current_time_ms, extract_api_key_token_with_uri,
+    extract_client_ip, extract_device_id, flatten_headers_lowercase, localized_error_response,
 };
 use axum::Json;
 use axum::extract::Request;
 use axum::http::header::{self, HeaderValue};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use compact_str::CompactString;
@@ -19,7 +18,7 @@ use gateway_ir::{AttemptIdMap, WireProtocol};
 use gateway_risk::{PreDispatchDecision, PreDispatchInput};
 use gateway_store::{
     ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, MASTER_API_KEY_ID, PANEL_SESSION_KEY_PREFIX,
-    QuotaCheckVerdict, UsageLogRow, VmRuntimeRecord,
+    QuotaCheckVerdict, StoreError, UsageLogRow, VmRuntimeRecord, check_api_key_quota,
 };
 use gateway_upstream::{
     DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ImageUsageInput,
@@ -34,6 +33,7 @@ use scheduler_proto::{
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 

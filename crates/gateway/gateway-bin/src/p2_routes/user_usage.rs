@@ -10,12 +10,10 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
-use gateway_store::{
-    ApiKeyAuthRecord, FleetSnapshotStore, NO_ELIGIBLE_NODE_SENTINEL, VmRuntimeRecord,
-};
+use gateway_store::{ApiKeyAuthRecord, FleetSnapshotStore, NO_ELIGIBLE_NODE_SENTINEL};
 use scheduler_proto::{
-    AcquireRequest, ApiKeyScope, BackendNodeConfig, ModelFamily, NodeKey, NodeType, PoolConfig,
-    Provider, SelectedNodeInfo,
+    AcquireRequest, ApiKeyScope, BackendNodeConfig, ModelFamily, NodeKey, NodeType,
+    PoolBindingMode, PoolConfig, Provider, ScheduleError, SelectedNodeInfo,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;

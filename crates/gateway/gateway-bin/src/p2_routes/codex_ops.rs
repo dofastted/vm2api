@@ -23,7 +23,7 @@ use axum::response::{IntoResponse, Response};
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
 use gateway_sanitize::redactor::NativeRedactor;
-use gateway_store::{ApiKeyAuthRecord, FleetSnapshotStore, VmRuntimeRecord};
+use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::LeaseGuard;
 use scheduler_proto::{ErrorClass, ModelFamily, NodeKey};
 use serde_json::{Value, json};

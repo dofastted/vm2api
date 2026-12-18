@@ -38,20 +38,19 @@ use codex_ops::{
     execute_codex_account_op_with_failover,
 };
 
-use image_bridge::map_remote_image_materialize_error;
-pub(crate) use image_bridge::{
-    ImageBridgeError, ImageBridgeRendered, ImageBridgeTurn, images_request_from_turn,
-    materialize_images_request_body, render_image_model_answer, render_image_model_stream_error,
+#[cfg(test)]
+use image_bridge::render_image_model_stream_error;
+use image_bridge::{
+    ImageBridgeRendered, images_request_from_turn, map_remote_image_materialize_error,
+    materialize_images_request_body, render_image_model_answer,
 };
 
 #[cfg(test)]
 use image_params::parse_aspect_or_size_to_agy_ratio;
-pub(crate) use image_params::{
-    MultipartField, extract_codex_image_stream_usage, forward_codex_image_quota_headers,
-    split_multipart_form,
-};
+pub(crate) use image_params::split_multipart_form;
 use image_params::{
-    body_has_gif_data_url, canonicalize_gemini_image_model, is_gemini_routed_image_model,
+    body_has_gif_data_url, canonicalize_gemini_image_model, extract_codex_image_stream_usage,
+    forward_codex_image_quota_headers, is_gemini_routed_image_model,
     normalize_gemini_image_outbound_body,
 };
 pub use image_params::{is_multipart_form_data, normalize_image_edit_body};
@@ -72,7 +71,7 @@ pub use self_service::{
     encode_base64url_nopad, encode_cursor, handle_me_quota, handle_me_usage, report_timezone,
     zoned_day_start_ms,
 };
-use self_service::{parse_iso_timestamp, parse_query_params};
+use self_service::{parse_iso_timestamp, parse_query_params, percent_decode};
 
 pub use user_usage::handle_user_usage;
 #[cfg(test)]

@@ -31,7 +31,7 @@ use bytes::Bytes;
 use compact_str::CompactString;
 use gateway_ir::WireProtocol;
 use gateway_sanitize::redactor::NativeRedactor;
-use gateway_store::{ApiKeyAuthRecord, FleetSnapshotStore, VmRuntimeRecord};
+use gateway_store::{ApiKeyAuthRecord, VmRuntimeRecord};
 use gateway_upstream::LeaseGuard;
 use scheduler_proto::{ModelFamily, NodeKey, NodeType};
 use serde_json::{Value, json};
