@@ -185,6 +185,7 @@ pub(super) struct NativeAnthropicFinalizeArgs<'a> {
     pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
     pub(super) effective_fast_mode: bool,
     pub(super) jev_state: &'a Option<String>,
+    pub(super) intercept: &'a Option<String>,
     pub(super) started_at: Instant,
     pub(super) deadline: Instant,
     pub(super) inflight_token: &'a Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -231,6 +232,7 @@ pub(super) struct CollectedNonStreamFinalizeArgs<'a> {
     pub(super) effective_cache_ttl: Option<ProtoCacheTtl>,
     pub(super) effective_fast_mode: bool,
     pub(super) jev_state: &'a Option<String>,
+    pub(super) intercept: &'a Option<String>,
     pub(super) started_at: Instant,
     pub(super) deadline: Instant,
     pub(super) inflight_token: &'a Option<Arc<dyn std::any::Any + Send + Sync>>,
@@ -276,6 +278,7 @@ impl FailoverRunner {
             effective_cache_ttl,
             effective_fast_mode,
             jev_state,
+            intercept,
             started_at,
             deadline,
             inflight_token,
@@ -330,7 +333,7 @@ impl FailoverRunner {
                 .await;
             {
                 let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
                 self.remember_vm2_upstream_refusal_bounded(
                     inbound_body_json.clone(),
                     flatten_headers_lowercase(&ctx.headers),
@@ -458,6 +461,7 @@ impl FailoverRunner {
                 log_cfg,
                 outbound_capture: attempt_outbound_capture,
                 response_capture,
+                intercept: intercept.clone(),
             },
         )
         .await;
@@ -512,6 +516,7 @@ impl FailoverRunner {
             effective_cache_ttl,
             effective_fast_mode,
             jev_state,
+            intercept,
             started_at,
             deadline,
             inflight_token,
@@ -598,7 +603,7 @@ impl FailoverRunner {
                 .await;
             {
                 let allow_device_ban = refusal_marker != "refusal:reasoning_extraction"
-                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
                 self.remember_vm2_upstream_refusal_bounded(
                     inbound_body_json.clone(),
                     flatten_headers_lowercase(&ctx.headers),
@@ -767,6 +772,7 @@ impl FailoverRunner {
                         log_cfg,
                         outbound_capture: attempt_outbound_capture,
                         response_capture,
+                        intercept: intercept.clone(),
                     },
                 )
                 .await;

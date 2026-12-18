@@ -140,7 +140,7 @@ impl std::fmt::Display for SpecError {
 // `reject_fixed_identifiers`, `_check_strings`), so whatever is stored here also passes there.
 
 /// Credential key names (normalised; a key also matches when it ends with `_<name>`).
-const SECRET_KEYS: [&str; 18] = [
+const SECRET_KEYS: [&str; 19] = [
     "api_key",
     "apikey",
     "token",
@@ -152,6 +152,7 @@ const SECRET_KEYS: [&str; 18] = [
     "passwd",
     "passphrase",
     "secret",
+    "secret_key",
     "client_secret",
     "cookie",
     "cookies",
@@ -239,11 +240,16 @@ static UUID_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
         .expect("static regex")
 });
-static HEX_RUN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"[0-9A-Fa-f:-]+").expect("static regex"));
+/// A full 6-byte MAC anywhere in a string: hex-bounded only, so a `-` glued prefix
+/// (`lab-02:00:…`, `PC-02-00-…`) does not hide it; any mix of `:` / `-` separators counts
+/// (kin-computer `_FULL_MAC_RE` takes mixed separators too). A 3-byte OUI never matches.
 static FULL_MAC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$").expect("static regex")
+    Regex::new(r"(?:^|[^0-9A-Fa-f])(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}(?:$|[^0-9A-Fa-f])")
+        .expect("static regex")
 });
+/// kin-computer `_ENV_HEAD_RE`: the key of a `KEY=value` string.
+static ENV_HEAD: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$").expect("static regex"));
 static VIRT_MARKER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"(?i)qemu|kvm|bochs|seabios|virtual|vmware|vbox|parallels|\bxen\b|hyper-v|innotek|docker",
@@ -392,10 +398,16 @@ fn inspect_at(v: &Value, path: &str, depth: usize) -> Result<(), SpecError> {
             if secret_value(s) {
                 return Err(secret_error(path));
             }
-            if s.split_once('=')
-                .is_some_and(|(head, _)| forbidden_env_key(head))
-            {
-                return Err(forbidden_error(path));
+            // kin-computer `scan_secrets`: a `KEY=value` whose key is a credential name is a
+            // secret (checked before the host-key rule; neither key nor value is echoed).
+            if let Some((head, _)) = s.split_once('=') {
+                let head = head.trim();
+                if ENV_HEAD.is_match(head) && sensitive_key(head) {
+                    return Err(secret_error(path));
+                }
+                if forbidden_env_key(head) {
+                    return Err(forbidden_error(path));
+                }
             }
             Ok(())
         }
@@ -442,13 +454,13 @@ fn is_placeholder(s: &str) -> bool {
 /// 6-byte MAC, no UUID, no control characters, at most 256 characters, no virtualisation marker,
 /// and (macOS) no empty or placeholder value. Messages name the path, never the value.
 fn has_fixed_identifier(s: &str) -> bool {
-    HEX_RUN.find_iter(s).any(|m| FULL_MAC.is_match(m.as_str())) || UUID_TEXT.is_match(s)
+    FULL_MAC.is_match(s) || UUID_TEXT.is_match(s)
 }
 
 fn check_strings(v: &Value, path: &str, placeholders: bool) -> Result<(), String> {
     match v {
         Value::String(s) => {
-            if HEX_RUN.find_iter(s).any(|m| FULL_MAC.is_match(m.as_str())) {
+            if FULL_MAC.is_match(s) {
                 return Err(format!(
                     "{path} 含完整 MAC 地址；只能填 3 字节 MAC 前缀，其余每槽派生"
                 ));
@@ -685,6 +697,7 @@ const SPEC_MAC_HW: &[(&str, F)] = &[
     ("ssd_model", F::Str(64)),
     ("macos_version", F::Str(16)),
     ("macos_build", F::Str(16)),
+    ("min_macos", F::Str(16)),
     ("board_id", F::Str(64)),
     ("boot_rom_version", F::Str(96)),
 ];
@@ -921,6 +934,20 @@ pub const BUNDLED_MACOS_RELEASES: [(&str, &str, &str, &str); 3] = [
 /// `15.7.3` → `[15, 7, 3]` (kin-computer `_ver`).
 fn version_tuple(v: &str) -> Vec<u32> {
     v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+}
+
+fn bundled_product_versions() -> Vec<String> {
+    BUNDLED_MACOS_RELEASES
+        .iter()
+        .map(|(v, _, _, _)| (*v).to_string())
+        .collect()
+}
+
+/// kin-computer `_resolve_version` without a pinned release: some release of the pool is at
+/// least `min_macos`.
+fn pool_has_release_for(pool: &[String], min_macos: &str) -> bool {
+    let floor = version_tuple(min_macos);
+    pool.iter().any(|v| version_tuple(v) >= floor)
 }
 
 /// kin-computer `_validate_versions` `kernel_date`: `Sun Oct 11 23:36:58 PDT 2026` (month, day
@@ -1540,11 +1567,9 @@ pub fn sanitize_database(input: &ParsedInput) -> DbReport {
                 ouis.push(v);
             }
         }
-        if let Some(w) = root.get("arch_weights") {
-            if let Err(m) = arch_weights_cover(w, &mac) {
-                r.errors.push(json!({ "index": null, "message": m }));
-            }
-        }
+        // `arch_weights` against the templates and `min_macos` against the release pool are
+        // checked on the merged database an import would leave (an append may add the arch the
+        // weights point at): [`ComputerSpecStore::check_final_database`] (Codex round 3).
         let mut corpus = Map::new();
         corpus.insert("schema_version".into(), json!(2));
         corpus.insert("profiles".into(), Value::Array(mac));
@@ -1856,6 +1881,33 @@ fn check_spec_hardware(os: &str, hw: &Map<String, Value>) -> Result<(), SpecErro
                 ));
             }
         }
+        // kin-computer `_resolve_version` (K:612-672): an explicit release may not be older than
+        // the model's `min_macos`; without one, the bundled pool needs a release new enough.
+        if hw.contains_key("min_macos") {
+            let min = text("min_macos");
+            if !MIN_MACOS.is_match(min) {
+                return Err(field_error(
+                    "hardware.min_macos",
+                    "最低 macOS 版本应形如 12.4",
+                ));
+            }
+            if hw.contains_key("macos_version") {
+                if version_tuple(text("macos_version")) < version_tuple(min) {
+                    return Err(field_error(
+                        "hardware.macos_version",
+                        format!("macOS 版本早于该机型的最低版本 {min}"),
+                    ));
+                }
+            } else if !pool_has_release_for(&bundled_product_versions(), min) {
+                return Err(field_error(
+                    "hardware.min_macos",
+                    format!(
+                        "kin-computer 内置版本池（{}）里没有不低于 {min} 的 macOS 版本",
+                        bundled_product_versions().join(" / ")
+                    ),
+                ));
+            }
+        }
         // kin-computer `_resolve_version`: a bundled release keeps its own build; any other
         // release needs a build of the same major, and only majors in the pool are known.
         if hw.contains_key("macos_version") {
@@ -1956,6 +2008,7 @@ pub fn spec_kin_file(doc: &Value) -> Value {
             "ssd_model",
             "board_id",
             "boot_rom_version",
+            "min_macos",
         ] {
             put(k, s(k));
         }
@@ -2136,7 +2189,10 @@ fn storage_corrupt() -> SpecError {
 }
 
 /// The shared database as this store writes it: `macos` / `pc` sections (absent = empty)
-/// whose `entries` are `{id, profile}` objects. Anything else is damage.
+/// whose `entries` are `{id, profile}` objects; `stripped_fields` (when present) a map of
+/// non-negative counts; the macOS extras (when present) `macos_versions` objects with a string
+/// `product_version`, `apple_ouis` strings and `arch_weights` integers. Anything else is damage
+/// (Codex round 3 P2-6), never silently replaced by the next append.
 fn database_shape_ok(doc: &Value) -> bool {
     let Some(o) = doc.as_object() else {
         return false;
@@ -2144,7 +2200,11 @@ fn database_shape_ok(doc: &Value) -> bool {
     if !o.contains_key("macos") && !o.contains_key("pc") {
         return false;
     }
-    ["macos", "pc"].iter().all(|k| match o.get(*k) {
+    let counts_ok = o.get("stripped_fields").is_none_or(|v| {
+        v.as_object()
+            .is_some_and(|m| m.values().all(|n| n.as_u64().is_some()))
+    });
+    let sections_ok = ["macos", "pc"].iter().all(|k| match o.get(*k) {
         None => true,
         Some(Value::Object(sec)) => match sec.get("entries") {
             None => true,
@@ -2155,7 +2215,24 @@ fn database_shape_ok(doc: &Value) -> bool {
             Some(_) => false,
         },
         Some(_) => false,
-    })
+    });
+    let mac = o.get("macos").and_then(Value::as_object);
+    let extra_ok = |k: &str, ok: &dyn Fn(&Value) -> bool| mac.and_then(|m| m.get(k)).is_none_or(ok);
+    counts_ok
+        && sections_ok
+        && extra_ok("macos_versions", &|v| {
+            v.as_array().is_some_and(|a| {
+                a.iter()
+                    .all(|x| x.get("product_version").is_some_and(Value::is_string))
+            })
+        })
+        && extra_ok("apple_ouis", &|v| {
+            v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
+        })
+        && extra_ok("arch_weights", &|v| {
+            v.as_object()
+                .is_some_and(|m| m.values().all(|n| n.as_i64().is_some()))
+        })
 }
 
 /// A stored spec: `id`, `name`, `os` strings and a `hardware` object.
@@ -2661,14 +2738,8 @@ impl ComputerSpecStore {
         }))
     }
 
-    /// Validate, sanitise and add (or replace by system) templates in the shared database.
-    /// Refusals (secrets, bad entries, over the limit) write nothing.
-    pub fn import_database(
-        &self,
-        actor: Option<&str>,
-        body: &Value,
-        now: &str,
-    ) -> Result<ImportOutcome, SpecError> {
+    /// Envelope scan, `mode` and the sanitised report of an import body.
+    fn intake(body: &Value) -> Result<(ImportMode, DbReport), SpecError> {
         // The scan covers the envelope too (a token next to the content is still a token).
         let mut envelope = body.clone();
         if let Some(o) = envelope.as_object_mut() {
@@ -2678,7 +2749,18 @@ impl ComputerSpecStore {
         let mode = ImportMode::parse(body.get("mode"))?;
         let content = body.get("content").cloned().unwrap_or(Value::Null);
         let parsed = parse_database_input(&content)?;
-        let report = sanitize_database(&parsed);
+        Ok((mode, sanitize_database(&parsed)))
+    }
+
+    /// Validate, sanitise and add (or replace by system) templates in the shared database.
+    /// Refusals (secrets, bad entries, over the limit) write nothing.
+    pub fn import_database(
+        &self,
+        actor: Option<&str>,
+        body: &Value,
+        now: &str,
+    ) -> Result<ImportOutcome, SpecError> {
+        let (mode, report) = Self::intake(body)?;
         if !report.valid() {
             let mut e = SpecError::new(
                 400,
@@ -2694,14 +2776,42 @@ impl ComputerSpecStore {
             return Err(e);
         }
         let _g = self.lock();
-        let mut db = self.database()?;
-        let mut out = ImportOutcome {
-            mode,
-            added: 0,
-            duplicates: 0,
-            replaced: 0,
-            report: report.clone(),
-        };
+        let (mut db, out) = Self::merge_import(self.database()?, report, mode, now, actor)?;
+        db["updated_at"] = json!(now);
+        db["updated_by"] = json!(actor);
+        self.write_json(&self.db_path(), &db)?;
+        Ok(out)
+    }
+
+    /// Dry run of [`Self::import_database`]: the report of the submitted content plus what the
+    /// import would refuse on the stored database in the requested `mode` (`append` by
+    /// default): `arch_weights`, `min_macos` against the release pool, size and count limits
+    /// (Codex round 3). Nothing is stored.
+    pub fn preview_database(&self, body: &Value) -> Result<DbReport, SpecError> {
+        let (mode, mut report) = Self::intake(body)?;
+        if report.entries() > 0 {
+            let db = self.database()?;
+            match Self::merge_import(db, report.clone(), mode, "", None) {
+                Ok(_) => {}
+                Err(e) if e.status >= 500 => return Err(e),
+                Err(e) => report
+                    .errors
+                    .push(json!({ "index": null, "message": e.message })),
+            }
+        }
+        Ok(report)
+    }
+
+    /// `db` with the report's templates added (`append`) or swapped in by system (`replace`),
+    /// then checked as the file kin-computer reads. The import and its dry run both judge this
+    /// result, so they cannot disagree.
+    fn merge_import(
+        mut db: Value,
+        report: DbReport,
+        mode: ImportMode,
+        now: &str,
+        actor: Option<&str>,
+    ) -> Result<(Value, ImportOutcome), SpecError> {
         let incoming: [(&str, Vec<Value>); 2] = [
             (
                 "macos",
@@ -2723,6 +2833,13 @@ impl ComputerSpecStore {
                     .unwrap_or_default(),
             ),
         ];
+        let mut out = ImportOutcome {
+            mode,
+            added: 0,
+            duplicates: 0,
+            replaced: 0,
+            report,
+        };
         for (kind, profiles) in incoming {
             if profiles.is_empty() {
                 continue;
@@ -2763,7 +2880,7 @@ impl ComputerSpecStore {
             }
             section.insert("entries".into(), Value::Array(entries));
             if kind == "macos" {
-                Self::merge_mac_extras(&mut section, report.macos_corpus.as_ref());
+                Self::merge_mac_extras(&mut section, out.report.macos_corpus.as_ref());
             }
             db[kind] = Value::Object(section);
         }
@@ -2789,22 +2906,25 @@ impl ComputerSpecStore {
                 ));
             }
         }
-        let mut stripped: BTreeMap<String, usize> = db
-            .get("stripped_fields")
-            .and_then(|v| serde_json::from_value(v.clone()).ok())
-            .unwrap_or_default();
-        for (k, n) in &report.dropped.stripped {
+        // Checked on load (`database_shape_ok`): a damaged count map is an error, never
+        // replaced by this import's counts (Codex round 3 P2-6).
+        let mut stripped: BTreeMap<String, usize> = match db.get("stripped_fields") {
+            None => BTreeMap::new(),
+            Some(v) => serde_json::from_value(v.clone()).map_err(|_| storage_corrupt())?,
+        };
+        for (k, n) in &out.report.dropped.stripped {
             *stripped.entry(k.clone()).or_default() += n;
         }
         db["stripped_fields"] = json!(stripped);
-        db["updated_at"] = json!(now);
-        db["updated_by"] = json!(actor);
-        self.write_json(&self.db_path(), &db)?;
-        Ok(out)
+        Ok((db, out))
     }
 
     /// What kin-computer checks across the whole macOS corpus, on the result about to be saved
-    /// (an import or a deletion may leave `arch_weights` pointing at no template).
+    /// (an import or a deletion may leave `arch_weights` pointing at no template): the weights
+    /// cover an arch the templates have, and every template's `min_macos` has a release in the
+    /// effective pool — the database's own `macos_versions`, else kin-computer's bundled
+    /// releases (kin-computer `load_mac_corpus` / `_resolve_version`, K:617-625, 797-799).
+    /// Database templates never pin a release (`macos_product_version` is not kept).
     fn check_final_database(db: &Value) -> Result<(), SpecError> {
         let profiles: Vec<Value> = entries_of(db, "macos")
             .iter()
@@ -2813,6 +2933,38 @@ impl ComputerSpecStore {
         if let Some(w) = db["macos"].get("arch_weights") {
             arch_weights_cover(w, &profiles)
                 .map_err(|m| SpecError::new(400, "invalid_database", m))?;
+        }
+        let own: Vec<String> = db["macos"]
+            .get("macos_versions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.get("product_version").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        let pool = if own.is_empty() {
+            bundled_product_versions()
+        } else {
+            own
+        };
+        for p in &profiles {
+            let Some(min) = p.get("min_macos").and_then(Value::as_str) else {
+                continue;
+            };
+            if !pool_has_release_for(&pool, min) {
+                let model = p
+                    .get("model_identifier")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?");
+                return Err(SpecError::new(
+                    400,
+                    "invalid_database",
+                    format!(
+                        "macOS 模板 {model} 的 min_macos {min} 高于版本池中的所有版本（{}；未带 macos_versions 时用 kin-computer 内置版本池），kin-computer 会拒收整个库",
+                        pool.join(" / ")
+                    ),
+                ));
+            }
         }
         Ok(())
     }
@@ -3631,6 +3783,9 @@ pub fn parse_packaged_source(v: &Value) -> Result<PackagedSource, SpecError> {
             section.insert("entries".into(), Value::Array(entries));
             let mut doc = json!({ "id": SHARED_DB_ID, "name": name });
             doc[kind] = Value::Object(section);
+            // A packaged corpus is the whole corpus: `arch_weights` and `min_macos` are judged
+            // on it as on a saved database.
+            ComputerSpecStore::check_final_database(&doc)?;
             doc
         }
     };
@@ -5025,14 +5180,18 @@ mod tests {
     fn arch_weights_must_cover_the_final_template_set() {
         let (mac, _) = first_mac();
         assert_eq!(mac["arch"], "arm64");
-        let m = refused(
-            json!({ "arch_weights": { "arm64": 0, "x64": 100 }, "profiles": [mac.clone()] }),
-        );
-        assert!(m.contains("arch_weights"), "{m}");
-
+        // Checked on the merged set an import leaves (round 3): on an empty database the dry
+        // run and the import both refuse it.
         let root = scratch("arch");
         let store = ComputerSpecStore::new(&root);
         let now = "2026-01-01T00:00:00.000Z";
+        let only_arm = json!({ "content": json!({ "arch_weights": { "arm64": 0, "x64": 100 },
+            "profiles": [mac.clone()] }).to_string() });
+        let r = store.preview_database(&only_arm).unwrap();
+        let m = r.errors[0]["message"].as_str().unwrap_or("").to_string();
+        assert!(!r.valid() && m.contains("arch_weights"), "{m}");
+        assert!(store.import_database(None, &only_arm, now).is_err());
+
         let x64: Value = serde_json::from_str::<Value>(MAC_SAMPLE).unwrap()["profiles"]
             .as_array()
             .unwrap()
@@ -5284,5 +5443,327 @@ mod tests {
         let mut h = base.clone();
         h["threads"] = json!(6);
         assert!(sanitize_spec_input(&pc(h)).is_ok());
+    }
+
+    // ------------------------------------------------------------------ Codex round 3
+
+    const NOW: &str = "2026-01-01T00:00:00.000Z";
+
+    /// A complete `macos_versions` entry for one of kin-computer's bundled releases.
+    fn bundled_version(pv: &str) -> Value {
+        let (_, ver) = first_mac();
+        let (_, build, darwin, marketing) = BUNDLED_MACOS_RELEASES
+            .iter()
+            .find(|(v, _, _, _)| *v == pv)
+            .copied()
+            .unwrap();
+        let mut v = ver;
+        v["product_version"] = json!(pv);
+        v["build_version"] = json!(build);
+        v["darwin_release"] = json!(darwin);
+        v["marketing"] = json!(marketing);
+        v
+    }
+
+    fn with_min_macos(min: &str) -> Value {
+        let (mut mac, _) = first_mac();
+        mac["min_macos"] = json!(min);
+        mac
+    }
+
+    fn x64_profile() -> Value {
+        serde_json::from_str::<Value>(MAC_SAMPLE).unwrap()["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["arch"] == "x64")
+            .cloned()
+            .unwrap()
+    }
+
+    fn import_body(content: &Value, mode: Option<&str>) -> Value {
+        let mut b = json!({ "content": content.to_string() });
+        if let Some(m) = mode {
+            b["mode"] = json!(m);
+        }
+        b
+    }
+
+    /// Preview and import agree, and a refusal writes nothing.
+    fn assert_refused_everywhere(store: &ComputerSpecStore, root: &Path, body: &Value) {
+        let before = fs::read(root.join("database.json")).ok();
+        let r = store.preview_database(body).unwrap();
+        assert!(!r.valid(), "preview accepted: {body}");
+        let e = store.import_database(None, body, NOW).unwrap_err();
+        assert_eq!(e.status, 400, "{e:?}");
+        assert_eq!(fs::read(root.join("database.json")).ok(), before);
+    }
+
+    fn assert_accepted_everywhere(store: &ComputerSpecStore, body: &Value) {
+        let r = store.preview_database(body).unwrap();
+        assert!(r.valid(), "preview refused: {:?}", r.errors);
+        store
+            .import_database(None, body, NOW)
+            .unwrap_or_else(|e| panic!("import refused: {e:?}"));
+    }
+
+    /// Round 3 P1-1 ①: a template whose `min_macos` is newer than every release of the
+    /// database's own `macos_versions` pool is refused (kin-computer refuses the whole corpus).
+    #[test]
+    fn r3_min_macos_newer_than_the_own_pool_is_refused() {
+        let root = scratch("r3-minos-own");
+        let store = ComputerSpecStore::new(&root);
+        let content = json!({
+            "macos_versions": [bundled_version("14.8.4")],
+            "profiles": [with_min_macos("15.0")],
+        });
+        assert_refused_everywhere(&store, &root, &import_body(&content, None));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Round 3 P1-1 ②: without `macos_versions` the bundled pool (15.8.2 / 15.7.3 / 14.8.4)
+    /// decides, for a database template and for a hand-filled spec.
+    #[test]
+    fn r3_min_macos_newer_than_the_bundled_pool_is_refused() {
+        let root = scratch("r3-minos-bundled");
+        let store = ComputerSpecStore::new(&root);
+        let content = json!({ "profiles": [with_min_macos("16.0")] });
+        assert_refused_everywhere(&store, &root, &import_body(&content, None));
+        // A spec without a release: the bundled pool has nothing new enough.
+        let mut s = mac_spec("Air");
+        let hw = s["hardware"].as_object_mut().unwrap();
+        hw.remove("macos_version");
+        hw.remove("macos_build");
+        hw.insert("min_macos".into(), json!("16.0"));
+        let e = sanitize_spec_input(&s).unwrap_err();
+        assert_eq!(
+            (e.status, e.path.as_deref()),
+            (400, Some("hardware.min_macos"))
+        );
+        assert!(store.create_spec(None, &s, NOW).is_err());
+        // A spec whose explicit release is older than its min_macos (kin-computer K:672).
+        let mut s = mac_spec("Air");
+        s["hardware"]["min_macos"] = json!("15.8");
+        let e = sanitize_spec_input(&s).unwrap_err();
+        assert_eq!(e.status, 400, "{e:?}");
+        // A malformed min_macos.
+        let mut s = mac_spec("Air");
+        s["hardware"]["min_macos"] = json!("fifteen");
+        assert!(sanitize_spec_input(&s).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Round 3 P1-1 ③: a pool with a new enough release passes (own pool, bundled pool, spec).
+    #[test]
+    fn r3_min_macos_with_a_new_enough_release_passes() {
+        let root = scratch("r3-minos-ok");
+        let store = ComputerSpecStore::new(&root);
+        let own = json!({
+            "macos_versions": [bundled_version("14.8.4"), bundled_version("15.7.3")],
+            "profiles": [with_min_macos("15.0")],
+        });
+        assert_accepted_everywhere(&store, &import_body(&own, Some("replace")));
+        let bundled = json!({ "profiles": [with_min_macos("15.0")] });
+        let root2 = scratch("r3-minos-ok2");
+        let store2 = ComputerSpecStore::new(&root2);
+        assert_accepted_everywhere(&store2, &import_body(&bundled, None));
+        let mut s = mac_spec("Air");
+        let hw = s["hardware"].as_object_mut().unwrap();
+        hw.remove("macos_version");
+        hw.remove("macos_build");
+        hw.insert("min_macos".into(), json!("15.0"));
+        let b = sanitize_spec_input(&s).unwrap();
+        assert_eq!(b.hardware["min_macos"], "15.0");
+        let (doc, _) = store.create_spec(None, &s, NOW).unwrap();
+        assert_eq!(spec_kin_file(&doc)["min_macos"], "15.0");
+        let mut s = mac_spec("Air");
+        s["hardware"]["min_macos"] = json!("15.7");
+        assert!(sanitize_spec_input(&s).is_ok());
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(root2);
+    }
+
+    /// Round 3 P1-2: `secret_key` is a credential key, and `KEY=value` text whose key is a
+    /// credential name is a secret (before the forbidden-host-key rule), never echoed.
+    #[test]
+    fn r3_secret_key_and_credential_assignments_are_refused_without_echo() {
+        let (mac, _) = first_mac();
+        let mut dimm = mac.clone();
+        dimm["dimm_parts"] = json!({ "secretKey": "x" });
+        let mut client = mac.clone();
+        client["marketing_name"] = json!("clientSecret=placeholder");
+        let mut openai = mac.clone();
+        openai["marketing_name"] = json!("OPENAI_API_KEY=placeholder");
+        let mut anthropic = mac.clone();
+        anthropic["marketing_name"] = json!("ANTHROPIC_API_KEY=placeholder");
+        for (case, p, secret) in [
+            ("dimm_parts.secretKey", dimm, "secretKey"),
+            ("clientSecret=", client, "clientSecret"),
+            ("OPENAI_API_KEY=", openai, "OPENAI_API_KEY"),
+            ("ANTHROPIC_API_KEY=", anthropic, "ANTHROPIC_API_KEY"),
+        ] {
+            let e =
+                parse_database_input(&json!({ "profiles": [p] }).to_string().into()).unwrap_err();
+            assert_eq!((e.status, e.code), (400, "secret_detected"), "{case}");
+            let shown = format!("{} {:?}", e.message, e.path);
+            assert!(
+                !shown.contains(secret) && !shown.contains("placeholder"),
+                "{case}: {shown}"
+            );
+        }
+        let mut s = mac_spec("x");
+        s["name"] = json!("apiKey=placeholder");
+        let e = sanitize_spec_input(&s).unwrap_err();
+        assert_eq!(e.code, "secret_detected");
+        let shown = format!("{} {:?}", e.message, e.path);
+        assert!(
+            !shown.contains("apiKey") && !shown.contains("placeholder"),
+            "{shown}"
+        );
+        // Plain hardware text with `=` and host keys stay as they were.
+        assert!(inspect(&json!({ "note": "Version=1.2" }), "").is_ok());
+        assert_eq!(
+            inspect(&json!({ "note": "ANTHROPIC_BASE_URL=http://x" }), "")
+                .unwrap_err()
+                .code,
+            "forbidden_preset_env_key"
+        );
+    }
+
+    /// Round 3 P1-3: a full MAC glued to a prefix by `-` (or with mixed separators) is still a
+    /// full MAC; 3-byte OUIs and ordinary hardware strings are not.
+    #[test]
+    fn r3_prefixed_and_mixed_separator_macs_are_refused() {
+        let bad = [
+            "lab-02:00:00:00:00:01",
+            "PC-02-00-00-00-00-01",
+            "ab-02-00-00-00-00-01-cd",
+            "02:00-00:00-00:01",
+        ];
+        for b in bad {
+            let mut s = mac_spec("x");
+            s["name"] = json!(b);
+            let e = sanitize_spec_input(&s).unwrap_err();
+            assert_eq!((e.status, e.path.as_deref()), (400, Some("name")), "{b}");
+            let mut pc = first_pc();
+            pc["profile_id"] = json!(format!("Desktop/{b}"));
+            let m = refused(json!([pc]));
+            assert!(!m.contains(b), "{m}");
+            let (mut mac, _) = first_mac();
+            mac["marketing_name"] = json!(b);
+            refused(json!({ "profiles": [mac] }));
+        }
+        for ok in [
+            "A4:83:E7",
+            "A4-83-E7",
+            "Air A4:83:E7",
+            "DDR4-3200 2x8GB",
+            "Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz",
+            "MacBookPro16,1",
+        ] {
+            let mut s = mac_spec("x");
+            s["name"] = json!(ok);
+            assert!(sanitize_spec_input(&s).is_ok(), "{ok}");
+        }
+    }
+
+    /// Round 3 P2: `arch_weights` is checked on the merged final template set: appending arm64
+    /// templates to a database that has x64 ones with `{x64: 100, arm64: 0}` is valid.
+    #[test]
+    fn r3_arch_weights_follow_the_merged_template_set() {
+        let (arm, _) = first_mac();
+        let x64 = x64_profile();
+        let add_arm = json!({ "arch_weights": { "x64": 100, "arm64": 0 }, "profiles": [arm] });
+        // ① An x64 database + append arm64: valid in preview and import.
+        let root = scratch("r3-arch-append");
+        let store = ComputerSpecStore::new(&root);
+        store
+            .import_database(None, &import_body(&json!({ "profiles": [x64] }), None), NOW)
+            .unwrap();
+        assert_accepted_everywhere(&store, &import_body(&add_arm, Some("append")));
+        assert_eq!(entries_of(&store.database().unwrap(), "macos").len(), 2);
+        // ③ Deleting the last x64 template leaves weight 0 on every arch: refused.
+        let db = store.database().unwrap();
+        let x64_id = entries_of(&db, "macos")
+            .iter()
+            .find(|e| e["profile"]["arch"] == "x64")
+            .and_then(|e| e["id"].as_str())
+            .unwrap()
+            .to_string();
+        let before = fs::read(root.join("database.json")).unwrap();
+        assert_eq!(
+            store
+                .delete_database_entry(None, &x64_id, NOW)
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(fs::read(root.join("database.json")).unwrap(), before);
+        // ② The same input on an empty database, or replacing the x64 templates: refused.
+        let empty = scratch("r3-arch-empty");
+        assert_refused_everywhere(
+            &ComputerSpecStore::new(&empty),
+            &empty,
+            &import_body(&add_arm, None),
+        );
+        assert_refused_everywhere(&store, &root, &import_body(&add_arm, Some("replace")));
+        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(empty);
+    }
+
+    /// Round 3 P2-6: a stored database whose `stripped_fields` or macOS extras are damaged is a
+    /// storage error everywhere (list, read, slot build, append); the file is never rewritten.
+    #[test]
+    fn r3_damaged_stripped_fields_and_mac_extras_are_storage_errors() {
+        let base = || json!({ "macos": { "entries": [] }, "pc": { "entries": [] } });
+        let mut docs = Vec::new();
+        for bad in [
+            json!("corrupt"),
+            json!([1]),
+            json!({ "serial": -1 }),
+            json!({ "serial": "x" }),
+            json!(null),
+        ] {
+            let mut d = base();
+            d["stripped_fields"] = bad;
+            docs.push(d);
+        }
+        for (k, bad) in [
+            ("macos_versions", json!("x")),
+            ("macos_versions", json!([1])),
+            ("macos_versions", json!([{ "build_version": "24G419" }])),
+            ("macos_versions", json!([{ "product_version": 15 }])),
+            ("apple_ouis", json!("a4:83:e7")),
+            ("apple_ouis", json!([1])),
+            ("arch_weights", json!([100])),
+            ("arch_weights", json!({ "arm64": "x" })),
+        ] {
+            let mut d = base();
+            d["macos"][k] = bad;
+            docs.push(d);
+        }
+        let req = SourceRequest {
+            source: ComputerSource::UserDb,
+            db_id: None,
+            spec_id: None,
+        };
+        for doc in docs {
+            let root = scratch("r3-damaged");
+            let text = doc.to_string();
+            fs::write(root.join("database.json"), &text).unwrap();
+            let store = ComputerSpecStore::new(&root);
+            assert!(store.database().is_err(), "{text}");
+            assert!(store.database_summary().is_err(), "{text}");
+            assert!(store.resolve(&req).is_err(), "{text}");
+            let e = store
+                .import_database(None, &json!({ "content": PC_SAMPLE }), NOW)
+                .unwrap_err();
+            assert_eq!(e.status, 500, "{text}: {e:?}");
+            assert_eq!(
+                fs::read_to_string(root.join("database.json")).unwrap(),
+                text
+            );
+            let _ = fs::remove_dir_all(root);
+        }
     }
 }

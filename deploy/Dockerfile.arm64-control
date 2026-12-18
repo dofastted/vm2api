@@ -57,7 +57,7 @@ WORKDIR /src/web
 COPY web/package.json web/pnpm-lock.yaml ./
 RUN pnpm install --frozen-lockfile
 COPY web/ ./
-RUN pnpm build
+RUN pnpm build && node scripts/compress-dist.mjs
 
 FROM --platform=linux/arm64 ${NODE_IMAGE} AS payload
 WORKDIR /src

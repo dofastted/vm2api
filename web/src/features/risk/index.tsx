@@ -11,6 +11,7 @@ import {
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { StatusMark } from '@/components/status-mark'
 import {
@@ -80,20 +81,15 @@ export function RiskAuditPage() {
 
   const open = useCallback((row: UsageLogRow) => setDetail({ row }), [])
 
-  useBlocker({
+  const leaveBlocker = useBlocker({
     enableBeforeUnload: policyDirty,
+    withResolver: true,
     shouldBlockFn: ({ next }) => {
       const target =
         next.routeId === '/_authenticated/risk' ? riskSearch(next.search) : null
       const leavesPolicy =
         view === 'policy' && (!target || target.view !== 'policy')
-      if (
-        leavesPolicy &&
-        policyDirty &&
-        !window.confirm('有未保存的修改。离开会丢弃这些修改，确认离开？')
-      ) {
-        return true
-      }
+      if (leavesPolicy && policyDirty) return true
       if (leavesPolicy) setPolicyDirty(false)
       return false
     },
@@ -167,6 +163,34 @@ export function RiskAuditPage() {
         </TabsContent>
       </Tabs>
       <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
+      <ConfirmDialog
+        open={leaveBlocker.status === 'blocked'}
+        onOpenChange={(open) => {
+          if (!open && leaveBlocker.status === 'blocked') {
+            leaveBlocker.reset()
+          }
+        }}
+        title={leaveBlocker.status === 'blocked' ? '放弃未保存的修改？' : ''}
+        desc={
+          leaveBlocker.status === 'blocked'
+            ? '有未保存的修改。离开会丢弃这些修改，确认离开？'
+            : ''
+        }
+        confirmText='确认离开'
+        cancelBtnText='继续编辑'
+        destructive
+        handleConfirm={() => {
+          if (leaveBlocker.status !== 'blocked') return
+          const target =
+            leaveBlocker.next.routeId === '/_authenticated/risk'
+              ? riskSearch(leaveBlocker.next.search)
+              : null
+          const leavesPolicy =
+            view === 'policy' && (!target || target.view !== 'policy')
+          if (leavesPolicy) setPolicyDirty(false)
+          leaveBlocker.proceed()
+        }}
+      />
     </PageHeader>
   )
 }

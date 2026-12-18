@@ -1,16 +1,25 @@
-import { createElement, type ReactNode } from 'react'
+import {
+  createElement,
+  type ButtonHTMLAttributes,
+  type ElementType,
+  type InputHTMLAttributes,
+  type ReactNode,
+  type TextareaHTMLAttributes,
+} from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { SchedulerPool } from '@/types/panel-pools'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '@/lib/api'
 import { listSchedulerPools, POOLS_BACKEND_NOT_READY } from './api'
+import { PoolDetailPage } from './detail-page'
 import {
   PoolMembersTab,
   isPoolMemberUnavailable,
   shouldResetPoolMembersDraft,
   toPercentUsed,
 } from './members-tab'
+import { shouldResetPoolDraft } from './pool-rules'
 import {
   SCHEDULER_POOLS_KEY,
   SCHEDULER_STICKY_KEY,
@@ -20,22 +29,252 @@ import {
   schedulerStickyQueryOptions,
 } from './queries'
 
+const detailMock = vi.hoisted(() => ({
+  enabled: false,
+  qc: undefined as QueryClient | undefined,
+  values: [] as unknown[],
+  refs: [] as Array<{ current: unknown }>,
+  cursor: 0,
+  refCursor: 0,
+  effects: [] as Array<() => void | (() => void)>,
+  blocker: undefined as
+    { enableBeforeUnload?: boolean; shouldBlockFn?: () => boolean } | undefined,
+  onTabChange: undefined as ((next: string) => void) | undefined,
+  textareas: [] as Array<TextareaHTMLAttributes<HTMLTextAreaElement>>,
+  inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
+  buttons: [] as Array<ButtonHTMLAttributes<HTMLButtonElement>>,
+}))
+
+vi.mock('@tanstack/react-query', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@tanstack/react-query')>()
+  return {
+    ...actual,
+    useQuery: (options: { queryKey: readonly unknown[] }) => {
+      if (detailMock.enabled && detailMock.qc) {
+        const data = detailMock.qc.getQueryData(options.queryKey)
+        return {
+          data,
+          isLoading: false,
+          isPending: data === undefined,
+          isError: false,
+          error: null,
+          isFetching: false,
+          refetch: vi.fn(),
+        }
+      }
+      return actual.useQuery(options as never)
+    },
+  }
+})
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!detailMock.enabled) return actual.useState(initial)
+      const index = detailMock.cursor++
+      if (index >= detailMock.values.length) {
+        detailMock.values[index] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        detailMock.values[index],
+        (next: unknown) => {
+          detailMock.values[index] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(detailMock.values[index])
+              : next
+        },
+      ]
+    },
+    useRef: (initial: unknown) => {
+      if (!detailMock.enabled) return actual.useRef(initial)
+      const index = detailMock.refCursor++
+      detailMock.refs[index] ??= { current: initial }
+      return detailMock.refs[index]
+    },
+    useEffect: (effect: () => void | (() => void)) => {
+      if (!detailMock.enabled) return actual.useEffect(effect)
+      detailMock.effects.push(effect)
+    },
+  }
+})
+
+function capturePoolControls<Rest extends unknown[], Result>(
+  jsx: (type: ElementType, props: unknown, ...rest: Rest) => Result
+) {
+  return (type: ElementType, props: unknown, ...rest: Rest) => {
+    if (detailMock.enabled) {
+      if (type === 'textarea') {
+        detailMock.textareas.push(
+          props as TextareaHTMLAttributes<HTMLTextAreaElement>
+        )
+      } else if (type === 'input') {
+        detailMock.inputs.push(props as InputHTMLAttributes<HTMLInputElement>)
+      } else if (type === 'button') {
+        detailMock.buttons.push(
+          props as ButtonHTMLAttributes<HTMLButtonElement>
+        )
+      } else if (
+        props &&
+        typeof props === 'object' &&
+        'onValueChange' in props &&
+        'className' in props &&
+        (props as { className?: string }).className === 'space-y-4'
+      ) {
+        detailMock.onTabChange = (
+          props as { onValueChange?: (next: string) => void }
+        ).onValueChange
+      }
+    }
+    return jsx(type, props, ...rest)
+  }
+}
+
+vi.mock('react/jsx-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-runtime')>()
+  return {
+    ...actual,
+    jsx: capturePoolControls(actual.jsx),
+    jsxs: capturePoolControls(actual.jsxs),
+  }
+})
+
+vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-dev-runtime')>()
+  return {
+    ...actual,
+    jsxDEV: capturePoolControls(actual.jsxDEV),
+  }
+})
+
+vi.mock('@/components/ui/tabs', () => {
+  let currentTab = 'members'
+  return {
+    Tabs: ({
+      value,
+      onValueChange,
+      children,
+      className,
+    }: {
+      value?: string
+      onValueChange?: (next: string) => void
+      children?: ReactNode
+      className?: string
+    }) => {
+      currentTab = value || 'members'
+      if (detailMock.enabled && onValueChange) {
+        detailMock.onTabChange = onValueChange
+      }
+      return createElement('div', { 'data-slot': 'tabs', className }, children)
+    },
+    TabsList: ({
+      children,
+      className,
+    }: {
+      children?: ReactNode
+      className?: string
+    }) =>
+      createElement(
+        'div',
+        { role: 'tablist', 'data-slot': 'tabs-list', className },
+        children
+      ),
+    TabsTrigger: ({
+      value,
+      children,
+      className,
+    }: {
+      value: string
+      children?: ReactNode
+      className?: string
+    }) =>
+      createElement(
+        'button',
+        {
+          type: 'button',
+          role: 'tab',
+          'data-slot': 'tabs-trigger',
+          'data-state': currentTab === value ? 'active' : 'inactive',
+          className,
+        },
+        children
+      ),
+    TabsContent: ({
+      value,
+      forceMount,
+      hidden,
+      children,
+      className,
+    }: {
+      value: string
+      forceMount?: boolean
+      hidden?: boolean
+      children?: ReactNode
+      className?: string
+    }) => {
+      const active = currentTab === value
+      if (!active && !forceMount) return null
+      return createElement(
+        'div',
+        {
+          role: 'tabpanel',
+          'data-slot': 'tabs-content',
+          'data-state': active ? 'active' : 'inactive',
+          'data-force-mount': String(Boolean(forceMount)),
+          hidden: Boolean(hidden),
+          className,
+        },
+        children
+      )
+    },
+  }
+})
+
+vi.mock('./pool-form-dialog', () => ({
+  PoolFormDialog: () => null,
+}))
+
+vi.mock('@/components/confirm-dialog', () => ({
+  ConfirmDialog: () => null,
+}))
+
+vi.mock('@/components/ui/select', () => ({
+  Select: ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children),
+  SelectTrigger: ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children),
+  SelectValue: () => null,
+  SelectContent: ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children),
+  SelectItem: ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children),
+}))
+
 vi.mock('@tanstack/react-router', () => ({
   Link: ({ children, to }: { children?: ReactNode; to?: string }) =>
     createElement('a', { href: String(to || '#') }, children),
   useNavigate: () => vi.fn(),
+  useParams: () => ({ poolId: 'pool-draft-1' }),
+  useBlocker: (opts: {
+    enableBeforeUnload?: boolean
+    shouldBlockFn?: () => boolean
+  }) => {
+    detailMock.blocker = opts
+  },
   useRouter: () => ({ history: { go: vi.fn() } }),
 }))
 const calls: string[] = []
-let next: () => unknown = () => ({ pools: [] })
+let next: (path?: string, init?: RequestInit) => unknown = () => ({ pools: [] })
 
 vi.mock('@/lib/api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api')>()
   return {
     ...actual,
-    api: vi.fn(async (path: string) => {
+    api: vi.fn(async (path: string, init?: RequestInit) => {
       calls.push(path)
-      return next()
+      return next(path, init)
     }),
   }
 })
@@ -184,5 +423,360 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
         nextPoolId: 'pool-a',
       })
     ).toBe(true)
+    expect(
+      shouldResetPoolDraft({
+        dirty: true,
+        syncedPoolId: 'pool-a',
+        nextPoolId: 'pool-a',
+      })
+    ).toBe(false)
+  })
+
+  it('lazily mounts sticky/prompt tabs until first visit, syncs list->detail without false dirty, and preserves real user drafts across tab switches and polling', () => {
+    const basePool = {
+      id: 'pool-draft-1',
+      slug: 'pool-draft-1',
+      name: 'Draft Pool',
+      description: '',
+      enabled: true,
+      exclusive_members: false,
+      provider_scope: 'anthropic',
+      plan_tags: [],
+      pool_role: 'standard',
+      sort_order: 0,
+      fallback_pool_id: null,
+      allow_cross_prompt_fallback: false,
+      intra_tier_strategy: 'least_inflight_swrr',
+      session_queue_max: 16,
+      session_queue_timeout_ms: 60000,
+      queue_wait_ms: 15000,
+      queue_max: 50,
+      machine_sticky_enabled: true,
+      machine_ttl_seconds: 86400,
+      session_sticky_enabled: true,
+      session_ttl_seconds: 86400,
+      session_busy_wait_ms: 0,
+      session_overflow_policy: 'spill_immediately',
+      system_prompt_mode: 'override',
+      system_prompt_preset: 'official_full',
+      system_prompt_text: 'list',
+      client_system_policy: 'prepend_pool',
+      jev_profile: 'inherit_global',
+      prompt_mask_mode: 'inherit',
+      allowed_models: [],
+      members: [],
+    } as unknown as SchedulerPool
+
+    const qc = new QueryClient()
+    // 1. 仅列表缓存先到：默认在成员页时，不提前挂载粘性与提示词页签，不触发额外粘性请求
+    qc.setQueryData(SCHEDULER_POOLS_KEY, [basePool])
+
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    const confirmMock = vi.fn(() => false)
+    vi.stubGlobal('window', { confirm: confirmMock })
+
+    const renderDetail = () => {
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      detailMock.effects = []
+      detailMock.textareas = []
+      detailMock.inputs = []
+      detailMock.buttons = []
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolDetailPage)
+        )
+      )
+      for (const eff of detailMock.effects) eff()
+      return html
+    }
+
+    try {
+      const initialHtml = renderDetail()
+      expect(initialHtml).toContain('成员与权重等级编排')
+      expect(initialHtml).not.toContain('L2 设备粘性')
+      expect(initialHtml).not.toContain(
+        '选择 Anthropic 池级 System Prompt 策略'
+      )
+      expect(initialHtml).not.toContain('（有未保存修改）')
+      expect(detailMock.blocker?.enableBeforeUnload).toBe(false)
+
+      // 2. 先切到粘性页签与提示词页签（列表缓存），再让详情到达（无编辑）：应同步到详情值且不亮圆点
+      detailMock.onTabChange?.('sticky')
+      const stickyListHtml = renderDetail()
+      expect(stickyListHtml).toContain('L2 设备粘性')
+      expect(stickyListHtml).not.toContain('（有未保存修改）')
+
+      detailMock.onTabChange?.('prompt')
+      const promptListHtml = renderDetail()
+      expect(promptListHtml).toContain('>list<')
+      expect(promptListHtml).not.toContain('（有未保存修改）')
+
+      const detailPool = {
+        ...basePool,
+        machine_ttl_seconds: 604800,
+        system_prompt_text: 'server',
+      } as unknown as SchedulerPool
+      qc.setQueryData(schedulerPoolDetailKey('pool-draft-1'), detailPool)
+      renderDetail()
+      const syncedPromptHtml = renderDetail()
+      expect(syncedPromptHtml).toContain('>server<')
+      expect(syncedPromptHtml).not.toContain('bg-warn-4')
+      expect(syncedPromptHtml).not.toContain('（有未保存修改）')
+      expect(detailMock.blocker?.enableBeforeUnload).toBe(false)
+
+      // 3. 真实编辑提示词 -> 亮起未保存圆点，离开拦截激活
+      const promptTextarea = detailMock.textareas.find(
+        (ta) => ta.id === 'prompt-body-textarea'
+      )
+      expect(promptTextarea).toBeDefined()
+      promptTextarea?.onChange?.({ target: { value: 'user-draft' } } as never)
+      renderDetail()
+      const dirtyHtml = renderDetail()
+      expect(dirtyHtml).toContain('bg-warn-4')
+      expect(dirtyHtml).toContain('（有未保存修改）')
+      expect(detailMock.blocker?.enableBeforeUnload).toBe(true)
+      expect(detailMock.blocker?.shouldBlockFn?.()).toBe(true)
+      expect(confirmMock).toHaveBeenCalledOnce()
+
+      // 4. 切回成员页签 + 后台轮询更新到达 -> 提示词页签保持保活隐藏，返回后仍是用户草稿
+      detailMock.onTabChange?.('members')
+      const membersHtml = renderDetail()
+      expect(membersHtml).toContain('user-draft')
+      expect(membersHtml).toContain('data-state="inactive"')
+      expect(membersHtml).toContain('hidden=""')
+
+      qc.setQueryData(schedulerPoolDetailKey('pool-draft-1'), {
+        ...detailPool,
+        system_prompt_text: 'server-poll-2',
+      })
+      renderDetail()
+      detailMock.onTabChange?.('prompt')
+      const backToPromptHtml = renderDetail()
+      expect(backToPromptHtml).toContain('>user-draft<')
+      expect(backToPromptHtml).not.toContain('>server-poll-2<')
+      expect(backToPromptHtml).toContain('bg-warn-4')
+    } finally {
+      vi.unstubAllGlobals()
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+    }
+  })
+
+  it('preserves edits made while save PATCH is in flight and keeps dirty badge/blocker active (prompt first->second, sticky cache_first 300->600)', async () => {
+    const basePool = {
+      id: 'pool-draft-1',
+      slug: 'pool-draft-1',
+      name: 'Draft Pool',
+      description: '',
+      enabled: true,
+      exclusive_members: false,
+      provider_scope: 'anthropic',
+      plan_tags: [],
+      pool_role: 'standard',
+      sort_order: 0,
+      fallback_pool_id: null,
+      allow_cross_prompt_fallback: false,
+      intra_tier_strategy: 'cache_first',
+      unbound_idle_first_window_seconds: 120,
+      session_queue_max: 16,
+      session_queue_timeout_ms: 60000,
+      queue_wait_ms: 15000,
+      queue_max: 50,
+      machine_sticky_enabled: true,
+      machine_ttl_seconds: 86400,
+      session_sticky_enabled: true,
+      session_ttl_seconds: 86400,
+      session_busy_wait_ms: 0,
+      session_overflow_policy: 'spill_immediately',
+      system_prompt_mode: 'override',
+      system_prompt_preset: 'official_full',
+      system_prompt_text: 'init',
+      client_system_policy: 'prepend_pool',
+      jev_profile: 'inherit_global',
+      prompt_mask_mode: 'inherit',
+      allowed_models: [],
+      members: [],
+    } as unknown as SchedulerPool
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: 0 } },
+    })
+    qc.setQueryData(schedulerPoolDetailKey('pool-draft-1'), basePool)
+
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    vi.stubGlobal('window', { confirm: vi.fn(() => false) })
+
+    const renderDetail = () => {
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      detailMock.effects = []
+      detailMock.textareas = []
+      detailMock.inputs = []
+      detailMock.buttons = []
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolDetailPage)
+        )
+      )
+      for (const eff of detailMock.effects) eff()
+      return html
+    }
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+    }
+
+    const originalNext = next
+    try {
+      // A. 提示词页签：提交 first，PATCH 未返回前继续输入 second，放行 first 响应及后续 GET 后仍保留 second
+      renderDetail()
+      detailMock.onTabChange?.('prompt')
+      renderDetail()
+
+      const promptTa = detailMock.textareas.find(
+        (ta) => ta.id === 'prompt-body-textarea'
+      )
+      expect(promptTa).toBeDefined()
+      promptTa?.onChange?.({ target: { value: 'first' } } as never)
+      renderDetail()
+
+      let resolvePromptPatch!: (v: unknown) => void
+      const promptPatchPromise = new Promise((r) => {
+        resolvePromptPatch = r
+      })
+      next = (_path?: string, init?: RequestInit) =>
+        init?.method === 'PATCH'
+          ? promptPatchPromise
+          : { pool: { ...basePool, system_prompt_text: 'first' } }
+
+      const savePromptBtn = detailMock.buttons.find((b) =>
+        renderToStaticMarkup(createElement('span', null, b.children)).includes(
+          '保存模型与 Prompt 策略'
+        )
+      )
+      expect(savePromptBtn).toBeDefined()
+      expect(savePromptBtn?.disabled).toBe(false)
+      savePromptBtn?.onClick?.({} as never)
+
+      const promptTaInFlight = detailMock.textareas.find(
+        (ta) => ta.id === 'prompt-body-textarea'
+      )
+      promptTaInFlight?.onChange?.({ target: { value: 'second' } } as never)
+      renderDetail()
+
+      resolvePromptPatch({
+        pool: { ...basePool, system_prompt_text: 'first' },
+      })
+      await flushMicrotasks()
+
+      const promptAfterHtml = renderDetail()
+      expect(promptAfterHtml).toContain('>second<')
+      expect(promptAfterHtml).not.toContain('>first<')
+      expect(promptAfterHtml).toContain('bg-warn-4')
+      expect(promptAfterHtml).toContain('（有未保存修改）')
+      expect(detailMock.blocker?.enableBeforeUnload).toBe(true)
+
+      // B. 粘性页签（独立实例）：cache_first 空闲窗口提交 300，PATCH 未返回前改为 600，放行 300 响应及后续 GET 后仍保留 600
+      const stickyQc = new QueryClient({
+        defaultOptions: { queries: { retry: 0 } },
+      })
+      stickyQc.setQueryData(schedulerPoolDetailKey('pool-draft-1'), basePool)
+      detailMock.qc = stickyQc
+      detailMock.values = []
+      detailMock.refs = []
+      next = originalNext
+      const renderStickyDetail = () => {
+        detailMock.cursor = 0
+        detailMock.refCursor = 0
+        detailMock.effects = []
+        detailMock.textareas = []
+        detailMock.inputs = []
+        detailMock.buttons = []
+        const html = renderToStaticMarkup(
+          createElement(
+            QueryClientProvider,
+            { client: stickyQc },
+            createElement(PoolDetailPage)
+          )
+        )
+        for (const eff of detailMock.effects) eff()
+        return html
+      }
+
+      renderStickyDetail()
+      detailMock.onTabChange?.('sticky')
+      renderStickyDetail()
+
+      const idleInput = detailMock.inputs.find(
+        (el) => el.id === 'pool-idle-first-window'
+      )
+      expect(idleInput).toBeDefined()
+      idleInput?.onChange?.({ target: { value: '300' } } as never)
+      renderStickyDetail()
+
+      let resolveStickyPatch!: (v: unknown) => void
+      const stickyPatchPromise = new Promise((r) => {
+        resolveStickyPatch = r
+      })
+      next = (_path?: string, init?: RequestInit) =>
+        init?.method === 'PATCH'
+          ? stickyPatchPromise
+          : {
+              pool: {
+                ...basePool,
+                unbound_idle_first_window_seconds: 300,
+              },
+            }
+
+      const saveStickyBtn = detailMock.buttons.find((b) =>
+        renderToStaticMarkup(createElement('span', null, b.children)).includes(
+          '保存策略更改'
+        )
+      )
+      expect(saveStickyBtn).toBeDefined()
+      expect(saveStickyBtn?.disabled).toBe(false)
+      saveStickyBtn?.onClick?.({} as never)
+
+      const idleInputInFlight = detailMock.inputs.find(
+        (el) => el.id === 'pool-idle-first-window'
+      )
+      idleInputInFlight?.onChange?.({ target: { value: '600' } } as never)
+      renderStickyDetail()
+
+      resolveStickyPatch({
+        pool: {
+          ...basePool,
+          unbound_idle_first_window_seconds: 300,
+        },
+      })
+      await flushMicrotasks()
+
+      const stickyAfterHtml = renderStickyDetail()
+      expect(stickyAfterHtml).toContain('value="600"')
+      expect(stickyAfterHtml).not.toContain('value="300"')
+      expect(stickyAfterHtml).toContain('bg-warn-4')
+      expect(stickyAfterHtml).toContain('（有未保存修改）')
+      expect(detailMock.blocker?.enableBeforeUnload).toBe(true)
+    } finally {
+      next = originalNext
+      vi.unstubAllGlobals()
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+    }
   })
 })

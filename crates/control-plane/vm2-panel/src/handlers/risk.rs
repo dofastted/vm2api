@@ -245,7 +245,7 @@ pub async fn refusal_guard_snapshot(d: &P5Deps) -> vm2_store::Result<Value> {
     out.insert("device_count".into(), json!(devices.count().await?));
     out.insert(
         "devices".into(),
-        serde_json::to_value(devices.list(None).await?).unwrap_or(Value::Null),
+        serde_json::to_value(devices.list_all(None).await?).unwrap_or(Value::Null),
     );
     let cooldowns: Vec<Value> = s
         .policy_device_cooldowns()
@@ -1998,7 +1998,11 @@ async fn aggregated_logs_get(
                 .and_then(|k| device_ban_by_key.get(k))
                 .or_else(|| device_ban_by_key.get(dev))
             {
-                let exp = (!rec.expires_at.is_empty()).then(|| rec.expires_at.clone());
+                let exp = rec
+                    .expires_at
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let active = exp.as_deref().is_none_or(|e| e > now_iso.as_str());
                 let tier_label = if exp.is_none() {
                     Some("永久封禁".to_owned())
@@ -2046,7 +2050,11 @@ async fn aggregated_logs_get(
                 .and_then(|k| session_ban_by_key.get(k))
                 .or_else(|| session_ban_by_key.get(sess))
             {
-                let exp = (!rec.expires_at.is_empty()).then(|| rec.expires_at.clone());
+                let exp = rec
+                    .expires_at
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 let active = exp.as_deref().is_none_or(|e| e > now_iso.as_str());
                 return Some(AggregatedSessionBanState {
                     active,
@@ -2134,7 +2142,7 @@ async fn device_blocks_delete(State(state): State<PanelState>, body: Body) -> Re
     let body = read_json_body_or_empty(body, 8 * 1024).await;
     let device_id = body_text(&body, "device_id");
     if !device_id.is_empty() {
-        let existing = match d.store.refusal_device_blocks().get(&device_id).await {
+        let existing = match d.store.refusal_device_blocks().get_raw(&device_id).await {
             Ok(v) => v,
             Err(e) => return store_failed(&e),
         };

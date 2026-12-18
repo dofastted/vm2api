@@ -1667,7 +1667,48 @@ export function CragSubscriptionPage() {
     getSelectedProduct,
     getSelectedProduct
   )
-  if (!me.data || me.isError) return null
+  if (!me.data || me.isError) {
+    if (me.isError && isApiError(me.error) && me.error.status === 401) {
+      return null
+    }
+    return (
+      <PageHeader
+        title={VIEW_TITLES['crag-subscription']}
+        description='查看订阅套餐和本人历史订单。付款、交付与激活状态分别确认。'
+      >
+        {!me.isError ? (
+          <div aria-busy='true' className='space-y-4'>
+            <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-3'>
+              <Skeleton className='h-28 w-full rounded-xl' />
+              <Skeleton className='h-28 w-full rounded-xl' />
+              <Skeleton className='h-28 w-full rounded-xl' />
+            </div>
+            <Skeleton className='h-48 w-full rounded-xl' />
+          </div>
+        ) : (
+          <div
+            role='alert'
+            className='space-y-2 rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive'
+          >
+            <p className='font-medium'>加载失败</p>
+            <p className='text-destructive/90'>
+              {me.error instanceof Error
+                ? me.error.message
+                : '获取用户信息失败'}
+            </p>
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              onClick={() => void me.refetch?.()}
+            >
+              重试
+            </Button>
+          </div>
+        )}
+      </PageHeader>
+    )
+  }
   const productSwitcher = (
     <div
       role='tablist'
@@ -1750,9 +1791,9 @@ export function CragSubscriptionPage() {
 
 export function CragDevicePurchasePage() {
   return (
-    <main className='mx-auto max-w-7xl px-4 py-6 sm:px-6'>
+    <div className='mx-auto max-w-7xl px-4 py-6 sm:px-6'>
       <ShopOrders device owner='' isAdmin={false} overview={null} />
-    </main>
+    </div>
   )
 }
 
@@ -2122,27 +2163,20 @@ function ShopOrders({
     const feedback = (value: ApplicationFeedback) =>
       setApplications((prior) => ({ ...prior, [order.order_id]: value }))
     const requestOrder = async (apply: boolean) => {
-      const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 15_000)
-      try {
-        const updated = await request<Order>(
-          `${root}/orders/${encodeURIComponent(order.order_id)}${apply ? '/apply' : ''}`,
-          {
-            ...(apply ? { method: 'POST', body: '{}' } : {}),
-            signal: controller.signal,
-          }
+      const updated = await request<Order>(
+        `${root}/orders/${encodeURIComponent(order.order_id)}${apply ? '/apply' : ''}`,
+        {
+          ...(apply ? { method: 'POST', body: '{}' } : {}),
+          signal: AbortSignal.timeout(15_000),
+        }
+      )
+      if (updated.order_id !== order.order_id) throw new Error('order mismatch')
+      setOrders((prior) =>
+        prior?.map((item) =>
+          item.order_id === updated.order_id ? updated : item
         )
-        if (updated.order_id !== order.order_id)
-          throw new Error('order mismatch')
-        setOrders((prior) =>
-          prior?.map((item) =>
-            item.order_id === updated.order_id ? updated : item
-          )
-        )
-        return updated
-      } finally {
-        clearTimeout(timeout)
-      }
+      )
+      return updated
     }
     const confirm = async (updated: Order) => {
       if (updated.activation?.state !== 'active') return false

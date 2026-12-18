@@ -773,15 +773,23 @@ impl SlotTrash {
         rec_src: &str,
         slot_id: &str,
     ) -> Result<bool, TrashError> {
+        // A `record.json` that is there but cannot be read as a record is damage: the restore
+        // is refused and the entry kept, never restored as a record without a pin (Codex
+        // round 3 P2). Only a missing one is "no record".
+        let record = match fs::read_to_string(rec_src) {
+            Ok(t) => match jsjson::parse(&t) {
+                Ok(v @ JsValue::Object(_)) => Some(v),
+                _ => return Err(TrashError::Damaged(name.to_string())),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(_) => return Err(TrashError::Damaged(name.to_string())),
+        };
         let Some(store) = self.spec_store() else {
             return Ok(false);
         };
         let pin_src = jspath::join(&[entry_dir, PIN_SUBDIR]);
         let has_copy = fs::symlink_metadata(&pin_src).is_ok();
-        let snap = fs::read_to_string(rec_src)
-            .ok()
-            .and_then(|t| jsjson::parse(&t).ok())
-            .and_then(|v| v.get("computer_spec_snapshot").cloned());
+        let snap = record.and_then(|v| v.get("computer_spec_snapshot").cloned());
         let file = snap
             .as_ref()
             .and_then(|s| s.get("file"))

@@ -1554,13 +1554,18 @@ pub struct AccountBlock {
     pub intercept: Option<String>,
 }
 
+pub enum AccountReviewOutcome {
+    Pass { intercept: Option<String> },
+    Block(AccountBlock),
+}
+
 impl AccountReview {
-    pub async fn blocked(
+    pub async fn evaluate(
         &self,
         vm_id: &str,
         codex: bool,
         plan: Option<&str>,
-    ) -> Option<AccountBlock> {
+    ) -> AccountReviewOutcome {
         let account = to_js(&json!({
             "id": vm_id,
             "platform": if codex { "gpt" } else { "claude" },
@@ -1568,17 +1573,28 @@ impl AccountReview {
             "plan_type": plan,
         }));
         if !vm2_review::jev::scope::jev_account_in_scope(Some(&self.cfg.jev), Some(&account)) {
-            return None;
+            return AccountReviewOutcome::Pass {
+                intercept: Decision::pass("scope", &[])
+                    .intercept
+                    .as_deref()
+                    .map(vm2_jscompat::string::lossy),
+            };
         }
         let mut req = (*self.req).clone();
         req.account = Some(account);
         let outcome = self.gate.run(&self.cfg, &Arc::new(req)).await;
         if !outcome.is_block() {
-            return None;
+            return AccountReviewOutcome::Pass {
+                intercept: outcome
+                    .decision
+                    .intercept
+                    .as_deref()
+                    .map(vm2_jscompat::string::lossy),
+            };
         }
         let decision = outcome.decision;
         let (status, code, message) = Vm2RiskEngine::extract_block_parts(&decision);
-        Some(AccountBlock {
+        AccountReviewOutcome::Block(AccountBlock {
             status,
             code,
             message,
@@ -1589,6 +1605,18 @@ impl AccountReview {
                 .as_deref()
                 .map(vm2_jscompat::string::lossy),
         })
+    }
+
+    pub async fn blocked(
+        &self,
+        vm_id: &str,
+        codex: bool,
+        plan: Option<&str>,
+    ) -> Option<AccountBlock> {
+        match self.evaluate(vm_id, codex, plan).await {
+            AccountReviewOutcome::Pass { .. } => None,
+            AccountReviewOutcome::Block(block) => Some(block),
+        }
     }
 }
 

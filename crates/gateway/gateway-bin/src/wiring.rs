@@ -1739,6 +1739,41 @@ fn credits_value_is_spendable(v: Option<&Value>) -> Option<bool> {
     Some(unlimited || has_credits)
 }
 
+fn codex_runtime_event_has_valid_quota_or_credits(ev: &CodexRuntimePersistEvent) -> bool {
+    ev.used_5h_pct.is_some_and(|v| v.is_finite() && v >= 0.0)
+        || ev.used_7d_pct.is_some_and(|v| v.is_finite() && v >= 0.0)
+        || ev.reset_5h_at_ms.is_some_and(|ms| ms > 0)
+        || ev.reset_7d_at_ms.is_some_and(|ms| ms > 0)
+        || ev.credits.is_some()
+}
+
+fn codex_runtime_event_observed_after_refresh_error(
+    rec: &vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord,
+    observed_at_ms: u64,
+) -> bool {
+    let Ok(observed_ms) = i64::try_from(observed_at_ms) else {
+        return false;
+    };
+    if observed_ms <= 0 {
+        return false;
+    }
+    let error_ts = rec
+        .refresh_error_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let u = rec.updated_at.trim();
+            (!u.is_empty()).then_some(u)
+        });
+    match error_ts {
+        Some(ts) => {
+            vm2_store::jscompat_local::parse_date_ms(ts).is_some_and(|err_ms| observed_ms > err_ms)
+        }
+        None => true,
+    }
+}
+
 pub(crate) fn apply_codex_runtime_event_to_record(
     existing: Option<vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord>,
     ev: &CodexRuntimePersistEvent,
@@ -1795,13 +1830,22 @@ pub(crate) fn apply_codex_runtime_event_to_record(
         let ms_i64 = ms as i64;
         rec.limited_until_ms = Some(rec.limited_until_ms.map_or(ms_i64, |prev| prev.max(ms_i64)));
     }
+    let mut cleared_refresh_error = false;
+    if (rec.refresh_error.is_some() || rec.refresh_error_at.is_some())
+        && codex_runtime_event_has_valid_quota_or_credits(ev)
+        && codex_runtime_event_observed_after_refresh_error(&rec, ev.observed_at_ms)
+    {
+        rec.refresh_error = None;
+        rec.refresh_error_at = None;
+        cleared_refresh_error = true;
+    }
     let observed_iso = vm2_store::jscompat_local::iso_from_ms(ev.observed_at_ms as i64);
     rec.usage_updated_at = Some(observed_iso.clone());
     // Ensure `updated_at >= existing.updated_at` so `WHERE updated_at <= EXCLUDED.updated_at` never drops our write.
     if rec.updated_at.as_str() < observed_iso.as_str() {
         rec.updated_at = observed_iso;
     }
-    (rec, credits_spendable_changed)
+    (rec, credits_spendable_changed || cleared_refresh_error)
 }
 
 pub(crate) fn should_trigger_codex_runtime_topology_resync(
@@ -1860,7 +1904,9 @@ async fn flush_codex_runtime_batch(
         let (next_rec, credits_changed) = apply_codex_runtime_event_to_record(existing, &ev);
         match repo.upsert(&next_rec).await {
             Ok(committed) => {
-                committed.publish(vm2_store.cache().as_ref());
+                // Defer cache invalidation to the batch throttler below; publishing per-row
+                // emits `sched:` immediately and bypasses the 5s topology resync throttle.
+                let _ = committed.into_parts();
                 persisted_any = true;
                 batch_critical |= ev.critical || credits_changed;
             }
@@ -2753,6 +2799,7 @@ impl WiredGatewayRuntime {
                     Duration::from_secs(5),
                 );
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut tick_count: u64 = 0;
                 loop {
                     tokio::select! {
                         _ = rx.changed() => {
@@ -2781,6 +2828,7 @@ impl WiredGatewayRuntime {
                             if *rx.borrow() {
                                 break;
                             }
+                            tick_count = tick_count.wrapping_add(1);
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
                             if !rust_topology_owner && !eng.is_control_plane_bootstrapped() {
@@ -2792,6 +2840,16 @@ impl WiredGatewayRuntime {
                             }
                             if !rust_topology_owner {
                                 let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
+                            }
+                            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                            if tick_count.is_multiple_of(12) {
+                                drop(tokio::task::spawn_blocking(|| {
+                                    // SAFETY: glibc `malloc_trim(0)` is thread-safe and returns
+                                    // unused free heap pages to the OS without moving live allocations.
+                                    unsafe {
+                                        libc::malloc_trim(0);
+                                    }
+                                }));
                             }
                         }
                     }
@@ -3682,12 +3740,20 @@ mod tests {
             vm_id: "vm-ws".into(),
             used_5h_pct: Some(90.0),
             used_7d_pct: Some(100.0),
+            refresh_error: Some("oauth_revoked".into()),
+            refresh_error_at: Some("2026-12-18T07:23:41.000Z".into()),
             usage_updated_at: Some("2030-01-01T00:00:00.000Z".into()),
             extra: serde_json::json!({}),
             updated_at: "2030-01-01T00:00:00.000Z".into(),
             ..Default::default()
         };
-        let (row, _) = apply_codex_runtime_event_to_record(Some(existing), &pending);
+        let (row, critical) = apply_codex_runtime_event_to_record(Some(existing), &pending);
+        assert!(
+            critical,
+            "clearing stale refresh_error must mark batch critical"
+        );
+        assert!(row.refresh_error.is_none());
+        assert!(row.refresh_error_at.is_none());
         assert_eq!(row.used_5h_pct, Some(22.0));
         assert_eq!(row.used_7d_pct, Some(41.0));
         assert_eq!(
@@ -3712,6 +3778,119 @@ mod tests {
             row.extra["codex_primary_used_percent"],
             serde_json::json!(41.0)
         );
+    }
+
+    #[test]
+    fn codex_runtime_event_clears_refresh_error_only_on_newer_quota_or_credits_sample() {
+        use gateway_upstream::quota_headers::extract_codex_runtime_persist_event;
+        use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+
+        let err_ms: u64 = 1_800_000_000_000;
+        let err_iso = vm2_store::jscompat_local::iso_from_ms(err_ms as i64);
+        let make_existing = || vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+            vm_id: "vm-revoked".into(),
+            refresh_error: Some("oauth_revoked".into()),
+            refresh_error_at: Some(err_iso.clone()),
+            extra: serde_json::json!({}),
+            updated_at: err_iso.clone(),
+            ..Default::default()
+        };
+
+        // 1. Pure 429 (no quota/credits headers) even with a newer timestamp must NOT clear `oauth_revoked`.
+        let mut h429 = HeaderMap::new();
+        h429.insert(
+            HeaderName::from_static("retry-after"),
+            HeaderValue::from_static("60"),
+        );
+        let pure_429 = extract_codex_runtime_persist_event(
+            "vm-revoked",
+            StatusCode::TOO_MANY_REQUESTS,
+            &h429,
+            None,
+            err_ms + 5_000,
+        )
+        .expect("429 should produce a persist event");
+        let (row_429, critical_429) =
+            apply_codex_runtime_event_to_record(Some(make_existing()), &pure_429);
+        assert!(!critical_429);
+        assert_eq!(row_429.refresh_error.as_deref(), Some("oauth_revoked"));
+        assert_eq!(row_429.refresh_error_at.as_deref(), Some(err_iso.as_str()));
+
+        // 2. Event carrying only `limited_until_ms` must NOT clear `oauth_revoked`.
+        let limited_only = CodexRuntimePersistEvent {
+            vm_id: CompactString::const_new("vm-revoked"),
+            observed_at_ms: err_ms + 5_000,
+            limited_until_ms: Some(err_ms + 65_000),
+            critical: true,
+            ..Default::default()
+        };
+        let (row_limited, critical_limited) =
+            apply_codex_runtime_event_to_record(Some(make_existing()), &limited_only);
+        assert!(!critical_limited);
+        assert_eq!(row_limited.refresh_error.as_deref(), Some("oauth_revoked"));
+        assert_eq!(
+            row_limited.refresh_error_at.as_deref(),
+            Some(err_iso.as_str())
+        );
+
+        // 3. Valid quota sample observed BEFORE `refresh_error_at` (stale telemetry) must NOT clear it.
+        let stale_quota = CodexRuntimePersistEvent {
+            vm_id: CompactString::const_new("vm-revoked"),
+            observed_at_ms: err_ms - 1_000,
+            used_5h_pct: Some(18.0),
+            ..Default::default()
+        };
+        let (row_stale, critical_stale) =
+            apply_codex_runtime_event_to_record(Some(make_existing()), &stale_quota);
+        assert!(!critical_stale);
+        assert_eq!(row_stale.refresh_error.as_deref(), Some("oauth_revoked"));
+        assert_eq!(
+            row_stale.refresh_error_at.as_deref(),
+            Some(err_iso.as_str())
+        );
+
+        // 4. Valid quota sample observed AT the exact same ms as `refresh_error_at` must NOT clear it.
+        let equal_quota = CodexRuntimePersistEvent {
+            vm_id: CompactString::const_new("vm-revoked"),
+            observed_at_ms: err_ms,
+            used_5h_pct: Some(18.0),
+            ..Default::default()
+        };
+        let (row_eq, critical_eq) =
+            apply_codex_runtime_event_to_record(Some(make_existing()), &equal_quota);
+        assert!(!critical_eq);
+        assert_eq!(row_eq.refresh_error.as_deref(), Some("oauth_revoked"));
+
+        // 5. Valid quota sample observed strictly AFTER `refresh_error_at` MUST clear it and mark critical.
+        let newer_quota = CodexRuntimePersistEvent {
+            vm_id: CompactString::const_new("vm-revoked"),
+            observed_at_ms: err_ms + 1,
+            used_5h_pct: Some(18.0),
+            ..Default::default()
+        };
+        let (row_newer, critical_newer) =
+            apply_codex_runtime_event_to_record(Some(make_existing()), &newer_quota);
+        assert!(critical_newer);
+        assert!(row_newer.refresh_error.is_none());
+        assert!(row_newer.refresh_error_at.is_none());
+
+        // 6. Valid credits-only sample observed strictly AFTER `refresh_error_at` MUST clear it too.
+        let newer_credits = CodexRuntimePersistEvent {
+            vm_id: CompactString::const_new("vm-revoked"),
+            observed_at_ms: err_ms + 2_000,
+            credits: Some(gateway_upstream::CodexCreditsHeaders {
+                has_credits: true,
+                unlimited: false,
+                balance: Some("10.00".to_owned()),
+                fetched_at_ms: err_ms + 2_000,
+            }),
+            ..Default::default()
+        };
+        let (row_credits, critical_credits) =
+            apply_codex_runtime_event_to_record(Some(make_existing()), &newer_credits);
+        assert!(critical_credits);
+        assert!(row_credits.refresh_error.is_none());
+        assert!(row_credits.refresh_error_at.is_none());
     }
 
     #[test]

@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
@@ -34,13 +41,10 @@ import {
 } from './column-visibility'
 import { ColumnVisibilityDropdown } from './column-visibility-dropdown'
 import { ErrorCollectionPanel } from './error-collection-panel'
-import { ExportDialog, type ExportOptions } from './export-dialog'
+import type { ExportOptions } from './export-dialog'
 import { exportQuery } from './export-query'
 import { UsageLogsFilters } from './filters/usage-logs-filters'
-import {
-  LogDetailDialog,
-  type DetailState,
-} from './log-detail/log-detail-dialog'
+import type { DetailState } from './log-detail/log-detail-dialog'
 import { LogsAppearancePopover } from './logs-appearance-popover'
 import {
   DEFAULT_LOGS_APPEARANCE,
@@ -52,12 +56,7 @@ import {
   type LogsColumnId,
   type LogsColumnWidths,
 } from './logs-display-prefs'
-import { LogsFullscreen } from './logs-fullscreen'
-import {
-  LOGS_QUERY_KEY,
-  logStatsQueryOptions,
-  refreshUsageLogsQueries,
-} from './queries'
+import { logStatsQueryOptions, refreshUsageLogsQueries } from './queries'
 import {
   activeFilterCount,
   filtersToApi,
@@ -67,6 +66,22 @@ import {
 } from './search'
 import { UsageLogsStatsPanel } from './usage-logs-stats-panel'
 import { VirtualizedLogsTable, type OpenDetail } from './virtualized-logs-table'
+
+const LogDetailDialog = lazy(() =>
+  import('./log-detail/log-detail-dialog').then((m) => ({
+    default: m.LogDetailDialog,
+  }))
+)
+const ExportDialog = lazy(() =>
+  import('./export-dialog').then((m) => ({
+    default: m.ExportDialog,
+  }))
+)
+const LogsFullscreen = lazy(() =>
+  import('./logs-fullscreen').then((m) => ({
+    default: m.LogsFullscreen,
+  }))
+)
 
 const route = getRouteApi('/_authenticated/logs')
 
@@ -88,11 +103,21 @@ export function LogsPage() {
   const [isFilterOpen, setIsFilterOpen] = useState(
     () => activeFilterCount(filters) > 0
   )
+  const [filterOpened, setFilterOpened] = useState(isFilterOpen)
+  if (isFilterOpen && !filterOpened) setFilterOpened(true)
+  const handleFilterOpenChange = useCallback((next: boolean) => {
+    setIsFilterOpen(next)
+    if (next) setFilterOpened(true)
+  }, [])
   const [isAutoRefresh, setIsAutoRefresh] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
+  const [exportOpened, setExportOpened] = useState(false)
+  if (exportOpen && !exportOpened) setExportOpened(true)
   const [detail, setDetail] = useState<DetailState | null>(null)
+  const [detailOpened, setDetailOpened] = useState(false)
+  if (detail && !detailOpened) setDetailOpened(true)
   const [mutedOverride, setMutedOverride] = useState<string[] | null>(null)
   const [hiddenColumns, setHiddenColumns] = useState<LogsTableColumn[]>(
     () => DEFAULT_HIDDEN_COLUMNS
@@ -153,8 +178,11 @@ export function LogsPage() {
   // 屏蔽集来自 stats 响应而非 `GET /routing`：后者只对 admin 放行。
   const since = opsSince('1h')
   const stats = useQuery(logStatsQueryOptions(since))
-  const muted =
-    mutedOverride ?? resolveMutedClasses(stats.data?.muted_error_classes)
+  const serverMutedClasses = stats.data?.muted_error_classes
+  const muted = useMemo(
+    () => mutedOverride ?? resolveMutedClasses(serverMutedClasses),
+    [mutedOverride, serverMutedClasses]
+  )
   const errorCollection = stats.data?.window?.error_collection as
     ErrorCollection | undefined
 
@@ -195,7 +223,6 @@ export function LogsPage() {
     // 非 admin 只存本地，不触发 PUT（后端 ACL 只放行 GET）。
     if (role === 'admin') saveMuted.mutate(next)
     void refreshUsageLogsQueries(qc)
-    void qc.invalidateQueries({ queryKey: LOGS_QUERY_KEY })
   }
 
   async function handleRefresh() {
@@ -334,7 +361,7 @@ export function LogsPage() {
           />
         ) : null}
         {filterCount > 0 ? <UsageLogsStatsPanel filters={apiFilters} /> : null}
-        <Collapsible open={isFilterOpen} onOpenChange={setIsFilterOpen}>
+        <Collapsible open={isFilterOpen} onOpenChange={handleFilterOpenChange}>
           <div className='flex flex-wrap items-center justify-between gap-2 sm:gap-3'>
             <CollapsibleTrigger asChild>
               <button
@@ -422,17 +449,19 @@ export function LogsPage() {
             </div>
           </div>
           <CollapsibleContent
-            forceMount
+            forceMount={filterOpened || undefined}
             className={cn(!isFilterOpen && 'hidden')}
           >
-            <div className='mt-3 rounded-lg border border-border/60 bg-card p-3 sm:p-4'>
-              <UsageLogsFilters
-                isAdmin={isAdmin}
-                filters={filters}
-                onApply={applyFilters}
-                onReset={() => void navigate({ search: {} })}
-              />
-            </div>
+            {filterOpened ? (
+              <div className='mt-3 rounded-lg border border-border/60 bg-card p-3 sm:p-4'>
+                <UsageLogsFilters
+                  isAdmin={isAdmin}
+                  filters={filters}
+                  onApply={applyFilters}
+                  onReset={() => void navigate({ search: {} })}
+                />
+              </div>
+            ) : null}
           </CollapsibleContent>
         </Collapsible>
         <div className='overflow-hidden rounded-lg border border-border/60'>
@@ -448,28 +477,38 @@ export function LogsPage() {
           />
         </div>
       </div>
-      <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
-      <ExportDialog
-        open={exportOpen}
-        onOpenChange={setExportOpen}
-        currentSummary={currentSummary}
-        currentErrorClass={errorClass}
-        onExport={handleExport}
-      />
+      {detailOpened ? (
+        <Suspense fallback={null}>
+          <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
+        </Suspense>
+      ) : null}
+      {exportOpened ? (
+        <Suspense fallback={null}>
+          <ExportDialog
+            open={exportOpen}
+            onOpenChange={setExportOpen}
+            currentSummary={currentSummary}
+            currentErrorClass={errorClass}
+            onExport={handleExport}
+          />
+        </Suspense>
+      ) : null}
       {isFullscreen ? (
-        <LogsFullscreen
-          title={VIEW_TITLES.logs}
-          filters={apiFilters}
-          columnWidths={columnWidths}
-          onColumnWidthChange={handleColumnWidthChange}
-          onResetColumnWidth={handleResetColumnWidth}
-          hasCustomWidths={hasCustomWidths}
-          onResetAllColumnWidths={handleResetAllColumnWidths}
-          appearance={appearance}
-          onAppearanceChange={handleAppearanceChange}
-          onOpenDetail={openDetail}
-          onExit={exitFullscreen}
-        />
+        <Suspense fallback={null}>
+          <LogsFullscreen
+            title={VIEW_TITLES.logs}
+            filters={apiFilters}
+            columnWidths={columnWidths}
+            onColumnWidthChange={handleColumnWidthChange}
+            onResetColumnWidth={handleResetColumnWidth}
+            hasCustomWidths={hasCustomWidths}
+            onResetAllColumnWidths={handleResetAllColumnWidths}
+            appearance={appearance}
+            onAppearanceChange={handleAppearanceChange}
+            onOpenDetail={openDetail}
+            onExit={exitFullscreen}
+          />
+        </Suspense>
       ) : null}
     </PageHeader>
   )

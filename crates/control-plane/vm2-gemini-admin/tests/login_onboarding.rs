@@ -544,6 +544,49 @@ fn rejects_encoded_redirects_and_quoted_credentials() {
             .is_none()
         );
     }
+    let real_continue = "https://accounts.google.com/signin/continue?sarp=1&scc=1&continue=https%3A%2F%2Fdevelopers.google.com%2Fgemini-code-assist%2Fauth%2Fauth_success_gemini&plt=AKgnsbt7_xyz-123";
+    assert_eq!(
+        safe_google_validation_url(Some(&json!(real_continue))).as_deref(),
+        Some(real_continue)
+    );
+    let nested_chooser = "https://accounts.google.com/v3/signin/challenge/pwd?TL=abc&ifkv=def&continue=https%3A%2F%2Faccounts.google.com%2FAccountChooser%3Fcontinue%3Dhttps%253A%252F%252Fdevelopers.google.com%252Fgemini-code-assist%252Fauth%252Fauth_success_gemini";
+    assert_eq!(
+        safe_google_validation_url(Some(&json!(nested_chooser))).as_deref(),
+        Some(nested_chooser)
+    );
+    assert_eq!(
+        safe_google_appeal_url(Some(&json!(
+            "https://support.google.com/accounts/answer/40039?hl=zh-CN"
+        )))
+        .as_deref(),
+        Some("https://support.google.com/accounts/answer/40039?hl=zh-CN")
+    );
+    assert!(
+        safe_google_validation_url(Some(&json!(
+            "https://accounts.google.com/signin/continue?continue=https%3A%2F%2Fevil.example%2Fphish"
+        )))
+        .is_none()
+    );
+    let bare_authuser = "https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&continue=https://developers.google.com/gemini-code-assist/auth/auth_success_gemini&sarp=1&scc=1&flowName=GlifWebSignIn&authuser";
+    assert_eq!(
+        safe_google_validation_url(Some(&json!(bare_authuser))).as_deref(),
+        Some(bare_authuser)
+    );
+    let encoded_nested_bare_authuser = "https://accounts.google.com/signin/continue?sarp=1&continue=https%3A%2F%2Faccounts.google.com%2FAccountChooser%3Fcontinue%3Dhttps%253A%252F%252Fdevelopers.google.com%252Fgemini-code-assist%252Fauth%252Fauth_success_gemini%26authuser&plt=AKgnsbt7_xyz-123";
+    assert_eq!(
+        safe_google_validation_url(Some(&json!(encoded_nested_bare_authuser))).as_deref(),
+        Some(encoded_nested_bare_authuser)
+    );
+    for bad_bare in [
+        "https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&code",
+        "https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&evil",
+        "https://accounts.google.com/v3/signin/continue?plt=AKgnsbu_123&evil=",
+    ] {
+        assert!(
+            safe_google_validation_url(Some(&json!(bad_bare))).is_none(),
+            "unexpectedly accepted bare/empty key in {bad_bare}"
+        );
+    }
 }
 
 #[tokio::test]

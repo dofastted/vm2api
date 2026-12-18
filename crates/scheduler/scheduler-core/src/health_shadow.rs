@@ -322,7 +322,19 @@ impl CredentialHealthTracker {
         let retry_at_ms = failure
             .quota_headers
             .as_ref()
-            .and_then(|q| q.resets_at_ms)
+            .and_then(|q| {
+                let r = q.resets_at_ms?;
+                let matches_rejected = (q.rejected_5h && q.reset_5h_at_ms == Some(r))
+                    || (q.rejected_7d && q.reset_7d_at_ms == Some(r))
+                    || (q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+                let matches_allowed = (!q.rejected_5h && q.reset_5h_at_ms == Some(r))
+                    || (!q.rejected_7d && q.reset_7d_at_ms == Some(r))
+                    || (!q.rejected_fable_7d && q.reset_fable_7d_at_ms == Some(r));
+                if matches_allowed && !matches_rejected {
+                    return None;
+                }
+                Some(r)
+            })
             .or_else(|| {
                 failure
                     .retry_after_sec

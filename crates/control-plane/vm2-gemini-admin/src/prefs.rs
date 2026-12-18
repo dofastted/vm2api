@@ -61,15 +61,273 @@ fn origin_of(u: &url::Url) -> String {
     u.origin().ascii_serialization()
 }
 
-fn safe_action_url(s: &str) -> Option<url::Url> {
-    static ACTION: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"^https://(?:accounts\.google\.com|support\.google\.com|forms\.gle)/[A-Za-z0-9._~/-]+(?:\?(?:plt|sarp|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+(?:&(?:plt|sarp|hl|authuser|flowName|flowEntry|service|p|id|x|fixture)=[A-Za-z0-9._~+-]+)*)?$").expect("Google action URL")
+fn safe_url_secret_re() -> &'static Regex {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?i)bearer\s+\S+|(?:ya29\.|1//|4/0|AIza|eyJ[\w-]+\.)[^\s"'<>]*|postgres(?:ql)?://[^\s"'<>]+|[a-z][a-z0-9+.-]*://[^\s/"'<>]*@[^\s"'<>]*"#,
+        )
+        .expect("url secret regex")
     });
-    let s = trim(s);
-    if !ACTION.is_match(s) || crate::onboarding::redact(s) != s {
+    &RE
+}
+
+fn percent_decode_once_strict(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let h1 = bytes[i + 1];
+            let h2 = bytes[i + 2];
+            let d1 = (h1 as char).to_digit(16)?;
+            let d2 = (h2 as char).to_digit(16)?;
+            let val = ((d1 << 4) | d2) as u8;
+            if val <= 0x1F || val == 0x7F {
+                return None;
+            }
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.chars().any(|c| c.is_control()) {
         return None;
     }
-    whatwg(s)
+    Some(decoded)
+}
+
+fn has_url_secret_or_bad_encoding(value: &str) -> bool {
+    let re = safe_url_secret_re();
+    let mut cur = value.to_owned();
+    for _ in 0..3 {
+        if re.is_match(&cur) {
+            return true;
+        }
+        let Some(nxt) = percent_decode_once_strict(&cur) else {
+            return true;
+        };
+        if nxt == cur {
+            break;
+        }
+        cur = nxt;
+    }
+    re.is_match(&cur)
+}
+
+fn has_unicode_escape(s: &str) -> bool {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\\u[0-9a-fA-F]{4}").expect("unicode escape regex"));
+    RE.is_match(s)
+}
+
+fn has_explicit_authority_port_or_cred(raw_https_url: &str) -> bool {
+    let Some(rest) = raw_https_url.strip_prefix("https://") else {
+        return true;
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let auth = &rest[..end];
+    auth.is_empty() || auth.contains('@') || auth.contains(':')
+}
+
+fn is_forbidden_action_query_key(lower_key: &str) -> bool {
+    matches!(
+        lower_key,
+        "code"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "client_secret"
+            | "password"
+            | "token"
+            | "oauth_token"
+            | "redirect_uri"
+            | "redirect"
+            | "redirect_url"
+            | "return_to"
+            | "next"
+            | "dest"
+            | "destination"
+            | "url"
+            | "target"
+            | "callback"
+            | "post_logout_redirect_uri"
+    )
+}
+
+fn is_google_continue_host(host: &str) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == "google.com" || h.ends_with(".google.com") || h.ends_with(".google")
+}
+
+fn validate_action_path(path: &str, allow_empty: bool) -> bool {
+    static PATH_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^/[A-Za-z0-9._~/-]+$").expect("path regex"));
+    static CONTINUE_PATH_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^/[A-Za-z0-9._~/-]*$").expect("continue path regex"));
+    if path.is_empty() {
+        return allow_empty;
+    }
+    let matches_re = if allow_empty {
+        CONTINUE_PATH_RE.is_match(path)
+    } else {
+        PATH_RE.is_match(path)
+    };
+    matches_re
+        && !path.contains("//")
+        && !path.contains('\\')
+        && !path.split('/').any(|seg| seg == "..")
+}
+
+fn validate_google_action_query(query: &str, depth: u8) -> bool {
+    static RAW_KEY_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._~+%-]+$").expect("raw key regex"));
+    static RAW_VAL_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z0-9._~:/?@!$'()*+,;=%-]+$").expect("raw val regex"));
+    static DECODED_KEY_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_.-]{0,63}$").expect("decoded key regex"));
+    if query.is_empty() {
+        return true;
+    }
+    for segment in query.split('&') {
+        let (raw_key, raw_val) = match segment.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => {
+                if segment.eq_ignore_ascii_case("authuser") {
+                    continue;
+                }
+                return false;
+            }
+        };
+        if raw_val.is_empty() {
+            if raw_key.eq_ignore_ascii_case("authuser") {
+                continue;
+            }
+            return false;
+        }
+        if raw_key.is_empty() || !RAW_KEY_RE.is_match(raw_key) || !RAW_VAL_RE.is_match(raw_val) {
+            return false;
+        }
+        let mut decoded_key = raw_key.to_owned();
+        for _ in 0..3 {
+            let Some(nxt) = percent_decode_once_strict(&decoded_key) else {
+                return false;
+            };
+            if nxt == decoded_key {
+                break;
+            }
+            decoded_key = nxt;
+        }
+        if !DECODED_KEY_RE.is_match(&decoded_key) {
+            return false;
+        }
+        let lower_key = decoded_key.to_ascii_lowercase();
+        if is_forbidden_action_query_key(&lower_key) {
+            return false;
+        }
+        if lower_key == "continue" || lower_key == "followup" {
+            if depth >= 2 {
+                return false;
+            }
+            let Some(target) = percent_decode_once_strict(raw_val) else {
+                return false;
+            };
+            if target.is_empty()
+                || target.contains('#')
+                || target.chars().any(|c| c.is_whitespace() || c.is_control())
+                || has_unicode_escape(&target)
+                || !target.starts_with("https://")
+                || has_explicit_authority_port_or_cred(&target)
+            {
+                return false;
+            }
+            let Some(sub) = whatwg(&target) else {
+                return false;
+            };
+            if sub.scheme() != "https"
+                || has_credentials_or_hash(&sub)
+                || sub.port().is_some()
+                || !sub.host_str().is_some_and(is_google_continue_host)
+                || !validate_action_path(sub.path(), true)
+                || has_url_secret_or_bad_encoding(&target)
+            {
+                return false;
+            }
+            if let Some(sub_q) = sub.query()
+                && !validate_google_action_query(sub_q, depth + 1)
+            {
+                return false;
+            }
+        } else {
+            let mut rounds = Vec::with_capacity(4);
+            rounds.push(raw_val.to_owned());
+            let mut cur = raw_val.to_owned();
+            for _ in 0..3 {
+                let Some(nxt) = percent_decode_once_strict(&cur) else {
+                    return false;
+                };
+                rounds.push(nxt.clone());
+                if nxt == cur {
+                    break;
+                }
+                cur = nxt;
+            }
+            let sec_re = safe_url_secret_re();
+            for item in &rounds {
+                let lower = item.to_ascii_lowercase();
+                if lower.contains("http://")
+                    || lower.contains("https://")
+                    || lower.contains("//")
+                    || lower.contains("javascript:")
+                    || lower.contains("data:")
+                    || sec_re.is_match(item)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn safe_action_url(s: &str) -> Option<url::Url> {
+    let s = trim(s);
+    if s.is_empty()
+        || jsv::len16(s) > 2048
+        || s.contains('#')
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+        || has_unicode_escape(s)
+        || !s.starts_with("https://")
+        || has_explicit_authority_port_or_cred(s)
+    {
+        return None;
+    }
+    let u = whatwg(s)?;
+    if u.scheme() != "https" || has_credentials_or_hash(&u) || u.port().is_some() {
+        return None;
+    }
+    let origin = origin_of(&u);
+    if !matches!(
+        origin.as_str(),
+        "https://accounts.google.com" | "https://support.google.com" | "https://forms.gle"
+    ) {
+        return None;
+    }
+    if !validate_action_path(u.path(), false) || has_url_secret_or_bad_encoding(s) {
+        return None;
+    }
+    if let Some(q) = u.query()
+        && !validate_google_action_query(q, 0)
+    {
+        return None;
+    }
+    Some(u)
 }
 
 /// `safeGoogleValidationUrl`.

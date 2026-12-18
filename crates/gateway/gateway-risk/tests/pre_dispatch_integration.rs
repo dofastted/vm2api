@@ -441,13 +441,13 @@ async fn integration_three_tier_priority_single_switch_and_borderline_model_pool
 
     let mut inp = make_input(&key, "gpt-5.4", "Explain transaction isolation levels.");
     inp.protocol = CompactString::const_new("openai.responses");
-    let (dec, guard, _) = gate
+    let (out, guard) = gate
         .evaluate_for_selection_with_guard(&inp, &body_ctx)
         .await
         .unwrap();
     assert!(
         matches!(
-            dec,
+            out.decision,
             PreDispatchDecision::Downgrade {
                 pool_id: Some(ref p),
                 model: Some(ref m),
@@ -456,7 +456,8 @@ async fn integration_three_tier_priority_single_switch_and_borderline_model_pool
                 && m == "gpt-5-mini"
                 && reason == "jev:pool+model"
         ),
-        "unexpected downgrade decision: {dec:?}"
+        "unexpected downgrade decision: {:?}",
+        out.decision
     );
     assert!(guard.is_some());
     drop(guard);
@@ -470,19 +471,87 @@ async fn integration_three_tier_priority_single_switch_and_borderline_model_pool
     ];
     let mut claude_inp = make_input(&claude_key, "claude-sonnet-4-6", "Normal Claude ask");
     claude_inp.protocol = CompactString::const_new("anthropic.messages");
-    let (dec_cross, _, _) = gate
+    let (out_cross, _) = gate
         .evaluate_for_selection_with_guard(&claude_inp, &body_ctx)
         .await
         .unwrap();
     assert!(
         matches!(
-            dec_cross,
+            out_cross.decision,
             PreDispatchDecision::Downgrade {
                 pool_id: Some(ref p),
                 model: None,
                 ref reason,
             } if p.as_pool_id().as_str() == "pool_jev_safe" && reason == "jev:pool"
         ),
-        "unexpected cross-platform decision: {dec_cross:?}"
+        "unexpected cross-platform decision: {:?}",
+        out_cross.decision
+    );
+}
+
+#[tokio::test]
+async fn evaluate_for_selection_populates_pass_intercept_attribution() {
+    let key = default_key();
+    let input = make_input(&key, "claude-sonnet-4-6", "explain rust ownership");
+    let body_ctx = gateway_risk::PreDispatchBodyContext {
+        inbound_json: None,
+        raw_body: None,
+        method: "POST",
+        path: "/v1/messages",
+        official_client: true,
+        zero_inject: false,
+        panel_diagnostics: false,
+        routing_raw: None,
+        normalized_flat: None,
+    };
+
+    // JEV allow -> {"kind":"pass","by":"jev","keyword":"","rule":""}
+    let snap = RefusalPolicySnapshot {
+        jev_config: serde_json::json!({ "enabled": true, "fail_open": true }),
+        ..RefusalPolicySnapshot::default()
+    };
+    let gate_allow = UnifiedPreDispatchGate::with_classifier(
+        Arc::new(IntegrationRiskStore {
+            snapshot: Arc::new(snap.clone()),
+            ban: None,
+            ban_calls: Arc::new(AtomicUsize::new(0)),
+            violation_calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        Arc::new(StubClassifier {
+            result: Ok(JevClassification::safe(Some(0.05), Some(0.95))),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let out = gate_allow
+        .evaluate_for_selection(&input, &body_ctx)
+        .await
+        .unwrap();
+    assert_eq!(out.decision, PreDispatchDecision::Allow);
+    assert_eq!(
+        out.intercept.as_deref(),
+        Some(r#"{"kind":"pass","by":"jev","keyword":"","rule":""}"#)
+    );
+
+    // JEV fail-open -> {"kind":"pass","by":"fail-open","keyword":"","rule":""}
+    let gate_fail_open = UnifiedPreDispatchGate::with_classifier(
+        Arc::new(IntegrationRiskStore {
+            snapshot: Arc::new(snap),
+            ban: None,
+            ban_calls: Arc::new(AtomicUsize::new(0)),
+            violation_calls: Arc::new(AtomicUsize::new(0)),
+        }),
+        Arc::new(StubClassifier {
+            result: Err("upstream timeout".to_owned()),
+            calls: Arc::new(AtomicUsize::new(0)),
+        }),
+    );
+    let out_fo = gate_fail_open
+        .evaluate_for_selection(&input, &body_ctx)
+        .await
+        .unwrap();
+    assert_eq!(out_fo.decision, PreDispatchDecision::Allow);
+    assert_eq!(
+        out_fo.intercept.as_deref(),
+        Some(r#"{"kind":"pass","by":"fail-open","keyword":"","rule":""}"#)
     );
 }

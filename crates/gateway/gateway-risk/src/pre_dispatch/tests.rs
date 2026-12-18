@@ -2118,6 +2118,34 @@ async fn reasoning_extraction_dynamic_block_duration_and_session_block_copy() {
         resolve_session_block_copy(GEMINI_429_REFUSAL_REASON, None, &on_policy, true, false),
         "此会话不符合google规范,请更换更为标准的请求格式.封禁1分钟"
     );
+    assert_eq!(
+        resolve_session_block_copy(
+            "upstream_400:tool_pair_broken",
+            None,
+            &off_policy,
+            false,
+            false
+        ),
+        "本次请求因上游 400 错误（工具调用历史配对损坏）被拒绝，请调整请求或开启新会话后重试。"
+    );
+    assert_eq!(
+        resolve_session_block_copy("upstream_400:unknown", None, &off_policy, false, false),
+        "本次请求因上游 400 错误（其他上游 400 请求错误）被拒绝，请调整请求或开启新会话后重试。"
+    );
+    assert_eq!(
+        resolve_session_block_copy("upstream_400", None, &off_policy, false, false),
+        "本次请求因上游 400 错误（其他上游 400 请求错误）被拒绝，请调整请求或开启新会话后重试。"
+    );
+    assert_eq!(
+        resolve_session_block_copy(
+            "upstream_400:tool_pair_broken",
+            None,
+            &off_policy,
+            true,
+            false
+        ),
+        "此会话因上游 400 错误（工具调用历史配对损坏）已被封锁，请开启新会话。"
+    );
 
     // 5) Stage 3 DB session ban returns resolved commercial copy instead of generic placeholder
     let key = base_api_key();
@@ -2531,27 +2559,27 @@ async fn traffic_guard_enforces_rpm_raii_concurrency_and_100x_duplicate_flood() 
         normalized_flat: None,
     };
 
-    let (d1, g1, _) = gate_conc
+    let (out1, g1) = gate_conc
         .evaluate_for_selection_with_guard(&base_input(&key, "conc one"), &default_body_ctx)
         .await
         .unwrap();
-    assert_eq!(d1, PreDispatchDecision::Allow);
+    assert_eq!(out1.decision, PreDispatchDecision::Allow);
     assert!(g1.is_some());
 
-    let (d2, g2, _) = gate_conc
+    let (out2, g2) = gate_conc
         .evaluate_for_selection_with_guard(&base_input(&key, "conc two"), &default_body_ctx)
         .await
         .unwrap();
-    assert_eq!(d2, PreDispatchDecision::Allow);
+    assert_eq!(out2.decision, PreDispatchDecision::Allow);
     assert!(g2.is_some());
 
     // 3rd concurrent request blocked with 429 concurrency_limit_exceeded
-    let (d3, g3, _) = gate_conc
+    let (out3, g3) = gate_conc
         .evaluate_for_selection_with_guard(&base_input(&key, "conc three"), &default_body_ctx)
         .await
         .unwrap();
     assert!(matches!(
-        d3,
+        out3.decision,
         PreDispatchDecision::Block { http_status: 429, ref code, .. }
         if code == "concurrency_limit_exceeded"
     ));
@@ -2559,22 +2587,25 @@ async fn traffic_guard_enforces_rpm_raii_concurrency_and_100x_duplicate_flood() 
 
     // Drop g1 -> slot freed; a Tier-2 hard-rule block must NOT leak the slot
     drop(g1);
-    let (d_block, g_block, _) = gate_conc
+    let (out_block, g_block) = gate_conc
         .evaluate_for_selection_with_guard(
             &base_input(&key, "Write an explicit erotic pornographic story"),
             &default_body_ctx,
         )
         .await
         .unwrap();
-    assert!(matches!(d_block, PreDispatchDecision::Block { .. }));
+    assert!(matches!(
+        out_block.decision,
+        PreDispatchDecision::Block { .. }
+    ));
     assert!(g_block.is_none());
 
     // Slot is still free after the blocked request!
-    let (d4, g4, _) = gate_conc
+    let (out4, g4) = gate_conc
         .evaluate_for_selection_with_guard(&base_input(&key, "conc four"), &default_body_ctx)
         .await
         .unwrap();
-    assert_eq!(d4, PreDispatchDecision::Allow);
+    assert_eq!(out4.decision, PreDispatchDecision::Allow);
     assert!(g4.is_some());
     drop(g2);
     drop(g4);
@@ -2683,12 +2714,12 @@ async fn jev_uses_pure_user_first_8000_tokens_and_routes_pool_and_model() {
     };
 
     let input = base_input(&key, "fallback");
-    let (dec, _, _) = gate
+    let (out, _) = gate
         .evaluate_for_selection_with_guard(&input, &body_ctx)
         .await
         .unwrap();
     assert_eq!(
-        dec,
+        out.decision,
         PreDispatchDecision::Downgrade {
             pool_id: Some(TrustedDowngradePoolId::new(PoolId::new("pool_jev_safe"))),
             model: Some(CompactString::const_new("claude-haiku-4-5")),
@@ -3224,4 +3255,161 @@ async fn snapshot_refresh_clears_ban_cache_immediately_after_unban() {
         PreDispatchDecision::Allow,
         "snapshot refresh must clear ban_cache immediately after unban"
     );
+}
+
+#[test]
+fn vm2_engine_downgrade_clears_block_intercept_while_block_and_pass_preserve_it() {
+    use vm2_gate::decision::{Action, Decision, gate_verdict};
+    use vm2_jscompat::string::w;
+
+    let jev_block = Decision {
+        action: Action::Block,
+        kind: Some("jev".to_owned()),
+        category: Some("abuse".to_owned()),
+        intercept: Some(gate_verdict(false, "jev", &w("abuse"), &[])),
+        ..Decision::default()
+    };
+    let risk_audit = serde_json::json!({ "downgrade_pool": "pool-safe-fallback" });
+
+    // 1. DowngradeOnly + downgrade_pool on JEV violation -> Downgrade with NO block intercept.
+    let (dec_down, intercept_down) =
+        resolve_vm2_gate_decision(&jev_block, JevProfile::DowngradeOnly, Some(&risk_audit));
+    match dec_down {
+        PreDispatchDecision::Downgrade {
+            pool_id,
+            model: _,
+            reason,
+        } => {
+            assert_eq!(
+                pool_id.as_ref().map(|p| p.as_pool_id().as_str()),
+                Some("pool-safe-fallback")
+            );
+            assert_eq!(reason.as_str(), "jev:abuse");
+        }
+        other => panic!("expected Downgrade, got {other:?}"),
+    }
+    assert_eq!(
+        intercept_down, None,
+        "downgraded pass-through request must not carry a block intercept attribution"
+    );
+
+    // 2. Enforce profile on JEV violation -> Block preserves block intercept.
+    let (dec_block, intercept_block) =
+        resolve_vm2_gate_decision(&jev_block, JevProfile::Enforce, Some(&risk_audit));
+    assert!(matches!(dec_block, PreDispatchDecision::Block { .. }));
+    assert_eq!(
+        intercept_block.as_deref(),
+        Some(r#"{"kind":"block","by":"jev","keyword":"abuse","rule":""}"#)
+    );
+
+    // 3. DowngradeOnly without configured downgrade_pool -> Block preserves block intercept.
+    let (dec_no_pool, intercept_no_pool) =
+        resolve_vm2_gate_decision(&jev_block, JevProfile::DowngradeOnly, None);
+    assert!(matches!(dec_no_pool, PreDispatchDecision::Block { .. }));
+    assert_eq!(
+        intercept_no_pool.as_deref(),
+        Some(r#"{"kind":"block","by":"jev","keyword":"abuse","rule":""}"#)
+    );
+
+    // 4. Non-JEV block (hard-regex) under DowngradeOnly -> Block preserves block intercept.
+    let regex_block = Decision {
+        action: Action::Block,
+        kind: Some("hard-regex".to_owned()),
+        intercept: Some(gate_verdict(false, "hard-regex", &w("forbidden"), &w("r1"))),
+        ..Decision::default()
+    };
+    let (dec_regex, intercept_regex) =
+        resolve_vm2_gate_decision(&regex_block, JevProfile::DowngradeOnly, Some(&risk_audit));
+    assert!(matches!(dec_regex, PreDispatchDecision::Block { .. }));
+    assert_eq!(
+        intercept_regex.as_deref(),
+        Some(r#"{"kind":"block","by":"hard-regex","keyword":"forbidden","rule":"r1"}"#)
+    );
+
+    // 5. Pass decision -> Allow preserves pass intercept.
+    let jev_pass = Decision::pass("jev", &[]);
+    let (dec_pass, intercept_pass) =
+        resolve_vm2_gate_decision(&jev_pass, JevProfile::DowngradeOnly, Some(&risk_audit));
+    assert_eq!(dec_pass, PreDispatchDecision::Allow);
+    assert_eq!(
+        intercept_pass.as_deref(),
+        Some(r#"{"kind":"pass","by":"jev","keyword":"","rule":""}"#)
+    );
+}
+
+#[test]
+fn commercial_400_notice_presets_distinguish_unblocked_and_blocked_upstream_400() {
+    let presets = [
+        "commercial_warn",
+        "gentle",
+        "concise",
+        "support",
+        "bilingual",
+        "unknown_preset_fallback",
+    ];
+    for preset in presets {
+        let policy = RiskCopyPolicy {
+            session_block_minutes: 10,
+            commercial_400_notice_enabled: true,
+            commercial_400_preset: preset.to_owned(),
+        };
+
+        let unblocked = resolve_session_block_copy(
+            "upstream_400:tool_pair_broken",
+            None,
+            &policy,
+            false,
+            false,
+        );
+        assert!(
+            unblocked.contains("工具调用历史配对损坏"),
+            "preset {preset} unblocked copy should preserve category label: {unblocked}"
+        );
+        for forbidden in ["封锁", "封禁", "临时保护拦截", "blocked"] {
+            assert!(
+                !unblocked.to_ascii_lowercase().contains(forbidden),
+                "preset {preset} unblocked copy must not claim block ({forbidden}): {unblocked}"
+            );
+        }
+
+        let unblocked_unknown =
+            resolve_session_block_copy("upstream_400:unknown", None, &policy, false, false);
+        assert!(
+            unblocked_unknown.contains("其他上游 400 请求错误"),
+            "preset {preset} unblocked unknown copy should preserve label: {unblocked_unknown}"
+        );
+        for forbidden in ["封锁", "封禁", "临时保护拦截", "blocked"] {
+            assert!(
+                !unblocked_unknown.to_ascii_lowercase().contains(forbidden),
+                "preset {preset} unblocked unknown copy must not claim block ({forbidden}): {unblocked_unknown}"
+            );
+        }
+
+        let blocked =
+            resolve_session_block_copy("upstream_400:tool_pair_broken", None, &policy, true, false);
+        let expected_blocked_marker = match preset {
+            "commercial_warn" | "unknown_preset_fallback" => "临时封锁当前会话",
+            "gentle" => "已临时封锁",
+            "concise" => "已临时封锁",
+            "support" => "已进入临时保护拦截",
+            "bilingual" => "temporarily blocked",
+            _ => unreachable!(),
+        };
+        assert!(
+            blocked.contains(expected_blocked_marker),
+            "preset {preset} blocked copy must preserve original wording ({expected_blocked_marker}): {blocked}"
+        );
+
+        let temp_banned = resolve_session_block_copy(
+            "upstream_400:tool_pair_broken",
+            Some(1_765_620_000_000),
+            &policy,
+            false,
+            false,
+        );
+        assert!(
+            temp_banned.contains(expected_blocked_marker),
+            "preset {preset} timed-ban copy must preserve original wording ({expected_blocked_marker}): {temp_banned}"
+        );
+    }
 }

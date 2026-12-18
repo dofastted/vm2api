@@ -598,6 +598,62 @@ pub enum PreDispatchDecision {
     },
 }
 
+pub struct PreDispatchSelectionOutcome {
+    pub decision: PreDispatchDecision,
+    pub account_review: Option<crate::vm2_engine::AccountReview>,
+    pub intercept: Option<String>,
+}
+
+fn pass_intercept_json(by: &str) -> String {
+    format!(r#"{{"kind":"pass","by":"{by}","keyword":"","rule":""}}"#)
+}
+
+fn resolve_vm2_gate_decision(
+    decision: &vm2_gate::decision::Decision,
+    jev_profile: JevProfile,
+    risk_audit: Option<&serde_json::Value>,
+) -> (PreDispatchDecision, Option<String>) {
+    if decision.is_block() {
+        let downgrade_pool = risk_audit
+            .and_then(|v| v.get("downgrade_pool"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if jev_profile == JevProfile::DowngradeOnly && decision.is_jev_violation() {
+            if let Some(pool) = downgrade_pool {
+                let cat = decision.category.as_deref().unwrap_or("safety");
+                return (
+                    PreDispatchDecision::Downgrade {
+                        pool_id: Some(TrustedDowngradePoolId::new(PoolId::from(pool))),
+                        model: None,
+                        reason: CompactString::new(format!("jev:{cat}")),
+                    },
+                    None,
+                );
+            }
+        }
+        let (http_status, code, message) = Vm2RiskEngine::extract_block_parts(decision);
+        return (
+            PreDispatchDecision::Block {
+                http_status,
+                code,
+                message,
+            },
+            decision
+                .intercept
+                .as_deref()
+                .map(vm2_jscompat::string::lossy),
+        );
+    }
+    (
+        PreDispatchDecision::Allow,
+        decision
+            .intercept
+            .as_deref()
+            .map(vm2_jscompat::string::lossy),
+    )
+}
+
 fn incomplete_review() -> PreDispatchDecision {
     PreDispatchDecision::Block {
         http_status: 400,
@@ -632,17 +688,12 @@ pub trait PreDispatchGate: Send + Sync {
         &self,
         input: &PreDispatchInput<'_>,
         context: &PreDispatchBodyContext<'_>,
-    ) -> Result<
-        (
-            PreDispatchDecision,
-            Option<crate::vm2_engine::AccountReview>,
-        ),
-        RiskError,
-    > {
-        Ok((
-            self.evaluate_with_context(input, Some(context)).await?,
-            None,
-        ))
+    ) -> Result<PreDispatchSelectionOutcome, RiskError> {
+        Ok(PreDispatchSelectionOutcome {
+            decision: self.evaluate_with_context(input, Some(context)).await?,
+            account_review: None,
+            intercept: None,
+        })
     }
 
     async fn evaluate_for_selection_with_guard(
@@ -651,14 +702,13 @@ pub trait PreDispatchGate: Send + Sync {
         context: &PreDispatchBodyContext<'_>,
     ) -> Result<
         (
-            PreDispatchDecision,
+            PreDispatchSelectionOutcome,
             Option<PreflightConcurrencyGuard>,
-            Option<crate::vm2_engine::AccountReview>,
         ),
         RiskError,
     > {
-        let (decision, review) = self.evaluate_for_selection(input, context).await?;
-        Ok((decision, None, review))
+        let outcome = self.evaluate_for_selection(input, context).await?;
+        Ok((outcome, None))
     }
 
     /// Evaluate inbound Claude client admission (`vm2-admission`: Sub2 HMAC+nonce relay,
@@ -737,6 +787,13 @@ pub trait PreDispatchGate: Send + Sync {
 
     fn gemini_429_client_message(&self) -> String {
         GEMINI_429_BLOCK_MESSAGE.to_owned()
+    }
+
+    /// Whether the current policy intends to block the session for a `block_session` upstream 400
+    /// or refusal verdict (used as fallback when bounded risk persistence times out while the
+    /// background write is still in flight).
+    fn upstream_400_session_block_enabled(&self, _is_policy_refusal: bool) -> bool {
+        true
     }
 
     fn resolve_upstream_400_client_message(
@@ -1974,6 +2031,27 @@ fn preset_template_for(preset_id: &str, scenario: &str) -> &'static str {
     }
 }
 
+fn unblocked_upstream_400_preset_template_for(preset_id: &str) -> &'static str {
+    match preset_id {
+        "commercial_warn" => {
+            "我们的自动化检测系统发现当前请求触发上游 400 错误{category_suffix}：\n本次请求已被系统自动拒绝。\n请停止自动重试，排查请求参数或开启新会话后再试；如果继续高频重试，我们会限制或停用账号。"
+        }
+        "gentle" => {
+            "温馨提示：本次请求因上游 400 请求异常{category_suffix}已被拒绝。请先停止自动重试，检查上下文、请求参数或开启新会话后再试。"
+        }
+        "concise" => {
+            "请求已拒绝：本次请求触发上游 400 错误{category_suffix}，请调整请求或开启新会话后重试。"
+        }
+        "support" => {
+            "[风控通知] 本次请求因上游返回 400 请求异常{category_suffix}已被拒绝。请暂停自动重试，排查请求参数或新建会话后再行调用。"
+        }
+        "bilingual" => {
+            "本次请求因上游 400 错误{category_suffix}已被拒绝，请调整请求或开启新会话后重试。 / This request was rejected due to an upstream HTTP 400 error. Please adjust your request or start a new session and try again."
+        }
+        _ => unblocked_upstream_400_preset_template_for("commercial_warn"),
+    }
+}
+
 pub fn resolve_session_block_copy(
     reason: &str,
     expires_at_ms: Option<u64>,
@@ -2003,7 +2081,15 @@ pub fn resolve_session_block_copy(
     let scenario = session_block_copy_scenario(&ban);
 
     if policy.commercial_400_notice_enabled {
-        let template = preset_template_for(&policy.commercial_400_preset, scenario);
+        let template = if scenario == "upstream_400"
+            && expires_at.is_empty()
+            && !session_blocked
+            && !device_blocked
+        {
+            unblocked_upstream_400_preset_template_for(&policy.commercial_400_preset)
+        } else {
+            preset_template_for(&policy.commercial_400_preset, scenario)
+        };
         return render_session_block_template(
             template,
             if !u400_label.is_empty() {
@@ -2070,17 +2156,27 @@ pub fn resolve_session_block_copy(
         };
     }
     if ban == UPSTREAM_400_SESSION_REASON || ban.starts_with("upstream_400:") {
-        return match (expires_at.is_empty(), u400_label.is_empty()) {
-            (false, false) => format!(
+        return match (
+            expires_at.is_empty(),
+            session_blocked,
+            u400_label.is_empty(),
+        ) {
+            (false, _, false) => format!(
                 "此会话因上游 400 错误（{u400_label}）已临时封禁至 {expires_at}，请开启新会话或稍后再试。"
             ),
-            (false, true) => {
+            (false, _, true) => {
                 format!("此会话因上游 400 错误已临时封禁至 {expires_at}，请开启新会话或稍后再试。")
             }
-            (true, false) => {
+            (true, false, false) => format!(
+                "本次请求因上游 400 错误（{u400_label}）被拒绝，请调整请求或开启新会话后重试。"
+            ),
+            (true, false, true) => {
+                "本次请求因上游 400 错误被拒绝，请调整请求或开启新会话后重试。".to_owned()
+            }
+            (true, true, false) => {
                 format!("此会话因上游 400 错误（{u400_label}）已被封锁，请开启新会话。")
             }
-            (true, true) => "此会话因上游 400 错误已被封锁，请开启新会话。".to_owned(),
+            (true, true, true) => "此会话因上游 400 错误已被封锁，请开启新会话。".to_owned(),
         };
     }
     if expires_at.is_empty() {
@@ -2837,6 +2933,7 @@ impl UnifiedPreDispatchGate {
         input: &PreDispatchInput<'_>,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
         deferred: &mut Option<crate::vm2_engine::AccountReview>,
+        intercept_out: &mut Option<String>,
         out_concurrency_guard: &mut Option<PreflightConcurrencyGuard>,
     ) -> Result<PreDispatchDecision, RiskError> {
         let refusal_guard_message = match input.protocol.as_str() {
@@ -3402,29 +3499,37 @@ impl UnifiedPreDispatchGate {
                         resolve_jev_downgrade_only_decision(input, risk_audit, routing_raw, cat)
                     {
                         *out_concurrency_guard = local_conc_guard;
+                        *intercept_out = None;
                         return Ok(dec);
                     }
                 }
-                let (http_status, code, message) =
-                    Vm2RiskEngine::extract_block_parts(&outcome.decision);
-                return Ok(PreDispatchDecision::Block {
-                    http_status,
-                    code,
-                    message,
-                });
+                let (dec, intercept) =
+                    resolve_vm2_gate_decision(&outcome.decision, JevProfile::Enforce, risk_audit);
+                *intercept_out = intercept;
+                return Ok(dec);
             }
             let jev_margin = outcome.decision.jev_margin;
             if let Some(dec) =
                 resolve_jev_borderline_downgrade(input, risk_audit, routing_raw, jev_margin)
             {
                 *out_concurrency_guard = local_conc_guard;
+                *intercept_out = None;
                 return Ok(dec);
             }
+            let (dec, intercept) =
+                resolve_vm2_gate_decision(&outcome.decision, jev_profile, risk_audit);
+            *intercept_out = intercept;
+            *out_concurrency_guard = local_conc_guard;
+            return Ok(dec);
+        }
+
+        if input.is_auto_mode_classifier {
+            *intercept_out = Some(pass_intercept_json("classifier"));
             *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
-
-        if input.is_auto_mode_classifier || outside || bypass_api_key {
+        if outside || bypass_api_key {
+            *intercept_out = Some(pass_intercept_json("scope"));
             *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
@@ -3436,6 +3541,7 @@ impl UnifiedPreDispatchGate {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if !jev_enabled {
+            *intercept_out = Some(pass_intercept_json("unchecked"));
             *out_concurrency_guard = local_conc_guard;
             return Ok(PreDispatchDecision::Allow);
         }
@@ -3493,6 +3599,7 @@ impl UnifiedPreDispatchGate {
             Ok(v) => v,
             Err(_) if fail_open => {
                 *out_concurrency_guard = local_conc_guard;
+                *intercept_out = Some(pass_intercept_json("fail-open"));
                 return Ok(PreDispatchDecision::Allow);
             }
             Err(err) => {
@@ -3513,6 +3620,7 @@ impl UnifiedPreDispatchGate {
             if verdict.unavailable {
                 if fail_open {
                     *out_concurrency_guard = local_conc_guard;
+                    *intercept_out = Some(pass_intercept_json("fail-open"));
                     return Ok(PreDispatchDecision::Allow);
                 }
                 let msg = match verdict.detail.as_deref().filter(|s| !s.is_empty()) {
@@ -3615,6 +3723,7 @@ impl UnifiedPreDispatchGate {
         }
 
         *out_concurrency_guard = local_conc_guard;
+        *intercept_out = Some(pass_intercept_json("jev"));
         Ok(PreDispatchDecision::Allow)
     }
 }
@@ -3626,7 +3735,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         input: &PreDispatchInput<'_>,
     ) -> Result<PreDispatchDecision, RiskError> {
         let mut conc_guard = None;
-        self.evaluate_inner(input, None, &mut None, &mut conc_guard)
+        self.evaluate_inner(input, None, &mut None, &mut None, &mut conc_guard)
             .await
     }
 
@@ -3640,7 +3749,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         context: Option<&PreDispatchBodyContext<'_>>,
     ) -> Result<PreDispatchDecision, RiskError> {
         let mut conc_guard = None;
-        self.evaluate_inner(input, context, &mut None, &mut conc_guard)
+        self.evaluate_inner(input, context, &mut None, &mut None, &mut conc_guard)
             .await
     }
 
@@ -3648,19 +3757,24 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         &self,
         input: &PreDispatchInput<'_>,
         context: &PreDispatchBodyContext<'_>,
-    ) -> Result<
-        (
-            PreDispatchDecision,
-            Option<crate::vm2_engine::AccountReview>,
-        ),
-        RiskError,
-    > {
+    ) -> Result<PreDispatchSelectionOutcome, RiskError> {
         let mut deferred = None;
+        let mut intercept = None;
         let mut conc_guard = None;
         let decision = self
-            .evaluate_inner(input, Some(context), &mut deferred, &mut conc_guard)
+            .evaluate_inner(
+                input,
+                Some(context),
+                &mut deferred,
+                &mut intercept,
+                &mut conc_guard,
+            )
             .await?;
-        Ok((decision, deferred))
+        Ok(PreDispatchSelectionOutcome {
+            decision,
+            account_review: deferred,
+            intercept,
+        })
     }
 
     async fn evaluate_for_selection_with_guard(
@@ -3669,18 +3783,31 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         context: &PreDispatchBodyContext<'_>,
     ) -> Result<
         (
-            PreDispatchDecision,
+            PreDispatchSelectionOutcome,
             Option<PreflightConcurrencyGuard>,
-            Option<crate::vm2_engine::AccountReview>,
         ),
         RiskError,
     > {
         let mut deferred = None;
+        let mut intercept = None;
         let mut conc_guard = None;
         let decision = self
-            .evaluate_inner(input, Some(context), &mut deferred, &mut conc_guard)
+            .evaluate_inner(
+                input,
+                Some(context),
+                &mut deferred,
+                &mut intercept,
+                &mut conc_guard,
+            )
             .await?;
-        Ok((decision, conc_guard, deferred))
+        Ok((
+            PreDispatchSelectionOutcome {
+                decision,
+                account_review: deferred,
+                intercept,
+            },
+            conc_guard,
+        ))
     }
 
     fn evaluate_claude_admission(
@@ -3806,6 +3933,18 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
     fn gemini_429_client_message(&self) -> String {
         let policy = parse_risk_copy_policy(&self.store.refusal_policy_snapshot().settings);
         gemini_429_block_message(policy.session_block_minutes)
+    }
+
+    fn upstream_400_session_block_enabled(&self, is_policy_refusal: bool) -> bool {
+        let snapshot = self.store.refusal_policy_snapshot();
+        let session_block_enabled =
+            setting_flag(&snapshot.settings, "refusal_session_block_enabled", true);
+        if is_policy_refusal {
+            session_block_enabled
+        } else {
+            session_block_enabled
+                && setting_flag(&snapshot.settings, UPSTREAM_400_BLOCK_SETTING, true)
+        }
     }
 
     fn resolve_upstream_400_client_message(
