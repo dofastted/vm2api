@@ -6,12 +6,14 @@ import {
   CircleAlert,
   LogIn,
   RefreshCw,
+  Search,
   ShieldCheck,
   ShieldX,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
-import { EmptyNotice, Panel } from './blocks'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { EmptyNotice, Panel, RISK_TAB_TRIGGER_CLASS } from './blocks'
 import { RiskFeed } from './feed'
 import { HitTable } from './hits'
 import {
@@ -98,7 +100,7 @@ export function RiskStatus({
             variant='outline'
             size='sm'
             className='cursor-pointer'
-            disabled={refreshing}
+            loading={refreshing}
             onClick={() => {
               void client.invalidateQueries({
                 queryKey: gateStatsQueryOptions().queryKey,
@@ -114,13 +116,7 @@ export function RiskStatus({
               })
             }}
           >
-            <RefreshCw
-              aria-hidden='true'
-              className={cn(
-                'size-3.5',
-                refreshing && 'animate-spin motion-reduce:animate-none'
-              )}
-            />
+            <RefreshCw aria-hidden='true' className='size-3.5' />
             刷新状态
           </Button>
         }
@@ -134,78 +130,81 @@ export function RiskStatus({
       </Panel>
 
       <section aria-label='拦截记录' className='space-y-3'>
-        <div className='flex flex-wrap items-center justify-between gap-2'>
-          <h3 className='text-sm font-semibold tracking-[-0.01em]'>拦截记录</h3>
-          <div
-            role='tablist'
-            aria-label='筛选拦截来源'
-            className='flex flex-wrap items-center gap-1 rounded-lg border bg-card p-1'
-          >
-            {STAGE_TABS.map(({ id, label }) => {
-              const active = stage === id
-              const count =
-                id === 'all' ? stats.data?.blocked : (stageCounts.get(id) ?? 0)
-              return (
-                <button
-                  key={id}
-                  type='button'
-                  role='tab'
-                  aria-selected={active}
-                  onClick={() => setStage(id)}
-                  className={cn(
-                    'inline-flex cursor-pointer items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none',
-                    active
-                      ? 'border-select-border bg-select-surface font-medium text-foreground'
-                      : 'border-transparent text-muted-foreground hover:bg-muted/60 hover:text-foreground'
-                  )}
-                >
-                  <span>{label}</span>
-                  {count != null && count > 0 ? (
-                    <span className='font-mono text-[11px] tabular-nums opacity-70'>
-                      {count}
-                    </span>
-                  ) : null}
-                </button>
-              )
-            })}
+        <Tabs value={stage} onValueChange={setStage} className='gap-3'>
+          <div className='flex flex-wrap items-center justify-between gap-2'>
+            <h3 className='text-sm font-semibold tracking-[-0.01em]'>
+              拦截记录
+            </h3>
+            <TabsList
+              aria-label='筛选拦截来源'
+              className='h-auto flex-wrap justify-start gap-1 rounded-lg border bg-card p-1'
+            >
+              {STAGE_TABS.map(({ id, label }) => {
+                const count =
+                  id === 'all'
+                    ? stats.data?.blocked
+                    : (stageCounts.get(id) ?? 0)
+                return (
+                  <TabsTrigger
+                    key={id}
+                    value={id}
+                    className={RISK_TAB_TRIGGER_CLASS}
+                  >
+                    <span>{label}</span>
+                    {count != null && count > 0 ? (
+                      <span className='font-mono text-[11px] tabular-nums opacity-70'>
+                        {count}
+                      </span>
+                    ) : null}
+                  </TabsTrigger>
+                )
+              })}
+            </TabsList>
           </div>
-        </div>
-        <div className='grid min-w-0 gap-4 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]'>
-          <Panel title='今日命中' hint='按触发规则和关键词归并。'>
-            <div className='max-h-[34rem] overflow-y-auto'>
-              <HitTable
-                rows={blocks}
-                empty={
-                  stats.isLoading
-                    ? '读取中…'
-                    : stats.isError
-                      ? '暂无统计数据。'
-                      : '没有匹配的命中记录。'
-                }
-                action={(row) =>
-                  row.by === 'hard-regex' && row.rule ? (
-                    <Button
-                      size='sm'
-                      variant='ghost'
-                      className='h-7 shrink-0 cursor-pointer px-2 text-xs'
-                      onClick={() => onLocateRule(row.rule)}
-                    >
-                      定位规则
-                    </Button>
-                  ) : null
-                }
-              />
-            </div>
-          </Panel>
-          <AuditFeed
-            {...feedProps}
-            title='拦截流水'
-            hint='前置和 JEV 拦下的请求，按时间倒序。'
-            rows={blockedRows}
-            empty='没有匹配的拦截流水。'
-            more={!!feed.data?.more}
-          />
-        </div>
+          {STAGE_TABS.map(({ id }) => (
+            <TabsContent key={id} value={id} className='mt-0'>
+              {stage === id ? (
+                <div className='grid min-w-0 gap-4 lg:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]'>
+                  <Panel title='今日命中' hint='按触发规则和关键词归并。'>
+                    <div className='max-h-[34rem] overflow-y-auto'>
+                      <HitTable
+                        rows={blocks}
+                        empty={
+                          stats.isLoading
+                            ? '读取中…'
+                            : stats.isError
+                              ? '暂无统计数据。'
+                              : '没有匹配的命中记录。'
+                        }
+                        action={(row) =>
+                          row.by === 'hard-regex' && row.rule ? (
+                            <Button
+                              size='sm'
+                              variant='ghost'
+                              className='h-7 shrink-0 cursor-pointer px-2 text-xs'
+                              onClick={() => onLocateRule(row.rule)}
+                            >
+                              <Search aria-hidden='true' className='size-3.5' />
+                              定位规则
+                            </Button>
+                          ) : null
+                        }
+                      />
+                    </div>
+                  </Panel>
+                  <AuditFeed
+                    {...feedProps}
+                    title='拦截流水'
+                    hint='前置和 JEV 拦下的请求，按时间倒序。'
+                    rows={blockedRows}
+                    empty='没有匹配的拦截流水。'
+                    more={!!feed.data?.more}
+                  />
+                </div>
+              ) : null}
+            </TabsContent>
+          ))}
+        </Tabs>
       </section>
 
       <Panel

@@ -49,7 +49,7 @@ export function WelcomePage() {
     (onboarding.data?.base_url || '').replace(/\/$/, '') || location.origin
 
   return (
-    <div className='welcome-theme min-h-svh overflow-x-hidden bg-background text-foreground'>
+    <div className='welcome-theme min-h-svh overflow-x-clip bg-background text-foreground'>
       <WelcomeTopBar signedIn={signedIn} username={username} />
       <main id='main-content' tabIndex={-1} className='outline-none'>
         <WelcomeHero signedIn={signedIn} baseUrl={base} />

@@ -1,9 +1,10 @@
 import { Children, isValidElement, type ReactNode } from 'react'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { renderToStaticMarkup } from 'react-dom/server'
+import { renderToReadableStream, renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import { setSession } from '@/lib/session'
+import { TooltipProvider } from '@/components/ui/tooltip'
 import { CragGeminiPanel } from './craggemini-panel'
 import {
   CRAGGEMINI_CUSTOM_AGENT_PROFILE_DEFAULT,
@@ -43,7 +44,17 @@ import {
   GoogleWafSanitizerPanel,
 } from './google-waf-panel'
 import { previewGeminiWafSanitizer } from './queries'
+import {
+  ConfirmClearPromptButton,
+  ConfirmRuleDeleteButton,
+} from './rule-helpers'
 import { SlidingTabs } from './sliding-tabs'
+
+async function renderStream(node: ReactNode): Promise<string> {
+  const stream = await renderToReadableStream(node)
+  await stream.allReady
+  return await new Response(stream).text()
+}
 
 function elements(
   node: ReactNode
@@ -363,12 +374,16 @@ describe('Google system prompt panel', () => {
       craggemini_system_prompt: 'Old',
     })
 
-    const clearBtn = all.find(
-      (el) =>
-        typeof el.props.onClick === 'function' && el.props.variant === 'ghost'
-    )
+    const clearBtn = all.find((el) => el.type === ConfirmClearPromptButton)
     expect(clearBtn).toBeDefined()
-    ;(clearBtn!.props.onClick as () => void)()
+    const clearHtml = renderToStaticMarkup(
+      <ConfirmClearPromptButton
+        {...(clearBtn!.props as Parameters<typeof ConfirmClearPromptButton>[0])}
+      />
+    )
+    expect(clearHtml).toContain('清空全局提示词')
+    expect(onChange).toHaveBeenCalledTimes(1)
+    ;(clearBtn!.props.onConfirm as () => void)()
     expect(onChange).toHaveBeenCalledWith({
       craggemini_persona_preset: 'official_full',
       craggemini_system_prompt: '',
@@ -1133,7 +1148,7 @@ const SAMPLE_WAF_CATALOG: GeminiWafCatalog = {
 }
 
 describe('Google WAF 429 sanitizer UI & validation', () => {
-  it('renders backend SSOT catalog tracks, rule groups, direct-channel exemption badge (read-only), and env override cleanly without forbidden jargon', () => {
+  it('renders backend SSOT catalog tracks, rule groups, direct-channel exemption badge (read-only), and env override cleanly without forbidden jargon', async () => {
     expect(DEFAULT_GEMINI_WAF_CONFIG.apply_to_google_direct).toBe(false)
     // Legacy saved apply_to_google_direct: true is always normalized to false
     expect(
@@ -1250,9 +1265,14 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
       'data-testid="google-waf-rule-error-0"'
     )
 
-    const catalogHtml = renderToStaticMarkup(
+    const catalogHtml = await renderStream(
       <GoogleWafCatalogSection catalog={catalog} config={config} defaultOpen />
     )
+    expect(catalogHtml).toContain('role="tablist"')
+    expect(catalogHtml).toContain('role="tabpanel"')
+    expect(catalogHtml).toContain('id="google-waf-tabpanel-all"')
+    expect(catalogHtml).toContain('id="google-waf-tabpanel-system"')
+    expect(catalogHtml).toContain('hidden=""')
     expect(catalogHtml).toContain('data-testid="google-waf-catalog-panel"')
     expect(catalogHtml).toContain('data-testid="google-waf-track-header"')
     expect(catalogHtml).toContain('data-testid="google-waf-track-system"')
@@ -1456,10 +1476,52 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
     expect(onChange.mock.lastCall![0].custom_rules[0].enabled).toBe(false)
 
     const deleteBtn = popEls.find(
-      (el) => el.props['data-testid'] === 'google-waf-rule-delete-0'
+      (el) =>
+        el.type === ConfirmRuleDeleteButton &&
+        el.props.testId === 'google-waf-rule-delete-0'
     )
-    ;(deleteBtn!.props.onClick as () => void)()
+    expect(deleteBtn).toBeDefined()
+    const deleteHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <ConfirmRuleDeleteButton
+          {...(deleteBtn!.props as Parameters<
+            typeof ConfirmRuleDeleteButton
+          >[0])}
+        />
+      </TooltipProvider>
+    )
+    expect(deleteHtml).toContain('aria-label="删除第 1 条 WAF 规则"')
+    expect(onChange).toHaveBeenCalledTimes(6)
+    ;(deleteBtn!.props.onConfirm as () => void)()
     expect(onChange.mock.lastCall![0].custom_rules).toEqual([])
+
+    const wafReplErrHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <GoogleWafConfigControls
+          config={{
+            ...DEFAULT_GEMINI_WAF_CONFIG,
+            custom_rules: [
+              {
+                id: 'waf-repl-err',
+                label: '',
+                enabled: true,
+                scope: 'all',
+                pattern: 'foo*',
+                replacement: 'y'.repeat(GEMINI_WAF_MAX_REPLACEMENT_LENGTH + 1),
+              },
+            ],
+          }}
+          catalog={SAMPLE_WAF_CATALOG}
+          onChange={() => {}}
+        />
+      </TooltipProvider>
+    )
+    expect(wafReplErrHtml).toMatch(
+      /data-testid="google-waf-rule-pattern-0"(?![^>]*aria-invalid="true")/
+    )
+    expect(wafReplErrHtml).toMatch(
+      /data-testid="google-waf-rule-replacement-0"[^>]*aria-invalid="true"[^>]*aria-describedby="google-waf-rule-error-0"/
+    )
   })
 
   it('validates custom WAF rules (empty, pure wildcard vs escaped star, length limits, max 64, duplicate IDs)', () => {
@@ -1852,5 +1914,103 @@ describe('Google WAF 429 sanitizer UI & validation', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+
+  it('wires roving keyboard navigation on CragGeminiPanel radiogroups and destructive-outline rule delete', () => {
+    const onChange = vi.fn()
+    const tree = CragGeminiPanel({
+      compat: {
+        craggemini_persona_preset: 'official_full',
+        craggemini_inbound_system_mode: 'keyword_replace',
+        craggemini_system_placement: 'system_prompt_append',
+        craggemini_system_prompt_rules: [
+          {
+            id: 'r1',
+            enabled: true,
+            pattern: 'foo',
+            match_type: 'literal',
+            action: 'remove',
+            replacement: '',
+            case_sensitive: false,
+          },
+        ],
+      },
+      onChange,
+    })
+    const els = elements(tree)
+    const appendRadio = els.find(
+      (el) =>
+        el.props['data-testid'] ===
+        'google-system-placement-system_prompt_append'
+    )
+    expect(appendRadio?.props.tabIndex).toBe(0)
+    const preventDefault = vi.fn()
+    const focus0 = vi.fn()
+    const focus1 = vi.fn()
+    ;(appendRadio!.props.onKeyDown as (e: unknown) => void)({
+      key: 'ArrowRight',
+      preventDefault,
+      currentTarget: {
+        parentElement: {
+          querySelectorAll: () => [{ focus: focus0 }, { focus: focus1 }],
+        },
+      },
+    })
+    expect(preventDefault).toHaveBeenCalled()
+    expect(focus0).toHaveBeenCalledTimes(1)
+    expect(focus1).not.toHaveBeenCalled()
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({ craggemini_system_placement: 'contents' })
+    )
+
+    const delBtn = els.find(
+      (el) =>
+        el.type === ConfirmRuleDeleteButton &&
+        el.props.ariaLabel === '删除第 1 条规则'
+    )
+    expect(delBtn).toBeDefined()
+    const delBtnHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <ConfirmRuleDeleteButton
+          {...(delBtn!.props as Parameters<typeof ConfirmRuleDeleteButton>[0])}
+        />
+      </TooltipProvider>
+    )
+    expect(delBtnHtml).toContain('border-destructive')
+
+    const panelHtml = renderToStaticMarkup(
+      <TooltipProvider>
+        <CragGeminiPanel
+          compat={{
+            craggemini_persona_preset: 'official_full',
+            craggemini_inbound_system_mode: 'keyword_replace',
+            craggemini_system_prompt: 'z'.repeat(
+              CRAGGEMINI_SYSTEM_PROMPT_MAX + 1
+            ),
+            craggemini_system_prompt_rules: [
+              {
+                id: 'r1',
+                enabled: true,
+                pattern: 'foo',
+                match_type: 'literal',
+                action: 'remove',
+                replacement: '',
+                case_sensitive: false,
+              },
+            ],
+          }}
+          onChange={() => {}}
+        />
+      </TooltipProvider>
+    )
+    expect(panelHtml).toContain('id="google-mode-panel-official_full"')
+    expect(panelHtml).toContain('id="google-mode-panel-zero"')
+    expect(panelHtml).toContain('id="google-global-system-prompt-error"')
+    expect(panelHtml).toContain(
+      'aria-describedby="google-global-system-prompt-error"'
+    )
+    expect(panelHtml).toContain(
+      'aria-label="上移第 1 条规则（已是第一条，无法上移）"'
+    )
   })
 })

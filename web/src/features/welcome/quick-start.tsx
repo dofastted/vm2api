@@ -76,6 +76,7 @@ export function WelcomeQuickStart() {
               >
                 {label}
                 <ArrowUpRight aria-hidden className='size-3.5 opacity-70' />
+                <span className='sr-only'>（新窗口打开）</span>
               </a>
             </Reveal>
           ))}
