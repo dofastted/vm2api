@@ -142,6 +142,12 @@ pub struct NodeTelemetryUpdate {
     /// and suppress every later probe for that window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_official_probe: Option<bool>,
+    /// Epoch ms at which an official probe reading was sampled upstream (not when it is
+    /// pushed). With it, a window that has a newer passive traffic sample for the node's
+    /// current account keeps that sample: a probe that started before a traffic response
+    /// must not overwrite the response's reading. Without it the probe applies unconditionally.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_sampled_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to

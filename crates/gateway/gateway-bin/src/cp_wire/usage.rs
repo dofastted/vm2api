@@ -921,24 +921,32 @@ struct MonitorHost {
 
 #[async_trait]
 impl UsageMonitorHost for MonitorHost {
-    fn list_vms(&self) -> Vec<Value> {
+    async fn list_vms(&self) -> Vec<Value> {
         let Some(u) = self.usage.upgrade() else {
             return Vec::new();
         };
         let root = &u.host.rt.slots.project_root;
-        u.host
-            .rt
-            .slots
-            .records()
-            .iter()
-            .map(|o| {
-                let mut vm = vm2_slot::json_bridge::to_serde(
-                    &vm2_slot::jscompat_local::json::JsValue::Object(o.clone()),
-                );
-                codex_target_presence(root, &mut vm);
-                vm
-            })
-            .collect()
+        let runtime_repo = u.host.rt.store.codex_slot_runtime();
+        let now = now_ms() as f64;
+        let mut out = Vec::new();
+        for o in u.host.rt.slots.records() {
+            let vm = vm2_slot::json_bridge::to_serde(
+                &vm2_slot::jscompat_local::json::JsValue::Object(o),
+            );
+            let runtime = if vm2_schedcfg::codex::is_codex_vm(&vm) {
+                let id = vm.get("id").and_then(Value::as_str).unwrap_or_default();
+                runtime_repo
+                    .get(id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| serde_json::to_value(rec).ok())
+            } else {
+                None
+            };
+            out.push(monitor_slot_view(root, vm, runtime.as_ref(), now));
+        }
+        out
     }
 
     fn account_for_vm(&self, vm: &Value) -> Option<Value> {
@@ -996,8 +1004,28 @@ impl UsageMonitorHost for MonitorHost {
     }
 
     fn ipv6_enabled(&self) -> bool {
-        false
+        self.usage.upgrade().is_some_and(|u| {
+            crate::cp_wire::refresh_record::pool_ipv6_enabled(Some(&u.host.rt.slots.proxies))
+        })
     }
+}
+
+/// The slot as the usage-probe monitor's `listVms` sees it (`summarizeVm`, vm-registry.mjs:171):
+/// a Codex record is overlaid with its `codex_slot_runtime` row first (`mergeVmRuntime`), then
+/// gets its credential presence.
+fn monitor_slot_view(
+    project_root: &std::path::Path,
+    vm: Value,
+    runtime: Option<&Value>,
+    now: f64,
+) -> Value {
+    let mut vm = if vm2_schedcfg::codex::is_codex_vm(&vm) {
+        vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, runtime, now)
+    } else {
+        vm
+    };
+    codex_target_presence(project_root, &mut vm);
+    vm
 }
 
 /// `summarizeVm(vm).has_token` / `has_refresh` for a Codex record (the monitor's `listVms` reads
@@ -1088,6 +1116,121 @@ mod codex_monitor_tests {
         assert_eq!(vm["has_token"], json!(true));
         assert!(vm2_oauth::usage_monitor::is_usage_probe_target(&vm, false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The data plane records a dead grant on the `codex_slot_runtime` row only (vm.json keeps
+    /// no `refresh_error`): the monitor's view merges the row, so the revoked slot stops being a
+    /// usage-probe target like Node's `summarizeVm(mergeVmRuntime(vm))`.
+    #[test]
+    fn codex_slot_revoked_on_its_runtime_row_is_not_a_usage_probe_target() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-revoked-{}", std::process::id()));
+        let slot = dir.join("vms").join("vm-cx");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(
+            slot.join("codex-credentials.json"),
+            r#"{"accounts":[{"access_token":"a","refresh_token":"r"}]}"#,
+        )
+        .unwrap();
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "status": "running",
+            "proxy": { "id": "px-local" },
+            "codex": {},
+        });
+        let runtime = json!({
+            "vm_id": "vm-cx",
+            "extra": {},
+            "refresh_error": "oauth_revoked",
+            "refresh_error_at": "2027-01-15T04:00:00.000Z",
+        });
+
+        let view = monitor_slot_view(&dir, vm, Some(&runtime), NOW as f64);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(view["refresh_error"], json!("oauth_revoked"));
+        assert!(!vm2_oauth::usage_monitor::is_usage_probe_target(
+            &view, false
+        ));
+    }
+
+    /// A healthy runtime row (the shape `codex_slot_runtime().get` decodes to) keeps the slot a
+    /// usage-probe target: merging the row must not drop what `isUsageProbeTarget` reads.
+    #[test]
+    fn codex_slot_with_a_healthy_runtime_row_stays_a_usage_probe_target() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-healthy-{}", std::process::id()));
+        let slot = dir.join("vms").join("vm-cx");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(
+            slot.join("codex-credentials.json"),
+            r#"{"accounts":[{"access_token":"a","refresh_token":"r"}]}"#,
+        )
+        .unwrap();
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "status": "running",
+            "proxy": { "id": "px-local" },
+            "codex": { "chatgpt_account_id": "acct-cx" },
+        });
+        let runtime = serde_json::to_value(
+            vm2_store::repos::codex_slot_runtime::CodexSlotRuntimeRecord {
+                vm_id: "vm-cx".into(),
+                extra: json!({
+                    "codex_usage_updated_at": "2027-01-15T03:30:00.000Z",
+                    "codex_primary_used_percent": 40, "codex_primary_window_minutes": 300,
+                    "codex_primary_reset_at": "2027-01-15T08:30:00.000Z",
+                }),
+                usage_updated_at: Some("2027-01-15T03:30:00.000Z".into()),
+                updated_at: "2027-01-15T03:30:00.000Z".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let view = monitor_slot_view(&dir, vm, Some(&runtime), NOW as f64);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            vm2_oauth::usage_monitor::is_usage_probe_target(&view, false),
+            "{view}"
+        );
+    }
+
+    /// A newer reading on the runtime row (passive traffic) is what the monitor's due check
+    /// reads, not the stale vm.json extra.
+    #[test]
+    fn codex_monitor_view_reads_the_newer_runtime_reading() {
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "codex": { "extra": {
+                "codex_usage_updated_at": "2027-01-15T00:00:00.000Z",
+                "codex_primary_used_percent": 100, "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": "2027-01-15T03:00:00.000Z",
+            } },
+        });
+        let runtime = json!({
+            "vm_id": "vm-cx",
+            "usage_updated_at": "2027-01-15T03:30:00.000Z",
+            "extra": {
+                "codex_usage_updated_at": "2027-01-15T03:30:00.000Z",
+                "codex_primary_used_percent": 4, "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": "2027-01-15T08:30:00.000Z",
+            },
+        });
+        let now = vm2_oauth::js::date_parse("2027-01-15T04:00:00.000Z").unwrap() as f64;
+        let view = monitor_slot_view(
+            std::path::Path::new("/nonexistent"),
+            vm,
+            Some(&runtime),
+            now,
+        );
+        let acc = codex_account_for_usage_probe(&view, now);
+        assert_eq!(
+            acc["unified"]["headers"]["5h"]["reset"],
+            json!("2027-01-15T08:30:00.000Z")
+        );
     }
 
     #[test]
