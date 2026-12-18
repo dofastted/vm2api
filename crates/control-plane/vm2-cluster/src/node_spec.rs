@@ -17,9 +17,9 @@ use vm2_slot::engine::{
 use vm2_slot::env::SlotEnv;
 use vm2_slot::jscompat_local::json::{JsValue, js_number_to_string};
 use vm2_slot::kind::{
-    DEFAULT_SLOT_USER, KVM_MODE_CUSTOM_EROFS, ModeOpts, is_codex_vm, is_crag_debian13_kernel,
-    is_custom_kvm_mode, is_custom_os_slot, is_kvm_runtime, runtime_kind, slot_claude_dir,
-    slot_guest_uid_gid, slot_home, slot_user,
+    DEFAULT_SLOT_USER, KVM_MODE_CUSTOM_EROFS, ModeOpts, guest_safe_locale, is_codex_vm,
+    is_crag_debian13_kernel, is_custom_kvm_mode, is_custom_os_slot, is_kvm_runtime, runtime_kind,
+    slot_claude_dir, slot_guest_uid_gid, slot_home, slot_user,
 };
 use vm2_slot::naming::{PortPair, container_name, display_name, ports_for_proxy};
 use vm2_slot::spec::{
@@ -527,7 +527,7 @@ pub fn slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| "en_US.UTF-8".into())
     };
-    let locale = resolve_locale(vm);
+    let locale = guest_safe_locale(&s(vm, "kernel"), &resolve_locale(vm));
     let mut env_rows = vec![
         format!("HOME={user_home}"),
         format!("USER={user_name}"),
@@ -758,7 +758,7 @@ fn kvm_slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
     let kvm_locale = {
         let fp = vm.get("fingerprint");
         let mp = vm.get("machine_profile");
-        [
+        let locale: String = [
             vm.get("locale"),
             fp.and_then(|f| f.get("locale")),
             mp.and_then(|p| p.get("locale")),
@@ -769,7 +769,8 @@ fn kvm_slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
         .map(JsValue::to_js_string)
         .map(|v| v.trim().to_owned())
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "en_US.UTF-8".into())
+        .unwrap_or_else(|| "en_US.UTF-8".into());
+        guest_safe_locale(&s(vm, "kernel"), &locale)
     };
     let mut env_rows = vec![
         format!("KIN_VM_ID={id}"),
@@ -1357,11 +1358,9 @@ mod env_alignment_tests {
             .collect();
         assert!(envs.iter().any(|e| e == "USER=kincli"), "got {envs:?}");
         assert!(envs.iter().any(|e| e == "LOGNAME=kincli"), "got {envs:?}");
-        assert!(envs.iter().any(|e| e == "LANG=en_US.UTF-8"), "got {envs:?}");
-        assert!(
-            envs.iter().any(|e| e == "LC_ALL=en_US.UTF-8"),
-            "got {envs:?}"
-        );
+        // ubuntu-24.04 only compiles C.UTF-8: the default en_US.UTF-8 would make bash warn.
+        assert!(envs.iter().any(|e| e == "LANG=C.UTF-8"), "got {envs:?}");
+        assert!(envs.iter().any(|e| e == "LC_ALL=C.UTF-8"), "got {envs:?}");
         assert!(
             envs.iter().any(|e| e == "TERM=xterm-256color"),
             "got {envs:?}"
@@ -1402,7 +1401,7 @@ mod env_alignment_tests {
             "got {kvm_envs:?}"
         );
         assert!(
-            kvm_envs.iter().any(|e| e == "LC_ALL=en_US.UTF-8"),
+            kvm_envs.iter().any(|e| e == "LC_ALL=C.UTF-8"),
             "got {kvm_envs:?}"
         );
         assert!(
