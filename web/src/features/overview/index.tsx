@@ -16,6 +16,7 @@ import {
   MAIN_POOL_LABELS,
   MAIN_POOL_ORDER,
   accountUsable,
+  healthScore,
   mainPoolCounts,
   vmBuckets,
   vmRunning,
@@ -35,11 +36,7 @@ import {
 import { HostColumn } from '@/features/overview/host-column'
 import { KpiCard } from '@/features/overview/kpi-card'
 import { OverviewSkeleton } from '@/features/overview/overview-skeleton'
-import {
-  PoolQuota,
-  credExpiryDeadlines,
-  useDeadlineCountdown,
-} from '@/features/overview/pool-quota'
+import { PoolQuota } from '@/features/overview/pool-quota'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { TrafficOps } from '@/features/overview/traffic-ops'
 import { geminiSlot } from '@/features/vm/gemini-slot'
@@ -68,65 +65,33 @@ export function OverviewPage() {
   const vms: Vm[] = d.vms ?? EMPTY_VMS
   const summary = (d.summary || {}) as Record<string, unknown>
   const gstat = (d.gateway_stats || {}) as Record<string, unknown>
-  const credDeadlines = useMemo(() => credExpiryDeadlines(vms), [vms])
-  const credEpoch = useDeadlineCountdown(credDeadlines)
-  const {
-    running,
-    withToken,
-    available,
-    buckets,
-    score,
-    fableCooldownDeadlines,
-  } = useMemo(() => {
-    void credEpoch
+  const { running, withToken } = useMemo(() => {
     let running = 0
     let withToken = 0
-    let available = 0
-    const deadlines: number[] = []
     for (const v of vms) {
       if (vmRunning(v)) running += 1
-      if (v.has_token) {
-        withToken += 1
-        if (accountUsable(v)) available += 1
-      }
-      const until = Number(v.fable_cooldown_until)
-      if (until > 0) deadlines.push(until)
+      if (v.has_token) withToken += 1
     }
-    const buckets = vmBuckets(vms)
-    const unrestricted = Math.max(0, buckets.available - buckets.restricted)
-    return {
-      running,
-      withToken,
-      available,
-      buckets,
-      score: vms.length
-        ? Math.round(
-            (unrestricted * 100 + buckets.restricted * 75) / vms.length
-          )
-        : 0,
-      fableCooldownDeadlines: deadlines,
-    }
-  }, [vms, credEpoch])
-  const fableCool =
-    fableCooldownDeadlines.length - useDeadlineCountdown(fableCooldownDeadlines)
+    return { running, withToken }
+  }, [vms])
+  const available = vms.filter((v) => v.has_token && accountUsable(v)).length
   const tokensIn = Number(summary.tokens_in ?? 0)
   const tokensOut = Number(summary.tokens_out ?? 0)
   const reqs = Number(summary.requests ?? 0)
   const peak5 = pct(summary.peak_5h)
   const errs = Number(gstat.errors || 0)
-  const geminiSlots = useMemo<Vm[]>(
-    () =>
-      isAdmin && gemini.data?.available
-        ? gemini.data.environments.map((environment) =>
-            geminiSlot(environment, gemini.data)
-          )
-        : EMPTY_VMS,
-    [isAdmin, gemini.data]
-  )
-  const poolCounts = useMemo(() => {
-    void credEpoch
-    return mainPoolCounts([...vms, ...geminiSlots])
-  }, [vms, geminiSlots, credEpoch])
+  const buckets = vmBuckets(vms)
+  const geminiSlots: Vm[] =
+    isAdmin && gemini.data?.available
+      ? gemini.data.environments.map((environment) =>
+          geminiSlot(environment, gemini.data)
+        )
+      : EMPTY_VMS
+  const poolCounts = mainPoolCounts([...vms, ...geminiSlots])
+  const score = healthScore(vms)
+  const fableCool = vms.filter(
+    (v) => v.fable_cooldown_until && Number(v.fable_cooldown_until) > Date.now()
+  ).length
   const cachePct =
     summary.cache_hit_rate != null
       ? Number(summary.cache_hit_rate) * 100
