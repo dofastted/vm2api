@@ -1,12 +1,14 @@
 use crate::api_direct::{ApiDirectClient, UpstreamTlsMode};
+use crate::codex_rate_limits::{CodexRateLimitTap, FrameQuotaCell};
 use crate::codex_uds::CodexUdsClient;
 use crate::crag_uds::CragUdsClient;
 use crate::craggemini_client::CragGeminiClient;
 use crate::google_ai_plan::GoogleAiPlanClient;
 use crate::pricing::PriceCatalog;
 use crate::quota_headers::{
-    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent, extract_anthropic_quota_persist_event,
-    extract_codex_runtime_persist_event,
+    AnthropicQuotaPersistEvent, CodexRuntimePersistEvent, apply_upstream_response_telemetry,
+    extract_anthropic_quota_persist_event, extract_codex_runtime_persist_event,
+    to_scheduler_quota_headers_with_context,
 };
 use bytes::Bytes;
 use compact_str::CompactString;
@@ -483,6 +485,47 @@ impl FailoverRunner {
         {
             hook(ev);
         }
+    }
+
+    /// Build the passive in-stream rate-limit observer for one Codex attempt (#4496).
+    ///
+    /// Every `codex.rate_limits` frame immediately feeds the turn's merged reading to the
+    /// scheduler (`DataPlane` telemetry, so quota gates and cooldown revalidation see it even if
+    /// the client disconnects before release) and to `codex_slot_runtime`, and stores it in the
+    /// returned cell for the attempt's lease release to overlay on the response-header reading.
+    pub fn codex_rate_limit_tap(
+        &self,
+        node_key: NodeKey,
+        vm_id: &str,
+    ) -> (CodexRateLimitTap, FrameQuotaCell) {
+        let cell: FrameQuotaCell = Arc::default();
+        let engine = Arc::clone(&self.engine);
+        let hook = self.codex_runtime_persist_hook.clone();
+        let vm_id = vm_id.to_owned();
+        let sink = Arc::clone(&cell);
+        let tap = CodexRateLimitTap::new(Box::new(move |headers: &HeaderMap| {
+            let now_ms = engine.now_ms();
+            let _ = apply_upstream_response_telemetry(
+                &engine,
+                node_key.clone(),
+                StatusCode::OK,
+                headers,
+                None,
+            );
+            if let Some(hook) = hook.as_ref()
+                && let Some(ev) = extract_codex_runtime_persist_event(
+                    &vm_id,
+                    StatusCode::OK,
+                    headers,
+                    None,
+                    now_ms,
+                )
+            {
+                hook(ev);
+            }
+            *sink.lock() = to_scheduler_quota_headers_with_context(headers, None, now_ms);
+        }));
+        (tap, cell)
     }
 
     /// Emit the passive `anthropic-ratelimit-unified-*` snapshot of an Anthropic upstream response

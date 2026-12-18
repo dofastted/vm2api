@@ -1309,6 +1309,12 @@ impl CodexDirectWsHttpTransport {
         self.recovery.websocket_succeeded(pool_key);
 
         let mut resp_headers = socket.resp_headers.clone();
+        if reused {
+            // The handshake's quota headers describe the account when the socket opened, not this
+            // turn: replaying them would overwrite fresher readings (#4496). This turn's reading
+            // arrives in-stream as a `codex.rate_limits` frame instead.
+            crate::codex_rate_limits::strip_codex_quota_headers(&mut resp_headers);
+        }
         resp_headers.insert(
             http::header::CONTENT_TYPE,
             HeaderValue::from_static("text/event-stream"),
@@ -2017,7 +2023,7 @@ mod tests {
                 .unwrap();
             let accept = compute_ws_accept(&key);
             let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nx-codex-primary-used-percent: 12\r\nx-codex-credits-has-credits: true\r\nx-codex-turn-state: opening\r\n\r\n"
             );
             sock.write_all(resp.as_bytes()).await.unwrap();
             for turn in 1..=2 {
@@ -2057,6 +2063,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r1.headers.get("x-codex-transport").unwrap(), "ws-new");
+        assert_eq!(
+            r1.headers.get("x-codex-primary-used-percent").unwrap(),
+            "12"
+        );
+        assert_eq!(
+            r1.headers.get("x-codex-credits-has-credits").unwrap(),
+            "true"
+        );
         let b1 = r1.body.collect_bounded(65536).await.unwrap();
         assert!(String::from_utf8_lossy(&b1).contains("turn-1"));
 
@@ -2076,6 +2090,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r2.headers.get("x-codex-transport").unwrap(), "ws-reused");
+        // #4496: a reused socket must not replay the handshake's stale quota reading.
+        assert!(r2.headers.get("x-codex-primary-used-percent").is_none());
+        assert!(r2.headers.get("x-codex-credits-has-credits").is_none());
+        assert_eq!(r2.headers.get("x-codex-turn-state").unwrap(), "opening");
         let b2 = r2.body.collect_bounded(65536).await.unwrap();
         assert!(String::from_utf8_lossy(&b2).contains("turn-2"));
         ws_server.await.unwrap();

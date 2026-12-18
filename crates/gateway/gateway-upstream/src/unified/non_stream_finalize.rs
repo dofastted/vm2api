@@ -6,9 +6,9 @@
 
 use super::{
     AnyUpstreamDecoder, Arc, AttemptDiagnostics, BTreeMap, Bytes, CanonicalStreamError, CcIdentity,
-    ClientResponseRenderer, ClientWireOptions, CollectedFlatResponse, CompactString,
-    DebugOutboundCapture, DebugResponseCapture, ExtraBillingUsage, FailoverRunner, FlatBlock,
-    FlatStopReason, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry,
+    ClientCancelDropState, ClientResponseRenderer, ClientWireOptions, CollectedFlatResponse,
+    CompactString, DebugOutboundCapture, DebugResponseCapture, ExtraBillingUsage, FailoverRunner,
+    FlatBlock, FlatStopReason, GatewayError, GeminiSessionAcp, GeminiToolContinuationEntry,
     GeminiTurnLogAction, HeaderMap, HeaderName, HeaderValue, InboundEndpointKind, Instant,
     MAX_UPSTREAM_JSON_BYTES, NormalizedFlatRequest, ParsedInbound, PersonaHideConfig,
     PersonaResponseMaskConfig, ProtoCacheTtl, RenderedClientResponse, ResolvedRequestLog,
@@ -21,8 +21,8 @@ use super::{
     finalize_native_anthropic_json, flat_stop_reason_to_log, flatten_headers_lowercase,
     hide_persona_usage_in_place, is_valid_gemini_conversation_id, json,
     mask_persona_response_message_in_place, mask_persona_response_text, new_upstream_sse_framer,
-    record_session_last_message_id, resolve_risk_session_id, response_history_directives,
-    session_id_for_log,
+    observe_sse_billing_frame, record_session_last_message_id, resolve_risk_session_id,
+    response_history_directives, session_id_for_log,
 };
 
 pub(super) struct NativeAnthropicRestoreCtx<'a> {
@@ -37,6 +37,7 @@ pub(super) async fn collect_native_anthropic_non_stream(
     upstream_is_sse: bool,
     collection: &mut SseCollectionDeadline,
     diagnostics: &mut AttemptDiagnostics,
+    cancel_state: &mut ClientCancelDropState,
     restore: NativeAnthropicRestoreCtx<'_>,
 ) -> Result<gateway_proto::wire::anthropic::NativeAnthropicMessageResult, CanonicalStreamError> {
     let NativeAnthropicRestoreCtx {
@@ -110,6 +111,14 @@ pub(super) async fn collect_native_anthropic_non_stream(
                     collection.observe_sse(&batch);
                     for (name, data) in &batch {
                         diagnostics.observe_frame(name.as_deref(), data);
+                        observe_sse_billing_frame(
+                            name.as_deref(),
+                            data,
+                            &mut cancel_state.observed_usage,
+                            &mut cancel_state.extra_billing,
+                            &mut cancel_state.observed_service_tier,
+                            &mut None,
+                        );
                     }
                     frames.extend(batch);
                 }
@@ -233,6 +242,7 @@ impl FailoverRunner {
     pub(super) async fn finalize_native_anthropic_non_stream_response(
         &self,
         mut native: gateway_proto::wire::anthropic::NativeAnthropicMessageResult,
+        cancel_state: &mut ClientCancelDropState,
         args: NativeAnthropicFinalizeArgs<'_>,
     ) -> RenderedClientResponse {
         let NativeAnthropicFinalizeArgs {
@@ -405,6 +415,7 @@ impl FailoverRunner {
                 log_cfg.max_debug_body_chars,
             )
         });
+        cancel_state.mark_finalized();
         self.record_unified_usage_and_billing(
             ctx,
             parsed_inbound.raw_json(),
@@ -459,6 +470,7 @@ impl FailoverRunner {
         up_service_tier: Option<CompactString>,
         extra_billing: ExtraBillingUsage,
         decoder: &mut AnyUpstreamDecoder,
+        cancel_state: &mut ClientCancelDropState,
         args: CollectedNonStreamFinalizeArgs<'_>,
     ) -> Result<RenderedClientResponse, GatewayError> {
         let CollectedNonStreamFinalizeArgs {
@@ -706,6 +718,7 @@ impl FailoverRunner {
                         log_cfg.max_debug_body_chars,
                     )
                 });
+                cancel_state.mark_finalized();
                 self.record_unified_usage_and_billing(
                     ctx,
                     parsed_inbound.raw_json(),
@@ -763,6 +776,7 @@ impl FailoverRunner {
                 conversation_id,
                 tools,
             } => {
+                cancel_state.mark_finalized();
                 rendered.headers.insert(
                     HeaderName::from_static("x-vm2api-local-tool-drain"),
                     HeaderValue::from_static("1"),
@@ -786,6 +800,7 @@ impl FailoverRunner {
                 }
             }
             GeminiTurnLogAction::SkipLog => {
+                cancel_state.mark_finalized();
                 rendered.headers.insert(
                     HeaderName::from_static("x-vm2api-local-tool-drain"),
                     HeaderValue::from_static("1"),

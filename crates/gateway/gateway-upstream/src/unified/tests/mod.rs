@@ -465,3 +465,25 @@ async fn record_usage_and_billing_writes_image_columns_and_upstream_service_tier
     billing_crag_and_audit::record_usage_and_billing_writes_image_columns_and_upstream_service_tier()
         .await;
 }
+
+#[test]
+fn raw_attempt_telemetry_extracts_usage_after_comment_or_id_prefix_lines() {
+    billing_crag_and_audit::raw_attempt_telemetry_extracts_usage_after_comment_or_id_prefix_lines();
+}
+
+#[tokio::test]
+async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_reset_and_finalize() {
+    billing_crag_and_audit::client_cancel_drop_guard_bills_with_persona_hide_and_honors_reset_and_finalize()
+        .await;
+}
+
+#[tokio::test]
+async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pre_commit_verified() {
+    billing_crag_and_audit::crag_uds_cancel_billing_non_stream_native_and_decoded_and_pre_commit_verified()
+        .await;
+}
+
+#[tokio::test]
+async fn craggemini_cancel_billing_stream_and_non_stream() {
+    billing_crag_and_audit::craggemini_cancel_billing_stream_and_non_stream().await;
+}
