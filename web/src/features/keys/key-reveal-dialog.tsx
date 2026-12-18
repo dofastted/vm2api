@@ -1,4 +1,5 @@
 import { useRef } from 'react'
+import { Copy } from 'lucide-react'
 import { toast } from 'sonner'
 import { NO_AUTOFILL_INPUT_PROPS } from '@/lib/autofill'
 import { copyText } from '@/lib/clipboard'
@@ -84,18 +85,7 @@ export function KeyRevealDialog({
             关闭
           </Button>
           <Button type='button' onClick={() => void copy()}>
-            <svg
-              viewBox='0 0 24 24'
-              fill='none'
-              stroke='currentColor'
-              strokeWidth='2'
-              strokeLinecap='round'
-              strokeLinejoin='round'
-              className='size-4'
-              aria-hidden='true'
-            >
-              <path d='M8 8h12v12H8zM4 16V4h12' />
-            </svg>
+            <Copy aria-hidden className='size-4' />
             复制密钥
           </Button>
         </DialogFooter>

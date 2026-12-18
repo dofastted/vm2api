@@ -52,6 +52,9 @@ import { USER_VM_PAGE_SIZES } from '@/features/users/user-vm-search'
 /** VMs shown before a row collapses the rest behind `+N`. */
 export const VM_CHIP_LIMIT = 20
 
+const COARSE_HIT =
+  'relative inline-flex min-h-6 cursor-pointer items-center focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+
 const ROLE_LABELS: Record<PanelRole, string> = {
   admin: '管理员',
   super: '运维',
@@ -77,7 +80,10 @@ function VmChip({ vm }: { vm: UserVmEntry }) {
             type='button'
             aria-expanded={infoOpen}
             aria-label={`Gemini ${label}，查看环境 ID`}
-            className='relative inline-flex min-h-6 cursor-pointer items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-xs hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+            className={cn(
+              COARSE_HIT,
+              'gap-1.5 rounded-md border px-1.5 py-0.5 text-xs hover:bg-muted'
+            )}
           >
             <span className='rounded bg-muted px-1 text-[10px] font-semibold text-muted-foreground'>
               Gemini
@@ -112,7 +118,10 @@ function VmChip({ vm }: { vm: UserVmEntry }) {
           <Link
             to='/vm/$id'
             params={{ id: vm.id }}
-            className='relative inline-flex min-h-6 items-center gap-1.5 rounded-l-md px-1.5 py-0.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+            className={cn(
+              COARSE_HIT,
+              'gap-1.5 rounded-l-md px-1.5 py-0.5 hover:bg-muted'
+            )}
           >
             <span
               aria-hidden='true'
@@ -143,7 +152,10 @@ function VmChip({ vm }: { vm: UserVmEntry }) {
             type='button'
             aria-expanded={infoOpen}
             aria-label={`查看 ${label} 详情与状态`}
-            className='relative inline-flex min-h-6 min-w-6 cursor-pointer items-center justify-center rounded-r-md border-l px-1 text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+            className={cn(
+              COARSE_HIT,
+              'min-w-6 justify-center rounded-r-md border-l px-1 text-muted-foreground hover:bg-muted hover:text-foreground'
+            )}
           >
             <Info className='size-3' aria-hidden='true' />
           </button>

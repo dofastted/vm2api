@@ -102,6 +102,15 @@ function poolOptionMeta(pool: SchedulerPool): string {
   return `${provider} · ${prompt}${modelPart}${pool.enabled ? '' : ' · 已停用'}`
 }
 
+function toggleInList(
+  list: string[] | undefined,
+  id: string,
+  on: boolean
+): string[] {
+  const cur = list || []
+  return on ? [...cur, id] : cur.filter((x) => x !== id)
+}
+
 function Field({
   label,
   htmlFor,
@@ -241,21 +250,22 @@ export function KeyLimitsDialog({
 
   const errorMsgId = `${uid}e`
 
-  function focusField(fieldId: string) {
+  function fail(suffix: string, message: string) {
+    const fieldId = `${uid}-${suffix}`
+    setSubmitError({ fieldId, message })
     if (typeof requestAnimationFrame === 'function')
       requestAnimationFrame(() => document?.getElementById(fieldId)?.focus())
+  }
+
+  function updateDraft(fn: (d: KeyLimitsDraft) => KeyLimitsDraft) {
+    setSubmitError(null)
+    setDraft(fn)
   }
 
   const errProps = (suffix: string) =>
     submitError?.fieldId === `${uid}-${suffix}`
       ? { 'aria-invalid': true, 'aria-describedby': errorMsgId }
       : undefined
-
-  function fail(suffix: string, message: string) {
-    const fieldId = `${uid}-${suffix}`
-    setSubmitError({ fieldId, message })
-    focusField(fieldId)
-  }
 
   function applyQuota(raw: string, badInput: boolean, format = false) {
     setQuotaUsdBadInput(badInput)
@@ -362,10 +372,9 @@ export function KeyLimitsDialog({
                     {...errProps('name')}
                     value={draft.name}
                     placeholder='client-a'
-                    onChange={(e) => {
-                      setSubmitError(null)
-                      setDraft((d) => ({ ...d, name: e.target.value }))
-                    }}
+                    onChange={(e) =>
+                      updateDraft((d) => ({ ...d, name: e.target.value }))
+                    }
                   />
                 </Field>
               ) : null}
@@ -373,9 +382,8 @@ export function KeyLimitsDialog({
                 <Field label='分类' htmlFor={`${uid}-category`}>
                   <Select
                     value={draft.category}
-                    onValueChange={(v) => {
-                      setSubmitError(null)
-                      setDraft((d) => ({
+                    onValueChange={(v) =>
+                      updateDraft((d) => ({
                         ...d,
                         category:
                           v === 'api' ? 'api' : v === 'all' ? 'all' : 'oauth',
@@ -387,7 +395,7 @@ export function KeyLimitsDialog({
                             : d.group_type,
                         allowed_vms: v === 'api' ? [] : d.allowed_vms,
                       }))
-                    }}
+                    }
                   >
                     <SelectTrigger id={`${uid}-category`}>
                       <SelectValue />
@@ -495,9 +503,8 @@ export function KeyLimitsDialog({
                     <Select
                       value={draft.pool_binding_mode || 'legacy_scope'}
                       onValueChange={(v) => {
-                        setSubmitError(null)
                         const nextMode = v as PoolBindingMode
-                        setDraft((d) => ({
+                        updateDraft((d) => ({
                           ...d,
                           pool_binding_mode: nextMode,
                           ...(nextMode === 'strict_pool'
@@ -528,10 +535,9 @@ export function KeyLimitsDialog({
                       value={draft.default_pool_id || '__none__'}
                       disabled={poolsLoading && (pools || []).length === 0}
                       onValueChange={(id) => {
-                        setSubmitError(null)
                         const nextId = id === '__none__' ? '' : id
                         if (!nextId) {
-                          setDraft((d) => ({
+                          updateDraft((d) => ({
                             ...d,
                             pool_binding_mode: 'legacy_scope',
                             default_pool_id: '',
@@ -540,7 +546,7 @@ export function KeyLimitsDialog({
                           }))
                           return
                         }
-                        setDraft((d) => {
+                        updateDraft((d) => {
                           const prevAllowed = d.allowed_pool_ids || []
                           const prevDefault = d.default_pool_id || ''
                           const onlyPrevDefault =
@@ -617,9 +623,8 @@ export function KeyLimitsDialog({
                               className='size-3.5'
                               checked={checked}
                               onChange={(e) => {
-                                setSubmitError(null)
                                 const on = e.target.checked
-                                setDraft((d) => {
+                                updateDraft((d) => {
                                   const current = new Set(
                                     d.allowed_pool_ids || []
                                   )
@@ -826,17 +831,16 @@ export function KeyLimitsDialog({
                               type='checkbox'
                               className='size-3.5'
                               checked={checked}
-                              onChange={(e) => {
-                                const on = e.target.checked
+                              onChange={(e) =>
                                 setDraft((d) => ({
                                   ...d,
-                                  allowed_endpoints: on
-                                    ? [...(d.allowed_endpoints || []), ep.id]
-                                    : (d.allowed_endpoints || []).filter(
-                                        (id) => id !== ep.id
-                                      ),
+                                  allowed_endpoints: toggleInList(
+                                    d.allowed_endpoints,
+                                    ep.id,
+                                    e.target.checked
+                                  ),
                                 }))
-                              }}
+                              }
                             />
                             <span>
                               {ep.name || ep.id} (
@@ -871,17 +875,16 @@ export function KeyLimitsDialog({
                               type='checkbox'
                               className='size-3.5'
                               checked={checked}
-                              onChange={(e) => {
-                                const on = e.target.checked
+                              onChange={(e) =>
                                 setDraft((d) => ({
                                   ...d,
-                                  allowed_gemini_envs: on
-                                    ? [...(d.allowed_gemini_envs || []), env.id]
-                                    : (d.allowed_gemini_envs || []).filter(
-                                        (id) => id !== env.id
-                                      ),
+                                  allowed_gemini_envs: toggleInList(
+                                    d.allowed_gemini_envs,
+                                    env.id,
+                                    e.target.checked
+                                  ),
                                 }))
-                              }}
+                              }
                             />
                             <span>
                               {env.name || env.id}
@@ -909,9 +912,8 @@ export function KeyLimitsDialog({
                           draft.api_endpoint_id ||
                           (legacyApi ? '__legacy__' : '')
                         }
-                        onValueChange={(id) => {
-                          setSubmitError(null)
-                          setDraft((d) => ({
+                        onValueChange={(id) =>
+                          updateDraft((d) => ({
                             ...d,
                             api_endpoint_id: id === '__legacy__' ? '' : id,
                             group_type:
@@ -919,7 +921,7 @@ export function KeyLimitsDialog({
                                 ? groupOf(initial?.group_type)
                                 : 'all',
                           }))
-                        }}
+                        }
                       >
                         <SelectTrigger
                           id={`${uid}-api-endpoint`}
@@ -976,12 +978,11 @@ export function KeyLimitsDialog({
                     <Select
                       value={draft.group_type}
                       onValueChange={(v) => {
-                        setSubmitError(null)
                         const group = groupOf(v)
                         const keep = new Set(
                           vmsInGroup(vms || [], group).map((vm) => vm.id)
                         )
-                        setDraft((d) => ({
+                        updateDraft((d) => ({
                           ...d,
                           group_type: group,
                           allowed_vms:
@@ -1075,18 +1076,16 @@ export function KeyLimitsDialog({
                                     vm.id
                                   )}
                                   disabled={!vmsReady}
-                                  onChange={(e) => {
-                                    setSubmitError(null)
-                                    const on = e.target.checked
-                                    setDraft((d) => ({
+                                  onChange={(e) =>
+                                    updateDraft((d) => ({
                                       ...d,
-                                      allowed_vms: on
-                                        ? [...d.allowed_vms, vm.id]
-                                        : d.allowed_vms.filter(
-                                            (id) => id !== vm.id
-                                          ),
+                                      allowed_vms: toggleInList(
+                                        d.allowed_vms,
+                                        vm.id,
+                                        e.target.checked
+                                      ),
                                     }))
-                                  }}
+                                  }
                                 />
                                 {(() => {
                                   const title = slotDisplayTitle(vm)

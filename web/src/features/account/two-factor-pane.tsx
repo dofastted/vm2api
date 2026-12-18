@@ -72,11 +72,17 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
   const setupTriggerRef = useRef<HTMLButtonElement>(null)
   const recoveryTriggerRef = useRef<HTMLButtonElement>(null)
   const disableTriggerRef = useRef<HTMLButtonElement>(null)
+  const confirmPasswordRef = useRef<HTMLInputElement>(null)
   const lastIntentRef = useRef<Intent | null>(null)
   const codesHeadingRef = useRef<HTMLHeadingElement>(null)
 
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: TWO_FACTOR_QUERY_KEY })
+
+  function failForm(error: Error) {
+    setFormError(error.message)
+    toast.error(error.message)
+  }
 
   function reset() {
     setFlow({ step: 'idle' })
@@ -115,10 +121,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
       setFormError('')
       setFlow({ step: 'verify', setup })
     },
-    onError: (error: Error) => {
-      setFormError(error.message)
-      toast.error(error.message)
-    },
+    onError: failForm,
   })
 
   const enableMutation = useMutation({
@@ -133,8 +136,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
     },
     onError: (error: Error) => {
       setCode('')
-      setFormError(error.message)
-      toast.error(error.message)
+      failForm(error)
     },
   })
 
@@ -145,10 +147,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
       reset()
       await refresh()
     },
-    onError: (error: Error) => {
-      setFormError(error.message)
-      toast.error(error.message)
-    },
+    onError: failForm,
   })
 
   const recoveryMutation = useMutation({
@@ -161,10 +160,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
       focusCodesHeading()
       await refresh()
     },
-    onError: (error: Error) => {
-      setFormError(error.message)
-      toast.error(error.message)
-    },
+    onError: failForm,
   })
 
   const pending =
@@ -198,6 +194,37 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
     if (intent === 'setup') setupMutation.mutate()
     else if (intent === 'recovery') recoveryMutation.mutate()
     else disableMutation.mutate()
+  }
+
+  function passwordField(
+    id: string,
+    autoFocus = false,
+    inputRef?: React.RefObject<HTMLInputElement | null>
+  ) {
+    const helpId = `${id}-help`
+    const errId = `${id}-err`
+    return (
+      <div className='space-y-1.5'>
+        <Label htmlFor={id}>当前密码</Label>
+        <Input
+          ref={inputRef}
+          id={id}
+          type='password'
+          autoComplete='current-password'
+          autoFocus={autoFocus}
+          aria-invalid={Boolean(formError)}
+          aria-describedby={formError ? `${errId} ${helpId}` : helpId}
+          value={password}
+          onChange={(e) => {
+            setFormError('')
+            setPassword(e.target.value)
+          }}
+        />
+        <p id={helpId} className='text-xs text-muted-foreground'>
+          改动两步验证需要再次验证密码。
+        </p>
+      </div>
+    )
   }
 
   return (
@@ -294,35 +321,10 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
             }}
           >
             <h3 className='text-sm font-medium'>开启两步验证</h3>
-            <div className='space-y-2'>
-              <Label htmlFor='twofa-password'>当前密码</Label>
-              <Input
-                id='twofa-password'
-                type='password'
-                autoComplete='current-password'
-                autoFocus
-                aria-invalid={Boolean(formError)}
-                aria-describedby={
-                  formError
-                    ? 'twofa-password-error twofa-password-help'
-                    : 'twofa-password-help'
-                }
-                value={password}
-                onChange={(e) => {
-                  setFormError('')
-                  setPassword(e.target.value)
-                }}
-              />
-              <p
-                id='twofa-password-help'
-                className='text-xs text-muted-foreground'
-              >
-                改动两步验证需要再次验证密码。
-              </p>
-            </div>
+            {passwordField('twofa-password', true)}
             {formError ? (
               <p
-                id='twofa-password-error'
+                id='twofa-password-err'
                 role='alert'
                 className='text-xs text-destructive'
               >
@@ -538,6 +540,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
 
       <ConfirmDialog
         open={confirmIntent !== null}
+        initialFocusRef={confirmPasswordRef}
         returnFocusRef={
           confirmIntent === 'recovery'
             ? recoveryTriggerRef
@@ -587,31 +590,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
             submitPassword(confirmIntent)
           }}
         >
-          <div className='space-y-1.5'>
-            <Label htmlFor='twofa-confirm-password'>当前密码</Label>
-            <Input
-              id='twofa-confirm-password'
-              type='password'
-              autoComplete='current-password'
-              aria-invalid={Boolean(formError)}
-              aria-describedby={
-                formError
-                  ? 'twofa-confirm-error twofa-confirm-help'
-                  : 'twofa-confirm-help'
-              }
-              value={password}
-              onChange={(e) => {
-                setFormError('')
-                setPassword(e.target.value)
-              }}
-            />
-            <p
-              id='twofa-confirm-help'
-              className='text-xs text-muted-foreground'
-            >
-              改动两步验证需要再次验证密码。
-            </p>
-          </div>
+          {passwordField('twofa-confirm-password', false, confirmPasswordRef)}
           {confirmIntent === 'disable' ? (
             <div className='space-y-1.5'>
               <Label htmlFor='twofa-confirm-code'>验证码或恢复码</Label>
@@ -621,7 +600,9 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
                 autoComplete='one-time-code'
                 placeholder='6 位验证码 / XXXXX-XXXXX'
                 aria-invalid={Boolean(formError)}
-                aria-describedby={formError ? 'twofa-confirm-error' : undefined}
+                aria-describedby={
+                  formError ? 'twofa-confirm-password-err' : undefined
+                }
                 value={code}
                 onChange={(e) => {
                   setFormError('')
@@ -632,7 +613,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
           ) : null}
           {formError ? (
             <p
-              id='twofa-confirm-error'
+              id='twofa-confirm-password-err'
               role='alert'
               className='text-xs text-destructive'
             >
