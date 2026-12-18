@@ -1010,5 +1010,32 @@ describe('NotifyEfficiencyPanel platform account status table', () => {
     expect(html).toMatch(
       />Anthropic<\/td><td[^>]*>1<\/td><td[^>]*>2<\/td><td[^>]*>1<\/td><td[^>]*>0<\/td>/
     )
+    expect(html).toContain('role="status"')
+    expect(html).toContain('aria-busy="true"')
+    expect(html).toContain('正在加载推送与降噪拦截趋势图表')
+    expect(html).toContain('data-slot="skeleton"')
+  })
+
+  it('renders loading placeholders with status semantics and keeps heights while loading', () => {
+    const html = renderToStaticMarkup(
+      <NotifyEfficiencyPanel
+        range='24h'
+        onRangeChange={() => {}}
+        efficiency={undefined}
+        isLoading={true}
+        isError={false}
+        onRetry={() => {}}
+        enabled={false}
+        onJumpToChannels={() => {}}
+        snapshot={undefined}
+      />
+    )
+    expect(html).toContain('role="status"')
+    expect(html).toContain('aria-busy="true"')
+    expect(html).toContain('正在加载推送与降噪拦截趋势')
+    expect(html).toContain('正在加载拦截原因分布')
+    expect(html).toContain('h-[252px]')
+    expect(html).toContain('h-8')
+    expect(html).toContain('data-slot="skeleton"')
   })
 })
