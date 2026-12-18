@@ -262,12 +262,13 @@ export function PoolDetailPage() {
                 </Button>
                 <Button
                   size='sm'
-                  variant='ghost'
-                  className='h-8 text-xs text-destructive hover:text-destructive'
+                  variant='destructive-outline'
+                  className='h-8 text-xs'
+                  aria-label={`删除分组池 ${pool.name}`}
                   onClick={() => setDeleteOpen(true)}
                 >
-                  <Trash2 className='size-3.5' />
-                  删除
+                  <Trash2 className='size-3.5' aria-hidden='true' />
+                  删除分组池
                 </Button>
               </div>
             </div>
@@ -278,7 +279,7 @@ export function PoolDetailPage() {
               onValueChange={handleTabChange}
               className='space-y-4'
             >
-              <TabsList className='flex h-auto w-full flex-wrap justify-start gap-1 p-1'>
+              <TabsList className='w-full justify-start gap-1 sm:justify-start'>
                 <TabsTrigger value='members' className='flex-none gap-1.5 px-3'>
                   <Server className='size-3.5' />
                   成员与权重等级
@@ -391,7 +392,7 @@ export function PoolDetailPage() {
                   ) : null}
                 </div>
               }
-              confirmText='确认删除'
+              confirmText='删除分组池'
               cancelBtnText='取消'
               destructive
               isLoading={deleteMut.isPending}

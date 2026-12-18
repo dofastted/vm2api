@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type {
   ClientSystemPolicy,
@@ -137,6 +137,7 @@ export function PoolPromptTab({
   onDirtyChange?: (dirty: boolean) => void
 }) {
   const qc = useQueryClient()
+  const radioGroupName = useId()
   const locked = isPromptLockedProvider(pool.provider_scope)
 
   const [baseline, setBaseline] = useState<PromptSnapshot>(() =>
@@ -345,10 +346,10 @@ export function PoolPromptTab({
       ) : null}
 
       {/* 6 选 1 策略卡片 */}
-      <section className='space-y-2.5'>
-        <Label className='text-sm font-semibold'>
+      <fieldset className='space-y-2.5'>
+        <legend className='text-sm font-semibold'>
           选择 Anthropic 池级 System Prompt 策略（6 选 1）
-        </Label>
+        </legend>
         <div
           role='radiogroup'
           aria-label='System Prompt 策略模式'
@@ -356,15 +357,13 @@ export function PoolPromptTab({
         >
           {MODE_CARDS.map((card) => {
             const active = mode === card.mode
+            const itemId = `${radioGroupName}-prompt-mode-${card.mode}`
             return (
-              <button
+              <label
                 key={card.mode}
-                type='button'
-                role='radio'
-                aria-checked={active}
-                onClick={() => setMode(card.mode)}
+                htmlFor={itemId}
                 className={cn(
-                  'flex cursor-pointer flex-col gap-1.5 rounded-xl border p-3.5 text-left transition-all',
+                  'relative flex cursor-pointer flex-col gap-1.5 rounded-xl border p-3.5 text-left transition-all has-focus-visible:border-ring has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50',
                   active
                     ? card.highlight === 'official'
                       ? 'border-emerald-500 bg-emerald-500/10 ring-1 ring-emerald-500/40'
@@ -374,14 +373,32 @@ export function PoolPromptTab({
                     : 'border-border bg-card hover:border-primary/40 hover:bg-muted/30'
                 )}
               >
+                <input
+                  type='radio'
+                  name={radioGroupName}
+                  id={itemId}
+                  value={card.mode}
+                  checked={active}
+                  onChange={() => setMode(card.mode)}
+                  className='sr-only'
+                />
                 <div className='flex items-center justify-between gap-2'>
                   <span className='inline-flex items-center gap-1.5 text-sm font-semibold'>
                     {card.highlight === 'official' ? (
-                      <ShieldCheck className='size-4 text-emerald-600 dark:text-emerald-400' />
+                      <ShieldCheck
+                        className='size-4 text-emerald-600 dark:text-emerald-400'
+                        aria-hidden='true'
+                      />
                     ) : card.highlight === 'zero' ? (
-                      <ShieldOff className='size-4 text-amber-600 dark:text-amber-400' />
+                      <ShieldOff
+                        className='size-4 text-amber-600 dark:text-amber-400'
+                        aria-hidden='true'
+                      />
                     ) : card.mode === 'override' ? (
-                      <Sparkles className='size-4 text-purple-600 dark:text-purple-400' />
+                      <Sparkles
+                        className='size-4 text-purple-600 dark:text-purple-400'
+                        aria-hidden='true'
+                      />
                     ) : null}
                     {card.title}
                   </span>
@@ -397,11 +414,11 @@ export function PoolPromptTab({
                 <p className='text-xs leading-5 text-muted-foreground'>
                   {card.detail}
                 </p>
-              </button>
+              </label>
             )
           })}
         </div>
-      </section>
+      </fieldset>
 
       {/* 模式专属参数 */}
       {mode === 'zero_inject' ? <ZeroInjectNotice /> : null}
@@ -456,31 +473,46 @@ export function PoolPromptTab({
                 KiB 上限）
               </span>
             </div>
-            <Progress value={bytePct} className='h-1.5' />
+            <Progress
+              value={bytePct}
+              aria-label='提示词字节配额'
+              aria-valuetext={`${bytes.toLocaleString()} / ${SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} 字节（${bytePct}%）`}
+              className='h-1.5'
+            />
             <Textarea
               id='prompt-body-textarea'
               rows={8}
               value={text}
               onChange={(e) => setText(e.target.value)}
+              aria-invalid={!validation.ok ? 'true' : 'false'}
+              aria-describedby={
+                !validation.ok && validation.message
+                  ? 'prompt-body-error'
+                  : undefined
+              }
               placeholder={
                 mode === 'override'
                   ? '输入用于覆盖内置人设的完整 System Prompt 正文…'
                   : '输入追加在客户端 system 尾部的约束/说明文本…'
               }
-              className='font-mono text-xs leading-5'
+              className='[field-sizing:content] max-h-96 min-h-40 w-full font-mono text-xs leading-5'
             />
             {!validation.ok && validation.message ? (
-              <p role='alert' className='text-xs text-destructive'>
+              <p
+                id='prompt-body-error'
+                role='alert'
+                className='text-xs text-destructive'
+              >
                 {validation.message}
               </p>
             ) : null}
           </div>
 
           {mode === 'override' ? (
-            <div className='space-y-2 border-t pt-3'>
-              <Label className='text-xs font-semibold'>
+            <fieldset className='space-y-2 border-t pt-3'>
+              <legend className='text-xs font-semibold'>
                 客户端自带 system 合并策略（仅 override 模式显示）
-              </Label>
+              </legend>
               <div
                 role='radiogroup'
                 aria-label='客户端 system 合并策略'
@@ -490,26 +522,33 @@ export function PoolPromptTab({
                   ['prepend_pool', 'append_pool', 'replace_client'] as const
                 ).map((pol) => {
                   const selected = clientPolicy === pol
+                  const polId = `${radioGroupName}-client-${pol}`
                   return (
-                    <button
+                    <label
                       key={pol}
-                      type='button'
-                      role='radio'
-                      aria-checked={selected}
-                      onClick={() => setClientPolicy(pol)}
+                      htmlFor={polId}
                       className={cn(
-                        'cursor-pointer rounded-lg border px-3 py-2 text-left text-xs transition-colors',
+                        'relative cursor-pointer rounded-lg border px-3 py-2 text-left text-xs transition-colors has-focus-visible:border-ring has-focus-visible:ring-[3px] has-focus-visible:ring-ring/50',
                         selected
                           ? 'border-primary bg-primary/5 font-medium text-foreground'
                           : 'border-border bg-background text-muted-foreground hover:border-primary/40'
                       )}
                     >
+                      <input
+                        type='radio'
+                        name={`${radioGroupName}-client`}
+                        id={polId}
+                        value={pol}
+                        checked={selected}
+                        onChange={() => setClientPolicy(pol)}
+                        className='sr-only'
+                      />
                       {CLIENT_SYSTEM_POLICY_LABELS[pol]}
-                    </button>
+                    </label>
                   )
                 })}
               </div>
-            </div>
+            </fieldset>
           ) : (
             <p className='text-xs text-muted-foreground'>
               尾部追加模式恒定在原有/客户端 system 末尾追加文本块，最大程度保留
