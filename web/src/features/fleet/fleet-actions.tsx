@@ -19,10 +19,7 @@ import {
 } from '@/components/ui/dialog'
 import { ChoiceTiles } from '@/components/choice-tiles'
 import { meQueryOptions } from '@/features/auth/queries'
-import {
-  dashboardQueryOptions,
-  usageQueryOptions,
-} from '@/features/overview/queries'
+import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import type { WrapSyncReport } from '@/features/wrap/queries'
@@ -68,7 +65,6 @@ function errorText(value: unknown): string {
 async function invalidateFleet(qc: QueryClient) {
   await Promise.all([
     qc.invalidateQueries({ queryKey: dashboardQueryOptions().queryKey }),
-    qc.invalidateQueries({ queryKey: usageQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: proxiesQueryOptions().queryKey }),
     qc.invalidateQueries({ queryKey: vmsListQueryOptions().queryKey }),
     qc.invalidateQueries({
