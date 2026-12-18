@@ -2420,3 +2420,118 @@ test('PgSyncDb exec: a statement failing mid-script rolls back and does not pin 
     await store.close()
   }
 })
+
+test('billing split_hours replaces only boundary (account, bucket) tuples and stays identical to the raw scan', {
+  skip: !PG_URL,
+}, async () => {
+  await withTestSchema(PG_URL, async (schemaUrl) => {
+    await closeDatabaseAsync().catch(() => {})
+    await openDatabaseAsync({ connectionString: schemaUrl, enableAggregator: false })
+    try {
+      const pool = getPgPool()
+      const logs = new UsageLogsRepo(getDb(), { pgPool: pool })
+      const now = Date.parse('2026-12-17T15:20:00.000Z')
+      const iso = (ms) => new Date(ms).toISOString()
+      // Same fixture as Rust `pg_split_hours_rewrite_matches_raw_scan`: 6 slots over 5 days with
+      // fable rows, errors, vm-less rows, a negative adjustment, and neighbours of split tuples
+      // that differ from them by only one key (lifetime / account / fable).
+      await pool.query(
+        `INSERT INTO usage_logs (id, request_id, created_at, status, vm_id, via, account_id, final_account_id,
+           usage_account_id, model, pricing_model, input_tokens, output_tokens, cache_read_tokens,
+           cache_creation_tokens, input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost)
+         SELECT 'r'||g, 'q'||g,
+           to_char(to_timestamp(($1::bigint - g * 420000 - (g % 13) * 1000) / 1000.0) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+           CASE WHEN g % 17 = 0 THEN 500 ELSE 200 END,
+           CASE WHEN g % 29 = 0 THEN NULL ELSE 'vm-'||(g % 6) END,
+           CASE WHEN g % 6 = 5 THEN 'craggemini' ELSE 'claude' END,
+           CASE WHEN g % 6 = 3 THEN 'vm-3' ELSE 'acct-'||(g % 6) END,
+           CASE WHEN g % 6 = 3 THEN 'vm-3' ELSE 'acct-'||(g % 6) END,
+           CASE WHEN g % 19 = 0 THEN 'life-'||(g % 6) END,
+           CASE WHEN g % 5 = 0 THEN 'claude-fable-5-2' ELSE 'claude-sonnet-5-5' END, 'claude-sonnet-5-5',
+           100 + g % 50, 20 + g % 9, g % 300, g % 40,
+           0.01 * (g % 7), 0.02 * (g % 5), 0.001 * (g % 11), 0.003 * (g % 3),
+           0.01 * (g % 7) + 0.02 * (g % 5) + 0.001 * (g % 11) + 0.003 * (g % 3)
+         FROM generate_series(1, 1100) g`,
+        [now],
+      )
+      await pool.query(
+        `INSERT INTO usage_logs (id, request_id, created_at, status, vm_id, via, account_id, final_account_id,
+           usage_account_id, model, pricing_model, input_tokens, output_tokens, input_cost, total_cost)
+         VALUES ('neg1', 'qneg1', $1, 200, 'vm-1', 'claude', 'acct-1', 'acct-1', NULL,
+           'claude-sonnet-5-5', 'claude-sonnet-5-5', -40, 0, -0.75, -0.75),
+           ('life9', 'qlife9', $2, 200, 'vm-1', 'claude', 'acct-1', 'acct-1', 'life-9',
+           'claude-sonnet-5-5', 'claude-sonnet-5-5', 70, 7, 0.31, 0.31),
+           ('a2v1', 'qa2v1', $3, 200, 'vm-1', 'claude', 'acct-2', 'acct-2', 'acct-1',
+           'claude-fable-5-2', 'claude-sonnet-5-5', 90, 9, 0.47, 0.47)`,
+        [
+          iso(now - 26 * 3600_000 - 11 * 60_000),
+          iso(now - 26 * 3600_000 - 2 * 60_000),
+          iso(now - 2 * 3600_000 - 41 * 60_000),
+        ],
+      )
+      await runDashboardAggregation(pool, { fullBackfill: true })
+      const state = await readDashboardRollupStateAsync(pool)
+      assert.equal(state?.ready, true)
+      const windows = [
+        {
+          account_id: 'acct-1',
+          vm_id: 'vm-1',
+          reset_5h: iso(now + 2 * 3600_000 + 17 * 60_000 + 13_000),
+          reset_7d: iso(now + 3 * 86400_000 + 41 * 60_000),
+          // Past reset = window start: a fable-only boundary in an hour with fable and non-fable rows.
+          reset_7d_oi: iso(now - 6 * 3600_000 - 50 * 60_000),
+        },
+        { account_id: 'acct-2', vm_id: 'vm-2', reset_5h: iso(now + 3600_000 + 29 * 60_000) },
+        { account_id: 'acct-3', vm_id: 'vm-3' },
+      ]
+      const args = {
+        todayStart: '2026-12-16T16:00:00.000Z',
+        fiveHStart: iso(now - 5 * 3600_000),
+        sevenDStart: iso(now - 7 * 86400_000),
+        now,
+      }
+      const norm = (rows) =>
+        rows
+          .map((r) =>
+            Object.fromEntries(
+              Object.entries(r)
+                .filter(([k]) => !k.startsWith('lifetime_') || k === 'lifetime_account_id')
+                .map(([k, v]) => [k, v == null || typeof v !== 'string' || !/^-?[\d.e-]+$/.test(v) ? v : Number(v)]),
+            ),
+          )
+          .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
+      for (const [label, accountWindows] of [
+        ['aligned', windows],
+        ['rolling', null],
+      ]) {
+        const agg = logs._billingRollupFromAccountAggQuery({
+          ...args,
+          accountWindows,
+          sealedHourMs: state.sealedHourMs,
+          prunedThroughMs: state.prunedThroughMs,
+        })
+        assert.match(agg.sql, /\bsplit_keys\b/)
+        assert.doesNotMatch(
+          agg.sql,
+          /NOT EXISTS \(SELECT 1 FROM split_hours sh WHERE sh\.bucket_start = r\.bucket_start\)/,
+        )
+        const raw = logs._billingRollupQuery({ ...args, accountWindows })
+        const got = norm((await pool.query(agg.sql, agg.params)).rows)
+        const want = norm(await logs._readRowsAsync(raw.sql, raw.params))
+        assert.equal(got.length, want.length, `${label}: row count`)
+        for (let i = 0; i < want.length; i += 1) {
+          for (const [k, v] of Object.entries(want[i])) {
+            const a = got[i][k]
+            if (typeof v === 'number' && typeof a === 'number') {
+              assert.ok(Math.abs(a - v) < 1e-9, `${label}: ${k} ${a} != ${v}\n${JSON.stringify(got[i])}`)
+            } else {
+              assert.deepEqual(a, v, `${label}: ${k}\n${JSON.stringify(got[i])}`)
+            }
+          }
+        }
+      }
+    } finally {
+      await closeDatabaseAsync()
+    }
+  })
+})

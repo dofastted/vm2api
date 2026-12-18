@@ -643,6 +643,134 @@ fn renumber_tail(expr: &str, old: usize, new_ph: &str) -> String {
     }
 }
 
+/// Hourly rollup rows replaced by their raw `usage_logs` rows (`split_keys`) are excluded from
+/// the rollup branch by their full primary key.
+const SPLIT_KEY_ANTI_JOIN: &str = "NOT EXISTS (SELECT 1 FROM split_keys k WHERE k.k_bucket = r.bucket_start AND k.k_acc = r.account_id AND k.k_vm = r.vm_id AND k.k_life = r.lifetime_account_id AND k.k_fable = r.is_fable)";
+
+/// A raw `usage_logs u` row of hour `sh` belongs to a replaced rollup tuple; the key expressions
+/// are the aggregator's (`aggregator.rs` `ins_hourly_accounts`), so every raw row maps onto
+/// exactly the rollup row that summed it.
+fn split_key_match_sql() -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM split_keys k WHERE k.k_bucket = sh.bucket_start \
+         AND k.k_acc = COALESCE(NULLIF(u.final_account_id, ''), NULLIF(u.account_id, ''), u.vm_id, '—') \
+         AND k.k_vm = COALESCE({}, '') \
+         AND k.k_life = COALESCE({LIFETIME_ACCOUNT_SQL}, '') \
+         AND k.k_fable = CASE WHEN {FABLE_PRED_SQL} THEN 1 ELSE 0 END)",
+        canonical_vm_id_sql("u.vm_id", "u.via")
+    )
+}
+
+/// Inputs of [`split_ctes`].
+struct SplitPlan<'a> {
+    /// Placeholder of the `timestamptz[]` of the sealed, unpruned hours containing a
+    /// non-whole-hour window boundary.
+    split_hours: Option<String>,
+    /// Aligned windows clamp per row: unpruned sealed `has_negative = 1` tuples go raw.
+    negative: bool,
+    sealed_ts: &'a str,
+    unpruned_ts: Option<&'a str>,
+    /// The `scoped` window joins (fold applied) over `base.account_id` / `base.vm_id`.
+    win_join: &'a str,
+    /// `today`, `w5`, `w7`, `wf` start expressions (`wf` only applies to fable rows).
+    bounds: [Option<&'a str>; 4],
+}
+
+/// `split_keys` / `split_hours` / `split_hours_novm`: the hourly rollup tuples whose own
+/// effective window boundary (resolved through the same `win_exact` / `win_acc` / `win_vm`
+/// joins and slot fold as `scoped`) falls strictly inside their hour, plus aligned negative
+/// tuples. Only those tuples are recomputed from `usage_logs`; every other account keeps its
+/// hourly row, so one account's mid-hour reset no longer re-reads the whole hour of every
+/// account.
+fn split_ctes(s: &SplitPlan<'_>) -> Vec<String> {
+    let hour_iso =
+        |e: &str| format!("to_char({e} AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')");
+    let mut scope = Vec::new();
+    let mut keep = Vec::new();
+    if let Some(h) = &s.split_hours {
+        scope.push(format!("r.bucket_start = ANY({h}::timestamptz[])"));
+        let inside = |e: &str| format!("(({e}) > base.lo_iso AND ({e}) < base.hi_iso)");
+        let [today, w5, w7, wf] = s.bounds;
+        let mut any: Vec<String> = [today, w5, w7].into_iter().flatten().map(&inside).collect();
+        if let Some(wf) = wf {
+            any.push(format!("(base.k_fable = 1 AND {})", inside(wf)));
+        }
+        // Every effective boundary is one of the instants the split hours were built from, so
+        // a boundary strictly inside a scoped tuple's hour implies that hour is a split hour.
+        keep.push(format!("({})", any.join(" OR ")));
+    }
+    if s.negative {
+        let mut c = vec![
+            "has_negative = 1".to_owned(),
+            format!("bucket_start < {}", s.sealed_ts),
+        ];
+        if let Some(u) = s.unpruned_ts {
+            c.push(format!("bucket_start >= {u}"));
+        }
+        scope.push(format!(
+            "({})",
+            c.iter()
+                .map(|x| format!("r.{x}"))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        ));
+        keep.push(format!(
+            "({})",
+            c.iter()
+                .map(|x| format!("base.{x}"))
+                .collect::<Vec<_>>()
+                .join(" AND ")
+        ));
+    }
+    let keys = format!(
+        "split_keys(k_bucket, k_acc, k_vm, k_life, k_fable) AS MATERIALIZED (
+        SELECT DISTINCT base.bucket_start, base.k_acc, base.k_vm, base.k_life, base.k_fable
+        FROM (
+          SELECT
+            r.bucket_start,
+            r.has_negative,
+            r.account_id,
+            NULLIF(r.vm_id, '') AS vm_id,
+            r.account_id AS k_acc,
+            r.vm_id AS k_vm,
+            r.lifetime_account_id AS k_life,
+            r.is_fable AS k_fable,
+            {} AS lo_iso,
+            {} AS hi_iso
+          FROM usage_dashboard_hourly_accounts r
+          WHERE {}
+        ) base{}
+        WHERE {}
+      )",
+        hour_iso("r.bucket_start"),
+        hour_iso("(r.bucket_start + INTERVAL '1 hour')"),
+        scope.join(" OR "),
+        s.win_join,
+        keep.join(" OR ")
+    );
+    let hours = format!(
+        "split_hours(bucket_start, lo_iso, hi_iso, vm_ids) AS MATERIALIZED (
+        SELECT k.k_bucket, {}, {}, array_agg(DISTINCT v.vm)
+        FROM split_keys k
+        CROSS JOIN LATERAL (VALUES (k.k_vm), (CASE WHEN k.k_vm LIKE 'gemini:%' THEN substr(k.k_vm, 8) END)) v(vm)
+        WHERE v.vm IS NOT NULL AND v.vm <> ''
+        GROUP BY k.k_bucket
+      )",
+        hour_iso("k.k_bucket"),
+        hour_iso("(k.k_bucket + INTERVAL '1 hour')"),
+    );
+    let novm = format!(
+        "split_hours_novm(bucket_start, lo_iso, hi_iso) AS MATERIALIZED (
+        SELECT DISTINCT k.k_bucket, {}, {}
+        FROM split_keys k
+        WHERE k.k_vm = ''
+      )",
+        hour_iso("k.k_bucket"),
+        hour_iso("(k.k_bucket + INTERVAL '1 hour')"),
+    );
+    vec![keys, hours, novm]
+}
+
 /// `_billingRollupFromAccountAggQuery(...)`; preserves all pre-prune sealed
 /// `usage_dashboard_hourly_accounts` buckets in `accounts[]` / `total` while counting only
 /// surviving unpruned rows toward `lifetime_accounts` (preventing double-counting with
@@ -700,46 +828,34 @@ pub fn agg_rollup_query(
     let today_text = format!("CAST({} AS TEXT)", p.add(b.today_start));
     let need_split = aligned || !split_isos.is_empty();
     let mut ctes = win.ctes.clone();
+    let fold = slot_fold(b.slot_accounts, &mut p);
+    if let Some(f) = &fold {
+        ctes.push(f.cte.clone());
+    }
+    let win_join = if win.joins.is_empty() {
+        String::new()
+    } else {
+        format!("\n        {}", win.joins.join("\n        "))
+    };
+    let (scoped_ids, win_join) = scoped_head(fold.as_ref(), &win_join);
     if need_split {
-        let mut parts = Vec::new();
-        if !split_isos.is_empty() {
-            parts.push(format!(
-                "SELECT unnest({}::timestamptz[]) AS b",
-                p.add(pg_text_array(&split_isos))
-            ));
-        }
-        if aligned {
-            let mut neg = vec![
-                "has_negative = 1".to_owned(),
-                format!("bucket_start < {sealed_ts}"),
-            ];
-            if let Some(u) = &unpruned_ts {
-                neg.push(format!("bucket_start >= {u}"));
-            }
-            parts.push(format!(
-                "SELECT DISTINCT bucket_start AS b FROM usage_dashboard_hourly_accounts WHERE {}",
-                neg.join(" AND ")
-            ));
-        }
-        ctes.push(format!(
-            "split_hours(bucket_start, lo_iso, hi_iso) AS MATERIALIZED (
-        SELECT
-          b AS bucket_start,
-          to_char(b AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS lo_iso,
-          to_char((b + INTERVAL '1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') AS hi_iso
-        FROM (
-          {}
-        ) s(b)
-      )",
-            parts.join("\n          UNION\n          ")
-        ));
+        ctes.extend(split_ctes(&SplitPlan {
+            split_hours: (!split_isos.is_empty()).then(|| p.add(pg_text_array(&split_isos))),
+            negative: aligned,
+            sealed_ts: &sealed_ts,
+            unpruned_ts: unpruned_ts.as_deref(),
+            win_join: &win_join,
+            bounds: [
+                Some(today_text.as_str()),
+                Some(win.w5_expr.as_str()),
+                Some(win.w7_expr.as_str()),
+                win.wf_expr.as_deref(),
+            ],
+        }));
     }
     let mut rollup_conds = vec![format!("r.bucket_start < {sealed_ts}")];
     if need_split {
-        rollup_conds.push(
-            "NOT EXISTS (SELECT 1 FROM split_hours sh WHERE sh.bucket_start = r.bucket_start)"
-                .to_owned(),
-        );
+        rollup_conds.push(SPLIT_KEY_ANTI_JOIN.to_owned());
     }
     let fable_raw = if want_fable {
         format!("CASE WHEN {FABLE_PRED_SQL} THEN 1 ELSE 0 END AS is_fable,")
@@ -817,18 +933,28 @@ pub fn agg_rollup_query(
         rollup_conds.join(" AND ")
     )];
     if need_split {
-        branches.push(format!(
-            "
+        // Only the raw rows of the replaced `(hour, account, vm, lifetime, fable)` tuples, read
+        // through `idx_reqlog_vm (vm_id, created_at)` per replaced (hour, slot).
+        let key_match = split_key_match_sql();
+        for (from, vm_pred) in [
+            ("split_hours sh", "u.vm_id = ANY(sh.vm_ids)"),
+            ("split_hours_novm sh", "(u.vm_id IS NULL OR u.vm_id = '')"),
+        ] {
+            branches.push(format!(
+                "
         SELECT s.*
-        FROM split_hours sh
+        FROM {from}
         CROSS JOIN LATERAL ({}
         ) s",
-            raw_select(
-                "u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso",
-                true,
-                true,
-            )
-        ));
+                raw_select(
+                    &format!(
+                        "u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso AND {vm_pred} AND {key_match}"
+                    ),
+                    true,
+                    true,
+                )
+            ));
+        }
     }
     branches.push(raw_select(
         &format!("u.created_at >= {sealed_text}"),
@@ -843,21 +969,11 @@ pub fn agg_rollup_query(
     } else {
         String::new()
     };
-    let fold = slot_fold(b.slot_accounts, &mut p);
-    if let Some(f) = &fold {
-        ctes.push(f.cte.clone());
-    }
     let cte_prefix = if ctes.is_empty() {
         String::new()
     } else {
         format!("{},\n      ", ctes.join(",\n      "))
     };
-    let win_join = if win.joins.is_empty() {
-        String::new()
-    } else {
-        format!("\n        {}", win.joins.join("\n        "))
-    };
-    let (scoped_ids, win_join) = scoped_head(fold.as_ref(), &win_join);
     let in_wf = if want_fable {
         format!(
             ",\n          (base.in_all AND base.valid_ts = 1 AND base.is_fable = 1 AND ({wf}) IS NOT NULL AND base.created_at >= ({wf})) AS in_wf",
@@ -1888,6 +2004,253 @@ mod tests {
             result["lifetime_accounts"],
             json!([{"account_id": "life-1", "total_cost": 187.5, "total_tokens": 1200}])
         );
+    }
+
+    fn split_windows(now: i64) -> Vec<Value> {
+        vec![
+            json!({"account_id": "acct-1", "vm_id": "vm-1",
+                "reset_5h": iso(now + 2 * 3_600_000 + 17 * 60_000 + 13_000),
+                "reset_7d": iso(now + 3 * 86_400_000 + 41 * 60_000),
+                // A past reset is the window start itself: a fable-only boundary in an hour (08:00)
+                // holding both a fable (g=55) and a non-fable (g=61) acct-1 row.
+                "reset_7d_oi": iso(now - 6 * 3_600_000 - 50 * 60_000)}),
+            json!({"account_id": "acct-2", "vm_id": "vm-2",
+                "reset_5h": iso(now + 3_600_000 + 29 * 60_000)}),
+            json!({"account_id": "acct-3", "vm_id": "vm-3"}),
+        ]
+    }
+
+    #[test]
+    fn split_hours_replaces_only_the_boundary_account_tuples() {
+        let now = parse_iso("2026-12-17T15:20:00.000Z").unwrap();
+        let sealed = parse_iso("2026-12-17T15:00:00.000Z").unwrap();
+        let windows = split_windows(now);
+        let b = Bounds {
+            windows: &windows,
+            today_start: "2026-12-16T16:00:00.000Z",
+            five_h_start: &iso(now - WINDOW_5H_MS),
+            seven_d_start: &iso(now - WINDOW_7D_MS),
+            now,
+            slot_accounts: &[("vm-3".into(), "acct-3b".into())],
+        };
+        let q = agg_rollup_query(&b, sealed, None).expect("rollup");
+        // Rollup rows leave by their full key, never by the hour alone (the old anti-join dropped
+        // every account of a split hour and re-read the whole hour from usage_logs).
+        assert!(q.sql.contains(SPLIT_KEY_ANTI_JOIN), "{}", q.sql);
+        assert!(
+            !q.sql.contains(
+                "NOT EXISTS (SELECT 1 FROM split_hours sh WHERE sh.bucket_start = r.bucket_start)"
+            ),
+            "{}",
+            q.sql
+        );
+        // The replaced tuples are chosen after window resolution (same joins + slot fold as
+        // `scoped`), and fable boundaries only replace fable tuples.
+        let keys = q.sql.split("split_hours(").next().unwrap_or("");
+        assert!(keys.contains("LEFT JOIN win_exact we"), "{keys}");
+        assert!(keys.contains("LEFT JOIN slot_acct fa"), "{keys}");
+        assert!(keys.contains("base.k_fable = 1 AND"), "{keys}");
+        assert!(keys.contains("r.has_negative = 1"), "{keys}");
+        // Raw rows are read per replaced slot and matched to the aggregator's key expressions.
+        assert!(q.sql.contains("u.vm_id = ANY(sh.vm_ids)"), "{}", q.sql);
+        assert!(q.sql.contains(&split_key_match_sql()), "{}", q.sql);
+        // Rolling (no windows) has no negative split and only the global boundaries.
+        let rolling = Bounds { windows: &[], ..b };
+        let rq = agg_rollup_query(&rolling, sealed, None).expect("rollup");
+        assert!(!rq.sql.contains("has_negative = 1"), "{}", rq.sql);
+    }
+
+    /// Old (`split_hours` by hour), new (`split_keys` by tuple) and raw statements over one live
+    /// PG18 dataset: every value must agree. Needs `VM2API_TEST_PG_URL` (skips otherwise).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pg_split_hours_rewrite_matches_raw_scan() {
+        let Some(url) = ["VM2API_TEST_PG_URL", "TEST_PG_URL"].iter().find_map(|k| {
+            std::env::var(k)
+                .ok()
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        }) else {
+            eprintln!("skip: VM2API_TEST_PG_URL not set");
+            return;
+        };
+        let schema = format!(
+            "billsplit_{}_{}",
+            std::process::id(),
+            chrono_like_ms() % 1_000_000
+        );
+        let admin = gateway_store::build_pg_pool(&url, 2).expect("admin pool");
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("CREATE SCHEMA \"{schema}\""))
+            .await
+            .expect("create schema");
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let schema_url = format!("{url}{sep}options=-csearch_path%3D{schema}");
+        vm2_store::migrations::apply_migrations(
+            &gateway_store::StoreConfig {
+                database_url: Some(schema_url.clone()),
+                ..Default::default()
+            },
+            &vm2_store::migrations::MigrateOptions {
+                source: vm2_store::migrations::MigrationSource::Embedded,
+                lock_scope: vm2_store::migrations::LockScope::Schema,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("migrate");
+        let pool = gateway_store::build_pg_pool(&schema_url, 4).expect("pool");
+        let store = vm2_store::Store::new(
+            vm2_store::pool::Db::from_pool(pool.clone()),
+            Arc::new(vm2_store::time::SystemClock),
+            vm2_store::config::CacheConfig {
+                disabled: true,
+                ..vm2_store::config::CacheConfig::from_env()
+            },
+            vm2_store::secure::SecretBox::new(None),
+        );
+        let c = pool.get().await.expect("conn");
+        let now = parse_iso("2026-12-17T15:20:00.000Z").unwrap();
+        // 6 slots (one Gemini, one with a slot-keyed account), 5 days of rows every 7 minutes,
+        // fable rows, an error, a vm-less row, a negative adjustment, and the live tail.
+        c.batch_execute(&format!(
+            "INSERT INTO usage_logs (id, request_id, created_at, status, vm_id, via, account_id, final_account_id,
+               usage_account_id, model, pricing_model, input_tokens, output_tokens, cache_read_tokens,
+               cache_creation_tokens, input_cost, output_cost, cache_read_cost, cache_creation_cost, total_cost)
+             SELECT 'r'||g, 'q'||g,
+               to_char(to_timestamp(({now} - g * 420000 - (g % 13) * 1000) / 1000.0) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
+               CASE WHEN g % 17 = 0 THEN 500 ELSE 200 END,
+               CASE WHEN g % 29 = 0 THEN NULL ELSE 'vm-'||(g % 6) END,
+               CASE WHEN g % 6 = 5 THEN 'craggemini' ELSE 'claude' END,
+               CASE WHEN g % 6 = 3 THEN 'vm-3' ELSE 'acct-'||(g % 6) END,
+               CASE WHEN g % 6 = 3 THEN 'vm-3' ELSE 'acct-'||(g % 6) END,
+               CASE WHEN g % 19 = 0 THEN 'life-'||(g % 6) END,
+               CASE WHEN g % 5 = 0 THEN 'claude-fable-5-2' ELSE 'claude-sonnet-5-5' END, 'claude-sonnet-5-5',
+               100 + g % 50, 20 + g % 9, g % 300, g % 40,
+               0.01 * (g % 7), 0.02 * (g % 5), 0.001 * (g % 11), 0.003 * (g % 3),
+               0.01 * (g % 7) + 0.02 * (g % 5) + 0.001 * (g % 11) + 0.003 * (g % 3)
+             FROM generate_series(1, 1100) g;
+             INSERT INTO usage_logs (id, request_id, created_at, status, vm_id, via, account_id, final_account_id,
+               model, pricing_model, input_tokens, output_tokens, input_cost, total_cost)
+             VALUES ('neg1', 'qneg1', '{}', 200, 'vm-1', 'claude', 'acct-1', 'acct-1', 'claude-sonnet-5-5',
+               'claude-sonnet-5-5', -40, 0, -0.75, -0.75);
+             -- Neighbours that must stay on the rollup: another lifetime of the negative tuple's
+             -- hour, and acct-2 on vm-1 (same lifetime, fable like acct-1's g=25 row) in the hour
+             -- acct-1's 5h boundary splits.
+             INSERT INTO usage_logs (id, request_id, created_at, status, vm_id, via, account_id, final_account_id,
+               usage_account_id, model, pricing_model, input_tokens, output_tokens, input_cost, total_cost)
+             VALUES ('life9', 'qlife9', '{}', 200, 'vm-1', 'claude', 'acct-1', 'acct-1', 'life-9',
+               'claude-sonnet-5-5', 'claude-sonnet-5-5', 70, 7, 0.31, 0.31),
+               ('a2v1', 'qa2v1', '{}', 200, 'vm-1', 'claude', 'acct-2', 'acct-2', 'acct-1',
+               'claude-fable-5-2', 'claude-sonnet-5-5', 90, 9, 0.47, 0.47);
+             INSERT INTO settings (key, value) VALUES ('dashboard_rollup_schema_version', '2')
+               ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value;",
+            iso(now - 26 * 3_600_000 - 11 * 60_000),
+            iso(now - 26 * 3_600_000 - 2 * 60_000),
+            iso(now - 2 * 3_600_000 - 41 * 60_000)
+        ))
+        .await
+        .expect("seed");
+        drop(c);
+        let deps = crate::usage::UsageDeps::new(store);
+        let agg = crate::aggregator::AggState::new();
+        crate::aggregator::run_aggregation(
+            &deps,
+            &agg,
+            crate::aggregator::AggOptions {
+                full_backfill: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("aggregate");
+        let c = pool.get().await.expect("conn");
+        let state = crate::aggregator::read_rollup_state(&c)
+            .await
+            .expect("state");
+        assert!(state.ready, "rollup must be ready");
+        // Watermark is "now": seal the current hour boundary the way production reads it.
+        let sealed = state.sealed_hour_ms.expect("sealed");
+        let windows = split_windows(now);
+        let five = iso(now - WINDOW_5H_MS);
+        let seven = iso(now - WINDOW_7D_MS);
+        let folds = [("vm-3".to_owned(), "acct-3b".to_owned())];
+        let sorted = |mut rows: Vec<Value>| {
+            rows.sort_by_key(|r| r.to_string());
+            rows
+        };
+        for (label, wins) in [("aligned", &windows[..]), ("rolling", &[][..])] {
+            let b = Bounds {
+                windows: wins,
+                today_start: "2026-12-16T16:00:00.000Z",
+                five_h_start: &five,
+                seven_d_start: &seven,
+                now,
+                slot_accounts: &folds,
+            };
+            let new_q = agg_rollup_query(&b, sealed, state.pruned_through_ms).expect("agg");
+            let new_rows = sorted(run(&c, &new_q).await.expect("new agg"));
+            let raw_rows = sorted(run(&c, &rollup_query(&b)).await.expect("raw"));
+            let strip = |rows: &[Value]| -> Vec<Value> {
+                rows.iter()
+                    .map(|r| {
+                        let mut m = r.as_object().cloned().unwrap_or_default();
+                        m.retain(|k, _| !k.starts_with("lifetime_") || k == "lifetime_account_id");
+                        Value::Object(m)
+                    })
+                    .collect()
+            };
+            assert_eq!(new_rows.len(), raw_rows.len(), "{label}: row count");
+            let (n, r) = (strip(&new_rows), strip(&raw_rows));
+            for (a, e) in n.iter().zip(&r) {
+                for (k, ev) in e.as_object().unwrap() {
+                    let av = &a[k];
+                    match (av.as_f64(), ev.as_f64()) {
+                        (Some(x), Some(y)) => {
+                            assert!((x - y).abs() < 1e-9, "{label}: {k} {x} != {y}\n{a}\n{e}")
+                        }
+                        _ => assert_eq!(av, ev, "{label}: {k}"),
+                    }
+                }
+            }
+            // The executed plan replaces per-tuple keys (split_keys), not whole split hours.
+            if label == "aligned" {
+                let plan: Value = c
+                    .query_one(
+                        &format!(
+                            "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+                            text_bound_sql(&new_q.sql)
+                        ),
+                        &new_q
+                            .params
+                            .0
+                            .iter()
+                            .map(|s| s as &(dyn tokio_postgres::types::ToSql + Sync))
+                            .collect::<Vec<_>>(),
+                    )
+                    .await
+                    .expect("explain")
+                    .get(0);
+                assert!(plan.to_string().contains("split_keys"), "{plan}");
+            }
+        }
+        drop(c);
+        admin
+            .get()
+            .await
+            .expect("admin conn")
+            .batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .await
+            .expect("drop schema");
+    }
+
+    fn chrono_like_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
     }
 }
 

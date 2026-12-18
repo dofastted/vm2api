@@ -223,6 +223,83 @@ function buildAlignedWindowJoins(accountWindows, { fiveHStart, sevenDStart, now,
   }
 }
 
+// Hourly rollup rows replaced by their raw `usage_logs` rows (`split_keys`) are excluded from the
+// rollup branch by their full primary key.
+const SPLIT_KEY_ANTI_JOIN_SQL =
+  'NOT EXISTS (SELECT 1 FROM split_keys k WHERE k.k_bucket = r.bucket_start AND k.k_acc = r.account_id AND k.k_vm = r.vm_id AND k.k_life = r.lifetime_account_id AND k.k_fable = r.is_fable)'
+
+// A raw `usage_logs u` row of hour `sh` belongs to a replaced rollup tuple; the key expressions are
+// the aggregator's (`dashboard-aggregator.mjs` hourly accounts insert), so every raw row maps onto
+// exactly the rollup row that summed it.
+const SPLIT_KEY_MATCH_SQL = `EXISTS (SELECT 1 FROM split_keys k WHERE k.k_bucket = sh.bucket_start \
+AND k.k_acc = COALESCE(NULLIF(u.final_account_id, ''), NULLIF(u.account_id, ''), u.vm_id, '—') \
+AND k.k_vm = COALESCE(${canonicalUsageVmIdSql('u.vm_id', 'u.via')}, '') \
+AND k.k_life = COALESCE(${LIFETIME_ACCOUNT_SQL}, '') \
+AND k.k_fable = CASE WHEN ${FABLE_PRED_SQL} THEN 1 ELSE 0 END)`
+
+const hourIsoSql = (e) => `to_char(${e} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`
+
+/**
+ * `split_keys` / `split_hours` / `split_hours_novm`: the hourly rollup tuples whose own effective
+ * window boundary (resolved through the same `win_exact` / `win_acc` / `win_vm` joins as `scoped`)
+ * falls strictly inside their hour, plus aligned negative tuples. Only those tuples are recomputed
+ * from `usage_logs`; every other account keeps its hourly row, so one account's mid-hour reset no
+ * longer re-reads the whole hour of every account. Mirrors Rust `billing_stats::split_ctes`.
+ */
+function buildSplitCtes({ splitHoursPh, negative, sealedTsPh, unprunedTsPh, winJoinSql, bounds }) {
+  const scope = []
+  const keep = []
+  if (splitHoursPh) {
+    scope.push(`r.bucket_start = ANY(${splitHoursPh}::timestamptz[])`)
+    const inside = (e) => `((${e}) > base.lo_iso AND (${e}) < base.hi_iso)`
+    const [today, w5, w7, wf] = bounds
+    const any = [today, w5, w7].filter(Boolean).map(inside)
+    if (wf) any.push(`(base.k_fable = 1 AND ${inside(wf)})`)
+    // Every effective boundary is one of the instants the split hours were built from, so a boundary
+    // strictly inside a scoped tuple's hour implies that hour is a split hour.
+    keep.push(`(${any.join(' OR ')})`)
+  }
+  if (negative) {
+    const c = ['has_negative = 1', `bucket_start < ${sealedTsPh}`]
+    if (unprunedTsPh) c.push(`bucket_start >= ${unprunedTsPh}`)
+    scope.push(`(${c.map((x) => `r.${x}`).join(' AND ')})`)
+    keep.push(`(${c.map((x) => `base.${x}`).join(' AND ')})`)
+  }
+  return [
+    `split_keys(k_bucket, k_acc, k_vm, k_life, k_fable) AS MATERIALIZED (
+        SELECT DISTINCT base.bucket_start, base.k_acc, base.k_vm, base.k_life, base.k_fable
+        FROM (
+          SELECT
+            r.bucket_start,
+            r.has_negative,
+            r.account_id,
+            NULLIF(r.vm_id, '') AS vm_id,
+            r.account_id AS k_acc,
+            r.vm_id AS k_vm,
+            r.lifetime_account_id AS k_life,
+            r.is_fable AS k_fable,
+            ${hourIsoSql('r.bucket_start')} AS lo_iso,
+            ${hourIsoSql("(r.bucket_start + INTERVAL '1 hour')")} AS hi_iso
+          FROM usage_dashboard_hourly_accounts r
+          WHERE ${scope.join(' OR ')}
+        ) base${winJoinSql}
+        WHERE ${keep.join(' OR ')}
+      )`,
+    `split_hours(bucket_start, lo_iso, hi_iso, vm_ids) AS MATERIALIZED (
+        SELECT k.k_bucket, ${hourIsoSql('k.k_bucket')}, ${hourIsoSql("(k.k_bucket + INTERVAL '1 hour')")}, array_agg(DISTINCT v.vm)
+        FROM split_keys k
+        CROSS JOIN LATERAL (VALUES (k.k_vm), (CASE WHEN k.k_vm LIKE 'gemini:%' THEN substr(k.k_vm, 8) END)) v(vm)
+        WHERE v.vm IS NOT NULL AND v.vm <> ''
+        GROUP BY k.k_bucket
+      )`,
+    `split_hours_novm(bucket_start, lo_iso, hi_iso) AS MATERIALIZED (
+        SELECT DISTINCT k.k_bucket, ${hourIsoSql('k.k_bucket')}, ${hourIsoSql("(k.k_bucket + INTERVAL '1 hour')")}
+        FROM split_keys k
+        WHERE k.k_vm = ''
+      )`,
+  ]
+}
+
 function rollupBucketColumnsSql(prefix, filterExpr, { clampPositive = false, sumReqCount = false } = {}) {
   const num = (col) => (clampPositive ? `GREATEST(${col}, 0)` : col)
   const reqExpr = sumReqCount
@@ -2392,33 +2469,22 @@ export class UsageLogsRepo {
 
     const needSplitCte = aligned || splitHourIsos.length > 0
     const ctes = [...win.ctes]
+    const winJoinSql = win.joins.length ? `\n        ${win.joins.join('\n        ')}` : ''
     if (needSplitCte) {
-      const splitParts = []
-      if (splitHourIsos.length > 0) {
-        splitParts.push(`SELECT unnest(${addParam(splitHourIsos)}::timestamptz[]) AS b`)
-      }
-      if (aligned) {
-        const negConds = ['has_negative = 1', `bucket_start < ${sealedTsPh}`]
-        if (unprunedTsPh) negConds.push(`bucket_start >= ${unprunedTsPh}`)
-        splitParts.push(
-          `SELECT DISTINCT bucket_start AS b FROM usage_dashboard_hourly_accounts WHERE ${negConds.join(' AND ')}`,
-        )
-      }
-      ctes.push(`split_hours(bucket_start, lo_iso, hi_iso) AS MATERIALIZED (
-        SELECT
-          b AS bucket_start,
-          to_char(b AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS lo_iso,
-          to_char((b + INTERVAL '1 hour') AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS hi_iso
-        FROM (
-          ${splitParts.join('\n          UNION\n          ')}
-        ) s(b)
-      )`)
+      ctes.push(
+        ...buildSplitCtes({
+          splitHoursPh: splitHourIsos.length > 0 ? addParam(splitHourIsos) : null,
+          negative: aligned,
+          sealedTsPh,
+          unprunedTsPh,
+          winJoinSql,
+          bounds: [todayTextPh, win.w5Expr, win.w7Expr, win.wfExpr],
+        }),
+      )
     }
 
     const rollupConds = [`r.bucket_start < ${sealedTsPh}`]
-    if (needSplitCte) {
-      rollupConds.push('NOT EXISTS (SELECT 1 FROM split_hours sh WHERE sh.bucket_start = r.bucket_start)')
-    }
+    if (needSplitCte) rollupConds.push(SPLIT_KEY_ANTI_JOIN_SQL)
 
     const rawSelect = (whereSql, { inAll = true, inLifetime = true } = {}) => `
         SELECT
@@ -2476,11 +2542,18 @@ export class UsageLogsRepo {
         WHERE ${rollupConds.join(' AND ')}`,
     ]
     if (needSplitCte) {
-      baseBranches.push(`
+      // Only the raw rows of the replaced `(hour, account, vm, lifetime, fable)` tuples, read
+      // through `idx_reqlog_vm (vm_id, created_at)` per replaced (hour, slot).
+      for (const [from, vmPred] of [
+        ['split_hours sh', 'u.vm_id = ANY(sh.vm_ids)'],
+        ['split_hours_novm sh', "(u.vm_id IS NULL OR u.vm_id = '')"],
+      ]) {
+        baseBranches.push(`
         SELECT s.*
-        FROM split_hours sh
-        CROSS JOIN LATERAL (${rawSelect('u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso')}
+        FROM ${from}
+        CROSS JOIN LATERAL (${rawSelect(`u.created_at >= sh.lo_iso AND u.created_at < sh.hi_iso AND ${vmPred} AND ${SPLIT_KEY_MATCH_SQL}`)}
         ) s`)
+      }
     }
     baseBranches.push(rawSelect(`u.created_at >= ${sealedTextPh}`))
     if (headUpperTextPh) {
@@ -2499,7 +2572,6 @@ export class UsageLogsRepo {
       : ''
 
     const ctePrefix = ctes.length ? `${ctes.join(',\n      ')},\n      ` : ''
-    const winJoinSql = win.joins.length ? `\n        ${win.joins.join('\n        ')}` : ''
 
     const sql = `
       WITH ${ctePrefix}base AS (${baseBranches.join('\n        UNION ALL')}
