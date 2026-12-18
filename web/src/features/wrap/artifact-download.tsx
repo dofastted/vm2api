@@ -117,7 +117,7 @@ export function useArtifactAccess(enabled = true) {
     queryKey: ARTIFACT_ACCESS_QUERY_KEY,
     queryFn: () => api<Access>('/api/panel/artifacts'),
     enabled,
-    staleTime: 0,
+    staleTime: 30_000,
     refetchInterval: enabled ? 30_000 : false,
     retry: false,
   })
