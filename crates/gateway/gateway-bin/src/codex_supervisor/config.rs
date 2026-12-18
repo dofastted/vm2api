@@ -648,4 +648,38 @@ mod kernel_error_redaction_tests {
             "keeps the diagnosis: {shown}"
         );
     }
+
+    /// The kernel often embeds the upstream body as an escaped JSON string, and a Cookie header
+    /// carries several `name=value` pairs: every credential value is masked, not only the first.
+    #[test]
+    fn kernel_error_message_masks_escaped_json_and_every_cookie_pair() {
+        let resp = CodexUdsJsonResponse {
+            status: 502,
+            ok: false,
+            json: Some(json!({ "error": {
+                "code": "refresh_failed",
+                "message": concat!(
+                    r#"upstream body: {\"error\":\"invalid_request\",\"refresh_token\":\"fake-refresh-value-0003\"} "#,
+                    "Cookie: session=fake-cookie-value-0004; __Secure-next-auth=fake-cookie-value-0005",
+                ),
+            } })),
+            raw: String::new(),
+            error: None,
+        };
+
+        let err = CodexKernelOpError::from_resp(&resp, "refresh_failed");
+
+        for secret in [
+            "fake-refresh-value-0003",
+            "fake-cookie-value-0004",
+            "fake-cookie-value-0005",
+        ] {
+            assert!(
+                !err.message.contains(secret),
+                "message leaks: {}",
+                err.message
+            );
+        }
+        assert!(err.message.contains("invalid_request"), "{}", err.message);
+    }
 }
