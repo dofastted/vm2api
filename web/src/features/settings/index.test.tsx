@@ -52,9 +52,14 @@ vi.mock('@/features/settings/settings-nav', () => ({
 }))
 
 async function renderSettingsAfterLazy(node: React.ReactElement) {
-  renderToStaticMarkup(node)
-  await new Promise((resolve) => setTimeout(resolve, 10))
-  return renderToStaticMarkup(node)
+  return vi.waitFor(
+    () => {
+      const html = renderToStaticMarkup(node)
+      expect(html).not.toContain('data-slot="skeleton"')
+      return html
+    },
+    { timeout: 5000 }
+  )
 }
 
 describe('settings log boundary', () => {
