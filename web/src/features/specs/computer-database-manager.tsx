@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   ComputerDatabaseKind,
@@ -22,6 +22,8 @@ import {
   DATABASE_MAX_BYTES,
   canImportDatabase,
   databaseImportBody,
+  importPreviewKey,
+  previewStillCurrent,
 } from './custom-spec-model'
 import { sharedDatabaseQueryOptions } from './queries'
 
@@ -122,11 +124,19 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
   const invalidate = useInvalidateDatabase()
   const [content, setContent] = useState('')
   const [mode, setMode] = useState<DatabaseImportMode>('append')
-  const [report, setReport] = useState<ComputerDatabaseReport | null>(null)
+  // 预览绑定到发起它的那次请求与内容指纹：迟到的旧响应丢弃，内容或方式变了就作废。
+  const [preview, setPreview] = useState<{
+    report: ComputerDatabaseReport
+    key: string
+  } | null>(null)
   const [rejected, setRejected] = useState('')
+  const latestRequest = useRef(0)
+  const currentKey = importPreviewKey(content, mode)
+  const report = preview && preview.key === currentKey ? preview.report : null
 
   const reset = () => {
-    setReport(null)
+    latestRequest.current += 1
+    setPreview(null)
     setRejected('')
   }
 
@@ -141,15 +151,40 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
   }
 
   const validate = useMutation({
-    mutationFn: () =>
-      api<ComputerDatabaseReport>('/api/panel/computer-databases/validate', {
-        method: 'POST',
-        body: JSON.stringify({ content }),
-      }),
-    onMutate: reset,
-    onSuccess: (r) => setReport(r),
-    onError: (error) => setRejected(rejectionText(error)),
+    mutationFn: async (req: { id: number; key: string; content: string }) => ({
+      req,
+      report: await api<ComputerDatabaseReport>(
+        '/api/panel/computer-databases/validate',
+        { method: 'POST', body: JSON.stringify({ content: req.content }) }
+      ),
+    }),
+    onSuccess: ({ req, report: r }) => {
+      if (
+        previewStillCurrent({
+          requestId: req.id,
+          latestId: latestRequest.current,
+          key: req.key,
+          currentKey: importPreviewKey(contentRef.current, modeRef.current),
+        })
+      )
+        setPreview({ report: r, key: req.key })
+    },
+    onError: (error, req) => {
+      if (req.id === latestRequest.current) setRejected(rejectionText(error))
+    },
   })
+  const contentRef = useRef(content)
+  contentRef.current = content
+  const modeRef = useRef(mode)
+  modeRef.current = mode
+  const startValidate = () => {
+    reset()
+    validate.mutate({
+      id: latestRequest.current,
+      key: currentKey,
+      content,
+    })
+  }
 
   const save = useMutation({
     mutationFn: () =>
@@ -175,7 +210,8 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
   })
 
   const tooBig = new Blob([content]).size > DATABASE_MAX_BYTES
-  const canSave = canImportDatabase(report) && !save.isPending
+  const canSave =
+    canImportDatabase(report) && !save.isPending && !validate.isPending
 
   return (
     <div className='space-y-3 rounded-md border p-4'>
@@ -238,7 +274,10 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
         <Segmented
           label='导入方式'
           value={mode}
-          onChange={setMode}
+          onChange={(m) => {
+            setMode(m)
+            reset()
+          }}
           options={DATABASE_IMPORT_MODES.map(([value, label]) => ({
             value,
             label,
@@ -254,7 +293,7 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
           size='sm'
           variant='outline'
           disabled={!content.trim() || tooBig || validate.isPending}
-          onClick={() => validate.mutate()}
+          onClick={startValidate}
         >
           {validate.isPending ? '校验中…' : '校验并预览'}
         </Button>

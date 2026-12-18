@@ -1529,6 +1529,34 @@ impl NodeRuntimeState {
         account: Option<&CompactString>,
     ) -> bool {
         let mut st = self.inner.lock();
+        // An official probe reading sampled before the node's latest traffic response for the
+        // same account must not overwrite that response's window (#4578 review): judge each
+        // window against its ingress sample time, under the node lock.
+        let trimmed;
+        let upd = match upd.quota_sampled_at_ms {
+            Some(sampled_at) if upd.quota_official_probe == Some(true) => {
+                let current = account.is_some() && st.quota_sample_account.as_ref() == account;
+                let newer = |i: usize| {
+                    current && st.quota_samples[i].is_some_and(|s| s.sampled_ms > sampled_at)
+                };
+                if newer(0) || newer(1) {
+                    let mut u = upd.clone();
+                    if newer(0) {
+                        u.quota_util_5h_pct = None;
+                        u.quota_reset_5h_at_ms = None;
+                    }
+                    if newer(1) {
+                        u.quota_util_7d_pct = None;
+                        u.quota_reset_7d_at_ms = None;
+                    }
+                    trimmed = u;
+                    &trimmed
+                } else {
+                    upd
+                }
+            }
+            _ => upd,
+        };
         let freer = st.apply_telemetry_scoped_at(upd, control_plane_only, source, now_ms);
         // Only timestamp the response at ingress. The same headers can be replayed
         // at lease release, after a later official query has already completed.
@@ -1831,6 +1859,127 @@ fn is_quota_park_reason(reason: Option<&str>) -> bool {
         || lower.contains("5h")
         || lower.contains("7d")
         || lower.contains("limit")
+}
+
+#[cfg(test)]
+mod official_probe_ordering_tests {
+    use super::*;
+    use scheduler_proto::NodeKey;
+
+    const KEY: &str = "codex_vm:vm-a";
+    const T0: u64 = 1_800_000_000_000;
+
+    fn passive(pct_5h: f32, pct_7d: f32) -> NodeTelemetryUpdate {
+        NodeTelemetryUpdate {
+            node_key: NodeKey::from(KEY),
+            quota_util_5h_pct: Some(pct_5h),
+            quota_util_7d_pct: Some(pct_7d),
+            ..Default::default()
+        }
+    }
+
+    fn probe(pct_5h: f32, pct_7d: f32, sampled_at_ms: u64) -> NodeTelemetryUpdate {
+        NodeTelemetryUpdate {
+            node_key: NodeKey::from(KEY),
+            quota_util_5h_pct: Some(pct_5h),
+            quota_util_7d_pct: Some(pct_7d),
+            quota_reset_5h_at_ms: Some(Some(T0 + 3_600_000)),
+            quota_official_probe: Some(true),
+            quota_sampled_at_ms: Some(sampled_at_ms),
+            ..Default::default()
+        }
+    }
+
+    fn apply(rt: &NodeRuntimeState, upd: &NodeTelemetryUpdate, at: u64, account: &str) {
+        rt.apply_telemetry_scoped_synced_at(
+            upd,
+            false,
+            TelemetrySource::DataPlane,
+            at,
+            Some(&CompactString::from(account)),
+        );
+    }
+
+    fn reading(rt: &NodeRuntimeState) -> (f32, f32, Option<u64>) {
+        let st = rt.inner.lock();
+        (
+            st.quota_util_5h_pct,
+            st.quota_util_7d_pct,
+            st.quota_reset_5h_at_ms,
+        )
+    }
+
+    /// The probe sampled 30% before a traffic response reported 100%, and is pushed after it:
+    /// the newer traffic reading keeps the gate closed.
+    #[test]
+    fn an_older_probe_reading_does_not_overwrite_a_newer_traffic_reading() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0 + 5_000, "acct");
+
+        apply(&rt, &probe(30.0, 12.0, T0), T0 + 9_000, "acct");
+
+        assert_eq!(reading(&rt), (100.0, 40.0, None));
+    }
+
+    /// A probe sampled after the last traffic response wins.
+    #[test]
+    fn a_newer_probe_reading_replaces_an_older_traffic_reading() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0, "acct");
+
+        apply(&rt, &probe(30.0, 12.0, T0 + 5_000), T0 + 9_000, "acct");
+
+        assert_eq!(reading(&rt), (30.0, 12.0, Some(T0 + 3_600_000)));
+    }
+
+    /// Windows are judged independently: only the window with a newer traffic sample is kept.
+    #[test]
+    fn only_the_window_with_a_newer_traffic_sample_is_kept() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(10.0, 40.0), T0, "acct");
+        apply(
+            &rt,
+            &NodeTelemetryUpdate {
+                node_key: NodeKey::from(KEY),
+                quota_util_5h_pct: Some(100.0),
+                ..Default::default()
+            },
+            T0 + 5_000,
+            "acct",
+        );
+
+        apply(&rt, &probe(30.0, 12.0, T0 + 2_000), T0 + 9_000, "acct");
+
+        let (u5, u7, reset5) = reading(&rt);
+        assert_eq!(u5, 100.0, "5h traffic sample is newer than the probe");
+        assert_eq!(reset5, None, "the kept window keeps its own reset");
+        assert_eq!(u7, 12.0, "7d traffic sample is older than the probe");
+    }
+
+    /// Traffic samples of a previous credential do not outrank a probe of the current one.
+    #[test]
+    fn traffic_samples_of_a_previous_account_do_not_block_the_probe() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0 + 5_000, "old-acct");
+
+        apply(&rt, &probe(30.0, 12.0, T0), T0 + 9_000, "new-acct");
+
+        assert_eq!(reading(&rt), (30.0, 12.0, Some(T0 + 3_600_000)));
+    }
+
+    /// An official reading without a sample time (Claude probe push, restart seeds) keeps the
+    /// unconditional behaviour.
+    #[test]
+    fn a_probe_without_a_sample_time_applies_unconditionally() {
+        let rt = NodeRuntimeState::new();
+        apply(&rt, &passive(100.0, 40.0), T0 + 5_000, "acct");
+        let mut upd = probe(30.0, 12.0, T0);
+        upd.quota_sampled_at_ms = None;
+
+        apply(&rt, &upd, T0 + 9_000, "acct");
+
+        assert_eq!(reading(&rt), (30.0, 12.0, Some(T0 + 3_600_000)));
+    }
 }
 
 #[cfg(test)]

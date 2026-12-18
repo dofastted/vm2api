@@ -22,6 +22,7 @@ import {
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
 import {
+  chainTimings,
   chainItemName,
   chainItemStatus,
   isCommittedFailure,
@@ -64,6 +65,7 @@ function formatErrorDetails(
 }
 
 function AttemptDetails({ item }: { item: ProviderChainItem }) {
+  const timings = chainTimings([item])
   const detailsText = formatErrorDetails(item.errorDetails)
   const slotCode = chainItemName(item)
   const accountLabel = item.vmEmail || item.providerName || null
@@ -111,12 +113,14 @@ function AttemptDetails({ item }: { item: ProviderChainItem }) {
       />
       <Field
         label='调度总耗时'
-        value={item.waitMs != null ? formatDuration(item.waitMs) : null}
+        value={timings.waitMs != null ? formatDuration(timings.waitMs) : null}
       />
       <Field
-        label='调度处理'
+        label='调度与容量等待'
         value={
-          item.schedulingMs != null ? formatDuration(item.schedulingMs) : null
+          timings.schedulingMs != null
+            ? formatDuration(timings.schedulingMs)
+            : null
         }
       />
       <Field

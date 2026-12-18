@@ -497,3 +497,8 @@ async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pre_commit_ve
 async fn craggemini_cancel_billing_stream_and_non_stream() {
     billing_crag_and_audit::craggemini_cancel_billing_stream_and_non_stream().await;
 }
+
+#[tokio::test]
+async fn intercept_propagates_across_all_four_usage_log_paths() {
+    billing_crag_and_audit::intercept_propagates_across_all_four_usage_log_paths().await;
+}

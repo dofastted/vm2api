@@ -37,21 +37,31 @@ describe('request log today cost basis', () => {
     state.data = undefined
     const missing = renderLogs()
     expect(missing).toContain('>—<')
+    expect(missing).not.toContain('>-<')
     expect(missing).not.toContain('概览加载失败')
 
     state.isError = true
     const failed = renderLogs()
     expect(failed).toContain('概览加载失败')
+    expect(failed.match(/概览加载失败/g)).toHaveLength(4)
+    expect(failed).not.toContain('>-<')
 
     state.isError = false
-    state.data = { activeSessions: 0, todayRequests: 0, todayActualCost: 0 }
+    state.data = {
+      activeSessions: 0,
+      todayRequests: 0,
+      todayActualCost: 0,
+      todayAvgDurationMs: 1200,
+    }
     const zero = renderLogs()
     expect(zero).toContain('>$0.00<')
+    expect(zero).toContain('>1.2s<')
     expect(zero).not.toContain('概览加载失败')
 
     state.isError = true
     const refreshFailed = renderLogs()
     expect(refreshFailed).toContain('>$0.00<')
+    expect(refreshFailed).toContain('>1.2s<')
     expect(refreshFailed).not.toContain('概览加载失败')
   })
 })

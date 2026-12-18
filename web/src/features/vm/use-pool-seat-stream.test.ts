@@ -162,6 +162,71 @@ describe('seat snapshot merge', () => {
       expect(next.seat_sessions).toEqual([updated])
     }
   })
+
+  it('merges Codex inflight and session_active from snap.codex_seats without clobbering seats_*', () => {
+    const codexVm = {
+      id: 'vm-c1',
+      platform: 'openai',
+      seats_max: null,
+      seats_used: null,
+      seat_sessions: null,
+      inflight: 0,
+      queue_depth: 0,
+      session_active: 0,
+      sessions: { active: 0, max: 6 },
+      schedule_rank: null,
+      schedule_rank_reason: null,
+    } as Vm
+    const codexSnap: PoolSeatSnapshot = {
+      seats: {},
+      codex_seats: {
+        'vm-c1': {
+          seats_used: 3,
+          seats_max: 6,
+          queue_depth: 1,
+          inflight: 4,
+          schedule_rank: 1,
+          schedule_rank_reason: 'eligible',
+          availability_state: 'available',
+          restricted: true,
+          restrict_reasons: ['concurrency_full'],
+        },
+      },
+      global_queue_depth: 1,
+      queue_max: 50,
+      ts: 2,
+    }
+    const next = mergeSeatVm(codexVm, codexSnap)
+    expect(next).toMatchObject({
+      inflight: 4,
+      queue_depth: 1,
+      session_active: 3,
+      sessions: { active: 3, max: 6 },
+      schedule_rank: 1,
+      schedule_rank_reason: 'eligible',
+      availability_state: 'available',
+      restricted: true,
+      restrict_reasons: ['concurrency_full'],
+      seats_max: null,
+      seats_used: null,
+      seat_sessions: null,
+    })
+    // Same snapshot keeps object identity.
+    expect(mergeSeatVm(next, codexSnap)).toBe(next)
+    // Legacy snapshot without codex_seats does not wipe Codex counts.
+    expect(mergeSeatVm(next, snap({}))).toBe(next)
+    // Empty codex_seats snapshot resets active counts to 0 while keeping seats_* null.
+    const idle = mergeSeatVm(next, { ...codexSnap, codex_seats: {} })
+    expect(idle).toMatchObject({
+      inflight: 0,
+      queue_depth: 0,
+      session_active: 0,
+      sessions: { active: 0, max: 6 },
+      seats_max: null,
+      seats_used: null,
+      seat_sessions: null,
+    })
+  })
 })
 
 describe('proxy health merge', () => {

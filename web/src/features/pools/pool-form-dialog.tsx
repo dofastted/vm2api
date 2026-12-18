@@ -14,6 +14,7 @@ import type {
   SystemPromptPreset,
 } from '@/types/panel-pools'
 import { Lock, Plus, Search, Server, X } from 'lucide-react'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -660,9 +661,8 @@ export function PoolFormDialog({
                   className='h-8 max-w-xs text-xs'
                   disabled={pending}
                   onChange={(e) => setCustomTag(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
+                  onKeyDown={(event) => {
+                    if (consumeSubmitEnter(event)) {
                       addCustomTag()
                     }
                   }}

@@ -28,6 +28,7 @@ type LogsPaneProps = {
 }
 
 function BoundedLogIntInput({
+  id,
   ariaLabel,
   value,
   fallback,
@@ -37,6 +38,7 @@ function BoundedLogIntInput({
   clampOnBlur = false,
   onChange,
 }: {
+  id?: string
   ariaLabel: string
   value: unknown
   fallback: number
@@ -54,6 +56,7 @@ function BoundedLogIntInput({
   }, [display])
   return (
     <Input
+      id={id}
       aria-label={ariaLabel}
       aria-invalid={invalid}
       className='w-28 tabular-nums'

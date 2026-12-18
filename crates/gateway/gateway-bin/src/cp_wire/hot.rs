@@ -598,8 +598,12 @@ pub mod tiers {
             {
                 continue;
             }
-            apply_vm_concurrency(w, &id, next, false);
-            counts[idx(key)] += 1;
+            if apply_vm_concurrency(w, &id, next, false).is_some() {
+                counts[idx(key)] += 1;
+            } else {
+                counts[3] += 1;
+                push_skip(&mut skip, &vm, true);
+            }
         }
         apply_tier_concurrency(w, &policies, &skip);
         for (i, k) in ["default", "pro", "max", "skipped"].iter().enumerate() {
@@ -644,8 +648,12 @@ pub mod tiers {
             if cur == next {
                 continue;
             }
-            apply_vm_rpm(w, &id, next, false);
-            counts[idx(key)] += 1;
+            if apply_vm_rpm(w, &id, next, false).is_some() {
+                counts[idx(key)] += 1;
+            } else {
+                counts[3] += 1;
+                push_skip(&mut skip, &vm, true);
+            }
         }
         apply_tier_rpm(w, &policies, &skip);
         let mut applied = Map::new();
@@ -929,7 +937,7 @@ mod usage_probe_hook_tests {
 
     #[async_trait]
     impl UsageMonitorHost for NoSlots {
-        fn list_vms(&self) -> Vec<Value> {
+        async fn list_vms(&self) -> Vec<Value> {
             Vec::new()
         }
         fn account_for_vm(&self, _: &Value) -> Option<Value> {
@@ -958,6 +966,91 @@ mod usage_probe_hook_tests {
         assert!(
             !monitor.running(),
             "the leader job owns the periodic pass; the routing hook must not start a timer"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tier_skip_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct UnpatchedVmTierWorld {
+        saved: Mutex<Vec<Map<String, Value>>>,
+    }
+
+    impl UnpatchedVmTierWorld {
+        fn new() -> Self {
+            Self {
+                saved: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl TierWorld for UnpatchedVmTierWorld {
+        fn summaries(&self) -> Vec<Value> {
+            vec![json!({
+                "id": "claude-ghost",
+                "claude": { "account_uuid": "acc-claude-ghost" },
+            })]
+        }
+
+        fn raw(&self, _id: &str) -> Option<Value> {
+            None
+        }
+
+        fn patch_policy(
+            &self,
+            _id: &str,
+            _f: &(dyn Fn(&mut Map<String, Value>) + Sync),
+        ) -> Option<Value> {
+            None
+        }
+
+        fn account(&self, _id: &str) -> Option<Map<String, Value>> {
+            None
+        }
+
+        fn accounts(&self) -> Vec<Map<String, Value>> {
+            let mut acc = Map::new();
+            acc.insert("account_id".into(), json!("acc-claude-ghost"));
+            acc.insert("max_concurrency".into(), json!(1));
+            acc.insert("max_rpm".into(), json!(10));
+            vec![acc]
+        }
+
+        fn save_account(&self, acc: Map<String, Value>) {
+            self.saved.lock().unwrap().push(acc);
+        }
+
+        fn set_max_concurrency(&self, _id: &str, _n: f64, _override: bool) {}
+
+        fn set_max_rpm(&self, _id: &str, _n: f64, _override: bool) {}
+    }
+
+    #[test]
+    fn tier_bulk_apply_counts_unpatched_vm_as_skipped_and_protects_account() {
+        let world = UnpatchedVmTierWorld::new();
+        let concurrency_applied = tiers::apply_routing_tier_concurrency(
+            &world,
+            &json!({ "default": { "max_concurrency": 5 } }),
+            &json!({}),
+        );
+        assert_eq!(
+            concurrency_applied,
+            json!({ "default": 0, "pro": 0, "max": 0, "skipped": 1 })
+        );
+
+        let rpm_applied =
+            tiers::apply_routing_tier_rpm(&world, &json!({ "default": { "max_rpm": 60 } }));
+        assert_eq!(
+            rpm_applied,
+            json!({ "default": 0, "pro": 0, "max": 0, "skipped": 1 })
+        );
+
+        assert!(
+            world.saved.lock().unwrap().is_empty(),
+            "accounts linked to an unpatched VM must stay skipped without tier overwrite"
         );
     }
 }
