@@ -5,7 +5,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { RawDataTab } from './raw-data-tab'
 
 const fixture = vi.hoisted(() => ({
-  item: {} as RequestLogItem,
+  item: undefined as RequestLogItem | undefined,
+  isError: false,
+  error: null as Error | null,
   stateHarness: null as null | { values: unknown[]; cursor: number },
 }))
 vi.mock('react', async (importOriginal) => {
@@ -33,11 +35,22 @@ vi.mock('react', async (importOriginal) => {
   }
 })
 vi.mock('@tanstack/react-query', () => ({
-  useQuery: () => ({ data: { item: fixture.item }, isLoading: false }),
+  useQuery: () =>
+    fixture.isError
+      ? {
+          data: fixture.item ? { item: fixture.item } : undefined,
+          isLoading: false,
+          isError: true,
+          error: fixture.error,
+        }
+      : { data: { item: fixture.item }, isLoading: false, isError: false },
 }))
 vi.mock('../queries', () => ({ requestLogQueryOptions: () => ({}) }))
 
 afterEach(() => {
+  fixture.item = undefined
+  fixture.isError = false
+  fixture.error = null
   fixture.stateHarness = null
 })
 
@@ -124,5 +137,47 @@ describe('outbound request header provenance', () => {
     expect(htmlOff).toContain('data-word-wrap="false"')
     expect(htmlOff).toContain('whitespace-pre"')
     expect(htmlOff).not.toContain('whitespace-pre-wrap')
+  })
+
+  it('renders error state instead of empty debug notice when detail query fails', () => {
+    fixture.item = undefined
+    fixture.isError = true
+    fixture.error = new Error('request failed')
+    const html = renderToStaticMarkup(
+      <RawDataTab requestId='req_err' logMode='normal' />
+    )
+    expect(html).toContain('原始数据加载失败：request failed')
+    expect(html).not.toContain('未开启 debug 采样')
+  })
+
+  it('keeps cached sections and copy button visible with refresh warning when background refresh fails', () => {
+    fixture.item = {
+      inbound_body: { prompt: 'cached payload' },
+    }
+    fixture.isError = true
+    fixture.error = new Error('503 Service Unavailable')
+    const html = renderToStaticMarkup(
+      <RawDataTab requestId='req_cached_err' logMode='debug' />
+    )
+    expect(html).toContain(
+      '原始数据刷新失败：503 Service Unavailable，当前显示缓存内容'
+    )
+    expect(html).toContain('入站请求体')
+    expect(html).toContain('cached payload')
+    expect(html).toContain('复制')
+    expect(html).not.toContain('原始数据加载失败')
+  })
+
+  it('omits deprecated cache_continuity, cache_prefix, and classifier sections', () => {
+    const html = render({
+      inbound_body: { hello: 'world' },
+      cache_continuity: { score: 1 },
+      cache_prefix: { len: 10 },
+      classifier: { kind: 'ok' },
+    })
+    expect(html).toContain('入站请求体')
+    expect(html).not.toContain('缓存连续性')
+    expect(html).not.toContain('缓存前缀')
+    expect(html).not.toContain('分类器')
   })
 })

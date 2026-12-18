@@ -340,6 +340,7 @@ function notifyConfig(value: NotifyConfig | undefined): NormalizedNotifyConfig {
 }
 
 function NumberField({
+  id,
   ariaLabel,
   value,
   min,
@@ -348,6 +349,7 @@ function NumberField({
   className = 'w-28',
   onChange,
 }: {
+  id?: string
   ariaLabel: string
   value: number
   min: number
@@ -359,6 +361,7 @@ function NumberField({
   const [text, setText] = useState<string | null>(null)
   return (
     <Input
+      id={id}
       className={`${className} tabular-nums`}
       type='number'
       aria-label={ariaLabel}
@@ -442,6 +445,7 @@ function QuotaWindowChecks({
     </div>
   )
 }
+QuotaWindowChecks.settingRowControl = false
 
 export function NotifyPane({
   value,

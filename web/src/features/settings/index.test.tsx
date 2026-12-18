@@ -1,10 +1,11 @@
+import type { ElementType, InputHTMLAttributes } from 'react'
 import type {
   useMutation,
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { SettingsPage } from './index'
 import {
   PoolLivePanel,
@@ -20,14 +21,94 @@ type ReactQuery = {
   useQuery: typeof useQuery
 }
 
+const settingsTestState = vi.hoisted(() => ({
+  enabled: false,
+  tab: 'logs',
+  values: [] as unknown[],
+  refs: [] as Array<{ current: unknown }>,
+  cursor: 0,
+  refCursor: 0,
+  effects: [] as Array<() => void | (() => void)>,
+  inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
+  savedBodies: [] as Array<Record<string, unknown>>,
+}))
+
 const queryMockState = {
   tab: 'logs',
   isLoading: false,
   data: { logging: { mode: 'normal', retain_days: 7 } } as unknown,
 }
 
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!settingsTestState.enabled) return actual.useState(initial)
+      const index = settingsTestState.cursor++
+      if (index >= settingsTestState.values.length) {
+        settingsTestState.values[index] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        settingsTestState.values[index],
+        (next: unknown) => {
+          settingsTestState.values[index] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(
+                  settingsTestState.values[index]
+                )
+              : next
+        },
+      ]
+    },
+    useRef: (initial: unknown) => {
+      if (!settingsTestState.enabled) return actual.useRef(initial)
+      const index = settingsTestState.refCursor++
+      settingsTestState.refs[index] ??= { current: initial }
+      return settingsTestState.refs[index]
+    },
+    useEffect: (effect: () => void | (() => void)) => {
+      if (!settingsTestState.enabled) return actual.useEffect(effect)
+      settingsTestState.effects.push(effect)
+    },
+  }
+})
+
+function captureSettingsInputs<Rest extends unknown[], Result>(
+  jsx: (type: ElementType, props: unknown, ...rest: Rest) => Result
+) {
+  return (type: ElementType, props: unknown, ...rest: Rest) => {
+    if (settingsTestState.enabled && type === 'input') {
+      settingsTestState.inputs.push(
+        props as InputHTMLAttributes<HTMLInputElement>
+      )
+    }
+    return jsx(type, props, ...rest)
+  }
+}
+
+vi.mock('react/jsx-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-runtime')>()
+  return {
+    ...actual,
+    jsx: captureSettingsInputs(actual.jsx),
+    jsxs: captureSettingsInputs(actual.jsxs),
+  }
+})
+
+vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react/jsx-dev-runtime')>()
+  return {
+    ...actual,
+    jsxDEV: captureSettingsInputs(actual.jsxDEV),
+  }
+})
+
 vi.mock('@tanstack/react-router', () => ({
-  useParams: () => ({ tab: queryMockState.tab }),
+  useParams: () => ({
+    tab: settingsTestState.enabled ? settingsTestState.tab : queryMockState.tab,
+  }),
   Link: ({ children }: { children?: React.ReactNode }) => <a>{children}</a>,
 }))
 
@@ -35,10 +116,25 @@ vi.mock('@/features/vm/use-pool-seat-stream', () => ({
   usePoolSeatStream: () => {},
 }))
 
+vi.mock('@/features/settings/queries', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/features/settings/queries')>()
+  return {
+    ...actual,
+    updatePanelRouting: vi.fn(async (body: Record<string, unknown>) => {
+      settingsTestState.savedBodies.push(body)
+      return { ok: true }
+    }),
+  }
+})
+
 vi.mock('@tanstack/react-query', async (importOriginal) => ({
   ...((await importOriginal()) as ReactQuery),
   useQueryClient: () => ({ invalidateQueries: vi.fn() }),
-  useMutation: () => ({ isPending: false, mutate: vi.fn() }),
+  useMutation: (opts?: { mutationFn?: () => Promise<unknown> }) => ({
+    isPending: false,
+    mutate: () => void opts?.mutationFn?.(),
+  }),
   useQuery: () => ({
     data: queryMockState.data,
     isLoading: queryMockState.isLoading,
@@ -188,5 +284,88 @@ describe('PoolLivePanel queue depth deduplication and 0-based schedule_rank', ()
     } finally {
       queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
     }
+  })
+})
+
+describe('SettingsPage Cmd/Ctrl+S stepper settlement', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    settingsTestState.enabled = false
+    settingsTestState.tab = 'logs'
+    settingsTestState.values = []
+    settingsTestState.refs = []
+    settingsTestState.savedBodies = []
+    queryMockState.data = { logging: { mode: 'normal', retain_days: 7 } }
+  })
+
+  it('settles and clamps out-of-range StepperSetting draft synchronously on Cmd+S', async () => {
+    const keyListeners = new Set<(e: KeyboardEvent) => void>()
+    vi.stubGlobal('window', {
+      addEventListener: (type: string, fn: (e: KeyboardEvent) => void) => {
+        if (type === 'keydown') keyListeners.add(fn)
+      },
+      removeEventListener: (type: string, fn: (e: KeyboardEvent) => void) => {
+        if (type === 'keydown') keyListeners.delete(fn)
+      },
+    })
+
+    settingsTestState.enabled = true
+    settingsTestState.tab = 'protocol'
+    queryMockState.data = {
+      inference: { session_idle_ttl_seconds: 1800 },
+    }
+
+    const renderPage = () => {
+      settingsTestState.cursor = 0
+      settingsTestState.refCursor = 0
+      settingsTestState.effects = []
+      settingsTestState.inputs = []
+      const html = renderToStaticMarkup(<SettingsPage />)
+      const cleanups: Array<() => void> = []
+      for (const eff of settingsTestState.effects) {
+        const cleanup = eff()
+        if (typeof cleanup === 'function') cleanups.push(cleanup)
+      }
+      return { html, cleanups }
+    }
+
+    // 首次渲染并挂载：等待懒加载 ProtocolPane 就绪，并完成 hydration + StepperSetting committer + keydown 监听器
+    await vi.waitFor(() => {
+      const { html, cleanups: warmCleanups } = renderPage()
+      for (const c of warmCleanups) c()
+      expect(html).not.toContain('data-slot="skeleton"')
+    })
+    const { cleanups } = renderPage()
+
+    const ttlInput = settingsTestState.inputs.find(
+      (input) => input.id === 'inference-session-idle-ttl'
+    )
+    expect(ttlInput).toBeDefined()
+
+    // 逐键输入 9999 -> 99999，期间不提前提交 9999
+    ttlInput?.onChange?.({ target: { value: '9999' } } as never)
+    ttlInput?.onChange?.({ target: { value: '99999' } } as never)
+    renderPage()
+    expect(settingsTestState.savedBodies).toHaveLength(0)
+
+    // 保持焦点按 Cmd+S：统一结算并夹紧到 max=86400（而非 9999）
+    const preventDefault = vi.fn()
+    const listeners = [...keyListeners]
+    const activeListener = listeners[listeners.length - 1]
+    expect(activeListener).toBeDefined()
+    activeListener?.({
+      metaKey: true,
+      ctrlKey: false,
+      key: 's',
+      preventDefault,
+    } as never)
+
+    expect(preventDefault).toHaveBeenCalledOnce()
+    expect(settingsTestState.savedBodies).toHaveLength(1)
+    expect(settingsTestState.savedBodies[0]).toMatchObject({
+      inference: { session_idle_ttl_seconds: 86400 },
+    })
+
+    for (const c of cleanups) c()
   })
 })

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
@@ -17,6 +17,7 @@ import {
 import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
+import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -26,6 +27,7 @@ import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { SettingRow } from '@/components/setting-row'
 import { ChipGroup, PaneSection } from './scheduler-controls'
 
@@ -1183,6 +1185,9 @@ function GoogleAiPlanConfigSectionBody({
   const prevHeadersJsonRef = useRef<string>(initialHeadersJson)
   const headersJsonRef = useRef<string>(initialHeadersJson)
   const acceptNextServerRef = useRef(false)
+  const [deleteTargetId, setDeleteTargetId] = useState('')
+  const [deleteInput, setDeleteInput] = useState('')
+  const deleteInputId = useId()
 
   useEffect(() => {
     const nextStatus = normalizeGoogleAiPlanStatus(data)
@@ -1304,20 +1309,24 @@ function GoogleAiPlanConfigSectionBody({
     }
   }
 
-  const handleDeleteStandalone = async (id: string) => {
-    try {
-      await api(
+  const deleteStandaloneMutation = useMutation({
+    mutationFn: (id: string) =>
+      api(
         `/api/panel/gemini/google-ai-plan/environments/${encodeURIComponent(id)}`,
         { method: 'DELETE' }
-      )
+      ),
+    onSuccess: (_data, id) => {
       toast.success(`已删除独立账号 ${id}`)
+      setDeleteTargetId('')
+      setDeleteInput('')
       void queryClient.invalidateQueries({
         queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
       })
-    } catch (err) {
+    },
+    onError: (err) => {
       toast.error(errorMessage(err, '删除独立账号失败'))
-    }
-  }
+    },
+  })
 
   const endpoints = status?.endpoints ?? {
     base: '/v1/google-ai-plan',
@@ -1332,6 +1341,17 @@ function GoogleAiPlanConfigSectionBody({
   }
 
   const standaloneEnvs = status?.standalone_environments ?? []
+  const openDeleteDialog = (id: string) => {
+    setDeleteTargetId(id)
+    setDeleteInput('')
+  }
+  const deleteIdMatched =
+    Boolean(deleteTargetId) && deleteInput.trim() === deleteTargetId
+  const submitDeleteStandalone = () => {
+    if (deleteIdMatched && !deleteStandaloneMutation.isPending) {
+      deleteStandaloneMutation.mutate(deleteTargetId)
+    }
+  }
 
   return (
     <div id='gemini-google-ai-plan'>
@@ -1679,7 +1699,7 @@ function GoogleAiPlanConfigSectionBody({
                     envId={env.id}
                     standalone
                     title={`${env.name} (${env.id})`}
-                    onDeleteStandalone={handleDeleteStandalone}
+                    onDeleteStandalone={openDeleteDialog}
                   />
                 ))}
               </div>
@@ -1687,6 +1707,60 @@ function GoogleAiPlanConfigSectionBody({
           </div>
         </div>
       </PaneSection>
+      <ConfirmDialog
+        open={!!deleteTargetId}
+        onOpenChange={(open) => {
+          if (!open && !deleteStandaloneMutation.isPending) {
+            setDeleteTargetId('')
+            setDeleteInput('')
+          }
+        }}
+        title={deleteTargetId ? `删除独立账号 ${deleteTargetId}` : ''}
+        desc={
+          deleteTargetId
+            ? `将永久移除独立账号 ${deleteTargetId} 的本地 OAuth 凭证、DPoP 密钥与 /v1/google-ai-plan 绑定，操作不可撤销。`
+            : ''
+        }
+        confirmText='删除账号'
+        cancelBtnText='取消'
+        destructive
+        disabled={!deleteIdMatched}
+        isLoading={deleteStandaloneMutation.isPending}
+        handleConfirm={submitDeleteStandalone}
+      >
+        {deleteTargetId ? (
+          <div className='space-y-1.5'>
+            <Label
+              htmlFor={deleteInputId}
+              className='text-xs text-muted-foreground'
+            >
+              输入独立账号 ID{' '}
+              <code className='font-mono text-foreground'>
+                {deleteTargetId}
+              </code>{' '}
+              确认删除
+            </Label>
+            <Input
+              id={deleteInputId}
+              autoComplete='off'
+              spellCheck={false}
+              placeholder={deleteTargetId}
+              aria-label='确认 ID'
+              value={deleteInput}
+              onChange={(e) => setDeleteInput(e.target.value)}
+              onKeyDown={(event) => {
+                if (
+                  deleteIdMatched &&
+                  !deleteStandaloneMutation.isPending &&
+                  consumeSubmitEnter(event)
+                ) {
+                  submitDeleteStandalone()
+                }
+              }}
+            />
+          </div>
+        ) : null}
+      </ConfirmDialog>
     </div>
   )
 }

@@ -18,8 +18,8 @@ use super::{
     insert_gemini_429_flavour_details, is_gemini_resource_exhausted_429,
     is_session_block_refusal_message, mpsc, reasoning_effort_of_inbound,
     render_health_probe_http_response, render_health_probe_ws_frames, resolve_request_log,
-    session_id_for_log, should_force_sync_flush_for_request, summarize_schedule_error,
-    with_no_retry_header, write_error_as,
+    scheduler_wait_ms, session_id_for_log, should_force_sync_flush_for_request,
+    summarize_schedule_error, with_no_retry_header, write_error_as,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -210,6 +210,7 @@ pub(super) struct UnifiedUsageLogMeta {
     pub(super) log_cfg: ResolvedRequestLog,
     pub(super) outbound_capture: Option<DebugOutboundCapture>,
     pub(super) response_capture: Option<DebugResponseCapture>,
+    pub(super) intercept: Option<String>,
 }
 
 pub(super) fn committed_stream_log_outcome(
@@ -457,6 +458,7 @@ pub(super) async fn record_usage_and_billing_impl(
             terminal_state: Some(final_state.to_owned()),
             ttft_ms: meta.first_byte_ms,
             latency_ms: Some(duration_ms),
+            wait_ms: scheduler_wait_ms(meta.queue_wait_ms, meta.scheduling_ms),
             queue_wait_ms: meta.queue_wait_ms,
             scheduling_ms: meta.scheduling_ms,
             cooldown_until: attempt_error_code.as_ref().and_then(|_| {
@@ -595,6 +597,7 @@ pub(super) async fn record_usage_and_billing_impl(
                 ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
                 user_agent,
                 jev_state: jev_state.map(str::to_owned),
+                intercept: meta.intercept,
                 ..UsageLogRow::default()
             };
             let inbound_val = if meta.log_cfg.is_debug() || observability.is_some() {
@@ -1084,6 +1087,7 @@ impl FailoverRunner {
             inbound_device_id: snap.inbound_device_id,
             ip_address: ctx.client_ip.as_ref().map(|s| s.to_string()),
             user_agent,
+            intercept: snap.intercept,
             ..UsageLogRow::default()
         };
         let inbound_val = if log_cfg.is_debug() || self.observability().is_some() {
@@ -1229,6 +1233,7 @@ impl FailoverRunner {
         err_code: &str,
         err_message: &str,
         rendered: &RenderedClientResponse,
+        pre_dispatch_intercept: Option<&str>,
         selected: Option<(&str, &str, i32, Option<&gateway_risk::AccountBlock>)>,
     ) {
         if log_cfg.is_off() {
@@ -1299,6 +1304,7 @@ impl FailoverRunner {
             error_message: Some(err_message.to_owned()),
             error_details,
             jev_state,
+            intercept: pre_dispatch_intercept.map(str::to_owned),
             session_id: session_id_for_log(facts.session_key.as_deref()),
             scheduler_session_id: session_id_for_log(effective_pre_session_id),
             reasoning_effort,
@@ -1315,7 +1321,9 @@ impl FailoverRunner {
             if let Some(block) = block {
                 row.via = block.via.clone().or(row.via);
                 row.final_state = block.final_state.clone().or(row.final_state);
-                row.intercept = block.intercept.clone();
+                if block.intercept.is_some() {
+                    row.intercept = block.intercept.clone();
+                }
             }
         }
         let inbound_ref = if log_cfg.is_debug() || self.observability().is_some() {
@@ -1634,6 +1642,7 @@ impl FailoverRunner {
                 downstream_committed: Some(0),
                 terminal_state: Some(final_state.to_owned()),
                 latency_ms: Some(log_ctx.hop_started_at.elapsed().as_millis() as i64),
+                wait_ms: scheduler_wait_ms(log_ctx.queue_wait_ms, log_ctx.scheduling_ms),
                 queue_wait_ms: log_ctx.queue_wait_ms,
                 scheduling_ms: log_ctx.scheduling_ms,
                 error_code: Some("refusal_guard".to_owned()),

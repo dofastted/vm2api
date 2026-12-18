@@ -33,6 +33,7 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import { keyStatusTone, maskApiKeyItem } from '@/features/keys/key-format'
 import { apiKeysQueryOptions } from '@/features/keys/queries'
@@ -54,6 +55,9 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
   const [selectedKeyId, setSelectedKeyId] = useState('')
   const [asDefault, setAsDefault] = useState(true)
   const [bindingMode, setBindingMode] = useState<PoolBindingMode>('strict_pool')
+  const [unbindTarget, setUnbindTarget] = useState<
+    (typeof boundKeys)[number] | null
+  >(null)
 
   const boundKeys = useMemo(() => {
     const byId = new Map<
@@ -169,6 +173,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
     },
     onSuccess: async () => {
       toast.success('已解绑密钥')
+      setUnbindTarget(null)
       await invalidateAll()
     },
     onError: (err: Error) => toast.error(err.message),
@@ -268,7 +273,7 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
                       variant='ghost'
                       className='h-7 gap-1 px-2 text-xs text-destructive hover:text-destructive'
                       disabled={unbindMut.isPending}
-                      onClick={() => unbindMut.mutate(row.id)}
+                      onClick={() => setUnbindTarget(row)}
                     >
                       <Unlink className='size-3.5' />
                       解绑
@@ -352,6 +357,41 @@ export function PoolKeysTab({ pool }: { pool: SchedulerPool }) {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      <ConfirmDialog
+        open={!!unbindTarget}
+        onOpenChange={(open) => {
+          if (!open && !unbindMut.isPending) setUnbindTarget(null)
+        }}
+        title={
+          unbindTarget
+            ? `解绑密钥「${unbindTarget.name || unbindTarget.id}」`
+            : ''
+        }
+        desc={(() => {
+          if (!unbindTarget) return ''
+          const key = allKeys.find((k) => k.id === unbindTarget.id)
+          const remaining = key
+            ? keyAllowedPoolIds(key).filter((id) => id !== pool.id)
+            : []
+          const name = unbindTarget.name || unbindTarget.id
+          if (remaining.length > 0) {
+            return unbindTarget.bindingMode === 'strict_pool'
+              ? `将从「${pool.name}」解绑密钥「${name}」，其余 ${remaining.length} 个已绑定池仍保留。该密钥仍为 strict_pool 严格绑定，继续请求本池或无可用允许池时将返回 403。`
+              : `将从「${pool.name}」解绑密钥「${name}」，其余 ${remaining.length} 个已绑定池仍保留，显式指定本池将被拒绝。`
+          }
+          return `「${pool.name}」是密钥「${name}」绑定的最后一个分组池。解绑后将清空池绑定并自动切回 legacy_scope 模式，未指定分组池的请求将按原平台与模型权限放行。`
+        })()}
+        confirmText='解绑密钥'
+        cancelBtnText='取消'
+        destructive
+        isLoading={unbindMut.isPending}
+        handleConfirm={() => {
+          if (unbindTarget && !unbindMut.isPending) {
+            unbindMut.mutate(unbindTarget.id)
+          }
+        }}
+      />
     </div>
   )
 }

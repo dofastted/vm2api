@@ -984,10 +984,10 @@ impl SlotLifecycle {
     }
 
     /// Undo a reset that failed after the teardown (rebuild, exit boot or start): whatever was
-    /// rebuilt goes, the old tree comes back from the bin entry (which is then removed) and the
-    /// old record is written back. Returns the error to answer with: `err` itself, or
-    /// `reset_rollback_failed` when the old tree or record could not be put back (the bin entry
-    /// is then kept, nothing is swallowed).
+    /// rebuilt goes, the old tree comes back from the bin entry, the old record is written back,
+    /// and only then is the entry removed. Returns the error to answer with: `err` itself, or
+    /// `reset_rollback_failed` when the old tree or record could not be put back — the bin entry
+    /// is then kept with its `record.json` and `computer-spec/` backups (Codex round 3 P1-5).
     async fn roll_back_reset(
         &self,
         prev: &JsObject,
@@ -1010,12 +1010,18 @@ impl SlotLifecycle {
         }
         if self.read(&id).as_ref() != Some(prev) {
             if let Err(w) = self.write(&id, prev).await {
+                let kept = entry.map_or(String::new(), |e| {
+                    format!("，回收站条目 {} 已保留", e.entry)
+                });
                 return StepError::new(
                     500,
                     "reset_rollback_failed",
-                    &format!("{}；旧槽位记录写回失败：{}", err.message, w.message),
+                    &format!("{}；旧槽位记录写回失败：{}{kept}", err.message, w.message),
                 );
             }
+        }
+        if let Some(entry) = entry {
+            let _ = fs::remove_dir_all(Path::new(&self.deps.trash.trash_dir()).join(&entry.entry));
         }
         err
     }
@@ -1051,8 +1057,6 @@ impl SlotLifecycle {
                 strip_credential_email(&slot_dir.join("cli-home"));
             }
         }
-        let chat = jspath::join(&[&self.deps.project_root, "vms", &format!("{id}-chat.json")]);
-        let _ = fs::remove_file(chat);
         let prev_val = JsValue::Object(prev.clone());
         let host_runtime = is_host_runtime(&prev_val);
         let host_codex = is_host_codex_slot(&prev_val);
@@ -1194,8 +1198,9 @@ impl SlotLifecycle {
         Ok(vm)
     }
 
-    /// Undo a reset's move into the bin: anything the rebuild left in `vms/<id>/` goes, the old
-    /// tree comes back from the entry, and the entry is removed.
+    /// Undo a reset's move into the bin: anything the rebuild left in `vms/<id>/` goes and the
+    /// old tree comes back from the entry. The entry itself (old `record.json`, `computer-spec/`)
+    /// stays until the old record is written back ([`Self::roll_back_reset`]).
     /// `true`: the old tree is back.
     fn put_back_reset_tree(&self, slot_dir: &Path, entry: &crate::trash::TrashEntry) -> bool {
         let from = Path::new(&self.deps.trash.trash_dir())
@@ -1205,11 +1210,7 @@ impl SlotLifecycle {
             return false;
         }
         let _ = fs::remove_dir_all(slot_dir);
-        if fs::rename(&from, slot_dir).is_ok() {
-            let _ = fs::remove_dir_all(Path::new(&self.deps.trash.trash_dir()).join(&entry.entry));
-            return true;
-        }
-        false
+        fs::rename(&from, slot_dir).is_ok()
     }
 
     /// `POST /vms/:id/reset { mode }` (exclusive job).
@@ -1261,7 +1262,32 @@ impl SlotLifecycle {
                 gone.error.as_deref().unwrap_or("destroy failed"),
             ));
         }
-        let (mut vm, backup) = self.recreate_files(&prev, keep, prepared).await?;
+        let (mut vm, backup) = match self.recreate_files(&prev, keep, prepared).await {
+            Ok(v) => v,
+            Err(err) => {
+                // Container is already gone; leave the rolled-back record stopped,
+                // unschedulable and carrying the destroy action (same as exit.boot / !boot.ok).
+                self.patch(id, |r| {
+                    r.set("status", "stopped");
+                    Patch::Mutated
+                })
+                .await;
+                let msg: String = if err.message.is_empty() {
+                    err.code.as_str()
+                } else {
+                    err.message.as_str()
+                }
+                .chars()
+                .take(240)
+                .collect();
+                let mut d = JsObject::new();
+                d.set("message", msg);
+                self.mark_unschedulable(id, "runtime_start_failed", Some(JsValue::Object(d)))
+                    .await;
+                self.note_reset_failure(id, &gone.action);
+                return Err(err);
+            }
+        };
         if !keep {
             if let Some(p) = pending_auto_stop(&prev) {
                 self.auto_close_cancelled(&prev, id, &p, "vm_reset", actor);
@@ -1390,6 +1416,10 @@ impl SlotLifecycle {
         if !keep {
             self.mark_unschedulable(id, "no_credential", None).await;
         }
+        // The reset is done (nothing rolls back past here): only now does the old chat go, so a
+        // failed reset leaves it with the old tree (Codex round 3 P1-5).
+        let chat = jspath::join(&[&self.deps.project_root, "vms", &format!("{id}-chat.json")]);
+        let _ = fs::remove_file(chat);
         extra.set("recreated", true);
         Ok(Done {
             vm: self.read(id),
@@ -1452,4 +1482,296 @@ fn strip_credential_email(home: &Path) {
 /// Unused-key guard for `normalize_owner_id` / `vm_email` (re-exported for patch/create).
 pub fn owner_and_email(vm: &JsObject) -> (JsValue, JsValue) {
     (normalize_owner_id(vm.get("owner_user_id")), vm_email(vm))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::create::codex_lifecycle_tests::{
+        NoopEvents, NoopPanel, NoopWatchdog, RecordingScheduler, StubCreds, StubExit,
+    };
+    use super::super::{
+        Boot, BoxFut, Deps, Destroy, Diagnosis, Halt, Reloaded, ResetMode, SlotCmd, SlotLifecycle,
+        SlotRuntime, StartOpts, StepError, VmPgMirror,
+    };
+    use super::IdentitySource;
+    use crate::env::SlotEnv;
+    use crate::jscompat_local::json::{JsObject, JsValue};
+    use crate::trash::SlotTrash;
+    use crate::util::SystemClock;
+    use crate::vm_file::VmStore;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct RecreateTestRuntime {
+        fail_seed: AtomicBool,
+    }
+
+    impl SlotRuntime for RecreateTestRuntime {
+        fn start_ready<'a>(&'a self, _vm: &'a JsObject, _opts: StartOpts) -> BoxFut<'a, Boot> {
+            Box::pin(async {
+                Boot {
+                    ok: true,
+                    ..Boot::default()
+                }
+            })
+        }
+        fn stop<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Halt> {
+            Box::pin(async {
+                Halt {
+                    ok: true,
+                    action: "stopped".into(),
+                    ..Halt::default()
+                }
+            })
+        }
+        fn reload<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Reloaded> {
+            Box::pin(async {
+                Reloaded {
+                    ok: true,
+                    action: "reloaded".into(),
+                    ..Reloaded::default()
+                }
+            })
+        }
+        fn destroy<'a>(&'a self, _vm: &'a JsObject, _reclaim: bool) -> BoxFut<'a, Destroy> {
+            Box::pin(async {
+                Destroy {
+                    ok: true,
+                    action: "removed".into(),
+                    ..Destroy::default()
+                }
+            })
+        }
+        fn diagnose<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Diagnosis> {
+            Box::pin(async {
+                Diagnosis {
+                    ok: true,
+                    ..Diagnosis::default()
+                }
+            })
+        }
+        fn seed_fresh_home<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+            let fail = self.fail_seed.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if fail {
+                    Err(StepError::new(500, "seed_failed", "seed failed"))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn check_crag_license(&self, _vm: &JsObject) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn fill_timezone<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, ()> {
+            Box::pin(async {})
+        }
+        fn wait_drained<'a>(&'a self, _vm: &'a JsObject) -> BoxFut<'a, Result<(), StepError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct RecordingMirror {
+        upserts: Mutex<Vec<JsObject>>,
+    }
+
+    impl VmPgMirror for RecordingMirror {
+        fn upsert<'a>(&'a self, vm: &'a JsObject) -> BoxFut<'a, Result<(), String>> {
+            self.upserts.lock().unwrap().push(vm.clone());
+            Box::pin(async { Ok(()) })
+        }
+        fn delete<'a>(&'a self, _vm_id: &'a str) -> BoxFut<'a, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct ToggleIdentity {
+        fail_pack: AtomicBool,
+    }
+
+    impl IdentitySource for ToggleIdentity {
+        fn computer_pack(&self, _prev: &JsObject) -> Result<JsObject, StepError> {
+            if self.fail_pack.load(Ordering::SeqCst) {
+                Err(StepError::new(
+                    500,
+                    "computer_create_failed",
+                    "kin-computer failed",
+                ))
+            } else {
+                Ok(JsObject::new())
+            }
+        }
+        fn regenerate_machine(&self, _machine: Option<&JsObject>) -> JsObject {
+            JsObject::new()
+        }
+        fn project_profile(&self, _p: &JsObject, fp: &JsObject) -> JsObject {
+            fp.clone()
+        }
+        fn rotate_machine_profile(
+            &self,
+            _prev: &JsObject,
+            _nonce: &str,
+            _tz: &JsValue,
+            _loc: Option<&JsValue>,
+        ) -> JsObject {
+            JsObject::new()
+        }
+        fn nonce_hex(&self) -> String {
+            "0123456789abcdef".into()
+        }
+    }
+
+    fn running_slot_record(id: &str) -> JsObject {
+        let mut fp = JsObject::new();
+        fp.set("hostname", "old-host");
+        fp.set("guest_machine_id", "0123456789abcdef0123456789abcdef");
+        let mut rt = JsObject::new();
+        rt.set("type", "docker");
+        let mut vm = JsObject::new();
+        vm.set("id", id);
+        vm.set("name", id);
+        vm.set("status", "running");
+        vm.set("schedulable", true);
+        vm.set("runtime", rt);
+        vm.set("fingerprint", fp);
+        vm
+    }
+
+    #[tokio::test]
+    async fn reset_recreate_failure_stops_slot_marks_unschedulable_and_notes_destroyed() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-reset-recreate-fail-{}",
+            super::super::power::uuid_v4()
+        ));
+        let root = tmp.to_string_lossy().to_string();
+        let id = "vm-reset-fail";
+        let marker = tmp.join("vms").join(id).join("cli-home").join("marker");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, "old tree").unwrap();
+
+        let clock = Arc::new(SystemClock);
+        let store = Arc::new(VmStore::new(root.clone(), clock.clone()));
+        let trash = Arc::new(SlotTrash::new(root.clone(), clock.clone()));
+        let runtime = Arc::new(RecreateTestRuntime {
+            fail_seed: AtomicBool::new(false),
+        });
+        let mirror = Arc::new(RecordingMirror {
+            upserts: Mutex::new(Vec::new()),
+        });
+        let identity = Arc::new(ToggleIdentity {
+            fail_pack: AtomicBool::new(true),
+        });
+        let lc = SlotLifecycle::new(Deps {
+            project_root: root,
+            store: store.clone(),
+            trash,
+            runtime: runtime.clone(),
+            exit: Arc::new(StubExit {
+                store: store.clone(),
+            }),
+            mirror: mirror.clone(),
+            events: Arc::new(NoopEvents),
+            scheduler: Arc::new(RecordingScheduler {
+                sticky_deleted: Mutex::new(Vec::new()),
+                inactive: Mutex::new(Vec::new()),
+            }),
+            watchdog: Arc::new(NoopWatchdog),
+            credentials: Arc::new(StubCreds),
+            panel: Arc::new(NoopPanel),
+            identity: identity.clone(),
+            clock,
+            env: SlotEnv::empty(),
+            recover_settle_ms: 0,
+            cluster: None,
+        });
+
+        let assert_failed_reset_state = |expected_msg: &str| {
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), "old tree");
+            assert!(lc.deps.trash.list().unwrap().is_empty());
+
+            let rec = store.read(id).unwrap().expect("slot record exists");
+            assert_eq!(rec.get("status").and_then(JsValue::as_str), Some("stopped"));
+            assert_eq!(rec.get("schedulable"), Some(&JsValue::Bool(false)));
+            assert_eq!(
+                rec.get("unschedulable")
+                    .and_then(|u| u.get("reason"))
+                    .and_then(JsValue::as_str),
+                Some("runtime_start_failed")
+            );
+            assert_eq!(
+                rec.get("unschedulable")
+                    .and_then(|u| u.get("detail"))
+                    .and_then(|d| d.get("message"))
+                    .and_then(JsValue::as_str),
+                Some(expected_msg)
+            );
+            assert_eq!(
+                rec.get("fingerprint")
+                    .and_then(|f| f.get("hostname"))
+                    .and_then(JsValue::as_str),
+                Some("old-host")
+            );
+
+            let mirrored = mirror
+                .upserts
+                .lock()
+                .unwrap()
+                .last()
+                .cloned()
+                .expect("mirror upsert recorded");
+            assert_eq!(
+                mirrored.get("status").and_then(JsValue::as_str),
+                Some("stopped")
+            );
+            assert_eq!(mirrored.get("schedulable"), Some(&JsValue::Bool(false)));
+            assert_eq!(
+                mirrored
+                    .get("unschedulable")
+                    .and_then(|u| u.get("reason"))
+                    .and_then(JsValue::as_str),
+                Some("runtime_start_failed")
+            );
+
+            assert_eq!(lc.take_reset_failure(id), Some("removed".into()));
+            assert_eq!(lc.take_reset_failure(id), None);
+        };
+
+        // Case 1: recreate_files fails before writing the new record (computer_pack failure).
+        store.write(id, &running_slot_record(id)).unwrap();
+        let err = lc
+            .execute(
+                id,
+                SlotCmd::Reset {
+                    mode: ResetMode::Traits,
+                    actor: "admin".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (err.status, err.code.as_str()),
+            (500, "computer_create_failed")
+        );
+        assert_failed_reset_state("kin-computer failed");
+
+        // Case 2: recreate_files fails after writing the new record (seed_fresh_home failure).
+        store.write(id, &running_slot_record(id)).unwrap();
+        mirror.upserts.lock().unwrap().clear();
+        identity.fail_pack.store(false, Ordering::SeqCst);
+        runtime.fail_seed.store(true, Ordering::SeqCst);
+        let err = lc
+            .execute(
+                id,
+                SlotCmd::Reset {
+                    mode: ResetMode::Traits,
+                    actor: "admin".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!((err.status, err.code.as_str()), (500, "seed_failed"));
+        assert_failed_reset_state("seed failed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

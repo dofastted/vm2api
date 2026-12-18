@@ -2298,3 +2298,76 @@ fn gemini_resource_exhausted_429_flavour_and_details_match_node_4054_matrix() {
         Some(300)
     );
 }
+
+#[test]
+fn vm2_engine_downgrade_clears_block_intercept_while_block_and_pass_preserve_it() {
+    use vm2_gate::decision::{Action, Decision, gate_verdict};
+    use vm2_jscompat::string::w;
+
+    let jev_block = Decision {
+        action: Action::Block,
+        kind: Some("jev".to_owned()),
+        category: Some("abuse".to_owned()),
+        intercept: Some(gate_verdict(false, "jev", &w("abuse"), &[])),
+        ..Decision::default()
+    };
+    let risk_audit = serde_json::json!({ "downgrade_pool": "pool-safe-fallback" });
+
+    // 1. DowngradeOnly + downgrade_pool on JEV violation -> Downgrade with NO block intercept.
+    let (dec_down, intercept_down) =
+        resolve_vm2_gate_decision(&jev_block, JevProfile::DowngradeOnly, Some(&risk_audit));
+    match dec_down {
+        PreDispatchDecision::Downgrade { pool_id, reason } => {
+            assert_eq!(pool_id.as_pool_id().as_str(), "pool-safe-fallback");
+            assert_eq!(reason.as_str(), "jev:abuse");
+        }
+        other => panic!("expected Downgrade, got {other:?}"),
+    }
+    assert_eq!(
+        intercept_down, None,
+        "downgraded pass-through request must not carry a block intercept attribution"
+    );
+
+    // 2. Enforce profile on JEV violation -> Block preserves block intercept.
+    let (dec_block, intercept_block) =
+        resolve_vm2_gate_decision(&jev_block, JevProfile::Enforce, Some(&risk_audit));
+    assert!(matches!(dec_block, PreDispatchDecision::Block { .. }));
+    assert_eq!(
+        intercept_block.as_deref(),
+        Some(r#"{"kind":"block","by":"jev","keyword":"abuse","rule":""}"#)
+    );
+
+    // 3. DowngradeOnly without configured downgrade_pool -> Block preserves block intercept.
+    let (dec_no_pool, intercept_no_pool) =
+        resolve_vm2_gate_decision(&jev_block, JevProfile::DowngradeOnly, None);
+    assert!(matches!(dec_no_pool, PreDispatchDecision::Block { .. }));
+    assert_eq!(
+        intercept_no_pool.as_deref(),
+        Some(r#"{"kind":"block","by":"jev","keyword":"abuse","rule":""}"#)
+    );
+
+    // 4. Non-JEV block (hard-regex) under DowngradeOnly -> Block preserves block intercept.
+    let regex_block = Decision {
+        action: Action::Block,
+        kind: Some("hard-regex".to_owned()),
+        intercept: Some(gate_verdict(false, "hard-regex", &w("forbidden"), &w("r1"))),
+        ..Decision::default()
+    };
+    let (dec_regex, intercept_regex) =
+        resolve_vm2_gate_decision(&regex_block, JevProfile::DowngradeOnly, Some(&risk_audit));
+    assert!(matches!(dec_regex, PreDispatchDecision::Block { .. }));
+    assert_eq!(
+        intercept_regex.as_deref(),
+        Some(r#"{"kind":"block","by":"hard-regex","keyword":"forbidden","rule":"r1"}"#)
+    );
+
+    // 5. Pass decision -> Allow preserves pass intercept.
+    let jev_pass = Decision::pass("jev", &[]);
+    let (dec_pass, intercept_pass) =
+        resolve_vm2_gate_decision(&jev_pass, JevProfile::DowngradeOnly, Some(&risk_audit));
+    assert_eq!(dec_pass, PreDispatchDecision::Allow);
+    assert_eq!(
+        intercept_pass.as_deref(),
+        Some(r#"{"kind":"pass","by":"jev","keyword":"","rule":""}"#)
+    );
+}

@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useRef, useState } from 'react'
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useParams } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
@@ -9,6 +9,7 @@ import { cn } from '@/lib/utils'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
 import { dashboardQueryOptions } from '@/features/overview/queries'
+import { flushStepperCommits } from '@/features/settings/int-input'
 import {
   SETTINGS_TAB_LABELS,
   settingsTabId,
@@ -134,7 +135,18 @@ export function SettingsPage() {
   const tab = settingsTabId(raw)
   const routing = useQuery(routingQueryOptions())
   const qc = useQueryClient()
-  const [draft, setDraft] = useState<Record<string, unknown>>({})
+  const [draft, setDraftState] = useState<Record<string, unknown>>({})
+  const draftRef = useRef(draft)
+  draftRef.current = draft
+  const setDraft = useCallback(
+    (updater: React.SetStateAction<Record<string, unknown>>) => {
+      const next =
+        typeof updater === 'function' ? updater(draftRef.current) : updater
+      draftRef.current = next
+      setDraftState(next)
+    },
+    []
+  )
   const [discardKey, setDiscardKey] = useState(0)
   const hydrated = useRef(false)
   const serverSnapshot = useRef<Record<string, unknown> | null>(null)
@@ -155,12 +167,12 @@ export function SettingsPage() {
     })
     serverSnapshot.current = next
     hydrated.current = true
-  }, [routing.data])
+  }, [routing.data, setDraft])
 
   const save = useMutation({
     mutationFn: async () => {
       const { body, changedSections, telemetryOptIn } = buildRoutingSavePayload(
-        draft,
+        draftRef.current,
         routing.data
       )
       const saved = await updatePanelRouting(body)
@@ -247,24 +259,31 @@ export function SettingsPage() {
     setDiscardKey((k) => k + 1)
   }
 
-  const saveShortcutRef = useRef({
-    canSave: false,
-    mutate: save.mutate,
-  })
-  useEffect(() => {
-    saveShortcutRef.current = {
-      canSave: dirty && !save.isPending && !saveBlockedReason,
-      mutate: save.mutate,
-    }
-  }, [dirty, save.isPending, saveBlockedReason, save.mutate])
+  const { isPending: isSaving, mutate: saveMutate } = save
+  const triggerSave = useCallback(() => {
+    flushStepperCommits()
+    const currentDraft = draftRef.current
+    const nextChanged = changedRoutingSections(currentDraft, routing.data)
+    const nextDirty =
+      routing.data != null &&
+      Object.keys(currentDraft).length > 0 &&
+      nextChanged.size > 0
+    const nextBlocked = nextDirty
+      ? computeSettingsBlockedReason(currentDraft, nextChanged)
+      : undefined
+    if (!nextDirty || isSaving || !!nextBlocked) return
+    saveMutate()
+  }, [routing.data, isSaving, saveMutate])
+
+  const saveShortcutRef = useRef(triggerSave)
+  saveShortcutRef.current = triggerSave
 
   // Ctrl/Cmd+S = 保存。设置页里浏览器的「保存网页」永远不是本意，直接拦。
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.key !== 's') return
       e.preventDefault()
-      if (!saveShortcutRef.current.canSave) return
-      saveShortcutRef.current.mutate()
+      saveShortcutRef.current()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -746,7 +765,7 @@ export function SettingsPage() {
           blockedReason={saveBlockedReason}
           summary={saveBarSummary}
           saving={save.isPending}
-          onSave={() => save.mutate()}
+          onSave={triggerSave}
           onDiscard={discard}
         />
       ) : null}
