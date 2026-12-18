@@ -1,4 +1,10 @@
-import { QueryClient } from '@tanstack/react-query'
+import {
+  QueryCache,
+  QueryClient,
+  QueryClientProvider,
+  QueryObserver,
+  type UseQueryOptions,
+} from '@tanstack/react-query'
 import { Route as OverviewRoute } from '@/routes/_authenticated/overview'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -8,6 +14,7 @@ import { OverviewPage } from './index'
 const overviewState = vi.hoisted(() => ({
   current: null as null | Record<string, unknown>,
   queryKeys: [] as Array<readonly unknown[]>,
+  dashOptions: null as null | UseQueryOptions<unknown>,
 }))
 
 vi.mock('@tanstack/react-router', async (importOriginal) => {
@@ -22,8 +29,17 @@ vi.mock('@tanstack/react-query', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@tanstack/react-query')>()
   return {
     ...actual,
-    useQuery: (options: { queryKey: readonly unknown[] }) => {
+    useQuery: (options: UseQueryOptions<unknown>) => {
       overviewState.queryKeys.push(options.queryKey)
+      if (
+        Array.isArray(options.queryKey) &&
+        options.queryKey[1] === 'dashboard'
+      ) {
+        overviewState.dashOptions = options
+      }
+      if (overviewState.current === null) {
+        return actual.useQuery(options)
+      }
       return overviewState.current
     },
   }
@@ -62,6 +78,8 @@ describe('overview cache wording', () => {
 
 describe('/overview route loader', () => {
   afterEach(() => {
+    overviewState.current = null
+    overviewState.dashOptions = null
     vi.unstubAllGlobals()
   })
 
@@ -144,5 +162,106 @@ describe('/overview route loader', () => {
 
     await runOverviewLoader(queryClient)
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('shares a single retry round, one error notification, and failure UI on cold-start 503', async () => {
+    stubSession(true)
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL) =>
+        new Response(JSON.stringify({ message: 'service unavailable' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const onError = vi.fn()
+    const createClient = () => {
+      const client = new QueryClient({
+        defaultOptions: {
+          queries: {
+            retry: (failureCount) => failureCount < 1,
+            retryDelay: 0,
+            staleTime: 30_000,
+          },
+        },
+        queryCache: new QueryCache({ onError }),
+      })
+      client.setQueryData(['panel', 'me'], {
+        user: 'ops',
+        role: 'super',
+        views: ['overview', 'vm'],
+      })
+      return client
+    }
+
+    // 场景 1：loader 启动后页面立即挂载（仍在请求中），随后连续 503 失败。
+    const inFlightClient = createClient()
+    overviewState.current = null
+    runOverviewLoader(inFlightClient)
+
+    const pendingHtml = renderToStaticMarkup(
+      <QueryClientProvider client={inFlightClient}>
+        <OverviewPage />
+      </QueryClientProvider>
+    )
+    expect(pendingHtml).not.toContain('加载失败')
+    expect(overviewState.dashOptions).not.toBeNull()
+
+    const observer1 = new QueryObserver(
+      inFlightClient,
+      overviewState.dashOptions!
+    )
+    const unsubscribe1 = observer1.subscribe(() => {})
+    await inFlightClient
+      .getQueryCache()
+      .find({ queryKey: ['panel', 'dashboard'] })
+      ?.promise?.catch(() => undefined)
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(onError).toHaveBeenCalledTimes(1)
+    const failedHtml1 = renderToStaticMarkup(
+      <QueryClientProvider client={inFlightClient}>
+        <OverviewPage />
+      </QueryClientProvider>
+    )
+    expect(failedHtml1).toContain('加载失败')
+    expect(failedHtml1).toContain('service unavailable')
+    unsubscribe1()
+
+    // 场景 2：预取已整轮 503 失败后页面才挂载，不再发起第二轮重试。
+    fetchMock.mockClear()
+    onError.mockClear()
+    const settledClient = createClient()
+    runOverviewLoader(settledClient)
+    await settledClient
+      .getQueryCache()
+      .find({ queryKey: ['panel', 'dashboard'] })
+      ?.promise?.catch(() => undefined)
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(onError).toHaveBeenCalledTimes(1)
+
+    renderToStaticMarkup(
+      <QueryClientProvider client={settledClient}>
+        <OverviewPage />
+      </QueryClientProvider>
+    )
+    const observer2 = new QueryObserver(
+      settledClient,
+      overviewState.dashOptions!
+    )
+    const unsubscribe2 = observer2.subscribe(() => {})
+    await Promise.resolve()
+
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(onError).toHaveBeenCalledTimes(1)
+    const failedHtml2 = renderToStaticMarkup(
+      <QueryClientProvider client={settledClient}>
+        <OverviewPage />
+      </QueryClientProvider>
+    )
+    expect(failedHtml2).toContain('加载失败')
+    unsubscribe2()
   })
 })
