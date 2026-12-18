@@ -651,6 +651,20 @@ impl ControlPlaneRuntime {
             handover: Arc::clone(&handover),
             cooldown_revalidator: Arc::clone(&cooldown_revalidator),
         });
+        // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
+        // same `queryOpenaiQuota(rotate)` hop as `openai-quota/refresh`.
+        {
+            let cp = Arc::clone(&cp_routes_state);
+            let _ = usage_plane
+                .host
+                .codex_quota
+                .set(Arc::new(move |vm_id: String| {
+                    let cp = Arc::clone(&cp);
+                    Box::pin(async move {
+                        crate::cp_routes::vm_codex::query_openai_quota_for_slot(&cp, &vm_id).await
+                    })
+                }));
+        }
 
         // 9. Scheduler event hub, `GateRebuild` mutation observer, `LateMonitors`, and full
         //    `cp_wire::panel::build` assembly.
