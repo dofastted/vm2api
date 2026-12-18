@@ -435,7 +435,7 @@ fn resolve_since(query: &IndexMap<String, String>, now_ms: f64) -> (String, f64)
         if let Some(parsed) = super::js::date_parse(raw_since).filter(|p| p.is_finite()) {
             let min_ts = now_ms - MAX_HOURS * HOUR_MS;
             let eff = parsed.max(min_ts);
-            let hours = ((now_ms - eff) / HOUR_MS).ceil().min(MAX_HOURS).max(1.0);
+            let hours = ((now_ms - eff) / HOUR_MS).ceil().clamp(1.0, MAX_HOURS);
             return (iso(eff), hours);
         }
     }
