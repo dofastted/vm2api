@@ -2799,13 +2799,13 @@ impl WiredGatewayRuntime {
                             }
                             #[cfg(all(target_os = "linux", target_env = "gnu"))]
                             if tick_count.is_multiple_of(12) {
-                                let _ = tokio::task::spawn_blocking(|| {
+                                drop(tokio::task::spawn_blocking(|| {
                                     // SAFETY: glibc `malloc_trim(0)` is thread-safe and returns
                                     // unused free heap pages to the OS without moving live allocations.
                                     unsafe {
                                         libc::malloc_trim(0);
                                     }
-                                });
+                                }));
                             }
                         }
                     }
