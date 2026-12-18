@@ -17,9 +17,11 @@ import {
 } from './gemini-config-pane'
 import {
   DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+  formatGoogleAiPlanHeadersJson,
   formatTransportLabel,
   GoogleAiPlanAccountCard,
   GoogleAiPlanConfigSection,
+  mergeGoogleAiPlanDraft,
   normalizeGoogleAiPlanStatus,
   resolveOAuthPollOutcome,
 } from './google-ai-plan-section'
@@ -36,6 +38,7 @@ const slotFixture = vi.hoisted(() => ({
     isLoading: false,
     isError: false,
     error: null as Error | null,
+    data: undefined as Record<string, unknown> | undefined,
   },
 }))
 const configFixture = vi.hoisted(() => ({
@@ -111,10 +114,12 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
     }
     if (key.includes('google-ai-plan')) {
       slotFixture.googleAiPlanState.calls += 1
+      const hasExplicitData = slotFixture.googleAiPlanState.data !== undefined
       return {
-        data:
-          slotFixture.googleAiPlanState.isLoading ||
-          slotFixture.googleAiPlanState.isError
+        data: hasExplicitData
+          ? slotFixture.googleAiPlanState.data
+          : slotFixture.googleAiPlanState.isLoading ||
+              slotFixture.googleAiPlanState.isError
             ? undefined
             : { ok: true, runtime: 'rust', config: {} },
         dataUpdatedAt: 1,
@@ -721,10 +726,59 @@ describe('GoogleAiPlanConfigSection loading, error, and single-observer guard', 
       const okHtml = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
       expect(slotFixture.googleAiPlanState.calls).toBe(1)
       expect(okHtml).toContain('启用全局官方转发')
+
+      // Background refresh failure with cached data keeps form mounted and displays retry prompt.
+      slotFixture.googleAiPlanState.calls = 0
+      slotFixture.googleAiPlanState.isLoading = false
+      slotFixture.googleAiPlanState.isError = true
+      slotFixture.googleAiPlanState.error = new Error('gateway 503')
+      slotFixture.googleAiPlanState.data = {
+        ok: true,
+        runtime: 'rust',
+        config: { user_agent: 'cached-pi/2.0' },
+      }
+      const staleErrorHtml = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+      expect(slotFixture.googleAiPlanState.calls).toBe(1)
+      expect(staleErrorHtml).toContain('role="alert"')
+      expect(staleErrorHtml).toContain('刷新官方转发链路状态失败')
+      expect(staleErrorHtml).toContain('gateway 503')
+      expect(staleErrorHtml).toContain('重试')
+      expect(staleErrorHtml).toContain('启用全局官方转发')
+      expect(staleErrorHtml).toContain('cached-pi/2.0')
+
+      // Dirty draft fields are preserved when a background retry/refresh succeeds.
+      const prevServer = {
+        ...DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+        user_agent: 'pi/0.68.0',
+        enabled: false,
+      }
+      const dirtyDraft = {
+        ...prevServer,
+        user_agent: 'my-edited-ua/3.0',
+      }
+      const nextServer = {
+        ...prevServer,
+        user_agent: 'pi/0.68.0',
+        enabled: true,
+      }
+      expect(
+        mergeGoogleAiPlanDraft(dirtyDraft, prevServer, nextServer)
+      ).toEqual({
+        ...nextServer,
+        user_agent: 'my-edited-ua/3.0',
+      })
+      expect(
+        mergeGoogleAiPlanDraft(dirtyDraft, prevServer, nextServer, true)
+      ).toEqual(nextServer)
+      expect(formatGoogleAiPlanHeadersJson({ 'X-Test': '1' })).toBe(
+        '{\n  "X-Test": "1"\n}'
+      )
+      expect(formatGoogleAiPlanHeadersJson({})).toBe('{}')
     } finally {
       slotFixture.googleAiPlanState.isLoading = false
       slotFixture.googleAiPlanState.isError = false
       slotFixture.googleAiPlanState.error = null
+      slotFixture.googleAiPlanState.data = undefined
     }
   })
 })

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
@@ -258,6 +258,72 @@ export function isGoogleAiPlanUnsupported(raw: unknown): boolean {
     typeof raw === 'object' &&
     (raw as { supported?: unknown }).supported === false
   )
+}
+
+export function formatGoogleAiPlanHeadersJson(
+  customHeaders: Record<string, string> | undefined
+): string {
+  return customHeaders && Object.keys(customHeaders).length > 0
+    ? JSON.stringify(customHeaders, null, 2)
+    : '{}'
+}
+
+export function mergeGoogleAiPlanDraft(
+  currentDraft: GoogleAiPlanConfigView,
+  prevServer: GoogleAiPlanConfigView,
+  nextServer: GoogleAiPlanConfigView,
+  acceptServer = false
+): GoogleAiPlanConfigView {
+  if (acceptServer) return nextServer
+  return {
+    enabled:
+      currentDraft.enabled === prevServer.enabled
+        ? nextServer.enabled
+        : currentDraft.enabled,
+    default_transport:
+      currentDraft.default_transport === prevServer.default_transport
+        ? nextServer.default_transport
+        : currentDraft.default_transport,
+    base_url:
+      currentDraft.base_url === prevServer.base_url
+        ? nextServer.base_url
+        : currentDraft.base_url,
+    oauth_client_id:
+      currentDraft.oauth_client_id === prevServer.oauth_client_id
+        ? nextServer.oauth_client_id
+        : currentDraft.oauth_client_id,
+    oauth_client_secret:
+      currentDraft.oauth_client_secret === prevServer.oauth_client_secret
+        ? nextServer.oauth_client_secret
+        : currentDraft.oauth_client_secret,
+    using_default_oauth_client: nextServer.using_default_oauth_client,
+    has_custom_oauth_secret: nextServer.has_custom_oauth_secret,
+    user_agent:
+      currentDraft.user_agent === prevServer.user_agent
+        ? nextServer.user_agent
+        : currentDraft.user_agent,
+    custom_headers: nextServer.custom_headers,
+    system_prompt_mode:
+      currentDraft.system_prompt_mode === prevServer.system_prompt_mode
+        ? nextServer.system_prompt_mode
+        : currentDraft.system_prompt_mode,
+    system_prompt_text:
+      currentDraft.system_prompt_text === prevServer.system_prompt_text
+        ? nextServer.system_prompt_text
+        : currentDraft.system_prompt_text,
+    header_timeout_ms:
+      currentDraft.header_timeout_ms === prevServer.header_timeout_ms
+        ? nextServer.header_timeout_ms
+        : currentDraft.header_timeout_ms,
+    stream_idle_timeout_ms:
+      currentDraft.stream_idle_timeout_ms === prevServer.stream_idle_timeout_ms
+        ? nextServer.stream_idle_timeout_ms
+        : currentDraft.stream_idle_timeout_ms,
+    oauth_timeout_ms:
+      currentDraft.oauth_timeout_ms === prevServer.oauth_timeout_ms
+        ? nextServer.oauth_timeout_ms
+        : currentDraft.oauth_timeout_ms,
+  }
 }
 
 export function normalizeGoogleAiPlanStatus(
@@ -917,14 +983,15 @@ function GoogleAiPlanAccountCardBody({
  */
 export function GoogleAiPlanConfigSection() {
   const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
-  if (statusQuery.isLoading) {
+  const hasCachedStatus = statusQuery.data !== undefined
+  if (statusQuery.isLoading && !hasCachedStatus) {
     return (
       <div id='gemini-google-ai-plan'>
         <SectionSkeleton titleWidth='w-56' descriptionWidth='w-80' rows={4} />
       </div>
     )
   }
-  if (statusQuery.isError) {
+  if (statusQuery.isError && !hasCachedStatus) {
     return (
       <div id='gemini-google-ai-plan'>
         <PaneSection
@@ -957,6 +1024,9 @@ export function GoogleAiPlanConfigSection() {
     <GoogleAiPlanConfigSectionBody
       data={statusQuery.data}
       dataUpdatedAt={statusQuery.dataUpdatedAt}
+      refreshError={statusQuery.isError ? statusQuery.error : null}
+      isRefreshing={statusQuery.isFetching}
+      onRetry={() => void statusQuery.refetch()}
     />
   )
 }
@@ -964,31 +1034,56 @@ export function GoogleAiPlanConfigSection() {
 function GoogleAiPlanConfigSectionBody({
   data,
   dataUpdatedAt,
+  refreshError,
+  isRefreshing,
+  onRetry,
 }: {
   data: unknown
   dataUpdatedAt: number
+  refreshError?: unknown
+  isRefreshing?: boolean
+  onRetry?: () => void
 }) {
   const queryClient = useQueryClient()
   const status = normalizeGoogleAiPlanStatus(data)
   const serverCfg = status?.config ?? DEFAULT_GOOGLE_AI_PLAN_CONFIG
+  const initialHeadersJson = formatGoogleAiPlanHeadersJson(
+    serverCfg.custom_headers
+  )
 
   const [draft, setDraft] = useState<GoogleAiPlanConfigView>(serverCfg)
-  const [headersJson, setHeadersJson] = useState('{}')
+  const [headersJson, setHeadersJson] = useState(initialHeadersJson)
   const [headersError, setHeadersError] = useState<string | null>(null)
   const [newEnvName, setNewEnvName] = useState('')
   const [newEnvProxyUrl, setNewEnvProxyUrl] = useState('')
   const [creatingEnv, setCreatingEnv] = useState(false)
+  const prevServerCfgRef = useRef<GoogleAiPlanConfigView>(serverCfg)
+  const prevHeadersJsonRef = useRef<string>(initialHeadersJson)
+  const headersJsonRef = useRef<string>(initialHeadersJson)
+  const acceptNextServerRef = useRef(false)
 
   useEffect(() => {
     const nextStatus = normalizeGoogleAiPlanStatus(data)
     if (!nextStatus) return
-    setDraft(nextStatus.config)
-    setHeadersJson(
-      Object.keys(nextStatus.config.custom_headers || {}).length > 0
-        ? JSON.stringify(nextStatus.config.custom_headers, null, 2)
-        : '{}'
+    const nextCfg = nextStatus.config
+    const nextHeadersJson = formatGoogleAiPlanHeadersJson(
+      nextCfg.custom_headers
     )
-    setHeadersError(null)
+    const acceptServer = acceptNextServerRef.current
+    acceptNextServerRef.current = false
+    const prevCfg = prevServerCfgRef.current
+    const prevHeaders = prevHeadersJsonRef.current
+
+    setDraft((current) =>
+      mergeGoogleAiPlanDraft(current, prevCfg, nextCfg, acceptServer)
+    )
+    if (acceptServer || headersJsonRef.current === prevHeaders) {
+      headersJsonRef.current = nextHeadersJson
+      setHeadersJson(nextHeadersJson)
+      setHeadersError(null)
+    }
+    prevServerCfgRef.current = nextCfg
+    prevHeadersJsonRef.current = nextHeadersJson
   }, [data, dataUpdatedAt])
 
   const saveMutation = useMutation({
@@ -1000,8 +1095,22 @@ function GoogleAiPlanConfigSectionBody({
           body: JSON.stringify(payload),
         }
       ),
-    onSuccess: () => {
+    onSuccess: (res) => {
       toast.success('Google AI Plan 官方转发配置已保存（Rust 网关实时生效）')
+      if (res?.config) {
+        const mergedCfg = { ...DEFAULT_GOOGLE_AI_PLAN_CONFIG, ...res.config }
+        const mergedHeadersJson = formatGoogleAiPlanHeadersJson(
+          mergedCfg.custom_headers
+        )
+        prevServerCfgRef.current = mergedCfg
+        prevHeadersJsonRef.current = mergedHeadersJson
+        headersJsonRef.current = mergedHeadersJson
+        setDraft(mergedCfg)
+        setHeadersJson(mergedHeadersJson)
+        setHeadersError(null)
+      } else {
+        acceptNextServerRef.current = true
+      }
       void queryClient.invalidateQueries({
         queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
       })
@@ -1120,6 +1229,30 @@ function GoogleAiPlanConfigSectionBody({
         }
       >
         <div className='space-y-4'>
+          {refreshError ? (
+            <Alert variant='destructive'>
+              <AlertTitle>刷新官方转发链路状态失败</AlertTitle>
+              <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
+                <span>
+                  {errorMessage(
+                    refreshError,
+                    '当前保留已加载数据与未保存输入，请检查控制面状态后重试'
+                  )}
+                </span>
+                {onRetry ? (
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    disabled={isRefreshing}
+                    onClick={onRetry}
+                  >
+                    {isRefreshing ? '重试中…' : '重试'}
+                  </Button>
+                ) : null}
+              </AlertDescription>
+            </Alert>
+          ) : null}
           {/* Standalone Access Point Endpoints */}
           <div className='space-y-2 rounded-lg border bg-background/60 p-3'>
             <div className='flex items-center justify-between gap-2'>
@@ -1286,7 +1419,10 @@ function GoogleAiPlanConfigSectionBody({
             <Textarea
               id='gap-custom-headers'
               value={headersJson}
-              onChange={(e) => setHeadersJson(e.target.value)}
+              onChange={(e) => {
+                headersJsonRef.current = e.target.value
+                setHeadersJson(e.target.value)
+              }}
               rows={2}
               className='font-mono text-xs'
             />
