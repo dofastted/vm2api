@@ -134,13 +134,6 @@ export function OfficialCcSettingsPane({
               onChange={(v) => set({ [key]: v })}
             />
           ))}
-          <SwitchRow
-            id='occ-resident'
-            label='首次对话后保持常驻'
-            hint='默认关闭；开启后完成官方 hello 将保持后台会话常驻不退出'
-            checked={config.resident === true}
-            onChange={(v) => set({ resident: v })}
-          />
         </div>
 
         <Collapsible>

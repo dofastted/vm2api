@@ -164,6 +164,7 @@ describe('P3-03: OfficialCcSettingsPane copy and hello placeholder', () => {
       '优先取官方 OAuth profile 等级，缺失时按完整官方 usage 推断'
     )
     expect(html).not.toContain('账号等级以完整官方 usage 为准')
+    expect(html).not.toContain('首次对话后保持常驻')
   })
 })
 
