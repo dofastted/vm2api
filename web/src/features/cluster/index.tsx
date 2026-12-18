@@ -3,7 +3,6 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
 import type { ClusterLocalStatus } from '@/types/panel-cluster'
 import type { Vm } from '@/types/panel-vm'
-import { Plus } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { fmtUsd } from '@/lib/format'
@@ -26,7 +25,10 @@ import {
   vpsCreatorOptions,
 } from '@/features/cluster/creator-filter'
 import { JoinVpsDialog } from '@/features/cluster/join-dialog'
-import { MachineDetail } from '@/features/cluster/machine-detail'
+import {
+  ClusterPlusIcon,
+  MachineDetail,
+} from '@/features/cluster/machine-detail'
 import { MachineTable } from '@/features/cluster/machine-table'
 import { MigrateSlotDialog } from '@/features/cluster/migrate-slot-dialog'
 import {
@@ -217,7 +219,7 @@ export function ClusterPage() {
       extra={
         canManage ? (
           <Button onClick={() => setJoinOpen(true)}>
-            <Plus className='size-4' aria-hidden='true' />
+            <ClusterPlusIcon className='size-4' />
             接入 VPS
           </Button>
         ) : undefined

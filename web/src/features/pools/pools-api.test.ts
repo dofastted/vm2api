@@ -48,6 +48,7 @@ const detailMock = vi.hoisted(() => ({
   textareas: [] as Array<TextareaHTMLAttributes<HTMLTextAreaElement>>,
   inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
   buttons: [] as Array<ButtonHTMLAttributes<HTMLButtonElement>>,
+  confirmProps: [] as Array<Record<string, unknown>>,
 }))
 
 vi.mock('@tanstack/react-query', async (importOriginal) => {
@@ -242,7 +243,27 @@ vi.mock('./pool-form-dialog', () => ({
 }))
 
 vi.mock('@/components/confirm-dialog', () => ({
-  ConfirmDialog: () => null,
+  ConfirmDialog: (props: Record<string, unknown>) => {
+    if (detailMock.enabled && props.open) {
+      detailMock.confirmProps.push(props)
+    }
+    return null
+  },
+}))
+
+vi.mock('@/components/ui/dialog', () => ({
+  Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
+    open ? createElement('div', { 'data-slot': 'dialog' }, children) : null,
+  DialogContent: ({ children }: { children?: ReactNode }) =>
+    createElement('div', { role: 'dialog' }, children),
+  DialogDescription: ({ children }: { children?: ReactNode }) =>
+    createElement('p', null, children),
+  DialogFooter: ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children),
+  DialogHeader: ({ children }: { children?: ReactNode }) =>
+    createElement('div', null, children),
+  DialogTitle: ({ children }: { children?: ReactNode }) =>
+    createElement('h2', null, children),
 }))
 
 vi.mock('@/components/ui/select', () => ({
@@ -717,6 +738,7 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       detailMock.textareas = []
       detailMock.inputs = []
       detailMock.buttons = []
+      detailMock.confirmProps = []
       const html = renderToStaticMarkup(
         createElement(
           QueryClientProvider,
@@ -856,6 +878,7 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       detailMock.textareas = []
       detailMock.inputs = []
       detailMock.buttons = []
+      detailMock.confirmProps = []
       const html = renderToStaticMarkup(
         createElement(
           QueryClientProvider,
@@ -1009,6 +1032,316 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       detailMock.qc = undefined
       detailMock.values = []
       detailMock.refs = []
+      detailMock.confirmProps = []
+    }
+  })
+
+  it('preserves in-flight member sub_weight edits across concurrent PUT resolution, requires confirm before removing member, and keeps distinct DOM ids for punctuation keys', async () => {
+    const memberA = {
+      node_type: 'claude_vm',
+      node_id: 'vm-1:a',
+      name: 'Node Colon A',
+      member_role: 'active',
+      enabled: true,
+      weight_tier_override: null,
+      sub_weight_override: 2,
+      prompt_mask_override: null,
+      member_order: 0,
+      effective_weight_tier: 5,
+    }
+    const memberB = {
+      ...memberA,
+      node_id: 'vm-1_a',
+      name: 'Node Underscore A',
+      member_order: 1,
+    }
+    const basePool = {
+      id: 'pool-draft-1',
+      name: 'Member Draft Pool',
+      slug: 'member-draft-pool',
+      description: '',
+      enabled: true,
+      exclusive_members: false,
+      provider_scope: 'anthropic',
+      plan_tags: [],
+      pool_role: 'standard',
+      sort_order: 0,
+      fallback_pool_id: null,
+      allow_cross_prompt_fallback: false,
+      intra_tier_strategy: 'least_inflight_swrr',
+      session_queue_max: 16,
+      session_queue_timeout_ms: 60000,
+      queue_wait_ms: 15000,
+      queue_max: 50,
+      machine_sticky_enabled: true,
+      machine_ttl_seconds: 604800,
+      session_sticky_enabled: true,
+      session_ttl_seconds: 86400,
+      session_overflow_policy: 'spill_immediately',
+      session_busy_wait_ms: 0,
+      unbound_idle_first_window_seconds: null,
+      system_prompt_mode: 'inherit_global',
+      system_prompt_preset: 'official_full',
+      system_prompt_text: '',
+      client_system_policy: 'prepend_pool',
+      jev_profile: 'inherit_global',
+      prompt_mask_mode: 'inherit',
+      allowed_models: [],
+      members: [memberA, memberB],
+    } as unknown as SchedulerPool
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: 0 } },
+    })
+    qc.setQueryData(schedulerPoolDetailKey('pool-draft-1'), basePool)
+
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    vi.stubGlobal('window', {
+      confirm: vi.fn(() => false),
+      setTimeout,
+      clearTimeout,
+    })
+
+    const renderMembersDetail = () => {
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      detailMock.effects = []
+      detailMock.textareas = []
+      detailMock.inputs = []
+      detailMock.buttons = []
+      detailMock.confirmProps = []
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(PoolDetailPage)
+        )
+      )
+      for (const eff of detailMock.effects) eff()
+      return html
+    }
+
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 6; i++) await Promise.resolve()
+    }
+
+    const originalNext = next
+    try {
+      const initialHtml = renderMembersDetail()
+      const ids = Array.from(
+        initialHtml.matchAll(/id="(pool-member-subweight-[^"]+)"/g),
+        (m) => m[1]
+      )
+      expect(ids).toHaveLength(2)
+      expect(new Set(ids).size).toBe(2)
+
+      // 删除按钮打开二次确认，未确认前草稿仍保留两项成员
+      const rmBtn = detailMock.buttons.find(
+        (b) => b['aria-label'] === '移除成员 Node Colon A'
+      )
+      expect(rmBtn).toBeDefined()
+      rmBtn?.onClick?.({} as never)
+      const afterClickRm = renderMembersDetail()
+      expect(afterClickRm).toContain('Node Colon A')
+      expect(detailMock.confirmProps).toHaveLength(1)
+      expect(detailMock.confirmProps[0]?.title).toBe('移除成员 · Node Colon A')
+      expect(detailMock.confirmProps[0]?.destructive).toBe(true)
+      ;(
+        detailMock.confirmProps[0]?.onOpenChange as
+          ((v: boolean) => void) | undefined
+      )?.(false)
+      renderMembersDetail()
+
+      // 修改第 1 个成员同级权重 2 -> 3，提交 PUT 挂起期间继续改为 4
+      const weightInput = detailMock.inputs.find((el) => el.id === ids[0])
+      expect(weightInput).toBeDefined()
+      weightInput?.onChange?.({ target: { value: '3' } } as never)
+      renderMembersDetail()
+
+      let resolvePut!: (v: unknown) => void
+      const putPromise = new Promise((r) => {
+        resolvePut = r
+      })
+      next = (_path?: string, init?: RequestInit) =>
+        init?.method === 'PUT'
+          ? putPromise
+          : {
+              pool: {
+                ...basePool,
+                members: [{ ...memberA, sub_weight_override: 3 }, memberB],
+              },
+            }
+
+      const saveBtn = detailMock.buttons.find((b) =>
+        renderToStaticMarkup(createElement('span', null, b.children)).includes(
+          '保存编排'
+        )
+      )
+      expect(saveBtn).toBeDefined()
+      saveBtn?.onClick?.({} as never)
+
+      const weightInFlight = detailMock.inputs.find((el) => el.id === ids[0])
+      weightInFlight?.onChange?.({ target: { value: '4' } } as never)
+      renderMembersDetail()
+
+      resolvePut({
+        pool: {
+          ...basePool,
+          members: [{ ...memberA, sub_weight_override: 3 }, memberB],
+        },
+      })
+      await flushMicrotasks()
+
+      const afterHtml = renderMembersDetail()
+      expect(afterHtml).toContain(`id="${ids[0]}"`)
+      expect(afterHtml).toContain('value="4"')
+      expect(afterHtml).toContain('bg-warn-4')
+      expect(afterHtml).toContain('（有未保存修改）')
+      expect(detailMock.blocker?.enableBeforeUnload).toBe(true)
+    } finally {
+      next = originalNext
+      vi.unstubAllGlobals()
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+      detailMock.confirmProps = []
+    }
+  })
+
+  it('prevents search Enter form submission with IME guard, keeps numeric drafts empty while typing, and confirms dirty close', async () => {
+    const actualForm =
+      await vi.importActual<typeof import('./pool-form-dialog')>(
+        './pool-form-dialog'
+      )
+    const { PoolModelSelector } = await import('./pool-model-selector')
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: 0 } },
+    })
+
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    const onSubmit = vi.fn()
+    const onOpenChange = vi.fn()
+    const originalNext = next
+    const fetchCalls: Array<{ path?: string; method?: string }> = []
+    next = (path?: string, init?: RequestInit) => {
+      fetchCalls.push({ path, method: init?.method || 'GET' })
+      return { items: [], environments: [] }
+    }
+
+    const renderDialogAndSelector = () => {
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      detailMock.effects = []
+      detailMock.inputs = []
+      detailMock.buttons = []
+      detailMock.confirmProps = []
+      return renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(
+            'div',
+            null,
+            createElement(actualForm.PoolFormDialog, {
+              mode: 'create',
+              open: true,
+              onOpenChange,
+              pending: false,
+              onSubmit,
+            }),
+            createElement(PoolModelSelector, {
+              value: [],
+              onChange: () => undefined,
+              providerScope: 'anthropic',
+            })
+          )
+        )
+      )
+    }
+
+    try {
+      const initialHtml = renderDialogAndSelector()
+      expect(initialHtml).toContain('aria-label="搜索入池账号或槽位"')
+
+      const expandModelsBtn = detailMock.buttons.find((b) =>
+        renderToStaticMarkup(createElement('span', null, b.children)).includes(
+          '指定具体模型（可选）'
+        )
+      )
+      expect(expandModelsBtn).toBeDefined()
+      expandModelsBtn?.onClick?.({} as never)
+      const expandedHtml = renderDialogAndSelector()
+      expect(expandedHtml).toContain('aria-label="筛选目录模型"')
+
+      const memberSearch = detailMock.inputs.find(
+        (el) => el['aria-label'] === '搜索入池账号或槽位'
+      )
+      const catalogSearch = detailMock.inputs.find(
+        (el) => el['aria-label'] === '筛选目录模型'
+      )
+      expect(memberSearch).toBeDefined()
+      expect(catalogSearch).toBeDefined()
+
+      for (const searchInput of [memberSearch, catalogSearch]) {
+        const plainPrevent = vi.fn()
+        searchInput?.onKeyDown?.({
+          key: 'Enter',
+          keyCode: 13,
+          nativeEvent: { isComposing: false },
+          preventDefault: plainPrevent,
+        } as never)
+        expect(plainPrevent).toHaveBeenCalledTimes(1)
+
+        const imePrevent = vi.fn()
+        searchInput?.onKeyDown?.({
+          key: 'Enter',
+          keyCode: 229,
+          nativeEvent: { isComposing: true },
+          preventDefault: imePrevent,
+        } as never)
+        expect(imePrevent).not.toHaveBeenCalled()
+      }
+
+      // 填写名称、清空数字输入并保留空串，关闭时弹出放弃确认且零写请求
+      const nameInput = detailMock.inputs.find(
+        (el) => el.id === 'pool-form-name'
+      )
+      nameInput?.onChange?.({ target: { value: 'New Pool' } } as never)
+      const sortInput = detailMock.inputs.find(
+        (el) => el.id === 'pool-form-sort'
+      )
+      sortInput?.onChange?.({ target: { value: '' } } as never)
+      const typedHtml = renderDialogAndSelector()
+      expect(typedHtml).toMatch(/id="pool-form-sort"[^>]*value=""/)
+
+      const cancelBtn = detailMock.buttons.find((b) =>
+        renderToStaticMarkup(createElement('span', null, b.children)).includes(
+          '取消'
+        )
+      )
+      cancelBtn?.onClick?.({} as never)
+      renderDialogAndSelector()
+      expect(detailMock.confirmProps).toHaveLength(1)
+      expect(detailMock.confirmProps[0]?.title).toBe('放弃未保存的改动？')
+      expect(onOpenChange).not.toHaveBeenCalled()
+      expect(onSubmit).not.toHaveBeenCalled()
+      expect(
+        fetchCalls.filter((c) => c.method && c.method !== 'GET')
+      ).toHaveLength(0)
+    } finally {
+      next = originalNext
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+      detailMock.confirmProps = []
     }
   })
 })

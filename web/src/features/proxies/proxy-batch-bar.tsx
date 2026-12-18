@@ -6,7 +6,6 @@ import {
   Globe,
   Network,
   Power,
-  PowerOff,
   Trash2,
   X,
 } from 'lucide-react'
@@ -134,10 +133,11 @@ export function ProxyBatchBar({
             type='button'
             size='sm'
             variant='ghost'
-            className='h-7 px-2 text-xs text-muted-foreground'
+            className='h-7 gap-1 px-2 text-xs text-muted-foreground'
             onClick={onClear}
           >
-            清空
+            <X className='size-3.5' aria-hidden='true' />
+            清空已选
           </Button>
         ) : null}
       </div>
@@ -243,7 +243,7 @@ export function ProxyBatchBar({
             <Button
               type='button'
               size='sm'
-              variant='outline'
+              variant='destructive-outline'
               className='h-7 gap-1 px-2.5 text-xs'
               disabled={disableCount === 0}
               title={
@@ -255,7 +255,7 @@ export function ProxyBatchBar({
               }
               onClick={() => onTrigger('disable')}
             >
-              <PowerOff className='size-3.5' aria-hidden='true' />
+              <Power className='size-3.5' aria-hidden='true' />
               禁用{disableCount > 0 ? ` (${disableCount})` : ''}
             </Button>
           </>

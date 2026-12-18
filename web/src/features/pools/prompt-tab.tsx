@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type {
   ClientSystemPolicy,
@@ -22,7 +22,6 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
-import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group'
 import {
   Select,
   SelectContent,
@@ -138,6 +137,7 @@ export function PoolPromptTab({
   onDirtyChange?: (dirty: boolean) => void
 }) {
   const qc = useQueryClient()
+  const radioGroupName = useId()
   const locked = isPromptLockedProvider(pool.provider_scope)
 
   const [baseline, setBaseline] = useState<PromptSnapshot>(() =>
@@ -350,15 +350,14 @@ export function PoolPromptTab({
         <legend className='text-sm font-semibold'>
           选择 Anthropic 池级 System Prompt 策略（6 选 1）
         </legend>
-        <RadioGroup
-          value={mode}
-          onValueChange={(v) => setMode(v as SystemPromptMode)}
+        <div
+          role='radiogroup'
           aria-label='System Prompt 策略模式'
           className='grid gap-3 sm:grid-cols-2 lg:grid-cols-3'
         >
           {MODE_CARDS.map((card) => {
             const active = mode === card.mode
-            const itemId = `prompt-mode-${card.mode}`
+            const itemId = `${radioGroupName}-prompt-mode-${card.mode}`
             return (
               <label
                 key={card.mode}
@@ -374,9 +373,13 @@ export function PoolPromptTab({
                     : 'border-border bg-card hover:border-primary/40 hover:bg-muted/30'
                 )}
               >
-                <RadioGroupItem
+                <input
+                  type='radio'
+                  name={radioGroupName}
                   id={itemId}
                   value={card.mode}
+                  checked={active}
+                  onChange={() => setMode(card.mode)}
                   className='sr-only'
                 />
                 <div className='flex items-center justify-between gap-2'>
@@ -414,7 +417,7 @@ export function PoolPromptTab({
               </label>
             )
           })}
-        </RadioGroup>
+        </div>
       </fieldset>
 
       {/* 模式专属参数 */}
@@ -510,9 +513,8 @@ export function PoolPromptTab({
               <legend className='text-xs font-semibold'>
                 客户端自带 system 合并策略（仅 override 模式显示）
               </legend>
-              <RadioGroup
-                value={clientPolicy}
-                onValueChange={(v) => setClientPolicy(v as ClientSystemPolicy)}
+              <div
+                role='radiogroup'
                 aria-label='客户端 system 合并策略'
                 className='grid gap-2 sm:grid-cols-3'
               >
@@ -520,7 +522,7 @@ export function PoolPromptTab({
                   ['prepend_pool', 'append_pool', 'replace_client'] as const
                 ).map((pol) => {
                   const selected = clientPolicy === pol
-                  const polId = `prompt-client-policy-${pol}`
+                  const polId = `${radioGroupName}-client-${pol}`
                   return (
                     <label
                       key={pol}
@@ -532,16 +534,20 @@ export function PoolPromptTab({
                           : 'border-border bg-background text-muted-foreground hover:border-primary/40'
                       )}
                     >
-                      <RadioGroupItem
+                      <input
+                        type='radio'
+                        name={`${radioGroupName}-client`}
                         id={polId}
                         value={pol}
+                        checked={selected}
+                        onChange={() => setClientPolicy(pol)}
                         className='sr-only'
                       />
                       {CLIENT_SYSTEM_POLICY_LABELS[pol]}
                     </label>
                   )
                 })}
-              </RadioGroup>
+              </div>
             </fieldset>
           ) : (
             <p className='text-xs text-muted-foreground'>

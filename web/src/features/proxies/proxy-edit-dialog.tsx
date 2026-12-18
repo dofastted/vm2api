@@ -13,6 +13,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { dashboardQueryOptions } from '@/features/overview/queries'
 import { proxiesQueryOptions } from '@/features/proxies/queries'
 import { type ProxyEditResult, editOutcome } from './proxy-results'
@@ -50,6 +51,7 @@ export function ProxyEditDialog({
   const [hostTouched, setHostTouched] = useState(false)
   const [portTouched, setPortTouched] = useState(false)
   const [submitted, setSubmitted] = useState(false)
+  const [discardOpen, setDiscardOpen] = useState(false)
   const hostInputRef = useRef<HTMLInputElement>(null)
   const portInputRef = useRef<HTMLInputElement>(null)
   const usernameInputRef = useRef<HTMLInputElement>(null)
@@ -77,6 +79,7 @@ export function ProxyEditDialog({
     setHostTouched(false)
     setPortTouched(false)
     setSubmitted(false)
+    setDiscardOpen(false)
     // proxy 的其余字段刻意不入依赖：只有换了目标才该重置表单。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [proxyId])
@@ -150,8 +153,18 @@ export function ProxyEditDialog({
     !localProxy && dnsBlock !== (proxy?.dns_disable_svcb_https === true)
   const nothingChanged =
     !connectionChanged && !labelChanged && !domainChanged && !dnsBlockChanged
+  const dirty = Boolean(proxy) && !nothingChanged
   const showHostError = (hostTouched || submitted) && hostBad
   const showPortError = (portTouched || submitted) && portBad
+
+  const requestClose = () => {
+    if (save.isPending) return
+    if (dirty) {
+      setDiscardOpen(true)
+      return
+    }
+    onOpenChange(false)
+  }
 
   const handleSubmit = () => {
     setSubmitted(true)
@@ -172,230 +185,250 @@ export function ProxyEditDialog({
   }
 
   return (
-    <Dialog open={!!proxy} onOpenChange={onOpenChange}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>编辑代理</DialogTitle>
-        </DialogHeader>
-        <form
-          noValidate
-          onSubmit={(e) => {
-            e.preventDefault()
-            handleSubmit()
-          }}
-          className='space-y-4'
-        >
-          <div className='space-y-3'>
-            <div className='space-y-1'>
-              <Label htmlFor='proxy-edit-label'>代理名称</Label>
-              <Input
-                id='proxy-edit-label'
-                value={label}
-                maxLength={PROXY_LABEL_MAX}
-                onChange={(e) => setLabel(e.target.value)}
-                placeholder='如：东京-2 号机、xx 机房'
-              />
-            </div>
-            {localProxy ? null : (
-              <fieldset className='space-y-1'>
-                <legend className='text-sm font-medium'>协议</legend>
-                <div>
-                  <ProxySchemeToggle value={scheme} onChange={setScheme} />
-                </div>
-                {schemeChanged ? (
-                  <p className='text-xs text-muted-foreground'>
-                    只改协议，主机、端口和账密都不动。先确认这个端口真的提供{' '}
-                    {scheme === 'http' ? 'HTTP CONNECT' : 'SOCKS5'} 服务。
-                  </p>
-                ) : null}
-              </fieldset>
-            )}
-            <div className='grid gap-3 sm:grid-cols-[2fr_1fr]'>
+    <>
+      <Dialog
+        open={!!proxy}
+        onOpenChange={(nextOpen) => {
+          if (nextOpen) {
+            onOpenChange(true)
+            return
+          }
+          requestClose()
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>编辑代理</DialogTitle>
+          </DialogHeader>
+          <form
+            noValidate
+            onSubmit={(e) => {
+              e.preventDefault()
+              handleSubmit()
+            }}
+            className='space-y-4'
+          >
+            <div className='space-y-3'>
               <div className='space-y-1'>
-                <Label htmlFor='proxy-edit-host'>主机</Label>
+                <Label htmlFor='proxy-edit-label'>代理名称</Label>
                 <Input
-                  ref={hostInputRef}
-                  id='proxy-edit-host'
-                  required
-                  value={host}
-                  onBlur={() => setHostTouched(true)}
-                  onChange={(e) => setHost(e.target.value)}
-                  aria-invalid={showHostError ? 'true' : 'false'}
-                  aria-describedby={
-                    showHostError ? 'proxy-edit-host-error' : undefined
-                  }
+                  id='proxy-edit-label'
+                  value={label}
+                  maxLength={PROXY_LABEL_MAX}
+                  onChange={(e) => setLabel(e.target.value)}
+                  placeholder='如：东京-2 号机、xx 机房'
                 />
               </div>
-              <div className='space-y-1'>
-                <Label htmlFor='proxy-edit-port'>端口</Label>
-                <Input
-                  ref={portInputRef}
-                  id='proxy-edit-port'
-                  required
-                  value={port}
-                  inputMode='numeric'
-                  onBlur={() => setPortTouched(true)}
-                  onChange={(e) => setPort(e.target.value)}
-                  aria-invalid={showPortError ? 'true' : 'false'}
-                  aria-describedby={
-                    showPortError ? 'proxy-edit-port-error' : undefined
-                  }
-                />
-              </div>
-            </div>
-            {showHostError ? (
-              <p
-                id='proxy-edit-host-error'
-                className='text-xs text-[color:var(--status-bad)]'
-              >
-                主机不能为空。
-              </p>
-            ) : null}
-            {showPortError ? (
-              <p
-                id='proxy-edit-port-error'
-                className='text-xs text-[color:var(--status-bad)]'
-              >
-                端口需在 1–65535 之间。
-              </p>
-            ) : null}
-
-            <div className='space-y-1'>
-              <Label htmlFor='proxy-edit-username'>用户名</Label>
-              <Input
-                ref={usernameInputRef}
-                id='proxy-edit-username'
-                value={username}
-                disabled={clearAuth}
-                onChange={(e) => setUsername(e.target.value)}
-                aria-invalid={passwordWithoutUser ? 'true' : 'false'}
-                aria-describedby={
-                  passwordWithoutUser ? 'proxy-edit-auth-error' : undefined
-                }
-                placeholder={
-                  proxy?.has_auth ? '留空则不修改' : '（当前无账密）'
-                }
-              />
-            </div>
-            <div className='space-y-1'>
-              <Label htmlFor='proxy-edit-password'>密码</Label>
-              <Input
-                id='proxy-edit-password'
-                type='password'
-                value={password}
-                disabled={clearAuth}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder={
-                  proxy?.has_auth ? '留空则不修改' : '（当前无账密）'
-                }
-              />
-            </div>
-            {proxy?.has_auth ? (
-              <label
-                htmlFor='proxy-edit-clear-auth'
-                className='flex items-center gap-2 text-sm'
-              >
-                <input
-                  id='proxy-edit-clear-auth'
-                  type='checkbox'
-                  checked={clearAuth}
-                  onChange={(e) => {
-                    setClearAuth(e.target.checked)
-                    // 勾上就把两个框清空：留着已输入的账密既不会提交（patch 只发
-                    // username: ''），取消勾选后又会突然复活，看着像输入被吞了。
-                    if (e.target.checked) {
-                      setUsername('')
-                      setPassword('')
+              {localProxy ? null : (
+                <fieldset className='space-y-1'>
+                  <legend className='text-sm font-medium'>协议</legend>
+                  <div>
+                    <ProxySchemeToggle value={scheme} onChange={setScheme} />
+                  </div>
+                  {schemeChanged ? (
+                    <p className='text-xs text-muted-foreground'>
+                      只改协议，主机、端口和账密都不动。先确认这个端口真的提供{' '}
+                      {scheme === 'http' ? 'HTTP CONNECT' : 'SOCKS5'} 服务。
+                    </p>
+                  ) : null}
+                </fieldset>
+              )}
+              <div className='grid gap-3 sm:grid-cols-[2fr_1fr]'>
+                <div className='space-y-1'>
+                  <Label htmlFor='proxy-edit-host'>主机</Label>
+                  <Input
+                    ref={hostInputRef}
+                    id='proxy-edit-host'
+                    required
+                    value={host}
+                    onBlur={() => setHostTouched(true)}
+                    onChange={(e) => setHost(e.target.value)}
+                    aria-invalid={showHostError ? 'true' : 'false'}
+                    aria-describedby={
+                      showHostError ? 'proxy-edit-host-error' : undefined
                     }
-                  }}
-                />
-                清除账密（改成不需要账号密码）
-              </label>
-            ) : null}
-
-            <p className='text-xs text-muted-foreground'>
-              账密不会显示出来。留空就是不改。
-            </p>
-            {localProxy ? null : (
-              <div className='space-y-2'>
-                <label
-                  htmlFor='proxy-edit-domain-forward'
-                  className='flex items-start gap-2 text-sm'
-                >
-                  <input
-                    id='proxy-edit-domain-forward'
-                    type='checkbox'
-                    className='mt-0.5'
-                    checked={domainForward}
-                    onChange={(e) => setDomainForward(e.target.checked)}
                   />
-                  <span>
-                    按域名连接
-                    <span className='block text-xs text-muted-foreground'>
-                      给只有 IPv6 的出口用，不退回 IPv4。
-                    </span>
-                  </span>
-                </label>
-                <label
-                  htmlFor='proxy-edit-dns-block'
-                  className='flex items-start gap-2 text-sm'
-                >
-                  <input
-                    id='proxy-edit-dns-block'
-                    type='checkbox'
-                    className='mt-0.5'
-                    checked={dnsBlock}
-                    onChange={(e) => setDnsBlock(e.target.checked)}
+                </div>
+                <div className='space-y-1'>
+                  <Label htmlFor='proxy-edit-port'>端口</Label>
+                  <Input
+                    ref={portInputRef}
+                    id='proxy-edit-port'
+                    required
+                    value={port}
+                    inputMode='numeric'
+                    onBlur={() => setPortTouched(true)}
+                    onChange={(e) => setPort(e.target.value)}
+                    aria-invalid={showPortError ? 'true' : 'false'}
+                    aria-describedby={
+                      showPortError ? 'proxy-edit-port-error' : undefined
+                    }
                   />
-                  <span>
-                    屏蔽 HTTP/3 与加密 SNI 探测（只影响这条代理）
-                    <span className='block text-xs text-muted-foreground'>
-                      让浏览器查不到 HTTP/3 和加密 SNI 的线路，只走普通
-                      HTTPS。网站照样打得开，正常域名解析不受影响。
-                    </span>
-                  </span>
-                </label>
-                {dnsBlock && proxy?.dns_disable_svcb_https !== true ? (
-                  <p className='text-xs text-muted-foreground'>
-                    如果这条代理带的机器所在节点开了共享出口，需要同节点的代理都开启才会生效——共享出口一个节点只有一份
-                    DNS 设置。
-                  </p>
-                ) : null}
+                </div>
               </div>
-            )}
-            {passwordWithoutUser ? (
-              <p
-                id='proxy-edit-auth-error'
-                role='alert'
-                className='text-xs text-[color:var(--status-bad)]'
+              {showHostError ? (
+                <p
+                  id='proxy-edit-host-error'
+                  className='text-xs text-[color:var(--status-bad)]'
+                >
+                  主机不能为空。
+                </p>
+              ) : null}
+              {showPortError ? (
+                <p
+                  id='proxy-edit-port-error'
+                  className='text-xs text-[color:var(--status-bad)]'
+                >
+                  端口需在 1–65535 之间。
+                </p>
+              ) : null}
+
+              <div className='space-y-1'>
+                <Label htmlFor='proxy-edit-username'>用户名</Label>
+                <Input
+                  ref={usernameInputRef}
+                  id='proxy-edit-username'
+                  value={username}
+                  disabled={clearAuth}
+                  onChange={(e) => setUsername(e.target.value)}
+                  aria-invalid={passwordWithoutUser ? 'true' : 'false'}
+                  aria-describedby={
+                    passwordWithoutUser ? 'proxy-edit-auth-error' : undefined
+                  }
+                  placeholder={
+                    proxy?.has_auth ? '留空则不修改' : '（当前无账密）'
+                  }
+                />
+              </div>
+              <div className='space-y-1'>
+                <Label htmlFor='proxy-edit-password'>密码</Label>
+                <Input
+                  id='proxy-edit-password'
+                  type='password'
+                  value={password}
+                  disabled={clearAuth}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder={
+                    proxy?.has_auth ? '留空则不修改' : '（当前无账密）'
+                  }
+                />
+              </div>
+              {proxy?.has_auth ? (
+                <label
+                  htmlFor='proxy-edit-clear-auth'
+                  className='flex items-center gap-2 text-sm'
+                >
+                  <input
+                    id='proxy-edit-clear-auth'
+                    type='checkbox'
+                    checked={clearAuth}
+                    onChange={(e) => {
+                      setClearAuth(e.target.checked)
+                      // 勾上就把两个框清空：留着已输入的账密既不会提交（patch 只发
+                      // username: ''），取消勾选后又会突然复活，看着像输入被吞了。
+                      if (e.target.checked) {
+                        setUsername('')
+                        setPassword('')
+                      }
+                    }}
+                  />
+                  清除账密（改成不需要账号密码）
+                </label>
+              ) : null}
+
+              <p className='text-xs text-muted-foreground'>
+                账密不会显示出来。留空就是不改。
+              </p>
+              {localProxy ? null : (
+                <div className='space-y-2'>
+                  <label
+                    htmlFor='proxy-edit-domain-forward'
+                    className='flex items-start gap-2 text-sm'
+                  >
+                    <input
+                      id='proxy-edit-domain-forward'
+                      type='checkbox'
+                      className='mt-0.5'
+                      checked={domainForward}
+                      onChange={(e) => setDomainForward(e.target.checked)}
+                    />
+                    <span>
+                      按域名连接
+                      <span className='block text-xs text-muted-foreground'>
+                        给只有 IPv6 的出口用，不退回 IPv4。
+                      </span>
+                    </span>
+                  </label>
+                  <label
+                    htmlFor='proxy-edit-dns-block'
+                    className='flex items-start gap-2 text-sm'
+                  >
+                    <input
+                      id='proxy-edit-dns-block'
+                      type='checkbox'
+                      className='mt-0.5'
+                      checked={dnsBlock}
+                      onChange={(e) => setDnsBlock(e.target.checked)}
+                    />
+                    <span>
+                      屏蔽 HTTP/3 与加密 SNI 探测（只影响这条代理）
+                      <span className='block text-xs text-muted-foreground'>
+                        让浏览器查不到 HTTP/3 和加密 SNI 的线路，只走普通
+                        HTTPS。网站照样打得开，正常域名解析不受影响。
+                      </span>
+                    </span>
+                  </label>
+                  {dnsBlock && proxy?.dns_disable_svcb_https !== true ? (
+                    <p className='text-xs text-muted-foreground'>
+                      如果这条代理带的机器所在节点开了共享出口，需要同节点的代理都开启才会生效——共享出口一个节点只有一份
+                      DNS 设置。
+                    </p>
+                  ) : null}
+                </div>
+              )}
+              {passwordWithoutUser ? (
+                <p
+                  id='proxy-edit-auth-error'
+                  role='alert'
+                  className='text-xs text-[color:var(--status-bad)]'
+                >
+                  只填密码没用，代理认证得有用户名才行。
+                </p>
+              ) : null}
+              {boundCount && connectionChanged ? (
+                <p className='text-xs text-[color:var(--status-caution)]'>
+                  这条代理正带着 {boundCount} 台机器，保存后它们会重连一次。
+                </p>
+              ) : null}
+            </div>
+            <DialogFooter>
+              <Button type='button' variant='outline' onClick={requestClose}>
+                取消
+              </Button>
+              <Button
+                type='submit'
+                disabled={save.isPending || nothingChanged}
+                loading={save.isPending}
               >
-                只填密码没用，代理认证得有用户名才行。
-              </p>
-            ) : null}
-            {boundCount && connectionChanged ? (
-              <p className='text-xs text-[color:var(--status-caution)]'>
-                这条代理正带着 {boundCount} 台机器，保存后它们会重连一次。
-              </p>
-            ) : null}
-          </div>
-          <DialogFooter>
-            <Button
-              type='button'
-              variant='outline'
-              onClick={() => onOpenChange(false)}
-            >
-              取消
-            </Button>
-            <Button
-              type='submit'
-              disabled={save.isPending || nothingChanged}
-              loading={save.isPending}
-            >
-              保存修改
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
+                保存修改
+              </Button>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+      <ConfirmDialog
+        open={discardOpen}
+        onOpenChange={setDiscardOpen}
+        title='放弃未保存的改动？'
+        desc='代理编辑表单里有改动尚未保存，关闭后修改将丢失。'
+        confirmText='放弃并关闭'
+        cancelBtnText='继续编辑'
+        destructive
+        handleConfirm={() => {
+          setDiscardOpen(false)
+          onOpenChange(false)
+        }}
+      />
+    </>
   )
 }

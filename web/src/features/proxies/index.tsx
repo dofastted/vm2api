@@ -1,4 +1,12 @@
-import { useCallback, useDeferredValue, useMemo, useState } from 'react'
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react'
 import { useMutation, useMutationState, useQuery } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
 import type { VmProxySnap } from '@/types/panel-vm'
@@ -43,7 +51,6 @@ import {
 import { createProxyHover } from './proxy-hover'
 import { ProxyImportPanel } from './proxy-import-panel'
 import { ProxyList } from './proxy-list'
-import { ProxyManagePanel } from './proxy-manage-panel'
 import { ProxyOverview } from './proxy-overview'
 import {
   type ProxyRegionFilter,
@@ -72,6 +79,10 @@ import {
   sortedProxies,
 } from './proxy-sort'
 import { proxiesQueryOptions, useRefreshProxies } from './queries'
+
+const LazyProxyManagePanel = lazy(() =>
+  import('./proxy-manage-panel').then((m) => ({ default: m.ProxyManagePanel }))
+)
 
 const PROBE_KEY = ['panel', 'proxies', 'probe'] as const
 const ANTHROPIC_KEY = ['panel', 'proxies', 'anthropic'] as const
@@ -153,6 +164,10 @@ export function ProxiesPage() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
   const [batchAction, setBatchAction] = useState<ProxyBatchAction | null>(null)
+  const [manageLoaded, setManageLoaded] = useState(false)
+  useEffect(() => {
+    if (drawer.open && drawer.kind === 'settings') setManageLoaded(true)
+  }, [drawer.open, drawer.kind])
   const deferredQuery = useDeferredValue(query.trim().toLowerCase())
 
   const list = useMemo(() => px.data?.proxies || [], [px.data?.proxies])
@@ -754,14 +769,18 @@ export function ProxiesPage() {
             </SheetDescription>
           </SheetHeader>
           {drawer.kind === 'settings' ? (
-            <ProxyManagePanel
-              proxies={list}
-              bindLimit={bindLimit}
-              probeMin={probeMin}
-              dnsPrimary={String(cfg.dns_primary || 'auto')}
-              followProxyTimezone={cfg.follow_proxy_timezone !== false}
-              onDirtyChange={setSettingsDirty}
-            />
+            drawer.open || manageLoaded ? (
+              <Suspense fallback={null}>
+                <LazyProxyManagePanel
+                  proxies={list}
+                  bindLimit={bindLimit}
+                  probeMin={probeMin}
+                  dnsPrimary={String(cfg.dns_primary || 'auto')}
+                  followProxyTimezone={cfg.follow_proxy_timezone !== false}
+                  onDirtyChange={setSettingsDirty}
+                />
+              </Suspense>
+            ) : null
           ) : (
             <div className='min-h-0 flex-1 overflow-y-auto p-4'>
               <ProxyImportPanel hasLocal={list.some(proxyIsControlLocal)} />

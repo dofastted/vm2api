@@ -57,6 +57,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import {
   geminiInventoryOptions,
@@ -245,6 +246,16 @@ function toMemberInputs(
   }))
 }
 
+function membersSnapshotKey(members: SchedulerPoolMember[]): string {
+  return JSON.stringify(toMemberInputs(members))
+}
+
+function safeDomToken(raw: string): string {
+  return Array.from(raw, (ch) =>
+    /[a-zA-Z0-9-]/.test(ch) ? ch : `_${ch.codePointAt(0)!.toString(16)}_`
+  ).join('')
+}
+
 export function PoolMembersTab({
   pool,
   allPools,
@@ -276,8 +287,18 @@ export function PoolMembersTab({
   const [draft, setDraft] = useState<SchedulerPoolMember[]>(
     () => pool.members || []
   )
-  const [dirty, setDirty] = useState(false)
+  const [baselineKey, setBaselineKey] = useState(() =>
+    membersSnapshotKey(pool.members || [])
+  )
+  const dirty = useMemo(
+    () => membersSnapshotKey(draft) !== baselineKey,
+    [draft, baselineKey]
+  )
   const [addOpen, setAddOpen] = useState(false)
+  const [removeTarget, setRemoveTarget] = useState<{
+    key: string
+    label: string
+  } | null>(null)
   const syncedPoolId = useRef(pool.id)
   useEffect(() => {
     if (
@@ -290,8 +311,9 @@ export function PoolMembersTab({
       return
     }
     syncedPoolId.current = pool.id
-    setDraft(pool.members || [])
-    setDirty(false)
+    const nextMembers = pool.members || []
+    setDraft(nextMembers)
+    setBaselineKey(membersSnapshotKey(nextMembers))
   }, [pool.id, pool.members, dirty])
 
   useEffect(() => {
@@ -303,11 +325,27 @@ export function PoolMembersTab({
   }, [onDirtyChange])
 
   const saveMut = useMutation({
-    mutationFn: (members: SchedulerPoolMemberInput[]) =>
-      replacePoolMembers(pool.id, members),
-    onSuccess: async () => {
+    mutationFn: (submitted: SchedulerPoolMemberInput[]) =>
+      replacePoolMembers(pool.id, submitted),
+    onSuccess: async (savedPool, submitted) => {
       toast.success('成员与权重编排已保存')
-      setDirty(false)
+      const submittedKey = JSON.stringify(submitted)
+      const nextBaseline =
+        savedPool?.id === pool.id
+          ? membersSnapshotKey(savedPool.members || [])
+          : submittedKey
+      syncedPoolId.current = pool.id
+      setBaselineKey(nextBaseline)
+      setDraft((prev) =>
+        membersSnapshotKey(prev) === submittedKey
+          ? savedPool?.id === pool.id
+            ? savedPool.members || []
+            : prev
+          : prev
+      )
+      if (savedPool?.id === pool.id) {
+        qc.setQueryData(schedulerPoolDetailKey(pool.id), savedPool)
+      }
       await Promise.all([
         qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
         qc.invalidateQueries({
@@ -451,7 +489,6 @@ export function PoolMembersTab({
           : m
       )
     )
-    setDirty(true)
   }
 
   const removeMember = (nodeKey: string) => {
@@ -460,7 +497,6 @@ export function PoolMembersTab({
         (m) => (m.node_key || nodeKeyOf(m.node_type, m.node_id)) !== nodeKey
       )
     )
-    setDirty(true)
   }
 
   const existingKeys = useMemo(
@@ -492,11 +528,13 @@ export function PoolMembersTab({
                 variant='ghost'
                 disabled={saveMut.isPending}
                 onClick={() => {
-                  setDraft(pool.members || [])
-                  setDirty(false)
+                  const baseMembers = pool.members || []
+                  setDraft(baseMembers)
+                  setBaselineKey(membersSnapshotKey(baseMembers))
                 }}
               >
-                撤销
+                <RotateCcw className='size-3.5' aria-hidden='true' />
+                撤销更改
               </Button>
               <Button
                 size='sm'
@@ -591,7 +629,7 @@ export function PoolMembersTab({
                     isCooling || row.sinkSeq > 0 || !row.healthy || isRestricted
                   const rowLabel =
                     row.member.name || row.candidate?.name || row.member.node_id
-                  const subWeightId = `pool-member-subweight-${row.key.replace(/[^a-zA-Z0-9_-]/g, '_')}`
+                  const subWeightId = `pool-member-subweight-${safeDomToken(row.key)}`
                   return (
                     <div
                       key={row.key}
@@ -846,7 +884,12 @@ export function PoolMembersTab({
                               variant='destructive-outline'
                               className='size-8'
                               aria-label={`移除成员 ${rowLabel}`}
-                              onClick={() => removeMember(row.key)}
+                              onClick={() =>
+                                setRemoveTarget({
+                                  key: row.key,
+                                  label: rowLabel,
+                                })
+                              }
                             >
                               <Trash2 className='size-3.5' aria-hidden='true' />
                             </Button>
@@ -894,8 +937,23 @@ export function PoolMembersTab({
             })
           }
           setDraft(next)
-          setDirty(true)
           setAddOpen(false)
+        }}
+      />
+      <ConfirmDialog
+        open={!!removeTarget}
+        onOpenChange={(open) => {
+          if (!open) setRemoveTarget(null)
+        }}
+        title={`移除成员 · ${removeTarget?.label || ''}`}
+        desc='确认从草稿列表中移除该成员节点？保存编排后将立即停止向其调度本池流量。'
+        confirmText='移除成员'
+        cancelBtnText='取消'
+        destructive
+        handleConfirm={() => {
+          if (!removeTarget) return
+          removeMember(removeTarget.key)
+          setRemoveTarget(null)
         }}
       />
     </div>

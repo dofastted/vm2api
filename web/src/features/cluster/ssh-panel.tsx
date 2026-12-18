@@ -1,3 +1,4 @@
+import { Suspense, lazy, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { ClusterApiNode } from '@/types/panel-cluster'
 import { toast } from 'sonner'
@@ -14,10 +15,15 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { StatusMark } from '@/components/status-mark'
 import { WsTerminal } from '@/components/ws-terminal-lazy'
 import { DirectLinkConfig } from '@/features/cluster/direct-link-config'
-import { DockerTab } from '@/features/cluster/docker-tab'
 import { LINK_STATE_TEXT, remoteLinkTone } from '@/features/cluster/model'
 import { NodeConfig } from '@/features/cluster/node-config'
 import { CLUSTER_NODES_KEY } from '@/features/cluster/queries'
+
+const LazyDockerTab = lazy(() =>
+  import('@/features/cluster/docker-tab').then((m) => ({
+    default: m.DockerTab,
+  }))
+)
 
 export type SshPanelTab = 'terminal' | 'docker' | 'link'
 
@@ -66,6 +72,7 @@ function PanelBody({
   const ready = node.link.state === 'ready'
   const initial: SshPanelTab =
     tab === 'terminal' && !ready ? 'link' : tab || (ready ? 'terminal' : 'link')
+  const [activeTab, setActiveTab] = useState<string>(initial)
   return (
     <>
       <DialogHeader>
@@ -79,7 +86,11 @@ function PanelBody({
           {node.username}@{node.host}:{node.port}
         </DialogDescription>
       </DialogHeader>
-      <Tabs defaultValue={initial} className='min-h-0 flex-1'>
+      <Tabs
+        value={activeTab}
+        onValueChange={setActiveTab}
+        className='min-h-0 flex-1'
+      >
         <TabsList>
           <TabsTrigger value='terminal' disabled={!ready}>
             终端
@@ -96,7 +107,11 @@ function PanelBody({
           ) : null}
         </TabsContent>
         <TabsContent value='docker' className='min-h-0 flex-1 overflow-auto'>
-          <DockerTab node={node} />
+          {activeTab === 'docker' ? (
+            <Suspense fallback={null}>
+              <LazyDockerTab node={node} />
+            </Suspense>
+          ) : null}
         </TabsContent>
         <TabsContent value='link' className='min-h-0 flex-1 overflow-auto'>
           <LinkTab node={node} nodes={nodes} vmCount={vmCount} />

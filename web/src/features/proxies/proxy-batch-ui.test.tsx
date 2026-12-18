@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { ProxyBatchBar } from './proxy-batch-bar'
 import { ProxyBatchDialog } from './proxy-batch-dialog'
 import { proxyBatchPermissions } from './proxy-batch-model'
+import { ProxyEditDialog } from './proxy-edit-dialog'
 import { createProxyHover } from './proxy-hover'
 import { ProxyList } from './proxy-list'
 import {
@@ -14,6 +15,23 @@ import {
   PROXY_ROW_GRID_SELECT,
   ProxyDetail,
 } from './proxy-row'
+import { VmChip } from './vm-chip'
+
+vi.mock('@tanstack/react-router', () => ({
+  Link: ({
+    children,
+    to,
+    className,
+  }: {
+    children?: ReactNode
+    to?: string
+    className?: string
+  }) => (
+    <a href={String(to || '#')} className={className}>
+      {children}
+    </a>
+  ),
+}))
 
 vi.mock('./proxy-hover', async (importOriginal) => {
   const actual = await importOriginal<typeof import('./proxy-hover')>()
@@ -607,5 +625,163 @@ describe('Anthropic badge in the proxy list', () => {
     expect(html).toContain('role="cell"')
     expect(html).toContain('aria-label="测通 FAST"')
     expect(html).toContain('aria-label="更多操作 FAST"')
+  })
+})
+
+describe('Round-2 proxy UX and a11y fixes', () => {
+  it('renders VmChip unbind button with destructive-outline, spacing, Unlink icon, and non-clipping chip cell', () => {
+    const chipHtml = wrap(
+      <VmChip
+        vmId='vm-1'
+        tone='none'
+        onUnbind={() => undefined}
+        onDragChange={() => undefined}
+      />
+    )
+    expect(chipHtml).toContain('aria-label="解绑 vm-1"')
+    expect(chipHtml).toContain('border-destructive/45')
+    expect(chipHtml).toContain('pointer-coarse:ms-3')
+    expect(chipHtml).toContain('m18.84 12.25')
+
+    const listHtml = wrap(
+      <ProxyList
+        all={[{ ...SOCKS_ONLY, bound_vm_ids: ['vm-1'] }]}
+        rows={[{ ...SOCKS_ONLY, bound_vm_ids: ['vm-1'] }]}
+        vms={[]}
+        vmById={new Map()}
+        ownerOf={new Map()}
+        poolLimit={5}
+        query=''
+        onQuery={() => undefined}
+        filter='all'
+        onFilter={() => undefined}
+        regionText=''
+        onClearRegion={() => undefined}
+        sortKey='status'
+        sortDir='asc'
+        onSort={() => undefined}
+        onSortKey={() => undefined}
+        onSortDir={() => undefined}
+        hover={createProxyHover()}
+        dragVm=''
+        pending={emptyPending}
+        actions={noopActions}
+        selection={{
+          selectedIds: new Set(),
+          onToggle: () => undefined,
+        }}
+      />
+    )
+    // 行容器不再整体可点，折叠时 aria-controls 不指向未挂载节点，且槽位格不裁剪触控热区
+    const rowTag = listHtml.match(/<div role="row"[^>]*>/)?.[0] ?? ''
+    expect(rowTag).not.toContain('cursor-pointer')
+    expect(listHtml).not.toContain('aria-controls="proxy-detail-')
+    const cells = [...listHtml.matchAll(/<div role="cell"[^>]*>/g)].map(
+      (m) => m[0]
+    )
+    const chipCell = cells[cells.length - 2] ?? ''
+    expect(chipCell).not.toContain('overflow-hidden')
+    expect(chipCell).toContain('pointer-coarse:gap-3')
+  })
+
+  it('makes policy-blocked probes keyboard-focusable, caps ProxyDetail primary buttons, and uses destructive disable styling', () => {
+    const blockedDetail = wrap(
+      <ProxyDetail
+        id='proxy-detail-blocked'
+        proxy={v6Row}
+        vms={[]}
+        vmById={new Map()}
+        ownerOf={new Map()}
+        ids={[]}
+        free={5}
+        bindable
+        dead={false}
+        local={false}
+        error=''
+        pending={emptyPending}
+        actions={{ ...noopActions, onAnthropicProbe: () => undefined }}
+      />
+    )
+    // 禁用态测通（行内）和测 Anthropic（详情）外层均带 tabindex="0" 以支持键盘聚焦阅读 Tooltip 原因
+    expect(blockedDetail).toMatch(
+      /<span[^>]*tabindex="0"[^>]*>[\s\S]*?<button[^>]*disabled=""[^>]*>[\s\S]*?测 Anthropic/
+    )
+    const blockedList = wrap(
+      <ProxyList
+        all={[v6Row]}
+        rows={[v6Row]}
+        vms={[]}
+        vmById={new Map()}
+        ownerOf={new Map()}
+        poolLimit={5}
+        query=''
+        onQuery={() => undefined}
+        filter='all'
+        onFilter={() => undefined}
+        regionText=''
+        onClearRegion={() => undefined}
+        sortKey='status'
+        sortDir='asc'
+        onSort={() => undefined}
+        onSortKey={() => undefined}
+        onSortDir={() => undefined}
+        hover={createProxyHover()}
+        dragVm=''
+        pending={emptyPending}
+        actions={{ ...noopActions, onProbe: () => undefined }}
+      />
+    )
+    expect(blockedList).toMatch(
+      /<span[^>]*tabindex="0"[^>]*>[\s\S]*?<button[^>]*disabled=""[^>]*aria-label="测通 V6"/
+    )
+
+    const socksDetail = wrap(
+      <ProxyDetail
+        id='proxy-detail-ok'
+        proxy={SOCKS_ONLY}
+        vms={[]}
+        vmById={new Map()}
+        ownerOf={new Map()}
+        ids={[]}
+        free={5}
+        bindable
+        dead={false}
+        local={false}
+        error=''
+        pending={emptyPending}
+        actions={{ ...noopActions, onAnthropicProbe: () => undefined }}
+      />
+    )
+    expect(socksDetail).toContain('测 Anthropic')
+    expect(socksDetail).toContain('更多')
+    expect(socksDetail).not.toContain('删除代理')
+    expect(socksDetail).not.toContain('编辑信息')
+
+    const barHtml = wrap(
+      <ProxyBatchBar
+        visibleProxies={sampleProxies}
+        selectedProxies={[sampleProxies[1]]}
+        hiddenSelectedCount={0}
+        perms={proxyBatchPermissions('admin')}
+        onSelectIds={() => undefined}
+        onClear={() => undefined}
+        onTrigger={() => undefined}
+        onExit={() => undefined}
+      />
+    )
+    expect(barHtml).toContain('清空已选')
+    const disableBtn = barHtml
+      .match(/<button\b[^>]*>[\s\S]*?<\/button>/g)
+      ?.find((b) => b.includes('禁用 ('))
+    expect(disableBtn).toContain('border-destructive/45')
+
+    const editHtml = wrap(
+      <ProxyEditDialog
+        proxy={sampleProxies[1]}
+        onOpenChange={() => undefined}
+      />
+    )
+    expect(editHtml).toContain('编辑代理')
+    expect(editHtml).toContain('保存修改')
   })
 })

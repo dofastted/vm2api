@@ -292,12 +292,12 @@ export function PoolsListPage() {
             刷新
           </Button>
           <Button
-            variant='outline'
+            variant='destructive-outline'
             size='sm'
             onClick={() => setResetConfirmOpen(true)}
             disabled={resetPresetsMut.isPending}
           >
-            <RotateCcw className='size-3.5' />
+            <RotateCcw className='size-3.5' aria-hidden='true' />
             恢复默认提示词池
           </Button>
           <Button size='sm' onClick={() => setCreateOpen(true)}>
@@ -548,6 +548,7 @@ export function PoolsListPage() {
                   setQueryText('')
                 }}
               >
+                <RotateCcw className='size-3.5' aria-hidden='true' />
                 重置筛选
               </Button>
             ) : null}
@@ -809,7 +810,7 @@ export function PoolsListPage() {
                       <Link
                         to='/pools/$poolId'
                         params={{ poolId: pool.id }}
-                        aria-label={`进入分组池 ${pool.name} 详情`}
+                        aria-label={`进入详情：${pool.name}`}
                       >
                         进入详情
                         <ArrowRight className='size-3.5' aria-hidden='true' />
@@ -889,8 +890,9 @@ export function PoolsListPage() {
         onOpenChange={setResetConfirmOpen}
         title='恢复默认提示词池'
         desc='将按默认模板恢复官方最简提示词池、完整官方提示词池与零注入池；已有成员、模型白名单、遮蔽开关与密钥绑定均保留。'
-        confirmText='确认恢复'
+        confirmText='恢复默认提示词池'
         cancelBtnText='取消'
+        destructive
         isLoading={resetPresetsMut.isPending}
         handleConfirm={() => resetPresetsMut.mutate()}
       />

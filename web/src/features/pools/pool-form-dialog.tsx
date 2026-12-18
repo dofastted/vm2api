@@ -1,19 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import type {
-  IntraTierStrategy,
   JevProfile,
   PoolRole,
-  PromptMaskMode,
   ProviderScope,
   SchedulerPool,
   SchedulerPoolDraft,
   SchedulerPoolMemberInput,
-  SessionOverflowPolicy,
-  SystemPromptMode,
-  SystemPromptPreset,
 } from '@/types/panel-pools'
-import { Lock, Plus, Search, Server, X } from 'lucide-react'
+import { Lock, Plus, RotateCcw, Search, Server, X } from 'lucide-react'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
@@ -36,45 +31,37 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Switch } from '@/components/ui/switch'
-import { Textarea } from '@/components/ui/textarea'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { geminiInventoryOptions } from '@/features/import/gemini-environments'
-import {
-  ZeroInjectConfirmDialog,
-  ZeroInjectNotice,
-} from '@/features/system/zero-inject-warning'
 import { vmsListQueryOptions } from '@/features/vm/queries'
 import { buildCandidates } from './members-tab'
 import { PoolModelSelector } from './pool-model-selector'
 import {
   buildPoolPayload,
   candidateMatchesProviderScope,
-  CLIENT_SYSTEM_POLICY_LABELS,
   createDefaultPoolDraft,
-  INTRA_TIER_STRATEGY_LABELS,
   isPromptLockedProvider,
   JEV_PROFILE_LABELS,
-  MACHINE_TTL_MAX_SECONDS,
-  MACHINE_TTL_MIN_SECONDS,
   NODE_TYPE_LABELS,
   POOL_LOCKED_DEFAULTS,
   POOL_ROLE_LABELS,
-  PROMPT_MASK_MODE_LABELS,
   poolToDraft,
   PRESET_PLAN_TAGS,
   PROVIDER_SCOPE_LABELS,
-  SESSION_OVERFLOW_POLICY_LABELS,
-  SESSION_TTL_MAX_SECONDS,
-  SESSION_TTL_MIN_SECONDS,
   slugifyPoolName,
-  SYSTEM_PROMPT_MAX_BYTES,
-  SYSTEM_PROMPT_MODE_LABELS,
-  SYSTEM_PROMPT_PRESET_LABELS,
   utf8ByteLength,
   validatePoolPromptPolicy,
 } from './pool-rules'
-import { TtlDurationInput } from './ttl-input'
+
+const LazyPoolFormTail = lazy(() =>
+  import('./pool-form-tail').then((m) => ({ default: m.PoolFormTail }))
+)
 
 const PROVIDERS: ProviderScope[] = [
   'anthropic',
@@ -90,20 +77,91 @@ const ROLES: PoolRole[] = [
   'downgrade',
   'dedicated',
 ]
-const PROMPT_MODES: SystemPromptMode[] = [
-  'official',
-  'zero_inject',
-  'override',
-  'append',
-  'passthrough',
-  'inherit_global',
-]
 const JEV_PROFILES: JevProfile[] = [
   'inherit_global',
   'enforce',
   'downgrade_only',
   'bypass_trusted',
 ]
+
+const COARSE_HIT =
+  'pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+
+const NUM_SPECS = {
+  sort_order: [-9999, 999999, 0],
+  session_busy_wait_ms: [0, 30000, 0],
+  session_queue_max: [1, 128, POOL_LOCKED_DEFAULTS.session_queue_max],
+  session_queue_timeout_ms: [
+    1000,
+    300000,
+    POOL_LOCKED_DEFAULTS.session_queue_timeout_ms,
+  ],
+} as const
+
+type NumFieldKey = keyof typeof NUM_SPECS
+type NumTexts = Record<NumFieldKey, string>
+
+function parseClampedInt(
+  raw: string,
+  [min, max, def]: readonly [number, number, number]
+): number {
+  const s = raw.trim()
+  const n = Number(s)
+  return s && Number.isFinite(n)
+    ? Math.min(max, Math.max(min, Math.trunc(n)))
+    : def
+}
+
+function numTextsFromDraft(d: SchedulerPoolDraft): NumTexts {
+  return {
+    sort_order: String(d.sort_order),
+    session_busy_wait_ms: String(d.session_busy_wait_ms),
+    session_queue_max: String(d.session_queue_max),
+    session_queue_timeout_ms: String(d.session_queue_timeout_ms),
+  }
+}
+
+function SelectField<T extends string>({
+  id,
+  label,
+  value,
+  disabled,
+  options,
+  labels,
+  onValueChange,
+  className,
+}: {
+  id: string
+  label: string
+  value: T
+  disabled?: boolean
+  options: readonly T[]
+  labels: Record<T, string>
+  onValueChange: (v: T) => void
+  className?: string
+}) {
+  return (
+    <div className={className ? `space-y-1.5 ${className}` : 'space-y-1.5'}>
+      <Label htmlFor={id}>{label}</Label>
+      <Select
+        value={value}
+        disabled={disabled}
+        onValueChange={(v) => onValueChange(v as T)}
+      >
+        <SelectTrigger id={id}>
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {options.map((opt) => (
+            <SelectItem key={opt} value={opt}>
+              {labels[opt]}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
+  )
+}
 
 export function PoolFormDialog({
   mode,
@@ -124,19 +182,24 @@ export function PoolFormDialog({
 }) {
   const defaultOverridesRef = useRef(defaultOverrides)
   defaultOverridesRef.current = defaultOverrides
-  const [draft, setDraft] = useState<SchedulerPoolDraft>(() =>
+  const [draft, setDraftRaw] = useState<SchedulerPoolDraft>(() =>
     createDefaultPoolDraft(defaultOverrides)
   )
   const [slugTouched, setSlugTouched] = useState(false)
   const [customTag, setCustomTag] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
+  const [discardOpen, setDiscardOpen] = useState(false)
   const [selectedNodeKeys, setSelectedNodeKeys] = useState<string[]>([])
   const [membersTouched, setMembersTouched] = useState(false)
   const [memberSearch, setMemberSearch] = useState('')
   const [nameTouched, setNameTouched] = useState(false)
   const [promptTouched, setPromptTouched] = useState(false)
   const [submitted, setSubmitted] = useState(false)
+  const [dirty, setDirty] = useState(false)
+  const [numTexts, setNumTexts] = useState<NumTexts>(() =>
+    numTextsFromDraft(createDefaultPoolDraft(defaultOverrides))
+  )
   const nameInputRef = useRef<HTMLInputElement>(null)
   const promptTextRef = useRef<HTMLTextAreaElement>(null)
   const errorAlertRef = useRef<HTMLDivElement>(null)
@@ -179,23 +242,57 @@ export function PoolFormDialog({
     setError(null)
     setCustomTag('')
     setZeroConfirmOpen(false)
+    setDiscardOpen(false)
     setMemberSearch('')
     setMembersTouched(false)
     setNameTouched(false)
     setPromptTouched(false)
     setSubmitted(false)
-    if (mode === 'edit' && initial) {
-      setDraft(poolToDraft(initial))
-      setSelectedNodeKeys(
-        (initial.members || []).map((m) => `${m.node_type}:${m.node_id}`)
-      )
-      setSlugTouched(true)
-    } else {
-      setDraft(createDefaultPoolDraft(defaultOverridesRef.current))
-      setSelectedNodeKeys([])
-      setSlugTouched(false)
-    }
+    setDirty(false)
+    const nextDraft =
+      mode === 'edit' && initial
+        ? poolToDraft(initial)
+        : createDefaultPoolDraft(defaultOverridesRef.current)
+    const nextKeys =
+      mode === 'edit' && initial
+        ? (initial.members || []).map((m) => `${m.node_type}:${m.node_id}`)
+        : []
+    setDraftRaw(nextDraft)
+    setSelectedNodeKeys(nextKeys)
+    setSlugTouched(mode === 'edit' && !!initial)
+    setNumTexts(numTextsFromDraft(nextDraft))
   }, [open, mode, initial])
+
+  const setDraft: typeof setDraftRaw = (next) => {
+    setDirty(true)
+    setDraftRaw(next)
+  }
+
+  const numInputProps = (key: NumFieldKey) => ({
+    value: numTexts[key],
+    onChange: (e: { target: { value: string } }) => {
+      setDirty(true)
+      setNumTexts((prev) => ({ ...prev, [key]: e.target.value }))
+    },
+    onBlur: () => {
+      const next =
+        key === 'session_busy_wait_ms' &&
+        draft.session_overflow_policy === 'spill_immediately'
+          ? 0
+          : parseClampedInt(numTexts[key], NUM_SPECS[key])
+      setNumTexts((prev) => ({ ...prev, [key]: String(next) }))
+      setDraftRaw((prev) => ({ ...prev, [key]: next }))
+    },
+  })
+
+  const requestClose = () => {
+    if (pending) return
+    if (dirty) {
+      setDiscardOpen(true)
+      return
+    }
+    onOpenChange(false)
+  }
 
   const promptLocked = isPromptLockedProvider(draft.provider_scope)
   const promptValidation = validatePoolPromptPolicy({
@@ -239,6 +336,7 @@ export function PoolFormDialog({
   }
 
   const toggleMemberKey = (nodeKey: string) => {
+    setDirty(true)
     setMembersTouched(true)
     setSelectedNodeKeys((prev) =>
       prev.includes(nodeKey)
@@ -249,11 +347,13 @@ export function PoolFormDialog({
 
   const selectAllPlatformMembers = () => {
     const allKeys = platformCandidates.map((c) => c.node_key)
+    setDirty(true)
     setMembersTouched(true)
     setSelectedNodeKeys((prev) => [...new Set([...prev, ...allKeys])])
   }
 
   const clearSelectedMembers = () => {
+    setDirty(true)
     setMembersTouched(true)
     setSelectedNodeKeys([])
   }
@@ -278,9 +378,32 @@ export function PoolFormDialog({
     setCustomTag('')
   }
 
+  const resolveNumericDraft = (): SchedulerPoolDraft => ({
+    ...draft,
+    sort_order: parseClampedInt(numTexts.sort_order, NUM_SPECS.sort_order),
+    session_busy_wait_ms:
+      draft.session_overflow_policy === 'spill_immediately'
+        ? 0
+        : parseClampedInt(
+            numTexts.session_busy_wait_ms,
+            NUM_SPECS.session_busy_wait_ms
+          ),
+    session_queue_max: parseClampedInt(
+      numTexts.session_queue_max,
+      NUM_SPECS.session_queue_max
+    ),
+    session_queue_timeout_ms: parseClampedInt(
+      numTexts.session_queue_timeout_ms,
+      NUM_SPECS.session_queue_timeout_ms
+    ),
+  })
+
   const submitPayload = () => {
     try {
-      const payload = buildPoolPayload(draft)
+      const normalizedDraft = resolveNumericDraft()
+      setDraftRaw(normalizedDraft)
+      setNumTexts(numTextsFromDraft(normalizedDraft))
+      const payload = buildPoolPayload(normalizedDraft)
       if (mode === 'create' ? selectedNodeKeys.length > 0 : membersTouched) {
         const existingMap = new Map(
           (initial?.members || []).map((m) => [
@@ -357,7 +480,16 @@ export function PoolFormDialog({
 
   return (
     <>
-      <Dialog open={open} onOpenChange={(v) => !pending && onOpenChange(v)}>
+      <Dialog
+        open={open}
+        onOpenChange={(v) => {
+          if (v) {
+            if (!pending) onOpenChange(true)
+            return
+          }
+          requestClose()
+        }}
+      >
         <DialogContent className='flex max-h-[90dvh] flex-col overflow-hidden sm:max-w-2xl'>
           <DialogHeader>
             <DialogTitle>
@@ -442,91 +574,47 @@ export function PoolFormDialog({
                   />
                 </div>
 
-                <div className='space-y-1.5'>
-                  <Label htmlFor='pool-form-provider'>Provider 范围 *</Label>
-                  <Select
-                    value={draft.provider_scope}
-                    disabled={pending}
-                    onValueChange={(v) =>
-                      handleProviderChange(v as ProviderScope)
-                    }
-                  >
-                    <SelectTrigger id='pool-form-provider'>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {PROVIDERS.map((scope) => (
-                        <SelectItem key={scope} value={scope}>
-                          {PROVIDER_SCOPE_LABELS[scope]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
+                <SelectField
+                  id='pool-form-provider'
+                  label='Provider 范围 *'
+                  value={draft.provider_scope}
+                  disabled={pending}
+                  options={PROVIDERS}
+                  labels={PROVIDER_SCOPE_LABELS}
+                  onValueChange={handleProviderChange}
+                />
 
-                <div className='space-y-1.5'>
-                  <Label htmlFor='pool-form-role'>池角色</Label>
-                  <Select
-                    value={draft.pool_role}
-                    disabled={pending}
-                    onValueChange={(v) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        pool_role: v as PoolRole,
-                      }))
-                    }
-                  >
-                    <SelectTrigger id='pool-form-role'>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {ROLES.map((role) => (
-                        <SelectItem key={role} value={role}>
-                          {POOL_ROLE_LABELS[role]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
+                <SelectField
+                  id='pool-form-role'
+                  label='池角色'
+                  value={draft.pool_role}
+                  disabled={pending}
+                  options={ROLES}
+                  labels={POOL_ROLE_LABELS}
+                  onValueChange={(pool_role) =>
+                    setDraft((prev) => ({ ...prev, pool_role }))
+                  }
+                />
 
-                <div className='space-y-1.5'>
-                  <Label htmlFor='pool-form-jev'>JEV 前置拦截策略</Label>
-                  <Select
-                    value={draft.jev_profile}
-                    disabled={pending}
-                    onValueChange={(v) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        jev_profile: v as JevProfile,
-                      }))
-                    }
-                  >
-                    <SelectTrigger id='pool-form-jev'>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {JEV_PROFILES.map((profile) => (
-                        <SelectItem key={profile} value={profile}>
-                          {JEV_PROFILE_LABELS[profile]}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
+                <SelectField
+                  id='pool-form-jev'
+                  label='JEV 前置拦截策略'
+                  value={draft.jev_profile}
+                  disabled={pending}
+                  options={JEV_PROFILES}
+                  labels={JEV_PROFILE_LABELS}
+                  onValueChange={(jev_profile) =>
+                    setDraft((prev) => ({ ...prev, jev_profile }))
+                  }
+                />
 
                 <div className='space-y-1.5'>
                   <Label htmlFor='pool-form-sort'>展示排序号</Label>
                   <Input
                     id='pool-form-sort'
                     type='number'
-                    value={draft.sort_order}
                     disabled={pending}
-                    onChange={(e) =>
-                      setDraft((prev) => ({
-                        ...prev,
-                        sort_order: Number(e.target.value) || 0,
-                      }))
-                    }
+                    {...numInputProps('sort_order')}
                   />
                 </div>
 
@@ -549,44 +637,42 @@ export function PoolFormDialog({
 
               {/* 平台入池账号与可用模型范围 */}
               <fieldset className='space-y-2.5 rounded-lg border p-3'>
-                <div className='flex flex-wrap items-center justify-between gap-2'>
-                  <legend className='flex items-center gap-1.5 text-xs font-medium'>
-                    <Server
-                      className='size-3.5 text-muted-foreground'
-                      aria-hidden='true'
-                    />
-                    入池账号 / 槽位选择（
-                    {PROVIDER_SCOPE_LABELS[draft.provider_scope]}）
-                    <Badge
-                      variant='secondary'
-                      className='font-mono text-[10px] tabular-nums'
-                    >
-                      已选 {selectedNodeKeys.length} /{' '}
-                      {platformCandidates.length}
-                    </Badge>
-                  </legend>
-                  <div className='flex items-center gap-1.5'>
-                    <Button
-                      type='button'
-                      size='sm'
-                      variant='outline'
-                      className='h-6 px-2 text-[11px]'
-                      disabled={pending || platformCandidates.length === 0}
-                      onClick={selectAllPlatformMembers}
-                    >
-                      全选当前平台
-                    </Button>
-                    <Button
-                      type='button'
-                      size='sm'
-                      variant='ghost'
-                      className='h-6 px-2 text-[11px]'
-                      disabled={pending || selectedNodeKeys.length === 0}
-                      onClick={clearSelectedMembers}
-                    >
-                      清空
-                    </Button>
-                  </div>
+                <legend className='flex items-center gap-1.5 text-xs font-medium'>
+                  <Server
+                    className='size-3.5 text-muted-foreground'
+                    aria-hidden='true'
+                  />
+                  入池账号 / 槽位选择（
+                  {PROVIDER_SCOPE_LABELS[draft.provider_scope]}）
+                  <Badge
+                    variant='secondary'
+                    className='font-mono text-[10px] tabular-nums'
+                  >
+                    已选 {selectedNodeKeys.length} / {platformCandidates.length}
+                  </Badge>
+                </legend>
+                <div className='flex flex-wrap items-center justify-end gap-1.5'>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='outline'
+                    className='h-6 px-2 text-[11px]'
+                    disabled={pending || platformCandidates.length === 0}
+                    onClick={selectAllPlatformMembers}
+                  >
+                    全选当前平台
+                  </Button>
+                  <Button
+                    type='button'
+                    size='sm'
+                    variant='ghost'
+                    className='h-6 px-2 text-[11px]'
+                    disabled={pending || selectedNodeKeys.length === 0}
+                    onClick={clearSelectedMembers}
+                  >
+                    <RotateCcw className='size-3' aria-hidden='true' />
+                    清空已选
+                  </Button>
                 </div>
 
                 <div className='relative'>
@@ -602,6 +688,15 @@ export function PoolFormDialog({
                     className='h-7 pl-8 text-xs'
                     disabled={pending}
                     onChange={(e) => setMemberSearch(e.target.value)}
+                    onKeyDown={(event) => {
+                      if (
+                        event.key === 'Enter' &&
+                        !event.nativeEvent.isComposing &&
+                        event.keyCode !== 229
+                      ) {
+                        event.preventDefault()
+                      }
+                    }}
                   />
                 </div>
 
@@ -691,7 +786,7 @@ export function PoolFormDialog({
                         aria-pressed={active}
                         disabled={pending}
                         onClick={() => toggleTag(tag)}
-                        className={`relative min-h-6 cursor-pointer rounded-md border px-2 py-0.5 font-mono text-xs transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2 ${
+                        className={`relative min-h-6 cursor-pointer rounded-md border px-2 py-0.5 font-mono text-xs transition-colors ${COARSE_HIT} ${
                           active
                             ? 'border-primary bg-primary text-primary-foreground'
                             : 'border-border bg-background text-muted-foreground hover:border-primary/50 hover:text-foreground'
@@ -705,23 +800,32 @@ export function PoolFormDialog({
                 {draft.plan_tags.filter(
                   (t) => !(PRESET_PLAN_TAGS as readonly string[]).includes(t)
                 ).length > 0 ? (
-                  <div className='flex flex-wrap gap-1.5 pt-1'>
+                  <div className='flex flex-wrap gap-2.5 gap-y-2 pt-1 pointer-coarse:gap-3.5 pointer-coarse:gap-y-3'>
                     {draft.plan_tags
                       .filter(
                         (t) =>
                           !(PRESET_PLAN_TAGS as readonly string[]).includes(t)
                       )
                       .map((tag) => (
-                        <Badge key={tag} variant='secondary' className='gap-1'>
+                        <Badge
+                          key={tag}
+                          variant='secondary'
+                          className='h-6 gap-1 overflow-visible py-0 ps-2 pe-0.5'
+                        >
                           {tag}
-                          <button
-                            type='button'
-                            aria-label={`移除标签 ${tag}`}
-                            className='relative inline-flex size-4 cursor-pointer items-center justify-center rounded-xs after:absolute after:top-1/2 after:left-1/2 after:min-h-6 after:min-w-6 after:-translate-x-1/2 after:-translate-y-1/2 hover:text-destructive pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
-                            onClick={() => toggleTag(tag)}
-                          >
-                            <X className='size-3' aria-hidden='true' />
-                          </button>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <button
+                                type='button'
+                                aria-label={`移除标签 ${tag}`}
+                                className={`relative inline-flex size-6 cursor-pointer items-center justify-center rounded-xs text-muted-foreground transition-colors hover:text-destructive ${COARSE_HIT}`}
+                                onClick={() => toggleTag(tag)}
+                              >
+                                <X className='size-3' aria-hidden='true' />
+                              </button>
+                            </TooltipTrigger>
+                            <TooltipContent>移除标签</TooltipContent>
+                          </Tooltip>
                         </Badge>
                       ))}
                   </div>
@@ -748,491 +852,36 @@ export function PoolFormDialog({
                     onClick={addCustomTag}
                   >
                     <Plus className='size-3.5' aria-hidden='true' />
-                    添加
+                    添加标签
                   </Button>
                 </div>
               </fieldset>
 
-              {/* System Prompt 策略（OpenAI / Google 强锁 passthrough） */}
-              <fieldset className='space-y-3 rounded-lg border p-3'>
-                <div className='flex items-center justify-between gap-2'>
-                  <legend className='text-xs font-medium'>
-                    System Prompt 策略
-                  </legend>
-                  {promptLocked ? (
-                    <Badge
-                      variant='outline'
-                      className='gap-1 text-muted-foreground'
-                    >
-                      <Lock className='size-3' />
-                      已锁定透传
-                    </Badge>
-                  ) : null}
-                </div>
-                {promptLocked ? (
-                  <Alert>
-                    <Lock className='size-4' />
-                    <AlertTitle>
-                      OpenAI / Google 分组池不使用 System Prompt 注入（恒透传）
-                    </AlertTitle>
-                    <AlertDescription>
-                      当前选择为 {PROVIDER_SCOPE_LABELS[draft.provider_scope]}
-                      ，后端强制锁定{' '}
-                      <code className='font-mono'>
-                        system_prompt_mode = &apos;passthrough&apos;
-                      </code>
-                      ，不做池级 system 改写。
-                    </AlertDescription>
-                  </Alert>
-                ) : (
-                  <div className='space-y-3'>
-                    {draft.provider_scope === 'mixed' ||
-                    draft.provider_scope === 'api' ? (
-                      <p className='text-xs text-muted-foreground'>
-                        提示：混合 / API 池的 System Prompt 策略仅对路由至
-                        Anthropic 节点的请求生效，OpenAI / Google
-                        节点恒定原样透传。
-                      </p>
-                    ) : null}
-                    <div className='grid gap-3 sm:grid-cols-2'>
-                      <div className='space-y-1.5'>
-                        <Label htmlFor='pool-form-prompt-mode'>策略模式</Label>
-                        <Select
-                          value={draft.system_prompt_mode}
-                          disabled={pending}
-                          onValueChange={(v) =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              system_prompt_mode: v as SystemPromptMode,
-                            }))
-                          }
-                        >
-                          <SelectTrigger id='pool-form-prompt-mode'>
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {PROMPT_MODES.map((m) => (
-                              <SelectItem key={m} value={m}>
-                                {SYSTEM_PROMPT_MODE_LABELS[m]}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                        {draft.system_prompt_mode === 'inherit_global' ? (
-                          <p className='text-[11px] text-muted-foreground'>
-                            使用虚拟机/系统管理中的全局提示词版本；仅选显式池策略时才按本池配置覆写。
-                          </p>
-                        ) : null}
-                      </div>
-                      {draft.system_prompt_mode === 'official' ? (
-                        <div className='space-y-1.5'>
-                          <Label htmlFor='pool-form-prompt-preset'>
-                            官方预设
-                          </Label>
-                          <Select
-                            value={draft.system_prompt_preset}
-                            disabled={pending}
-                            onValueChange={(v) =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                system_prompt_preset: v as SystemPromptPreset,
-                              }))
-                            }
-                          >
-                            <SelectTrigger id='pool-form-prompt-preset'>
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {(['official_full', 'official'] as const).map(
-                                (preset) => (
-                                  <SelectItem key={preset} value={preset}>
-                                    {SYSTEM_PROMPT_PRESET_LABELS[preset]}
-                                  </SelectItem>
-                                )
-                              )}
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      ) : null}
-                      {draft.system_prompt_mode === 'override' ? (
-                        <div className='space-y-1.5'>
-                          <Label htmlFor='pool-form-client-policy'>
-                            客户端 system 合并方式
-                          </Label>
-                          <Select
-                            value={draft.client_system_policy}
-                            disabled={pending}
-                            onValueChange={(v) =>
-                              setDraft((prev) => ({
-                                ...prev,
-                                client_system_policy:
-                                  v as SchedulerPoolDraft['client_system_policy'],
-                              }))
-                            }
-                          >
-                            <SelectTrigger id='pool-form-client-policy'>
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              {(
-                                [
-                                  'prepend_pool',
-                                  'append_pool',
-                                  'replace_client',
-                                ] as const
-                              ).map((pol) => (
-                                <SelectItem key={pol} value={pol}>
-                                  {CLIENT_SYSTEM_POLICY_LABELS[pol]}
-                                </SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                        </div>
-                      ) : null}
-                      <div className='space-y-1.5 sm:col-span-2'>
-                        <Label htmlFor='pool-form-prompt-mask'>
-                          回包提示词遮蔽与计费扣除（池成员 &gt; 池级 &gt; 槽位
-                          &gt; /system 全局）
-                        </Label>
-                        <Select
-                          value={draft.prompt_mask_mode}
-                          disabled={pending}
-                          onValueChange={(v) =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              prompt_mask_mode: v as PromptMaskMode,
-                            }))
-                          }
-                        >
-                          <SelectTrigger id='pool-form-prompt-mask'>
-                            <SelectValue />
-                          </SelectTrigger>
-                          <SelectContent>
-                            {(['inherit', 'on', 'off'] as const).map((m) => (
-                              <SelectItem key={m} value={m}>
-                                {PROMPT_MASK_MODE_LABELS[m]}
-                              </SelectItem>
-                            ))}
-                          </SelectContent>
-                        </Select>
-                      </div>
-                    </div>
-                    {draft.system_prompt_mode === 'zero_inject' ? (
-                      <ZeroInjectNotice />
-                    ) : null}
-                    {draft.system_prompt_mode === 'override' ||
-                    draft.system_prompt_mode === 'append' ? (
-                      <div className='space-y-1.5'>
-                        <div className='flex items-center justify-between text-xs'>
-                          <Label htmlFor='pool-form-prompt-text'>
-                            提示词正文
-                          </Label>
-                          <span
-                            className={`font-mono tabular-nums ${
-                              promptBytes > SYSTEM_PROMPT_MAX_BYTES
-                                ? 'font-semibold text-destructive'
-                                : 'text-muted-foreground'
-                            }`}
-                          >
-                            {promptBytes.toLocaleString()} /{' '}
-                            {SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} B (64
-                            KiB)
-                          </span>
-                        </div>
-                        <Textarea
-                          ref={promptTextRef}
-                          id='pool-form-prompt-text'
-                          rows={4}
-                          className='[field-sizing:content] max-h-64 min-h-24 w-full'
-                          disabled={pending}
-                          aria-invalid={showPromptError ? 'true' : 'false'}
-                          aria-describedby={
-                            showPromptError && promptValidation.message
-                              ? 'pool-form-prompt-error'
-                              : undefined
-                          }
-                          placeholder='输入作用于本池 Anthropic 节点的 System Prompt 正文…'
-                          value={draft.system_prompt_text}
-                          onBlur={() => setPromptTouched(true)}
-                          onChange={(e) =>
-                            setDraft((prev) => ({
-                              ...prev,
-                              system_prompt_text: e.target.value,
-                            }))
-                          }
-                        />
-                        {showPromptError && promptValidation.message ? (
-                          <p
-                            id='pool-form-prompt-error'
-                            className='text-xs text-destructive'
-                          >
-                            {promptValidation.message}
-                          </p>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </div>
-                )}
-              </fieldset>
-
-              {/* 粘性、单会话门闩与溢出默认参数（v4 锁定基线） */}
-              <section className='space-y-3 rounded-lg border p-3'>
-                <div className='text-sm font-medium'>
-                  粘性、溢出与成员独占参数（v4 锁定默认值）
-                </div>
-                <div className='grid gap-3 sm:grid-cols-2'>
-                  <div className='space-y-1.5 sm:col-span-2'>
-                    <Label htmlFor='pool-form-machine-ttl'>
-                      设备粘性 TTL（默认 7 天）
-                    </Label>
-                    <TtlDurationInput
-                      id='pool-form-machine-ttl'
-                      seconds={draft.machine_ttl_seconds}
-                      minSeconds={MACHINE_TTL_MIN_SECONDS}
-                      maxSeconds={MACHINE_TTL_MAX_SECONDS}
-                      preferredUnit='days'
-                      presets={[86400, 259200, 604800, 1209600, 2592000]}
-                      disabled={pending}
-                      onChange={(machine_ttl_seconds) =>
-                        setDraft((prev) => ({ ...prev, machine_ttl_seconds }))
-                      }
-                    />
-                  </div>
-                  <div className='space-y-1.5 sm:col-span-2'>
-                    <Label htmlFor='pool-form-session-ttl'>
-                      会话粘性 TTL（默认 24 小时）
-                    </Label>
-                    <TtlDurationInput
-                      id='pool-form-session-ttl'
-                      seconds={draft.session_ttl_seconds}
-                      minSeconds={SESSION_TTL_MIN_SECONDS}
-                      maxSeconds={SESSION_TTL_MAX_SECONDS}
-                      preferredUnit='hours'
-                      presets={[3600, 21600, 86400, 259200, 604800]}
-                      disabled={pending}
-                      onChange={(session_ttl_seconds) =>
-                        setDraft((prev) => ({ ...prev, session_ttl_seconds }))
-                      }
-                    />
-                  </div>
-                  <div className='space-y-1.5'>
-                    <Label htmlFor='pool-form-intra-strategy'>
-                      同优先级调度策略
-                    </Label>
-                    <Select
-                      value={draft.intra_tier_strategy}
-                      disabled={pending}
-                      onValueChange={(v) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          intra_tier_strategy: v as IntraTierStrategy,
-                        }))
-                      }
-                    >
-                      <SelectTrigger id='pool-form-intra-strategy'>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {(
-                          [
-                            'inherit',
-                            'balanced',
-                            'fill',
-                            'cache_first',
-                            'ordered',
-                            'least_inflight_swrr',
-                          ] as const
-                        ).map((s) => (
-                          <SelectItem key={s} value={s}>
-                            {INTRA_TIER_STRATEGY_LABELS[s]}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  {draft.intra_tier_strategy === 'cache_first' ||
-                  draft.intra_tier_strategy === 'inherit' ? (
-                    <div className='space-y-1.5 sm:col-span-2'>
-                      <Label htmlFor='pool-form-idle-first-window'>
-                        无绑定会话空闲优先窗口（秒，0–86400，留空跟随全局；仅在生效策略为
-                        cache_first 时生效，未设全局时 Claude / Google /
-                        混合池默认 300、其他池为 0；0 关闭）
-                      </Label>
-                      <Input
-                        id='pool-form-idle-first-window'
-                        type='number'
-                        min={0}
-                        max={86400}
-                        step={60}
-                        disabled={pending}
-                        placeholder='留空跟随全局（Claude / Google / 混合池默认 300）'
-                        value={
-                          draft.unbound_idle_first_window_seconds == null
-                            ? ''
-                            : String(draft.unbound_idle_first_window_seconds)
-                        }
-                        onChange={(e) => {
-                          const raw = e.target.value.trim()
-                          setDraft((prev) => ({
-                            ...prev,
-                            unbound_idle_first_window_seconds:
-                              raw === ''
-                                ? null
-                                : Math.min(
-                                    86400,
-                                    Math.max(0, Math.trunc(Number(raw) || 0))
-                                  ),
-                          }))
-                        }}
-                      />
-                    </div>
-                  ) : null}
-                  <div className='space-y-1.5'>
-                    <Label htmlFor='pool-form-overflow'>
-                      场景 C 单机占满溢出策略
-                    </Label>
-                    <Select
-                      value={draft.session_overflow_policy}
-                      disabled={pending}
-                      onValueChange={(v) => {
-                        const policy = v as SessionOverflowPolicy
-                        setDraft((prev) => ({
-                          ...prev,
-                          session_overflow_policy: policy,
-                          session_busy_wait_ms:
-                            policy === 'spill_immediately'
-                              ? 0
-                              : prev.session_busy_wait_ms || 3000,
-                        }))
-                      }}
-                    >
-                      <SelectTrigger id='pool-form-overflow'>
-                        <SelectValue />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {(
-                          [
-                            'spill_immediately',
-                            'wait_then_spill',
-                            'strict',
-                          ] as const
-                        ).map((policy) => (
-                          <SelectItem key={policy} value={policy}>
-                            {SESSION_OVERFLOW_POLICY_LABELS[policy]}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className='space-y-1.5'>
-                    <Label htmlFor='pool-form-busy-wait'>
-                      单机占满等待上限 (ms)
-                    </Label>
-                    <Input
-                      id='pool-form-busy-wait'
-                      type='number'
-                      min={0}
-                      max={30000}
-                      step={500}
-                      disabled={
-                        pending ||
-                        draft.session_overflow_policy === 'spill_immediately'
-                      }
-                      value={
-                        draft.session_overflow_policy === 'spill_immediately'
-                          ? 0
-                          : draft.session_busy_wait_ms
-                      }
-                      onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          session_busy_wait_ms: Number(e.target.value) || 0,
-                        }))
-                      }
-                    />
-                  </div>
-                  <div className='space-y-1.5'>
-                    <Label htmlFor='pool-form-gate-max'>
-                      SessionGate 队列深度（默认{' '}
-                      {POOL_LOCKED_DEFAULTS.session_queue_max}）
-                    </Label>
-                    <Input
-                      id='pool-form-gate-max'
-                      type='number'
-                      min={1}
-                      max={128}
-                      disabled={pending}
-                      value={draft.session_queue_max}
-                      onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          session_queue_max: Number(e.target.value) || 16,
-                        }))
-                      }
-                    />
-                  </div>
-                  <div className='space-y-1.5'>
-                    <Label htmlFor='pool-form-gate-timeout'>
-                      SessionGate 等待超时 ms（默认{' '}
-                      {POOL_LOCKED_DEFAULTS.session_queue_timeout_ms}）
-                    </Label>
-                    <Input
-                      id='pool-form-gate-timeout'
-                      type='number'
-                      min={1000}
-                      max={300000}
-                      step={1000}
-                      disabled={pending}
-                      value={draft.session_queue_timeout_ms}
-                      onChange={(e) =>
-                        setDraft((prev) => ({
-                          ...prev,
-                          session_queue_timeout_ms:
-                            Number(e.target.value) || 60000,
-                        }))
-                      }
-                    />
-                  </div>
-                </div>
-
-                <div className='flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2.5'>
-                  <div>
-                    <Label htmlFor='pool-form-exclusive'>
-                      成员独占（exclusive_members）
-                    </Label>
-                    <p className='text-xs text-muted-foreground'>
-                      默认关闭（false），允许 Anthropic CRAG VM 跨不同 Prompt
-                      池复用并在添加时给出风控警告（D1）；开启后本池成员不可再加入其他池。
-                    </p>
-                  </div>
-                  <Switch
-                    id='pool-form-exclusive'
-                    checked={draft.exclusive_members}
-                    disabled={pending}
-                    onCheckedChange={(exclusive_members) =>
-                      setDraft((prev) => ({ ...prev, exclusive_members }))
-                    }
+              {open ? (
+                <Suspense fallback={null}>
+                  <LazyPoolFormTail
+                    mode={mode}
+                    draft={draft}
+                    pending={pending}
+                    promptLocked={promptLocked}
+                    promptValidation={promptValidation}
+                    promptBytes={promptBytes}
+                    showPromptError={showPromptError}
+                    promptTextRef={promptTextRef}
+                    lockIcon={<Lock className='size-3.5 shrink-0' />}
+                    SelectField={SelectField}
+                    setPromptTouched={setPromptTouched}
+                    setDraft={setDraft}
+                    numTexts={numTexts}
+                    setNumTexts={setNumTexts}
+                    numInputProps={numInputProps}
+                    parseClampedInt={parseClampedInt}
+                    zeroConfirmOpen={zeroConfirmOpen}
+                    setZeroConfirmOpen={setZeroConfirmOpen}
+                    onZeroConfirm={submitPayload}
                   />
-                </div>
-
-                <div className='flex items-center justify-between gap-4 rounded-md border bg-muted/20 px-3 py-2.5'>
-                  <div>
-                    <Label htmlFor='pool-form-enabled'>启用该分组池</Label>
-                    <p className='text-xs text-muted-foreground'>
-                      停用后绑定该池的严格密钥将 Fail-Closed 返回
-                      403，不会放宽到全局。
-                    </p>
-                  </div>
-                  <Switch
-                    id='pool-form-enabled'
-                    checked={draft.enabled}
-                    disabled={pending}
-                    onCheckedChange={(enabled) =>
-                      setDraft((prev) => ({ ...prev, enabled }))
-                    }
-                  />
-                </div>
-              </section>
+                </Suspense>
+              ) : null}
             </div>
 
             <DialogFooter>
@@ -1240,7 +889,7 @@ export function PoolFormDialog({
                 type='button'
                 variant='outline'
                 disabled={pending}
-                onClick={() => onOpenChange(false)}
+                onClick={requestClose}
               >
                 取消
               </Button>
@@ -1251,13 +900,18 @@ export function PoolFormDialog({
           </form>
         </DialogContent>
       </Dialog>
-      <ZeroInjectConfirmDialog
-        open={zeroConfirmOpen}
-        onOpenChange={setZeroConfirmOpen}
-        confirmLabel={
-          mode === 'create' ? '已知晓风险，确认创建' : '已知晓风险，确认保存'
-        }
-        onConfirm={submitPayload}
+      <ConfirmDialog
+        open={discardOpen}
+        onOpenChange={setDiscardOpen}
+        title='放弃未保存的改动？'
+        desc='分组池表单里有改动尚未保存，关闭后修改将丢失。'
+        confirmText='放弃并关闭'
+        cancelBtnText='继续编辑'
+        destructive
+        handleConfirm={() => {
+          setDiscardOpen(false)
+          onOpenChange(false)
+        }}
       />
     </>
   )

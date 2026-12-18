@@ -1,9 +1,15 @@
 import { useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  queryOptions,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query'
 import type {
   ClusterApiNode,
   DockerContainer,
   DockerContainerInput,
+  DockerInfo,
   DockerInstallJob,
   DockerLogs,
 } from '@/types/panel-cluster'
@@ -11,7 +17,6 @@ import type { Vm } from '@/types/panel-vm'
 import {
   MoreHorizontal,
   Play,
-  PowerOff,
   RotateCw,
   ScrollText,
   Trash2,
@@ -44,13 +49,38 @@ import {
 } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
-import {
-  CLUSTER_NODES_KEY,
-  dockerContainersQueryOptions,
-  dockerInfoQueryOptions,
-  jsonBody,
-} from '@/features/cluster/queries'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+
+const CLUSTER_NODES_KEY = ['panel', 'cluster', 'nodes'] as const
+
+function dockerInfoQueryOptions(nodeId: string, enabled: boolean) {
+  return queryOptions({
+    queryKey: ['panel', 'cluster', nodeId, 'docker', 'info'] as const,
+    queryFn: () =>
+      api<DockerInfo>(`/api/panel/cluster/nodes/${nodeId}/docker/info`),
+    enabled,
+    retry: false,
+  })
+}
+
+function dockerContainersQueryOptions(nodeId: string, enabled: boolean) {
+  return queryOptions({
+    queryKey: ['panel', 'cluster', nodeId, 'docker', 'containers'] as const,
+    queryFn: () =>
+      api<{ items: DockerContainer[] }>(
+        `/api/panel/cluster/nodes/${nodeId}/docker/containers`
+      ).then((d) => d.items),
+    enabled,
+    refetchInterval: enabled ? 5000 : false,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: false,
+    retry: false,
+  })
+}
+
+function jsonBody(body: unknown): RequestInit {
+  return { method: 'POST', body: JSON.stringify(body) }
+}
 
 const STATE_TONE: Record<string, { key: string; cls: string; text: string }> = {
   running: { key: 'ok', cls: 'ok', text: '运行中' },
@@ -64,6 +94,61 @@ const STATE_TONE: Record<string, { key: string; cls: string; text: string }> = {
 /** 与节点槽位容器名一致：`vm-14` → `kin-14`。 */
 function slotContainerName(vmId: string) {
   return `kin-${vmId.replace(/^vm-/, '')}`
+}
+
+type ContainerAction = 'start' | 'stop' | 'restart' | 'remove'
+
+function PowerIcon() {
+  return (
+    <svg
+      xmlns='http://www.w3.org/2000/svg'
+      viewBox='0 0 24 24'
+      fill='none'
+      stroke='currentColor'
+      strokeWidth='2'
+      strokeLinecap='round'
+      strokeLinejoin='round'
+      aria-hidden='true'
+      className='size-3.5'
+    >
+      <path d='M12 2v10' />
+      <path d='M18.4 6.6a9 9 0 1 1-12.77.04' />
+    </svg>
+  )
+}
+
+type ConfirmContainerTarget = {
+  id: string
+  name: string
+  act: Exclude<ContainerAction, 'start'>
+}
+
+const ACTION_CONFIRM: Record<
+  Exclude<ContainerAction, 'start'>,
+  { verb: string; desc: (t: ConfirmContainerTarget) => string }
+> = {
+  stop: {
+    verb: '停止',
+    desc: (t) =>
+      `将停止容器 ${t.name}（${t.id.slice(0, 12)}），内部服务将中断，确认停止？`,
+  },
+  restart: {
+    verb: '重启',
+    desc: (t) =>
+      `将重启容器 ${t.name}（${t.id.slice(0, 12)}），运行中的连接会被中断，确认重启？`,
+  },
+  remove: {
+    verb: '删除',
+    desc: (t) =>
+      `强制删除容器 ${t.name}（${t.id.slice(0, 12)}）及其匿名卷，远端立即生效且不可恢复。`,
+  },
+}
+
+const ACTION_SUCCESS_VERB: Record<ContainerAction, string> = {
+  start: '启动',
+  stop: '停止',
+  restart: '重启',
+  remove: '删除',
 }
 
 /** 槽位已登记但节点上还没有容器时，Docker 表仍要能看到它。 */
@@ -93,29 +178,55 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
   const containers = useQuery(dockerContainersQueryOptions(node.id, dockerOk))
   const slots = useQuery(vmsListQueryOptions())
   const [logsFor, setLogsFor] = useState<string | null>(null)
-  const [removeTarget, setRemoveTarget] = useState<string | null>(null)
+  const [confirmTarget, setConfirmTarget] =
+    useState<ConfirmContainerTarget | null>(null)
+  const [pendingOps, setPendingOps] = useState<Record<string, boolean>>({})
   const base = `/api/panel/cluster/nodes/${node.id}/docker`
   const refresh = () =>
     qc.invalidateQueries({ queryKey: ['panel', 'cluster', node.id, 'docker'] })
 
-  const action = useMutation({
-    mutationFn: ({ id, act }: { id: string; act: string }) =>
-      act === 'remove'
+  const opKey = (id: string, act: ContainerAction) => `${act}:${id}`
+  const isRowBusy = (id: string) =>
+    Object.entries(pendingOps).some(([k, v]) => v && k.endsWith(`:${id}`))
+
+  const runAction = async ({
+    id,
+    name,
+    act,
+  }: {
+    id: string
+    name: string
+    act: ContainerAction
+  }) => {
+    const key = opKey(id, act)
+    if (pendingOps[key]) return
+    setPendingOps((prev) => ({ ...prev, [key]: true }))
+    try {
+      await (act === 'remove'
         ? api(`${base}/containers/${encodeURIComponent(id)}`, {
             method: 'DELETE',
           })
         : api(`${base}/containers/${encodeURIComponent(id)}/${act}`, {
             method: 'POST',
-          }),
-    onSuccess: (_data, vars) => {
-      if (vars.act === 'remove') {
-        if (logsFor === vars.id) setLogsFor(null)
-        setRemoveTarget(null)
+          }))
+      toast.success(`已${ACTION_SUCCESS_VERB[act]}容器「${name}」`)
+      if (act === 'remove' && logsFor === id) {
+        setLogsFor(null)
       }
-      return refresh()
-    },
-    onError: (err) => toast.error(err.message),
-  })
+      setConfirmTarget((prev) =>
+        prev && prev.id === id && prev.act === act ? null : prev
+      )
+      await refresh()
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setPendingOps((prev) => {
+        const next = { ...prev }
+        delete next[key]
+        return next
+      })
+    }
+  }
 
   const install = useMutation({
     mutationFn: () =>
@@ -255,7 +366,7 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
                 // A crash-looping container reports `restarting`; it still needs 停止, not 启动.
                 const running =
                   c.state === 'running' || c.state === 'restarting'
-                const busy = action.isPending && action.variables?.id === c.id
+                const busy = isRowBusy(c.id)
                 return (
                   <tr key={c.id} className='border-t border-border/40'>
                     <td className='px-3 py-1.5'>
@@ -302,16 +413,21 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
                         <div className='inline-flex items-center gap-1'>
                           <Button
                             size='sm'
-                            variant='ghost'
+                            variant='destructive-outline'
                             className='h-7 px-2 text-xs'
                             aria-label={`停止容器 ${c.name}`}
                             disabled={busy}
+                            loading={!!pendingOps[opKey(c.id, 'stop')]}
                             onClick={() =>
-                              action.mutate({ id: c.id, act: 'stop' })
+                              setConfirmTarget({
+                                id: c.id,
+                                name: c.name,
+                                act: 'stop',
+                              })
                             }
                           >
-                            <PowerOff className='size-3.5' aria-hidden='true' />
-                            停止
+                            <PowerIcon />
+                            停止容器
                           </Button>
                           <Button
                             size='sm'
@@ -349,20 +465,31 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
                               <TooltipContent>更多操作</TooltipContent>
                             </Tooltip>
                             <DropdownMenuContent align='end'>
+                              <DropdownMenuSeparator />
                               <DropdownMenuItem
+                                variant='destructive'
                                 disabled={busy}
                                 onSelect={() =>
-                                  action.mutate({ id: c.id, act: 'restart' })
+                                  setConfirmTarget({
+                                    id: c.id,
+                                    name: c.name,
+                                    act: 'restart',
+                                  })
                                 }
                               >
                                 <RotateCw aria-hidden='true' />
                                 重启容器
                               </DropdownMenuItem>
-                              <DropdownMenuSeparator />
                               <DropdownMenuItem
                                 variant='destructive'
                                 disabled={busy}
-                                onSelect={() => setRemoveTarget(c.id)}
+                                onSelect={() =>
+                                  setConfirmTarget({
+                                    id: c.id,
+                                    name: c.name,
+                                    act: 'remove',
+                                  })
+                                }
                               >
                                 <Trash2 aria-hidden='true' />
                                 删除容器
@@ -378,12 +505,17 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
                             className='h-7 px-2 text-xs'
                             aria-label={`启动容器 ${c.name}`}
                             disabled={busy}
+                            loading={!!pendingOps[opKey(c.id, 'start')]}
                             onClick={() =>
-                              action.mutate({ id: c.id, act: 'start' })
+                              void runAction({
+                                id: c.id,
+                                name: c.name,
+                                act: 'start',
+                              })
                             }
                           >
                             <Play className='size-3.5' aria-hidden='true' />
-                            启动
+                            启动容器
                           </Button>
                           <Button
                             size='sm'
@@ -406,7 +538,14 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
                             className='h-7 px-2 text-xs'
                             aria-label={`删除容器 ${c.name}`}
                             disabled={busy}
-                            onClick={() => setRemoveTarget(c.id)}
+                            loading={!!pendingOps[opKey(c.id, 'remove')]}
+                            onClick={() =>
+                              setConfirmTarget({
+                                id: c.id,
+                                name: c.name,
+                                act: 'remove',
+                              })
+                            }
                           >
                             <Trash2 className='size-3.5' aria-hidden='true' />
                             删除容器
@@ -425,19 +564,34 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
       {logsFor ? <ContainerLogs base={base} id={logsFor} /> : null}
 
       <ConfirmDialog
-        open={!!removeTarget}
+        open={!!confirmTarget}
         onOpenChange={(open) => {
-          if (!open) setRemoveTarget(null)
+          if (!open) setConfirmTarget(null)
         }}
-        title='删除容器'
-        desc='强制删除容器及其匿名卷，远端立即生效。'
-        confirmText='删除容器'
+        title={
+          confirmTarget
+            ? `${ACTION_CONFIRM[confirmTarget.act].verb}容器 · ${confirmTarget.name}`
+            : ''
+        }
+        desc={
+          confirmTarget
+            ? ACTION_CONFIRM[confirmTarget.act].desc(confirmTarget)
+            : ''
+        }
+        confirmText={
+          confirmTarget
+            ? `${ACTION_CONFIRM[confirmTarget.act].verb}容器`
+            : '确认'
+        }
         cancelBtnText='取消'
         destructive
-        isLoading={action.isPending}
+        isLoading={
+          !!confirmTarget &&
+          !!pendingOps[opKey(confirmTarget.id, confirmTarget.act)]
+        }
         handleConfirm={() => {
-          if (!removeTarget) return
-          action.mutate({ id: removeTarget, act: 'remove' })
+          if (!confirmTarget) return
+          void runAction(confirmTarget)
         }}
       />
     </div>

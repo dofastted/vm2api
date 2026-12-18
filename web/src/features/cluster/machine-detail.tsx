@@ -1,14 +1,6 @@
 import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
-import {
-  ArrowRightLeft,
-  Container,
-  Plus,
-  RefreshCw,
-  Settings2,
-  Terminal,
-  Trash2,
-} from 'lucide-react'
+import { Container, RefreshCw, Trash2 } from 'lucide-react'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isHostRuntimeVm, slotDisplayTitle } from '@/lib/vm-kind'
@@ -35,6 +27,87 @@ import {
 import type { SshPanelTab } from '@/features/cluster/ssh-panel'
 import { ActiveVmBadge } from '@/features/vm/active-vm-badge'
 import { TierBadge } from '@/features/vm/vm-rack-blade'
+
+const CLUSTER_ICON_NODES = {
+  plus: (
+    <>
+      <path d='M5 12h14' />
+      <path d='M12 5v14' />
+    </>
+  ),
+  swap: (
+    <>
+      <path d='m16 3 4 4-4 4' />
+      <path d='M20 7H4' />
+      <path d='m8 21-4-4 4-4' />
+      <path d='M4 17h16' />
+    </>
+  ),
+  settings: (
+    <>
+      <path d='M14 17H5' />
+      <path d='M19 7h-9' />
+      <circle cx='17' cy='17' r='3' />
+      <circle cx='7' cy='7' r='3' />
+    </>
+  ),
+  terminal: (
+    <>
+      <path d='M12 19h8' />
+      <path d='m4 17 6-6-6-6' />
+    </>
+  ),
+}
+
+export function ClusterPlusIcon({ className }: { className?: string }) {
+  return <ClusterIcon name='plus' className={className} />
+}
+
+function ClusterIcon({
+  name,
+  className,
+}: {
+  name: keyof typeof CLUSTER_ICON_NODES
+  className?: string
+}) {
+  return (
+    <svg
+      xmlns='http://www.w3.org/2000/svg'
+      viewBox='0 0 24 24'
+      fill='none'
+      stroke='currentColor'
+      strokeWidth='2'
+      strokeLinecap='round'
+      strokeLinejoin='round'
+      aria-hidden='true'
+      className={cn('size-3.5', className)}
+    >
+      {CLUSTER_ICON_NODES[name]}
+    </svg>
+  )
+}
+
+function DisabledTooltip({
+  tip,
+  children,
+}: {
+  tip: string
+  children: React.ReactNode
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span
+          tabIndex={0}
+          className='inline-flex rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+        >
+          {children}
+        </span>
+      </TooltipTrigger>
+      <TooltipContent>{tip}</TooltipContent>
+    </Tooltip>
+  )
+}
 
 const DOT: Record<NonNullable<DetailRow['tone']>, string> = {
   ok: 'var(--status-ok)',
@@ -142,7 +215,7 @@ function SlotTable({
         {canManage ? (
           <div className='mt-2.5'>
             <Button size='sm' variant='outline' onClick={onCreate}>
-              <Plus className='size-3.5' aria-hidden='true' />
+              <ClusterPlusIcon />
               在这台机器上新建槽
             </Button>
           </div>
@@ -268,28 +341,17 @@ function SlotTable({
                 <div role='cell' className='text-right'>
                   {canManage ? (
                     migrateDisabled ? (
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <span
-                            tabIndex={0}
-                            className='inline-flex rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
-                          >
-                            <Button
-                              variant='ghost'
-                              size='sm'
-                              disabled
-                              aria-label={`迁移或扩容 ${vmLabel}`}
-                            >
-                              <ArrowRightLeft
-                                className='size-3.5'
-                                aria-hidden='true'
-                              />
-                              迁移 / 扩容
-                            </Button>
-                          </span>
-                        </TooltipTrigger>
-                        <TooltipContent>{migrateHint}</TooltipContent>
-                      </Tooltip>
+                      <DisabledTooltip tip={migrateHint}>
+                        <Button
+                          variant='ghost'
+                          size='sm'
+                          disabled
+                          aria-label={`迁移或扩容 ${vmLabel}`}
+                        >
+                          <ClusterIcon name='swap' />
+                          迁移 / 扩容
+                        </Button>
+                      </DisabledTooltip>
                     ) : (
                       <Button
                         variant='ghost'
@@ -298,10 +360,7 @@ function SlotTable({
                         title={migrateHint}
                         onClick={() => onMigrate(vm)}
                       >
-                        <ArrowRightLeft
-                          className='size-3.5'
-                          aria-hidden='true'
-                        />
+                        <ClusterIcon name='swap' />
                         迁移 / 扩容
                       </Button>
                     )
@@ -464,7 +523,7 @@ export function MachineDetail({
                         disabled={m.remote.link.state !== 'ready'}
                         onClick={() => onOpenNode(m.id, 'terminal')}
                       >
-                        <Terminal className='size-3.5' aria-hidden='true' />
+                        <ClusterIcon name='terminal' />
                         终端
                       </Button>
                       {m.remote.platform !== 'darwin' ? (
@@ -484,33 +543,22 @@ export function MachineDetail({
                         className='h-7 px-2.5 text-xs'
                         onClick={() => onOpenNode(m.id, 'link')}
                       >
-                        <Settings2 className='size-3.5' aria-hidden='true' />
+                        <ClusterIcon name='settings' />
                         连接设置
                       </Button>
                       <span className='w-1' />
                       {m.slots.length > 0 ? (
-                        <Tooltip>
-                          <TooltipTrigger asChild>
-                            <span
-                              tabIndex={0}
-                              className='inline-flex rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
-                            >
-                              <Button
-                                size='sm'
-                                variant='destructive-outline'
-                                className='h-7 px-2.5 text-xs'
-                                disabled
-                              >
-                                <Trash2
-                                  className='size-3.5'
-                                  aria-hidden='true'
-                                />
-                                移除节点
-                              </Button>
-                            </span>
-                          </TooltipTrigger>
-                          <TooltipContent>{removeNodeHint(m)}</TooltipContent>
-                        </Tooltip>
+                        <DisabledTooltip tip={removeNodeHint(m)}>
+                          <Button
+                            size='sm'
+                            variant='destructive-outline'
+                            className='h-7 px-2.5 text-xs'
+                            disabled
+                          >
+                            <Trash2 className='size-3.5' aria-hidden='true' />
+                            移除节点
+                          </Button>
+                        </DisabledTooltip>
                       ) : (
                         <Button
                           size='sm'

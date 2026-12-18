@@ -19,6 +19,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import type { GeminiSeats } from '@/features/import/gemini-operations'
 import type { ProxyBatchSelection } from './proxy-batch-model'
 import { GeminiProxyTable } from './proxy-gemini-table'
@@ -254,24 +259,32 @@ export function ProxyList({
               ))}
             </SelectContent>
           </Select>
-          <Button
-            size='icon'
-            variant='outline'
-            className='size-8'
-            onClick={onSortDir}
-            aria-label={
-              sortDir === 'asc'
-                ? '当前升序，切换为降序'
-                : '当前降序，切换为升序'
-            }
-            title={sortDir === 'asc' ? '升序' : '降序'}
-          >
-            {sortDir === 'asc' ? (
-              <ArrowUpNarrowWide />
-            ) : (
-              <ArrowDownWideNarrow />
-            )}
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size='icon'
+                variant='outline'
+                className='size-8'
+                onClick={onSortDir}
+                aria-label={
+                  sortDir === 'asc'
+                    ? '当前升序，切换为降序'
+                    : '当前降序，切换为升序'
+                }
+              >
+                {sortDir === 'asc' ? (
+                  <ArrowUpNarrowWide aria-hidden='true' />
+                ) : (
+                  <ArrowDownWideNarrow aria-hidden='true' />
+                )}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent>
+              {sortDir === 'asc'
+                ? '当前升序（点切降序）'
+                : '当前降序（点切升序）'}
+            </TooltipContent>
+          </Tooltip>
         </div>
       </div>
 
