@@ -757,95 +757,126 @@ impl RawAttemptTelemetry {
         if self.oversized {
             return;
         }
-        let has_event_prefix = self.frame.starts_with(b"event:");
-        let has_data_prefix = self.frame.starts_with(b"data:");
-        if !has_event_prefix && !has_data_prefix {
+        let has_data_line = self
+            .frame
+            .split(|&b| b == b'\n')
+            .any(|line| line.starts_with(b"data:"));
+        if !has_data_line {
             return;
         }
         let Some((name, data)) = parse_sse_frame_event(&self.frame) else {
             return;
         };
-        if has_event_prefix {
+        if name.is_some() {
             diagnostics.observe_frame(name.as_deref(), &data);
         }
-        let should_parse_billing =
-            matches!(name.as_deref(), Some("message_start" | "message_delta"))
-                || data.contains("\"usage\"")
-                || data.contains("web_search_requests")
-                || data.contains("iterations")
-                || data.contains("image_gen")
-                || data.contains("stop_details");
-        if should_parse_billing {
-            if let Ok(val) = serde_json::from_str::<Value>(&data) {
-                self.merge_observed_event_json(&val);
-            }
-        }
+        observe_sse_billing_frame(
+            name.as_deref(),
+            &data,
+            &mut self.observed_usage,
+            &mut self.observed_extra_billing,
+            &mut self.observed_service_tier,
+            &mut self.observed_stop_reason,
+        );
     }
+}
 
-    fn merge_observed_event_json(&mut self, val: &Value) {
-        fn merge_u64(slot: &mut Option<u64>, incoming: u64) {
-            if incoming > 0 || slot.unwrap_or(0) == 0 {
-                *slot = Some(incoming);
-            }
+pub(super) fn observe_sse_billing_frame(
+    name: Option<&str>,
+    data: &str,
+    observed_usage: &mut FlatUsage,
+    observed_extra_billing: &mut ExtraBillingUsage,
+    observed_service_tier: &mut Option<String>,
+    observed_stop_reason: &mut Option<String>,
+) {
+    let should_parse_billing = matches!(name, Some("message_start" | "message_delta"))
+        || data.contains("\"usage\"")
+        || data.contains("web_search_requests")
+        || data.contains("iterations")
+        || data.contains("image_gen")
+        || data.contains("stop_details");
+    if should_parse_billing {
+        if let Ok(val) = serde_json::from_str::<Value>(data) {
+            merge_observed_sse_event_json(
+                &val,
+                observed_usage,
+                observed_extra_billing,
+                observed_service_tier,
+                observed_stop_reason,
+            );
         }
-        if let Some(sr) = val
-            .get("delta")
-            .and_then(|d| d.get("stop_reason"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.observed_stop_reason = Some(sr.to_owned());
-        }
-        let usage_obj = val
-            .get("usage")
-            .or_else(|| val.get("message").and_then(|m| m.get("usage")))
-            .or_else(|| val.get("response").and_then(|r| r.get("usage")));
-        if let Some(u) = usage_obj {
-            if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
-                merge_u64(&mut self.observed_usage.input_tokens, v);
-            }
-            if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
-                merge_u64(&mut self.observed_usage.output_tokens, v);
-            }
-            if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
-                merge_u64(&mut self.observed_usage.cache_read_input_tokens, v);
-            }
-            if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
-                merge_u64(&mut self.observed_usage.cache_creation_input_tokens, v);
-            }
-            if let Some(cc) = u.get("cache_creation").and_then(Value::as_object) {
-                if let Some(v) = cc.get("ephemeral_5m_input_tokens").and_then(Value::as_u64) {
-                    if v > 0 || self.observed_usage.cache_creation_5m_tokens.is_none() {
-                        self.observed_usage.cache_creation_5m_tokens = Some(v);
-                    }
-                }
-                if let Some(v) = cc.get("ephemeral_1h_input_tokens").and_then(Value::as_u64) {
-                    if v > 0 || self.observed_usage.cache_creation_1h_tokens.is_none() {
-                        self.observed_usage.cache_creation_1h_tokens = Some(v);
-                    }
-                }
-            }
-            if let Some(st) = u
-                .get("service_tier")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                self.observed_service_tier = Some(st.to_owned());
-            }
-        }
-        if let Some(st) = val
-            .get("response")
-            .and_then(|r| r.get("service_tier"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            self.observed_service_tier = Some(st.to_owned());
-        }
-        self.observed_extra_billing.merge_from_json(val);
     }
+}
+
+fn merge_observed_sse_event_json(
+    val: &Value,
+    observed_usage: &mut FlatUsage,
+    observed_extra_billing: &mut ExtraBillingUsage,
+    observed_service_tier: &mut Option<String>,
+    observed_stop_reason: &mut Option<String>,
+) {
+    fn merge_u64(slot: &mut Option<u64>, incoming: u64) {
+        if incoming > 0 || slot.unwrap_or(0) == 0 {
+            *slot = Some(incoming);
+        }
+    }
+    if let Some(sr) = val
+        .get("delta")
+        .and_then(|d| d.get("stop_reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        *observed_stop_reason = Some(sr.to_owned());
+    }
+    let usage_obj = val
+        .get("usage")
+        .or_else(|| val.get("message").and_then(|m| m.get("usage")))
+        .or_else(|| val.get("response").and_then(|r| r.get("usage")));
+    if let Some(u) = usage_obj {
+        if let Some(v) = u.get("input_tokens").and_then(Value::as_u64) {
+            merge_u64(&mut observed_usage.input_tokens, v);
+        }
+        if let Some(v) = u.get("output_tokens").and_then(Value::as_u64) {
+            merge_u64(&mut observed_usage.output_tokens, v);
+        }
+        if let Some(v) = u.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            merge_u64(&mut observed_usage.cache_read_input_tokens, v);
+        }
+        if let Some(v) = u.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+            merge_u64(&mut observed_usage.cache_creation_input_tokens, v);
+        }
+        if let Some(cc) = u.get("cache_creation").and_then(Value::as_object) {
+            if let Some(v) = cc.get("ephemeral_5m_input_tokens").and_then(Value::as_u64) {
+                if v > 0 || observed_usage.cache_creation_5m_tokens.is_none() {
+                    observed_usage.cache_creation_5m_tokens = Some(v);
+                }
+            }
+            if let Some(v) = cc.get("ephemeral_1h_input_tokens").and_then(Value::as_u64) {
+                if v > 0 || observed_usage.cache_creation_1h_tokens.is_none() {
+                    observed_usage.cache_creation_1h_tokens = Some(v);
+                }
+            }
+        }
+        if let Some(st) = u
+            .get("service_tier")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            *observed_service_tier = Some(st.to_owned());
+        }
+    }
+    if let Some(st) = val
+        .get("response")
+        .and_then(|r| r.get("service_tier"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        *observed_service_tier = Some(st.to_owned());
+    }
+    observed_extra_billing.merge_from_json(val);
 }
 
 pub(super) struct UnifiedAttemptLogCtx<'a> {
