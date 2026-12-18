@@ -4081,11 +4081,6 @@ fn parse_redis_hash_ops(
     Some((total, ops))
 }
 
-#[allow(dead_code)]
-fn parse_redis_hash_reply(key_id: &str, raw: &[String]) -> Option<AccumulatedBillingDelta> {
-    parse_redis_hash_ops(key_id, "legacy", raw).map(|(total, _)| total)
-}
-
 fn decode_cached_api_key(raw_json: &str) -> Option<ApiKeyAuthRecord> {
     let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
     decode_cached_api_key_value(&val)
