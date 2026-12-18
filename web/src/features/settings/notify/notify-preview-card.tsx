@@ -216,9 +216,7 @@ export function NotifyPreviewCard({
             disabled={isPending}
             onClick={() => refreshPreview(previewType)}
           >
-            <RefreshCw
-              className={`mr-1.5 h-3.5 w-3.5 ${isPending ? 'animate-spin' : ''}`}
-            />
+            <RefreshCw className='mr-1.5 h-3.5 w-3.5' aria-hidden='true' />
             刷新预览
           </Button>
         </div>
@@ -259,7 +257,10 @@ export function NotifyPreviewCard({
         )}
 
         {/* Telegram-style bubble */}
-        <div className='flex-1 rounded-xl border bg-muted/30 p-3.5'>
+        <div
+          className='flex-1 rounded-xl border bg-muted/30 p-3.5'
+          aria-busy={isPending || undefined}
+        >
           <div className='mb-2 flex items-center justify-between text-[11px] text-muted-foreground'>
             <span className='inline-flex items-center gap-1.5 font-medium text-foreground'>
               <Send className='h-3 w-3' aria-hidden='true' />
@@ -272,11 +273,27 @@ export function NotifyPreviewCard({
           </div>
 
           {isPending && !data ? (
-            <div className='space-y-2 py-4'>
-              <div className='h-3.5 w-2/3 animate-pulse rounded bg-muted' />
-              <div className='h-3 w-full animate-pulse rounded bg-muted' />
-              <div className='h-3 w-5/6 animate-pulse rounded bg-muted' />
-              <div className='h-3 w-4/5 animate-pulse rounded bg-muted' />
+            <div
+              role='status'
+              aria-label='正在生成预览'
+              className='space-y-2 py-4'
+            >
+              <div
+                data-slot='skeleton'
+                className='h-3.5 w-2/3 rounded bg-muted'
+              />
+              <div
+                data-slot='skeleton'
+                className='h-3 w-full rounded bg-muted'
+              />
+              <div
+                data-slot='skeleton'
+                className='h-3 w-5/6 rounded bg-muted'
+              />
+              <div
+                data-slot='skeleton'
+                className='h-3 w-4/5 rounded bg-muted'
+              />
             </div>
           ) : (
             <pre className='max-h-[420px] overflow-auto font-mono text-xs leading-relaxed whitespace-pre-wrap text-foreground tabular-nums'>

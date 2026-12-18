@@ -97,9 +97,7 @@ export function NotifyAuditTable({
             disabled={deliveriesQuery.isFetching}
             onClick={() => deliveriesQuery.refetch()}
           >
-            <RefreshCw
-              className={`h-3.5 w-3.5 ${deliveriesQuery.isFetching ? 'animate-spin' : ''}`}
-            />
+            <RefreshCw className='h-3.5 w-3.5' aria-hidden='true' />
           </Button>
         </div>
       </CardHeader>
@@ -128,9 +126,18 @@ export function NotifyAuditTable({
         )}
 
         {deliveriesQuery.isLoading ? (
-          <div className='space-y-2'>
+          <div
+            role='status'
+            aria-busy='true'
+            aria-label='正在加载审计日志'
+            className='space-y-2'
+          >
             {[1, 2, 3, 4].map((i) => (
-              <div key={i} className='h-9 animate-pulse rounded bg-muted/50' />
+              <div
+                key={i}
+                data-slot='skeleton'
+                className='h-9 rounded bg-muted/50'
+              />
             ))}
           </div>
         ) : items.length === 0 ? (
