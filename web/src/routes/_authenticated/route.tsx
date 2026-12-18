@@ -51,7 +51,14 @@ function Authenticated() {
   const onKernelPage = useRouterState({
     select: (state) => state.location.pathname === '/wrap',
   })
+  const onOverviewPage = useRouterState({
+    select: (state) =>
+      state.matches.some(
+        (match) => match.routeId === '/_authenticated/overview'
+      ),
+  })
   const meQuery = useQuery(meQueryOptions())
+  const isAdmin = meQuery.data?.role === 'admin'
   const setMe = useAuthStore((s) => s.setMe)
   const signOut = useAuthStore((s) => s.signOut)
   useEffect(() => {
@@ -69,7 +76,21 @@ function Authenticated() {
   }
   return (
     <AuthenticatedLayout
-      headerActions={onKernelPage ? null : <FleetActions />}
+      headerActions={
+        onKernelPage ? null : (
+          <FleetActions
+            onRefresh={
+              onOverviewPage && isAdmin
+                ? async (qc) => {
+                    const { refreshOverviewGemini } =
+                      await import('@/features/overview/refresh')
+                    await refreshOverviewGemini(qc, true)
+                  }
+                : undefined
+            }
+          />
+        )
+      }
     />
   )
 }
