@@ -1397,7 +1397,7 @@ impl FailoverRunner {
             tokio::time::timeout_at(
                 tokio::time::Instant::from_std(deadline),
                 self.pre_dispatch()
-                    .evaluate_for_selection(&pre_input, &pre_body_ctx),
+                    .evaluate_for_selection_with_guard(&pre_input, &pre_body_ctx),
             )
             .await
             .ok()
@@ -1415,18 +1415,33 @@ impl FailoverRunner {
             ));
         };
 
-        let (decision, account_review) = pre_dispatch_outcome?;
-        let (jev_downgrade_pool_id, jev_state) = match decision {
-            PreDispatchDecision::Allow => (None, None),
-            PreDispatchDecision::Downgrade { pool_id, reason } => {
-                (Some(pool_id.as_pool_id().clone()), Some(reason.to_string()))
+        let (decision, concurrency_guard, account_review) = pre_dispatch_outcome?;
+        let (jev_downgrade_pool_id, jev_downgrade_model, jev_state) = match decision {
+            PreDispatchDecision::Allow => (None, None, None),
+            PreDispatchDecision::Downgrade {
+                pool_id,
+                model,
+                reason,
+            } => {
+                let allowed_pool = pool_id.map(|p| p.as_pool_id().clone());
+                let allowed_model = model.filter(|m| ctx.api_key.allows_model(m.as_str()));
+                let state = match (&allowed_pool, &allowed_model) {
+                    (Some(p), Some(m)) => format!("{reason}:pool={p}:model={m}"),
+                    (None, Some(m)) => format!("{reason}:model={m}"),
+                    _ => reason.to_string(),
+                };
+                (allowed_pool, allowed_model, Some(state))
             }
             PreDispatchDecision::Block {
                 http_status,
                 code,
                 message,
             } => {
-                let is_refusal_guard = code == "refusal_guard";
+                drop(concurrency_guard);
+                let is_no_retry = matches!(
+                    code.as_str(),
+                    "refusal_guard" | "duplicate_request_blocked" | "upstream_400_replay"
+                );
                 let err = CanonicalStreamError {
                     code: code.clone(),
                     message: message.clone(),
@@ -1435,8 +1450,14 @@ impl FailoverRunner {
                     is_context_length_exceeded: false,
                 };
                 let mut rendered = write_error_as(inbound_proto, &err);
-                if is_refusal_guard {
+                if is_no_retry {
                     rendered = with_no_retry_header(rendered);
+                }
+                if http_status == 429 {
+                    let retry_after = extract_429_retry_after_secs(&code, &message);
+                    if let Ok(hv) = http::HeaderValue::from_str(&retry_after.to_string()) {
+                        rendered.headers.insert(http::header::RETRY_AFTER, hv);
+                    }
                 }
                 self.record_pre_dispatch_block_log(
                     ctx,
@@ -1468,7 +1489,9 @@ impl FailoverRunner {
                 local_deadline,
                 deadline,
                 jev_downgrade_pool_id,
+                jev_downgrade_model,
                 jev_state,
+                concurrency_guard,
                 account_review,
             },
         )))
@@ -1754,8 +1777,26 @@ pub(super) struct PreDispatchGateReady {
     pub(super) local_deadline: Instant,
     pub(super) deadline: Instant,
     pub(super) jev_downgrade_pool_id: Option<PoolId>,
+    pub(super) jev_downgrade_model: Option<CompactString>,
     pub(super) jev_state: Option<String>,
+    pub(super) concurrency_guard: Option<gateway_risk::PreflightConcurrencyGuard>,
     pub(super) account_review: Option<gateway_risk::AccountReview>,
+}
+
+fn extract_429_retry_after_secs(code: &str, message: &str) -> u64 {
+    if code == "concurrency_limit_exceeded" {
+        return 1;
+    }
+    if let Some(pos) = message.find("请 ") {
+        let rest = &message[pos + "请 ".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(secs) = digits.parse::<u64>() {
+            if secs >= 1 {
+                return secs.min(3600);
+            }
+        }
+    }
+    60
 }
 
 pub(super) enum PreDispatchGateOutcome {
@@ -1812,4 +1853,49 @@ pub(super) struct UnifiedLoopPolicy<'a> {
     pub(super) sched_model: &'a str,
     pub(super) scheduler_request_id: CompactString,
     pub(super) turn_session: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_429_retry_after_parses_seconds_and_clamps_bounds() {
+        assert_eq!(
+            extract_429_retry_after_secs(
+                "rate_limit_exceeded",
+                "请求频率超出前置限制，请 17 秒后重试。"
+            ),
+            17
+        );
+        assert_eq!(
+            extract_429_retry_after_secs(
+                "rate_limit_exceeded",
+                "请求频率超出前置限制，请 99999 秒后重试。"
+            ),
+            3600
+        );
+        assert_eq!(
+            extract_429_retry_after_secs("concurrency_limit_exceeded", "too many in flight"),
+            1
+        );
+        assert_eq!(
+            extract_429_retry_after_secs("rate_limit_exceeded", "no digits here"),
+            60
+        );
+    }
+
+    #[test]
+    fn no_retry_header_sets_x_should_retry_false() {
+        let rendered =
+            RenderedClientResponse::json(http::StatusCode::BAD_REQUEST, bytes::Bytes::new());
+        let tagged = with_no_retry_header(rendered);
+        assert_eq!(
+            tagged
+                .headers
+                .get("x-should-retry")
+                .and_then(|v| v.to_str().ok()),
+            Some("false")
+        );
+    }
 }

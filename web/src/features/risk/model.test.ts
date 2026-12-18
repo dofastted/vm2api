@@ -1,3 +1,4 @@
+import type { RiskAuditPolicy } from '@/types/panel-routing'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import { describe, expect, it } from 'vitest'
 import {
@@ -9,9 +10,13 @@ import {
 } from './model'
 import { endpointOptions, modelOptions, poolOptions } from './policy-options'
 import {
+  DEFAULT_BAN_STEPS,
+  UPSTREAM_400_CATEGORY_LABELS,
   formatBanReasonLabel,
+  formatBanStepLabel,
   formatUpstream400ActionLabel,
   upstream400CategoryLabel,
+  validateBanSteps,
 } from './upstream-400'
 
 describe('risk audit navigation', () => {
@@ -254,5 +259,51 @@ describe('risk audit target options', () => {
       'backup/GPT-SHARED',
     ])
     expect(choices[0].label).toBe('Shared')
+  })
+
+  it('supports 4-tier ban ladder presets, labels, validation, and hard_rules_enabled policy type', () => {
+    expect(DEFAULT_BAN_STEPS).toEqual([10, 30, 1440, 0])
+    expect(formatBanStepLabel(10)).toBe('10 分钟')
+    expect(formatBanStepLabel(30)).toBe('30 分钟')
+    expect(formatBanStepLabel(1440)).toBe('1 天（1440 分钟）')
+    expect(formatBanStepLabel(0)).toBe('永久封禁')
+
+    expect(validateBanSteps([10, 30, 1440, 0])).toBe(true)
+    expect(validateBanSteps([10, 30, 60])).toBe(true)
+    expect(validateBanSteps([0])).toBe(true)
+    expect(validateBanSteps([])).toBe(false)
+    expect(validateBanSteps([30, 10, 0])).toBe(false)
+    expect(validateBanSteps([10, 0, 1440])).toBe(false)
+    expect(validateBanSteps([10.5, 30, 0])).toBe(false)
+    expect(validateBanSteps([10, 525_601, 0])).toBe(false)
+
+    expect(UPSTREAM_400_CATEGORY_LABELS).toHaveProperty('context_too_long')
+    expect(UPSTREAM_400_CATEGORY_LABELS).toHaveProperty('upstream_overloaded')
+    expect(UPSTREAM_400_CATEGORY_LABELS).toHaveProperty(
+      'encrypted_content_invalid'
+    )
+    expect(UPSTREAM_400_CATEGORY_LABELS).toHaveProperty(
+      'advisor_result_invalid'
+    )
+
+    const compatPolicy: RiskAuditPolicy = {
+      ban_steps: [...DEFAULT_BAN_STEPS],
+      blocked_tools: [],
+      block_system_prompt_rewrite: true,
+      upstream_policy_phrases: [],
+      downgrade_pool: 'pool_jev_safe',
+      downgrade_endpoint: '',
+      downgrade_model: '',
+      route_margin: 0.15,
+      model_margin: 0.05,
+      hard_rules_enabled: false,
+      hard_rules: {
+        max_rpm: 120,
+        max_concurrency: 16,
+        duplicate_window_sec: 60,
+        duplicate_max_repeats: 5,
+      },
+    }
+    expect(compatPolicy.hard_rules_enabled).toBe(false)
   })
 })

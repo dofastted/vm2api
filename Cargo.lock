@@ -1259,6 +1259,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "compact_str",
+ "dashmap",
  "ed25519-dalek 2.2.0",
  "gateway-ir",
  "gateway-store",

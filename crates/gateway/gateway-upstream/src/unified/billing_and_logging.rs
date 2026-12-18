@@ -1248,6 +1248,13 @@ impl FailoverRunner {
                 ("refusal-guard", state, Some("refusal"))
             }
             "distill_blocked" => ("distill-detect", "distill_blocked", Some("refusal")),
+            "rate_limit_exceeded" => ("traffic-guard", "rate_limit_exceeded", None),
+            "concurrency_limit_exceeded" => ("traffic-guard", "concurrency_limit_exceeded", None),
+            "duplicate_request_blocked" => (
+                "traffic-guard",
+                "duplicate_request_blocked",
+                Some("refusal"),
+            ),
             "policy_blocked" => {
                 let via = if err_message.contains("决策模型") {
                     "jev"

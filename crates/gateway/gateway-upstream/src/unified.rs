@@ -441,7 +441,9 @@ impl FailoverRunner {
             local_deadline,
             deadline,
             jev_downgrade_pool_id,
+            jev_downgrade_model,
             jev_state,
+            concurrency_guard,
             account_review,
         } = match self
             .evaluate_unified_pre_dispatch_gate(pre_dispatch::PreDispatchGateInput {
@@ -468,6 +470,15 @@ impl FailoverRunner {
             pre_dispatch::PreDispatchGateOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchGateOutcome::Continue(ready) => *ready,
         };
+
+        let inflight_token: Option<Arc<dyn std::any::Any + Send + Sync>> =
+            match (inflight_token, concurrency_guard) {
+                (None, None) => None,
+                (Some(tok), None) => Some(tok),
+                (None, Some(guard)) => Some(Arc::new(guard)),
+                (Some(tok), Some(guard)) => Some(Arc::new((tok, guard))),
+            };
+        let _traffic_concurrency_lifecycle = inflight_token.clone();
 
         // Step 1e: All token-counting endpoints short-circuit locally before scheduling.
         if ctx.endpoint_kind.is_count_tokens() {
@@ -531,6 +542,10 @@ impl FailoverRunner {
             Ok(policy) => policy,
             Err(outcome) => return Ok(outcome),
         };
+        let sched_model = jev_downgrade_model
+            .as_deref()
+            .filter(|m| ctx.api_key.allows_model(m))
+            .unwrap_or(sched_model);
         let mut shared_flat_opt: Option<Arc<NormalizedFlatRequest>> = None;
         let can_switch_next = |distinct_count: usize| -> bool {
             pinned_node_key.is_none()
@@ -1022,6 +1037,11 @@ impl FailoverRunner {
                 redaction_enabled,
                 codex_mapped_model: &codex_mapped_model,
             });
+            if let Some(ref dm) = jev_downgrade_model {
+                if ctx.api_key.allows_model(dm.as_str()) {
+                    slot_ctx.model_override = Some(dm.to_string());
+                }
+            }
 
             // Step 2: Parse & normalize once into `Arc<NormalizedFlatRequest>` (+ C4 async image materialization).
             if shared_flat_opt.is_none() {

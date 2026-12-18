@@ -181,6 +181,20 @@ export type SessionBlockCopyScenario = {
   label: string
 }
 
+export type HardRulesPolicy = {
+  distill_enabled?: boolean
+  nsfw_enabled?: boolean
+  malicious_enabled?: boolean
+  rpm_enabled?: boolean
+  concurrency_enabled?: boolean
+  duplicate_enabled?: boolean
+  max_rpm?: number
+  max_concurrency?: number
+  duplicate_window_sec?: number
+  duplicate_max_repeats?: number
+  [key: string]: unknown
+}
+
 export type RiskAuditPolicy = {
   ban_steps: number[]
   session_block_minutes?: number
@@ -194,6 +208,8 @@ export type RiskAuditPolicy = {
   model_margin: number
   commercial_400_notice_enabled?: boolean
   commercial_400_preset?: SessionBlockCopyPresetId
+  hard_rules_enabled?: boolean
+  hard_rules?: HardRulesPolicy
 }
 
 export type RefusalSessionBlock = {

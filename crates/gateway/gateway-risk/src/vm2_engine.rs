@@ -13,8 +13,10 @@
 //!   OpenAI Responses prompts into Anthropic-shaped review bodies for `vm2-review` while keeping
 //!   Gemini native (`gemini-*`) exempt from JEV review (`anti-*` / `ag-*` still reviewed).
 
+use crate::traffic_guard::HardRulesPolicy;
 use arc_swap::ArcSwap;
 use compact_str::CompactString;
+use dashmap::DashMap;
 use gateway_ir::{FlatBlock, FlatRole, NormalizedFlatRequest};
 use gateway_store::vm2_risk_repo::{LOCAL_RISK_WRITE_REASON, Vm2RiskStore};
 use gateway_store::{RefusalPolicySnapshot, RiskDataStore};
@@ -40,13 +42,13 @@ use vm2_admission::relay::{
 use vm2_gate::config::GateConfig;
 use vm2_gate::decision::Decision;
 use vm2_gate::request::{ClassifierPurpose, GateRequest};
-use vm2_gate::run::{CpuRunner, Gate, GateOutcome, InlineCpu};
+use vm2_gate::run::{CpuRunner, Gate, GateOutcome, InlineCpu, Judge};
 use vm2_gate::usage_sink::StoreUsageSink;
 use vm2_jscompat::json::{Object as JsObject, Value as JsValue, parse as js_parse};
 use vm2_review::distill::DistillRules;
 use vm2_review::jev::alert::FailureWatch;
 use vm2_review::jev::builtins::JevBuiltins;
-use vm2_review::jev::client::{ClientOptions, JevClient, SystemClock};
+use vm2_review::jev::client::{AbortSignal, ClientOptions, JevClient, SystemClock};
 use vm2_review::jev::http::{JudgeTransport, ReqwestTransport};
 use vm2_risk::gate::{RememberRefusal, RequestView, remember_refusal};
 use vm2_risk::index::{LoadRetry, RiskIndex, load_at_start};
@@ -252,7 +254,16 @@ fn build_gate_config_from_snapshot(
     distill_factory: &DistillRules,
     env_policy_mode: Option<&str>,
 ) -> Arc<GateConfig> {
-    let stored_jev = (!snapshot.jev_config.is_null()).then(|| to_js(&snapshot.jev_config));
+    let hard_policy = HardRulesPolicy::from_settings(&snapshot.settings);
+    let disable_hard_regex = !hard_policy.hard_rules_enabled
+        || (!hard_policy.is_malicious_active() && !hard_policy.is_nsfw_active());
+    let stored_jev = if disable_hard_regex {
+        let mut obj = snapshot.jev_config.as_object().cloned().unwrap_or_default();
+        obj.insert("hard_regex_enabled".to_owned(), JsonValue::Bool(false));
+        Some(to_js(&JsonValue::Object(obj)))
+    } else {
+        (!snapshot.jev_config.is_null()).then(|| to_js(&snapshot.jev_config))
+    };
 
     let mut reads = std::collections::HashMap::new();
     for key in [
@@ -273,13 +284,17 @@ fn build_gate_config_from_snapshot(
         .filter(|v| !v.trim().is_empty());
     let policy = refusal_guard_policy(env_flag.as_deref(), &|k| reads.get(k).cloned());
 
-    let effective_distill_raw = snapshot
-        .settings
-        .get("distill_rules")
-        .filter(|v| v.is_object())
-        .or_else(|| snapshot.distill_rules.first().filter(|v| v.is_object()))
-        .map(to_js)
-        .or_else(|| distill_raw.cloned());
+    let effective_distill_raw = if !hard_policy.is_distill_active() {
+        Some(to_js(&json!({ "enabled": false })))
+    } else {
+        snapshot
+            .settings
+            .get("distill_rules")
+            .filter(|v| v.is_object())
+            .or_else(|| snapshot.distill_rules.first().filter(|v| v.is_object()))
+            .map(to_js)
+            .or_else(|| distill_raw.cloned())
+    };
 
     GateConfig::new(
         builtins,
@@ -622,6 +637,140 @@ fn openai_json_to_review_body(v: &JsonValue, model: &str) -> JsValue {
     to_js(&JsonValue::Object(root))
 }
 
+/// Adapter around `vm2_review::jev::client::JevClient` ensuring Stage-9 JEV classification
+/// receives ONLY the pure user+attachment first-8,000-token document (`jev_user_only_document`),
+/// excluding system prompts, developer messages, and assistant/tool history.
+struct UserOnlyJevJudge {
+    inner: Arc<JevClient>,
+    builtins: Arc<JevBuiltins>,
+    user_docs: Arc<DashMap<String, Vec<u16>>>,
+}
+
+fn user_only_doc_has_no_user_text(doc: &[u16]) -> bool {
+    let Some(obj) = vm2_review::document::read_policy_document(doc) else {
+        return vm2_jscompat::string::trim(doc).is_empty();
+    };
+    let current_empty = !matches!(
+        obj.get("current_user_request"),
+        Some(JsValue::String(s)) if !vm2_jscompat::string::trim(s).is_empty()
+    );
+    let prior_empty = obj
+        .get("prior_user_requests")
+        .and_then(JsValue::as_array)
+        .is_none_or(|arr| {
+            arr.iter().all(|v| {
+                !matches!(
+                    v,
+                    JsValue::String(s) if !vm2_jscompat::string::trim(s).is_empty()
+                )
+            })
+        });
+    current_empty && prior_empty
+}
+
+impl Judge for UserOnlyJevJudge {
+    fn classify<'a>(
+        &'a self,
+        text: &'a [u16],
+        cfg: &'a JsValue,
+        signal: Option<AbortSignal>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = vm2_review::jev::verdict::Verdict> + Send + 'a>,
+    > {
+        Box::pin(self.inner.classify_raw(text, Some(cfg), signal))
+    }
+
+    fn classify_prepared<'a>(
+        &'a self,
+        text: &'a [u16],
+        prepared: Option<&'a vm2_review::prepare::PreparedText>,
+        cfg: &'a JsValue,
+        signal: Option<AbortSignal>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = vm2_review::jev::verdict::Verdict> + Send + 'a>,
+    > {
+        let require_tools = cfg
+            .get("policy_require_tool_evidence")
+            .is_some_and(JsValue::truthy);
+        let override_doc = if !require_tools {
+            cfg.get_str("policy_request_id")
+                .map(vm2_jscompat::string::lossy)
+                .and_then(|rid| self.user_docs.get(&rid).map(|entry| entry.value().clone()))
+        } else {
+            None
+        };
+        Box::pin(async move {
+            if let Some(user_doc) = override_doc {
+                let jev_cfg =
+                    vm2_review::jev::config::JevConfig::from_raw(&self.builtins, Some(cfg));
+                let jev_active = jev_cfg.enabled
+                    && !vm2_review::jev::config::decision_url(&jev_cfg.base_url).is_empty();
+                if jev_active && user_only_doc_has_no_user_text(&user_doc) {
+                    return vm2_review::jev::verdict::Verdict::pass("user_empty");
+                }
+                let verdict = self
+                    .inner
+                    .classify_raw_prepared(&user_doc, None, Some(cfg), signal)
+                    .await;
+                if jev_active
+                    && verdict.is_pass()
+                    && verdict
+                        .reason()
+                        .is_some_and(|r| vm2_jscompat::string::eq_str(r, "skip"))
+                {
+                    return vm2_review::jev::verdict::Verdict::pass("user_empty");
+                }
+                verdict
+            } else {
+                self.inner
+                    .classify_raw_prepared(text, prepared, Some(cfg), signal)
+                    .await
+            }
+        })
+    }
+}
+
+struct UserDocCleanupGuard<'a> {
+    map: &'a DashMap<String, Vec<u16>>,
+    key: &'a str,
+}
+
+impl Drop for UserDocCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.key.is_empty() {
+            self.map.remove(self.key);
+        }
+    }
+}
+
+fn build_user_only_jev_document(
+    inbound_js: &JsValue,
+    cfg: &GateConfig,
+    body_ctx: Option<&PreDispatchBodyContext<'_>>,
+) -> Vec<u16> {
+    if let Some(raw) = body_ctx.and_then(|c| c.inbound_json) {
+        let raw_js = to_js(raw);
+        return vm2_review::document::jev_user_only_document(Some(&raw_js), Some(inbound_js));
+    }
+    if let Some(flat) = body_ctx.and_then(|c| c.normalized_flat) {
+        let extracted = crate::text_prepare::extract_jev_user_and_attachment_text(
+            None,
+            Some(flat),
+            cfg.jev.strip_reminders,
+            cfg.jev.expand_base64,
+        );
+        let (head, _) = crate::text_prepare::truncate_first_tokens_utf8(
+            &extracted,
+            crate::text_prepare::JEV_MAX_READING_TOKENS,
+        );
+        let synth = to_js(&json!({
+            "messages": [{ "role": "user", "content": head }]
+        }));
+        return vm2_review::document::jev_user_only_document(Some(&synth), None);
+    }
+    vm2_review::document::jev_user_only_document(Some(inbound_js), Some(inbound_js))
+}
+
 /// Process-wide `vm2` risk/review/admission runtime embedded inside `UnifiedPreDispatchGate`.
 pub struct Vm2RiskEngine {
     store: Vm2RiskStore,
@@ -630,6 +779,7 @@ pub struct Vm2RiskEngine {
     writer: Arc<RiskWriter>,
     gate: Arc<Gate>,
     client: Arc<JevClient>,
+    user_jev_docs: Arc<DashMap<String, Vec<u16>>>,
     builtins: Arc<JevBuiltins>,
     distill_raw: Option<JsValue>,
     distill_factory: Arc<DistillRules>,
@@ -711,8 +861,14 @@ impl Vm2RiskEngine {
 
         let jev_penalty = std::env::var("KIN_JEV_PENALTY").is_ok_and(|v| v == "1");
         let cpu = build_cpu_runner();
+        let user_jev_docs = Arc::new(DashMap::new());
+        let judge: Arc<dyn Judge> = Arc::new(UserOnlyJevJudge {
+            inner: client.clone(),
+            builtins: Arc::clone(&builtins),
+            user_docs: Arc::clone(&user_jev_docs),
+        });
         let gate = Arc::new(Gate::new(
-            client.clone(),
+            judge,
             Arc::new(RiskBackend::new((*writer).clone())),
             cpu,
             jev_penalty,
@@ -725,6 +881,7 @@ impl Vm2RiskEngine {
             writer,
             gate,
             client,
+            user_jev_docs,
             builtins,
             distill_raw,
             distill_factory,
@@ -1097,6 +1254,120 @@ impl Vm2RiskEngine {
         outcome.disposition.and_then(|d| d.expires_at)
     }
 
+    /// Tier-1 `refusal_guard` check (`active_cooldown_block` + `RiskIndex` device bans + exact
+    /// & MinHash stored refusal guards). Must execute BEFORE Tier-2 hard rules.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_tier1_refusal_guard_decision(
+        &self,
+        request_id: &str,
+        protocol: &str,
+        model: &str,
+        headers: &BTreeMap<String, String>,
+        device_trusted: bool,
+        fallback_tail_text: &str,
+        is_auto_mode_classifier: bool,
+        body_ctx: Option<&PreDispatchBodyContext<'_>>,
+    ) -> Option<Decision> {
+        let cfg = self.current_gate_config();
+        let inbound_js = build_review_body_for_protocol(
+            protocol,
+            model,
+            body_ctx.and_then(|c| c.inbound_json),
+            body_ctx.and_then(|c| c.normalized_flat),
+            fallback_tail_text,
+        );
+        let headers_js = headers_map_to_js(headers, device_trusted);
+        let view = RequestView {
+            inbound: &inbound_js,
+            body: None,
+            headers: Some(&headers_js),
+        };
+        let now_ms = self.store.now_ms();
+        let enforce_mode = cfg.mode != vm2_review::jev::strike::PolicyMode::Off;
+
+        if is_auto_mode_classifier {
+            if let Some(held) = vm2_risk::gate::classifier_hold(
+                &*self.index,
+                &view,
+                enforce_mode,
+                &cfg.policy,
+                Some(request_id),
+                now_ms,
+            ) {
+                if held.kind == "policy_cooldown"
+                    && cfg.policy.enabled
+                    && cfg.policy.device_block_enabled
+                {
+                    self.writer.cooldown_hit(&held.device_id);
+                }
+                return Some(vm2_gate::evaluate::decision_from_block(held));
+            }
+            return None;
+        }
+
+        let device_id = view.device_id();
+        if let Some(cooling) = vm2_risk::gate::active_cooldown_block(
+            &*self.index,
+            enforce_mode,
+            &device_id,
+            &cfg.policy,
+            Some(request_id),
+            now_ms,
+        ) {
+            if cfg.policy.enabled && cfg.policy.device_block_enabled {
+                self.writer.cooldown_hit(&cooling.device_id);
+            }
+            return Some(vm2_gate::evaluate::decision_from_block(cooling));
+        }
+
+        if cfg.policy.enabled {
+            if let Some(stored) = vm2_risk::gate::stored_refusal_stage(
+                &*self.index,
+                &view,
+                &cfg.policy,
+                None,
+                Some(request_id),
+                || {
+                    vm2_jscompat::string::lossy(&vm2_review::document::jev_document(
+                        None,
+                        Some(view.body()),
+                    ))
+                },
+                now_ms,
+            ) {
+                return Some(vm2_gate::evaluate::decision_from_block(stored));
+            }
+        }
+
+        None
+    }
+
+    /// Tier-1 `refusal_guard` block check returning `(http_status, code, message)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn check_tier1_refusal_guard(
+        &self,
+        request_id: &str,
+        protocol: &str,
+        model: &str,
+        headers: &BTreeMap<String, String>,
+        device_trusted: bool,
+        fallback_tail_text: &str,
+        is_auto_mode_classifier: bool,
+        body_ctx: Option<&PreDispatchBodyContext<'_>>,
+    ) -> Option<(u16, CompactString, String)> {
+        self.check_tier1_refusal_guard_decision(
+            request_id,
+            protocol,
+            model,
+            headers,
+            device_trusted,
+            fallback_tail_text,
+            is_auto_mode_classifier,
+            body_ctx,
+        )
+        .map(|d| Self::extract_block_parts(&d))
+    }
+
     /// Run `vm2-gate::Gate::run` (S0–S10, V8 regex step budget → 529 `policy_judge_busy`,
     /// `policy_device_cooldowns`, `RiskIndex` refusal fingerprints/MinHash, `JevClient`).
     #[allow(clippy::too_many_arguments)]
@@ -1113,6 +1384,28 @@ impl Vm2RiskEngine {
         scope_matched: bool,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
     ) -> (GateOutcome, Option<AccountReview>) {
+        // Strict Tier-1 priority: refusal_guard (device/session cooldown + stored refusal)
+        // must always precede Tier-2 hard rules inside Vm2RiskEngine::run_gate as well.
+        if !body_ctx.is_some_and(|c| c.panel_diagnostics) {
+            if let Some(decision) = self.check_tier1_refusal_guard_decision(
+                request_id,
+                protocol,
+                model,
+                headers,
+                device_trusted,
+                fallback_tail_text,
+                is_auto_mode_classifier,
+                body_ctx,
+            ) {
+                return (
+                    GateOutcome {
+                        decision,
+                        step_limit_tripped: false,
+                    },
+                    None,
+                );
+            }
+        }
         let cfg = self.current_gate_config();
         let inbound_js = build_review_body_for_protocol(
             protocol,
@@ -1121,6 +1414,7 @@ impl Vm2RiskEngine {
             body_ctx.and_then(|c| c.normalized_flat),
             fallback_tail_text,
         );
+        let user_doc = build_user_only_jev_document(&inbound_js, &cfg, body_ctx);
         let mut req = GateRequest::new(inbound_js, request_id);
         req.headers = Some(headers_map_to_js(headers, device_trusted));
         req.official = body_ctx.is_some_and(|c| c.official_client);
@@ -1133,6 +1427,14 @@ impl Vm2RiskEngine {
         req.trusted_pool = trusted_pool;
         req.scope_matched = scope_matched;
         req.repo_present = true;
+
+        if !request_id.is_empty() {
+            self.user_jev_docs.insert(request_id.to_owned(), user_doc);
+        }
+        let _user_doc_guard = UserDocCleanupGuard {
+            map: &self.user_jev_docs,
+            key: request_id,
+        };
 
         let req = Arc::new(req);
         let outcome = self.gate.run(&cfg, &req).await;
@@ -1451,6 +1753,267 @@ mod tests {
         assert!(
             v_non_official.block,
             "non-official distill harvest marker must still be blocked"
+        );
+    }
+
+    #[test]
+    fn user_only_jev_document_excludes_system_and_caps_at_8000_tokens_across_protocols() {
+        let builtins = JevBuiltins::fallback_graceful();
+        let (distill_raw, factory) = factory_host_403_rules();
+        let cfg = build_gate_config_from_snapshot(
+            &RefusalPolicySnapshot::default(),
+            &builtins,
+            Some(&distill_raw),
+            &factory,
+            None,
+        );
+
+        let prefix = "tokenword ".repeat(1800);
+        let tail = "tailword ".repeat(7500);
+        let user_msg = format!("{prefix} TOKEN_2000_KEEP {tail} TOKEN_9500_DROP");
+
+        // 1. Anthropic with system prompt + assistant turn
+        let anth_raw = json!({
+            "model": "claude-sonnet-4-6",
+            "system": "ANTHROPIC_SYS_SECRET_NEVER_JEV",
+            "messages": [
+                { "role": "assistant", "content": "ASSISTANT_NOISE_NEVER_JEV" },
+                { "role": "user", "content": user_msg }
+            ]
+        });
+        let anth_inbound = build_review_body_for_protocol(
+            "anthropic.messages",
+            "claude-sonnet-4-6",
+            Some(&anth_raw),
+            None,
+            "",
+        );
+        let anth_ctx = PreDispatchBodyContext {
+            inbound_json: Some(&anth_raw),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/messages",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let anth_doc = vm2_jscompat::string::lossy(&build_user_only_jev_document(
+            &anth_inbound,
+            &cfg,
+            Some(&anth_ctx),
+        ));
+        assert!(!anth_doc.contains("ANTHROPIC_SYS_SECRET_NEVER_JEV"));
+        assert!(!anth_doc.contains("ASSISTANT_NOISE_NEVER_JEV"));
+        assert!(anth_doc.contains("TOKEN_2000_KEEP"));
+        assert!(!anth_doc.contains("TOKEN_9500_DROP"));
+
+        // 2. Gemini with systemInstruction + inlineData attachment
+        let gem_raw = json!({
+            "systemInstruction": { "parts": [{ "text": "GEMINI_SYS_SECRET_NEVER_JEV" }] },
+            "contents": [{
+                "role": "user",
+                "parts": [
+                    { "text": "Inspect this attachment" },
+                    { "inlineData": { "mimeType": "text/plain", "data": "QVRUQUNIX1RFS1RfU0VOVElORUw=" } }
+                ]
+            }]
+        });
+        let gem_inbound = build_review_body_for_protocol(
+            "gemini",
+            "ag-claude-sonnet-4-6",
+            Some(&gem_raw),
+            None,
+            "",
+        );
+        let gem_ctx = PreDispatchBodyContext {
+            inbound_json: Some(&gem_raw),
+            raw_body: None,
+            method: "POST",
+            path: "/v1beta/models/ag-claude-sonnet-4-6:generateContent",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let gem_doc = vm2_jscompat::string::lossy(&build_user_only_jev_document(
+            &gem_inbound,
+            &cfg,
+            Some(&gem_ctx),
+        ));
+        assert!(!gem_doc.contains("GEMINI_SYS_SECRET_NEVER_JEV"));
+        assert!(gem_doc.contains("Inspect this attachment"));
+    }
+
+    #[tokio::test]
+    async fn user_only_jev_judge_returns_non_skip_pass_on_pure_tool_result_with_fail_open_false() {
+        let builtins = Arc::new(JevBuiltins::fallback_graceful());
+        let (distill_raw, factory) = factory_host_403_rules();
+        let snap = RefusalPolicySnapshot {
+            jev_config: json!({
+                "enabled": true,
+                "fail_open": false,
+                "base_url": "http://127.0.0.1:9/v1/chat/completions",
+                "api_keys": ["sk-test"]
+            }),
+            ..RefusalPolicySnapshot::default()
+        };
+        let cfg = build_gate_config_from_snapshot(
+            &snap,
+            &builtins,
+            Some(&distill_raw),
+            &factory,
+            Some("enforce"),
+        );
+
+        let transport = Arc::new(ReqwestTransport::new().unwrap());
+        let client = Arc::new(JevClient::new(
+            Arc::clone(&builtins),
+            transport,
+            Arc::new(vm2_review::jev::usage::NoUsageSink),
+            FailureWatch::new(),
+            Arc::new(SystemClock),
+            ClientOptions::default(),
+        ));
+        client.configure(&cfg.jev, true);
+
+        let user_docs = Arc::new(DashMap::new());
+        let judge: Arc<dyn Judge> = Arc::new(UserOnlyJevJudge {
+            inner: client,
+            builtins,
+            user_docs: Arc::clone(&user_docs),
+        });
+
+        let tool_only_raw = json!({
+            "model": "claude-sonnet-4-6",
+            "system": "System instructions must not reach JEV.",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "tool_result", "tool_use_id": "tu_1", "content": "ok" },
+                    { "type": "text", "text": "<system-reminder>hook note</system-reminder>" }
+                ]
+            }]
+        });
+        let inbound_js = build_review_body_for_protocol(
+            "anthropic.messages",
+            "claude-sonnet-4-6",
+            Some(&tool_only_raw),
+            None,
+            "",
+        );
+        let ctx = PreDispatchBodyContext {
+            inbound_json: Some(&tool_only_raw),
+            raw_body: None,
+            method: "POST",
+            path: "/v1/messages",
+            official_client: false,
+            zero_inject: false,
+            panel_diagnostics: false,
+            routing_raw: None,
+            normalized_flat: None,
+        };
+        let user_doc = build_user_only_jev_document(&inbound_js, &cfg, Some(&ctx));
+        assert!(user_only_doc_has_no_user_text(&user_doc));
+
+        let rid = "req-tool-only-fail-closed";
+        user_docs.insert(rid.to_owned(), user_doc);
+        let mut req = GateRequest::new(inbound_js, rid);
+        req.scope_matched = true;
+        req.repo_present = true;
+
+        struct NoopRiskStore;
+        impl vm2_risk::store::RiskReads for NoopRiskStore {
+            fn device_get(
+                &self,
+                _device_id: &str,
+                _now_ms: i64,
+            ) -> Option<gateway_store::vm2_risk_repo::refusal_device_blocks::DeviceBanRecord>
+            {
+                None
+            }
+            fn guard_get(&self, _fingerprint: &str, _now_ms: i64) -> vm2_risk::index::GuardLookup {
+                vm2_risk::index::GuardLookup::Miss
+            }
+            fn guard_nearest(
+                &self,
+                _signature: &[u32],
+                _threshold: f64,
+                _now_ms: i64,
+            ) -> Option<(
+                gateway_store::vm2_risk_repo::refusal_guards::GuardRecord,
+                f64,
+            )> {
+                None
+            }
+            fn cooldown_get(
+                &self,
+                _device_id: &str,
+                _now_iso: &str,
+            ) -> Option<gateway_store::vm2_risk_repo::policy_device_cooldowns::CooldownRecord>
+            {
+                None
+            }
+        }
+        impl vm2_risk::store::RiskWrites for NoopRiskStore {
+            fn cooldown_hit(&self, _device_id: &str) {}
+            fn device_hit(&self, _device_id: &str) {}
+            fn guard_hit(&self, _fingerprint: &str) {}
+            fn guard_remember(
+                &self,
+                _input: gateway_store::vm2_risk_repo::refusal_guards::RememberInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    Option<gateway_store::vm2_risk_repo::refusal_guards::GuardRecord>,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+            fn cooldown_record_violation(
+                &self,
+                _input: gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome,
+                >,
+            > {
+                Box::pin(async {
+                    Ok(
+                        gateway_store::vm2_risk_repo::policy_device_cooldowns::ViolationOutcome {
+                            in_cooldown: false,
+                            started: None,
+                            strike_count: None,
+                            fingerprint: None,
+                            record: None,
+                            capacity: None,
+                        },
+                    )
+                })
+            }
+            fn device_block(
+                &self,
+                _input: gateway_store::vm2_risk_repo::refusal_device_blocks::TimedBlockInput,
+            ) -> vm2_risk::store::BoxFut<
+                '_,
+                vm2_risk::writer::Result<
+                    Option<gateway_store::vm2_risk_repo::refusal_device_blocks::DeviceBanRecord>,
+                >,
+            > {
+                Box::pin(async { Ok(None) })
+            }
+        }
+
+        let gate = Gate::new(judge, Arc::new(NoopRiskStore), Arc::new(InlineCpu), false);
+        let outcome = gate.run(&cfg, &Arc::new(req)).await;
+        user_docs.remove(rid);
+        assert!(
+            outcome.decision.is_pass(),
+            "pure tool_result / system-reminder turn must Allow even with fail_open=false, got {:?}",
+            outcome.decision.error
         );
     }
 }
