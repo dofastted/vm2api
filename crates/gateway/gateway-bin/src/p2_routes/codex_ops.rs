@@ -89,6 +89,7 @@ pub(super) async fn execute_codex_account_op_with_failover(
             headers,
             ActionAcquireSpec {
                 request_id: request_id.clone(),
+                codex_body: Some(outbound_body),
                 attempt_no: attempt_idx as u32,
                 model_family: ModelFamily::Openai,
                 protocol,
@@ -649,6 +650,7 @@ pub(super) async fn execute_codex_account_op_stream_with_failover(
             headers,
             ActionAcquireSpec {
                 request_id: request_id.clone(),
+                codex_body: Some(outbound_body),
                 attempt_no: attempt_idx as u32,
                 model_family: ModelFamily::Openai,
                 protocol,
