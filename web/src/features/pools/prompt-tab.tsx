@@ -237,9 +237,13 @@ export function PoolPromptTab({
           ? promptSnapshotFromPool(savedPool, locked)
           : submitted
       syncedPoolId.current = pool.id
-      setBaseline(next)
-      setText(next.text)
-      setAllowedModels(next.allowedModels)
+      setBaseline(submitted)
+      setText((prev) => (prev === submitted.text ? next.text : prev))
+      setAllowedModels((prev) =>
+        prev.join('\0') === submitted.allowedModels.join('\0')
+          ? next.allowedModels
+          : prev
+      )
       if (savedPool?.id === pool.id) {
         qc.setQueryData(schedulerPoolDetailKey(pool.id), savedPool)
       }

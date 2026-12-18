@@ -12,14 +12,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { settleInt } from './int-input'
-
-const stepperCommitters = new Set<() => void>()
-
-/** 显式保存（含 Ctrl/Cmd+S）前，统一解析并夹紧所有仍处于输入态的步进框。 */
-export function flushStepperCommits() {
-  for (const commit of stepperCommitters) commit()
-}
+import { settleInt, stepperCommitters } from './int-input'
 
 /** 设置页分组卡：图标 + 标题 + 一句话说明，内容区自由排布。 */
 export function PaneSection({

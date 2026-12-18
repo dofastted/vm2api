@@ -8,10 +8,11 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it, vi } from 'vitest'
 import useDialogState from '@/hooks/use-dialog-state'
+import { flushStepperCommits } from './int-input'
 import { OpenaiQuotaSection } from './openai-quota-section'
 import { PoolPane } from './pool-pane'
 import { QuotaTierPane } from './quota-tier-pane'
-import { StepperSetting, flushStepperCommits } from './scheduler-controls'
+import { StepperSetting } from './scheduler-controls'
 import { StickyPane } from './sticky-pane'
 
 const hookState = vi.hoisted(() => ({

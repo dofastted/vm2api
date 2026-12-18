@@ -292,12 +292,20 @@ export function PoolStickyTab({
           ? stickySnapshotFromPool(savedPool)
           : submitted
       syncedPoolId.current = pool.id
-      setBaseline(next)
-      setBusyWaitMs(next.busyWaitMs)
-      setIdleFirstWindowInput(
-        next.idleFirstWindow == null ? '' : String(next.idleFirstWindow)
+      setBaseline(submitted)
+      setBusyWaitMs((prev) =>
+        prev === submitted.busyWaitMs ? next.busyWaitMs : prev
       )
-      setAllowCrossPrompt(next.allowCrossPrompt)
+      setIdleFirstWindowInput((prev) =>
+        normalizedIdleFirstWindow(prev) === submitted.idleFirstWindow
+          ? next.idleFirstWindow == null
+            ? ''
+            : String(next.idleFirstWindow)
+          : prev
+      )
+      setAllowCrossPrompt((prev) =>
+        prev === submitted.allowCrossPrompt ? next.allowCrossPrompt : prev
+      )
       if (savedPool?.id === pool.id) {
         qc.setQueryData(schedulerPoolDetailKey(pool.id), savedPool)
       }

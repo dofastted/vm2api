@@ -14,6 +14,7 @@ import { BackupPane } from '@/features/settings/backup-pane'
 import { GeminiConfigPane } from '@/features/settings/gemini-config-pane'
 import { GeminiInstallPane } from '@/features/settings/gemini-install-pane'
 import { HealthPane } from '@/features/settings/health-pane'
+import { flushStepperCommits } from '@/features/settings/int-input'
 import { LogsPane } from '@/features/settings/logs-pane'
 import {
   SETTINGS_TAB_LABELS,
@@ -44,7 +45,6 @@ import {
   settingsSaveToast,
 } from '@/features/settings/routing-draft'
 import { SaveBar } from '@/features/settings/save-bar'
-import { flushStepperCommits } from '@/features/settings/scheduler-controls'
 import { SettingsNav } from '@/features/settings/settings-nav'
 import { SettingsSkeleton } from '@/features/settings/settings-skeleton'
 import { Socks5Pane } from '@/features/settings/socks5-pane'
