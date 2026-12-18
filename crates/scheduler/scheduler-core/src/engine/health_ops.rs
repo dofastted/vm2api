@@ -42,6 +42,7 @@ impl SchedulerEngine {
             let mut st = rt.inner.lock();
             st.schedulable = false;
             st.dataplane_locked_unschedulable = true;
+            st.credential_lock_generation = st.credential_lock_generation.wrapping_add(1);
             st.unschedulable_reason = Some(CompactString::const_new(reason));
             st.sync_fast(&rt.fast);
         }

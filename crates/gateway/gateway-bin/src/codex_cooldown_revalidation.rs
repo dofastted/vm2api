@@ -385,6 +385,75 @@ fn push_fresh_quota_sample(
         > 0
 }
 
+/// Install the Codex quota reading a `query_openai_quota_upstream` caller (`openai-quota/refresh`,
+/// the slot probe, the usage-probe monitor) just persisted. While the Rust dataplane owns Codex
+/// the control-plane telemetry omits dynamic quota (`omit_codex_dynamic`), so without this push
+/// the reading reaches vm.json and `codex_slot_runtime` but never the scheduler node; only live
+/// traffic headers would move it. `usage` is the persisted `build_codex_usage_view` shape.
+pub(crate) fn push_persisted_quota_reading(
+    engine: &SchedulerEngine,
+    vm_id: &str,
+    usage: &Value,
+    credits: Option<&Value>,
+    fetched_at_ms: i64,
+) -> bool {
+    let sample = QuotaSample {
+        snapshot: usage.get("snapshot").filter(|v| v.is_object()).cloned(),
+        quota: usage.get("quota").filter(|v| v.is_object()).cloned(),
+        credits: credits.filter(|v| v.is_object()).cloned(),
+        updated_at_ms: Some(fetched_at_ms),
+    };
+    push_fresh_quota_sample(
+        engine,
+        NodeKey::from(format!("{CODEX_NODE_TYPE}:{vm_id}")),
+        &sample,
+    )
+}
+
+/// Restart: re-enter each Codex slot's persisted quota reading (vm.json `codex.usage` merged
+/// with its `codex_slot_runtime` row, the same merge the topology telemetry uses) into the
+/// scheduler. While the Rust dataplane owns Codex the control-plane telemetry omits dynamic
+/// quota, so without this seed every Codex node boots at 0% until live traffic or a new probe.
+/// `slots` yields `(vm record, runtime row)`; returns how many nodes accepted a reading.
+pub(crate) fn seed_scheduler_from_codex_slots(
+    engine: &SchedulerEngine,
+    slots: impl IntoIterator<Item = (Value, Option<Value>)>,
+    now_ms: i64,
+) -> usize {
+    let mut seeded = 0;
+    for (vm, runtime) in slots {
+        if !vm2_schedcfg::codex::is_codex_vm(&vm) {
+            continue;
+        }
+        let Some(vm_id) = vm
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let merged =
+            vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, runtime.as_ref(), now_ms as f64);
+        let codex = merged.get("codex");
+        let Some(usage) = codex.and_then(|c| c.get("usage")) else {
+            continue;
+        };
+        let fetched_at_ms = to_ms(usage.get("snapshot").and_then(|s| s.get("updated_at")))
+            .or_else(|| to_ms(usage.get("updated_at")))
+            .unwrap_or(now_ms);
+        if push_persisted_quota_reading(
+            engine,
+            vm_id,
+            usage,
+            codex.and_then(|c| c.get("credits")),
+            fetched_at_ms,
+        ) {
+            seeded += 1;
+        }
+    }
+    seeded
+}
+
 fn sample_has_spendable_credits(sample: &QuotaSample, now_ms: i64) -> bool {
     let Some(credits) = sample.credits.as_ref().and_then(Value::as_object) else {
         return false;
@@ -1128,6 +1197,246 @@ mod tests {
 
     fn iso(ms: u64) -> String {
         vm2_store::jscompat_local::iso_from_ms(ms as i64)
+    }
+
+    fn live_node(engine: &SchedulerEngine) -> scheduler_proto::ipc::LiveNodeSnapshot {
+        engine
+            .live_snapshot()
+            .nodes
+            .into_iter()
+            .find(|n| n.node_key.as_str() == NODE_KEY)
+            .expect("node present")
+    }
+
+    /// The persisted shape `openai-quota/refresh` writes, built by the real wham parser:
+    /// primary = 5h (300 min), secondary = 7d (10080 min).
+    fn refreshed_usage(now_ms: u64, used_5h: f64, used_7d: f64) -> (Value, Value) {
+        let now_s = (now_ms / 1000) as i64;
+        let (_, usage) = crate::cp_routes::vm_codex::build_extra_and_usage(
+            &json!({
+                "primary_window": {
+                    "used_percent": used_5h, "limit_window_seconds": 18000,
+                    "reset_after_seconds": 3600, "reset_at": now_s + 3600,
+                },
+                "secondary_window": {
+                    "used_percent": used_7d, "limit_window_seconds": 604800,
+                    "reset_after_seconds": 86400, "reset_at": now_s + 86400,
+                },
+            }),
+            now_ms as i64,
+        );
+        let credits = json!({
+            "has_credits": true, "unlimited": false, "balance": "12.5",
+            "fetched_at": iso(now_ms),
+        });
+        (usage, credits)
+    }
+
+    /// Codex owned by the Rust dataplane: a refreshed GPT quota reading must reach the
+    /// scheduler node (the control-plane resync omits dynamic Codex quota), with both reset
+    /// boundaries, and stay out of the passive sample cache.
+    #[test]
+    fn refreshed_openai_quota_reaches_the_owned_scheduler_node() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let (usage, credits) = refreshed_usage(now, 44.0, 21.0);
+
+        assert!(push_persisted_quota_reading(
+            &engine,
+            "vm-test",
+            &usage,
+            Some(&credits),
+            now as i64
+        ));
+
+        let node = live_node(&engine);
+        assert!(
+            (node.quota_util_5h_pct - 44.0).abs() < 0.01,
+            "5h: {}",
+            node.quota_util_5h_pct
+        );
+        assert!(
+            (node.quota_util_7d_pct - 21.0).abs() < 0.01,
+            "7d: {}",
+            node.quota_util_7d_pct
+        );
+        let reset_7d = node.quota_reset_7d_at_ms.expect("7d reset installed");
+        assert!(
+            reset_7d.abs_diff(now + 86_400_000) < 2_000,
+            "7d reset: {reset_7d}"
+        );
+        assert!(
+            engine
+                .node_quota_samples(NODE_KEY, NODE_KEY)
+                .iter()
+                .all(Option::is_none),
+            "a probe reading is not a traffic observation"
+        );
+    }
+
+    /// A later refresh replaces an earlier exhausted reading: the gate reopens on the probe.
+    #[test]
+    fn refreshed_openai_quota_replaces_an_exhausted_reading() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        push_passive_reading(&engine, 100.0, 40.0, Some(now + 3_600_000), None);
+        assert!(
+            live_node(&engine)
+                .restrict_reasons
+                .contains(&scheduler_proto::RestrictReason::QuotaGateReached)
+        );
+        let (usage, credits) = refreshed_usage(now, 30.0, 40.0);
+
+        assert!(push_persisted_quota_reading(
+            &engine,
+            "vm-test",
+            &usage,
+            Some(&credits),
+            now as i64
+        ));
+
+        let node = live_node(&engine);
+        assert!((node.quota_util_5h_pct - 30.0).abs() < 0.01);
+        assert!(
+            !node
+                .restrict_reasons
+                .contains(&scheduler_proto::RestrictReason::QuotaGateReached),
+            "quota gate must reopen on the refreshed reading"
+        );
+    }
+
+    /// A slot the scheduler does not know (removed, never bootstrapped) gets no telemetry.
+    #[test]
+    fn refreshed_openai_quota_for_an_unconfigured_slot_is_not_pushed() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let (usage, credits) = refreshed_usage(now, 44.0, 21.0);
+
+        assert!(!push_persisted_quota_reading(
+            &engine,
+            "vm-ghost",
+            &usage,
+            Some(&credits),
+            now as i64
+        ));
+        let node = live_node(&engine);
+        assert_eq!(node.quota_util_5h_pct, 0.0);
+    }
+
+    /// A slot record as `openai-quota/refresh` leaves it on disk (`codex.extra` + `codex.usage`).
+    fn persisted_codex_vm(id: &str, now_ms: u64, used_5h: f64, used_7d: f64) -> Value {
+        let now_s = (now_ms / 1000) as i64;
+        let (extra, usage) = crate::cp_routes::vm_codex::build_extra_and_usage(
+            &json!({
+                "primary_window": {
+                    "used_percent": used_5h, "limit_window_seconds": 18000,
+                    "reset_after_seconds": 3600, "reset_at": now_s + 3600,
+                },
+                "secondary_window": {
+                    "used_percent": used_7d, "limit_window_seconds": 604800,
+                    "reset_after_seconds": 86400, "reset_at": now_s + 86400,
+                },
+            }),
+            now_ms as i64,
+        );
+        json!({
+            "id": id,
+            "platform": "openai",
+            "codex": { "extra": extra, "usage": usage },
+        })
+    }
+
+    /// Restart with Codex owned by the Rust dataplane: the persisted reading re-enters the
+    /// node (the control-plane telemetry omits it) without entering the passive sample cache.
+    #[test]
+    fn restart_seed_restores_the_persisted_codex_reading() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let vm = persisted_codex_vm("vm-test", now - 60_000, 52.0, 27.0);
+
+        let seeded = seed_scheduler_from_codex_slots(&engine, [(vm, None)], now as i64);
+
+        assert_eq!(seeded, 1);
+        let node = live_node(&engine);
+        assert!(
+            (node.quota_util_5h_pct - 52.0).abs() < 0.01,
+            "5h: {}",
+            node.quota_util_5h_pct
+        );
+        assert!(
+            (node.quota_util_7d_pct - 27.0).abs() < 0.01,
+            "7d: {}",
+            node.quota_util_7d_pct
+        );
+        assert!(node.quota_reset_7d_at_ms.is_some_and(|r| r > now));
+        assert!(
+            engine
+                .node_quota_samples(NODE_KEY, NODE_KEY)
+                .iter()
+                .all(Option::is_none)
+        );
+    }
+
+    /// The runtime row carries newer passive traffic than vm.json: the merged view wins, the
+    /// same precedence the topology telemetry applies when it is not omitted.
+    #[test]
+    fn restart_seed_prefers_the_newer_runtime_row_over_the_vm_record() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let vm = persisted_codex_vm("vm-test", now - 600_000, 52.0, 27.0);
+        let newer = persisted_codex_vm("vm-test", now - 60_000, 71.0, 33.0);
+        let runtime = json!({
+            "vm_id": "vm-test",
+            "extra": newer["codex"]["extra"],
+            "usage_updated_at": iso(now - 60_000),
+        });
+
+        assert_eq!(
+            seed_scheduler_from_codex_slots(&engine, [(vm, Some(runtime))], now as i64),
+            1
+        );
+        let node = live_node(&engine);
+        assert!(
+            (node.quota_util_5h_pct - 71.0).abs() < 0.01,
+            "5h: {}",
+            node.quota_util_5h_pct
+        );
+    }
+
+    /// A persisted exhausted window whose reset passed while the gateway was down must not
+    /// close the gate after the restart.
+    #[test]
+    fn restart_seed_of_an_elapsed_exhausted_window_keeps_the_gate_open() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        // Probed 6h ago: the 5h window (reset +1h) elapsed 5h ago.
+        let vm = persisted_codex_vm("vm-test", now - 6 * 3_600_000, 100.0, 27.0);
+
+        seed_scheduler_from_codex_slots(&engine, [(vm, None)], now as i64);
+
+        let node = live_node(&engine);
+        assert!(
+            !node
+                .restrict_reasons
+                .contains(&scheduler_proto::RestrictReason::QuotaGateReached),
+            "elapsed window must not gate: {:?}",
+            node.restrict_reasons
+        );
+    }
+
+    /// Slots the scheduler does not know, and non-Codex records, are skipped.
+    #[test]
+    fn restart_seed_skips_unconfigured_and_non_codex_slots() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let ghost = persisted_codex_vm("vm-ghost", now - 60_000, 52.0, 27.0);
+        let claude = json!({ "id": "vm-test", "claude": { "account_uuid": "a" } });
+
+        let seeded =
+            seed_scheduler_from_codex_slots(&engine, [(ghost, None), (claude, None)], now as i64);
+
+        assert_eq!(seeded, 0);
+        assert_eq!(live_node(&engine).quota_util_5h_pct, 0.0);
     }
 
     #[test]

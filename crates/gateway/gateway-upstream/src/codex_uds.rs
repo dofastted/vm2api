@@ -1426,19 +1426,51 @@ impl CodexUdsClient {
         stream_idle_timeout: Duration,
         cancel: Option<crate::codex_ws::CancelToken>,
     ) -> Result<CodexUpstreamResponse, GatewayError> {
+        self.dispatch_responses_in_place(
+            vm,
+            &mut envelope.clone(),
+            use_packed,
+            first_byte_timeout,
+            stream_idle_timeout,
+            cancel,
+        )
+        .await
+    }
+
+    /// Keep the final slot identity visible to the caller's outbound debug capture.
+    pub(crate) async fn dispatch_responses_in_place(
+        &self,
+        vm: &VmRuntimeRecord,
+        prepared_envelope: &mut CodexKernelEnvelope,
+        use_packed: bool,
+        first_byte_timeout: Duration,
+        stream_idle_timeout: Duration,
+        cancel: Option<crate::codex_ws::CancelToken>,
+    ) -> Result<CodexUpstreamResponse, GatewayError> {
+        let account_ref = prepared_envelope
+            .account
+            .as_ref()
+            .map(|a| a.account_ref.trim())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| vm.vm_id.trim())
+            .to_owned();
+        // Resolve once for this attempt, before either direct HTTP/WS or kernel dispatch.
+        if let Some(identity) = resolve_codex_slot_identity(&self.project_root, &account_ref) {
+            inject_codex_identity_options(prepared_envelope, &identity);
+        }
+
         // Optional direct/mock WS+HTTP bridge (e.g. `cli-replay serve` or direct Codex endpoint):
         // uses WS-first with 800ms fast-path budget, pre-send HTTP SSE fallback, 5m cooldown, and
         // `CancelToken` propagation.
         if let Some(mock_base) = self.resolve_http_mock_url(vm) {
-            let mut eff_env = envelope.clone();
             if vm.dataplane.eq_ignore_ascii_case("http_mock")
-                && eff_env
+                && prepared_envelope
                     .options
                     .as_ref()
                     .and_then(|o| o.upstream_transport.as_deref())
                     .is_none_or(|t| t.eq_ignore_ascii_case("prefer_websocket"))
             {
-                eff_env
+                prepared_envelope
                     .options
                     .get_or_insert_with(Default::default)
                     .upstream_transport = Some("http".to_owned());
@@ -1449,7 +1481,7 @@ impl CodexUdsClient {
                     &mock_base,
                     None,
                     vm.account_id.as_deref(),
-                    &eff_env,
+                    prepared_envelope,
                     first_byte_timeout,
                     stream_idle_timeout,
                     cancel,
@@ -1463,24 +1495,6 @@ impl CodexUdsClient {
             CODEX_KERNEL_RESPONSES_PATH
         };
         let target = self.resolve_codex_target(vm);
-        let account_ref = envelope
-            .account
-            .as_ref()
-            .map(|a| a.account_ref.trim())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| vm.vm_id.trim())
-            .to_owned();
-
-        // Parity with Node `codex-kernel-client.mjs:prepareCodexEnvelope`: inject missing
-        // `options.{client_environment, telemetry_runtime, installation_id}` derived from
-        // `<project_root>/data/computers/<account_ref>/computer-profile.json` so `kin-codex-kernel`
-        // does not fall back to generic identity on shared/per-slot requests.
-        let mut prepared_envelope = envelope.clone();
-        if !account_ref.is_empty() {
-            if let Some(identity) = resolve_codex_slot_identity(&self.project_root, &account_ref) {
-                inject_codex_identity_options(&mut prepared_envelope, &identity);
-            }
-        }
 
         let (payload_bytes, sent_gen) =
             if target.is_shared && prepared_envelope.account.is_none() && !account_ref.is_empty() {
@@ -1505,7 +1519,7 @@ impl CodexUdsClient {
                 (bytes, Some(env_gen))
             } else {
                 let env_gen = prepared_envelope.account.as_ref().map(|a| a.env_generation);
-                let bytes = Bytes::from(serde_json::to_vec(&prepared_envelope).map_err(|e| {
+                let bytes = Bytes::from(serde_json::to_vec(prepared_envelope).map_err(|e| {
                     GatewayError::Upstream(format!("serialize codex envelope: {e}"))
                 })?);
                 (bytes, env_gen)
@@ -1717,7 +1731,9 @@ impl CodexUdsClient {
             );
         }
         if let Some(b) = body {
-            env_obj.insert("body".to_owned(), b.clone());
+            let mut payload = b.clone();
+            gateway_platform::codex_oauth::strip_codex_account_op_identity(&mut payload);
+            env_obj.insert("body".to_owned(), payload);
         }
         if !headers.is_empty() {
             env_obj.insert(

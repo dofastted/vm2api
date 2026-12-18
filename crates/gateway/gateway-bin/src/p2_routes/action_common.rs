@@ -21,8 +21,8 @@ use gateway_store::{
     QuotaCheckVerdict, StoreError, UsageLogRow, VmRuntimeRecord, check_api_key_quota,
 };
 use gateway_upstream::{
-    DebugOutboundCapture, DebugRecordInput, DebugResponseCapture, ImageUsageInput,
-    PricingChannelContext, UnifiedPricingInput, build_redactor_from_routing,
+    CodexInboundIdentity, DebugOutboundCapture, DebugRecordInput, DebugResponseCapture,
+    ImageUsageInput, PricingChannelContext, UnifiedPricingInput, build_redactor_from_routing,
     build_request_debug_row, compute_model_mismatch, emit_sideband_observability,
     extract_upstream_error_type, format_utc_rfc3339_ms, group_id_for_log, resolve_request_log,
     should_force_sync_flush_for_request, summarize_schedule_error,
@@ -292,7 +292,11 @@ async fn run_pre_dispatch_gate(
     default_pool: &'static str,
     body: &Value,
 ) -> Result<(Option<CompactString>, Option<String>), Response> {
-    let device_id = extract_device_id(headers, None);
+    let device_id = if default_pool == "__virtual_codex__" {
+        CodexInboundIdentity::resolve(headers, body, None).device_id
+    } else {
+        extract_device_id(headers, None)
+    };
     let client_ip = extract_client_ip(headers);
     let session_id = header_trimmed(headers, "x-session-id")
         .or_else(|| header_trimmed(headers, "session_id"))
@@ -365,6 +369,7 @@ async fn run_pre_dispatch_gate(
 
 pub(crate) struct ActionAcquireSpec<'a> {
     pub(crate) request_id: CompactString,
+    pub(crate) codex_body: Option<&'a Value>,
     pub(crate) attempt_no: u32,
     pub(crate) model_family: ModelFamily,
     pub(crate) protocol: &'static str,
@@ -404,6 +409,7 @@ pub(crate) fn build_action_acquire_request(
 ) -> AcquireRequest {
     let ActionAcquireSpec {
         request_id,
+        codex_body,
         attempt_no,
         model_family,
         protocol,
@@ -482,7 +488,12 @@ pub(crate) fn build_action_acquire_request(
         model: CompactString::from(model),
         model_family,
         protocol: CompactString::from(protocol),
-        machine_id: None,
+        machine_id: if model_family == ModelFamily::Openai && attempt_no == 1 {
+            CodexInboundIdentity::resolve(headers, codex_body.unwrap_or(&Value::Null), None)
+                .machine_id
+        } else {
+            None
+        },
         session_id,
         legacy_session_id: None,
         session_id_source: None,
@@ -688,28 +699,27 @@ pub(super) fn build_sanitized_codex_op_headers(
     vm_id: &str,
 ) -> BTreeMap<String, String> {
     let mut op_headers = BTreeMap::new();
-    if let Some(v) = header_trimmed(headers, "x-codex-turn-metadata") {
-        let clean_meta = if sanitize_identity {
-            if let Ok(mut parsed) = serde_json::from_str::<Value>(&v) {
-                if let Some(obj) = parsed.as_object_mut() {
-                    for k in [
-                        "turn_id",
-                        "thread_id",
-                        "session_id",
-                        "window_id",
-                        "installation_id",
-                    ] {
-                        obj.remove(k);
-                    }
-                }
-                serde_json::to_string(&parsed).unwrap_or(v)
-            } else {
-                v
+    if let Some(v) = header_trimmed(headers, "x-codex-turn-metadata")
+        && let Ok(mut turn) = serde_json::from_str::<Value>(&v)
+        && turn.is_object()
+    {
+        // Search and image ops have no installation header. The kernel replaces a UUID
+        // in turn metadata with the current account's device_id, including on failover.
+        let installation = turn["installation_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| gateway_platform::codex_oauth::looks_like_uuid(id))
+            .map(str::to_owned);
+        gateway_platform::codex_oauth::strip_codex_account_op_identity(&mut turn);
+        if let Some(id) = installation {
+            turn["installation_id"] = Value::String(id);
+        }
+        if sanitize_identity && let Some(obj) = turn.as_object_mut() {
+            for k in ["turn_id", "thread_id", "session_id", "window_id"] {
+                obj.remove(k);
             }
-        } else {
-            v
-        };
-        op_headers.insert("x-codex-turn-metadata".to_owned(), clean_meta);
+        }
+        op_headers.insert("x-codex-turn-metadata".to_owned(), turn.to_string());
     }
     if let Some(v) = header_trimmed(headers, "x-codex-image-turn-id") {
         let turn_val = if sanitize_identity {
@@ -1157,7 +1167,13 @@ pub(super) async fn record_action_billing_and_log(
             .filter(|c| c.known)
             .and_then(|c| c.price_version.clone()),
         rate_multiplier: Some(api_key.rate_multiplier),
-        inbound_device_id: extract_device_id(headers, None).map(|s| s.to_string()),
+        inbound_device_id: if via.starts_with("codex-") {
+            CodexInboundIdentity::resolve(headers, inbound_val.unwrap_or(&Value::Null), None)
+                .device_id
+        } else {
+            extract_device_id(headers, None)
+        }
+        .map(|s| s.to_string()),
         ip_address: extract_client_ip(headers).map(|s| s.to_string()),
         user_agent: header_trimmed(headers, "user-agent"),
         error_code,

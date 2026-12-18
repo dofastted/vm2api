@@ -1,6 +1,8 @@
 //! Codex slot identity resolution and envelope option injection.
 
-use gateway_platform::codex_oauth::CodexKernelEnvelope;
+use gateway_platform::codex_oauth::{
+    CodexKernelEnvelope, DEFAULT_CODEX_ORIGINATOR, inject_codex_client_metadata,
+};
 use std::path::Path;
 
 /// Resolved Codex slot identity derived from `<project_root>/data/computers/<account_ref>/computer-profile.json`
@@ -92,6 +94,15 @@ fn read_vm_record_json(project_root: &Path, account_ref: &str) -> Option<serde_j
     let path = project_root.join("vms").join(format!("{account_ref}.json"));
     let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+fn vm_installation_id(vm: &serde_json::Value) -> Option<String> {
+    [&vm["codex"]["installation_id"], &vm["device_id"]]
+        .into_iter()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::trim)
+        .find(|id| looks_like_uuid_str(id))
+        .map(str::to_owned)
 }
 
 fn derive_identity_from_computer_profile(
@@ -246,16 +257,9 @@ pub fn resolve_codex_slot_identity(
                 derive_identity_from_computer_profile(&profile, existing_id.as_deref())
             {
                 if resolved.device_id.is_none() {
-                    resolved.device_id =
-                        read_vm_record_json(project_root, slot_id).and_then(|vm| {
-                            vm.get("codex")
-                                .and_then(|c| c.get("installation_id"))
-                                .or_else(|| vm.get("device_id"))
-                                .and_then(|v| v.as_str())
-                                .map(str::trim)
-                                .filter(|s| looks_like_uuid_str(s))
-                                .map(str::to_owned)
-                        });
+                    resolved.device_id = read_vm_record_json(project_root, slot_id)
+                        .as_ref()
+                        .and_then(vm_installation_id);
                 }
                 return Some(resolved);
             }
@@ -294,17 +298,7 @@ pub fn resolve_codex_slot_identity(
             "runtime_arch": arch,
         }))
     });
-    let device_id = existing_id.or_else(|| {
-        vm.as_ref().and_then(|v| {
-            v.get("codex")
-                .and_then(|c| c.get("installation_id"))
-                .or_else(|| v.get("device_id"))
-                .and_then(|x| x.as_str())
-                .map(str::trim)
-                .filter(|s| looks_like_uuid_str(s))
-                .map(str::to_owned)
-        })
-    });
+    let device_id = existing_id.or_else(|| vm.as_ref().and_then(vm_installation_id));
     if device_id.is_none() && telemetry_runtime.is_none() {
         return None;
     }
@@ -332,8 +326,19 @@ pub fn inject_codex_identity_options(
     // The slot's registered `device_id` is authoritative: the shared kernel rejects any other
     // `installation_id` for this account with 409 `AccountIdentityMismatch`, so a gateway-synthesized
     // id (e.g. `ensure_uuid_v4_installation_id` seeded from the slot id) must not win over it.
-    if identity.device_id.is_some() {
-        opts.installation_id = identity.device_id.clone();
+    if let Some(registered) = identity.device_id.as_ref() {
+        opts.installation_id = Some(registered.clone());
+        if opts.client_features == Some(true) {
+            inject_codex_client_metadata(
+                &mut envelope.body,
+                &mut envelope.headers,
+                registered,
+                DEFAULT_CODEX_ORIGINATOR,
+                envelope.session.session_id.as_deref(),
+                envelope.request_id.as_deref(),
+                true,
+            );
+        }
     }
     if !opts.is_empty() {
         envelope.options = Some(opts);
