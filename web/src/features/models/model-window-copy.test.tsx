@@ -37,5 +37,10 @@ describe('model context window wording', () => {
     expect(html).toContain('配置的上下文窗口')
     expect(html).toMatch(/配置的上下文窗口[\s\S]*value="200000"/)
     expect(html).toContain('1M 能力')
+    expect(html).not.toMatch(/<div[^>]*role="button"/)
+    expect(html).toContain('aria-label="配置 claude"')
+    expect(html).toMatch(
+      /<label[^>]*for="[^"]+"[^>]*>配置的上下文窗口<\/label>/
+    )
   })
 })

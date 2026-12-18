@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { Price, PricingEntry } from '@/types/panel-pricing'
+import { Plus, RotateCcw, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -16,6 +17,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import { cacheFillHint } from '@/features/models/price-display'
 import { invalidatePricing } from '@/features/models/queries'
 
@@ -155,39 +157,54 @@ type OverridePrice = {
   image?: { input: number; output: number; cache_read: number }
 }
 
+type ValidationFailure = { error: string; fieldId: string }
+
 function assembleFields(
   d: FieldDraft,
-  prefix: string
-): OverridePrice | { error: string } {
+  prefix: string,
+  idPrefix: string
+): OverridePrice | ValidationFailure {
   const input = parseReq(d.input, `${prefix}input`)
-  if (typeof input === 'object') return input
+  if (typeof input === 'object') {
+    return { ...input, fieldId: `${idPrefix}-input` }
+  }
   const output = parseReq(d.output, `${prefix}output`)
-  if (typeof output === 'object') return output
+  if (typeof output === 'object') {
+    return { ...output, fieldId: `${idPrefix}-output` }
+  }
   const cache_read = parseReq(d.cache_read, `${prefix}cache_read`)
-  if (typeof cache_read === 'object') return cache_read
+  if (typeof cache_read === 'object') {
+    return { ...cache_read, fieldId: `${idPrefix}-cache_read` }
+  }
   const cache_5m = parseOpt(d.cache_5m, `${prefix}cache_5m`)
-  if (typeof cache_5m === 'object') return cache_5m
+  if (typeof cache_5m === 'object') {
+    return { ...cache_5m, fieldId: `${idPrefix}-cache_5m` }
+  }
   const cache_1h = parseOpt(d.cache_1h, `${prefix}cache_1h`)
-  if (typeof cache_1h === 'object') return cache_1h
+  if (typeof cache_1h === 'object') {
+    return { ...cache_1h, fieldId: `${idPrefix}-cache_1h` }
+  }
   const price: OverridePrice = { input, output, cache_read }
   if (cache_5m != null) price.cache_5m = cache_5m
   if (cache_1h != null) price.cache_1h = cache_1h
   return price
 }
 
-function assemblePrice(d: Draft): OverridePrice | { error: string } {
-  const base = assembleFields(d, '')
+function assemblePrice(d: Draft): OverridePrice | ValidationFailure {
+  const base = assembleFields(d, '', 'base')
   if ('error' in base) return base
   if (d.tiers.length) {
     const tiers: NonNullable<OverridePrice['tiers']> = []
     for (const [i, tier] of d.tiers.entries()) {
       const above = parseReq(tier.above, `档 ${i + 1} above`)
-      if (typeof above === 'object') return above
+      if (typeof above === 'object') {
+        return { ...above, fieldId: `tier-${i}-above` }
+      }
       if (tier.unpriced) {
         tiers.push({ above, unpriced: true })
         continue
       }
-      const body = assembleFields(tier, `档 ${i + 1} `)
+      const body = assembleFields(tier, `档 ${i + 1} `, `tier-${i}`)
       if ('error' in body) return body
       tiers.push({ above, ...body })
     }
@@ -197,7 +214,7 @@ function assemblePrice(d: Draft): OverridePrice | { error: string } {
   for (const key of MODE_KEYS) {
     const mode = d.modes[key]
     if (!mode) continue
-    const body = assembleFields(mode, `${key} `)
+    const body = assembleFields(mode, `${key} `, key)
     if ('error' in body) return body
     modes[key] = mode.tiers ? { ...body, tiers: mode.tiers } : body
   }
@@ -209,11 +226,17 @@ function assemblePrice(d: Draft): OverridePrice | { error: string } {
     // All blank: the server keeps the builtin image band for this model.
     if (filled) {
       const input = parseReq(d.image.input, '图像 input')
-      if (typeof input === 'object') return input
+      if (typeof input === 'object') {
+        return { ...input, fieldId: 'image-input' }
+      }
       const cache_read = parseReq(d.image.cache_read, '图像 cached input')
-      if (typeof cache_read === 'object') return cache_read
+      if (typeof cache_read === 'object') {
+        return { ...cache_read, fieldId: 'image-cache_read' }
+      }
       const output = parseReq(d.image.output, '图像 output')
-      if (typeof output === 'object') return output
+      if (typeof output === 'object') {
+        return { ...output, fieldId: 'image-output' }
+      }
       base.image = { input, output, cache_read }
     }
   }
@@ -225,11 +248,15 @@ function FieldGrid({
   onChange,
   platform,
   idPrefix,
+  errorFieldId,
+  errorId,
 }: {
   value: FieldDraft
   onChange: (next: FieldDraft) => void
   platform: 'anthropic' | 'openai' | 'google'
   idPrefix: string
+  errorFieldId?: string
+  errorId?: string
 }) {
   const openai = platform === 'openai'
   const google = platform === 'google'
@@ -268,27 +295,33 @@ function FieldGrid({
         openai ? 'sm:grid-cols-4' : google ? 'sm:grid-cols-3' : 'sm:grid-cols-5'
       )}
     >
-      {fields.map(([key, label, required]) => (
-        <div key={key} className='space-y-1'>
-          <Label htmlFor={`${idPrefix}-${key}`} className='text-xs'>
-            {label}
-            {required ? '' : ' · 可空'}
-          </Label>
-          <Input
-            id={`${idPrefix}-${key}`}
-            inputMode='decimal'
-            value={value[key]}
-            placeholder={
-              openai && key === 'cache_5m'
-                ? '缺省 0'
-                : key === 'cache_5m' || key === 'cache_1h'
-                  ? cacheFillHint(platform, key, value.input)
-                  : undefined
-            }
-            onChange={(e) => set(key, e.target.value)}
-          />
-        </div>
-      ))}
+      {fields.map(([key, label, required]) => {
+        const fieldId = `${idPrefix}-${key}`
+        const isInvalid = errorFieldId === fieldId
+        return (
+          <div key={key} className='space-y-1'>
+            <Label htmlFor={fieldId} className='text-xs'>
+              {label}
+              {required ? '' : ' · 可空'}
+            </Label>
+            <Input
+              id={fieldId}
+              inputMode='decimal'
+              aria-invalid={isInvalid}
+              aria-describedby={isInvalid ? errorId : undefined}
+              value={value[key]}
+              placeholder={
+                openai && key === 'cache_5m'
+                  ? '缺省 0'
+                  : key === 'cache_5m' || key === 'cache_1h'
+                    ? cacheFillHint(platform, key, value.input)
+                    : undefined
+              }
+              onChange={(e) => set(key, e.target.value)}
+            />
+          </div>
+        )
+      })}
     </div>
   )
 }
@@ -303,6 +336,11 @@ export function PriceOverrideDialog({
   onOpenChange: (open: boolean) => void
 }) {
   const qc = useQueryClient()
+  const [confirmReset, setConfirmReset] = useState(false)
+  const [formError, setFormError] = useState<{
+    fieldId: string
+    message: string
+  } | null>(null)
   const [draft, setDraft] = useState<Draft>(() =>
     entry
       ? fromEntry(entry)
@@ -310,7 +348,14 @@ export function PriceOverrideDialog({
   )
 
   useEffect(() => {
-    if (open && entry) setDraft(fromEntry(entry))
+    if (open && entry) {
+      setDraft(fromEntry(entry))
+      setFormError(null)
+    }
+    if (!open) {
+      setConfirmReset(false)
+      setFormError(null)
+    }
   }, [open, entry])
 
   const key =
@@ -338,6 +383,7 @@ export function PriceOverrideDialog({
       }),
     onSuccess: async () => {
       toast.success('已清除覆盖')
+      setConfirmReset(false)
       await invalidatePricing(qc)
       onOpenChange(false)
     },
@@ -346,253 +392,352 @@ export function PriceOverrideDialog({
 
   if (!entry) return null
   const platform = entry.platform
+  const pending = save.isPending || reset.isPending
 
   function submit() {
     const price = assemblePrice(draft)
     if ('error' in price) {
+      setFormError({ fieldId: price.fieldId, message: price.error })
       toast.error(price.error)
+      requestAnimationFrame(() => {
+        document.getElementById(price.fieldId)?.focus()
+      })
       return
     }
+    setFormError(null)
     save.mutate(price)
   }
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className='max-h-[min(92svh,760px)] overflow-y-auto sm:max-w-3xl'>
-        <DialogHeader>
-          <DialogTitle>覆盖价格 · {entry.id}</DialogTitle>
-          <DialogDescription>
-            {platform === 'openai'
-              ? 'input / cached input / output 必填（USD / 1M），cache write 可空。'
-              : platform === 'google'
-                ? 'input / output / cache_read 必填（USD / 1M），可按需配置长上下文档位。'
-                : 'input / output / cache_read 必填（USD / 1M），cache_5m / cache_1h 可空，按平台补全。'}{' '}
-            key {key}
-          </DialogDescription>
-        </DialogHeader>
+    <>
+      <Dialog
+        open={open}
+        onOpenChange={(next) => {
+          if (pending && !next) return
+          onOpenChange(next)
+        }}
+      >
+        <DialogContent className='max-h-[min(92svh,760px)] overflow-y-auto sm:max-w-3xl'>
+          <DialogHeader>
+            <DialogTitle>覆盖价格 · {entry.id}</DialogTitle>
+            <DialogDescription>
+              {platform === 'openai'
+                ? 'input / cached input / output 必填（USD / 1M），cache write 可空。'
+                : platform === 'google'
+                  ? 'input / output / cache_read 必填（USD / 1M），可按需配置长上下文档位。'
+                  : 'input / output / cache_read 必填（USD / 1M），cache_5m / cache_1h 可空，按平台补全。'}{' '}
+              key {key}
+            </DialogDescription>
+          </DialogHeader>
 
-        <div className='space-y-5'>
-          <section className='space-y-2'>
-            <h4 className='text-sm font-medium'>基础价</h4>
-            <FieldGrid
-              idPrefix='base'
-              platform={platform}
-              value={draft}
-              onChange={(next) => setDraft({ ...draft, ...next })}
-            />
-          </section>
+          <form
+            noValidate
+            className='space-y-5'
+            onSubmit={(e) => {
+              e.preventDefault()
+              submit()
+            }}
+          >
+            <section className='space-y-2'>
+              <h4 className='text-sm font-medium'>基础价</h4>
+              <FieldGrid
+                idPrefix='base'
+                platform={platform}
+                value={draft}
+                errorFieldId={formError?.fieldId}
+                errorId='price-override-error'
+                onChange={(next) => {
+                  setFormError(null)
+                  setDraft({ ...draft, ...next })
+                }}
+              />
+            </section>
 
-          <section className='space-y-2'>
-            <div className='flex items-center justify-between gap-2'>
-              <h4 className='text-sm font-medium'>长上下文档</h4>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                onClick={() =>
-                  setDraft({
-                    ...draft,
-                    tiers: [
-                      ...draft.tiers,
-                      { ...emptyFields(), above: '', unpriced: false },
-                    ],
-                  })
-                }
-              >
-                添加档位
-              </Button>
-            </div>
-            {draft.tiers.length === 0 ? (
-              <p className='text-xs text-muted-foreground'>
-                无档位时整单按基础价。prompt = input + cache_read + 写入。
-              </p>
-            ) : (
-              <div className='space-y-3'>
-                {draft.tiers.map((tier, i) => (
-                  <div
-                    key={i}
-                    className='space-y-2 rounded-lg border border-border/70 p-3'
-                  >
-                    <div className='flex flex-wrap items-center gap-3'>
-                      <Label className='text-xs' htmlFor={`tier-${i}-above`}>
-                        above
-                      </Label>
-                      <Input
-                        id={`tier-${i}-above`}
-                        className='w-32'
-                        inputMode='numeric'
-                        value={tier.above}
-                        placeholder='200000'
-                        onChange={(e) => {
-                          const tiers = draft.tiers.slice()
-                          tiers[i] = { ...tier, above: e.target.value }
-                          setDraft({ ...draft, tiers })
-                        }}
-                      />
-                      <label className='flex items-center gap-2 text-xs'>
-                        <Checkbox
-                          checked={tier.unpriced}
-                          onCheckedChange={(v) => {
+            <section className='space-y-2'>
+              <div className='flex items-center justify-between gap-2'>
+                <h4 className='text-sm font-medium'>长上下文档</h4>
+                <Button
+                  type='button'
+                  size='sm'
+                  variant='outline'
+                  onClick={() => {
+                    setFormError(null)
+                    setDraft({
+                      ...draft,
+                      tiers: [
+                        ...draft.tiers,
+                        { ...emptyFields(), above: '', unpriced: false },
+                      ],
+                    })
+                  }}
+                >
+                  <Plus className='size-3.5' aria-hidden='true' />
+                  添加档位
+                </Button>
+              </div>
+              {draft.tiers.length === 0 ? (
+                <p className='text-xs text-muted-foreground'>
+                  无档位时整单按基础价。prompt = input + cache_read + 写入。
+                </p>
+              ) : (
+                <div className='space-y-3'>
+                  {draft.tiers.map((tier, i) => (
+                    <div
+                      key={i}
+                      className='space-y-2 rounded-lg border border-border/70 p-3'
+                    >
+                      <div className='flex flex-wrap items-center gap-3'>
+                        <Label className='text-xs' htmlFor={`tier-${i}-above`}>
+                          above
+                        </Label>
+                        <Input
+                          id={`tier-${i}-above`}
+                          className='w-32'
+                          inputMode='numeric'
+                          aria-invalid={
+                            formError?.fieldId === `tier-${i}-above`
+                          }
+                          aria-describedby={
+                            formError?.fieldId === `tier-${i}-above`
+                              ? 'price-override-error'
+                              : undefined
+                          }
+                          value={tier.above}
+                          placeholder='200000'
+                          onChange={(e) => {
+                            setFormError(null)
                             const tiers = draft.tiers.slice()
-                            tiers[i] = { ...tier, unpriced: v === true }
+                            tiers[i] = { ...tier, above: e.target.value }
                             setDraft({ ...draft, tiers })
                           }}
                         />
-                        该档未定价
-                      </label>
-                      <Button
-                        type='button'
-                        size='sm'
-                        variant='ghost'
-                        className='ms-auto'
-                        onClick={() =>
-                          setDraft({
-                            ...draft,
-                            tiers: draft.tiers.filter((_, j) => j !== i),
-                          })
-                        }
-                      >
-                        删除
-                      </Button>
-                    </div>
-                    {tier.unpriced ? null : (
-                      <FieldGrid
-                        idPrefix={`tier-${i}`}
-                        platform={platform}
-                        value={tier}
-                        onChange={(next) => {
-                          const tiers = draft.tiers.slice()
-                          tiers[i] = { ...tier, ...next }
-                          setDraft({ ...draft, tiers })
-                        }}
-                      />
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          {MODE_KEYS.some(
-            (mode) =>
-              PLATFORM_MODES[platform].includes(mode) || draft.modes[mode]
-          ) ? (
-            <section className='space-y-3'>
-              <h4 className='text-sm font-medium'>
-                {platform === 'openai'
-                  ? '服务档位价（flex / priority / ultrafast）'
-                  : '档位价（fast）'}
-              </h4>
-              {MODE_KEYS
-                // An existing price for the other platform's mode stays visible so it is not lost.
-                .filter(
-                  (mode) =>
-                    PLATFORM_MODES[platform].includes(mode) || draft.modes[mode]
-                )
-                .map((mode) => {
-                  const modeDraft = draft.modes[mode]
-                  return (
-                    <div key={mode} className='space-y-2'>
-                      <label className='flex items-center gap-2 text-sm'>
-                        <Checkbox
-                          checked={Boolean(modeDraft)}
-                          onCheckedChange={(v) =>
+                        <div className='flex items-center gap-2'>
+                          <Checkbox
+                            id={`tier-${i}-unpriced`}
+                            checked={tier.unpriced}
+                            onCheckedChange={(v) => {
+                              setFormError(null)
+                              const tiers = draft.tiers.slice()
+                              tiers[i] = { ...tier, unpriced: v === true }
+                              setDraft({ ...draft, tiers })
+                            }}
+                          />
+                          <Label
+                            htmlFor={`tier-${i}-unpriced`}
+                            className='cursor-pointer text-xs font-normal'
+                          >
+                            该档未定价
+                          </Label>
+                        </div>
+                        <Button
+                          type='button'
+                          size='sm'
+                          variant='ghost'
+                          className='ms-auto'
+                          aria-label={`删除第 ${i + 1} 档`}
+                          onClick={() => {
+                            setFormError(null)
                             setDraft({
                               ...draft,
-                              modes: {
-                                ...draft.modes,
-                                [mode]: v === true ? emptyFields() : null,
-                              },
+                              tiers: draft.tiers.filter((_, j) => j !== i),
                             })
-                          }
-                        />
-                        {MODE_LABEL[mode]}
-                      </label>
-                      {modeDraft ? (
+                          }}
+                        >
+                          <Trash2 className='size-3.5' aria-hidden='true' />
+                          删除
+                        </Button>
+                      </div>
+                      {tier.unpriced ? null : (
                         <FieldGrid
-                          idPrefix={mode}
+                          idPrefix={`tier-${i}`}
                           platform={platform}
-                          value={modeDraft}
-                          onChange={(next) =>
+                          value={tier}
+                          errorFieldId={formError?.fieldId}
+                          errorId='price-override-error'
+                          onChange={(next) => {
+                            setFormError(null)
+                            const tiers = draft.tiers.slice()
+                            tiers[i] = { ...tier, ...next }
+                            setDraft({ ...draft, tiers })
+                          }}
+                        />
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            {MODE_KEYS.some(
+              (mode) =>
+                PLATFORM_MODES[platform].includes(mode) || draft.modes[mode]
+            ) ? (
+              <section className='space-y-3'>
+                <h4 className='text-sm font-medium'>
+                  {platform === 'openai'
+                    ? '服务档位价（flex / priority / ultrafast）'
+                    : '档位价（fast）'}
+                </h4>
+                {MODE_KEYS
+                  // An existing price for the other platform's mode stays visible so it is not lost.
+                  .filter(
+                    (mode) =>
+                      PLATFORM_MODES[platform].includes(mode) ||
+                      draft.modes[mode]
+                  )
+                  .map((mode) => {
+                    const modeDraft = draft.modes[mode]
+                    return (
+                      <div key={mode} className='space-y-2'>
+                        <div className='flex items-center gap-2'>
+                          <Checkbox
+                            id={`mode-${mode}-enabled`}
+                            checked={Boolean(modeDraft)}
+                            onCheckedChange={(v) => {
+                              setFormError(null)
+                              setDraft({
+                                ...draft,
+                                modes: {
+                                  ...draft.modes,
+                                  [mode]: v === true ? emptyFields() : null,
+                                },
+                              })
+                            }}
+                          />
+                          <Label
+                            htmlFor={`mode-${mode}-enabled`}
+                            className='cursor-pointer text-sm font-normal'
+                          >
+                            {MODE_LABEL[mode]}
+                          </Label>
+                        </div>
+                        {modeDraft ? (
+                          <FieldGrid
+                            idPrefix={mode}
+                            platform={platform}
+                            value={modeDraft}
+                            errorFieldId={formError?.fieldId}
+                            errorId='price-override-error'
+                            onChange={(next) => {
+                              setFormError(null)
+                              setDraft({
+                                ...draft,
+                                modes: {
+                                  ...draft.modes,
+                                  [mode]: { ...modeDraft, ...next },
+                                },
+                              })
+                            }}
+                          />
+                        ) : null}
+                      </div>
+                    )
+                  })}
+              </section>
+            ) : null}
+
+            {draft.image ? (
+              <section className='space-y-2'>
+                <h4 className='text-sm font-medium'>图像 token</h4>
+                <p className='text-xs text-muted-foreground'>
+                  图像输入 / 输出 token 单价（USD / 1M）；上方基础价只计文本
+                  token。全部留空则用内置价。
+                </p>
+                <div className='grid gap-2 sm:grid-cols-3'>
+                  {(
+                    [
+                      ['input', 'input'],
+                      ['cache_read', 'cached input'],
+                      ['output', 'output'],
+                    ] as const
+                  ).map(([field, label]) => {
+                    const fieldId = `image-${field}`
+                    const isInvalid = formError?.fieldId === fieldId
+                    return (
+                      <div key={field} className='space-y-1'>
+                        <Label htmlFor={fieldId} className='text-xs'>
+                          {label}
+                        </Label>
+                        <Input
+                          id={fieldId}
+                          inputMode='decimal'
+                          aria-invalid={isInvalid}
+                          aria-describedby={
+                            isInvalid ? 'price-override-error' : undefined
+                          }
+                          value={draft.image?.[field] ?? ''}
+                          onChange={(e) => {
+                            setFormError(null)
                             setDraft({
                               ...draft,
-                              modes: {
-                                ...draft.modes,
-                                [mode]: { ...modeDraft, ...next },
+                              image: {
+                                ...(draft.image as ImageDraft),
+                                [field]: e.target.value,
                               },
                             })
-                          }
+                          }}
                         />
-                      ) : null}
-                    </div>
-                  )
-                })}
-            </section>
-          ) : null}
+                      </div>
+                    )
+                  })}
+                </div>
+              </section>
+            ) : null}
 
-          {draft.image ? (
-            <section className='space-y-2'>
-              <h4 className='text-sm font-medium'>图像 token</h4>
-              <p className='text-xs text-muted-foreground'>
-                图像输入 / 输出 token 单价（USD / 1M）；上方基础价只计文本
-                token。全部留空则用内置价。
+            {formError ? (
+              <p
+                id='price-override-error'
+                role='alert'
+                className='text-xs text-destructive'
+              >
+                {formError.message}
               </p>
-              <div className='grid gap-2 sm:grid-cols-3'>
-                {(
-                  [
-                    ['input', 'input'],
-                    ['cache_read', 'cached input'],
-                    ['output', 'output'],
-                  ] as const
-                ).map(([field, label]) => (
-                  <div key={field} className='space-y-1'>
-                    <Label htmlFor={`image-${field}`} className='text-xs'>
-                      {label}
-                    </Label>
-                    <Input
-                      id={`image-${field}`}
-                      inputMode='decimal'
-                      value={draft.image?.[field] ?? ''}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          image: {
-                            ...(draft.image as ImageDraft),
-                            [field]: e.target.value,
-                          },
-                        })
-                      }
-                    />
-                  </div>
-                ))}
-              </div>
-            </section>
-          ) : null}
-        </div>
+            ) : null}
 
-        <DialogFooter className='gap-2 sm:justify-between'>
-          <Button
-            type='button'
-            variant='outline'
-            disabled={!entry.override || reset.isPending}
-            onClick={() => reset.mutate()}
-          >
-            {reset.isPending ? '清除中…' : '重置覆盖'}
-          </Button>
-          <div className='flex gap-2'>
-            <Button
-              type='button'
-              variant='outline'
-              onClick={() => onOpenChange(false)}
-            >
-              取消
-            </Button>
-            <Button type='button' disabled={save.isPending} onClick={submit}>
-              {save.isPending ? '保存中…' : '保存覆盖'}
-            </Button>
-          </div>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+            <DialogFooter className='gap-2 sm:justify-between'>
+              <Button
+                type='button'
+                variant='destructive-outline'
+                disabled={!entry.override || pending}
+                onClick={() => setConfirmReset(true)}
+              >
+                <RotateCcw className='size-4' aria-hidden='true' />
+                重置覆盖
+              </Button>
+              <div className='flex gap-2'>
+                <Button
+                  type='button'
+                  variant='outline'
+                  disabled={pending}
+                  onClick={() => onOpenChange(false)}
+                >
+                  取消
+                </Button>
+                <Button
+                  type='submit'
+                  loading={save.isPending}
+                  disabled={pending}
+                >
+                  保存覆盖
+                </Button>
+              </div>
+            </DialogFooter>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      <ConfirmDialog
+        open={confirmReset}
+        onOpenChange={(next) => {
+          if (!reset.isPending) setConfirmReset(next)
+        }}
+        title={`重置 ${entry.id} 的价格覆盖`}
+        desc='清除后将恢复使用内置表或 models.dev 的默认计价，当前自定义价格与档位会被删除，无法撤销。'
+        confirmText='重置覆盖'
+        destructive
+        isLoading={reset.isPending}
+        handleConfirm={() => reset.mutate()}
+      />
+    </>
   )
 }

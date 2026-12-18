@@ -95,6 +95,7 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
         </div>
         <div className='flex flex-wrap gap-2'>
           <Button
+            type='button'
             variant='outline'
             size='sm'
             className='cursor-pointer gap-1.5'
@@ -105,17 +106,19 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
               ])
             }
           >
-            <Plus className='size-3.5' />
+            <Plus className='size-3.5' aria-hidden='true' />
             添加映射
           </Button>
           <Button
+            type='button'
             size='sm'
             variant={dirty ? 'default' : 'outline'}
             className='cursor-pointer'
+            loading={save.isPending}
             disabled={!dirty || blocked || save.isPending}
             onClick={() => save.mutate()}
           >
-            {save.isPending ? '保存中…' : dirty ? '保存映射' : '已保存'}
+            {dirty ? '保存映射' : '已保存'}
           </Button>
         </div>
       </div>
@@ -155,11 +158,18 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
                     placeholder='别名，例如 my-review'
                     aria-label={`第 ${i + 1} 条映射的别名`}
                     aria-invalid={Boolean(aliasError)}
+                    aria-describedby={
+                      aliasError ? `mapping-alias-error-${i}` : undefined
+                    }
                     onChange={(e) => patch(i, { alias: e.target.value })}
                   />
                 )}
                 {aliasError ? (
-                  <p className='text-xs text-destructive' role='alert'>
+                  <p
+                    id={`mapping-alias-error-${i}`}
+                    className='text-xs text-destructive'
+                    role='alert'
+                  >
                     {ALIAS_PROBLEM_TEXT[aliasError]}
                   </p>
                 ) : null}
@@ -201,26 +211,29 @@ export function ModelMappingCard({ targets, imageIds }: Props) {
               <div className='flex justify-end'>
                 {row.fixed ? (
                   <Button
+                    type='button'
                     size='sm'
                     variant='ghost'
                     className='cursor-pointer gap-1.5'
+                    aria-label={`恢复 ${row.alias} 默认映射`}
                     disabled={row.target === AUTO_REVIEW_DEFAULT}
                     onClick={() => patch(i, { target: AUTO_REVIEW_DEFAULT })}
                   >
-                    <RotateCcw className='size-3.5' />
+                    <RotateCcw className='size-3.5' aria-hidden='true' />
                     恢复默认
                   </Button>
                 ) : (
                   <Button
+                    type='button'
                     size='sm'
                     variant='ghost'
                     className='cursor-pointer gap-1.5'
-                    aria-label={`删除映射 ${row.alias}`}
+                    aria-label={`删除映射 ${row.alias || `第 ${i + 1} 条`}`}
                     onClick={() =>
                       setRows((prev) => prev.filter((_, j) => j !== i))
                     }
                   >
-                    <Trash2 className='size-3.5' />
+                    <Trash2 className='size-3.5' aria-hidden='true' />
                     删除
                   </Button>
                 )}

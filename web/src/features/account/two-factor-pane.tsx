@@ -1,7 +1,7 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type { TwoFactorSetup, TwoFactorStatus } from '@/types/panel-auth'
-import { KeyRound, ShieldCheck, ShieldOff } from 'lucide-react'
+import { Copy, KeyRound, ShieldCheck, ShieldOff } from 'lucide-react'
 import { QRCodeSVG } from 'qrcode.react'
 import { toast } from 'sonner'
 import {
@@ -15,6 +15,7 @@ import { fmtExpiresAt } from '@/lib/format'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import {
   InputOTP,
@@ -54,6 +55,12 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
   const [password, setPassword] = useState('')
   const [code, setCode] = useState('')
   const [acknowledged, setAcknowledged] = useState(false)
+  const [formError, setFormError] = useState('')
+  const setupTriggerRef = useRef<HTMLButtonElement>(null)
+  const recoveryTriggerRef = useRef<HTMLButtonElement>(null)
+  const disableTriggerRef = useRef<HTMLButtonElement>(null)
+  const lastIntentRef = useRef<Intent | null>(null)
+  const codesHeadingRef = useRef<HTMLHeadingElement>(null)
 
   const refresh = () =>
     queryClient.invalidateQueries({ queryKey: TWO_FACTOR_QUERY_KEY })
@@ -63,6 +70,27 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
     setPassword('')
     setCode('')
     setAcknowledged(false)
+    setFormError('')
+  }
+
+  function cancelFlow() {
+    const intent = lastIntentRef.current
+    reset()
+    requestAnimationFrame(() => {
+      if (intent === 'setup') setupTriggerRef.current?.focus()
+      else if (intent === 'recovery') recoveryTriggerRef.current?.focus()
+      else if (intent === 'disable') disableTriggerRef.current?.focus()
+    })
+  }
+
+  function startFlow(intent: Intent) {
+    lastIntentRef.current = intent
+    setFormError('')
+    setFlow({ step: 'password', intent })
+  }
+
+  function focusCodesHeading() {
+    requestAnimationFrame(() => codesHeadingRef.current?.focus())
   }
 
   const setupMutation = useMutation({
@@ -70,9 +98,13 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
     onSuccess: (setup) => {
       setPassword('')
       setCode('')
+      setFormError('')
       setFlow({ step: 'verify', setup })
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: (error: Error) => {
+      setFormError(error.message)
+      toast.error(error.message)
+    },
   })
 
   const enableMutation = useMutation({
@@ -80,11 +112,14 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
     onSuccess: async (result) => {
       toast.success('两步验证已开启')
       setCode('')
+      setFormError('')
       setFlow({ step: 'codes', codes: result.recovery_codes })
+      focusCodesHeading()
       await refresh()
     },
     onError: (error: Error) => {
       setCode('')
+      setFormError(error.message)
       toast.error(error.message)
     },
   })
@@ -98,6 +133,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
     },
     onError: (error: Error) => {
       setCode('')
+      setFormError(error.message)
       toast.error(error.message)
     },
   })
@@ -107,10 +143,15 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
     onSuccess: async (result) => {
       toast.success('已生成新的恢复码，旧的全部失效')
       setPassword('')
+      setFormError('')
       setFlow({ step: 'codes', codes: result.recovery_codes })
+      focusCodesHeading()
       await refresh()
     },
-    onError: (error: Error) => toast.error(error.message),
+    onError: (error: Error) => {
+      setFormError(error.message)
+      toast.error(error.message)
+    },
   })
 
   const pending =
@@ -183,19 +224,19 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
             {status.enabled ? (
               <>
                 <Button
+                  ref={recoveryTriggerRef}
+                  type='button'
                   variant='outline'
-                  onClick={() =>
-                    setFlow({ step: 'password', intent: 'recovery' })
-                  }
+                  onClick={() => startFlow('recovery')}
                 >
                   <KeyRound aria-hidden className='size-4' />
                   重新生成恢复码
                 </Button>
                 <Button
-                  variant='destructive'
-                  onClick={() =>
-                    setFlow({ step: 'password', intent: 'disable' })
-                  }
+                  ref={disableTriggerRef}
+                  type='button'
+                  variant='destructive-outline'
+                  onClick={() => startFlow('disable')}
                 >
                   <ShieldOff aria-hidden className='size-4' />
                   关闭两步验证
@@ -203,7 +244,9 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
               </>
             ) : (
               <Button
-                onClick={() => setFlow({ step: 'password', intent: 'setup' })}
+                ref={setupTriggerRef}
+                type='button'
+                onClick={() => startFlow('setup')}
               >
                 <ShieldCheck aria-hidden className='size-4' />
                 {status.pending ? '重新绑定验证器' : '开启两步验证'}
@@ -218,10 +261,13 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
             className='space-y-3 rounded-lg border p-4'
             onSubmit={(event) => {
               event.preventDefault()
+              setFormError('')
               submitPassword(flow.intent)
             }}
           >
-            <p className='text-sm font-medium'>{INTENT_TITLES[flow.intent]}</p>
+            <h3 className='text-sm font-medium'>
+              {INTENT_TITLES[flow.intent]}
+            </h3>
             <div className='space-y-2'>
               <Label htmlFor='twofa-password'>当前密码</Label>
               <Input
@@ -229,10 +275,22 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
                 type='password'
                 autoComplete='current-password'
                 autoFocus
+                aria-invalid={Boolean(formError)}
+                aria-describedby={
+                  formError
+                    ? 'twofa-password-error twofa-password-help'
+                    : 'twofa-password-help'
+                }
                 value={password}
-                onChange={(e) => setPassword(e.target.value)}
+                onChange={(e) => {
+                  setFormError('')
+                  setPassword(e.target.value)
+                }}
               />
-              <p className='text-xs text-muted-foreground'>
+              <p
+                id='twofa-password-help'
+                className='text-xs text-muted-foreground'
+              >
                 改动两步验证需要再次验证密码。
               </p>
             </div>
@@ -244,26 +302,44 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
                   className='font-mono tracking-widest'
                   autoComplete='one-time-code'
                   placeholder='6 位验证码 / XXXXX-XXXXX'
+                  aria-invalid={Boolean(formError)}
+                  aria-describedby={
+                    formError ? 'twofa-password-error' : undefined
+                  }
                   value={code}
-                  onChange={(e) => setCode(e.target.value)}
+                  onChange={(e) => {
+                    setFormError('')
+                    setCode(e.target.value)
+                  }}
                 />
               </div>
+            ) : null}
+            {formError ? (
+              <p
+                id='twofa-password-error'
+                role='alert'
+                className='text-xs text-destructive'
+              >
+                {formError}
+              </p>
             ) : null}
             <div className='flex gap-2'>
               <Button
                 type='submit'
+                variant={flow.intent === 'disable' ? 'destructive' : 'default'}
+                loading={pending}
                 disabled={
                   pending ||
                   !password ||
                   (flow.intent === 'disable' && !code.trim())
                 }
               >
-                {pending ? '处理中…' : '继续'}
+                {flow.intent === 'disable' ? '确认关闭两步验证' : '验证并继续'}
               </Button>
               <Button
                 type='button'
                 variant='ghost'
-                onClick={reset}
+                onClick={cancelFlow}
                 disabled={pending}
               >
                 取消
@@ -278,14 +354,22 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
             className='space-y-4 rounded-lg border p-4'
             onSubmit={(event) => {
               event.preventDefault()
+              if (enableMutation.isPending) return
+              setFormError('')
               enableMutation.mutate(code)
             }}
           >
-            <p className='text-sm font-medium'>扫码绑定验证器</p>
+            <h3 className='text-sm font-medium'>扫码绑定验证器</h3>
             <div className='flex flex-wrap items-start gap-4'>
               {/* 二维码需要浅底才扫得动，深色模式下也保持白底。 */}
               <div className='rounded-lg bg-white p-3'>
-                <QRCodeSVG value={flow.setup.uri} size={160} level='M' />
+                <QRCodeSVG
+                  value={flow.setup.uri}
+                  size={160}
+                  level='M'
+                  role='img'
+                  aria-label='两步验证绑定二维码（可配合右侧密钥手动输入）'
+                />
               </div>
               <div className='min-w-48 flex-1 space-y-2'>
                 <Label htmlFor='twofa-secret'>手动输入密钥</Label>
@@ -303,6 +387,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
                     size='sm'
                     onClick={() => void copy(flow.setup.secret, '密钥')}
                   >
+                    <Copy className='size-3.5' aria-hidden='true' />
                     复制密钥
                   </Button>
                   <Button
@@ -311,6 +396,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
                     size='sm'
                     onClick={() => void copy(flow.setup.uri, '绑定链接')}
                   >
+                    <Copy className='size-3.5' aria-hidden='true' />
                     复制 otpauth 链接
                   </Button>
                 </div>
@@ -325,11 +411,25 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
               <Label htmlFor='twofa-verify-code'>输入 App 显示的验证码</Label>
               <InputOTP
                 id='twofa-verify-code'
+                inputMode='numeric'
                 maxLength={6}
                 autoFocus
+                aria-invalid={Boolean(formError)}
+                aria-describedby={
+                  formError
+                    ? 'twofa-verify-error twofa-verify-help'
+                    : 'twofa-verify-help'
+                }
                 value={code}
-                onChange={setCode}
-                onComplete={(value) => enableMutation.mutate(value)}
+                onChange={(next) => {
+                  setFormError('')
+                  setCode(next)
+                }}
+                onComplete={(value) => {
+                  if (enableMutation.isPending) return
+                  setFormError('')
+                  enableMutation.mutate(value)
+                }}
               >
                 <InputOTPGroup>
                   {OTP_SLOTS.map((index) => (
@@ -337,18 +437,34 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
                   ))}
                 </InputOTPGroup>
               </InputOTP>
-              <p className='text-xs text-muted-foreground'>
+              <p
+                id='twofa-verify-help'
+                className='text-xs text-muted-foreground'
+              >
                 验证通过才会真正开启，中途放弃不影响现在的登录方式。
               </p>
+              {formError ? (
+                <p
+                  id='twofa-verify-error'
+                  role='alert'
+                  className='text-xs text-destructive'
+                >
+                  {formError}
+                </p>
+              ) : null}
             </div>
             <div className='flex gap-2'>
-              <Button type='submit' disabled={pending || code.length < 6}>
-                {pending ? '验证中…' : '验证并开启'}
+              <Button
+                type='submit'
+                loading={pending}
+                disabled={pending || code.length < 6}
+              >
+                验证并开启
               </Button>
               <Button
                 type='button'
                 variant='ghost'
-                onClick={reset}
+                onClick={cancelFlow}
                 disabled={pending}
               >
                 取消
@@ -359,7 +475,13 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
 
         {flow.step === 'codes' ? (
           <div className='space-y-3 rounded-lg border border-amber-500/40 bg-amber-500/5 p-4'>
-            <p className='text-sm font-medium'>保存恢复码</p>
+            <h3
+              ref={codesHeadingRef}
+              tabIndex={-1}
+              className='text-sm font-medium outline-none'
+            >
+              保存恢复码
+            </h3>
             <p className='text-xs text-muted-foreground'>
               每个恢复码只能用一次，可在丢失验证器时代替验证码登录。
               离开本页后不再显示，请立刻保存到安全的地方。
@@ -381,17 +503,22 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
                 size='sm'
                 onClick={() => void copy(flow.codes.join('\n'), '恢复码')}
               >
+                <Copy className='size-3.5' aria-hidden='true' />
                 复制全部
               </Button>
-              <label className='flex items-center gap-2 text-sm'>
-                <input
-                  type='checkbox'
-                  className='size-4 accent-primary'
+              <div className='flex items-center gap-2'>
+                <Checkbox
+                  id='twofa-codes-saved'
                   checked={acknowledged}
-                  onChange={(e) => setAcknowledged(e.target.checked)}
+                  onCheckedChange={(v) => setAcknowledged(v === true)}
                 />
-                我已妥善保存
-              </label>
+                <Label
+                  htmlFor='twofa-codes-saved'
+                  className='flex min-h-6 cursor-pointer items-center py-1 text-sm font-normal pointer-coarse:min-h-11'
+                >
+                  我已妥善保存
+                </Label>
+              </div>
               <Button
                 type='button'
                 size='sm'
@@ -399,7 +526,7 @@ export function TwoFactorPane({ status }: { status: TwoFactorStatus }) {
                 disabled={!acknowledged}
                 onClick={reset}
               >
-                完成
+                完成保存
               </Button>
             </div>
           </div>

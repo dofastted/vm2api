@@ -1,11 +1,13 @@
-import { useMemo, useState } from 'react'
+import { useId, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type { PricingEntry } from '@/types/panel-pricing'
+import { Pencil, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { fmtAgo, fmtNum } from '@/lib/format'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import {
   Table,
@@ -69,8 +71,17 @@ function DiffMark({ entry }: { entry: PricingEntry }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <Badge variant='outline' className='cursor-default font-mono'>
-          差异
+        <Badge
+          asChild
+          variant='outline'
+          className='relative min-h-6 cursor-pointer font-mono pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+        >
+          <button
+            type='button'
+            aria-label={`差异：查看 ${entry.id} 内置与 models.dev 价格差异`}
+          >
+            差异
+          </button>
         </Badge>
       </TooltipTrigger>
       <TooltipContent className='max-w-xs space-y-1'>
@@ -104,6 +115,7 @@ function CatalogTable({
   google?: boolean
   onEdit: (entry: PricingEntry) => void
 }) {
+  const switchId = useId()
   const [inPolicyOnly, setInPolicyOnly] = useState(true)
   const visible = inPolicyOnly ? rows.filter((r) => r.in_policy) : rows
   return (
@@ -117,60 +129,92 @@ function CatalogTable({
               : `全部 ${visible.length}`}
           </p>
         </div>
-        <label className='flex items-center gap-2 text-sm'>
-          <Switch checked={inPolicyOnly} onCheckedChange={setInPolicyOnly} />
-          仅策略内
-        </label>
+        <div className='flex items-center gap-2'>
+          <Switch
+            id={switchId}
+            checked={inPolicyOnly}
+            onCheckedChange={setInPolicyOnly}
+          />
+          <Label
+            htmlFor={switchId}
+            className='min-h-6 cursor-pointer text-sm font-normal pointer-coarse:min-h-11'
+          >
+            仅策略内
+          </Label>
+        </div>
       </div>
       {visible.length === 0 ? (
         <EmptyState reason='没有符合筛选的模型。' />
       ) : (
         <Table density='compact'>
+          <caption className='sr-only'>{title} 模型计价表</caption>
           <TableHeader>
             <TableRow>
-              <TableHead>id</TableHead>
-              <TableHead>名称</TableHead>
+              <TableHead scope='col'>id</TableHead>
+              <TableHead scope='col'>名称</TableHead>
               {openai ? (
                 <>
-                  <TableHead className='text-end'>input</TableHead>
-                  <TableHead className='text-end'>cached input</TableHead>
-                  <TableHead className='text-end'>output</TableHead>
-                  <TableHead className='text-end'>cache write</TableHead>
-                  <TableHead>长上下文</TableHead>
-                  <TableHead>服务档位</TableHead>
-                  <TableHead>图像 token</TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    input
+                  </TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    cached input
+                  </TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    output
+                  </TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    cache write
+                  </TableHead>
+                  <TableHead scope='col'>长上下文</TableHead>
+                  <TableHead scope='col'>服务档位</TableHead>
+                  <TableHead scope='col'>图像 token</TableHead>
                 </>
               ) : google ? (
                 <>
-                  <TableHead className='text-end'>input</TableHead>
-                  <TableHead className='text-end'>output</TableHead>
-                  <TableHead className='text-end'>cache read</TableHead>
-                  <TableHead>长上下文</TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    input
+                  </TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    output
+                  </TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    cache read
+                  </TableHead>
+                  <TableHead scope='col'>长上下文</TableHead>
                 </>
               ) : (
                 <>
-                  <TableHead className='text-end'>input</TableHead>
-                  <TableHead className='text-end'>output</TableHead>
-                  <TableHead className='text-end'>cache read</TableHead>
-                  <TableHead className='text-end'>5m write</TableHead>
-                  <TableHead className='text-end'>1h write</TableHead>
-                  <TableHead>档位</TableHead>
-                  <TableHead>modes</TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    input
+                  </TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    output
+                  </TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    cache read
+                  </TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    5m write
+                  </TableHead>
+                  <TableHead scope='col' className='text-end'>
+                    1h write
+                  </TableHead>
+                  <TableHead scope='col'>档位</TableHead>
+                  <TableHead scope='col'>modes</TableHead>
                 </>
               )}
-              <TableHead>来源</TableHead>
-              <TableHead />
+              <TableHead scope='col'>来源</TableHead>
+              <TableHead scope='col'>
+                <span className='sr-only'>操作</span>
+              </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {visible.map((row) => {
               const price = row.effective
               return (
-                <TableRow
-                  key={`${row.platform}/${row.id}`}
-                  className='cursor-pointer'
-                  onClick={() => onEdit(row)}
-                >
+                <TableRow key={`${row.platform}/${row.id}`}>
                   <TableCell className='font-mono text-xs'>{row.id}</TableCell>
                   <TableCell className='max-w-[10rem] truncate'>
                     {row.name || '—'}
@@ -245,13 +289,13 @@ function CatalogTable({
                   </TableCell>
                   <TableCell>
                     <Button
+                      type='button'
                       size='sm'
                       variant='ghost'
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        onEdit(row)
-                      }}
+                      aria-label={`覆盖 ${row.id} 价格`}
+                      onClick={() => onEdit(row)}
                     >
+                      <Pencil className='size-3.5' aria-hidden='true' />
                       覆盖
                     </Button>
                   </TableCell>
@@ -317,12 +361,14 @@ export function PricingTab() {
                 ) : null}
               </div>
               <Button
+                type='button'
                 variant='outline'
                 className='cursor-pointer'
-                disabled={sync.isPending}
+                loading={sync.isPending}
                 onClick={() => sync.mutate()}
               >
-                {sync.isPending ? '同步中…' : '同步 models.dev'}
+                <RefreshCw className='size-4' aria-hidden='true' />
+                同步 models.dev
               </Button>
             </div>
           </div>

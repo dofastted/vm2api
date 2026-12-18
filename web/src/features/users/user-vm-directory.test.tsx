@@ -87,7 +87,17 @@ describe('user–VM directory rows', () => {
   it('renders Gemini environments without a VM detail link', () => {
     const html = render(rows.slice(3))
     expect(html).toContain('Gemini')
+    expect(html).toContain('<button')
+    expect(html).toContain('查看环境 ID')
     expect(html).not.toContain('data-vm="env-1"')
+  })
+
+  it('adds region landmark, caption, and scope="col" on directory table headers', () => {
+    const html = render(rows.slice(0, 1))
+    expect(html).toContain('role="region"')
+    expect(html).toContain('tabindex="0"')
+    expect(html).toContain('<caption')
+    expect(html.match(/scope="col"/g)?.length).toBe(4)
   })
 
   it('collapses VMs past the chip limit behind a +N toggle', () => {

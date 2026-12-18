@@ -86,71 +86,80 @@ export function RepriceDialog({
             与倍率不动。
           </DialogDescription>
         </DialogHeader>
-        <div className='grid gap-3 sm:grid-cols-2'>
-          <div className='space-y-1.5'>
-            <Label htmlFor='reprice-since'>起始</Label>
-            <Input
-              id='reprice-since'
-              type='datetime-local'
-              value={range.since}
-              onChange={(e) =>
-                setRange((prev) => ({ ...prev, since: e.target.value }))
-              }
-            />
+        <form
+          className='space-y-4'
+          onSubmit={(e) => {
+            e.preventDefault()
+            reprice.mutate()
+          }}
+        >
+          <div className='grid gap-3 sm:grid-cols-2'>
+            <div className='space-y-1.5'>
+              <Label htmlFor='reprice-since'>起始</Label>
+              <Input
+                id='reprice-since'
+                type='datetime-local'
+                value={range.since}
+                onChange={(e) =>
+                  setRange((prev) => ({ ...prev, since: e.target.value }))
+                }
+              />
+            </div>
+            <div className='space-y-1.5'>
+              <Label htmlFor='reprice-until'>结束</Label>
+              <Input
+                id='reprice-until'
+                type='datetime-local'
+                value={range.until}
+                onChange={(e) =>
+                  setRange((prev) => ({ ...prev, until: e.target.value }))
+                }
+              />
+            </div>
           </div>
-          <div className='space-y-1.5'>
-            <Label htmlFor='reprice-until'>结束</Label>
-            <Input
-              id='reprice-until'
-              type='datetime-local'
-              value={range.until}
-              onChange={(e) =>
-                setRange((prev) => ({ ...prev, until: e.target.value }))
-              }
-            />
-          </div>
-        </div>
-        {result ? (
-          <dl className='grid grid-cols-2 gap-2 rounded-lg border bg-muted/40 p-3 text-sm'>
-            <div>
-              <dt className='text-xs text-muted-foreground'>处理行</dt>
-              <dd className='font-mono tabular-nums'>{result.rows}</dd>
-            </div>
-            <div>
-              <dt className='text-xs text-muted-foreground'>改写</dt>
-              <dd className='font-mono tabular-nums'>{result.changed}</dd>
-            </div>
-            <div>
-              <dt className='text-xs text-muted-foreground'>仍未定价</dt>
-              <dd className='font-mono tabular-nums'>
-                {result.still_unpriced}
-              </dd>
-            </div>
-            <div>
-              <dt className='text-xs text-muted-foreground'>差额 USD</dt>
-              <dd className='font-mono tabular-nums'>
-                {result.delta_usd > 0 ? '+' : ''}
-                {fmtUsd(result.delta_usd, 4)}
-              </dd>
-            </div>
-          </dl>
-        ) : null}
-        <DialogFooter>
-          <Button
-            type='button'
-            variant='outline'
-            onClick={() => onOpenChange(false)}
-          >
-            关闭
-          </Button>
-          <Button
-            type='button'
-            disabled={reprice.isPending}
-            onClick={() => reprice.mutate()}
-          >
-            {reprice.isPending ? '重算中…' : '开始重算'}
-          </Button>
-        </DialogFooter>
+          {result ? (
+            <dl className='grid grid-cols-2 gap-2 rounded-lg border bg-muted/40 p-3 text-sm'>
+              <div>
+                <dt className='text-xs text-muted-foreground'>处理行</dt>
+                <dd className='font-mono tabular-nums'>{result.rows}</dd>
+              </div>
+              <div>
+                <dt className='text-xs text-muted-foreground'>改写</dt>
+                <dd className='font-mono tabular-nums'>{result.changed}</dd>
+              </div>
+              <div>
+                <dt className='text-xs text-muted-foreground'>仍未定价</dt>
+                <dd className='font-mono tabular-nums'>
+                  {result.still_unpriced}
+                </dd>
+              </div>
+              <div>
+                <dt className='text-xs text-muted-foreground'>差额 USD</dt>
+                <dd className='font-mono tabular-nums'>
+                  {result.delta_usd > 0 ? '+' : ''}
+                  {fmtUsd(result.delta_usd, 4)}
+                </dd>
+              </div>
+            </dl>
+          ) : null}
+          <DialogFooter>
+            <Button
+              type='button'
+              variant='outline'
+              disabled={reprice.isPending}
+              onClick={() => onOpenChange(false)}
+            >
+              关闭
+            </Button>
+            <Button
+              type='submit'
+              loading={reprice.isPending}
+              disabled={reprice.isPending}
+            >
+              开始重算
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   )

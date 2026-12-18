@@ -548,7 +548,13 @@ describe('AnthropicConsolePage QueryGate and draft protection', () => {
         )
       }
 
-      expect(renderReady()).toContain('https://initial.example')
+      const readyHtml = renderReady()
+      expect(readyHtml).toContain('https://initial.example')
+      expect(readyHtml).toContain('aria-label="测试渠道 1"')
+      expect(readyHtml).toContain('aria-label="保存渠道 1"')
+      expect(readyHtml).toContain('aria-label="更多操作 · 渠道 1"')
+      expect(readyHtml).toContain('aria-label="渠道 1 代理：直连"')
+      expect(readyHtml).toContain('<form')
       const urlInput = consoleMock.inputs.find(
         (input) => input['aria-label'] === '地址 1'
       )

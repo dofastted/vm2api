@@ -1,17 +1,34 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
 import type {
   ApiEndpoint,
   ApiEndpointsPayload,
 } from '@/types/panel-api-endpoints'
+import {
+  Boxes,
+  MoreHorizontal,
+  Play,
+  Plus,
+  RefreshCw,
+  Save,
+  Trash2,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import { ApiError, api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import {
   Popover,
   PopoverContent,
@@ -27,6 +44,11 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { QueryGate } from '@/components/query-gate'
@@ -125,7 +147,10 @@ export function AnthropicConsolePage() {
   )
   const model =
     models.length && !models.includes(selectedModel) ? models[0] : selectedModel
+  const uid = useId()
+  const maxTokensRef = useRef<HTMLInputElement>(null)
   const [maxTokens, setMaxTokens] = useState('256')
+  const [maxTokensError, setMaxTokensError] = useState('')
   const [message, setMessage] = useState('Hi')
   const [testing, setTesting] = useState<number | 'all' | null>(null)
   const [results, setResults] = useState<Record<string, KeyResult>>({})
@@ -403,6 +428,23 @@ export function AnthropicConsolePage() {
     saveBodyPolicy.isPending ||
     fetchModels.isPending
 
+  function parseMaxTokens(raw: string): number | null {
+    const trimmed = raw.trim()
+    if (!/^[1-9]\d*$/.test(trimmed)) return null
+    const parsed = Number(trimmed)
+    return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : null
+  }
+
+  function submitTest(index: number | null) {
+    if (parseMaxTokens(maxTokens) == null) {
+      setMaxTokensError('max_tokens 必须是正整数（≥ 1）')
+      requestAnimationFrame(() => maxTokensRef.current?.focus())
+      return
+    }
+    setMaxTokensError('')
+    send.mutate(index)
+  }
+
   function discardRow(id: string) {
     setEndpoints((current) => removeEndpointRow(current, id, freshEndpoint))
     setResults((current) => {
@@ -504,166 +546,242 @@ export function AnthropicConsolePage() {
                 )
                 return (
                   <div key={item.id} className='px-2 py-2'>
-                    <div className='grid items-center gap-2 @2xl/content:grid-cols-[minmax(10rem,1.1fr)_8rem_minmax(0,1.4fr)_8rem_auto]'>
-                      <Input
-                        ref={index === 0 ? firstInputRef : undefined}
-                        value={item.baseUrl}
-                        onChange={(event) =>
-                          patchEndpoint(item.id, {
-                            baseUrl: event.target.value,
-                          })
-                        }
-                        aria-label={`地址 ${index + 1}`}
-                        spellCheck={false}
-                        className={cn(
-                          custom ? 'text-foreground' : 'text-muted-foreground'
-                        )}
-                      />
-                      <Select
-                        value={item.authScheme}
-                        disabled={protocol === 'openai'}
-                        onValueChange={(value) =>
-                          patchEndpoint(item.id, {
-                            authScheme: value as AuthScheme,
-                          })
-                        }
-                      >
-                        <SelectTrigger
-                          className='w-full'
-                          aria-label={`认证 ${index + 1}`}
+                    <div className='grid items-end gap-2 @2xl/content:grid-cols-[minmax(10rem,1.1fr)_8rem_minmax(0,1.4fr)_8rem_auto] @2xl/content:items-center'>
+                      <div className='space-y-1'>
+                        <Label
+                          htmlFor={`${uid}-url-${item.id}`}
+                          className='text-xs text-muted-foreground @2xl/content:sr-only'
                         >
-                          <SelectValue />
-                        </SelectTrigger>
-                        <SelectContent>
-                          {protocol === 'gemini' ? (
-                            <SelectItem value='x_goog_api_key'>
-                              x-goog-api-key
+                          地址 {index + 1}
+                        </Label>
+                        <Input
+                          id={`${uid}-url-${item.id}`}
+                          ref={index === 0 ? firstInputRef : undefined}
+                          value={item.baseUrl}
+                          onChange={(event) =>
+                            patchEndpoint(item.id, {
+                              baseUrl: event.target.value,
+                            })
+                          }
+                          aria-label={`地址 ${index + 1}`}
+                          spellCheck={false}
+                          className={cn(
+                            custom ? 'text-foreground' : 'text-muted-foreground'
+                          )}
+                        />
+                      </div>
+                      <div className='space-y-1'>
+                        <Label
+                          htmlFor={`${uid}-auth-${item.id}`}
+                          className='text-xs text-muted-foreground @2xl/content:sr-only'
+                        >
+                          认证 {index + 1}
+                        </Label>
+                        <Select
+                          value={item.authScheme}
+                          disabled={protocol === 'openai'}
+                          onValueChange={(value) =>
+                            patchEndpoint(item.id, {
+                              authScheme: value as AuthScheme,
+                            })
+                          }
+                        >
+                          <SelectTrigger
+                            id={`${uid}-auth-${item.id}`}
+                            className='w-full'
+                            aria-label={`认证 ${index + 1}`}
+                          >
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {protocol === 'gemini' ? (
+                              <SelectItem value='x_goog_api_key'>
+                                x-goog-api-key
+                              </SelectItem>
+                            ) : null}
+                            <SelectItem value='x_api_key'>x-api-key</SelectItem>
+                            <SelectItem value='authorization_bearer'>
+                              Bearer
                             </SelectItem>
-                          ) : null}
-                          <SelectItem value='x_api_key'>x-api-key</SelectItem>
-                          <SelectItem value='authorization_bearer'>
-                            Bearer
-                          </SelectItem>
-                        </SelectContent>
-                      </Select>
-                      <Input
-                        type='password'
-                        autoComplete='off'
-                        value={item.apiKey}
-                        onChange={(event) =>
-                          patchEndpoint(item.id, { apiKey: event.target.value })
-                        }
-                        placeholder={
-                          protocol === 'gemini'
-                            ? 'AIza… / sk-vm-…'
-                            : protocol === 'openai'
-                              ? 'sk-…'
-                              : 'sk-ant-…'
-                        }
-                        aria-label={`密钥 ${index + 1}`}
-                      />
-                      <Popover
-                        open={openProxy === item.id}
-                        onOpenChange={(open) =>
-                          setOpenProxy(open ? item.id : null)
-                        }
-                      >
-                        <PopoverTrigger asChild>
-                          <Button
-                            type='button'
-                            variant='outline'
-                            className='justify-start font-normal'
-                          >
-                            <span className='truncate'>
-                              {proxyName(item.proxyId)}
-                            </span>
-                          </Button>
-                        </PopoverTrigger>
-                        <PopoverContent
-                          align='end'
-                          className='grid max-h-72 gap-1 overflow-auto p-2'
+                          </SelectContent>
+                        </Select>
+                      </div>
+                      <div className='space-y-1'>
+                        <Label
+                          htmlFor={`${uid}-key-${item.id}`}
+                          className='text-xs text-muted-foreground @2xl/content:sr-only'
                         >
-                          <Button
-                            type='button'
-                            variant={
-                              item.proxyId === DIRECT ? 'secondary' : 'ghost'
-                            }
-                            className='justify-start'
-                            onClick={() => {
-                              patchEndpoint(item.id, { proxyId: DIRECT })
-                              setOpenProxy(null)
-                            }}
-                          >
-                            直连
-                          </Button>
-                          {options.map((proxy) => (
+                          密钥 {index + 1}
+                        </Label>
+                        <Input
+                          id={`${uid}-key-${item.id}`}
+                          type='password'
+                          autoComplete='off'
+                          value={item.apiKey}
+                          onChange={(event) =>
+                            patchEndpoint(item.id, {
+                              apiKey: event.target.value,
+                            })
+                          }
+                          placeholder={
+                            protocol === 'gemini'
+                              ? 'AIza… / sk-vm-…'
+                              : protocol === 'openai'
+                                ? 'sk-…'
+                                : 'sk-ant-…'
+                          }
+                          aria-label={`密钥 ${index + 1}`}
+                        />
+                      </div>
+                      <div className='space-y-1'>
+                        <Label
+                          htmlFor={`${uid}-proxy-${item.id}`}
+                          className='text-xs text-muted-foreground @2xl/content:sr-only'
+                        >
+                          代理 {index + 1}
+                        </Label>
+                        <Popover
+                          open={openProxy === item.id}
+                          onOpenChange={(open) =>
+                            setOpenProxy(open ? item.id : null)
+                          }
+                        >
+                          <PopoverTrigger asChild>
                             <Button
-                              key={proxy.id}
+                              id={`${uid}-proxy-${item.id}`}
+                              type='button'
+                              variant='outline'
+                              aria-label={`渠道 ${index + 1} 代理：${proxyName(item.proxyId)}`}
+                              className='w-full justify-start font-normal'
+                            >
+                              <span className='truncate'>
+                                {proxyName(item.proxyId)}
+                              </span>
+                            </Button>
+                          </PopoverTrigger>
+                          <PopoverContent
+                            align='end'
+                            className='grid max-h-72 gap-1 overflow-auto p-2'
+                          >
+                            <Button
                               type='button'
                               variant={
-                                item.proxyId === proxy.id
-                                  ? 'secondary'
-                                  : 'ghost'
+                                item.proxyId === DIRECT ? 'secondary' : 'ghost'
                               }
                               className='justify-start'
                               onClick={() => {
-                                patchEndpoint(item.id, {
-                                  proxyId: proxy.id || DIRECT,
-                                })
+                                patchEndpoint(item.id, { proxyId: DIRECT })
                                 setOpenProxy(null)
                               }}
                             >
-                              <span className='truncate'>
-                                {proxyLabel(proxy)}
-                              </span>
+                              直连
                             </Button>
-                          ))}
-                        </PopoverContent>
-                      </Popover>
-                      <div className='grid grid-cols-4 gap-1'>
+                            {options.map((proxy) => (
+                              <Button
+                                key={proxy.id}
+                                type='button'
+                                variant={
+                                  item.proxyId === proxy.id
+                                    ? 'secondary'
+                                    : 'ghost'
+                                }
+                                className='justify-start'
+                                onClick={() => {
+                                  patchEndpoint(item.id, {
+                                    proxyId: proxy.id || DIRECT,
+                                  })
+                                  setOpenProxy(null)
+                                }}
+                              >
+                                <span className='truncate'>
+                                  {proxyLabel(proxy)}
+                                </span>
+                              </Button>
+                            ))}
+                          </PopoverContent>
+                        </Popover>
+                      </div>
+                      <div className='flex items-center gap-1'>
                         <Button
                           type='button'
                           variant='outline'
-                          disabled={fetchModels.isPending}
-                          onClick={() => fetchModels.mutate(item.id)}
-                        >
-                          模型
-                        </Button>
-                        <Button
-                          type='button'
-                          variant='outline'
+                          size='sm'
+                          aria-label={`测试渠道 ${index + 1}`}
+                          loading={testing === index}
                           disabled={testing !== null}
-                          onClick={() => send.mutate(index)}
+                          onClick={() => submitTest(index)}
                         >
-                          {testing === index ? '…' : '测试'}
+                          <Play className='size-3.5' aria-hidden='true' />
+                          测试
                         </Button>
                         <Button
                           type='button'
                           variant='outline'
+                          size='sm'
+                          aria-label={`保存渠道 ${index + 1}`}
+                          loading={
+                            save.isPending && save.variables?.id === item.id
+                          }
                           disabled={
-                            save.isPending ||
-                            fetchModels.isPending ||
+                            (save.isPending &&
+                              save.variables?.id === item.id) ||
+                            (fetchModels.isPending &&
+                              fetchModels.variables === item.id) ||
                             (!item.apiKey.trim() && !item.keyId)
                           }
                           onClick={() => save.mutate(item)}
                         >
+                          <Save className='size-3.5' aria-hidden='true' />
                           保存
                         </Button>
-                        <Button
-                          type='button'
-                          variant='ghost'
-                          disabled={
-                            busy ||
-                            remove.isPending ||
-                            (!item.storedId && endpoints.length === 1)
-                          }
-                          onClick={() => {
-                            if (item.storedId) setDeleteId(item.id)
-                            else discardRow(item.id)
-                          }}
-                        >
-                          {item.storedId ? '删除' : '移除'}
-                        </Button>
+                        <DropdownMenu>
+                          <Tooltip>
+                            <TooltipTrigger asChild>
+                              <DropdownMenuTrigger asChild>
+                                <Button
+                                  type='button'
+                                  variant='ghost'
+                                  size='icon'
+                                  aria-label={`更多操作 · 渠道 ${index + 1}`}
+                                >
+                                  <MoreHorizontal
+                                    className='size-4'
+                                    aria-hidden='true'
+                                  />
+                                </Button>
+                              </DropdownMenuTrigger>
+                            </TooltipTrigger>
+                            <TooltipContent>更多操作</TooltipContent>
+                          </Tooltip>
+                          <DropdownMenuContent align='end'>
+                            <DropdownMenuItem
+                              disabled={
+                                fetchModels.isPending ||
+                                (!item.apiKey.trim() && !item.keyId)
+                              }
+                              onSelect={() => fetchModels.mutate(item.id)}
+                            >
+                              <Boxes className='size-4' aria-hidden='true' />
+                              获取模型
+                            </DropdownMenuItem>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem
+                              variant='destructive'
+                              disabled={
+                                busy ||
+                                remove.isPending ||
+                                (!item.storedId && endpoints.length === 1)
+                              }
+                              onSelect={() => {
+                                if (item.storedId) setDeleteId(item.id)
+                                else discardRow(item.id)
+                              }}
+                            >
+                              <Trash2 className='size-4' aria-hidden='true' />
+                              {item.storedId ? '删除渠道' : '移除地址'}
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
                       </div>
                     </div>
                     {cooldowns.length ? (
@@ -767,6 +885,8 @@ export function AnthropicConsolePage() {
                     ) : null}
                     {result ? (
                       <p
+                        role='status'
+                        aria-live='polite'
                         className={cn(
                           'mt-2 px-1 text-sm whitespace-pre-wrap',
                           result.ok ? 'text-foreground' : 'text-destructive'
@@ -792,63 +912,119 @@ export function AnthropicConsolePage() {
                 setEndpoints((current) => [...current, freshEndpoint(protocol)])
               }
             >
+              <Plus className='size-4' aria-hidden='true' />
               添加一个地址
             </Button>
           </div>
 
-          <div className='grid gap-3 sm:grid-cols-[minmax(0,1fr)_6rem_auto]'>
-            {models.length ? (
-              <Select value={model} onValueChange={setModel}>
-                <SelectTrigger className='w-full' aria-label='模型'>
-                  <SelectValue placeholder='选择模型' />
-                </SelectTrigger>
-                <SelectContent>
-                  {models.map((id) => (
-                    <SelectItem key={id} value={id}>
-                      {id}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            ) : (
-              <Input
-                value={model}
-                onChange={(event) => setModel(event.target.value)}
-                placeholder='模型'
-                aria-label='模型'
-                spellCheck={false}
+          <form
+            noValidate
+            className='space-y-3'
+            onSubmit={(e) => {
+              e.preventDefault()
+              submitTest(null)
+            }}
+          >
+            <div className='grid items-end gap-3 sm:grid-cols-[minmax(0,1fr)_8rem_auto]'>
+              <div className='space-y-1.5'>
+                <Label htmlFor={`${uid}-console-model`}>模型</Label>
+                {models.length ? (
+                  <Select value={model} onValueChange={setModel}>
+                    <SelectTrigger
+                      id={`${uid}-console-model`}
+                      className='w-full'
+                      aria-label='模型'
+                    >
+                      <SelectValue placeholder='选择模型' />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {models.map((id) => (
+                        <SelectItem key={id} value={id}>
+                          {id}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <Input
+                    id={`${uid}-console-model`}
+                    value={model}
+                    onChange={(event) => setModel(event.target.value)}
+                    placeholder='模型'
+                    aria-label='模型'
+                    spellCheck={false}
+                  />
+                )}
+              </div>
+              <div className='space-y-1.5'>
+                <Label htmlFor={`${uid}-console-max-tokens`}>max_tokens</Label>
+                <Input
+                  id={`${uid}-console-max-tokens`}
+                  ref={maxTokensRef}
+                  inputMode='numeric'
+                  value={maxTokens}
+                  aria-invalid={Boolean(maxTokensError)}
+                  aria-describedby={
+                    maxTokensError ? `${uid}-max-tokens-error` : undefined
+                  }
+                  onChange={(event) => {
+                    const next = event.target.value
+                    setMaxTokens(next)
+                    if (maxTokensError && parseMaxTokens(next) != null) {
+                      setMaxTokensError('')
+                    }
+                  }}
+                  onBlur={() => {
+                    setMaxTokensError(
+                      parseMaxTokens(maxTokens) == null
+                        ? 'max_tokens 必须是正整数（≥ 1）'
+                        : ''
+                    )
+                  }}
+                />
+              </div>
+              <Button
+                type='button'
+                variant='outline'
+                loading={fetchModels.isPending && !fetchModels.variables}
+                disabled={fetchModels.isPending}
+                onClick={() => fetchModels.mutate(undefined)}
+              >
+                <RefreshCw className='size-4' aria-hidden='true' />
+                获取模型
+              </Button>
+            </div>
+            {maxTokensError ? (
+              <p
+                id={`${uid}-max-tokens-error`}
+                role='alert'
+                className='text-xs text-destructive'
+              >
+                {maxTokensError}
+              </p>
+            ) : null}
+            <div className='space-y-1.5'>
+              <Label htmlFor={`${uid}-console-message`}>消息</Label>
+              <Textarea
+                id={`${uid}-console-message`}
+                rows={3}
+                className='[field-sizing:content] max-h-60 min-h-20'
+                value={message}
+                onChange={(event) => setMessage(event.target.value)}
               />
-            )}
-            <Input
-              inputMode='numeric'
-              value={maxTokens}
-              onChange={(event) => setMaxTokens(event.target.value)}
-              aria-label='max_tokens'
-            />
-            <Button
-              type='button'
-              variant='outline'
-              disabled={fetchModels.isPending}
-              onClick={() => fetchModels.mutate()}
-            >
-              {fetchModels.isPending ? '获取中' : '获取模型'}
-            </Button>
-          </div>
-          <Textarea
-            rows={3}
-            value={message}
-            onChange={(event) => setMessage(event.target.value)}
-            aria-label='消息'
-          />
-          <div>
-            <Button
-              variant='outline'
-              disabled={testing !== null}
-              onClick={() => send.mutate(null)}
-            >
-              {testing === 'all' ? '请求中' : '全部测试'}
-            </Button>
-          </div>
+            </div>
+            <div>
+              <Button
+                type='submit'
+                variant='default'
+                loading={testing === 'all'}
+                disabled={testing !== null}
+              >
+                <Play className='size-4' aria-hidden='true' />
+                全部测试
+              </Button>
+            </div>
+          </form>
         </div>
         <ConfirmDialog
           open={!!deleteTarget}
@@ -869,7 +1045,7 @@ export function AnthropicConsolePage() {
           isLoading={remove.isPending}
           disabled={busy || !deleteTarget?.storedId}
           cancelBtnText='取消'
-          confirmText={remove.isPending ? '删除中…' : '确认删除'}
+          confirmText='删除渠道'
           handleConfirm={() => {
             if (deleteTarget?.storedId && !busy && !remove.isPending)
               remove.mutate(deleteTarget)
