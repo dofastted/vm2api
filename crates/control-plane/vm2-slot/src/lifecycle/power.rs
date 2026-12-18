@@ -182,7 +182,7 @@ impl SlotLifecycle {
         let updated = self
             .patch(id, |record| {
                 migrate_schedule_record(record);
-                if by == StartBy::Start
+                if matches!(by, StartBy::Start | StartBy::Restart)
                     && record.get("schedule_off_reason").and_then(JsValue::as_str)
                         == Some("stopped")
                 {
@@ -195,7 +195,9 @@ impl SlotLifecycle {
                     let _ = apply_unschedulable(record, "no_credential", None, now);
                 } else if by == StartBy::RecoverOk {
                     let _ = apply_clear_unschedulable(record, "recover_ok", now);
-                } else if by == StartBy::Start && reason == "runtime_start_failed" {
+                } else if matches!(by, StartBy::Start | StartBy::Restart)
+                    && reason == "runtime_start_failed"
+                {
                     let _ = apply_clear_unschedulable(record, "operator", now);
                 } else if by != StartBy::Migration {
                     let _ = apply_clear_unschedulable(record, "credential_present", now);
@@ -356,9 +358,9 @@ impl SlotLifecycle {
     }
 
     /// `POST /vms/:id/restart` (afo/integration-ext.mjs:610-690): stop, record 关机
-    /// (`status: stopped`, runtime stopped, `schedule_off` reason `stopped`), then
-    /// `powerOnSlot({ by: 'restart' })` and release the kernel-install safety hold. Unlike
-    /// `/stop` it leaves a pending auto-stop and the lifecycle events alone.
+    /// (`status: stopped`, runtime stopped, `schedule_off` reason `stopped` unless already
+    /// manually off), then `powerOnSlot({ by: 'restart' })` and release the kernel-install safety
+    /// hold. Unlike `/stop` it leaves a pending auto-stop and the lifecycle events alone.
     pub(crate) async fn restart_route(
         &self,
         id: &str,
@@ -395,7 +397,14 @@ impl SlotLifecycle {
                 record.set("runtime", rt);
             }
             migrate_schedule_record(record);
-            apply_schedule_off(record, true, Some("stopped"), now, true);
+            // Preserve an existing manual `schedule_off` (e.g. `manual` or default `disabled`)
+            // so the subsequent `power_on(StartBy::Restart)` does not mistake it for a transient
+            // restart-induced `stopped` off-state and silently re-enable scheduling.
+            if record.get("schedule_off") != Some(&JsValue::Bool(true)) {
+                apply_schedule_off(record, true, Some("stopped"), now, true);
+            } else {
+                derive_schedule_fields(record, true);
+            }
             Patch::Mutated
         })
         .await;

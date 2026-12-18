@@ -3142,4 +3142,239 @@ pub(crate) mod codex_lifecycle_tests {
         assert!(root.join("slots/vm-a-07/pc-corpus.json").exists());
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[tokio::test]
+    async fn restart_clears_stopped_schedule_off_preserves_manual_off_and_enforces_credentials() {
+        use crate::schedule_state::{apply_schedule_off, apply_unschedulable};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-slot-restart-sched-{}",
+            super::super::power::uuid_v4()
+        ));
+        std::fs::create_dir_all(tmp.join("vms")).unwrap();
+        let (lc, _rt, _sched) = make_lifecycle(&tmp);
+        let now = 1_700_000_000_000_i64;
+
+        let seed_slot = |id: &str, status: &str, has_cred: bool| {
+            let mut rec = JsObject::new();
+            rec.set("id", id);
+            rec.set("platform", "openai");
+            rec.set("runtime_type", "host");
+            rec.set("status", status);
+            rec.set("schedulable", true);
+            rec.set("schedule_manual", false);
+            rec.set("schedule_disabled_reason", JsValue::Null);
+            let mut codex = JsObject::new();
+            codex.set("has_access", has_cred);
+            rec.set("codex", codex);
+            let mut runtime = JsObject::new();
+            runtime.set("stopped", status == "stopped");
+            rec.set("runtime", runtime);
+            rec
+        };
+
+        // Case A: running + schedulable slot restarted via restart_route stays running & schedulable.
+        let id_a = "vm-restart-a";
+        lc.deps
+            .store
+            .write(id_a, &seed_slot(id_a, "running", true))
+            .unwrap();
+        let res_a = lc
+            .execute(
+                id_a,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case A");
+        let vm_a = res_a.vm.expect("vm_a");
+        assert_eq!(
+            vm_a.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_a.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert_ne!(vm_a.get("schedule_off"), Some(&JsValue::Bool(true)));
+        assert!(vm_a.get("schedule_off_reason").is_none());
+        assert_eq!(vm_a.get("schedule_manual"), Some(&JsValue::Bool(false)));
+        assert_eq!(vm_a.get("schedule_disabled_reason"), Some(&JsValue::Null));
+
+        // Case B1: slot manually turned off with explicit reason (`manual`) preserves manual off across restart.
+        let id_b1 = "vm-restart-b-manual";
+        let mut rec_b1 = seed_slot(id_b1, "running", true);
+        apply_schedule_off(&mut rec_b1, true, Some("manual"), now, true);
+        lc.deps.store.write(id_b1, &rec_b1).unwrap();
+        let res_b1 = lc
+            .execute(
+                id_b1,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case B1");
+        let vm_b1 = res_b1.vm.expect("vm_b1");
+        assert_eq!(
+            vm_b1.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_b1.get("schedulable"), Some(&JsValue::Bool(false)));
+        assert_eq!(vm_b1.get("schedule_off"), Some(&JsValue::Bool(true)));
+        assert_eq!(
+            vm_b1.get("schedule_off_reason").and_then(JsValue::as_str),
+            Some("manual")
+        );
+        assert_eq!(
+            vm_b1
+                .get("schedule_disabled_reason")
+                .and_then(JsValue::as_str),
+            Some("manual")
+        );
+
+        // Case B2: slot manually turned off via default panel toggle (no reason -> `disabled`) preserves off across restart.
+        let id_b2 = "vm-restart-b-disabled";
+        let mut rec_b2 = seed_slot(id_b2, "running", true);
+        apply_schedule_off(&mut rec_b2, true, None, now, true);
+        lc.deps.store.write(id_b2, &rec_b2).unwrap();
+        let res_b2 = lc
+            .execute(
+                id_b2,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case B2");
+        let vm_b2 = res_b2.vm.expect("vm_b2");
+        assert_eq!(
+            vm_b2.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_b2.get("schedulable"), Some(&JsValue::Bool(false)));
+        assert_eq!(vm_b2.get("schedule_off"), Some(&JsValue::Bool(true)));
+        assert!(vm_b2.get("schedule_off_reason").is_none());
+        assert_eq!(
+            vm_b2
+                .get("schedule_disabled_reason")
+                .and_then(JsValue::as_str),
+            Some("disabled")
+        );
+
+        // Case C1: stopped slot (`schedule_off_reason = "stopped"`) becomes schedulable on both Start and Restart.
+        let id_c1_start = "vm-restart-c1-start";
+        let mut rec_c1_start = seed_slot(id_c1_start, "stopped", true);
+        apply_schedule_off(&mut rec_c1_start, true, Some("stopped"), now, true);
+        lc.deps.store.write(id_c1_start, &rec_c1_start).unwrap();
+        let vm_c1_start = lc
+            .execute(
+                id_c1_start,
+                SlotCmd::Start {
+                    by: StartBy::Start,
+                    bind_subscription: false,
+                    actor: "admin".into(),
+                },
+            )
+            .await
+            .expect("start Case C1")
+            .vm
+            .expect("vm_c1_start");
+        assert_eq!(
+            vm_c1_start.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c1_start.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert!(vm_c1_start.get("schedule_off").is_none());
+        assert_eq!(
+            vm_c1_start.get("schedule_disabled_reason"),
+            Some(&JsValue::Null)
+        );
+
+        let id_c1_restart = "vm-restart-c1-restart";
+        let mut rec_c1_restart = seed_slot(id_c1_restart, "stopped", true);
+        apply_schedule_off(&mut rec_c1_restart, true, Some("stopped"), now, true);
+        lc.deps.store.write(id_c1_restart, &rec_c1_restart).unwrap();
+        let vm_c1_restart = lc
+            .execute(
+                id_c1_restart,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case C1")
+            .vm
+            .expect("vm_c1_restart");
+        assert_eq!(
+            vm_c1_restart.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c1_restart.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert!(vm_c1_restart.get("schedule_off").is_none());
+        assert_eq!(
+            vm_c1_restart.get("schedule_disabled_reason"),
+            Some(&JsValue::Null)
+        );
+
+        // Case C2: stopped slot without credentials stays unschedulable (`no_credential`) after restart.
+        let id_c2 = "vm-restart-c2-nocred";
+        let mut rec_c2 = seed_slot(id_c2, "stopped", false);
+        apply_schedule_off(&mut rec_c2, true, Some("stopped"), now, true);
+        lc.deps.store.write(id_c2, &rec_c2).unwrap();
+        let vm_c2 = lc
+            .execute(
+                id_c2,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case C2")
+            .vm
+            .expect("vm_c2");
+        assert_eq!(
+            vm_c2.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c2.get("schedulable"), Some(&JsValue::Bool(false)));
+        assert!(vm_c2.get("schedule_off").is_none());
+        assert_eq!(
+            vm_c2
+                .get("unschedulable")
+                .and_then(|u| u.get("reason"))
+                .and_then(JsValue::as_str),
+            Some("no_credential")
+        );
+        assert_eq!(
+            vm_c2
+                .get("schedule_disabled_reason")
+                .and_then(JsValue::as_str),
+            Some("no_credential")
+        );
+
+        // Case C3: slot with `unschedulable.reason = "runtime_start_failed"` and credentials recovers cleanly on restart.
+        let id_c3 = "vm-restart-c3-start-failed";
+        let mut rec_c3 = seed_slot(id_c3, "stopped", true);
+        apply_unschedulable(&mut rec_c3, "runtime_start_failed", None, now).unwrap();
+        lc.deps.store.write(id_c3, &rec_c3).unwrap();
+        let vm_c3 = lc
+            .execute(
+                id_c3,
+                SlotCmd::Restart {
+                    bind_subscription: false,
+                },
+            )
+            .await
+            .expect("restart Case C3")
+            .vm
+            .expect("vm_c3");
+        assert_eq!(
+            vm_c3.get("status").and_then(JsValue::as_str),
+            Some("running")
+        );
+        assert_eq!(vm_c3.get("schedulable"), Some(&JsValue::Bool(true)));
+        assert!(vm_c3.get("unschedulable").is_none());
+        assert_eq!(vm_c3.get("schedule_disabled_reason"), Some(&JsValue::Null));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
