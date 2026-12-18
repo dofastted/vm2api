@@ -3,6 +3,7 @@ use super::ws_codec::{
     peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_http_error_to_frame,
 };
 use super::*;
+use http_body_util::BodyExt;
 
 #[test]
 fn is_agent_sessions_request_normalizes_dot_segments_and_rejects_non_canonical_shapes() {
