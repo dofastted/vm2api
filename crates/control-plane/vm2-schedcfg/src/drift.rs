@@ -133,6 +133,7 @@ pub fn daily_gate_changed(last_snapshot: &Value, live: Option<&Value>) -> bool {
 /// Why a rebuild is due now (first match wins, Node's order), given the last build.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DriftReason {
+    PoolRoutingChanged,
     DailySessionGateChanged,
     GeminiEnvMembershipChanged,
     AutoWeightTierRollover,
@@ -141,6 +142,7 @@ pub enum DriftReason {
 impl DriftReason {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::PoolRoutingChanged => "pool_routing_changed",
             Self::DailySessionGateChanged => "daily_session_gate_changed",
             Self::GeminiEnvMembershipChanged => "gemini_env_membership_changed",
             Self::AutoWeightTierRollover => "auto_weight_tier_rollover",
@@ -148,13 +150,92 @@ impl DriftReason {
     }
 }
 
-/// The three checks of `pushTelemetryNow` against the last build. `check_auto_tier` is the
-/// 30 s interval gate (`now - lastAutoTierCheckedAt >= autoTierCheckIntervalMs`).
+const VIRTUAL_POOL_ROUTING_KEYS: &[&str] = &[
+    "intra_tier_strategy",
+    "unbound_idle_first_window_seconds",
+    "queue_wait_ms",
+    "queue_max",
+    "machine_sticky_enabled",
+    "machine_ttl_seconds",
+    "session_sticky_enabled",
+    "session_ttl_seconds",
+    "session_busy_wait_ms",
+    "session_overflow_policy",
+    "session_queue_timeout_ms",
+];
+
+fn find_pool_by_id<'a>(pools: &'a [Value], id: &str) -> Option<&'a Value> {
+    pools
+        .iter()
+        .find(|p| p.get("id").and_then(Value::as_str) == Some(id))
+}
+
+/// Detect strategy / pool-routing drift between `last` snapshot and `input.routing`
+/// (covering `pool.reset_priority`, virtual pool strategies/sticky/idle-first settings, and
+/// inherited DB pool strategies).
+pub fn pool_routing_changed(last: &crate::BuildOutput, input: &TopologyInput) -> bool {
+    let pool_routing = prop(Some(&input.routing), "pool");
+    let reset_priority = prop(pool_routing, "reset_priority") != Some(&Value::Bool(false));
+    let expected_reset_prefix = if reset_priority { "1|" } else { "0|" };
+    if !last.auto_tier_signature.is_empty()
+        && !last.auto_tier_signature.starts_with(expected_reset_prefix)
+    {
+        return true;
+    }
+
+    let Some(last_pools) = last.snapshot.get("pools").and_then(Value::as_array) else {
+        return false;
+    };
+    let vcfg = crate::pools::VirtualCfg::from_routing(&input.routing);
+    for vp in vcfg.virtual_pools(vec![], vec![], vec![], vec![]) {
+        let Some(vid) = vp.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        let shadowed_by_db = input
+            .db_pools
+            .iter()
+            .any(|db| db.get("id").and_then(Value::as_str) == Some(vid));
+        if shadowed_by_db {
+            continue;
+        }
+        if let Some(prev) = find_pool_by_id(last_pools, vid) {
+            if VIRTUAL_POOL_ROUTING_KEYS
+                .iter()
+                .any(|k| prev.get(*k) != vp.get(*k))
+            {
+                return true;
+            }
+        }
+    }
+
+    for db in &input.db_pools {
+        let Some(id) = db.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if let Some(prev) = find_pool_by_id(last_pools, id) {
+            let mapped = crate::pools::map_db_pool(db, pool_routing, &vcfg);
+            if prev.get("intra_tier_strategy") != mapped.get("intra_tier_strategy")
+                || prev.get("unbound_idle_first_window_seconds")
+                    != mapped.get("unbound_idle_first_window_seconds")
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// Check pool-routing drift and the three periodic drift checks against the last build.
+/// `check_auto_tier` is the 30 s interval gate (`now - lastAutoTierCheckedAt >= autoTierCheckIntervalMs`).
 pub fn detect(
     last: &crate::BuildOutput,
     input: &TopologyInput,
     check_auto_tier: bool,
 ) -> Option<DriftReason> {
+    if pool_routing_changed(last, input) {
+        return Some(DriftReason::PoolRoutingChanged);
+    }
     if daily_gate_changed(&last.snapshot, input.daily_gate.as_ref()) {
         return Some(DriftReason::DailySessionGateChanged);
     }
@@ -172,4 +253,75 @@ pub fn detect(
         return Some(DriftReason::AutoWeightTierRollover);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_config_snapshot;
+
+    #[test]
+    fn detect_catches_pool_strategy_override_inherit_idle_first_and_reset_priority_drift() {
+        let base_db_pool = json!({
+            "id": "pool_custom_inherit",
+            "provider_scope": "google",
+            "intra_tier_strategy": "inherit",
+            "enabled": true,
+            "members": [],
+        });
+        let base_input = TopologyInput {
+            routing: json!({
+                "pool": { "strategy": "balanced", "reset_priority": true, "unbound_idle_first_window_seconds": 300 },
+                "codex": { "pool": { "strategy": null } },
+                "gemini": { "pool": { "strategy": null } },
+            }),
+            db_pools: vec![base_db_pool.clone()],
+            ..Default::default()
+        };
+        let last = build_config_snapshot(&base_input);
+        assert_eq!(detect(&last, &base_input, false), None);
+
+        // Changing global pool.strategy drifts both virtual pools and inherited DB pool.
+        let mut global_fill = base_input.clone();
+        global_fill.routing["pool"]["strategy"] = json!("fill");
+        assert_eq!(
+            detect(&last, &global_fill, false),
+            Some(DriftReason::PoolRoutingChanged)
+        );
+        assert_eq!(
+            DriftReason::PoolRoutingChanged.as_str(),
+            "pool_routing_changed"
+        );
+
+        // Changing codex.pool.strategy or gemini.pool.strategy drifts immediately.
+        let mut codex_cache = base_input.clone();
+        codex_cache.routing["codex"]["pool"]["strategy"] = json!("cache_first");
+        assert_eq!(
+            detect(&last, &codex_cache, false),
+            Some(DriftReason::PoolRoutingChanged)
+        );
+
+        let mut gemini_fill = base_input.clone();
+        gemini_fill.routing["gemini"]["pool"]["strategy"] = json!("fill");
+        assert_eq!(
+            detect(&last, &gemini_fill, false),
+            Some(DriftReason::PoolRoutingChanged)
+        );
+
+        // Changing unbound_idle_first_window_seconds drifts immediately.
+        let mut idle_off = base_input.clone();
+        idle_off.routing["pool"]["unbound_idle_first_window_seconds"] = json!(0);
+        assert_eq!(
+            detect(&last, &idle_off, false),
+            Some(DriftReason::PoolRoutingChanged)
+        );
+
+        // Flipping reset_priority drifts immediately even when check_auto_tier=false.
+        let mut reset_off = base_input;
+        reset_off.routing["pool"]["reset_priority"] = json!(false);
+        assert_eq!(
+            detect(&last, &reset_off, false),
+            Some(DriftReason::PoolRoutingChanged)
+        );
+    }
 }

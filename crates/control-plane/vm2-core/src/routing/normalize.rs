@@ -150,16 +150,22 @@ const GEMINI_PROTOCOLS: [(&str, &str, bool); 5] = [
     ("google.gemini.session", "native", true),
 ];
 
-fn normalize_strategy(raw: Js<'_>, fallback: &str) -> String {
-    let value = as_str(raw)
-        .map(|v| js_lower(js_trim(v)))
-        .unwrap_or_default();
+pub fn canonical_strategy_token(raw: Js<'_>) -> Option<&'static str> {
+    let value = as_str(raw).map(|v| js_lower(js_trim(v)))?;
     match value.as_str() {
-        "fill" => "fill".to_owned(),
-        "cache_first" => "cache_first".to_owned(),
-        "balanced" | "round_robin" | "least_inflight_swrr" => "balanced".to_owned(),
-        _ => fallback.to_owned(),
+        "fill" => Some("fill"),
+        "cache_first" => Some("cache_first"),
+        "balanced" | "round_robin" | "least_inflight_swrr" => Some("balanced"),
+        _ => None,
     }
+}
+
+fn normalize_strategy(raw: Js<'_>, fallback: &str) -> String {
+    canonical_strategy_token(raw).unwrap_or(fallback).to_owned()
+}
+
+fn normalize_optional_strategy(raw: Js<'_>) -> Value {
+    canonical_strategy_token(raw).map(s).unwrap_or(Value::Null)
 }
 
 fn normalize_usage_probe_account_ids(raw: Js<'_>) -> Value {
@@ -237,7 +243,7 @@ pub fn normalize_gemini_routing(raw: Js<'_>) -> Value {
     let mut pool = Obj::new();
     pool.insert(
         "strategy".into(),
-        s(&normalize_strategy(p("strategy"), "balanced")),
+        normalize_optional_strategy(p("strategy")),
     );
     pool.insert(
         "accounts_per_daemon".into(),
@@ -780,7 +786,7 @@ pub fn normalize_pool_routing(pool: Js<'_>) -> Value {
         if matches!(v, Some(Value::Null)) || eq_str(v, "") {
             delete(&mut next, "unbound_idle_first_window_seconds");
         } else {
-            let w = clamp_number(v, 3600.0, 0.0, 86_400.0);
+            let w = clamp_number(v, 300.0, 0.0, 86_400.0);
             set(&mut next, "unbound_idle_first_window_seconds", number(w));
         }
     }
@@ -1253,5 +1259,58 @@ mod tests {
         ] {
             assert_eq!(max_accounts_per_request(Some(&failover)), expected);
         }
+    }
+
+    #[test]
+    fn gemini_routing_strategy_is_optional_and_normalizes_aliases_and_inherit() {
+        assert_eq!(
+            normalize_gemini_routing(None)["pool"]["strategy"],
+            Value::Null
+        );
+        for raw in [
+            json!(null),
+            json!(""),
+            json!("inherit"),
+            json!(" InHeRiT "),
+            json!("bogus"),
+            json!(123),
+        ] {
+            let norm = normalize_gemini_routing(Some(&json!({ "pool": { "strategy": raw } })));
+            assert_eq!(norm["pool"]["strategy"], Value::Null, "raw={raw}");
+        }
+        for (raw, expected) in [
+            (json!("fill"), json!("fill")),
+            (json!(" FILL "), json!("fill")),
+            (json!("cache_first"), json!("cache_first")),
+            (json!("balanced"), json!("balanced")),
+            (json!("round_robin"), json!("balanced")),
+            (json!("least_inflight_swrr"), json!("balanced")),
+        ] {
+            let norm = normalize_gemini_routing(Some(&json!({ "pool": { "strategy": raw } })));
+            assert_eq!(norm["pool"]["strategy"], expected, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn pool_routing_unbound_idle_first_clamps_with_300_fallback() {
+        let omitted = normalize_pool_routing(Some(&json!({ "strategy": "cache_first" })));
+        assert_eq!(omitted.get("unbound_idle_first_window_seconds"), None);
+
+        let cleared =
+            normalize_pool_routing(Some(&json!({ "unbound_idle_first_window_seconds": null })));
+        assert_eq!(cleared.get("unbound_idle_first_window_seconds"), None);
+
+        let invalid =
+            normalize_pool_routing(Some(&json!({ "unbound_idle_first_window_seconds": "bad" })));
+        assert_eq!(
+            invalid.get("unbound_idle_first_window_seconds"),
+            Some(&json!(300))
+        );
+
+        let zero = normalize_pool_routing(Some(&json!({ "unbound_idle_first_window_seconds": 0 })));
+        assert_eq!(
+            zero.get("unbound_idle_first_window_seconds"),
+            Some(&json!(0))
+        );
     }
 }

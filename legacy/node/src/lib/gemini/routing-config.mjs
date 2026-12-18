@@ -234,10 +234,13 @@ export function validateGeminiRoutingPatch(body = {}) {
     if (
       Object.hasOwn(pool, 'strategy') &&
       pool.strategy !== undefined &&
-      !GEMINI_STRATEGIES.includes(pool.strategy) &&
-      !LEGACY_GEMINI_STRATEGIES.has(pool.strategy)
+      pool.strategy !== null &&
+      pool.strategy !== ''
     ) {
-      throw typedError('gemini.pool.strategy 必须是 balanced、fill 或 cache_first', 'invalid_gemini_pool')
+      const strat = typeof pool.strategy === 'string' ? pool.strategy.trim().toLowerCase() : ''
+      if (!GEMINI_STRATEGIES.includes(strat) && !LEGACY_GEMINI_STRATEGIES.has(strat)) {
+        throw typedError('gemini.pool.strategy 必须是 balanced、fill 或 cache_first', 'invalid_gemini_pool')
+      }
     }
     validateIntRange(pool, 'accounts_per_daemon', 1, 256, 'gemini.pool', 'invalid_gemini_pool')
     validateBoolean(pool, 'daemon_fault_isolation', 'gemini.pool', 'invalid_gemini_pool')

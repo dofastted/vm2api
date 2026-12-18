@@ -24,7 +24,7 @@ export const POOL_LOCKED_DEFAULTS = {
   sort_order: 0,
   fallback_pool_id: null as string | null,
   allow_cross_prompt_fallback: false,
-  intra_tier_strategy: 'least_inflight_swrr' as IntraTierStrategy,
+  intra_tier_strategy: 'inherit' as IntraTierStrategy,
   session_queue_max: 16,
   session_queue_timeout_ms: 60000,
   queue_wait_ms: 15000,
@@ -141,6 +141,7 @@ export const CLIENT_SYSTEM_POLICY_LABELS: Record<ClientSystemPolicy, string> = {
 }
 
 export const INTRA_TIER_STRATEGY_LABELS: Record<IntraTierStrategy, string> = {
+  inherit: '跟随全局（inherit · 沿用全局或对应平台默认策略）',
   balanced: '平衡（balanced · 同级按权重平滑分配）',
   fill: '填充（fill · 同级按高权重优先填满）',
   cache_first: '缓存优先（cache_first · 同级复用热缓存）',
@@ -149,11 +150,11 @@ export const INTRA_TIER_STRATEGY_LABELS: Record<IntraTierStrategy, string> = {
 }
 
 export function normalizeIntraTierStrategy(raw: unknown): IntraTierStrategy {
-  const s = String(raw || '')
-    .trim()
-    .toLowerCase()
+  if (raw == null) return 'inherit'
+  const s = String(raw).trim().toLowerCase()
+  if (!s || s === 'inherit') return 'inherit'
   if (s === 'fill') return 'fill'
-  if (s === 'cache_first') return 'cache_first'
+  if (s === 'cache_first' || s === 'cache-first') return 'cache_first'
   if (s === 'ordered') return 'ordered'
   if (s === 'balanced' || s === 'round_robin') return 'balanced'
   if (s === 'least_inflight_swrr') return 'least_inflight_swrr'
@@ -321,7 +322,7 @@ export function poolToDraft(pool: SchedulerPool): SchedulerPoolDraft {
     sort_order: Number(pool.sort_order ?? 0),
     fallback_pool_id: pool.fallback_pool_id ?? null,
     allow_cross_prompt_fallback: Boolean(pool.allow_cross_prompt_fallback),
-    intra_tier_strategy: pool.intra_tier_strategy || 'least_inflight_swrr',
+    intra_tier_strategy: normalizeIntraTierStrategy(pool.intra_tier_strategy),
     session_queue_max: Number(
       pool.session_queue_max ?? POOL_LOCKED_DEFAULTS.session_queue_max
     ),
@@ -485,7 +486,7 @@ export function buildPoolPayload(
     allow_cross_prompt_fallback: locked
       ? false
       : Boolean(draft.allow_cross_prompt_fallback),
-    intra_tier_strategy: draft.intra_tier_strategy,
+    intra_tier_strategy: normalizeIntraTierStrategy(draft.intra_tier_strategy),
     session_queue_max: clampInt(
       draft.session_queue_max,
       SESSION_QUEUE_MAX_MIN,

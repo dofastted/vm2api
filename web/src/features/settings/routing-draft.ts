@@ -685,7 +685,7 @@ export function buildRoutingSavePayload(
         ...gemini,
         pool: {
           ...geminiPool,
-          strategy: normalizeMainPoolStrategy(geminiPool.strategy),
+          strategy: normalizeOptionalMainPoolStrategy(geminiPool.strategy),
         },
       }
     }
@@ -934,20 +934,25 @@ export type SettingsPendingCards = {
     rpm: boolean
     sessions: boolean
   }
+  gemini: {
+    strategy: boolean
+  }
 }
 
 export function normalizeMainPoolStrategy(
   raw: unknown
 ): 'balanced' | 'fill' | 'cache_first' {
-  if (raw === 'fill' || raw === 'cache_first') return raw
+  const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (value === 'fill' || value === 'cache_first') return value
   return 'balanced'
 }
 
 export function normalizeOptionalMainPoolStrategy(
   raw: unknown
 ): 'balanced' | 'fill' | 'cache_first' | null {
-  if (raw == null || String(raw).trim() === '') return null
-  return normalizeMainPoolStrategy(raw)
+  const value = raw == null ? '' : String(raw).trim()
+  if (!value || value.toLowerCase() === 'inherit') return null
+  return normalizeMainPoolStrategy(value)
 }
 
 export const normalizePoolStrategy = normalizeMainPoolStrategy
@@ -974,6 +979,9 @@ export function computePendingCards(
         concurrency: false,
         rpm: false,
         sessions: false,
+      },
+      gemini: {
+        strategy: false,
       },
     }
   }
@@ -1104,6 +1112,15 @@ export function computePendingCards(
       concurrency: dqOpenai.max_concurrency !== sqOpenai.max_concurrency,
       rpm: dqOpenai.max_rpm !== sqOpenai.max_rpm,
       sessions: dqOpenai.max_sessions !== sqOpenai.max_sessions,
+    },
+    gemini: {
+      strategy:
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(draft, 'gemini').pool).strategy
+        ) !==
+        normalizeOptionalMainPoolStrategy(
+          recordOf(objOf(server, 'gemini').pool).strategy
+        ),
     },
   }
 }

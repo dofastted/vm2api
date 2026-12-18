@@ -22,7 +22,7 @@ use tokio_postgres::Row;
 use tokio_postgres::types::ToSql;
 
 pub const DEFAULT_PROVIDER_SCOPE: &str = "mixed";
-pub const DEFAULT_INTRA_TIER_STRATEGY: &str = "least_inflight_swrr";
+pub const DEFAULT_INTRA_TIER_STRATEGY: &str = "inherit";
 pub const DEFAULT_SESSION_OVERFLOW_POLICY: &str = "spill_immediately";
 pub const DEFAULT_SYSTEM_PROMPT_PRESET: &str = "official_full";
 pub const DEFAULT_CLIENT_SYSTEM_POLICY: &str = "prepend_pool";
@@ -1903,8 +1903,8 @@ impl SchedulerPoolsRepo {
             let enabled = (lp.get::<_, i32>(2) != 0) as i32;
             let n = tx
                 .execute(
-                    "INSERT INTO scheduler_pools (id, slug, name, enabled, provider_scope, system_prompt_mode, claude_client_policy, created_at, updated_at) \
-                     VALUES ($1, $2, $3, $4, 'anthropic', 'inherit_global', $5, $6, $7) ON CONFLICT (id) DO NOTHING",
+                    "INSERT INTO scheduler_pools (id, slug, name, enabled, provider_scope, intra_tier_strategy, system_prompt_mode, claude_client_policy, created_at, updated_at) \
+                     VALUES ($1, $2, $3, $4, 'anthropic', 'inherit', 'inherit_global', $5, $6, $7) ON CONFLICT (id) DO NOTHING",
                     &[&id, &slug, &name, &enabled, &claude_client_policy, &created, &updated],
                 )
                 .await?;

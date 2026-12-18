@@ -364,15 +364,15 @@ pub fn build_config_snapshot(input: &TopologyInput) -> BuildOutput {
         }
     }
 
+    let vcfg = pools::VirtualCfg::from_routing(routing);
     let mut pools: Vec<Value> = input
         .db_pools
         .iter()
-        .map(|p| pools::map_db_pool(p, pool_routing))
+        .map(|p| pools::map_db_pool(p, pool_routing, &vcfg))
         .collect();
     let trusted = pools::trusted_downgrade_ids(&pools, routing, input.risk_audit_policy.as_ref());
     let has_claude_nodes = !claude_members.is_empty();
     let has_codex_nodes = !codex_members.is_empty();
-    let vcfg = pools::VirtualCfg::from_routing(routing);
     for vp in vcfg.virtual_pools(claude_members, codex_members, gemini_members, api_members) {
         let id = vp.get("id").cloned();
         if !pools.iter().any(|p| p.get("id") == id.as_ref()) {
