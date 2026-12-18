@@ -2079,3 +2079,149 @@ test('P2-2: shared 404 preserves top-level code and 0.5.9 nested error.code (#45
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('follow-up P1: missing shared socket enforces per-slot identity and blocks recover reset (#4550)', async () => {
+  const http = await import('node:http')
+  const vm = {
+    id: 'vm-no-shared',
+    status: 'running',
+    platform: 'openai',
+    family: 'codex',
+    runtime: { type: 'host' },
+    codex: { has_access: true, has_refresh: true },
+    proxy: SOCKS,
+    schedulable: false,
+    unschedulable: { reason: 'runtime_start_failed' },
+  }
+  const root = project([vm])
+  const slotRunDir = path.join(root, 'vms', vm.id, 'run')
+  fs.mkdirSync(slotRunDir, { recursive: true })
+  const slotSock = path.join(slotRunDir, 'codex-kernel.sock')
+
+  let replyBody = { ok: true, abi: 1, vm_id: 'vm-other' }
+  const perSlot = http.createServer((_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(replyBody))
+  })
+  await new Promise((resolve) => perSlot.listen(slotSock, resolve))
+
+  const { codexHealth: _real, ...baseProbes } = healthyProbes()
+  const probesFor = (mode) => ({
+    ...baseProbes,
+    codexMode: () => mode,
+    sharedCodexInfo: () => ({ mode: 'shared', running: false, abi: 2, socketPath: null, tokenPath: null }),
+    codexTracked: () => true,
+    codexOwner: () => 'per-slot',
+    computerProfile: () => ({ device: { installation_id: 'fixture' } }),
+  })
+
+  try {
+    for (const [label, body] of [
+      ['wrong vm_id', { ok: true, abi: 1, vm_id: 'vm-other' }],
+      ['shared ABI 2 daemon', { ok: true, abi: 2, registry_state: 'ready', accounts: { total: 1 } }],
+    ]) {
+      replyBody = body
+      for (const mode of ['shared', 'per-slot']) {
+        const d = await diagnoseSlotServices(vm, { projectRoot: root, probes: probesFor(mode) })
+        const k = d.checks.find((c) => c.id === 'kernel')
+        assert.equal(d.ok, false, `${mode} ${label}`)
+        assert.equal(d.first_failure, 'kernel', `${mode} ${label}`)
+        assert.equal(k.status, 'error', `${mode} ${label}`)
+        assert.equal(k.code, 'codex_kernel_down', `${mode} ${label}`)
+      }
+    }
+
+    // Recovery must NOT reset watchdog or clear unschedulable when per-slot returns wrong vm_id.
+    replyBody = { ok: true, abi: 1, vm_id: 'vm-other' }
+    const { events, watchdog } = recorder()
+    const rec = await recoverSlot({
+      projectRoot: root,
+      id: vm.id,
+      proxyPool: {},
+      watchdog,
+      ops: {
+        stopSlot: async () => ({ ok: true, action: 'stopped' }),
+        powerOn: async () => ({ ok: true, boot: { ok: true, host: true, kernel: { ok: true } } }),
+        diagnose: (current) => diagnoseSlotServices(current, { projectRoot: root, probes: probesFor('shared') }),
+        settleMs: 0,
+      },
+    })
+    assert.equal(rec.ok, true)
+    assert.equal(rec.report.ok, false)
+    assert.equal(
+      events.some((e) => e.startsWith('reset:')),
+      false,
+      'watchdog must not be reset on wrong-vm per-slot identity',
+    )
+    const after = JSON.parse(fs.readFileSync(path.join(root, 'vms', `${vm.id}.json`), 'utf8'))
+    assert.equal(after.unschedulable?.reason, 'runtime_start_failed')
+  } finally {
+    await new Promise((resolve) => perSlot.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('follow-up P1: top-level kernel_socket shared alias rejects stale per-slot listener (#4550)', async () => {
+  const http = await import('node:http')
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'sr4550-ks-'))
+  const sharedRunDir = path.join(root, 'vms', 'run')
+  const slotRunDir = path.join(root, 'vms', 'vm-top-ks', 'run')
+  fs.mkdirSync(sharedRunDir, { recursive: true })
+  fs.mkdirSync(slotRunDir, { recursive: true })
+  fs.writeFileSync(path.join(sharedRunDir, 'codex-shared-kernel.token'), 'shared-tok\n')
+  const sharedSock = path.join(sharedRunDir, 'codex-shared-kernel.sock')
+  const slotSock = path.join(slotRunDir, 'codex-kernel.sock')
+
+  let perSlotHits = 0
+  const shared = http.createServer((req, res) => {
+    res.writeHead(req.url === '/internal/health' ? 200 : 404, { 'content-type': 'application/json' })
+    res.end(
+      JSON.stringify(
+        req.url === '/internal/health'
+          ? { ok: true, abi: 2, registry_state: 'ready' }
+          : { error: { code: 'account_unknown', message: 'unknown account vm-top-ks' } },
+      ),
+    )
+  })
+  const stalePerSlot = http.createServer((_req, res) => {
+    perSlotHits += 1
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ ok: true, abi: 1, vm_id: 'vm-top-ks', proxy_ok: true }))
+  })
+  await new Promise((resolve) => shared.listen(sharedSock, resolve))
+  await new Promise((resolve) => stalePerSlot.listen(slotSock, resolve))
+
+  const vm = {
+    id: 'vm-top-ks',
+    status: 'running',
+    platform: 'openai',
+    family: 'codex',
+    kernel_socket: sharedSock,
+    runtime: { type: 'host' },
+    codex: { has_access: true, has_refresh: true },
+    proxy: SOCKS,
+  }
+  const { codexHealth: _real, ...baseProbes } = healthyProbes()
+  const probes = {
+    ...baseProbes,
+    codexMode: () => 'shared',
+    sharedCodexInfo: () => ({ mode: 'shared', running: true, abi: 2, socketPath: sharedSock, tokenPath: null }),
+    codexTracked: () => true,
+    codexOwner: () => 'per-slot',
+    computerProfile: () => ({ device: { installation_id: 'fixture' } }),
+  }
+
+  try {
+    const d = await diagnoseSlotServices(vm, { projectRoot: root, probes })
+    const k = d.checks.find((c) => c.id === 'kernel')
+    assert.equal(d.ok, false)
+    assert.equal(d.first_failure, 'kernel')
+    assert.equal(k.status, 'error')
+    assert.equal(k.code, 'codex_kernel_down')
+    assert.equal(perSlotHits, 0, 'stale per-slot listener must not be probed when kernel_socket points to shared')
+  } finally {
+    await new Promise((resolve) => shared.close(resolve))
+    await new Promise((resolve) => stalePerSlot.close(resolve))
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
