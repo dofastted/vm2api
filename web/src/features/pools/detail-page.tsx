@@ -74,6 +74,16 @@ export function PoolDetailPage() {
   const navigate = useNavigate()
   const qc = useQueryClient()
   const [tab, setTab] = useState('members')
+  const [visitedTabs, setVisitedTabs] = useState({
+    sticky: false,
+    prompt: false,
+  })
+  const handleTabChange = (next: string) => {
+    setTab(next)
+    if (next === 'sticky' || next === 'prompt') {
+      setVisitedTabs((prev) => (prev[next] ? prev : { ...prev, [next]: true }))
+    }
+  }
   const [editOpen, setEditOpen] = useState(false)
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [dirtyTabs, setDirtyTabs] = useState({
@@ -263,7 +273,11 @@ export function PoolDetailPage() {
             </div>
 
             {/* 5 个聚焦 Tab */}
-            <Tabs value={tab} onValueChange={setTab} className='space-y-4'>
+            <Tabs
+              value={tab}
+              onValueChange={handleTabChange}
+              className='space-y-4'
+            >
               <TabsList className='flex h-auto w-full flex-wrap justify-start gap-1 p-1'>
                 <TabsTrigger value='members' className='flex-none gap-1.5 px-3'>
                   <Server className='size-3.5' />
@@ -316,23 +330,27 @@ export function PoolDetailPage() {
               </TabsContent>
               <TabsContent
                 value='sticky'
-                forceMount
+                forceMount={visitedTabs.sticky || undefined}
                 hidden={tab !== 'sticky'}
                 className='data-[state=inactive]:hidden'
               >
-                <PoolStickyTab
-                  pool={pool}
-                  allPools={allPools}
-                  onDirtyChange={onStickyDirty}
-                />
+                {visitedTabs.sticky || tab === 'sticky' ? (
+                  <PoolStickyTab
+                    pool={pool}
+                    allPools={allPools}
+                    onDirtyChange={onStickyDirty}
+                  />
+                ) : null}
               </TabsContent>
               <TabsContent
                 value='prompt'
-                forceMount
+                forceMount={visitedTabs.prompt || undefined}
                 hidden={tab !== 'prompt'}
                 className='data-[state=inactive]:hidden'
               >
-                <PoolPromptTab pool={pool} onDirtyChange={onPromptDirty} />
+                {visitedTabs.prompt || tab === 'prompt' ? (
+                  <PoolPromptTab pool={pool} onDirtyChange={onPromptDirty} />
+                ) : null}
               </TabsContent>
               <TabsContent value='keys'>
                 <PoolKeysTab pool={pool} />

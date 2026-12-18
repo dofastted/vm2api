@@ -51,7 +51,32 @@ import {
   utf8ByteLength,
   validatePoolPromptPolicy,
 } from './pool-rules'
-import { SCHEDULER_POOLS_KEY } from './queries'
+import { SCHEDULER_POOLS_KEY, schedulerPoolDetailKey } from './queries'
+
+type PromptSnapshot = {
+  mode: SystemPromptMode
+  preset: SystemPromptPreset
+  text: string
+  clientPolicy: ClientSystemPolicy
+  promptMaskMode: PromptMaskMode
+  allowedModels: string[]
+}
+
+function promptSnapshotFromPool(
+  pool: SchedulerPool,
+  locked: boolean
+): PromptSnapshot {
+  return {
+    mode: locked ? 'passthrough' : pool.system_prompt_mode,
+    preset: normalizePoolPromptPreset(pool.system_prompt_preset),
+    text: locked ? '' : pool.system_prompt_text || '',
+    clientPolicy: pool.client_system_policy || 'prepend_pool',
+    promptMaskMode: locked
+      ? 'off'
+      : normalizePromptMaskMode(pool.prompt_mask_mode),
+    allowedModels: normalizePoolAllowedModelsList(pool.allowed_models),
+  }
+}
 
 const MODE_CARDS: Array<{
   mode: SystemPromptMode
@@ -114,37 +139,38 @@ export function PoolPromptTab({
   const qc = useQueryClient()
   const locked = isPromptLockedProvider(pool.provider_scope)
 
-  const [mode, setMode] = useState<SystemPromptMode>(pool.system_prompt_mode)
-  const [preset, setPreset] = useState<SystemPromptPreset>(() =>
-    normalizePoolPromptPreset(pool.system_prompt_preset)
+  const [baseline, setBaseline] = useState<PromptSnapshot>(() =>
+    promptSnapshotFromPool(pool, locked)
   )
-  const [text, setText] = useState(pool.system_prompt_text || '')
+  const [mode, setMode] = useState<SystemPromptMode>(() => baseline.mode)
+  const [preset, setPreset] = useState<SystemPromptPreset>(
+    () => baseline.preset
+  )
+  const [text, setText] = useState(() => baseline.text)
   const [clientPolicy, setClientPolicy] = useState<ClientSystemPolicy>(
-    pool.client_system_policy
+    () => baseline.clientPolicy
   )
-  const [promptMaskMode, setPromptMaskMode] = useState<PromptMaskMode>(() =>
-    normalizePromptMaskMode(pool.prompt_mask_mode)
+  const [promptMaskMode, setPromptMaskMode] = useState<PromptMaskMode>(
+    () => baseline.promptMaskMode
   )
-  const [allowedModels, setAllowedModels] = useState<string[]>(() =>
-    normalizePoolAllowedModelsList(pool.allowed_models)
+  const [allowedModels, setAllowedModels] = useState<string[]>(
+    () => baseline.allowedModels
   )
   const [zeroConfirmOpen, setZeroConfirmOpen] = useState(false)
 
   const allowedModelsDirty =
-    allowedModels.join('\0') !==
-    normalizePoolAllowedModelsList(pool.allowed_models).join('\0')
+    allowedModels.join('\0') !== baseline.allowedModels.join('\0')
 
   const dirty = locked
     ? allowedModelsDirty
     : allowedModelsDirty ||
-      mode !== pool.system_prompt_mode ||
-      preset !== normalizePoolPromptPreset(pool.system_prompt_preset) ||
-      promptMaskMode !== normalizePromptMaskMode(pool.prompt_mask_mode) ||
+      mode !== baseline.mode ||
+      preset !== baseline.preset ||
+      promptMaskMode !== baseline.promptMaskMode ||
       (mode === 'override' || mode === 'append'
-        ? text !== (pool.system_prompt_text || '')
+        ? text !== baseline.text
         : false) ||
-      (mode === 'override' &&
-        clientPolicy !== (pool.client_system_policy || 'prepend_pool'))
+      (mode === 'override' && clientPolicy !== baseline.clientPolicy)
 
   const syncedPoolId = useRef(pool.id)
   useEffect(() => {
@@ -158,14 +184,14 @@ export function PoolPromptTab({
       return
     }
     syncedPoolId.current = pool.id
-    setMode(locked ? 'passthrough' : pool.system_prompt_mode)
-    setPreset(normalizePoolPromptPreset(pool.system_prompt_preset))
-    setText(locked ? '' : pool.system_prompt_text || '')
-    setClientPolicy(pool.client_system_policy || 'prepend_pool')
-    setPromptMaskMode(
-      locked ? 'off' : normalizePromptMaskMode(pool.prompt_mask_mode)
-    )
-    setAllowedModels(normalizePoolAllowedModelsList(pool.allowed_models))
+    const next = promptSnapshotFromPool(pool, locked)
+    setBaseline(next)
+    setMode(next.mode)
+    setPreset(next.preset)
+    setText(next.text)
+    setClientPolicy(next.clientPolicy)
+    setPromptMaskMode(next.promptMaskMode)
+    setAllowedModels(next.allowedModels)
   }, [pool, locked, dirty])
 
   useEffect(() => {
@@ -188,30 +214,52 @@ export function PoolPromptTab({
   })
 
   const saveMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (submitted: PromptSnapshot) =>
       updateSchedulerPool(pool.id, {
-        allowed_models: allowedModels,
+        allowed_models: submitted.allowedModels,
         ...(locked
           ? {}
           : {
-              system_prompt_mode: mode,
-              system_prompt_preset: preset,
+              system_prompt_mode: submitted.mode,
+              system_prompt_preset: submitted.preset,
               system_prompt_text:
-                mode === 'override' || mode === 'append' ? text : '',
-              client_system_policy: clientPolicy,
-              prompt_mask_mode: promptMaskMode,
+                submitted.mode === 'override' || submitted.mode === 'append'
+                  ? submitted.text
+                  : '',
+              client_system_policy: submitted.clientPolicy,
+              prompt_mask_mode: submitted.promptMaskMode,
             }),
       }),
-    onSuccess: async () => {
+    onSuccess: async (savedPool, submitted) => {
       toast.success('池级模型与提示词策略已保存并热生效')
+      const next =
+        savedPool?.id === pool.id
+          ? promptSnapshotFromPool(savedPool, locked)
+          : submitted
+      syncedPoolId.current = pool.id
+      setBaseline(next)
+      setText(next.text)
+      setAllowedModels(next.allowedModels)
+      if (savedPool?.id === pool.id) {
+        qc.setQueryData(schedulerPoolDetailKey(pool.id), savedPool)
+      }
       await Promise.all([
         qc.invalidateQueries({ queryKey: SCHEDULER_POOLS_KEY }),
         qc.invalidateQueries({
-          queryKey: ['panel', 'scheduler-pools', pool.id],
+          queryKey: schedulerPoolDetailKey(pool.id),
         }),
       ])
     },
     onError: (err: Error) => toast.error(err.message),
+  })
+
+  const buildSnapshot = (): PromptSnapshot => ({
+    mode: locked ? 'passthrough' : mode,
+    preset,
+    text: locked ? '' : mode === 'override' || mode === 'append' ? text : '',
+    clientPolicy,
+    promptMaskMode: locked ? 'off' : promptMaskMode,
+    allowedModels: [...allowedModels],
   })
 
   const { anthropicMembers, nonAnthropicMembers } = useMemo(() => {
@@ -260,7 +308,7 @@ export function PoolPromptTab({
             size='sm'
             disabled={!allowedModelsDirty || saveMut.isPending}
             loading={saveMut.isPending}
-            onClick={() => saveMut.mutate()}
+            onClick={() => saveMut.mutate(buildSnapshot())}
           >
             <Save className='size-3.5' />
             保存模型策略
@@ -549,7 +597,7 @@ export function PoolPromptTab({
               setZeroConfirmOpen(true)
               return
             }
-            saveMut.mutate()
+            saveMut.mutate(buildSnapshot())
           }}
         >
           <Save className='size-3.5' />
@@ -561,7 +609,7 @@ export function PoolPromptTab({
         open={zeroConfirmOpen}
         onOpenChange={setZeroConfirmOpen}
         confirmLabel='已知晓风险，确认保存'
-        onConfirm={() => saveMut.mutate()}
+        onConfirm={() => saveMut.mutate(buildSnapshot())}
       />
     </div>
   )

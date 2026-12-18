@@ -11,7 +11,7 @@ import useDialogState from '@/hooks/use-dialog-state'
 import { OpenaiQuotaSection } from './openai-quota-section'
 import { PoolPane } from './pool-pane'
 import { QuotaTierPane } from './quota-tier-pane'
-import { StepperSetting } from './scheduler-controls'
+import { StepperSetting, flushStepperCommits } from './scheduler-controls'
 import { StickyPane } from './sticky-pane'
 
 const hookState = vi.hoisted(() => ({
@@ -193,9 +193,19 @@ describe('settings dialogs', () => {
       expect(onChange).not.toHaveBeenCalled()
       expect(renderStepper()).toContain('value=""')
 
-      // 输入临时越界值 '0'，允许保留本地草稿直到失焦才夹紧到 min=1
-      hookState.inputProps?.onChange?.({ target: { value: '0' } } as never)
+      // 合法输入过程不提前触发 onChange，失焦/回车/显式结算才提交
+      hookState.inputProps?.onChange?.({ target: { value: '7' } } as never)
       expect(onChange).not.toHaveBeenCalled()
+      expect(renderStepper()).toContain('value="7"')
+      hookState.inputProps?.onBlur?.({} as never)
+      expect(onChange).toHaveBeenCalledTimes(1)
+      expect(onChange).toHaveBeenLastCalledWith(7)
+      expect(current).toBe(7)
+
+      // 输入临时越界值 '0'，允许保留本地草稿直到失焦才夹紧到 min=1
+      renderStepper()
+      hookState.inputProps?.onChange?.({ target: { value: '0' } } as never)
+      expect(onChange).toHaveBeenCalledTimes(1)
       expect(renderStepper()).toContain('value="0"')
       hookState.inputProps?.onBlur?.({} as never)
       expect(onChange).toHaveBeenLastCalledWith(1)
@@ -204,7 +214,7 @@ describe('settings dialogs', () => {
       // 输入超过上限的 '99'，按回车时夹紧到 max=10
       renderStepper()
       hookState.inputProps?.onChange?.({ target: { value: '99' } } as never)
-      expect(onChange).toHaveBeenCalledTimes(1)
+      expect(onChange).toHaveBeenCalledTimes(2)
       expect(renderStepper()).toContain('value="99"')
       const preventDefault = vi.fn()
       hookState.inputProps?.onKeyDown?.({
@@ -223,6 +233,7 @@ describe('settings dialogs', () => {
       )
       decBtn?.onClick?.({} as never)
       expect(onChange).toHaveBeenLastCalledWith(9)
+      expect(flushStepperCommits).toBeTypeOf('function')
     } finally {
       hookState.enabled = false
       hookState.values = []

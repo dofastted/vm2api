@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Minus, Plus, RotateCcw, type LucideIcon } from 'lucide-react'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { cn } from '@/lib/utils'
@@ -7,7 +7,19 @@ import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Slider } from '@/components/ui/slider'
-import { settleInt, typingInt } from './int-input'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
+import { settleInt } from './int-input'
+
+const stepperCommitters = new Set<() => void>()
+
+/** 显式保存（含 Ctrl/Cmd+S）前，统一解析并夹紧所有仍处于输入态的步进框。 */
+export function flushStepperCommits() {
+  for (const commit of stepperCommitters) commit()
+}
 
 /** 设置页分组卡：图标 + 标题 + 一句话说明，内容区自由排布。 */
 export function PaneSection({
@@ -273,6 +285,15 @@ export function StepperSetting({
     setText(String(settled))
     if (settled !== value) onChange(settled)
   }
+  const commitRef = useRef(commit)
+  commitRef.current = commit
+  useEffect(() => {
+    const flush = () => commitRef.current()
+    stepperCommitters.add(flush)
+    return () => {
+      stepperCommitters.delete(flush)
+    }
+  }, [])
 
   return (
     <div className='flex flex-wrap items-center justify-between gap-x-4 gap-y-2'>
@@ -300,21 +321,33 @@ export function StepperSetting({
           </Button>
         ) : null}
         <div className='flex items-center rounded-md border bg-background'>
-          <Button
-            type='button'
-            size='icon'
-            variant='ghost'
-            className='size-8 cursor-pointer rounded-r-none'
-            disabled={value <= min}
-            aria-label={`${label}减少`}
-            onClick={() => {
-              const next = clamp(value - step)
-              setText(String(next))
-              onChange(next)
-            }}
-          >
-            <Minus className='size-3.5' />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span
+                className='inline-flex'
+                tabIndex={value <= min ? 0 : undefined}
+              >
+                <Button
+                  type='button'
+                  size='icon'
+                  variant='ghost'
+                  className='size-8 cursor-pointer rounded-r-none'
+                  disabled={value <= min}
+                  aria-label={`${label}减少`}
+                  onClick={() => {
+                    const next = clamp(value - step)
+                    setText(String(next))
+                    onChange(next)
+                  }}
+                >
+                  <Minus className='size-3.5' />
+                </Button>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>
+              {value <= min ? `已达最小值 ${min}` : `减少 ${step}`}
+            </TooltipContent>
+          </Tooltip>
           <Input
             id={id}
             type='number'
@@ -324,18 +357,7 @@ export function StepperSetting({
             step={step}
             value={text}
             onChange={(event) => {
-              const raw = event.target.value
-              setText(raw)
-              if (!raw.trim()) return
-              const parsed = typingInt(raw)
-              if (
-                parsed !== null &&
-                parsed >= min &&
-                parsed <= max &&
-                String(parsed) === raw.trim()
-              ) {
-                onChange(parsed)
-              }
+              setText(event.target.value)
             }}
             onBlur={commit}
             onKeyDown={(event) => {
@@ -343,21 +365,33 @@ export function StepperSetting({
             }}
             className='h-8 w-14 rounded-none border-0 border-x px-1 text-center tabular-nums shadow-none focus-visible:ring-0'
           />
-          <Button
-            type='button'
-            size='icon'
-            variant='ghost'
-            className='size-8 cursor-pointer rounded-l-none'
-            disabled={value >= max}
-            aria-label={`${label}增加`}
-            onClick={() => {
-              const next = clamp(value + step)
-              setText(String(next))
-              onChange(next)
-            }}
-          >
-            <Plus className='size-3.5' />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span
+                className='inline-flex'
+                tabIndex={value >= max ? 0 : undefined}
+              >
+                <Button
+                  type='button'
+                  size='icon'
+                  variant='ghost'
+                  className='size-8 cursor-pointer rounded-l-none'
+                  disabled={value >= max}
+                  aria-label={`${label}增加`}
+                  onClick={() => {
+                    const next = clamp(value + step)
+                    setText(String(next))
+                    onChange(next)
+                  }}
+                >
+                  <Plus className='size-3.5' />
+                </Button>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>
+              {value >= max ? `已达最大值 ${max}` : `增加 ${step}`}
+            </TooltipContent>
+          </Tooltip>
         </div>
         {unit ? (
           <span className='w-6 text-xs text-muted-foreground'>{unit}</span>

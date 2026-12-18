@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { VIEW_TITLES } from '@/config/nav'
 import type {
@@ -6,7 +6,7 @@ import type {
   ApiEndpointsPayload,
 } from '@/types/panel-api-endpoints'
 import { toast } from 'sonner'
-import { api } from '@/lib/api'
+import { ApiError, api } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
 import { cn } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
@@ -24,11 +24,11 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
+import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
-import { SectionSkeleton } from '@/components/page-skeletons'
 import { QueryGate } from '@/components/query-gate'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import { proxyLabel } from '@/features/proxies/proxy-sort'
@@ -89,6 +89,8 @@ export function AnthropicConsolePage() {
   const stored = useQuery(apiEndpointsQueryOptions())
   const options = (proxies.data?.proxies || []).filter((item) => item.id)
   const [loaded, setLoaded] = useState(() => Boolean(stored.data))
+  const retryFocusRef = useRef(false)
+  const firstInputRef = useRef<HTMLInputElement>(null)
   const [protocol, setProtocol] = useState<ApiProtocol>('anthropic')
   const [allEndpoints, setEndpoints] = useState<EndpointDraft[]>(() =>
     stored.data
@@ -151,6 +153,12 @@ export function AnthropicConsolePage() {
     setEndpoints(buildInitialEndpoints(stored.data.items))
     setLoaded(true)
   }, [loaded, stored.data])
+
+  useEffect(() => {
+    if (!retryFocusRef.current || !loaded || stored.error) return
+    retryFocusRef.current = false
+    firstInputRef.current?.focus()
+  }, [loaded, stored.error])
 
   function patchEndpoint(id: string, patch: Partial<EndpointDraft>) {
     setEndpoints((current) =>
@@ -443,10 +451,10 @@ export function AnthropicConsolePage() {
           (Boolean(stored.data) && !loaded)
         }
         error={stored.error}
-        onRetry={() => void stored.refetch?.()}
         skeleton={
-          <div aria-busy='true'>
-            <SectionSkeleton rows={6} />
+          <div aria-busy='true' className='space-y-3'>
+            <Skeleton className='h-9 w-64' />
+            <Skeleton className='h-48 w-full rounded-md' />
           </div>
         }
       >
@@ -498,6 +506,7 @@ export function AnthropicConsolePage() {
                   <div key={item.id} className='px-2 py-2'>
                     <div className='grid items-center gap-2 @2xl/content:grid-cols-[minmax(10rem,1.1fr)_8rem_minmax(0,1.4fr)_8rem_auto]'>
                       <Input
+                        ref={index === 0 ? firstInputRef : undefined}
                         value={item.baseUrl}
                         onChange={(event) =>
                           patchEndpoint(item.id, {
@@ -867,6 +876,22 @@ export function AnthropicConsolePage() {
           }}
         />
       </QueryGate>
+      {stored.error &&
+      !(stored.error instanceof ApiError && stored.error.status === 401) ? (
+        <div className='mt-3'>
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            onClick={() => {
+              retryFocusRef.current = true
+              void stored.refetch?.()
+            }}
+          >
+            重试
+          </Button>
+        </div>
+      ) : null}
     </PageHeader>
   )
 }

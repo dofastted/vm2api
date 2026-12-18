@@ -22,8 +22,6 @@ import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
-import { CardGridSkeleton, SectionSkeleton } from '@/components/page-skeletons'
-import { QueryGate } from '@/components/query-gate'
 import { StatusMark } from '@/components/status-mark'
 import { meQueryOptions } from '@/features/auth/queries'
 import { geminiInventoryOptions } from '@/features/import/gemini-environments'
@@ -1670,26 +1668,44 @@ export function CragSubscriptionPage() {
     getSelectedProduct
   )
   if (!me.data || me.isError) {
+    if (me.isError && isApiError(me.error) && me.error.status === 401) {
+      return null
+    }
     return (
       <PageHeader
         title={VIEW_TITLES['crag-subscription']}
         description='查看订阅套餐和本人历史订单。付款、交付与激活状态分别确认。'
       >
-        <QueryGate
-          loading={!me.data && !me.isError}
-          error={
-            me.isError ? (me.error ?? new Error('获取用户信息失败')) : null
-          }
-          onRetry={() => void me.refetch?.()}
-          skeleton={
-            <div aria-busy='true' className='space-y-4'>
-              <CardGridSkeleton cards={3} />
-              <SectionSkeleton rows={4} />
+        {!me.isError ? (
+          <div aria-busy='true' className='space-y-4'>
+            <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-3'>
+              <Skeleton className='h-28 w-full rounded-xl' />
+              <Skeleton className='h-28 w-full rounded-xl' />
+              <Skeleton className='h-28 w-full rounded-xl' />
             </div>
-          }
-        >
-          {null}
-        </QueryGate>
+            <Skeleton className='h-48 w-full rounded-xl' />
+          </div>
+        ) : (
+          <div
+            role='alert'
+            className='space-y-2 rounded-lg border border-destructive/30 bg-destructive/5 p-4 text-sm text-destructive'
+          >
+            <p className='font-medium'>加载失败</p>
+            <p className='text-destructive/90'>
+              {me.error instanceof Error
+                ? me.error.message
+                : '获取用户信息失败'}
+            </p>
+            <Button
+              type='button'
+              variant='outline'
+              size='sm'
+              onClick={() => void me.refetch?.()}
+            >
+              重试
+            </Button>
+          </div>
+        )}
       </PageHeader>
     )
   }

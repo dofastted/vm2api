@@ -10,9 +10,32 @@ import { useAuthStore } from '@/stores/auth-store'
 import { ApiError } from '@/lib/api'
 import { hasSession } from '@/lib/session'
 import { AuthenticatedLayout } from '@/components/layout/authenticated-layout'
+import { AuthenticatedError } from '@/features/auth/authenticated-route-shell'
 import { meQueryOptions } from '@/features/auth/queries'
 import { guardPanelRoute } from '@/features/auth/route-guard'
 import { FleetActions } from '@/features/fleet/fleet-actions'
+
+function AuthenticatedPending() {
+  return (
+    <main
+      id='main-content'
+      tabIndex={-1}
+      aria-busy='true'
+      className='mx-auto w-full max-w-7xl space-y-6 px-3 pt-4 pb-8 sm:px-4 sm:pt-6'
+    >
+      <div className='space-y-2'>
+        <div className='h-7 w-48 rounded-md bg-accent motion-safe:animate-pulse' />
+        <div className='h-4 w-72 rounded-md bg-accent motion-safe:animate-pulse' />
+      </div>
+      <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-3'>
+        <div className='h-28 w-full rounded-xl bg-accent motion-safe:animate-pulse' />
+        <div className='h-28 w-full rounded-xl bg-accent motion-safe:animate-pulse' />
+        <div className='h-28 w-full rounded-xl bg-accent motion-safe:animate-pulse' />
+      </div>
+      <div className='h-64 w-full rounded-xl bg-accent motion-safe:animate-pulse' />
+    </main>
+  )
+}
 
 export const Route = createFileRoute('/_authenticated')({
   beforeLoad: async ({ context, location, preload }) => {
@@ -27,6 +50,10 @@ export const Route = createFileRoute('/_authenticated')({
       preload,
     })
   },
+  pendingMs: 150,
+  pendingMinMs: 0,
+  pendingComponent: AuthenticatedPending,
+  errorComponent: AuthenticatedError,
   component: Authenticated,
 })
 
