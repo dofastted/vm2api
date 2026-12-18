@@ -77,6 +77,8 @@ pub struct PanelInner {
     pub p10: Option<Arc<crate::p10::P10Deps>>,
     /// P6 slot views and lifecycle (`None`: slot data routes answer 503).
     pub slots: Option<Arc<crate::handlers::slots::SlotsService>>,
+    /// Built-in panel plugins (`None`: `/api/panel/plugins*` answers 503).
+    pub plugins: Option<Arc<dyn crate::handlers::plugins::PluginRuntime>>,
 }
 
 /// Cheap-to-clone handle (`axum::extract::State`).
@@ -126,6 +128,7 @@ pub struct PanelStateBuilder {
     p7: Option<Arc<crate::p7::P7Deps>>,
     p10: Option<Arc<crate::p10::P10Deps>>,
     slots: Option<Arc<crate::handlers::slots::SlotsService>>,
+    plugins: Option<Arc<dyn crate::handlers::plugins::PluginRuntime>>,
 }
 
 impl PanelStateBuilder {
@@ -164,6 +167,7 @@ impl PanelStateBuilder {
             p7: None,
             p10: None,
             slots: None,
+            plugins: None,
         }
     }
 
@@ -206,6 +210,12 @@ impl PanelStateBuilder {
     /// P6 slot services (data source behind `/api/panel/vms*`).
     pub fn slots(mut self, v: Arc<crate::handlers::slots::SlotsService>) -> Self {
         self.slots = Some(v);
+        self
+    }
+
+    /// Built-in panel plugins runtime (`/api/panel/plugins*`).
+    pub fn plugins(mut self, v: Arc<dyn crate::handlers::plugins::PluginRuntime>) -> Self {
+        self.plugins = Some(v);
         self
     }
 
@@ -343,6 +353,7 @@ impl PanelStateBuilder {
             p7: self.p7,
             p10: self.p10,
             slots: self.slots,
+            plugins: self.plugins,
             config: cfg,
         }))
     }

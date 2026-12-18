@@ -74,6 +74,7 @@ import {
   GeminiCreditsBadge,
   GeminiHeatQuotaRow,
 } from '@/features/vm/gemini-account-quota'
+import { OpenAiDegradationBadge } from '@/features/vm/openai-degradation-badge'
 import {
   SchedulableSwitch,
   vmSchedulableProps,
@@ -597,6 +598,7 @@ function HeatCard({
                   crag
                 </span>
               ) : null}
+              <OpenAiDegradationBadge vm={vm} compact />
             </>
           )}
         </span>

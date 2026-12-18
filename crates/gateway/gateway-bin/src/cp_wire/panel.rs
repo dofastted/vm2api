@@ -429,6 +429,23 @@ impl FileSlotData {
             live.fill_with(records, &mut inputs, live_cache_ms).await;
         }
         inputs.codex_computer_profiles = codex_computer_profiles(&self.project_root, records);
+        if let Some(st) = &self.store {
+            if let Ok(map) = st
+                .plugins()
+                .slot_state_map(vm2_monitors::openai_degraded::PLUGIN_ID)
+                .await
+            {
+                inputs.openai_degradation = map
+                    .into_iter()
+                    .map(|(vid, rec)| {
+                        (
+                            vid,
+                            vm2_monitors::openai_degraded::vm_degradation_view(&rec),
+                        )
+                    })
+                    .collect();
+            }
+        }
         inputs.ipv6_enabled =
             vm2_panel::handlers::slots::view::ipv6_enabled_of(inputs.proxy_pool.as_ref());
         let t_billing = std::time::Instant::now();
@@ -944,6 +961,7 @@ pub struct PanelInputs<'a> {
     pub billing: Arc<vm2_panel::billing_stats::BillingStats>,
     pub shop_auth: Arc<dyn vm2_crag::shop::ShopAuth>,
     pub monitors: Arc<crate::cp_wire::monitors::LateMonitors>,
+    pub plugins: Arc<crate::cp_wire::plugins::LatePlugins>,
     pub panel_state_slot: Arc<std::sync::OnceLock<PanelState>>,
     pub cp_routes_state: Arc<CpRoutesState>,
     pub sched_events: Arc<vm2_panel::streams::SchedulerEventHub>,
@@ -1344,6 +1362,7 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     .p8(Arc::new(p8))
     .p10(Arc::new(p10))
     .slots(slots_svc)
+    .plugins(i.plugins.clone())
     .scheduler_events(i.sched_events.clone())
     .mutations(i.mutations.clone())
     .ws_attach(Arc::new(vm2_gemini_admin::terminal_ws::GeminiTerminalWs {

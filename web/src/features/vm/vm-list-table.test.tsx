@@ -10,12 +10,14 @@ import {
   remainingQuotaTone,
   summarizeGeminiQuotaFamilies,
 } from '@/lib/gemini-quota-groups'
+import { TooltipProvider } from '@/components/ui/tooltip'
 import { SlotIdentity } from '@/components/platform-chip'
 import { restrictionTitle } from './clear-restriction'
 import { Field } from './detail-section-primitives'
 import { FleetPulse } from './fleet-pulse'
 import { geminiSlot } from './gemini-slot'
 import { VmThemeSwitch } from './list-page'
+import { OpenAiDegradationBadge } from './openai-degradation-badge'
 import { VmDetailCard } from './vm-detail-card'
 import { VmHeatmapMatrix } from './vm-heatmap-matrix'
 import {
@@ -3538,5 +3540,87 @@ describe('VM page Style-3 (heatmap matrix) theme and Google Antigravity UI', () 
     expect(gemMatch).not.toBeNull()
     expect(gemMatch?.[1]).not.toContain('opacity-0')
     expect(gemMatch?.[2]).toContain('TOS_VIOLATION')
+  })
+
+  it('renders degraded/normal badges on OpenAI slots and omits unprobed/non-OpenAI slots', () => {
+    const renderBadge = (vm: Vm, showUnknown = false) =>
+      renderToStaticMarkup(
+        <TooltipProvider>
+          <OpenAiDegradationBadge vm={vm} compact showUnknown={showUnknown} />
+        </TooltipProvider>
+      )
+
+    const degradedCodex: Vm = {
+      id: 'vm-cx-deg',
+      platform: 'openai',
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 2,
+        last_probe_detail: '400/AUDIO_REJECT (120ms)',
+      },
+    }
+    const normalCodex: Vm = {
+      id: 'vm-cx-ok',
+      platform: 'openai',
+      openai_degradation: {
+        status: 'normal',
+        consecutive_degraded: 0,
+        last_probe_detail: '200/OK (240ms)',
+      },
+    }
+    const unprobedCodex: Vm = {
+      id: 'vm-cx-new',
+      platform: 'openai',
+      openai_degradation: null,
+    }
+    const unknownCodex: Vm = {
+      id: 'vm-cx-err',
+      platform: 'openai',
+      openai_degradation: {
+        status: 'unknown',
+        consecutive_degraded: 0,
+        last_error: 'BUSY(503)',
+      },
+    }
+    const claudeVm: Vm = {
+      id: 'vm-cl-1',
+      platform: 'anthropic',
+      openai_degradation: {
+        status: 'degraded',
+        consecutive_degraded: 3,
+      },
+    }
+
+    const degHtml = renderBadge(degradedCodex)
+    expect(degHtml).toContain('data-openai-degradation="degraded"')
+    expect(degHtml).toContain('degraded')
+    expect(degHtml).toContain('×2')
+
+    const okHtml = renderBadge(normalCodex)
+    expect(okHtml).toContain('data-openai-degradation="normal"')
+    expect(okHtml).toContain('normal')
+
+    expect(renderBadge(unprobedCodex)).toBe('')
+    expect(renderBadge(unknownCodex)).toBe('')
+    expect(renderBadge(unknownCodex, true)).toContain(
+      'data-openai-degradation="unknown"'
+    )
+    expect(renderBadge(unknownCodex, true)).toContain('未探测')
+    expect(renderBadge(claudeVm)).toBe('')
+
+    // Verify collapsed heatmap matrix cards also surface degraded/normal for Codex slots only
+    const heatHtml = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <VmHeatmapMatrix
+            vms={[degradedCodex, normalCodex, unprobedCodex, claudeVm]}
+          />
+        </TooltipProvider>
+      </QueryClientProvider>
+    )
+    expect(heatHtml).toContain('data-vm-heat-card="vm-cx-deg"')
+    expect(heatHtml).toContain('data-openai-degradation="degraded"')
+    expect(heatHtml).toContain('data-openai-degradation="normal"')
+    expect(heatHtml.match(/data-openai-degradation=/g)?.length).toBe(2)
   })
 })
