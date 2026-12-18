@@ -3299,16 +3299,6 @@ fn scrub_structural_proper_persona(text: &str) -> String {
 /// System-track scrubber: shields fenced + inline code + `<pasted_content>`, normalizes all
 /// identity declarations to [`GEMINI_NEUTRAL_IDENTITY`], scrubs provenance competitor brands
 /// and CLI harness copy, strips `[SYSTEM_PROMPT_END]`, and optionally deconflicts host XML tags.
-#[allow(dead_code)]
-fn scrub_system_track(text: &str, deconflict_host_tags: bool) -> String {
-    scrub_system_track_with_options(
-        text,
-        deconflict_host_tags,
-        true,
-        PromptNormalizationMode::Auto,
-    )
-}
-
 pub(super) fn scrub_system_track_with_options(
     text: &str,
     deconflict_host_tags: bool,
@@ -3952,7 +3942,6 @@ fn scrub_user_turn_envelopes_and_guards(
 
 /// Recursively scrubs `"description"` string fields inside a JSON Schema value while preserving
 /// property names, `required`, `type`, `enum`, and structural objects 100% untouched.
-#[allow(dead_code)]
 pub(super) fn scrub_schema_descriptions<F>(schema: &Value, f: &mut F) -> Option<Value>
 where
     F: FnMut(&str) -> String,
