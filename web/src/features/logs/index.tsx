@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import {
+  Suspense,
+  lazy,
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
@@ -34,13 +41,10 @@ import {
 } from './column-visibility'
 import { ColumnVisibilityDropdown } from './column-visibility-dropdown'
 import { ErrorCollectionPanel } from './error-collection-panel'
-import { ExportDialog, type ExportOptions } from './export-dialog'
+import type { ExportOptions } from './export-dialog'
 import { exportQuery } from './export-query'
 import { UsageLogsFilters } from './filters/usage-logs-filters'
-import {
-  LogDetailDialog,
-  type DetailState,
-} from './log-detail/log-detail-dialog'
+import type { DetailState } from './log-detail/log-detail-dialog'
 import { LogsAppearancePopover } from './logs-appearance-popover'
 import {
   DEFAULT_LOGS_APPEARANCE,
@@ -52,7 +56,6 @@ import {
   type LogsColumnId,
   type LogsColumnWidths,
 } from './logs-display-prefs'
-import { LogsFullscreen } from './logs-fullscreen'
 import { logStatsQueryOptions, refreshUsageLogsQueries } from './queries'
 import {
   activeFilterCount,
@@ -63,6 +66,22 @@ import {
 } from './search'
 import { UsageLogsStatsPanel } from './usage-logs-stats-panel'
 import { VirtualizedLogsTable, type OpenDetail } from './virtualized-logs-table'
+
+const LogDetailDialog = lazy(() =>
+  import('./log-detail/log-detail-dialog').then((m) => ({
+    default: m.LogDetailDialog,
+  }))
+)
+const ExportDialog = lazy(() =>
+  import('./export-dialog').then((m) => ({
+    default: m.ExportDialog,
+  }))
+)
+const LogsFullscreen = lazy(() =>
+  import('./logs-fullscreen').then((m) => ({
+    default: m.LogsFullscreen,
+  }))
+)
 
 const route = getRouteApi('/_authenticated/logs')
 
@@ -88,7 +107,11 @@ export function LogsPage() {
   const [isRefreshing, setIsRefreshing] = useState(false)
   const [isFullscreen, setIsFullscreen] = useState(false)
   const [exportOpen, setExportOpen] = useState(false)
+  const [exportOpened, setExportOpened] = useState(false)
+  if (exportOpen && !exportOpened) setExportOpened(true)
   const [detail, setDetail] = useState<DetailState | null>(null)
+  const [detailOpened, setDetailOpened] = useState(false)
+  if (detail && !detailOpened) setDetailOpened(true)
   const [mutedOverride, setMutedOverride] = useState<string[] | null>(null)
   const [hiddenColumns, setHiddenColumns] = useState<LogsTableColumn[]>(
     () => DEFAULT_HIDDEN_COLUMNS
@@ -443,28 +466,38 @@ export function LogsPage() {
           />
         </div>
       </div>
-      <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
-      <ExportDialog
-        open={exportOpen}
-        onOpenChange={setExportOpen}
-        currentSummary={currentSummary}
-        currentErrorClass={errorClass}
-        onExport={handleExport}
-      />
+      {detailOpened ? (
+        <Suspense fallback={null}>
+          <LogDetailDialog state={detail} onClose={() => setDetail(null)} />
+        </Suspense>
+      ) : null}
+      {exportOpened ? (
+        <Suspense fallback={null}>
+          <ExportDialog
+            open={exportOpen}
+            onOpenChange={setExportOpen}
+            currentSummary={currentSummary}
+            currentErrorClass={errorClass}
+            onExport={handleExport}
+          />
+        </Suspense>
+      ) : null}
       {isFullscreen ? (
-        <LogsFullscreen
-          title={VIEW_TITLES.logs}
-          filters={apiFilters}
-          columnWidths={columnWidths}
-          onColumnWidthChange={handleColumnWidthChange}
-          onResetColumnWidth={handleResetColumnWidth}
-          hasCustomWidths={hasCustomWidths}
-          onResetAllColumnWidths={handleResetAllColumnWidths}
-          appearance={appearance}
-          onAppearanceChange={handleAppearanceChange}
-          onOpenDetail={openDetail}
-          onExit={exitFullscreen}
-        />
+        <Suspense fallback={null}>
+          <LogsFullscreen
+            title={VIEW_TITLES.logs}
+            filters={apiFilters}
+            columnWidths={columnWidths}
+            onColumnWidthChange={handleColumnWidthChange}
+            onResetColumnWidth={handleResetColumnWidth}
+            hasCustomWidths={hasCustomWidths}
+            onResetAllColumnWidths={handleResetAllColumnWidths}
+            appearance={appearance}
+            onAppearanceChange={handleAppearanceChange}
+            onOpenDetail={openDetail}
+            onExit={exitFullscreen}
+          />
+        </Suspense>
       ) : null}
     </PageHeader>
   )
