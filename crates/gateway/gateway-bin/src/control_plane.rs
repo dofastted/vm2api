@@ -224,6 +224,37 @@ fn seed_scheduler_quota(engine: &SchedulerEngine, book: &AccountQuotaBook) {
     );
 }
 
+/// While the Rust dataplane owns Codex the control plane omits dynamic Codex quota telemetry:
+/// re-enter each slot's persisted GPT quota reading (vm.json merged with `codex_slot_runtime`).
+async fn seed_scheduler_codex_quota(engine: &SchedulerEngine, store: &Vm2Store, vms_dir: &str) {
+    let runtime_repo = store.codex_slot_runtime();
+    let mut slots = Vec::new();
+    for (_, rec) in scan_vm_records(vms_dir).0 {
+        let vm = vm_value(&rec);
+        if !vm2_schedcfg::codex::is_codex_vm(&vm) {
+            continue;
+        }
+        let id = vm.get("id").and_then(Value::as_str).unwrap_or_default();
+        let runtime = match runtime_repo.get(id).await {
+            Ok(row) => row.and_then(|r| serde_json::to_value(r).ok()),
+            Err(e) => {
+                warn!(vm_id = id, error = %e, "[quota] codex_slot_runtime read failed; seeding from vm.json");
+                None
+            }
+        };
+        slots.push((vm, runtime));
+    }
+    let seeded = crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots(
+        engine,
+        slots,
+        now_ms(),
+    );
+    info!(
+        seeded,
+        "[quota] persisted Codex readings seeded into the scheduler"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // ControlPlaneRuntime
 
@@ -568,6 +599,9 @@ impl ControlPlaneRuntime {
         }
         if cfg.dataplane_platforms.anthropic {
             seed_scheduler_quota(&engine, &account_quota_book);
+        }
+        if cfg.dataplane_platforms.codex {
+            seed_scheduler_codex_quota(&engine, &vm2_store, &vm_store.vms_dir()).await;
         }
         let _ = routing_hooks.usage_plane.set(Arc::clone(&usage_plane));
         {
