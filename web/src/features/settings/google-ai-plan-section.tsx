@@ -1184,7 +1184,10 @@ function GoogleAiPlanConfigSectionBody({
   const prevServerCfgRef = useRef<GoogleAiPlanConfigView>(serverCfg)
   const prevHeadersJsonRef = useRef<string>(initialHeadersJson)
   const headersJsonRef = useRef<string>(initialHeadersJson)
-  const acceptNextServerRef = useRef(false)
+  const pendingSubmitSnapshotRef = useRef<{
+    draft: GoogleAiPlanConfigView
+    headersJson: string
+  } | null>(null)
   const [deleteTargetId, setDeleteTargetId] = useState('')
   const [deleteInput, setDeleteInput] = useState('')
   const deleteInputId = useId()
@@ -1196,15 +1199,14 @@ function GoogleAiPlanConfigSectionBody({
     const nextHeadersJson = formatGoogleAiPlanHeadersJson(
       nextCfg.custom_headers
     )
-    const acceptServer = acceptNextServerRef.current
-    acceptNextServerRef.current = false
-    const prevCfg = prevServerCfgRef.current
-    const prevHeaders = prevHeadersJsonRef.current
+    const pendingSnapshot = pendingSubmitSnapshotRef.current
+    pendingSubmitSnapshotRef.current = null
+    const prevCfg = pendingSnapshot?.draft ?? prevServerCfgRef.current
+    const prevHeaders =
+      pendingSnapshot?.headersJson ?? prevHeadersJsonRef.current
 
-    setDraft((current) =>
-      mergeGoogleAiPlanDraft(current, prevCfg, nextCfg, acceptServer)
-    )
-    if (acceptServer || headersJsonRef.current === prevHeaders) {
+    setDraft((current) => mergeGoogleAiPlanDraft(current, prevCfg, nextCfg))
+    if (headersJsonRef.current === prevHeaders) {
       headersJsonRef.current = nextHeadersJson
       setHeadersJson(nextHeadersJson)
       setHeadersError(null)
@@ -1214,7 +1216,12 @@ function GoogleAiPlanConfigSectionBody({
   }, [data, dataUpdatedAt])
 
   const saveMutation = useMutation({
-    mutationFn: async (payload: Record<string, unknown>) =>
+    mutationFn: async ({
+      payload,
+    }: {
+      payload: Record<string, unknown>
+      snapshot: { draft: GoogleAiPlanConfigView; headersJson: string }
+    }) =>
       api<{ ok: boolean; config: GoogleAiPlanConfigView }>(
         '/api/panel/gemini/google-ai-plan/config',
         {
@@ -1222,21 +1229,26 @@ function GoogleAiPlanConfigSectionBody({
           body: JSON.stringify(payload),
         }
       ),
-    onSuccess: (res) => {
+    onSuccess: (res, { snapshot }) => {
       toast.success('Google AI Plan 官方转发配置已保存（Rust 网关实时生效）')
       if (res?.config) {
         const mergedCfg = { ...DEFAULT_GOOGLE_AI_PLAN_CONFIG, ...res.config }
         const mergedHeadersJson = formatGoogleAiPlanHeadersJson(
           mergedCfg.custom_headers
         )
+        pendingSubmitSnapshotRef.current = null
         prevServerCfgRef.current = mergedCfg
         prevHeadersJsonRef.current = mergedHeadersJson
-        headersJsonRef.current = mergedHeadersJson
-        setDraft(mergedCfg)
-        setHeadersJson(mergedHeadersJson)
-        setHeadersError(null)
+        setDraft((current) =>
+          mergeGoogleAiPlanDraft(current, snapshot.draft, mergedCfg)
+        )
+        if (headersJsonRef.current === snapshot.headersJson) {
+          headersJsonRef.current = mergedHeadersJson
+          setHeadersJson(mergedHeadersJson)
+          setHeadersError(null)
+        }
       } else {
-        acceptNextServerRef.current = true
+        pendingSubmitSnapshotRef.current = snapshot
       }
       void queryClient.invalidateQueries({
         queryKey: GOOGLE_AI_PLAN_STATUS_KEY,
@@ -1268,21 +1280,27 @@ function GoogleAiPlanConfigSectionBody({
     }
 
     saveMutation.mutate({
-      enabled: draft.enabled,
-      default_transport: draft.default_transport,
-      base_url: draft.base_url.trim(),
-      oauth_client_id: draft.oauth_client_id.trim(),
-      oauth_client_secret: draft.oauth_client_secret.trim(),
-      user_agent: draft.user_agent.trim(),
-      custom_headers: parsedHeaders,
-      system_prompt_mode: draft.system_prompt_mode,
-      system_prompt_text: draft.system_prompt_text,
-      // Unchanged = keep following Gemini 首字节超时 (gemini.pool.first_byte_timeout_ms).
-      ...(Number(draft.header_timeout_ms) !== serverCfg.header_timeout_ms
-        ? { header_timeout_ms: Number(draft.header_timeout_ms) || 180_000 }
-        : {}),
-      stream_idle_timeout_ms: Number(draft.stream_idle_timeout_ms) || 180_000,
-      oauth_timeout_ms: Number(draft.oauth_timeout_ms) || 600_000,
+      payload: {
+        enabled: draft.enabled,
+        default_transport: draft.default_transport,
+        base_url: draft.base_url.trim(),
+        oauth_client_id: draft.oauth_client_id.trim(),
+        oauth_client_secret: draft.oauth_client_secret.trim(),
+        user_agent: draft.user_agent.trim(),
+        custom_headers: parsedHeaders,
+        system_prompt_mode: draft.system_prompt_mode,
+        system_prompt_text: draft.system_prompt_text,
+        // Unchanged = keep following Gemini 首字节超时 (gemini.pool.first_byte_timeout_ms).
+        ...(Number(draft.header_timeout_ms) !== serverCfg.header_timeout_ms
+          ? { header_timeout_ms: Number(draft.header_timeout_ms) || 180_000 }
+          : {}),
+        stream_idle_timeout_ms: Number(draft.stream_idle_timeout_ms) || 180_000,
+        oauth_timeout_ms: Number(draft.oauth_timeout_ms) || 600_000,
+      },
+      snapshot: {
+        draft: { ...draft },
+        headersJson,
+      },
     })
   }
 

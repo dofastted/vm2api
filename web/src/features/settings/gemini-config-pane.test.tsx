@@ -42,9 +42,16 @@ const slotFixture = vi.hoisted(() => ({
     isError: false,
     error: null as Error | null,
     data: undefined as Record<string, unknown> | undefined,
+    dataUpdatedAt: 1,
   },
   googleAiPlanStatus: null as null | Record<string, unknown>,
-  hookHarness: null as null | { values: unknown[]; cursor: number },
+  hookHarness: null as null | {
+    values: unknown[]
+    cursor: number
+    refs?: Array<{ current: unknown }>
+    refCursor?: number
+    effects?: Array<() => void | (() => void)>
+  },
   confirmDialogs: [] as Array<{
     open: boolean
     title: ReactNode
@@ -64,6 +71,7 @@ const slotFixture = vi.hoisted(() => ({
     mutateSpy: ReturnType<typeof vi.fn>
   }>,
   inputs: [] as Array<{
+    id?: string
     ariaLabel?: string
     value?: unknown
     onChange?: (e: { target: { value: string } }) => void
@@ -73,6 +81,11 @@ const slotFixture = vi.hoisted(() => ({
       nativeEvent: { isComposing: boolean }
       keyCode: number
     }) => void
+  }>,
+  textareas: [] as Array<{
+    id?: string
+    value?: unknown
+    onChange?: (e: { target: { value: string } }) => void
   }>,
   pendingPredicate: null as
     | null
@@ -112,11 +125,23 @@ vi.mock('react', async (importOriginal) => {
         },
       ]
     },
+    useRef: (initial: unknown) => {
+      const harness = slotFixture.hookHarness
+      if (!harness?.refs) return actual.useRef(initial)
+      const idx = (harness.refCursor ??= 0)
+      harness.refCursor = idx + 1
+      harness.refs[idx] ??= { current: initial }
+      return harness.refs[idx]
+    },
     useEffect: (
       effect: () => void | (() => void),
       deps?: readonly unknown[]
     ) => {
-      if (slotFixture.hookHarness) return
+      const harness = slotFixture.hookHarness
+      if (harness) {
+        harness.effects?.push(effect)
+        return
+      }
       return actual.useEffect(effect, deps)
     },
   }
@@ -201,6 +226,7 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
     ...actual,
     Input: (props: React.ComponentProps<typeof actual.Input>) => {
       slotFixture.inputs.push({
+        id: props.id,
         ariaLabel: props['aria-label'],
         value: props.value,
         onChange: props.onChange as unknown as (e: {
@@ -214,6 +240,24 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
         }) => void,
       })
       return actual.Input(props)
+    },
+  }
+})
+
+vi.mock('@/components/ui/textarea', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/components/ui/textarea')>()
+  return {
+    ...actual,
+    Textarea: (props: React.ComponentProps<typeof actual.Textarea>) => {
+      slotFixture.textareas.push({
+        id: props.id,
+        value: props.value,
+        onChange: props.onChange as unknown as (e: {
+          target: { value: string }
+        }) => void,
+      })
+      return actual.Textarea(props)
     },
   }
 })
@@ -262,7 +306,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
     if (key.includes('google-ai-plan') && slotFixture.googleAiPlanStatus) {
       return {
         data: slotFixture.googleAiPlanStatus,
-        dataUpdatedAt: 1,
+        dataUpdatedAt: slotFixture.googleAiPlanState.dataUpdatedAt,
         isFetching: false,
         isError: false,
         refetch: vi.fn(),
@@ -312,7 +356,7 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
               slotFixture.googleAiPlanState.isError
             ? undefined
             : { ok: true, runtime: 'rust', config: {} },
-        dataUpdatedAt: 1,
+        dataUpdatedAt: slotFixture.googleAiPlanState.dataUpdatedAt,
         isLoading: slotFixture.googleAiPlanState.isLoading,
         isFetching: false,
         isError: slotFixture.googleAiPlanState.isError,
@@ -1151,6 +1195,142 @@ describe('GoogleAiPlanConfigSection loading, error, and single-observer guard', 
       slotFixture.googleAiPlanState.isError = false
       slotFixture.googleAiPlanState.error = null
       slotFixture.googleAiPlanState.data = undefined
+      slotFixture.googleAiPlanState.dataUpdatedAt = 1
+    }
+  })
+
+  it('preserves edits made while PUT is pending even when PUT returns old config and status GET fails 503', () => {
+    const apiSpy = vi
+      .spyOn(apiModule, 'api')
+      .mockResolvedValue({ ok: true } as never)
+    slotFixture.googleAiPlanState.calls = 0
+    slotFixture.googleAiPlanState.isLoading = false
+    slotFixture.googleAiPlanState.isError = false
+    slotFixture.googleAiPlanState.error = null
+    slotFixture.googleAiPlanState.dataUpdatedAt = 1
+    slotFixture.googleAiPlanState.data = {
+      ok: true,
+      runtime: 'rust',
+      config: DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+    }
+    slotFixture.hookHarness = {
+      values: [],
+      cursor: 0,
+      refs: [],
+      refCursor: 0,
+      effects: [],
+    }
+
+    const renderSection = (runEffects = false) => {
+      slotFixture.hookHarness!.cursor = 0
+      slotFixture.hookHarness!.refCursor = 0
+      slotFixture.hookHarness!.effects = []
+      slotFixture.confirmDialogs.length = 0
+      slotFixture.buttonClicks.length = 0
+      slotFixture.inputs.length = 0
+      slotFixture.textareas.length = 0
+      slotFixture.mutations.length = 0
+      const html = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+      if (runEffects) {
+        for (const eff of slotFixture.hookHarness!.effects) {
+          eff()
+        }
+      }
+      return html
+    }
+
+    try {
+      renderSection(true)
+
+      // Edit User-Agent to "first" and custom headers to {"X-A":"a"}, then click Save
+      slotFixture.inputs
+        .find((i) => i.id === 'gap-user-agent')
+        ?.onChange?.({ target: { value: 'first' } })
+      slotFixture.textareas
+        .find((t) => t.id === 'gap-custom-headers')
+        ?.onChange?.({ target: { value: '{"X-A":"a"}' } })
+      renderSection()
+
+      const saveBtn = slotFixture.buttonClicks.find(
+        (b) => b.label === '保存官方转发配置'
+      )
+      expect(saveBtn).toBeDefined()
+      saveBtn?.onClick?.()
+
+      const saveMut = slotFixture.mutations.find((m) =>
+        String(m.options.mutationFn).includes('/google-ai-plan/config')
+      )
+      expect(saveMut).toBeDefined()
+      expect(saveMut?.mutateSpy).toHaveBeenCalledTimes(1)
+      const submittedVars = saveMut?.mutateSpy.mock.calls[0]?.[0] as {
+        payload: Record<string, unknown>
+      }
+      expect(submittedVars.payload).toMatchObject({
+        user_agent: 'first',
+        custom_headers: { 'X-A': 'a' },
+      })
+
+      // While PUT is pending, user edits form to "second" and {"X-B":"b"}
+      slotFixture.inputs
+        .find((i) => i.id === 'gap-user-agent')
+        ?.onChange?.({ target: { value: 'second' } })
+      slotFixture.textareas
+        .find((t) => t.id === 'gap-custom-headers')
+        ?.onChange?.({ target: { value: '{"X-B":"b"}' } })
+      renderSection()
+
+      // PUT succeeds returning the first submitted config
+      const returnedConfig = {
+        ...DEFAULT_GOOGLE_AI_PLAN_CONFIG,
+        user_agent: 'first',
+        custom_headers: { 'X-A': 'a' },
+      }
+      saveMut?.options.onSuccess?.(
+        { ok: true, config: returnedConfig },
+        submittedVars,
+        undefined,
+        {} as never
+      )
+
+      // Subsequent status GET fails with 503
+      slotFixture.googleAiPlanState.isError = true
+      slotFixture.googleAiPlanState.error = new Error('gateway 503')
+      const after503Html = renderSection(true)
+
+      expect(after503Html).toContain('刷新官方转发链路状态失败')
+      expect(after503Html).toContain('gateway 503')
+      expect(
+        slotFixture.inputs.find((i) => i.id === 'gap-user-agent')?.value
+      ).toBe('second')
+      expect(
+        slotFixture.textareas.find((t) => t.id === 'gap-custom-headers')?.value
+      ).toBe('{"X-B":"b"}')
+
+      // Even if a later status GET retry succeeds with the saved "first" config, newer inputs stay intact
+      slotFixture.googleAiPlanState.isError = false
+      slotFixture.googleAiPlanState.error = null
+      slotFixture.googleAiPlanState.dataUpdatedAt = 2
+      slotFixture.googleAiPlanState.data = {
+        ok: true,
+        runtime: 'rust',
+        config: returnedConfig,
+      }
+      renderSection(true)
+      renderSection()
+      expect(
+        slotFixture.inputs.find((i) => i.id === 'gap-user-agent')?.value
+      ).toBe('second')
+      expect(
+        slotFixture.textareas.find((t) => t.id === 'gap-custom-headers')?.value
+      ).toBe('{"X-B":"b"}')
+    } finally {
+      slotFixture.hookHarness = null
+      slotFixture.googleAiPlanState.isLoading = false
+      slotFixture.googleAiPlanState.isError = false
+      slotFixture.googleAiPlanState.error = null
+      slotFixture.googleAiPlanState.data = undefined
+      slotFixture.googleAiPlanState.dataUpdatedAt = 1
+      apiSpy.mockRestore()
     }
   })
 })
