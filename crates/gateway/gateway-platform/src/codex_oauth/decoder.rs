@@ -100,6 +100,10 @@ impl ResponsesUpstreamEventDecoder {
         self.emitted_stop
     }
 
+    pub fn response_id(&self) -> Option<&str> {
+        (!self.message_id.is_empty()).then_some(self.message_id.as_str())
+    }
+
     /// True once replaying the request could duplicate output or a hosted tool call.
     /// Some tool progress frames have no corresponding flat event.
     pub fn has_started_output(&self) -> bool {
@@ -1452,6 +1456,7 @@ fn resolve_responses_stop_reason(
     if ev_type == "response.incomplete" || status == "incomplete" || incomplete_reason.is_some() {
         return match incomplete_reason {
             Some("content_filter") => FlatStopReason::Refusal,
+            Some("interrupted") => FlatStopReason::Other(CompactString::const_new("interrupted")),
             _ => FlatStopReason::MaxTokens,
         };
     }

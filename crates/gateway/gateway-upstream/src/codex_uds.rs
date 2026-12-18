@@ -144,7 +144,22 @@ pub const CODEX_CAP_FILES_UPLOAD: &str = "files_upload";
 pub const CODEX_CAP_REALTIME_CALLS: &str = "realtime_calls";
 pub const CODEX_KERNEL_FILES_PATH: &str = "/internal/v1/codex/files";
 pub const CODEX_KERNEL_REALTIME_CALLS_PATH: &str = "/internal/v1/codex/realtime/calls";
+pub const CODEX_KERNEL_INTERRUPT_PATH: &str = "/internal/v1/interrupt";
+pub const CODEX_KERNEL_CANCEL_PATH: &str = "/internal/v1/cancel";
 pub const HEADER_KIN_REALTIME_CALL_ID: &str = "x-kin-realtime-call-id";
+
+/// Outcome of a graceful turn interrupt (`POST /internal/v1/interrupt`) sent to `kin-codex-kernel`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CodexInterruptOutcome {
+    /// Kernel accepted and forwarded `response.interrupt` upstream (`204 No Content`).
+    Accepted,
+    /// Turn was not interruptible, mismatched, or already finished (`409 Conflict`).
+    Conflict,
+    /// Legacy kernel does not expose `/internal/v1/interrupt` (`404`/`405`/`501`).
+    Unsupported,
+    /// Transport error, timeout, or unexpected HTTP status.
+    Failed,
+}
 
 /// Structured error returned by Codex kernel feature endpoints (`/files`, `/realtime/*`)
 /// so callers map capability gaps cleanly to 501 and unreachable kernels to 503.
@@ -1316,6 +1331,90 @@ impl CodexUdsClient {
             None,
         )
         .await
+    }
+
+    /// Graceful turn interrupt (`POST /internal/v1/interrupt`) on `kin-codex-kernel` UDS /
+    /// cluster-direct so the upstream WS turn stops generating and still delivers its terminal
+    /// frame and real usage before closing.
+    pub async fn interrupt_request(
+        &self,
+        vm: &VmRuntimeRecord,
+        request_id: &str,
+        response_id: &str,
+        timeout: Duration,
+    ) -> CodexInterruptOutcome {
+        let req_id = request_id.trim();
+        let resp_id = response_id.trim();
+        if req_id.is_empty() || resp_id.is_empty() || resp_id.len() > 256 {
+            return CodexInterruptOutcome::Failed;
+        }
+        let target = self.resolve_codex_target(vm);
+        let payload = match serde_json::to_vec(&serde_json::json!({
+            "request_id": req_id,
+            "response_id": resp_id,
+        })) {
+            Ok(b) => Bytes::from(b),
+            Err(_) => return CodexInterruptOutcome::Failed,
+        };
+        let rpc_timeout = if timeout.is_zero() {
+            Duration::from_secs(3)
+        } else {
+            timeout.min(Duration::from_secs(3))
+        };
+        let Ok(mut resp) = self
+            .send_uds_post_bytes_resolved(
+                vm,
+                &target,
+                CODEX_KERNEL_INTERRUPT_PATH,
+                payload,
+                rpc_timeout,
+                rpc_timeout,
+            )
+            .await
+        else {
+            return CodexInterruptOutcome::Failed;
+        };
+        let status = resp.status;
+        if status != StatusCode::NO_CONTENT {
+            let _ = resp.body.collect_bounded(4096).await;
+        }
+        match status {
+            s if s.is_success() => CodexInterruptOutcome::Accepted,
+            StatusCode::CONFLICT => CodexInterruptOutcome::Conflict,
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED => CodexInterruptOutcome::Unsupported,
+            _ => CodexInterruptOutcome::Failed,
+        }
+    }
+
+    /// Best-effort hard cancel (`POST /internal/v1/cancel`) on `kin-codex-kernel` UDS /
+    /// cluster-direct when a graceful interrupt times out or cannot be delivered.
+    pub async fn cancel_request(&self, vm: &VmRuntimeRecord, request_id: &str) {
+        let req_id = request_id.trim();
+        if req_id.is_empty() {
+            return;
+        }
+        let target = self.resolve_codex_target(vm);
+        let Ok(payload) = serde_json::to_vec(&serde_json::json!({
+            "request_id": req_id,
+        })) else {
+            return;
+        };
+        let timeout = Duration::from_secs(1);
+        if let Ok(mut resp) = self
+            .send_uds_post_bytes_resolved(
+                vm,
+                &target,
+                CODEX_KERNEL_CANCEL_PATH,
+                Bytes::from(payload),
+                timeout,
+                timeout,
+            )
+            .await
+        {
+            let _ = resp.body.collect_bounded(4096).await;
+        }
     }
 
     pub async fn dispatch_responses_with_cancel(

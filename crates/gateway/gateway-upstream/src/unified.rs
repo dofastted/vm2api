@@ -2222,6 +2222,7 @@ impl FailoverRunner {
                 let attempt_outbound_capture = attempt_meta.outbound_capture;
                 let attempt_persona_hide = attempt_meta.persona_hide;
                 let attempt_persona_mask = attempt_meta.persona_mask;
+                let attempt_codex_interrupt_transport = attempt_meta.codex_interrupt_transport;
                 macro_rules! gemini_429_stop_loss_ctx {
                     ($outbound_cap:expr) => {
                         Gemini429StopLossLogCtx {
@@ -4496,6 +4497,7 @@ impl FailoverRunner {
                             headers: resp_headers,
                             body_rx,
                             selected_node: Some(selected_node_key),
+                            cancel_token: None,
                         }));
                     }
 
@@ -4890,6 +4892,16 @@ impl FailoverRunner {
                                 .map(|v| (Arc::clone(self.crag_client()), Arc::clone(v)))
                         })
                         .flatten();
+                    let client_cancel = crate::codex_ws::CancelToken::new();
+                    let codex_graceful_interrupt =
+                        attempt_codex_interrupt_transport.map(|transport| {
+                            stream_tasks::CodexGracefulInterrupt {
+                                transport,
+                                drain_timeout: Duration::from_millis(
+                                    eff_cfg.cancel_drain_timeout_ms,
+                                ),
+                            }
+                        });
                     tokio::spawn(stream_tasks::run_decoded_stream_task(
                         stream_tasks::DecodedStreamTaskArgs {
                             stream_inflight,
@@ -4974,6 +4986,8 @@ impl FailoverRunner {
                             jev_state_clone,
                             codex_receipt,
                             stream_outbound_capture,
+                            client_cancel: Some(client_cancel.clone()),
+                            codex_graceful_interrupt,
                         },
                     ));
 
@@ -4982,6 +4996,7 @@ impl FailoverRunner {
                         headers: resp_headers,
                         body_rx: rx,
                         selected_node: Some(selected_node_key),
+                        cancel_token: Some(client_cancel),
                     }));
                 }
             }
