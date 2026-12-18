@@ -9,8 +9,8 @@
  *   3. Zero slot credentials / device licenses (.credentials.json, .claude.json, device.json, crag-host-machine-id).
  *   4. Zero loose .mjs/.cjs/.js/.rs/.ts source files or unauthorized symlinks inside CRAG package directories.
  *   5. Zero legacy glibc239/ private dynamic-linker bundles in Debian 13 custom OS images.
- *   6. Self-Probe-safe /etc/claude-code/managed-settings.json (forbids CLAUDE_CODE_ATTRIBUTION_HEADER,
- *      CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST, and non-empty /etc/claude-code/CLAUDE.md).
+ *   6. Self-Probe-safe /etc/claude-code/managed-settings.json & managed-settings.d/*.json
+ *      (forbids all 13 FORBIDDEN_PRESET_ENV_KEYS and non-empty /etc/claude-code/CLAUDE.md).
  *   7. Zero baked SSH host keys (etc/ssh/ssh_host_*_key*); read-only etc/ssh/sshd_config.kin
  *      and non-CRAG usr/local/bin/claude symlink are permitted.
  */
@@ -23,9 +23,23 @@ import { fileURLToPath } from 'node:url'
 const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46])
 const MAX_TEXT_SCAN_BYTES = 512 * 1024
 
+// Must stay 1:1 aligned with `FORBIDDEN_PRESET_ENV_KEYS` in
+// `crates/control-plane/vm2-slot/src/identity/projection.rs` and
+// `local-src/kin-computer/pc_profile_engine.py`.
 export const FORBIDDEN_MANAGED_ENV_KEYS = Object.freeze([
   'CLAUDE_CODE_ATTRIBUTION_HEADER',
   'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
+  'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC',
+  'CLAUDE_CODE_USE_BEDROCK',
+  'CLAUDE_CODE_USE_VERTEX',
+  'CLAUDE_CODE_GATEWAY_HINT_HEADERS',
+  'CLAUDE_CODE_DISABLE_AUTO_MEMORY',
+  'CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS',
+  'DISABLE_AUTOUPDATER',
+  'ANTHROPIC_BASE_URL',
+  'ANTHROPIC_API_KEY',
+  'ANTHROPIC_AUTH_TOKEN',
+  'ANTHROPIC_UNIX_SOCKET',
 ])
 
 const FORBIDDEN_CORE_BASENAMES = new Set([

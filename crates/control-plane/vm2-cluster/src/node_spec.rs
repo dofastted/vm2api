@@ -496,17 +496,51 @@ pub fn slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
     if custom_user {
         tmpfs.insert("/home".into(), json!(DOCKER_HOME_TMPFS_OPTS));
     }
-    let mut env_rows = vec![format!("HOME={user_home}")];
-    if custom_user {
-        env_rows.push(format!("USER={user_name}"));
-        env_rows.push(format!("LOGNAME={user_name}"));
+    let resolve_tz = |vm: &JsValue| -> Option<String> {
+        let fp = vm.get("fingerprint");
+        let mp = vm.get("machine_profile");
+        [
+            vm.get("timezone"),
+            fp.and_then(|f| f.get("timezone")),
+            mp.and_then(|p| p.get("timezone")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| v.truthy())
+        .map(JsValue::to_js_string)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    };
+    let resolve_locale = |vm: &JsValue| -> String {
+        let fp = vm.get("fingerprint");
+        let mp = vm.get("machine_profile");
+        [
+            vm.get("locale"),
+            fp.and_then(|f| f.get("locale")),
+            mp.and_then(|p| p.get("locale")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| v.truthy())
+        .map(JsValue::to_js_string)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "en_US.UTF-8".into())
+    };
+    let locale = resolve_locale(vm);
+    let mut env_rows = vec![
+        format!("HOME={user_home}"),
+        format!("USER={user_name}"),
+        format!("LOGNAME={user_name}"),
+        format!("CLAUDE_CONFIG_DIR={claude_dir}"),
+    ];
+    if let Some(tz) = resolve_tz(vm) {
+        env_rows.push(format!("TZ={tz}"));
     }
-    env_rows.push(format!("CLAUDE_CONFIG_DIR={claude_dir}"));
-    env_rows.push(format!("TZ={}", s(vm, "timezone")));
-    env_rows.push(format!("LANG={}", s(vm, "locale")));
-    if custom_user {
-        env_rows.push(format!("LC_ALL={}", s(vm, "locale")));
-    }
+    env_rows.push(format!("LANG={locale}"));
+    env_rows.push(format!("LC_ALL={locale}"));
+    env_rows.push("TERM=xterm-256color".into());
+    env_rows.push("SHELL=/bin/bash".into());
     env_rows.push(format!("KIN_VM_ID={id}"));
     env_rows.push(format!("KIN_VM_NAME={slot_name}"));
     env_rows.push(format!("KIN_VM_OS={}", s(vm, "kernel")));
@@ -664,11 +698,9 @@ fn kvm_slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
             }
         };
         let store_blk = o.env_store_blk.trim().to_string();
-        let guest_user = slot_user(vm, &mode, env);
         let (guid, ggid) = slot_guest_uid_gid(vm, &mode, env);
         extra_env.extend([
             format!("KIN_KVM_MODE={KVM_MODE_CUSTOM_EROFS}"),
-            format!("KIN_SLOT_USER={guest_user}"),
             format!("KIN_SLOT_UID={guid}"),
             format!("KIN_SLOT_GID={ggid}"),
             "KIN_KVM_KERNEL_TRACK=official".into(),
@@ -676,8 +708,6 @@ fn kvm_slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
             format!("KIN_KVM_AGENT_VSOCK_PORT={DEFAULT_KVM_AGENT_VSOCK_PORT}"),
             format!("KIN_KVM_STORE_MODE={store_mode}"),
             format!("KIN_KVM_STORE_DIR={CUSTOM_OS_STORE_GUEST_DIR}"),
-            "KIN_KVM_SMBIOS_ARGS_FILE=/slot/kvm/fingerprint/qemu-smbios.args".into(),
-            "KIN_KVM_HW_PLAN_FILE=/slot/kvm/fingerprint/hardware.json".into(),
             "KIN_KVM_AGENT_SOCK=/slot/kvm/agent.sock".into(),
             "KIN_KVM_KERNEL_SOCK=/slot/run/kernel.sock".into(),
         ]);
@@ -710,12 +740,50 @@ fn kvm_slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
             ));
         }
     }
+    let kvm_tz = {
+        let fp = vm.get("fingerprint");
+        let mp = vm.get("machine_profile");
+        [
+            vm.get("timezone"),
+            fp.and_then(|f| f.get("timezone")),
+            mp.and_then(|p| p.get("timezone")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| v.truthy())
+        .map(JsValue::to_js_string)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+    };
+    let kvm_locale = {
+        let fp = vm.get("fingerprint");
+        let mp = vm.get("machine_profile");
+        [
+            vm.get("locale"),
+            fp.and_then(|f| f.get("locale")),
+            mp.and_then(|p| p.get("locale")),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| v.truthy())
+        .map(JsValue::to_js_string)
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "en_US.UTF-8".into())
+    };
     let mut env_rows = vec![
         format!("KIN_VM_ID={id}"),
         format!("KIN_VM_NAME={slot_name}"),
         format!("KIN_VM_OS={}", s(vm, "kernel")),
-        format!("TZ={}", s(vm, "timezone")),
-        format!("LANG={}", s(vm, "locale")),
+    ];
+    if let Some(tz) = kvm_tz {
+        env_rows.push(format!("TZ={tz}"));
+    }
+    env_rows.extend([
+        format!("LANG={kvm_locale}"),
+        format!("LC_ALL={kvm_locale}"),
+        "TERM=xterm-256color".into(),
+        "SHELL=/bin/bash".into(),
         format!("KIN_KVM_UID={uid}"),
         format!("KIN_KVM_GID={gid}"),
         format!(
@@ -736,8 +804,11 @@ fn kvm_slot_container_body(vm: &JsValue, o: &BodyOpts, env: &SlotEnv) -> Value {
         format!("KIN_KVM_HOSTNAME={host_name}"),
         format!("KIN_KVM_MACHINE_ID={machine_id}"),
         format!("KIN_KVM_ACCEL={}", o.accel),
+        format!("KIN_SLOT_USER={}", slot_user(vm, &mode, env)),
+        "KIN_KVM_SMBIOS_ARGS_FILE=/slot/kvm/fingerprint/qemu-smbios.args".into(),
+        "KIN_KVM_HW_PLAN_FILE=/slot/kvm/fingerprint/hardware.json".into(),
         "KIN_KVM_SHARES=home,run,claude".into(),
-    ];
+    ]);
     if uses_kernel_cpu_limit(vm, &o.routing) {
         env_rows.push("KIN_KVM_KERNEL_CPU_LIMIT=1".into());
     }
@@ -1252,4 +1323,105 @@ pub fn kvm_env_incomplete(info: &Value) -> bool {
     }
     vm2_slot::spec::mac_ok(Some(&JsValue::from(mac.as_str()))).is_empty()
         || vm2_slot::spec::disk_serial_ok(Some(&JsValue::from(serial.as_str()))).is_empty()
+}
+
+#[cfg(test)]
+mod env_alignment_tests {
+    use super::*;
+    use vm2_slot::jscompat_local::json::JsObject;
+
+    #[test]
+    fn remote_docker_and_kvm_env_omit_empty_tz_and_include_user_locale_term_shell() {
+        let env = SlotEnv::default();
+        let docker_vm = JsValue::Object(
+            JsObject::new()
+                .with("id", "vm-r-docker")
+                .with("kernel", "ubuntu-24.04")
+                .with(
+                    "runtime",
+                    JsValue::Object(JsObject::new().with("type", "docker")),
+                ),
+        );
+        let opts = BodyOpts {
+            image: "ubuntu:24.04".into(),
+            network: "net-1".into(),
+            remote_dir: "/opt/vm2api/vms/vm-r-docker".into(),
+            ..Default::default()
+        };
+        let body = slot_container_body(&docker_vm, &opts, &env);
+        let envs: Vec<String> = body["Env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        assert!(envs.iter().any(|e| e == "USER=kincli"), "got {envs:?}");
+        assert!(envs.iter().any(|e| e == "LOGNAME=kincli"), "got {envs:?}");
+        assert!(envs.iter().any(|e| e == "LANG=en_US.UTF-8"), "got {envs:?}");
+        assert!(
+            envs.iter().any(|e| e == "LC_ALL=en_US.UTF-8"),
+            "got {envs:?}"
+        );
+        assert!(
+            envs.iter().any(|e| e == "TERM=xterm-256color"),
+            "got {envs:?}"
+        );
+        assert!(envs.iter().any(|e| e == "SHELL=/bin/bash"), "got {envs:?}");
+        assert!(
+            !envs.iter().any(|e| e == "TZ="),
+            "must not emit empty TZ=: {envs:?}"
+        );
+
+        let kvm_vm = JsValue::Object(
+            JsObject::new()
+                .with("id", "vm-r-kvm")
+                .with("kernel", "ubuntu-24.04")
+                .with(
+                    "runtime",
+                    JsValue::Object(JsObject::new().with("type", "kvm")),
+                )
+                .with(
+                    "fingerprint",
+                    JsValue::Object(
+                        JsObject::new()
+                            .with("timezone", "America/New_York")
+                            .with("username", "maya")
+                            .with("kvm_custom_user", true),
+                    ),
+                ),
+        );
+        let kvm_body = slot_container_body(&kvm_vm, &opts, &env);
+        let kvm_envs: Vec<String> = kvm_body["Env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        assert!(
+            kvm_envs.iter().any(|e| e == "TZ=America/New_York"),
+            "got {kvm_envs:?}"
+        );
+        assert!(
+            kvm_envs.iter().any(|e| e == "LC_ALL=en_US.UTF-8"),
+            "got {kvm_envs:?}"
+        );
+        assert!(
+            kvm_envs.iter().any(|e| e == "TERM=xterm-256color"),
+            "got {kvm_envs:?}"
+        );
+        assert!(
+            kvm_envs.iter().any(|e| e == "SHELL=/bin/bash"),
+            "got {kvm_envs:?}"
+        );
+        assert!(
+            kvm_envs.iter().any(|e| e == "KIN_SLOT_USER=maya"),
+            "got {kvm_envs:?}"
+        );
+        assert!(
+            kvm_envs
+                .iter()
+                .any(|e| e == "KIN_KVM_HW_PLAN_FILE=/slot/kvm/fingerprint/hardware.json"),
+            "got {kvm_envs:?}"
+        );
+    }
 }

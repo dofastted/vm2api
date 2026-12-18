@@ -3849,6 +3849,7 @@ struct ToolCallItemState {
 /// `tool_arguments_mismatch` guard, and `response.completed`/`incomplete`/`failed`).
 #[derive(Debug, Default)]
 pub struct ResponsesUpstreamEventDecoder {
+    pub(crate) response_tier: Option<CompactString>,
     origin_account_id: Option<CompactString>,
     message_started: bool,
     saw_stream_activity: bool,
@@ -3864,6 +3865,7 @@ pub struct ResponsesUpstreamEventDecoder {
     text_by_key: HashMap<String, usize>,
     text_slots: Vec<TextItemState>,
     images_sent: std::collections::HashSet<String>,
+    compactions_sent: std::collections::HashSet<u64>,
     video_by_key: HashMap<String, u32>,
     pending_video: HashMap<u32, Value>,
     tool_by_key: HashMap<String, usize>,
@@ -4497,6 +4499,33 @@ impl ResponsesUpstreamEventDecoder {
                     }
                 }
             }
+            "compaction" | "compaction_summary" if is_done => {
+                // Codex installs the opaque summary from output_item.done. A terminal
+                // response may repeat it, or supply it for the first time without an id.
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let Some(content) = item["encrypted_content"]
+                    .as_str()
+                    .filter(|value| !value.trim().is_empty())
+                else {
+                    return;
+                };
+                if let Some(account) = self.origin_account_id.as_deref() {
+                    record_codex_encrypted_content_owner(content, account);
+                }
+                let mut hash = DefaultHasher::new();
+                content.hash(&mut hash);
+                if !self.compactions_sent.insert(hash.finish()) {
+                    return;
+                }
+                self.ensure_message_started(out);
+                out.push(FlatStreamEvent::SealedThinking {
+                    index: self.alloc_index(),
+                    sealed: SealedBlob::Opaque {
+                        proto: VendorProto::OpenAiResponses,
+                        payload: item.clone(),
+                    },
+                });
+            }
             _ if is_responses_video_item(item) => {
                 // Calls and their outputs share call_id, so scope aliases by type.
                 // Keep the aliases after completion to deduplicate the terminal replay.
@@ -4810,6 +4839,20 @@ impl ResponsesUpstreamEventDecoder {
             self.saw_stream_activity = true;
         }
 
+        if matches!(ev_type, "response.completed" | "response.incomplete") {
+            self.response_tier = val
+                .pointer("/response/service_tier")
+                .or_else(|| val.get("service_tier"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 64
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                })
+                .map(CompactString::from);
+        }
         if let Some(resp_obj) = val.get("response").and_then(Value::as_object) {
             if let Some(id) = resp_obj
                 .get("id")
@@ -5410,6 +5453,45 @@ mod tests {
     }
 
     #[test]
+    fn responses_compaction_survives_stream_and_terminal_replay() {
+        use gateway_proto::wire::openai_responses::OpenAiResponsesStreamEncoder;
+
+        for (done, terminal) in [(true, true), (true, false), (false, true)] {
+            let item = json!({"type":"compaction","encrypted_content":"sealed-test"});
+            let mut decoder = ResponsesUpstreamEventDecoder::new();
+            let mut events = Vec::new();
+            let mut frames = vec![json!({"type":"response.output_item.added",
+                "output_index":0,"item":{"type":"compaction"}})];
+            if done {
+                frames.push(json!({"type":"response.output_item.done","item":item}));
+            }
+            let output = if terminal { json!([item]) } else { json!([]) };
+            frames.push(json!({"type":"response.completed",
+                "response":{"id":"resp_c","status":"completed","output":output}}));
+            for frame in frames {
+                decoder
+                    .decode_chunk(None, &frame.to_string(), &mut events)
+                    .unwrap();
+            }
+            decoder.finish(&mut events).unwrap();
+            let mut encoder = OpenAiResponsesStreamEncoder::new_websocket();
+            let mut result = Vec::new();
+            for event in events {
+                for frame in encoder.encode_ws_frames(event).unwrap() {
+                    result.push(serde_json::from_str::<Value>(&frame).unwrap());
+                }
+            }
+            let emitted: Vec<_> = result
+                .iter()
+                .filter(|frame| frame["type"] == "response.output_item.done")
+                .collect();
+            assert_eq!(emitted.len(), 1);
+            assert_eq!(emitted[0]["item"], item);
+            assert_eq!(result.last().unwrap()["response"]["output"], json!([item]));
+        }
+    }
+
+    #[test]
     fn responses_video_callbacks_survive_json_sse_and_websocket_once_in_order() {
         use gateway_proto::wire::anthropic::{AnthropicResponseRenderer, AnthropicStreamEncoder};
         use gateway_proto::wire::openai_responses::{
@@ -5952,6 +6034,42 @@ mod tests {
             assert!(
                 ant_json["content"][0].get("citations").is_none(),
                 "OpenAI annotation leaked into Anthropic JSON: {ant_json}"
+            );
+        }
+    }
+
+    #[test]
+    fn responses_tier_echo_is_independent_of_pricing_and_reaches_terminal() {
+        use gateway_proto::wire::ClientStreamEncoder;
+        use gateway_proto::wire::openai_responses::OpenAiResponsesStreamEncoder;
+        for tier in [Some("default"), Some("priority"), None] {
+            let mut decoder = ResponsesUpstreamEventDecoder::new();
+            let mut events = Vec::new();
+            let mut response = json!({"id":"resp_echo","status":"completed","output":[]});
+            if let Some(t) = tier {
+                response["service_tier"] = json!(t);
+            }
+            decoder.decode_json_events(&response, &mut events).unwrap();
+            let decoder = crate::AnyUpstreamDecoder::Responses(decoder);
+            assert_eq!(decoder.responses_tier().as_deref(), tier);
+            assert!(decoder.upstream_service_tier().is_none());
+            let mut encoder = OpenAiResponsesStreamEncoder::new_websocket();
+            encoder.set_service_tier(decoder.responses_tier());
+            let mut terminal = None;
+            for event in events {
+                for frame in encoder.encode_ws_frames(event).unwrap() {
+                    let value: Value = serde_json::from_str(&frame).unwrap();
+                    if value["type"] == "response.completed" {
+                        terminal = Some(value);
+                    }
+                }
+            }
+            let output = terminal.unwrap();
+            assert_eq!(
+                output["response"]
+                    .get("service_tier")
+                    .and_then(Value::as_str),
+                tier
             );
         }
     }

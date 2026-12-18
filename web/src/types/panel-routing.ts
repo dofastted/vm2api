@@ -751,11 +751,14 @@ export type VmRoutingSmbios = {
 
 export type VmDefaultPlatform = 'anthropic' | 'openai'
 export type VmDefaultDataplane = 'wrap' | 'crag'
+/** 槽位模拟的计算机系统；`auto` 按槽位 3-OS 抽签落到三者之一。 */
+export type ComputerOsOption = 'macos' | 'linux' | 'windows' | 'auto'
 
 export type VmRoutingConfig = {
   default_platform: VmDefaultPlatform
   default_dataplane: VmDefaultDataplane
   default_runtime: RuntimeType
+  default_computer_os?: ComputerOsOption
   default_kernel: string
   default_region: string
   default_locale: string

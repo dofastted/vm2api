@@ -20,6 +20,7 @@ describe('normalizeVmConfig', () => {
     expect(normalizeVmConfig(null)).toEqual(VM_CONFIG_DEFAULTS)
     expect(normalizeVmConfig({})).toMatchObject({
       default_runtime: 'docker',
+      default_computer_os: 'macos',
       memory: '512m',
       vcpus: 2,
       disk_gb: 1,
@@ -60,6 +61,18 @@ describe('normalizeVmConfig', () => {
         family: 'PC',
       },
     })
+    expect(normalizeVmConfig({ default_computer_os: 'win32' })).toMatchObject({
+      default_computer_os: 'windows',
+    })
+    expect(normalizeVmConfig({ default_computer_os: 'Darwin' })).toMatchObject({
+      default_computer_os: 'macos',
+    })
+    expect(normalizeVmConfig({ default_computer_os: 'auto' })).toMatchObject({
+      default_computer_os: 'auto',
+    })
+    expect(normalizeVmConfig({ default_computer_os: 'solaris' })).toMatchObject(
+      { default_computer_os: 'macos' }
+    )
     expect(
       normalizeVmConfig({
         default_runtime: 'xen',
@@ -98,6 +111,12 @@ describe('vmConfigFieldErrors / validateVmConfigPatch', () => {
     expect(
       vmConfigFieldErrors({ default_runtime: 'xen' }).default_runtime
     ).toBeTruthy()
+    expect(vmConfigFieldErrors({ default_computer_os: 'linux' })).toEqual({})
+    expect(validateVmConfigPatch({ default_computer_os: 'beos' })).toEqual({
+      ok: false,
+      error: '必须是 macos、linux、windows 或 auto',
+      field: 'default_computer_os',
+    })
     expect(validateVmConfigPatch({ mac_oui: 'zz:zz:zz' })).toMatchObject({
       ok: false,
       field: 'mac_oui',

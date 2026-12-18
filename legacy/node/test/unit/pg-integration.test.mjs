@@ -2015,27 +2015,89 @@ test('Phase 5 rollup: migration 027, chunked backfill, totalsAsync & billingStat
         'clamped positive w5 cost in mixed negative hour',
       )
 
-      // 5. Retention pruning mid-hour (2026-07-01T08:30Z): zero double-counting with account_lifetime_usage_archive
+      // 5. Retention pruning mid-hour (2026-07-01T08:30Z): preserve pre-prune sealed hourly_accounts
+      //    in accounts[]/total AND keep zero double-counting with account_lifetime_usage_archive.
       const pruned = logs._pruneUsage('2026-07-01T08:30:00.000Z')
       assert.equal(pruned, 1)
       logs.invalidateBillingCache()
       assertTotalsParity(await reqLog.totalsAsync({ useCache: false }), reqLog.totals(), 'post-prune totals')
-      assertBillingParity(
-        await logs.billingStatsAsync({ now, accountWindows }),
-        logs.billingStats({ now, accountWindows }),
-        'post-prune aligned billing (no double-count with archive)',
+      const postPruneAligned = await logs.billingStatsAsync({ now, accountWindows })
+      const rawPostPruneAligned = logs.billingStats({ now, accountWindows })
+      // Pre-prune sealed 08:00Z bucket ($1.50 d1_old + $0.75 d1_prune_keep) remains visible in total/accounts.
+      assertClose(
+        postPruneAligned.total.total_cost,
+        rollupAligned.total.total_cost,
+        'post-prune aligned total must preserve pre-prune hourly_accounts history',
       )
+      assertClose(
+        postPruneAligned.accounts.find((a) => a.account_id === 'acct-1')?.total_cost,
+        rollupAligned.accounts.find((a) => a.account_id === 'acct-1')?.total_cost,
+        'post-prune acct-1 total_cost must preserve pre-prune hourly_accounts history',
+      )
+      // Active windows and lifetime_accounts must match raw usage_logs + archive with zero double-counting.
+      assertClose(postPruneAligned.today.total_cost, rawPostPruneAligned.today.total_cost, 'post-prune today')
+      assertClose(postPruneAligned.window_5h.total_cost, rawPostPruneAligned.window_5h.total_cost, 'post-prune w5')
+      assertClose(postPruneAligned.window_7d.total_cost, rawPostPruneAligned.window_7d.total_cost, 'post-prune w7')
+      const sortLife = (arr) => [...arr].sort((a, b) => a.account_id.localeCompare(b.account_id))
+      const gotPostLife = sortLife(postPruneAligned.lifetime_accounts)
+      const expPostLife = sortLife(rawPostPruneAligned.lifetime_accounts)
+      assert.equal(gotPostLife.length, expPostLife.length, 'post-prune lifetime length')
+      for (let i = 0; i < expPostLife.length; i += 1) {
+        assert.equal(gotPostLife[i].account_id, expPostLife[i].account_id)
+        assert.equal(gotPostLife[i].total_tokens, expPostLife[i].total_tokens)
+        assertClose(
+          gotPostLife[i].total_cost,
+          expPostLife[i].total_cost,
+          `post-prune lifetime (no double-count with archive).${expPostLife[i].account_id}`,
+        )
+      }
+      // Full backfill after pruning must keep pre-pruned 2026-07-01T08:00Z hourly_accounts bucket intact.
+      await runDashboardAggregation(pool, { fullBackfill: true })
+      const keptPrunedBucket = (
+        await pool.query(
+          "SELECT total_cost FROM usage_dashboard_hourly_accounts WHERE bucket_start = '2026-07-01T08:00:00.000Z'::timestamptz AND account_id = 'acct-1'",
+        )
+      ).rows
+      assert.equal(keptPrunedBucket.length, 1, 'full backfill must preserve pre-pruned hourly_accounts bucket')
+      assertClose(keptPrunedBucket[0].total_cost, 2.25, 'pre-pruned 08:00Z bucket must retain full 1.50 + 0.75')
 
       // 6. Reprice + resetWatermarkBefore reflects immediately before next agg tick, and ghost delete clears hourly_accounts
       await pool.query("UPDATE usage_logs SET input_cost = 5.0, total_cost = 5.5 WHERE id = 'd10_null_vm'")
       await resetWatermarkBefore(pool, '2026-07-10T11:45:00.000Z')
       logs.invalidateBillingCache()
       assertTotalsParity(await reqLog.totalsAsync({ useCache: false }), reqLog.totals(), 'post-rewind totals')
-      assertBillingParity(
-        await logs.billingStatsAsync({ now, accountWindows }),
-        logs.billingStats({ now, accountWindows }),
-        'post-rewind aligned billing',
+      const postRewindAligned = await logs.billingStatsAsync({ now, accountWindows })
+      const rawPostRewindAligned = logs.billingStats({ now, accountWindows })
+      assert.equal(
+        postRewindAligned.total.requests,
+        rawPostRewindAligned.total.requests + 1,
+        'post-rewind total.requests keeps pruned d1_old',
       )
+      assertClose(
+        postRewindAligned.total.total_cost,
+        rawPostRewindAligned.total.total_cost + 1.5,
+        'post-rewind total.total_cost reflects repriced d10_null_vm + preserved d1_old',
+      )
+      assertClose(
+        postRewindAligned.accounts.find((a) => a.account_id === 'acct-null')?.total_cost,
+        5.5,
+        'post-rewind acct-null reflects repriced 5.5 immediately',
+      )
+      assertClose(postRewindAligned.today.total_cost, rawPostRewindAligned.today.total_cost, 'post-rewind today')
+      assertClose(postRewindAligned.window_5h.total_cost, rawPostRewindAligned.window_5h.total_cost, 'post-rewind w5')
+      assertClose(postRewindAligned.window_7d.total_cost, rawPostRewindAligned.window_7d.total_cost, 'post-rewind w7')
+      const gotRewindLife = sortLife(postRewindAligned.lifetime_accounts)
+      const expRewindLife = sortLife(rawPostRewindAligned.lifetime_accounts)
+      assert.equal(gotRewindLife.length, expRewindLife.length, 'post-rewind lifetime length')
+      for (let i = 0; i < expRewindLife.length; i += 1) {
+        assert.equal(gotRewindLife[i].account_id, expRewindLife[i].account_id)
+        assert.equal(gotRewindLife[i].total_tokens, expRewindLife[i].total_tokens)
+        assertClose(
+          gotRewindLife[i].total_cost,
+          expRewindLife[i].total_cost,
+          `post-rewind lifetime.${expRewindLife[i].account_id}`,
+        )
+      }
       await pool.query("DELETE FROM usage_logs WHERE id = 'd10_null_vm'")
       await runDashboardAggregation(pool, { fullBackfill: false })
       const ghostRows = (

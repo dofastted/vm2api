@@ -29,7 +29,7 @@ use super::unified::{
 };
 use super::workstation::STANDARD_LOCALE;
 
-const FORBIDDEN_PRESET_ENV_KEYS: [&str; 13] = [
+pub const FORBIDDEN_PRESET_ENV_KEYS: [&str; 13] = [
     "CLAUDE_CODE_ATTRIBUTION_HEADER",
     "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
@@ -199,6 +199,23 @@ pub fn sync_slot_identity_timezone_and_preset(
             std::os::unix::fs::PermissionsExt::from_mode(0o755),
         );
         let _ = write_file_atomic_mode_644(&preset_path, next_raw.as_bytes());
+    }
+    // A macOS computer's managed settings also live where Claude Code looks on a Mac
+    // (`/Library/Application Support/ClaudeCode`, mounted read-only from `system/Library`).
+    if Path::new(&jspath::join(&[&comp, "macos_persona.json"])).is_file() {
+        let mac_dir = jspath::join(&[
+            &comp,
+            "system",
+            "Library",
+            "Application Support",
+            "ClaudeCode",
+            "managed-settings.d",
+        ]);
+        let mac_path = jspath::join(&[&mac_dir, "10-slot-preset.json"]);
+        if fs::read(&mac_path).ok().as_deref() != Some(next_raw.as_bytes()) {
+            let _ = super::mkdir_p_755(&mac_dir);
+            let _ = write_file_atomic_mode_644(&mac_path, next_raw.as_bytes());
+        }
     }
     let zoneinfo = opts
         .zoneinfo_root
@@ -488,6 +505,51 @@ mod runtime_etc_tests {
             fs::symlink_metadata(Path::new(&etc).join("group"))
                 .unwrap()
                 .is_file()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A macOS computer gets the slot preset under `system/Library/Application Support/
+    /// ClaudeCode` too (mounted as `/Library`); a Linux computer does not.
+    #[test]
+    fn macos_computer_mirrors_the_preset_into_library() {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-preset-mac-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4).unwrap()
+        ));
+        let root_s = root.to_string_lossy().to_string();
+        let vm = JsValue::Object(
+            JsObject::new()
+                .with("id", "vm-07")
+                .with("timezone", "Asia/Tokyo")
+                .with("locale", "ja_JP.UTF-8"),
+        );
+        let comp = fingerprint_dir(&root_s, "vm-07");
+        let lib = jspath::join(&[
+            &comp,
+            "system/Library/Application Support/ClaudeCode/managed-settings.d/10-slot-preset.json",
+        ]);
+        let etc = jspath::join(&[
+            &comp,
+            "system/etc/claude-code/managed-settings.d/10-slot-preset.json",
+        ]);
+        let opts = PresetOpts {
+            zoneinfo_root: Some("/nonexistent-zoneinfo".into()),
+            ..PresetOpts::default()
+        };
+        fs::create_dir_all(&comp).unwrap();
+        sync_slot_identity_timezone_and_preset(&root_s, &vm, &opts);
+        assert!(Path::new(&etc).is_file());
+        assert!(!Path::new(&lib).exists());
+
+        fs::write(jspath::join(&[&comp, "macos_persona.json"]), "{}").unwrap();
+        sync_slot_identity_timezone_and_preset(&root_s, &vm, &opts);
+        assert_eq!(fs::read(&lib).unwrap(), fs::read(&etc).unwrap());
+        assert!(
+            String::from_utf8(fs::read(&lib).unwrap())
+                .unwrap()
+                .contains("Asia/Tokyo")
         );
         let _ = fs::remove_dir_all(&root);
     }

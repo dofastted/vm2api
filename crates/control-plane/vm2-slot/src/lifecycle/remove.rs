@@ -116,6 +116,7 @@ pub fn apply_generated_fingerprint(prev: &JsObject, generated: &JsObject) -> JsO
         "linux_kernel",
         "timezone",
         "locale",
+        "macos_persona",
     ] {
         put(&mut next, k, generated.get(k));
     }
@@ -135,6 +136,9 @@ pub fn apply_generated_fingerprint(prev: &JsObject, generated: &JsObject) -> JsO
         if crate::kind::is_valid_slot_username(u) {
             next.set("username", u.clone());
         }
+    }
+    if generated.get("kvm_custom_user") == Some(&JsValue::Bool(true)) {
+        next.set("kvm_custom_user", true);
     }
     for k in ["guest_uid", "guest_gid"] {
         if let Some(JsValue::Number(n)) = generated.get(k) {
@@ -633,6 +637,8 @@ pub fn build_recreated_vm_record(
         "dataplane",
         "crag_kernel_version",
         "persona_preset",
+        "computer_os",
+        "target_computer_os",
         "node_id",
         "owner_user_id",
         "origin",
