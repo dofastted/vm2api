@@ -4819,10 +4819,16 @@ impl FailoverRunner {
                     let stream_session_id_for_cont = session_id.to_string();
                     let record_prev = inbound_proto == WireProtocol::OpenAiResponses
                         && ctx.endpoint_kind != InboundEndpointKind::OpenAiResponsesCompact;
-                    let base_dirs = response_history_directives(&shared_flat);
-                    let base_items = shared_flat.items.clone();
-                    let base_tools = shared_flat.tools.clone();
-                    let base_custom_call_ids = shared_flat.passthrough.custom_tool_call_ids.clone();
+                    let (base_dirs, base_items, base_tools, base_custom_call_ids) = if record_prev {
+                        (
+                            response_history_directives(&shared_flat),
+                            shared_flat.items.clone(),
+                            shared_flat.tools.clone(),
+                            shared_flat.passthrough.custom_tool_call_ids.clone(),
+                        )
+                    } else {
+                        (Vec::new(), Vec::new(), Vec::new(), BTreeSet::new())
+                    };
                     let auth_store = Arc::clone(self.auth_store());
                     let log_sink = Arc::clone(self.log_sink());
                     let pre_dispatch = Arc::clone(self.pre_dispatch());

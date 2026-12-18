@@ -44,6 +44,34 @@ pub const EVIDENCE_DEFAULT_PIN_WINDOW_DAYS: u64 = 7;
 pub const EVIDENCE_DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 const DAY_MS: u64 = 86_400_000;
 const MAX_PENDING_OBSERVABILITY_ITEMS: usize = 16_384;
+const MAX_PENDING_OBSERVABILITY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_STAGED_SESSION_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+
+fn estimate_json_heap_bytes(val: &Value) -> usize {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 16,
+        Value::String(s) => 24 + s.len(),
+        Value::Array(items) => {
+            24 + items
+                .iter()
+                .map(estimate_json_heap_bytes)
+                .fold(0usize, usize::saturating_add)
+        }
+        Value::Object(map) => {
+            48 + map
+                .iter()
+                .map(|(k, v)| 24 + k.len() + estimate_json_heap_bytes(v))
+                .fold(0usize, usize::saturating_add)
+        }
+    }
+}
+
+fn estimate_evidence_input_bytes(input: &EvidenceCaptureInput) -> usize {
+    estimate_json_heap_bytes(&input.inbound_body_json)
+        .saturating_add(estimate_json_heap_bytes(&input.summary_json))
+        .saturating_add(input.request_id.len())
+        .saturating_add(128)
+}
 
 /// Per-request or per-attempt additive statistics delta targeting `credential_lifecycles`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -218,8 +246,10 @@ pub trait SidebandObservabilitySink: Send + Sync {
 #[derive(Default)]
 struct PendingObservability {
     lifecycle_deltas: BTreeMap<String, CoalescedSlotDelta>,
-    evidence_captures: VecDeque<EvidenceCaptureInput>,
-    staged_snapshots: HashMap<String, EvidenceCaptureInput>,
+    evidence_captures: VecDeque<(EvidenceCaptureInput, usize)>,
+    staged_snapshots: HashMap<String, (EvidenceCaptureInput, usize)>,
+    snapshot_order: VecDeque<String>,
+    pending_evidence_bytes: usize,
 }
 
 #[derive(Default)]
@@ -380,34 +410,81 @@ impl SidebandObservabilitySink for GatewayObservabilityStore {
     }
 
     fn record_evidence_capture(&self, input: EvidenceCaptureInput) {
+        let entry_bytes = estimate_evidence_input_bytes(&input);
         let mut p = self.pending.lock();
         if input.kind == EVIDENCE_KIND_SESSION_SNAPSHOT {
+            if entry_bytes > MAX_STAGED_SESSION_SNAPSHOT_BYTES {
+                return;
+            }
             if let Some(sess) = clean_opt_str(input.session_key.as_deref()) {
-                if !p.staged_snapshots.contains_key(&sess)
-                    && p.staged_snapshots.len() >= self.max_pending
+                if let Some((_, old_bytes)) = p.staged_snapshots.remove(&sess) {
+                    p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_sub(old_bytes);
+                } else {
+                    p.snapshot_order.push_back(sess.clone());
+                }
+                while p.staged_snapshots.len() >= self.max_pending
+                    || p.pending_evidence_bytes.saturating_add(entry_bytes)
+                        > MAX_PENDING_OBSERVABILITY_BYTES
                 {
-                    if let Some(evict) = p.staged_snapshots.keys().next().cloned() {
-                        p.staged_snapshots.remove(&evict);
+                    let Some(oldest) = p.snapshot_order.pop_front() else {
+                        break;
+                    };
+                    if let Some((_, old_bytes)) = p.staged_snapshots.remove(&oldest) {
+                        p.pending_evidence_bytes =
+                            p.pending_evidence_bytes.saturating_sub(old_bytes);
                     }
                 }
-                p.staged_snapshots.insert(sess, input);
+                if p.pending_evidence_bytes.saturating_add(entry_bytes)
+                    > MAX_PENDING_OBSERVABILITY_BYTES
+                {
+                    return;
+                }
+                p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_add(entry_bytes);
+                p.staged_snapshots.insert(sess, (input, entry_bytes));
                 return;
             }
         }
-        if p.evidence_captures.len() >= self.max_pending {
-            p.evidence_captures.pop_front();
+        while p.evidence_captures.len() >= self.max_pending
+            || p.pending_evidence_bytes.saturating_add(entry_bytes)
+                > MAX_PENDING_OBSERVABILITY_BYTES
+        {
+            if let Some(oldest) = p.snapshot_order.pop_front() {
+                if let Some((_, old_bytes)) = p.staged_snapshots.remove(&oldest) {
+                    p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_sub(old_bytes);
+                    continue;
+                }
+            }
+            if let Some((_, old_bytes)) = p.evidence_captures.pop_front() {
+                p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_sub(old_bytes);
+            } else {
+                break;
+            }
         }
-        p.evidence_captures.push_back(input);
+        if p.pending_evidence_bytes.saturating_add(entry_bytes) > MAX_PENDING_OBSERVABILITY_BYTES
+            && !p.evidence_captures.is_empty()
+        {
+            return;
+        }
+        p.pending_evidence_bytes = p.pending_evidence_bytes.saturating_add(entry_bytes);
+        p.evidence_captures.push_back((input, entry_bytes));
     }
 
     async fn flush(&self) -> Result<usize, StoreError> {
         let _guard = self.flush_lock.lock().await;
         let (deltas_map, captures, snapshots) = {
             let mut p = self.pending.lock();
+            p.snapshot_order.clear();
+            p.pending_evidence_bytes = 0;
             (
                 std::mem::take(&mut p.lifecycle_deltas),
-                std::mem::take(&mut p.evidence_captures),
-                std::mem::take(&mut p.staged_snapshots),
+                std::mem::take(&mut p.evidence_captures)
+                    .into_iter()
+                    .map(|(item, _)| item)
+                    .collect::<VecDeque<_>>(),
+                std::mem::take(&mut p.staged_snapshots)
+                    .into_iter()
+                    .map(|(k, (item, _))| (k, item))
+                    .collect::<HashMap<_, _>>(),
             )
         };
 
@@ -1324,56 +1401,66 @@ impl GatewayObservabilityStore {
             .join(day)
             .join(format!("{evidence_id}.json.gz"));
 
-        let (body_raw, trim_val) =
-            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                serialize_evidence_body(&input.inbound_body_json, self.max_body_bytes)
-            })) {
-                Ok(pair) => pair,
-                Err(_) => {
+        let max_body_bytes = self.max_body_bytes;
+        let prep_evidence_id = evidence_id.clone();
+        let prep_kind = input.kind.clone();
+        let prep_captured_at = captured_at.clone();
+        let prep_body_json = input.inbound_body_json;
+        let prep_summary_json = input.summary_json;
+        let prepared = tokio::task::spawn_blocking(move || {
+            let (body_raw, trim_val) =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    serialize_evidence_body(&prep_body_json, max_body_bytes)
+                })) {
+                    Ok(pair) => pair,
+                    Err(_) => return Err("body_panic"),
+                };
+            let summary_redacted =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    redact_json_value(&prep_summary_json, false)
+                })) {
+                    Ok(val) => val,
+                    Err(_) => return Err("summary_panic"),
+                };
+            let summary_raw =
+                serde_json::to_string(&summary_redacted).unwrap_or_else(|_| "{}".to_string());
+            let record = format!(
+                r#"{{"schema":1,"evidence_id":{},"kind":{},"captured_at":{},"body_source":"inbound","trim":{},"summary":{},"body":{}}}"#,
+                serde_json::to_string(&prep_evidence_id).unwrap_or_else(|_| "\"\"".to_string()),
+                serde_json::to_string(&prep_kind).unwrap_or_else(|_| "\"\"".to_string()),
+                serde_json::to_string(&prep_captured_at).unwrap_or_else(|_| "\"\"".to_string()),
+                serde_json::to_string(&trim_val).unwrap_or_else(|_| "null".to_string()),
+                summary_raw,
+                body_raw
+            );
+            let raw_bytes = record.len() as i64;
+            let sha256 = sha256_hex(record.as_bytes());
+            let gz_bytes = gzip_compress_bytes(record.as_bytes()).map_err(|_| "gzip_err")?;
+            Ok((raw_bytes, sha256, gz_bytes))
+        })
+        .await;
+
+        let (raw_bytes, sha256, gz_bytes) = match prepared {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(reason)) => {
+                if reason == "body_panic" {
                     tracing::error!(
                         evidence_id = %evidence_id,
                         kind = %input.kind,
                         "evidence body redaction/serialization panicked; skipping item"
                     );
-                    self.counters
-                        .evidence_failed
-                        .fetch_add(1, Ordering::Relaxed);
-                    return None;
+                } else if reason == "summary_panic" {
+                    tracing::error!(
+                        evidence_id = %evidence_id,
+                        kind = %input.kind,
+                        "evidence summary redaction panicked; skipping item"
+                    );
                 }
-            };
-        let summary_redacted = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            redact_json_value(&input.summary_json, false)
-        })) {
-            Ok(val) => val,
-            Err(_) => {
-                tracing::error!(
-                    evidence_id = %evidence_id,
-                    kind = %input.kind,
-                    "evidence summary redaction panicked; skipping item"
-                );
                 self.counters
                     .evidence_failed
                     .fetch_add(1, Ordering::Relaxed);
                 return None;
             }
-        };
-        let summary_raw =
-            serde_json::to_string(&summary_redacted).unwrap_or_else(|_| "{}".to_string());
-
-        let record = format!(
-            r#"{{"schema":1,"evidence_id":{},"kind":{},"captured_at":{},"body_source":"inbound","trim":{},"summary":{},"body":{}}}"#,
-            serde_json::to_string(&evidence_id).unwrap_or_else(|_| "\"\"".to_string()),
-            serde_json::to_string(&input.kind).unwrap_or_else(|_| "\"\"".to_string()),
-            serde_json::to_string(&captured_at).unwrap_or_else(|_| "\"\"".to_string()),
-            serde_json::to_string(&trim_val).unwrap_or_else(|_| "null".to_string()),
-            summary_raw,
-            body_raw
-        );
-        let raw_bytes = record.len() as i64;
-        let sha256 = sha256_hex(record.as_bytes());
-
-        let gz_bytes = match gzip_compress_bytes(record.as_bytes()) {
-            Ok(b) => b,
             Err(_) => {
                 self.counters
                     .evidence_failed
@@ -2829,6 +2916,54 @@ mod tests {
         assert!(pending.contains_key("vm-02"));
         assert!(!pending.contains_key("vm-03"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_evidence_capture_enforces_byte_cap_and_drops_oversized_snapshots() {
+        let dir = std::env::temp_dir().join(format!("vm2api-obs-cap-{}", Uuid::new_v4()));
+        let db = StoreDatabase::Postgres(
+            crate::db::build_pg_pool("postgresql://t:t@127.0.0.1:1/t", 1).expect("lazy pool"),
+        );
+        let store = GatewayObservabilityStore::new(db, None, dir.clone());
+
+        // Oversized routine session_snapshot (> MAX_STAGED_SESSION_SNAPSHOT_BYTES) is skipped.
+        store.record_evidence_capture(EvidenceCaptureInput {
+            kind: EVIDENCE_KIND_SESSION_SNAPSHOT.to_string(),
+            request_id: "req-giant".to_string(),
+            account_id: None,
+            vm_id: Some("vm-1".to_string()),
+            session_key: Some("sess-giant".to_string()),
+            status: Some(200),
+            error_code: None,
+            error_class: None,
+            summary_json: json!({}),
+            inbound_body_json: json!({ "big": "x".repeat(MAX_STAGED_SESSION_SNAPSHOT_BYTES + 128) }),
+            created_at: now_iso(),
+        });
+        assert_eq!(store.pending.lock().staged_snapshots.len(), 0);
+
+        // Multiple 4 MiB session snapshots must stay within MAX_PENDING_OBSERVABILITY_BYTES.
+        let chunk = "y".repeat(4 * 1024 * 1024);
+        for idx in 0..12 {
+            store.record_evidence_capture(EvidenceCaptureInput {
+                kind: EVIDENCE_KIND_SESSION_SNAPSHOT.to_string(),
+                request_id: format!("req-{idx}"),
+                account_id: None,
+                vm_id: Some("vm-1".to_string()),
+                session_key: Some(format!("sess-{idx}")),
+                status: Some(200),
+                error_code: None,
+                error_class: None,
+                summary_json: json!({}),
+                inbound_body_json: json!({ "payload": chunk }),
+                created_at: now_iso(),
+            });
+        }
+        let p = store.pending.lock();
+        assert!(p.pending_evidence_bytes <= MAX_PENDING_OBSERVABILITY_BYTES);
+        assert!(p.staged_snapshots.len() <= 8);
+        drop(p);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

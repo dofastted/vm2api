@@ -1860,7 +1860,9 @@ async fn flush_codex_runtime_batch(
         let (next_rec, credits_changed) = apply_codex_runtime_event_to_record(existing, &ev);
         match repo.upsert(&next_rec).await {
             Ok(committed) => {
-                committed.publish(vm2_store.cache().as_ref());
+                // Defer cache invalidation to the batch throttler below; publishing per-row
+                // emits `sched:` immediately and bypasses the 5s topology resync throttle.
+                let _ = committed.into_parts();
                 persisted_any = true;
                 batch_critical |= ev.critical || credits_changed;
             }
@@ -2753,6 +2755,7 @@ impl WiredGatewayRuntime {
                     Duration::from_secs(5),
                 );
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut tick_count: u64 = 0;
                 loop {
                     tokio::select! {
                         _ = rx.changed() => {
@@ -2781,6 +2784,7 @@ impl WiredGatewayRuntime {
                             if *rx.borrow() {
                                 break;
                             }
+                            tick_count = tick_count.wrapping_add(1);
                             let _ = refresh_price_catalog_from_db(&sched_store, &catalog).await;
                             let _ = refresh_cluster_direct_links_from_db(&sched_store, &dialer).await;
                             if !rust_topology_owner && !eng.is_control_plane_bootstrapped() {
@@ -2792,6 +2796,16 @@ impl WiredGatewayRuntime {
                             }
                             if !rust_topology_owner {
                                 let _ = sync_runtime_vm_telemetry(fleet.as_ref(), &eng);
+                            }
+                            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                            if tick_count.is_multiple_of(12) {
+                                let _ = tokio::task::spawn_blocking(|| {
+                                    // SAFETY: glibc `malloc_trim(0)` is thread-safe and returns
+                                    // unused free heap pages to the OS without moving live allocations.
+                                    unsafe {
+                                        libc::malloc_trim(0);
+                                    }
+                                });
                             }
                         }
                     }

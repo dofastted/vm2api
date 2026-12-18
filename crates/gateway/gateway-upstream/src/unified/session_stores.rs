@@ -10,7 +10,49 @@ use super::{
 
 pub(super) const MAX_PREV_RESPONSES: usize = 2_048;
 
+pub(super) const MAX_PREV_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+pub(super) const MAX_PREV_RESPONSE_ENTRY_BYTES: usize = 4 * 1024 * 1024;
+
+pub(super) const MAX_PREV_RESPONSES_PER_SESSION: usize = 2;
+
 pub(super) const PREV_RESPONSE_TTL: Duration = Duration::from_secs(30 * 60);
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn estimate_turn_bytes(
+    directives: &[SystemDirective],
+    items: &[FlatItem],
+    tools: &[FlatToolDef],
+    custom_tool_call_ids: &BTreeSet<String>,
+    custom_tool_names: &BTreeSet<String>,
+    namespaced_tools: &BTreeMap<String, (CompactString, String)>,
+) -> usize {
+    let mut cw = CountingWriter(0);
+    let _ = serde_json::to_writer(
+        &mut cw,
+        &(
+            directives,
+            items,
+            tools,
+            custom_tool_call_ids,
+            custom_tool_names,
+            namespaced_tools,
+        ),
+    );
+    cw.0.max(64)
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct StoredResponseTurn {
@@ -21,17 +63,141 @@ pub(super) struct StoredResponseTurn {
     pub(super) custom_tool_names: BTreeSet<String>,
     pub(super) namespaced_tools: BTreeMap<String, (CompactString, String)>,
     pub(super) root_session_id: Option<CompactString>,
+    pub(super) estimated_bytes: usize,
     pub(super) stored_at: Instant,
+}
+
+#[derive(Debug)]
+pub(super) struct PreviousResponseStoreState {
+    pub(super) map: HashMap<String, StoredResponseTurn>,
+    pub(super) order: VecDeque<String>,
+    pub(super) session_turns: HashMap<CompactString, VecDeque<String>>,
+    pub(super) total_bytes: usize,
+    pub(super) max_items: usize,
+    pub(super) max_bytes: usize,
+    pub(super) max_entry_bytes: usize,
+    pub(super) max_per_session: usize,
+}
+
+impl Default for PreviousResponseStoreState {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            session_turns: HashMap::new(),
+            total_bytes: 0,
+            max_items: MAX_PREV_RESPONSES,
+            max_bytes: MAX_PREV_RESPONSE_BYTES,
+            max_entry_bytes: MAX_PREV_RESPONSE_ENTRY_BYTES,
+            max_per_session: MAX_PREV_RESPONSES_PER_SESSION,
+        }
+    }
+}
+
+impl PreviousResponseStoreState {
+    fn remove_id(&mut self, id: &str) -> bool {
+        let Some(prev) = self.map.remove(id) else {
+            return false;
+        };
+        self.total_bytes = self.total_bytes.saturating_sub(prev.estimated_bytes);
+        if let Some(sid) = prev.root_session_id.as_ref() {
+            if let Some(queue) = self.session_turns.get_mut(sid) {
+                if let Some(pos) = queue.iter().position(|x| x == id) {
+                    queue.remove(pos);
+                }
+                if queue.is_empty() {
+                    self.session_turns.remove(sid);
+                }
+            }
+        }
+        true
+    }
+
+    fn prune_expired(&mut self, now: Instant) -> usize {
+        let mut removed = 0usize;
+        while let Some(front) = self.order.front() {
+            match self.map.get(front) {
+                None => {
+                    self.order.pop_front();
+                }
+                Some(entry) if now.duration_since(entry.stored_at) > PREV_RESPONSE_TTL => {
+                    let Some(oldest) = self.order.pop_front() else {
+                        break;
+                    };
+                    if self.remove_id(&oldest) {
+                        removed += 1;
+                    }
+                }
+                Some(_) => break,
+            }
+        }
+        removed
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct PreviousResponseStore {
-    pub(super) inner: Mutex<(HashMap<String, StoredResponseTurn>, VecDeque<String>)>,
+    pub(super) inner: Mutex<PreviousResponseStoreState>,
 }
 
 impl PreviousResponseStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_limits(
+        max_items: usize,
+        max_bytes: usize,
+        max_entry_bytes: usize,
+        max_per_session: usize,
+    ) -> Self {
+        Self {
+            inner: Mutex::new(PreviousResponseStoreState {
+                max_items: max_items.max(1),
+                max_bytes: max_bytes.max(64),
+                max_entry_bytes: max_entry_bytes.max(64),
+                max_per_session: max_per_session.max(1),
+                ..PreviousResponseStoreState::default()
+            }),
+        }
+    }
+
+    pub fn prune_expired(&self) -> usize {
+        let Ok(mut guard) = self.inner.lock() else {
+            return 0;
+        };
+        guard.prune_expired(Instant::now())
+    }
+
+    pub fn contains_fresh(&self, response_id: &str) -> bool {
+        let trimmed = response_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if let Some(entry) = guard.map.get(trimmed) {
+            if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
+                return true;
+            }
+        }
+        guard.remove_id(trimmed);
+        false
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().map(|g| g.map.len()).unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.inner.lock().map(|g| g.total_bytes).unwrap_or(0)
     }
 
     pub fn record(
@@ -81,21 +247,65 @@ impl PreviousResponseStore {
         if id.trim().is_empty() {
             return;
         }
+        let estimated_bytes = estimate_turn_bytes(
+            &directives,
+            &items,
+            &tools,
+            &custom_tool_call_ids,
+            &custom_tool_names,
+            &namespaced_tools,
+        );
         let Ok(mut guard) = self.inner.lock() else {
             return;
         };
         let now = Instant::now();
-        let (ref mut map, ref mut order) = *guard;
-        if !map.contains_key(&id) {
-            while map.len() >= MAX_PREV_RESPONSES {
-                let Some(oldest) = order.pop_front() else {
-                    break;
-                };
-                map.remove(&oldest);
-            }
-            order.push_back(id.clone());
+        guard.prune_expired(now);
+        if estimated_bytes > guard.max_entry_bytes || estimated_bytes > guard.max_bytes {
+            return;
         }
-        map.insert(
+
+        if guard.remove_id(&id) {
+            if let Some(pos) = guard.order.iter().position(|x| x == &id) {
+                guard.order.remove(pos);
+            }
+        }
+
+        let clean_sid = root_session_id.filter(|s| !s.trim().is_empty());
+        if let Some(ref sid) = clean_sid {
+            let max_per_session = guard.max_per_session;
+            let mut to_evict: Vec<String> = Vec::new();
+            if let Some(queue) = guard.session_turns.get_mut(sid) {
+                while queue.len() >= max_per_session {
+                    let Some(old_id) = queue.pop_front() else {
+                        break;
+                    };
+                    to_evict.push(old_id);
+                }
+            }
+            for old_id in to_evict {
+                guard.remove_id(&old_id);
+            }
+        }
+
+        while guard.map.len() >= guard.max_items
+            || guard.total_bytes.saturating_add(estimated_bytes) > guard.max_bytes
+        {
+            let Some(oldest) = guard.order.pop_front() else {
+                break;
+            };
+            guard.remove_id(&oldest);
+        }
+
+        if let Some(ref sid) = clean_sid {
+            guard
+                .session_turns
+                .entry(sid.clone())
+                .or_default()
+                .push_back(id.clone());
+        }
+        guard.order.push_back(id.clone());
+        guard.total_bytes = guard.total_bytes.saturating_add(estimated_bytes);
+        guard.map.insert(
             id,
             StoredResponseTurn {
                 directives,
@@ -104,7 +314,8 @@ impl PreviousResponseStore {
                 custom_tool_call_ids,
                 custom_tool_names,
                 namespaced_tools,
-                root_session_id: root_session_id.filter(|s| !s.trim().is_empty()),
+                root_session_id: clean_sid,
+                estimated_bytes,
                 stored_at: now,
             },
         );
@@ -119,12 +330,12 @@ impl PreviousResponseStore {
             return None;
         };
         let now = Instant::now();
-        if let Some(entry) = guard.0.get(trimmed) {
+        if let Some(entry) = guard.map.get(trimmed) {
             if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
                 return entry.root_session_id.clone();
             }
         }
-        guard.0.remove(trimmed);
+        guard.remove_id(trimmed);
         None
     }
 
@@ -133,12 +344,12 @@ impl PreviousResponseStore {
             return None;
         };
         let now = Instant::now();
-        if let Some(entry) = guard.0.get(response_id) {
+        if let Some(entry) = guard.map.get(response_id) {
             if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
                 return Some((entry.directives.clone(), entry.items.clone()));
             }
         }
-        guard.0.remove(response_id);
+        guard.remove_id(response_id);
         None
     }
 
@@ -159,11 +370,11 @@ impl PreviousResponseStore {
                 return false;
             };
             let now = Instant::now();
-            if let Some(entry) = guard.0.get(&prev_id) {
+            if let Some(entry) = guard.map.get(&prev_id) {
                 if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
                     Some(entry.clone())
                 } else {
-                    guard.0.remove(&prev_id);
+                    guard.remove_id(&prev_id);
                     None
                 }
             } else {
@@ -1531,4 +1742,57 @@ pub(super) fn lookup_session_last_message_id(
             ))
             .cloned()
     })
+}
+
+#[cfg(test)]
+mod prev_response_store_memory_tests {
+    use super::*;
+
+    fn make_text_item(text: &str) -> FlatItem {
+        FlatItem::user_text(0, text)
+    }
+
+    #[test]
+    fn enforces_per_session_frontier_cap_and_byte_budget() {
+        let store = PreviousResponseStore::with_limits(64, 4_096, 2_048, 2);
+        let sess_a = Some(CompactString::from("sess-a"));
+        let sess_b = Some(CompactString::from("sess-b"));
+
+        // 4 turns in sess-a must only retain the newest 2 turns (breaking O(T^2) hoarding).
+        for idx in 1..=4 {
+            store.record_with_session(
+                format!("resp_a_{idx}"),
+                Vec::new(),
+                vec![make_text_item(&"a".repeat(200))],
+                sess_a.clone(),
+            );
+        }
+        assert!(!store.contains_fresh("resp_a_1"));
+        assert!(!store.contains_fresh("resp_a_2"));
+        assert!(store.contains_fresh("resp_a_3"));
+        assert!(store.contains_fresh("resp_a_4"));
+
+        // Oversized single entry must be rejected without evicting existing sessions.
+        store.record_with_session(
+            "resp_giant",
+            Vec::new(),
+            vec![make_text_item(&"z".repeat(3_000))],
+            sess_b.clone(),
+        );
+        assert!(!store.contains_fresh("resp_giant"));
+        assert!(store.contains_fresh("resp_a_4"));
+
+        // Filling past max_bytes evicts oldest entries globally and keeps total_bytes <= max_bytes.
+        for idx in 1..=8 {
+            store.record_with_session(
+                format!("resp_b_{idx}"),
+                Vec::new(),
+                vec![make_text_item(&"b".repeat(900))],
+                Some(CompactString::from(format!("sess-other-{idx}"))),
+            );
+        }
+        assert!(store.total_bytes() <= 4_096);
+        assert!(!store.contains_fresh("resp_a_3"));
+        assert!(store.contains_fresh("resp_b_8"));
+    }
 }
