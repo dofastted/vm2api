@@ -478,6 +478,16 @@ fn accept(
         code: signal.code,
         observed_at_ms,
     };
+    // An older in-flight turn or a metadata refresh can finish after an
+    // explicit rejection. Only replacement or operator unrest clears it.
+    if state.channel.platform() == Platform::Gemini
+        && matches!(signal.code, InferenceSucceeded | CredentialValidated)
+        && state.entries.get(&key).is_some_and(|entry| {
+            entry.current.code == Reauth && entry.current.source == Source::Inference
+        })
+    {
+        return;
+    }
     if state.channel == Channel::GeminiHost && source == Source::KernelHealth {
         let held = state.entries.get(&key);
         // A tier recheck can only retract an older metadata-only finding. Check

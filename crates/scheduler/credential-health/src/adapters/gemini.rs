@@ -17,8 +17,9 @@ pub struct Evidence {
 pub fn is_auth_rejection(code: &str) -> bool {
     matches!(
         code,
-        "upstream_403"
-            | "auth_dead"
+        "auth_dead"
+            | "reauth_required"
+            | "gemini_account_reauth_required"
             | "gemini_auth_failed"
             | "crag_license_denied"
             | "license_invalid"
@@ -45,7 +46,6 @@ fn eligibility(code: &str) -> Option<ReasonCode> {
         | "suspended"
         | "gemini_account_suspended"
         | "gemini_account_tos_disabled" => Some(AccountBanned),
-        "reauth_required" | "gemini_account_reauth_required" => Some(Reauth),
         code if is_auth_rejection(code) => Some(Reauth),
         "ban_suspected" => Some(BanSuspected),
         _ => None,
@@ -94,6 +94,7 @@ pub fn observe(origin: Origin, raw: &Evidence) -> Observation {
         .into_iter()
         .flatten()
         .find_map(eligibility),
+        (Source::Inference, Some(401), _) => Some(Reauth),
         (_, Some(401), _) => Some(AuthRejected),
         _ => None,
     };

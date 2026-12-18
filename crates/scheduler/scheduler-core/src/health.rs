@@ -1166,28 +1166,31 @@ pub fn apply_failure(
             }
             ErrorClass::AuthError => {
                 let reason = CompactString::const_new("auth_error");
-                let step = if lease.is_probe_one {
-                    st.node_cooldown_step
-                } else {
-                    let s = st.node_cooldown_step;
+                // Start at the first durable step, advancing the stored cursor as
+                // well as the duration so consecutive denials reach 300s and 600s.
+                let durable = gemini_durable_auth_penalty(lease.node_type, failure);
+                let mut step = st.node_cooldown_step as usize;
+                if durable {
+                    step = step.max(
+                        NODE_COOLDOWN_LADDER_MS
+                            .partition_point(|&ms| ms <= LONG_COOLDOWN_PERSIST_THRESHOLD_MS),
+                    );
+                }
+                step = step.min(NODE_COOLDOWN_LADDER_MS.len() - 1);
+                if !lease.is_probe_one {
                     st.node_cooldown_step =
-                        (st.node_cooldown_step + 1).min(NODE_COOLDOWN_LADDER_MS.len() as u32 - 1);
-                    s
-                };
+                        (step + 1).min(NODE_COOLDOWN_LADDER_MS.len() - 1) as u32;
+                }
+                let ladder_ms = NODE_COOLDOWN_LADDER_MS[step];
                 let dur_ms = failure
                     .quota_headers
                     .as_ref()
                     .and_then(|q| q.resets_at_ms)
                     .map(|reset| reset.saturating_sub(now_ms).max(1_000))
                     .or_else(|| failure.retry_after_sec.map(|s| s.saturating_mul(1000)))
-                    .unwrap_or(
-                        NODE_COOLDOWN_LADDER_MS
-                            [(step as usize).min(NODE_COOLDOWN_LADDER_MS.len() - 1)],
-                    );
-                // Start confirmed Gemini auth failures at the first durable ladder
-                // step. The separate credential lock survives this timed penalty.
-                let dur_ms = if gemini_auth_rejected(lease.node_type, failure) {
-                    dur_ms.max(120_000)
+                    .unwrap_or(ladder_ms);
+                let dur_ms = if durable {
+                    dur_ms.max(ladder_ms)
                 } else {
                     dur_ms
                 };
@@ -1438,7 +1441,7 @@ pub fn apply_failure(
         && !(effective_class == ErrorClass::AuthError
             && (failure.http_status != 403
                 || is_account_level_403_auth_error(failure)
-                || gemini_auth_rejected(lease.node_type, failure)))
+                || gemini_durable_auth_penalty(lease.node_type, failure)))
         && was_healthy_node
         && is_provider_recently_healthy(provider_last_healthy, lease.provider, now_ms);
 
@@ -1671,15 +1674,16 @@ pub fn is_account_model_unsupported_400(http_status: u16, message: &str) -> bool
     http_status == 400 && is_account_model_unsupported_text(message)
 }
 
-fn gemini_auth_rejected(node_type: NodeType, failure: &FailureReport) -> bool {
+fn gemini_durable_auth_penalty(node_type: NodeType, failure: &FailureReport) -> bool {
     node_type == NodeType::GeminiEnv
-        && failure.http_status == 403
         && !failure.html_or_edge_403
         && !failure.wording_only_ban
-        && failure
-            .error_signature
-            .as_deref()
-            .is_some_and(credential_health::adapters::gemini::is_auth_rejection)
+        && (failure.http_status == 401
+            || (failure.http_status == 403
+                && failure.error_signature.as_deref().is_some_and(|code| {
+                    matches!(code, "upstream_403" | "upstream_403_empty")
+                        || credential_health::adapters::gemini::is_auth_rejection(code)
+                })))
 }
 
 fn gemini_environment_conflict(node_type: NodeType, failure: &FailureReport) -> bool {
@@ -1805,11 +1809,12 @@ pub fn record_healthy_recovery(
         if is_probe_one {
             st.last_probe_at_ms = 0;
         }
-        let recovered_auth = node_key.starts_with("gemini_env:")
-            && committed_lease_id.is_none()
-            && success_lease_id.is_some_and(|id| st.committed_leases.contains(id))
-            && st.node_cooldown_reason.as_deref() == Some("auth_error");
-        if is_probe_one || recovered_auth || st.node_cooldown_until_ms <= now_ms {
+        // A committed stream may still end in 403. Preserve the ladder until
+        // the turn actually succeeds, including on the first turn after expiry.
+        let awaiting_gemini_result = node_key.starts_with("gemini_env:")
+            && st.node_cooldown_reason.as_deref() == Some("auth_error")
+            && committed_lease_id.is_some();
+        if !awaiting_gemini_result && (is_probe_one || st.node_cooldown_until_ms <= now_ms) {
             if st.node_cooldown_until_ms > now_ms {
                 cleared_active_cooldown = true;
             }

@@ -1793,11 +1793,11 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
-        // A late 403 still carries account or proxy evidence, even though
+        // A late 401/403 still carries account or proxy evidence, even though
         // downstream output has committed and the turn cannot be replayed.
-        let failure = if let Some(error) = stream_error
-            .filter(|error| target_channel == TargetChannel::GeminiCrag && error.status == 403)
-        {
+        let failure = if let Some(error) = stream_error.filter(|error| {
+            target_channel == TargetChannel::GeminiCrag && matches!(error.status, 401 | 403)
+        }) {
             super::PendingAttemptFailure::from_gemini_canonical(
                 error,
                 quota_hdrs,

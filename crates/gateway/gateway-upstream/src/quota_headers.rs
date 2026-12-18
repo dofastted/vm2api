@@ -1965,6 +1965,10 @@ fn gemini_auth_reason(text_lower: &str) -> Option<(&'static str, Option<&'static
     }
     (text_lower.contains("reauth_required")
         || text_lower.contains("gemini_auth_failed")
+        || text_lower.contains("auth_dead")
+        || text_lower.contains("authentication_error")
+        || text_lower.contains("invalid api key")
+        || text_lower.contains("invalid x-api-key")
         || text_lower.contains("gemini_oauth_required")
         || text_lower.contains("gemini_client_unsupported")
         || text_lower.contains("unauthenticated"))
@@ -2324,6 +2328,13 @@ pub fn classify_gemini_upstream_response(
     }
 
     let mut base = classify_upstream_http_response(status, headers, body_snippet, now_ms);
+    // The shared HTTP classifier treats PERMISSION_DENIED and Forbidden as
+    // auth_dead. On Gemini, only the explicit evidence handled above warrants
+    // reauthorization. Keep failover and let the timed penalty expire on its own.
+    if code == 403 && matches!(base.reason.as_str(), "upstream_403" | "auth_dead") {
+        base.reason = CompactString::const_new("upstream_403");
+        base.auth_dead = false;
+    }
     if base.retry_after_sec.is_none() {
         base.retry_after_sec = retry_after_sec;
     }
@@ -2433,7 +2444,10 @@ pub fn apply_upstream_response_telemetry(
         // evidence here so that the first observation cannot install a reauth lock.
         let class = classify_gemini_upstream_response(status, headers, body_snippet, now_ms);
         auth_dead_reason = match class.reason.as_str() {
-            "gemini_proxy_error" => None,
+            _ if !class.auth_dead => None,
+            "gemini_auth_failed" | "crag_license_denied" => {
+                Some(CompactString::const_new("auth_dead"))
+            }
             "gemini_account_verification_required" => {
                 Some(CompactString::const_new("verification_required"))
             }
@@ -2860,6 +2874,52 @@ mod tests {
             0,
         );
         assert!(!generic_409.retryable);
+    }
+
+    #[test]
+    fn gemini_generic_403_does_not_prelock_inference() {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        for body in [
+            "Forbidden",
+            "access denied",
+            "PERMISSION_DENIED",
+            "permission_error",
+            "",
+        ] {
+            let class = classify_gemini_upstream_response(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(body),
+                0,
+            );
+            assert_eq!(class.error_class, ErrorClass::AuthError);
+            assert!(!class.auth_dead && class.retryable, "{body}");
+            assert!(
+                apply_upstream_response_telemetry(
+                    &engine,
+                    "gemini_env:a".into(),
+                    StatusCode::FORBIDDEN,
+                    &HeaderMap::new(),
+                    Some(body)
+                )
+                .is_none()
+            );
+        }
+        for body in [
+            "authentication_error",
+            "gemini_auth_failed",
+            "reauth_required",
+            "license_invalid",
+            "crag_license_denied",
+        ] {
+            let class = classify_gemini_upstream_response(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(body),
+                0,
+            );
+            assert!(class.auth_dead && class.retryable, "{body}");
+        }
     }
 
     #[test]
