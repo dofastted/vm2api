@@ -1025,7 +1025,11 @@ async fn build_key_list(
 ) -> Result<Value, NoData> {
     // `liveInflightByKey` is collected before the key rows are read (panel-routes.mjs:3655).
     let live_inflight = data.key_inflight.live_inflight_by_key();
-    let afo_meta_map = state.afo_key_meta.get_all_map(false).await;
+    let afo_meta_map = state
+        .afo_key_meta
+        .get_all_map(false)
+        .await
+        .map_err(|_| NoData)?;
     let rows = data.store.api_keys().list().await.map_err(|_| NoData)?;
     let mut legacy_names: Option<HashMap<String, String>> = None;
     let mut raw_by_id = HashMap::new();
@@ -1260,13 +1264,20 @@ async fn delete_key(
     if let Err(r) = owned(data, &auth, &id).await {
         return *r;
     }
-    match data.store.api_keys().remove(&id).await {
+    // Atomically delete api_keys row + archive afo_key_meta -> afo_key_meta_archive in one PG tx,
+    // and synchronously refresh the local gateway AFO runtime snapshot before returning.
+    match state
+        .afo_key_meta
+        .delete_key_and_archive_pg(&data.store, &id)
+        .await
+    {
         Ok(true) => {}
         Ok(false) => return not_found(),
-        Err(_) => return crate::response::internal_error(),
+        Err(e) => {
+            tracing::error!(key_id = %id, error = %e, "atomic api_key delete + afo archive failed");
+            return crate::response::internal_error();
+        }
     }
-    // Archive AFO key metadata before returning so historical attribution stays intact.
-    state.afo_key_meta.archive(&id).await;
     invalidate_afo_cache(data);
     // `try { deleteBindingsForKey } catch {}`
     if let Ok(c) = data
@@ -1821,13 +1832,25 @@ async fn create_inner(
         o.insert("_plain_key".into(), json!(plain));
     }
     let saved_afo_meta = if parsed_afo_meta.present {
-        let out = if let Some(ref meta) = parsed_afo_meta.meta {
-            state.afo_key_meta.set(&latest.id, meta).await
+        let meta_res = if let Some(ref meta) = parsed_afo_meta.meta {
+            state
+                .afo_key_meta
+                .set_pg(&data.store, &latest.id, meta)
+                .await
         } else {
-            state.afo_key_meta.remove(&latest.id).await
+            state.afo_key_meta.remove_pg(&data.store, &latest.id).await
         };
-        invalidate_afo_cache(data);
-        out
+        match meta_res {
+            Ok(out) => {
+                invalidate_afo_cache(data);
+                out
+            }
+            Err(e) => {
+                tracing::error!(key_id = %latest.id, error = %e, "afo_key_meta write failed; rolling back created api_key");
+                let _ = data.store.api_keys().remove(&latest.id).await;
+                return Err(KeyError::new("afo_key_meta_persist_failed", e).with_status(500));
+            }
+        }
     } else {
         None
     };
@@ -2085,7 +2108,11 @@ async fn update_inner(
     body: &Value,
 ) -> Result<Response, KeyError> {
     let afo_enabled = is_afo_mode_enabled(state).await;
-    let existing_afo_meta = state.afo_key_meta.get(id).await;
+    let existing_afo_meta = state
+        .afo_key_meta
+        .get(id)
+        .await
+        .map_err(|e| KeyError::new("afo_key_meta_read_failed", e).with_status(500))?;
     let parsed_afo_meta = crate::afo_key_meta::parse_afo_key_meta_input(
         body,
         existing_afo_meta.as_ref(),
@@ -2434,15 +2461,22 @@ async fn update_inner(
         }
     }
     let saved_afo_meta = if parsed_afo_meta.present {
-        let out = if parsed_afo_meta.clear {
-            state.afo_key_meta.remove(&rec_id).await
+        let meta_res = if parsed_afo_meta.clear {
+            state.afo_key_meta.remove_pg(&data.store, &rec_id).await
         } else if let Some(ref meta) = parsed_afo_meta.meta {
-            state.afo_key_meta.set(&rec_id, meta).await
+            state.afo_key_meta.set_pg(&data.store, &rec_id, meta).await
         } else {
-            existing_afo_meta
+            Ok(existing_afo_meta)
         };
-        invalidate_afo_cache(data);
-        out
+        match meta_res {
+            Ok(out) => {
+                invalidate_afo_cache(data);
+                out
+            }
+            Err(e) => {
+                return Err(KeyError::new("afo_key_meta_persist_failed", e).with_status(500));
+            }
+        }
     } else {
         existing_afo_meta
     };

@@ -1709,6 +1709,7 @@ struct IntegrationReadCache {
     enabled: bool,
     generation: u64,
     entries: HashMap<String, CachedListEntry>,
+    refreshing: std::collections::HashSet<String>,
 }
 
 impl IntegrationReadCache {
@@ -1717,6 +1718,7 @@ impl IntegrationReadCache {
             enabled,
             generation: 0,
             entries: HashMap::new(),
+            refreshing: std::collections::HashSet::new(),
         }
     }
 
@@ -1727,6 +1729,7 @@ impl IntegrationReadCache {
     fn clear(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
+        self.refreshing.clear();
     }
 }
 
@@ -1741,7 +1744,8 @@ fn cache_key_for(panel_path: &str, query: Option<&str>) -> String {
     if pairs.is_empty() {
         return panel_path.to_owned();
     }
-    pairs.sort();
+    // Stable sort by key ONLY so duplicate parameter value order (`?a=2&a=1` vs `?a=1&a=2`) is preserved.
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in pairs {
         ser.append_pair(&k, &v);
@@ -1840,6 +1844,64 @@ fn strip_refresh_query(query: Option<&str>) -> Option<String> {
         any = true;
     }
     any.then(|| ser.finish())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_delegated_on(
+    panel_router: Router,
+    afo: &AfoBackendModeStore,
+    method: &HttpMethod,
+    panel_path: &str,
+    query: Option<&str>,
+    host_header: Option<&str>,
+    token_id: &str,
+    body_bytes: Bytes,
+    projector: Option<ResponseProjector>,
+    unwrap_item: bool,
+) -> (StatusCode, Value) {
+    let target_uri = match query.filter(|q| !q.is_empty()) {
+        Some(q) => format!("{panel_path}?{q}"),
+        None => panel_path.to_owned(),
+    };
+    let mut builder = Request::builder()
+        .method(method.clone())
+        .uri(&target_uri)
+        .header(header::ACCEPT, "application/json")
+        .header("x-no-compression", "1");
+    if let Some(h) = host_header.filter(|s| !s.is_empty()) {
+        builder = builder.header(header::HOST, h);
+    }
+    if !body_bytes.is_empty() {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+    }
+    let Ok(mut delegated_req) = builder.body(Body::from(body_bytes)) else {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({ "ok": false, "error": { "code": "request_failed", "message": "failed to build delegated request" } }),
+        );
+    };
+    delegated_req.extensions_mut().insert(IntegrationDelegated);
+    delegated_req
+        .extensions_mut()
+        .insert(IntegrationTokenId(token_id.to_owned()));
+
+    let resp = match panel_router.oneshot(delegated_req).await {
+        Ok(r) => r,
+        Err(infallible) => match infallible {},
+    };
+    let status = resp.status();
+    let raw_bytes = match resp.into_body().collect().await {
+        Ok(c) => c.to_bytes(),
+        Err(_) => Bytes::new(),
+    };
+    let payload: Value = serde_json::from_slice(&raw_bytes).unwrap_or_else(|_| {
+        if status.is_success() {
+            json!({})
+        } else {
+            json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } })
+        }
+    });
+    normalize_envelope(status, payload, projector, unwrap_item, afo)
 }
 
 // ---------------------------------------------------------------------------
@@ -2160,49 +2222,19 @@ impl IntegrationRuntime {
         projector: Option<ResponseProjector>,
         unwrap_item: bool,
     ) -> (StatusCode, Value) {
-        let target_uri = match query.filter(|q| !q.is_empty()) {
-            Some(q) => format!("{panel_path}?{q}"),
-            None => panel_path.to_owned(),
-        };
-        let mut builder = Request::builder()
-            .method(method.clone())
-            .uri(&target_uri)
-            .header(header::ACCEPT, "application/json")
-            .header("x-no-compression", "1");
-        if let Some(h) = host_header.filter(|s| !s.is_empty()) {
-            builder = builder.header(header::HOST, h);
-        }
-        if !body_bytes.is_empty() {
-            builder = builder.header(header::CONTENT_TYPE, "application/json");
-        }
-        let Ok(mut delegated_req) = builder.body(Body::from(body_bytes)) else {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                json!({ "ok": false, "error": { "code": "request_failed", "message": "failed to build delegated request" } }),
-            );
-        };
-        delegated_req.extensions_mut().insert(IntegrationDelegated);
-        delegated_req
-            .extensions_mut()
-            .insert(IntegrationTokenId(token_id.to_owned()));
-
-        let resp = match self.panel_router.clone().oneshot(delegated_req).await {
-            Ok(r) => r,
-            Err(infallible) => match infallible {},
-        };
-        let status = resp.status();
-        let raw_bytes = match resp.into_body().collect().await {
-            Ok(c) => c.to_bytes(),
-            Err(_) => Bytes::new(),
-        };
-        let payload: Value = serde_json::from_slice(&raw_bytes).unwrap_or_else(|_| {
-            if status.is_success() {
-                json!({})
-            } else {
-                json!({ "ok": false, "error": { "code": "request_failed", "message": "Request failed" } })
-            }
-        });
-        normalize_envelope(status, payload, projector, unwrap_item, &self.afo)
+        run_delegated_on(
+            self.panel_router.clone(),
+            &self.afo,
+            method,
+            panel_path,
+            query,
+            host_header,
+            token_id,
+            body_bytes,
+            projector,
+            unwrap_item,
+        )
+        .await
     }
 
     /// Dispatch an `/api/integration/*` request end-to-end.
@@ -2319,8 +2351,14 @@ impl IntegrationRuntime {
                     }
                 }
 
-                // 4. Shared read cache for heavy list GETs (`/vms`, `/gemini/environments`, `/overview`, `/dashboard`)
-                if method == HttpMethod::GET && self.read_cache.lock().covers(&panel_path) {
+                // 4. Shared read cache for heavy list GETs (`/vms`, `/gemini/environments`, `/overview`, `/dashboard`).
+                // Keep caller-specific requests (explicit `owner_user_id` or `x-owner-id`) out of the shared cache.
+                let is_caller_scoped = query_param(query.as_deref(), "owner_user_id").is_some()
+                    || req_headers.contains_key("x-owner-id");
+                if method == HttpMethod::GET
+                    && !is_caller_scoped
+                    && self.read_cache.lock().covers(&panel_path)
+                {
                     return self
                         .serve_cached_list(
                             &panel_path,
@@ -2514,6 +2552,46 @@ impl IntegrationRuntime {
                     let label = if age < READ_CACHE_FRESH_MS {
                         "hit"
                     } else {
+                        // Stale-while-revalidate: serve stale entry immediately and spawn a
+                        // single deduplicated background refresh matching Node `integration-routes.mjs`.
+                        let should_spawn = self.read_cache.lock().refreshing.insert(key.clone());
+                        if should_spawn {
+                            let panel_router = self.panel_router.clone();
+                            let afo = Arc::clone(&self.afo);
+                            let cache = Arc::clone(&self.read_cache);
+                            let bg_key = key.clone();
+                            let bg_panel_path = panel_path.to_owned();
+                            let bg_query = strip_refresh_query(query);
+                            let bg_host = host_header.map(str::to_owned);
+                            let bg_token = token_id.to_owned();
+                            tokio::spawn(async move {
+                                let (st, val) = run_delegated_on(
+                                    panel_router,
+                                    &afo,
+                                    &HttpMethod::GET,
+                                    &bg_panel_path,
+                                    bg_query.as_deref(),
+                                    bg_host.as_deref(),
+                                    &bg_token,
+                                    Bytes::new(),
+                                    projector,
+                                    unwrap_item,
+                                )
+                                .await;
+                                let mut guard = cache.lock();
+                                guard.refreshing.remove(&bg_key);
+                                if st.is_success() && guard.generation == generation {
+                                    guard.entries.insert(
+                                        bg_key,
+                                        CachedListEntry {
+                                            at_ms: now_ms(),
+                                            status: st,
+                                            body: val,
+                                        },
+                                    );
+                                }
+                            });
+                        }
                         "stale"
                     };
                     (hit.status, hit.body.clone(), label, Some(age))
@@ -3026,5 +3104,25 @@ mod tests {
         .unwrap_err();
         assert_eq!(pool_err.code, "scope_owner_mismatch");
         assert_eq!(pool_err.status, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn p2_1_cache_key_preserves_duplicate_param_value_order() {
+        // Distinct keys sort deterministically.
+        assert_eq!(
+            cache_key_for("/api/panel/vms", Some("b=1&a=2")),
+            cache_key_for("/api/panel/vms", Some("a=2&b=1"))
+        );
+        // Duplicate keys MUST preserve value order (`?a=2&a=1` != `?a=1&a=2`).
+        let k1 = cache_key_for("/api/panel/vms", Some("a=2&a=1"));
+        let k2 = cache_key_for("/api/panel/vms", Some("a=1&a=2"));
+        assert_ne!(k1, k2, "duplicate parameter order must not be erased");
+        assert_eq!(k1, "/api/panel/vms?a=2&a=1");
+        assert_eq!(k2, "/api/panel/vms?a=1&a=2");
+        // `refresh` and `fields` remain excluded.
+        assert_eq!(
+            cache_key_for("/api/panel/vms", Some("refresh=1&fields=id&a=2&a=1")),
+            "/api/panel/vms?a=2&a=1"
+        );
     }
 }

@@ -365,6 +365,7 @@ pub async fn delete(
                     actor: actor_of(&auth),
                     source: "delete".into(),
                     force,
+                    skip_drain: force,
                     drain_timeout_sec: if force {
                         0
                     } else {

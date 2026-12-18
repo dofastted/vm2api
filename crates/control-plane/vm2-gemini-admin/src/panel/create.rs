@@ -211,6 +211,7 @@ impl GeminiPanel {
     pub(super) async fn reserve_auto_proxy(
         &self,
         owner: Option<&str>,
+        allow_fallback: bool,
     ) -> Option<(String, Option<String>)> {
         let mut counts: Vec<(String, usize)> = Vec::new();
         let mut ips: Vec<String> = Vec::new();
@@ -272,7 +273,6 @@ impl GeminiPanel {
         for (pid, n) in self.pending_seats.lock().iter() {
             add(&mut counts, pid, *n);
         }
-        let allow_fallback = self.allow_platform_proxy_fallback();
         let picked = self
             .deps
             .proxy_pool
@@ -355,8 +355,14 @@ impl GeminiPanel {
             .to_owned();
         let mut reserved_auto: Option<String> = None;
         let mut reserved_ip: Option<String> = None;
-        if proxy_id.is_empty() && body.get("auto_allocate_proxy") == Some(&Value::Bool(true)) {
-            let Some((picked, ip)) = self.reserve_auto_proxy(owner.as_deref()).await else {
+        let explicit_auto = body.get("auto_allocate_proxy") == Some(&Value::Bool(true));
+        let global_fallback = self.allow_platform_proxy_fallback();
+        if proxy_id.is_empty() && (explicit_auto || global_fallback) {
+            let allow_fallback = global_fallback || explicit_auto;
+            let Some((picked, ip)) = self
+                .reserve_auto_proxy(owner.as_deref(), allow_fallback)
+                .await
+            else {
                 return Ok(fail(
                     409,
                     "gemini_no_unique_proxy",

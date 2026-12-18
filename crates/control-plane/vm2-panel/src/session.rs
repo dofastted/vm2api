@@ -120,6 +120,7 @@ pub struct SessionService {
     neg_cache: Mutex<HashMap<String, i64>>,
     fallback: Mutex<HashMap<String, SessionEntry>>,
     last_prune: AtomicI64,
+    pool_share_not_before: AtomicI64,
 }
 
 impl SessionService {
@@ -145,7 +146,15 @@ impl SessionService {
             neg_cache: Mutex::new(HashMap::new()),
             fallback: Mutex::new(HashMap::new()),
             last_prune: AtomicI64::new(0),
+            pool_share_not_before: AtomicI64::new(0),
         }
+    }
+
+    /// Advance the committed in-process `pool_share.not_before` watermark ONLY after durable PG
+    /// persistence succeeds, ensuring stateless `kin-panel-pv.` verification sees it immediately.
+    pub fn advance_pool_share_not_before(&self, at_ms: i64) {
+        self.pool_share_not_before
+            .fetch_max(at_ms, Ordering::AcqRel);
     }
 
     async fn lookup_role(&self, username: &str) -> Option<String> {
@@ -263,7 +272,7 @@ impl SessionService {
                 Ok(Some(Value::String(s))) if s.len() >= 32 => s,
                 _ => return None,
             };
-            let not_before = match settings
+            let db_not_before = match settings
                 .get(crate::pool_share::POOL_SHARE_NOT_BEFORE_KEY)
                 .await
             {
@@ -271,6 +280,7 @@ impl SessionService {
                 Ok(Some(Value::String(s))) => s.trim().parse::<i64>().unwrap_or(0),
                 _ => 0,
             };
+            let not_before = db_not_before.max(self.pool_share_not_before.load(Ordering::Acquire));
             let key = crate::pool_viewer::derive_pool_viewer_key(&secret);
             return crate::pool_viewer::verify_pool_viewer_token(token, &key, now, not_before);
         }

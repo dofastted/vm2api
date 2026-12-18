@@ -143,6 +143,7 @@ pub struct PanelStateBuilder {
     slots: Option<Arc<crate::handlers::slots::SlotsService>>,
     slot_lifecycle: Option<Arc<crate::handlers::slots::slot_lifecycle_routes::SlotLifecycleBundle>>,
     gemini_panel_envs: Option<Arc<dyn GeminiPanelEnvsLoader>>,
+    afo_meta_on_change: Option<crate::afo_key_meta::AfoMetaChangeHook>,
 }
 
 impl PanelStateBuilder {
@@ -183,7 +184,15 @@ impl PanelStateBuilder {
             slots: None,
             slot_lifecycle: None,
             gemini_panel_envs: None,
+            afo_meta_on_change: None,
         }
+    }
+
+    /// Async post-commit hook awaited after `afo_key_meta` / `afo_key_meta_archive` mutations so
+    /// the local gateway runtime view has read-after-write visibility before HTTP responses return.
+    pub fn afo_meta_on_change(mut self, hook: crate::afo_key_meta::AfoMetaChangeHook) -> Self {
+        self.afo_meta_on_change = Some(hook);
+        self
     }
 
     /// Slot lifecycle bundle (judge / retirer / reconciler) behind `/api/panel/lifecycle/*`.
@@ -341,7 +350,7 @@ impl PanelStateBuilder {
             settings: self.settings.clone(),
             afo_key_meta: Arc::new(crate::afo_key_meta::AfoKeyMetaStore::new(
                 self.settings.clone(),
-                None,
+                self.afo_meta_on_change,
             )),
             sessions: SessionService::new_with_settings(
                 self.sessions,

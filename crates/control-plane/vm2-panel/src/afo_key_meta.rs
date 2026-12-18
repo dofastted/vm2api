@@ -5,15 +5,19 @@
 //! `vm2-panel/src/handlers/slots/afo_usage.rs`).
 
 use crate::store::SettingsStore;
-use parking_lot::Mutex;
+use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 pub const AFO_KEY_META_KEY: &str = "afo_key_meta";
 pub const AFO_KEY_META_ARCHIVE_KEY: &str = "afo_key_meta_archive";
 pub const AFO_BUYER_OWNER_PREFIX: &str = "afo-buyer:";
 pub const MAX_ARCHIVE_ENTRIES: usize = 5000;
+const PG_AFO_KEY_META_LOCK_ID: i64 = 0x6166_6f5f_6b65_796d; // "afo_keym"
+
+pub type AfoMetaChangeHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
 
 const VALID_ROLES: [&str; 2] = ["supplier_self", "buyer"];
 const VALID_FORMATS: [&str; 5] = ["anthropic", "openai", "gemini", "api", "all"];
@@ -364,17 +368,105 @@ pub fn attach_afo_key_meta(mut view: Value, meta: Option<&Value>) -> Value {
 }
 
 /// Persistent `settings['afo_key_meta']` + `settings['afo_key_meta_archive']` store.
+///
+/// Serializes concurrent in-process writers with `tokio::sync::Mutex`, uses PostgreSQL
+/// advisory-locked transactions (`SELECT ... FOR UPDATE`) when a `vm2_store::Store` is supplied,
+/// never silently collapses read errors into empty maps, and awaits the post-commit async hook
+/// (`RuntimeViewStore::refresh_afo_runtime_from_db`) before returning so buyer scopes have
+/// read-after-write visibility.
 pub struct AfoKeyMetaStore {
     settings: Arc<dyn SettingsStore>,
-    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_change: Option<AfoMetaChangeHook>,
     lock: Mutex<()>,
 }
 
+fn parse_settings_map_strict(raw: Option<&str>, key: &str) -> Result<Map<String, Value>, String> {
+    let Some(s) = raw else {
+        return Ok(Map::new());
+    };
+    if s.trim().is_empty() || s.trim() == "null" {
+        return Ok(Map::new());
+    }
+    match serde_json::from_str::<Value>(s) {
+        Ok(Value::Object(m)) => Ok(m),
+        Ok(Value::Null) => Ok(Map::new()),
+        Ok(_) => Err(format!("settings[{key}] is not a JSON object")),
+        Err(e) => Err(format!("settings[{key}] JSON parse failed: {e}")),
+    }
+}
+
+fn trim_archive_map(mut arch: Map<String, Value>) -> Map<String, Value> {
+    if arch.len() <= MAX_ARCHIVE_ENTRIES {
+        return arch;
+    }
+    let mut entries: Vec<(String, Value)> = arch.into_iter().collect();
+    entries.sort_by(|a, b| {
+        let ts = |v: &Value| {
+            v.get("deleted_at")
+                .or_else(|| v.get("updated_at"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned()
+        };
+        ts(&b.1).cmp(&ts(&a.1))
+    });
+    entries.truncate(MAX_ARCHIVE_ENTRIES);
+    arch = entries.into_iter().collect();
+    arch
+}
+
+async fn pg_load_locked_maps(
+    tx: &tokio_postgres::Transaction<'_>,
+) -> Result<(Map<String, Value>, Map<String, Value>), String> {
+    tx.execute(
+        "SELECT pg_advisory_xact_lock($1)",
+        &[&PG_AFO_KEY_META_LOCK_ID],
+    )
+    .await
+    .map_err(|e| format!("afo_key_meta advisory lock failed: {e}"))?;
+    let rows = tx
+        .query(
+            "SELECT key, value FROM settings WHERE key IN ($1, $2) FOR UPDATE",
+            &[&AFO_KEY_META_KEY, &AFO_KEY_META_ARCHIVE_KEY],
+        )
+        .await
+        .map_err(|e| format!("afo_key_meta read failed: {e}"))?;
+    let mut active_raw: Option<String> = None;
+    let mut arch_raw: Option<String> = None;
+    for r in rows {
+        let k: String = r.try_get("key").map_err(|e| e.to_string())?;
+        let v: Option<String> = r.try_get("value").map_err(|e| e.to_string())?;
+        if k == AFO_KEY_META_KEY {
+            active_raw = v;
+        } else if k == AFO_KEY_META_ARCHIVE_KEY {
+            arch_raw = v;
+        }
+    }
+    let active = parse_settings_map_strict(active_raw.as_deref(), AFO_KEY_META_KEY)?;
+    let arch = parse_settings_map_strict(arch_raw.as_deref(), AFO_KEY_META_ARCHIVE_KEY)?;
+    Ok((active, arch))
+}
+
+async fn pg_upsert_setting_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    key: &str,
+    map: &Map<String, Value>,
+    now_iso: &str,
+) -> Result<(), String> {
+    let serialized = serde_json::to_string(&Value::Object(map.clone()))
+        .map_err(|e| format!("serialize settings[{key}] failed: {e}"))?;
+    tx.execute(
+        "INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, $3) \
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at",
+        &[&key, &serialized, &now_iso],
+    )
+    .await
+    .map_err(|e| format!("upsert settings[{key}] failed: {e}"))?;
+    Ok(())
+}
+
 impl AfoKeyMetaStore {
-    pub fn new(
-        settings: Arc<dyn SettingsStore>,
-        on_change: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Self {
+    pub fn new(settings: Arc<dyn SettingsStore>, on_change: Option<AfoMetaChangeHook>) -> Self {
         Self {
             settings,
             on_change,
@@ -382,34 +474,45 @@ impl AfoKeyMetaStore {
         }
     }
 
-    async fn read_map(&self, key: &str) -> Map<String, Value> {
-        match self.settings.get(key).await {
-            Ok(Some(Value::Object(m))) => m,
-            _ => Map::new(),
-        }
-    }
-
-    async fn write_map(&self, key: &str, map: Map<String, Value>) {
-        let now = now_iso();
-        let _ = self.settings.set(key, &Value::Object(map), &now).await;
+    async fn notify_changed(&self) {
         if let Some(cb) = &self.on_change {
-            cb();
+            cb().await;
         }
     }
 
-    pub async fn get(&self, key_id: &str) -> Option<Value> {
+    async fn read_map(&self, key: &str) -> Result<Map<String, Value>, String> {
+        match self.settings.get(key).await {
+            Ok(Some(Value::Object(m))) => Ok(m),
+            Ok(None) | Ok(Some(Value::Null)) => Ok(Map::new()),
+            Ok(Some(_)) => Err(format!("settings[{key}] is not a JSON object")),
+            Err(e) => Err(format!("read settings[{key}] failed: {e}")),
+        }
+    }
+
+    async fn write_map(&self, key: &str, map: Map<String, Value>) -> Result<(), String> {
+        let now = now_iso();
+        self.settings
+            .set(key, &Value::Object(map), &now)
+            .await
+            .map_err(|e| format!("write settings[{key}] failed: {e}"))
+    }
+
+    pub async fn get(&self, key_id: &str) -> Result<Option<Value>, String> {
         let id = key_id.trim();
         if id.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let all = self.read_map(AFO_KEY_META_KEY).await;
-        sanitize_stored_meta(all.get(id))
+        let all = self.read_map(AFO_KEY_META_KEY).await?;
+        Ok(sanitize_stored_meta(all.get(id)))
     }
 
-    pub async fn get_all_map(&self, include_archived: bool) -> HashMap<String, Value> {
+    pub async fn get_all_map(
+        &self,
+        include_archived: bool,
+    ) -> Result<HashMap<String, Value>, String> {
         let mut out = HashMap::new();
         if include_archived {
-            let arch = self.read_map(AFO_KEY_META_ARCHIVE_KEY).await;
+            let arch = self.read_map(AFO_KEY_META_ARCHIVE_KEY).await?;
             for (id, raw) in arch {
                 if let Some(mut norm) = sanitize_stored_meta(Some(&raw)) {
                     if let Some(m) = norm.as_object_mut() {
@@ -422,19 +525,20 @@ impl AfoKeyMetaStore {
                 }
             }
         }
-        let all = self.read_map(AFO_KEY_META_KEY).await;
+        let all = self.read_map(AFO_KEY_META_KEY).await?;
         for (id, raw) in all {
             if let Some(norm) = sanitize_stored_meta(Some(&raw)) {
                 out.insert(id, norm);
             }
         }
-        out
+        Ok(out)
     }
 
-    pub async fn set(&self, key_id: &str, meta: &Value) -> Option<Value> {
+    /// Serialized `SettingsStore`-backed set (for unit tests without a live PG handle).
+    pub async fn set(&self, key_id: &str, meta: &Value) -> Result<Option<Value>, String> {
         let id = key_id.trim();
         if id.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut merged = meta.as_object().cloned().unwrap_or_default();
         merged.insert("updated_at".into(), json!(now_iso()));
@@ -442,67 +546,237 @@ impl AfoKeyMetaStore {
             return self.remove(id).await;
         };
         {
-            let _g = self.lock.lock();
-            // Serialize read-modify-write via lock dropped before await? No: keep map update concise.
+            let _g = self.lock.lock().await;
+            let mut all = self.read_map(AFO_KEY_META_KEY).await?;
+            let mut arch = self.read_map(AFO_KEY_META_ARCHIVE_KEY).await?;
+            all.insert(id.to_owned(), normalized.clone());
+            self.write_map(AFO_KEY_META_KEY, all).await?;
+            if arch.remove(id).is_some() {
+                self.write_map(AFO_KEY_META_ARCHIVE_KEY, arch).await?;
+            }
         }
-        let mut all = self.read_map(AFO_KEY_META_KEY).await;
-        all.insert(id.to_owned(), normalized.clone());
-        self.write_map(AFO_KEY_META_KEY, all).await;
-        let mut arch = self.read_map(AFO_KEY_META_ARCHIVE_KEY).await;
-        if arch.remove(id).is_some() {
-            self.write_map(AFO_KEY_META_ARCHIVE_KEY, arch).await;
-        }
-        Some(normalized)
+        self.notify_changed().await;
+        Ok(Some(normalized))
     }
 
-    pub async fn remove(&self, key_id: &str) -> Option<Value> {
+    /// Transactional PG set (`SELECT ... FOR UPDATE` + advisory lock) with cache invalidation and
+    /// synchronous local runtime refresh.
+    pub async fn set_pg(
+        &self,
+        store: &vm2_store::Store,
+        key_id: &str,
+        meta: &Value,
+    ) -> Result<Option<Value>, String> {
         let id = key_id.trim();
         if id.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let mut all = self.read_map(AFO_KEY_META_KEY).await;
-        if all.remove(id).is_some() {
-            self.write_map(AFO_KEY_META_KEY, all).await;
+        let mut merged = meta.as_object().cloned().unwrap_or_default();
+        let now = now_iso();
+        merged.insert("updated_at".into(), json!(now));
+        let Some(normalized) = sanitize_stored_meta(Some(&Value::Object(merged))) else {
+            return self.remove_pg(store, id).await;
+        };
+        {
+            let _g = self.lock.lock().await;
+            let mut conn = store
+                .db()
+                .heavy()
+                .await
+                .map_err(|e| format!("afo_key_meta db connect failed: {e}"))?;
+            let tx = conn
+                .transaction()
+                .await
+                .map_err(|e| format!("afo_key_meta begin tx failed: {e}"))?;
+            let (mut active, mut arch) = pg_load_locked_maps(&tx).await?;
+            active.insert(id.to_owned(), normalized.clone());
+            pg_upsert_setting_tx(&tx, AFO_KEY_META_KEY, &active, &now).await?;
+            if arch.remove(id).is_some() {
+                pg_upsert_setting_tx(&tx, AFO_KEY_META_ARCHIVE_KEY, &arch, &now).await?;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("afo_key_meta commit failed: {e}"))?;
         }
-        None
+        store
+            .cache()
+            .invalidate(vm2_store::cache::Invalidation::keys([
+                format!("{}{AFO_KEY_META_KEY}", vm2_store::cache::SETTING_PREFIX),
+                format!(
+                    "{}{AFO_KEY_META_ARCHIVE_KEY}",
+                    vm2_store::cache::SETTING_PREFIX
+                ),
+            ]));
+        store
+            .cache()
+            .invalidate(vm2_store::cache::Invalidation::prefixes(["afo:"]));
+        self.notify_changed().await;
+        Ok(Some(normalized))
+    }
+
+    pub async fn remove(&self, key_id: &str) -> Result<Option<Value>, String> {
+        let id = key_id.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let mut changed = false;
+        {
+            let _g = self.lock.lock().await;
+            let mut all = self.read_map(AFO_KEY_META_KEY).await?;
+            if all.remove(id).is_some() {
+                self.write_map(AFO_KEY_META_KEY, all).await?;
+                changed = true;
+            }
+        }
+        if changed {
+            self.notify_changed().await;
+        }
+        Ok(None)
+    }
+
+    pub async fn remove_pg(
+        &self,
+        store: &vm2_store::Store,
+        key_id: &str,
+    ) -> Result<Option<Value>, String> {
+        let id = key_id.trim();
+        if id.is_empty() {
+            return Ok(None);
+        }
+        let now = now_iso();
+        let mut changed = false;
+        {
+            let _g = self.lock.lock().await;
+            let mut conn = store
+                .db()
+                .heavy()
+                .await
+                .map_err(|e| format!("afo_key_meta db connect failed: {e}"))?;
+            let tx = conn
+                .transaction()
+                .await
+                .map_err(|e| format!("afo_key_meta begin tx failed: {e}"))?;
+            let (mut active, _) = pg_load_locked_maps(&tx).await?;
+            if active.remove(id).is_some() {
+                pg_upsert_setting_tx(&tx, AFO_KEY_META_KEY, &active, &now).await?;
+                changed = true;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("afo_key_meta commit failed: {e}"))?;
+        }
+        if changed {
+            store
+                .cache()
+                .invalidate(vm2_store::cache::Invalidation::keys([format!(
+                    "{}{AFO_KEY_META_KEY}",
+                    vm2_store::cache::SETTING_PREFIX
+                )]));
+            store
+                .cache()
+                .invalidate(vm2_store::cache::Invalidation::prefixes(["afo:"]));
+            self.notify_changed().await;
+        }
+        Ok(None)
     }
 
     /// Archive active key metadata on key deletion into `settings['afo_key_meta_archive']`
     /// (capped at `MAX_ARCHIVE_ENTRIES = 5000`, newest first).
-    pub async fn archive(&self, key_id: &str) {
+    pub async fn archive(&self, key_id: &str) -> Result<(), String> {
         let id = key_id.trim();
         if id.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut all = self.read_map(AFO_KEY_META_KEY).await;
-        let Some(raw) = all.remove(id) else {
-            return;
+        {
+            let _g = self.lock.lock().await;
+            let mut all = self.read_map(AFO_KEY_META_KEY).await?;
+            let Some(raw) = all.remove(id) else {
+                return Ok(());
+            };
+            let mut arch = self.read_map(AFO_KEY_META_ARCHIVE_KEY).await?;
+            if let Some(mut normalized) = sanitize_stored_meta(Some(&raw)) {
+                if let Some(m) = normalized.as_object_mut() {
+                    m.insert("deleted_at".into(), json!(now_iso()));
+                }
+                arch.insert(id.to_owned(), normalized);
+                arch = trim_archive_map(arch);
+                // Write archive BEFORE removing from active so billing attribution is never lost.
+                self.write_map(AFO_KEY_META_ARCHIVE_KEY, arch).await?;
+            }
+            self.write_map(AFO_KEY_META_KEY, all).await?;
+        }
+        self.notify_changed().await;
+        Ok(())
+    }
+
+    /// Atomically delete `api_keys` row AND archive `afo_key_meta[id]` -> `afo_key_meta_archive[id]`
+    /// inside a single PostgreSQL transaction, then invalidate caches and synchronously refresh
+    /// the local AFO runtime snapshot.
+    pub async fn delete_key_and_archive_pg(
+        &self,
+        store: &vm2_store::Store,
+        key_id: &str,
+    ) -> Result<bool, String> {
+        let id = key_id.trim();
+        if id.is_empty() {
+            return Ok(false);
+        }
+        let now = now_iso();
+        let deleted = {
+            let _g = self.lock.lock().await;
+            let mut conn = store
+                .db()
+                .heavy()
+                .await
+                .map_err(|e| format!("afo delete_key db connect failed: {e}"))?;
+            let tx = conn
+                .transaction()
+                .await
+                .map_err(|e| format!("afo delete_key begin tx failed: {e}"))?;
+            let n = tx
+                .execute("DELETE FROM api_keys WHERE id = $1", &[&id])
+                .await
+                .map_err(|e| format!("delete api_keys failed: {e}"))?;
+            if n == 0 {
+                let _ = tx.rollback().await;
+                return Ok(false);
+            }
+            let (mut active, mut arch) = pg_load_locked_maps(&tx).await?;
+            if let Some(raw) = active.remove(id) {
+                if let Some(mut normalized) = sanitize_stored_meta(Some(&raw)) {
+                    if let Some(m) = normalized.as_object_mut() {
+                        m.insert("deleted_at".into(), json!(now));
+                    }
+                    arch.insert(id.to_owned(), normalized);
+                    arch = trim_archive_map(arch);
+                    pg_upsert_setting_tx(&tx, AFO_KEY_META_ARCHIVE_KEY, &arch, &now).await?;
+                }
+                pg_upsert_setting_tx(&tx, AFO_KEY_META_KEY, &active, &now).await?;
+            }
+            tx.commit()
+                .await
+                .map_err(|e| format!("afo delete_key commit failed: {e}"))?;
+            true
         };
-        self.write_map(AFO_KEY_META_KEY, all).await;
-        let Some(mut normalized) = sanitize_stored_meta(Some(&raw)) else {
-            return;
-        };
-        if let Some(m) = normalized.as_object_mut() {
-            m.insert("deleted_at".into(), json!(now_iso()));
+        if deleted {
+            store
+                .cache()
+                .invalidate(vm2_store::cache::Invalidation::keys([
+                    format!("{}{AFO_KEY_META_KEY}", vm2_store::cache::SETTING_PREFIX),
+                    format!(
+                        "{}{AFO_KEY_META_ARCHIVE_KEY}",
+                        vm2_store::cache::SETTING_PREFIX
+                    ),
+                ]));
+            store
+                .cache()
+                .invalidate(vm2_store::cache::Invalidation::prefixes([
+                    "entity:api_key",
+                    "afo:",
+                ]));
+            self.notify_changed().await;
         }
-        let mut arch = self.read_map(AFO_KEY_META_ARCHIVE_KEY).await;
-        arch.insert(id.to_owned(), normalized);
-        if arch.len() > MAX_ARCHIVE_ENTRIES {
-            let mut entries: Vec<(String, Value)> = arch.into_iter().collect();
-            entries.sort_by(|a, b| {
-                let ts = |v: &Value| {
-                    v.get("deleted_at")
-                        .or_else(|| v.get("updated_at"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned()
-                };
-                ts(&b.1).cmp(&ts(&a.1))
-            });
-            entries.truncate(MAX_ARCHIVE_ENTRIES);
-            arch = entries.into_iter().collect();
-        }
-        self.write_map(AFO_KEY_META_ARCHIVE_KEY, arch).await;
+        Ok(deleted)
     }
 }
 

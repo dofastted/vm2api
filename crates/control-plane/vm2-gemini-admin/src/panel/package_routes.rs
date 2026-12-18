@@ -409,9 +409,13 @@ impl GeminiPanel {
     ) -> Result<Result<Value, PanelAnswer>, PanelError> {
         let _ = req;
         let pool = self.deps.proxy_pool.clone();
-        // afoConfig().allow_platform_proxy_fallback is false without the AFO backend mode.
-        if want_explicit_auto {
-            let Some((picked, ip)) = self.reserve_auto_proxy(owner.as_deref()).await else {
+        let global_fallback = self.allow_platform_proxy_fallback();
+        if want_explicit_auto || (proxy_id.is_empty() && spec.proxy.is_none() && global_fallback) {
+            let allow_fallback = global_fallback || want_explicit_auto;
+            let Some((picked, ip)) = self
+                .reserve_auto_proxy(owner.as_deref(), allow_fallback)
+                .await
+            else {
                 return Ok(Err(fail(
                     409,
                     "gemini_no_unique_proxy",

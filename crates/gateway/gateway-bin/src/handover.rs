@@ -275,6 +275,7 @@ pub struct HandoverCoordinator {
     load_writer: Mutex<Option<LoadWriter>>,
     load_reader: Mutex<Option<LoadReader>>,
     exclusive_pass: OnceCell<()>,
+    codex_recovery_succeeded: AtomicBool,
 }
 
 fn resolve_entrypoint_bin() -> PathBuf {
@@ -336,6 +337,7 @@ impl HandoverCoordinator {
             load_writer: Mutex::new(None),
             load_reader: Mutex::new(None),
             exclusive_pass: OnceCell::new(),
+            codex_recovery_succeeded: AtomicBool::new(false),
         }
     }
 
@@ -961,8 +963,13 @@ impl HandoverCoordinator {
         }
     }
 
-    /// `SIGHUP` or `handover-peer-gone`: `run_exclusive_pass()` — runs at most once per process
-    /// (`vm2d/src/app.rs:506-536`).
+    /// `SIGHUP` or `handover-peer-gone`: `run_exclusive_pass()`.
+    ///
+    /// One-shot host handover tasks (`stop_load_reader`, `entrypoint_sync`, `mark_exclusive`,
+    /// `wrap_sync`) execute at most once per process via `self.exclusive_pass`, while shared Codex
+    /// kernel recovery (`recycle_codex`) stays retryable across subsequent `SIGHUP` / peer-gone
+    /// notifications until it completes without failures (preventing an early `SIGHUP` or
+    /// transient socket race from permanently stranding shared Codex).
     pub async fn run_exclusive_pass<CFut, MFut>(
         &self,
         deferred_keys: Vec<String>,
@@ -976,14 +983,32 @@ impl HandoverCoordinator {
         if self.role() != GatewayRole::Leader && !self.exclusive_pass.initialized() {
             return;
         }
+        let mut ran_primary = false;
+        let mut recycle_fut = Some(recycle_codex);
+        let mut mark_fut = Some(mark_exclusive);
+        let mut wrap_opt = wrap_sync;
+        let deferred_for_retry = deferred_keys.clone();
         self.exclusive_pass
-            .get_or_init(|| async move {
+            .get_or_init(|| async {
+                ran_primary = true;
                 self.stop_load_reader();
                 let (synced, wrap_changed) = self.entrypoint_sync().await;
-                let codex_recycled = recycle_codex.await;
-                let done = mark_exclusive.await;
+                let codex_recycled = match recycle_fut.take() {
+                    Some(f) => f.await,
+                    None => events::empty_codex_recycled(),
+                };
+                let codex_ok = codex_recycled
+                    .get("failed")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty);
+                self.codex_recovery_succeeded
+                    .store(codex_ok, Ordering::Release);
+                let done = match mark_fut.take() {
+                    Some(f) => f.await,
+                    None => Vec::new(),
+                };
                 if wrap_changed && self.auto_sync_wrap {
-                    if let Some((ok, err, failed)) = wrap_sync {
+                    if let Some((ok, err, failed)) = wrap_opt.take() {
                         let failed: Vec<Value> = failed.into_iter().take(20).collect();
                         self.events
                             .stdout(&events::handover_wrap_sync(ok, err.as_deref(), failed));
@@ -998,6 +1023,25 @@ impl HandoverCoordinator {
                 ));
             })
             .await;
+
+        if !ran_primary && !self.codex_recovery_succeeded.load(Ordering::Acquire) {
+            if let Some(f) = recycle_fut.take() {
+                let codex_recycled = f.await;
+                let codex_ok = codex_recycled
+                    .get("failed")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty);
+                self.codex_recovery_succeeded
+                    .store(codex_ok, Ordering::Release);
+                self.events.stdout(&events::handover_exclusive(
+                    true,
+                    false,
+                    codex_recycled,
+                    &deferred_for_retry,
+                    &[],
+                ));
+            }
+        }
     }
 
     /// Blue-green Step 6 (`SIGHUP`): forward `SIGHUP` to Node (when hosted) or run the pure-Rust
@@ -1598,6 +1642,96 @@ mod tests {
                 .expect("exclusive data_dir flock must be released on aborted promotion");
             let _ = other.unlock_bootstrap_fd();
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn p1_9_sighup_retries_failed_codex_recovery_without_rerunning_once_only_exclusive() {
+        use serde_json::json;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-handover-codex-retry-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let coord =
+            HandoverCoordinator::with_options(GatewayRole::Leader, None, tmp.clone(), false, 100);
+        let mark_calls = Arc::new(AtomicUsize::new(0));
+        let codex_calls = Arc::new(AtomicUsize::new(0));
+
+        // 1st SIGHUP: shared Codex recovery fails (e.g. old peer hadn't exited yet).
+        let mc1 = Arc::clone(&mark_calls);
+        let cc1 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec!["deferred-a".into()],
+                async move {
+                    cc1.fetch_add(1, Ordering::AcqRel);
+                    json!({ "recycled_shared": false, "failed": ["shared"] })
+                },
+                async move {
+                    mc1.fetch_add(1, Ordering::AcqRel);
+                    vec!["deferred-a".into()]
+                },
+                None,
+            )
+            .await;
+        assert_eq!(mark_calls.load(Ordering::Acquire), 1);
+        assert_eq!(codex_calls.load(Ordering::Acquire), 1);
+
+        // 2nd SIGHUP after old peer exits: MUST retry recycle_codex, MUST NOT re-run mark_exclusive!
+        let mc2 = Arc::clone(&mark_calls);
+        let cc2 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec!["deferred-a".into()],
+                async move {
+                    cc2.fetch_add(1, Ordering::AcqRel);
+                    json!({ "recycled_shared": true, "failed": [] })
+                },
+                async move {
+                    mc2.fetch_add(1, Ordering::AcqRel);
+                    vec!["deferred-a".into()]
+                },
+                None,
+            )
+            .await;
+        assert_eq!(
+            mark_calls.load(Ordering::Acquire),
+            1,
+            "once-per-process mark_exclusive must run only once"
+        );
+        assert_eq!(
+            codex_calls.load(Ordering::Acquire),
+            2,
+            "failed Codex recovery must retry on subsequent SIGHUP"
+        );
+
+        // 3rd SIGHUP once recovery succeeded: no redundant recycle needed.
+        let mc3 = Arc::clone(&mark_calls);
+        let cc3 = Arc::clone(&codex_calls);
+        coord
+            .run_exclusive_pass(
+                vec![],
+                async move {
+                    cc3.fetch_add(1, Ordering::AcqRel);
+                    json!({ "recycled_shared": false, "failed": [] })
+                },
+                async move {
+                    mc3.fetch_add(1, Ordering::AcqRel);
+                    vec![]
+                },
+                None,
+            )
+            .await;
+        assert_eq!(mark_calls.load(Ordering::Acquire), 1);
+        assert_eq!(codex_calls.load(Ordering::Acquire), 2);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

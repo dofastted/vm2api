@@ -43,6 +43,7 @@ use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicI64, Ordering};
 use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -666,6 +667,7 @@ pub struct PoolShareState {
     scope_cache: Mutex<Option<(i64, PoolViewerScope)>>,
     used_nonces: Mutex<HashMap<String, i64>>,
     trace_budget: Mutex<HashMap<String, (i64, u32)>>,
+    not_before_ms: AtomicI64,
 }
 
 impl PoolShareState {
@@ -722,11 +724,12 @@ pub async fn get_or_create_secret(state: &PanelState) -> Option<String> {
 }
 
 pub async fn get_not_before_ms(state: &PanelState) -> i64 {
-    match state.settings.get(POOL_SHARE_NOT_BEFORE_KEY).await {
+    let db = match state.settings.get(POOL_SHARE_NOT_BEFORE_KEY).await {
         Ok(Some(Value::Number(n))) => n.as_i64().unwrap_or(0),
         Ok(Some(Value::String(s))) => s.trim().parse::<i64>().unwrap_or(0),
         _ => 0,
-    }
+    };
+    db.max(state.pool_share.not_before_ms.load(Ordering::Acquire))
 }
 
 pub async fn get_pool_keys(state: &PanelState) -> Vec<String> {
@@ -968,9 +971,13 @@ async fn pool_view_cached(state: &PanelState) -> Value {
 // ---------------------------------------------------------------------------
 // Response helpers & entrypoint (called from vm2-panel `gate` / router)
 
-fn html_response(body: &'static str, csp: &'static str) -> Response {
+fn html_response(body: &'static str, csp: &'static str, head_only: bool) -> Response {
     let bytes = body.as_bytes();
-    let mut res = Response::new(Body::from(bytes));
+    let mut res = if head_only {
+        Response::new(Body::empty())
+    } else {
+        Response::new(Body::from(bytes))
+    };
     *res.status_mut() = StatusCode::OK;
     let h = res.headers_mut();
     h.insert(
@@ -1073,6 +1080,7 @@ pub async fn handle_pool_share(
         return html_response(
             POOL_SHARE_PAGE_HTML,
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            m == "HEAD",
         );
     }
     if p == POOL_ENTER_PAGE_PATH {
@@ -1085,6 +1093,7 @@ pub async fn handle_pool_share(
         return html_response(
             POOL_ENTER_PAGE_HTML,
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+            m == "HEAD",
         );
     }
 
@@ -1518,10 +1527,29 @@ pub async fn handle_pool_share(
     if p == "/api/panel/pool-share/revoke-all" && m == "POST" {
         let at = state.now();
         let at_iso = iso_from_ms(at);
-        let _ = state
+        if let Err(e) = state
             .settings
             .set(POOL_SHARE_NOT_BEFORE_KEY, &Value::from(at), &at_iso)
-            .await;
+            .await
+        {
+            tracing::error!(error = %e, "[pool-share] revoke-all persistence failed");
+            return no_store_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "code": "revoke_failed",
+                        "message": "撤销链接失败，请稍后重试",
+                    }
+                }),
+            );
+        }
+        state
+            .pool_share
+            .not_before_ms
+            .fetch_max(at, Ordering::AcqRel);
+        state.sessions.advance_pool_share_not_before(at);
+        tracing::warn!(by = %auth.user.as_deref().unwrap_or("master"), not_before = %at_iso, "[pool-share] all links revoked");
         return no_store_json(
             StatusCode::OK,
             &json!({ "ok": true, "data": { "not_before": at_iso } }),
@@ -1558,10 +1586,23 @@ pub async fn handle_pool_share(
         }
         let val = Value::Array(keys.iter().cloned().map(Value::String).collect());
         let now_iso = iso_from_ms(state.now());
-        let _ = state
+        if let Err(e) = state
             .settings
             .set(POOL_SHARE_KEYS_KEY, &val, &now_iso)
-            .await;
+            .await
+        {
+            tracing::error!(error = %e, "[pool-share] config persistence failed");
+            return no_store_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &json!({
+                    "ok": false,
+                    "error": {
+                        "code": "config_save_failed",
+                        "message": "保存分享配置失败，请稍后重试",
+                    }
+                }),
+            );
+        }
         *state.pool_share.pool_cache.lock() = None;
         *state.pool_share.scope_cache.lock() = None;
         return no_store_json(

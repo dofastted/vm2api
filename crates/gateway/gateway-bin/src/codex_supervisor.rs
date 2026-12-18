@@ -1326,6 +1326,8 @@ impl CodexKernelSupervisor {
         }
         let _guard = self.shared_lock.lock().await;
         let paths = self.shared_paths();
+        // Cross-process advisory flock serializes socket replacement across blue/green colors.
+        let _cross_proc_flock = acquire_shared_socket_flock(&paths.sock_path).await?;
         let (bin_path, _source) = self.resolve_bin_path();
         let token = ensure_random_token_file(&paths.token_path)
             .map_err(|e| format!("create shared codex token failed: {e}"))?;
@@ -2792,6 +2794,11 @@ pub fn spawn_startup_shared_reconcile(
     if supervisor.mode() != CodexKernelMode::Shared || codex_vms.is_empty() {
         return;
     }
+    // Mark incomplete BEFORE spawning so an early SIGHUP arriving while startup reconcile is
+    // blocked on an old-color socket still knows shared Codex recovery is required.
+    supervisor
+        .startup_reconcile_incomplete
+        .store(true, Ordering::Release);
     tokio::spawn(async move {
         let out = supervisor
             .reconcile_shared_codex_accounts_verified(&codex_vms, &routing, 3)
@@ -2817,6 +2824,58 @@ pub fn spawn_startup_shared_reconcile(
             );
         }
     });
+}
+
+/// Cross-process advisory lock guard (`codex-shared-kernel.sock.lock`) serializing shared socket
+/// inspection/unlink/spawn across overlapping blue-green colors.
+#[cfg(unix)]
+struct SharedSocketFlock(std::fs::File);
+
+#[cfg(unix)]
+impl Drop for SharedSocketFlock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        unsafe {
+            let _ = libc::flock(self.0.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn acquire_shared_socket_flock(sock_path: &Path) -> Result<SharedSocketFlock, String> {
+    let lock_path = sock_path.with_extension("sock.lock");
+    tokio::task::spawn_blocking(move || {
+        use std::os::unix::io::AsRawFd;
+        if let Some(parent) = lock_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create shared codex lock dir failed: {e}"))?;
+        }
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)
+            .map_err(|e| format!("open shared codex lock failed: {e}"))?;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc != 0 {
+            return Err(format!(
+                "flock shared codex lock failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        Ok(SharedSocketFlock(file))
+    })
+    .await
+    .map_err(|e| format!("shared codex lock task join failed: {e}"))?
+}
+
+#[cfg(not(unix))]
+struct SharedSocketFlock;
+
+#[cfg(not(unix))]
+async fn acquire_shared_socket_flock(_sock_path: &Path) -> Result<SharedSocketFlock, String> {
+    Ok(SharedSocketFlock)
 }
 
 #[cfg(test)]

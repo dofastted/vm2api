@@ -147,18 +147,76 @@ fn write_verified(path: &Path, bytes: &[u8]) -> Result<String, String> {
 pub struct ArchiveResult {
     pub dir: PathBuf,
     pub record_sha256: String,
+    pub package_sha256: String,
     pub credential_sha256: Option<String>,
     pub missing: Vec<String>,
     pub bytes: u64,
 }
 
-/// Archive a slot's redacted record and credential snapshot under `<data_dir>/archive/slots/<YYYYMMDD>/<id>-<ms>/`.
-pub fn archive_slot(
-    project_root: &Path,
+/// True when the slot metadata indicates a live credential/account that MUST be archived before
+/// destruction (`slotHas(vm)` in `2.0.214-retire-recheck/vm/slot-retire.mjs`).
+pub fn slot_expects_credential(vm: &Value) -> bool {
+    let has_str = |ptr: &str| {
+        vm.pointer(ptr)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+    };
+    let has_bool = |ptr: &str| vm.pointer(ptr).and_then(Value::as_bool) == Some(true);
+    let has_arr = |ptr: &str| {
+        vm.pointer(ptr)
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty())
+    };
+    has_str("/claude/email")
+        || has_str("/claude/account_uuid")
+        || has_bool("/claude/authenticated")
+        || has_bool("/claude/credentials_present")
+        || has_bool("/claude/has_credentials")
+        || has_str("/codex/email")
+        || has_str("/codex/account_id")
+        || has_bool("/codex/authenticated")
+        || has_arr("/codex/accounts")
+        || has_str("/account_uuid")
+        || has_str("/email")
+}
+
+fn package_has_credential(pkg: &Value) -> bool {
+    if pkg
+        .get("credential")
+        .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()))
+    {
+        return true;
+    }
+    if pkg
+        .get("credentials")
+        .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()))
+    {
+        return true;
+    }
+    if pkg
+        .get("accounts")
+        .and_then(Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+    {
+        return true;
+    }
+    false
+}
+
+/// Archive a slot using the exported portable package (`vm2_slot::package::export_vm_package`),
+/// writing and SHA-256 verifying `package.json`, optional `credential.pkg.json`, and `record.json`.
+///
+/// When `expect_credential` is true and the exported package lacks a credential payload, fails with
+/// `archive_missing_credential` and removes the partial archive directory so retirement halts
+/// before any destructive teardown.
+pub fn archive_slot_from_package(
     data_dir: &Path,
     vm: &Value,
+    pkg: &Value,
     proxy: Option<&Value>,
     retire_meta: &Value,
+    expect_credential: bool,
     now_ms: i64,
 ) -> Result<ArchiveResult, String> {
     let id = vm
@@ -166,6 +224,16 @@ pub fn archive_slot(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing vm id".to_owned())?;
+    if !pkg.is_object() {
+        return Err("archive_export_invalid: package must be a JSON object".to_owned());
+    }
+    let has_cred = package_has_credential(pkg);
+    if expect_credential && !has_cred {
+        return Err(
+            "archive_missing_credential: exported package lacks expected credential".to_owned(),
+        );
+    }
+
     let root = slot_archive_root(data_dir);
     let day_dir = root.join(yyyymmdd_utc(now_ms));
     let target_dir = day_dir.join(format!("{id}-{now_ms}"));
@@ -176,35 +244,19 @@ pub fn archive_slot(
     let mut missing = Vec::new();
     let mut total_bytes: u64 = 0;
 
-    // Best-effort credential backup from slot home.
-    let claude_cred = project_root
-        .join("vms")
-        .join(id)
-        .join("cli-home")
-        .join(".claude")
-        .join(".credentials.json");
-    let codex_cred = project_root
-        .join("vms")
-        .join(id)
-        .join("codex")
-        .join("auth.json");
-    let cred_path = if claude_cred.is_file() {
-        Some(&claude_cred)
-    } else if codex_cred.is_file() {
-        Some(&codex_cred)
-    } else {
-        None
-    };
+    let pkg_bytes = serde_json::to_vec_pretty(pkg).map_err(|e| e.to_string())?;
+    total_bytes += pkg_bytes.len() as u64;
+    let package_sha256 = write_verified(&target_dir.join("package.json"), &pkg_bytes)?;
 
-    let credential_sha256 = if let Some(src) = cred_path {
-        let raw = fs::read(src).map_err(|e| format!("read {}: {e}", src.display()))?;
-        let pkg = json!({
+    let credential_sha256 = if has_cred {
+        let cred_doc = json!({
             "slot_id": id,
             "archived_at": iso_utc(now_ms),
-            "source_file": src.file_name().and_then(|n| n.to_str()).unwrap_or("credentials.json"),
-            "payload": serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_| json!(String::from_utf8_lossy(&raw).to_string())),
+            "source": "package_export",
+            "credential": pkg.get("credential").or_else(|| pkg.get("credentials")).cloned().unwrap_or(Value::Null),
+            "accounts": pkg.get("accounts").cloned().unwrap_or(Value::Null),
         });
-        let bytes = serde_json::to_vec_pretty(&pkg).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec_pretty(&cred_doc).map_err(|e| e.to_string())?;
         total_bytes += bytes.len() as u64;
         Some(write_verified(
             &target_dir.join("credential.pkg.json"),
@@ -223,6 +275,7 @@ pub fn archive_slot(
         "vm": redact_value(vm),
         "proxy": proxy.map(redact_value).unwrap_or(Value::Null),
         "missing": missing,
+        "package_sha256": package_sha256,
         "credential_sha256": credential_sha256,
         "bytes": total_bytes,
     });
@@ -233,10 +286,66 @@ pub fn archive_slot(
     Ok(ArchiveResult {
         dir: target_dir,
         record_sha256,
+        package_sha256,
         credential_sha256,
         missing,
         bytes: total_bytes,
     })
+}
+
+/// Legacy local-file fallback helper kept for standalone unit tests.
+pub fn archive_slot(
+    project_root: &Path,
+    data_dir: &Path,
+    vm: &Value,
+    proxy: Option<&Value>,
+    retire_meta: &Value,
+    now_ms: i64,
+) -> Result<ArchiveResult, String> {
+    let id = vm
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing vm id".to_owned())?;
+    let claude_cred = project_root
+        .join("vms")
+        .join(id)
+        .join("cli-home")
+        .join(".claude")
+        .join(".credentials.json");
+    let codex_cred = project_root
+        .join("vms")
+        .join(id)
+        .join("codex")
+        .join("auth.json");
+    let cred_val = if claude_cred.is_file() {
+        let raw =
+            fs::read(&claude_cred).map_err(|e| format!("read {}: {e}", claude_cred.display()))?;
+        serde_json::from_slice::<Value>(&raw)
+            .unwrap_or_else(|_| json!(String::from_utf8_lossy(&raw).to_string()))
+    } else if codex_cred.is_file() {
+        let raw =
+            fs::read(&codex_cred).map_err(|e| format!("read {}: {e}", codex_cred.display()))?;
+        serde_json::from_slice::<Value>(&raw)
+            .unwrap_or_else(|_| json!(String::from_utf8_lossy(&raw).to_string()))
+    } else {
+        Value::Null
+    };
+    let pkg = json!({
+        "type": "vm2api-vm-package",
+        "version": 2,
+        "vm": redact_value(vm),
+        "credential": cred_val,
+    });
+    archive_slot_from_package(
+        data_dir,
+        vm,
+        &pkg,
+        proxy,
+        retire_meta,
+        slot_expects_credential(vm),
+        now_ms,
+    )
 }
 
 /// One parsed entry from `<data_dir>/archive/slots/`.
@@ -380,6 +489,33 @@ mod tests {
         });
         assert!(is_retiring(&vm));
         assert!(!is_quarantined(&vm));
+        // P1-3: Missing expected credential must fail archive instead of silently advancing.
+        let missing = archive_slot(
+            &tmp,
+            &tmp,
+            &vm,
+            vm.get("proxy"),
+            &json!({ "actor": "admin", "source": "test" }),
+            1_750_000_000_000,
+        );
+        assert!(
+            missing
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("archive_missing_credential")),
+            "expected archive_missing_credential, got {missing:?}"
+        );
+        let cred_dir = tmp
+            .join("vms")
+            .join("vm-arch-1")
+            .join("cli-home")
+            .join(".claude");
+        let _ = fs::create_dir_all(&cred_dir);
+        fs::write(
+            cred_dir.join(".credentials.json"),
+            r#"{"claudeAiOauth":{"accessToken":"tok-1"}}"#,
+        )
+        .unwrap();
         let res = archive_slot(
             &tmp,
             &tmp,

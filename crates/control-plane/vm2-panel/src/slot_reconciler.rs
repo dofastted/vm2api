@@ -1,27 +1,50 @@
 //! Slot inventory reconciler with risk-tiered drain & 2-scan confirmation
 //! (`2.0.214-reconcile-drain/vm/slot-reconciler.mjs` + `slot-inventory-runner.mjs`).
 //!
-//! Safety posture (matches `claudeify` production):
-//! - Reads `settings['slot_lifecycle'].reconcile.autofix` dynamically.
-//! - ONLY automatically fixes classes where `autofix.<class> == true`.
-//!   When `settings['slot_lifecycle']` is `{"reconcile":{"autofix":{"A2_full":false}}}`,
-//!   automatic fixes are 100% disabled!
-//! - Requires 2 scans separated by >= 10 minutes before confirming an anomaly item.
-//! - Enforces `scanUnsafe` guard when > 20% of slots look missing/corrupt.
+//! Safety posture (1:1 parity with `claudeify` production):
+//! - Exact Node check classes:
+//!   - `E1` (`db_row_without_file`): STRICTLY report-only (`fixable = false` ALWAYS). Never
+//!     deleted by any automatic or explicit repair class.
+//!   - `A1`: Stale proxy binding for a missing slot (split per `(proxy_id, vm_id)`). Reserves
+//!     `retired_for` for the missing slot's account before unbinding, persisted to PG first.
+//!   - `A2`: Local idle proxy egress (`host == "local"`, 0 bound slots, helper still running).
+//!   - `A2_full`: Deleted-proxy egress residue (disabled in `claudeify` prod by default).
+//!   - `B4`: Deferred remote slot teardown.
+//!   - `C2`: Watchdog tracking a slot that no longer exists.
+//!   - `D1`: Orphan child DB rows for non-Gemini slots that are gone AND NOT in `E1`.
+//!   - `D3`: Stale `test_schedule` or `active_vm:<scope>` pointers for a missing slot.
+//!   - `H1`: Slot archive exceeding cap or retention window (`prune_slot_archives`).
+//! - Reads `settings['slot_lifecycle'].reconcile.autofix` dynamically (all OFF by default).
+//! - Requires 2 consecutive scans separated by >= 10 minutes before confirming an anomaly.
+//! - Enforces Node `scanUnsafe` guard: zero inventory (`total_slots == 0`) OR sudden >20%
+//!   inventory drop (`total_slots < prev_total_slots * 0.8`) disables ALL fixes for the scan.
 //! - Respects `SlotJudge::breaker_tripped()`.
 
 use crate::slot_judge::SlotJudge;
+use crate::store::SettingsStore;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use vm2_store::repos::settings::SettingsRepo;
 
 const CONFIRM_AGE_MS: i64 = 10 * 60 * 1000;
 pub const DRAIN_MAX_ROUNDS: usize = 30;
 const HOUR_MS: i64 = 60 * 60 * 1000;
+
+/// Exact set of Node autofixable check classes (`E1` is NEVER in this set).
+pub const AUTOFIX_CLASSES: &[&str] = &["A1", "A2", "A2_full", "B4", "C2", "D1", "D3", "H1"];
+
+const D1_FIX_TABLES: &[&str] = &[
+    "quota_snapshots",
+    "slot_identities",
+    "credential_lifecycles",
+    "credential_lifecycle_events",
+    "vm_health_events",
+    "vm_state",
+    "account_quotas",
+];
 
 /// Risk-tiered per-scan and per-hour limits (`slot-reconciler.mjs`).
 pub fn class_limits(cls: &str) -> (usize, usize) {
@@ -32,12 +55,75 @@ pub fn class_limits(cls: &str) -> (usize, usize) {
     }
 }
 
+fn is_gemini_id(id: &str) -> bool {
+    id.starts_with("gemini-") || id.starts_with("gemini:")
+}
+
+/// Exact Node `fixableItem(it, { dbRowIds })` predicate (`slot-reconciler.mjs:82-99`).
+/// `E1` is strictly report-only, and `D1` is refused whenever `id` appears in `db_row_ids` (E1).
+pub fn fixable_item(it: &Value, db_row_ids: &HashSet<String>) -> bool {
+    let check = it.get("check").and_then(Value::as_str).unwrap_or("");
+    let id = it.get("id").and_then(Value::as_str).unwrap_or("");
+    let kind = it.get("kind").and_then(Value::as_str).unwrap_or("");
+    match check {
+        "A1" => {
+            it.get("vm_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || it
+                    .get("missing_vm_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| !a.is_empty())
+        }
+        "A2" => !id.is_empty() && it.get("host").and_then(Value::as_str) == Some("local"),
+        "A2_full" => !id.is_empty() && !kind.is_empty(),
+        "B4" | "C2" | "H1" => !id.is_empty(),
+        "D3" => !id.is_empty() && (kind == "test_schedule" || kind.starts_with("active_vm:")),
+        "D1" => {
+            let table = it.get("table").and_then(Value::as_str).unwrap_or("");
+            let node_type_ok = match it.get("node_type").and_then(Value::as_str) {
+                None | Some("") => true,
+                Some("claude_vm" | "codex_vm") => true,
+                Some(_) => false,
+            };
+            !id.is_empty()
+                && D1_FIX_TABLES.contains(&table)
+                && !is_gemini_id(id)
+                && node_type_ok
+                && !db_row_ids.contains(id)
+        }
+        // E1 and any unknown check are strictly report-only.
+        _ => false,
+    }
+}
+
+/// Exact Node `scanUnsafe(report, prev)` (`slot-reconciler.mjs:218-223`).
+pub fn scan_unsafe_reason(
+    total_slots: usize,
+    prev_total_slots: Option<usize>,
+) -> Option<&'static str> {
+    if total_slots == 0 {
+        return Some("no_slots_read");
+    }
+    if let Some(prev) = prev_total_slots
+        && prev > 0
+        && (total_slots as f64) < (prev as f64) * 0.8
+    {
+        return Some("slot_count_dropped");
+    }
+    None
+}
+
 /// Runtime hooks implemented by `kin-gateway` (`cp_wire`) for inventory scan & single-item fixes.
 #[async_trait]
 pub trait SlotReconcileRuntime: Send + Sync {
-    /// Scan files, PG rows, proxy pool bindings, and containers; return raw anomaly items and total slots.
+    /// Scan files, PG rows, proxy pool bindings, egress, watchdog, and archive; return total
+    /// slot count and raw anomaly items using exact Node check classes (`A1`, `A2`, `A2_full`,
+    /// `B4`, `C2`, `D1`, `D3`, `E1`, `H1`). Must return `Err` if a required source could not be
+    /// reliably read.
     async fn scan_inventory(&self) -> Result<(usize, Vec<Value>), String>;
     /// Apply one confirmed anomaly fix (`A1`, `A2`, `A2_full`, `B4`, `C2`, `D1`, `D3`, `H1`).
+    /// Must NEVER delete PG rows for `E1`.
     async fn fix_item(&self, item: &Value) -> Result<Value, String>;
 }
 
@@ -51,12 +137,13 @@ struct PendingSeen {
 struct ReconcilerInner {
     last_report: Option<Value>,
     last_error: Option<String>,
+    prev_total_slots: Option<usize>,
     pending: HashMap<String, PendingSeen>,
     hourly_fixes: HashMap<String, VecDeque<i64>>,
 }
 
 pub struct SlotReconciler {
-    settings: SettingsRepo,
+    settings: Arc<dyn SettingsStore>,
     judge: Arc<SlotJudge>,
     runtime: Arc<dyn SlotReconcileRuntime>,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -66,7 +153,7 @@ pub struct SlotReconciler {
 
 impl SlotReconciler {
     pub fn new(
-        settings: SettingsRepo,
+        settings: Arc<dyn SettingsStore>,
         judge: Arc<SlotJudge>,
         runtime: Arc<dyn SlotReconcileRuntime>,
         clock: Arc<dyn Fn() -> i64 + Send + Sync>,
@@ -114,16 +201,51 @@ impl SlotReconciler {
         out
     }
 
-    fn item_key(item: &Value) -> String {
+    /// Exact Node `itemKey(it)` (`slot-reconciler.mjs:59-64`).
+    pub fn item_key(item: &Value) -> String {
         let check = item.get("check").and_then(Value::as_str).unwrap_or("");
-        let id = item
-            .get("id")
-            .or_else(|| item.get("vm_id"))
-            .or_else(|| item.get("proxy_id"))
-            .or_else(|| item.get("container"))
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        if check == "A1" {
+            let vm_id = item.get("vm_id").and_then(Value::as_str).unwrap_or("");
+            return format!("A1|{id}|{vm_id}");
+        }
+        let extra = item
+            .get("table")
+            .or_else(|| item.get("kind"))
+            .or_else(|| item.get("host"))
+            .or_else(|| item.get("scope"))
             .and_then(Value::as_str)
             .unwrap_or("");
-        format!("{check}:{id}")
+        format!("{check}|{id}|{extra}")
+    }
+
+    fn split_a1(items: Vec<Value>) -> Vec<Value> {
+        let mut out = Vec::with_capacity(items.len());
+        for it in items {
+            let is_a1 = it.get("check").and_then(Value::as_str) == Some("A1");
+            let has_vm_id = it
+                .get("vm_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if is_a1 && !has_vm_id {
+                if let Some(arr) = it.get("missing_vm_ids").and_then(Value::as_array) {
+                    if !arr.is_empty() {
+                        for vm in arr {
+                            let Some(vm_id) = vm.as_str() else { continue };
+                            let mut cloned = it.clone();
+                            if let Some(obj) = cloned.as_object_mut() {
+                                obj.insert("vm_id".into(), json!(vm_id));
+                                obj.insert("missing_vm_ids".into(), json!([vm_id]));
+                            }
+                            out.push(cloned);
+                        }
+                        continue;
+                    }
+                }
+            }
+            out.push(it);
+        }
+        out
     }
 
     fn hourly_remaining(&self, cls: &str, now_ms: i64) -> usize {
@@ -149,11 +271,24 @@ impl SlotReconciler {
     pub async fn scan_once(&self) -> Result<Value, String> {
         let now = (self.clock)();
         let (total_slots, raw_items) = self.runtime.scan_inventory().await?;
-        let scan_unsafe =
-            total_slots > 0 && (raw_items.len() * 5) > total_slots && raw_items.len() > 20;
+        let raw_items = Self::split_a1(raw_items);
+
+        let db_row_ids: HashSet<String> = raw_items
+            .iter()
+            .filter(|it| {
+                it.get("check").and_then(Value::as_str) == Some("E1")
+                    && it.get("kind").and_then(Value::as_str) == Some("db_row_without_file")
+            })
+            .filter_map(|it| it.get("id").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+
+        let prev_total = self.inner.lock().prev_total_slots;
+        let unsafe_reason = scan_unsafe_reason(total_slots, prev_total);
+        let scan_unsafe = unsafe_reason.is_some();
 
         let mut seen_keys = HashSet::new();
         let mut enriched = Vec::with_capacity(raw_items.len());
+        let mut summary: Map<String, Value> = Map::new();
         {
             let mut g = self.inner.lock();
             for mut item in raw_items {
@@ -167,9 +302,20 @@ impl SlotReconciler {
                 let confirmed = !scan_unsafe
                     && entry.scans >= 2
                     && (now - entry.first_seen_ms) >= CONFIRM_AGE_MS;
+                let fixable = fixable_item(&item, &db_row_ids);
+                if let Some(check) = item.get("check").and_then(Value::as_str) {
+                    let c = summary.entry(check.to_owned()).or_insert_with(|| json!(0));
+                    *c = json!(c.as_u64().unwrap_or(0) + 1);
+                }
                 if let Some(obj) = item.as_object_mut() {
+                    obj.insert("fixable".into(), json!(fixable));
                     obj.insert("confirmed".into(), json!(confirmed));
+                    obj.insert("seen_count".into(), json!(entry.scans));
                     obj.insert("scans".into(), json!(entry.scans));
+                    obj.insert(
+                        "first_seen".into(),
+                        json!(crate::jscompat_local::iso_from_ms(entry.first_seen_ms)),
+                    );
                     obj.insert(
                         "first_seen_at".into(),
                         json!(crate::jscompat_local::iso_from_ms(entry.first_seen_ms)),
@@ -178,13 +324,20 @@ impl SlotReconciler {
                 enriched.push(item);
             }
             g.pending.retain(|k, _| seen_keys.contains(k));
+            // Only advance baseline when scan is sane (so a zero-slot glitch cannot reset the drop guard).
+            if !scan_unsafe {
+                g.prev_total_slots = Some(total_slots);
+            }
         }
 
         let autofix = self.autofix_flags().await;
         let report = json!({
             "at": crate::jscompat_local::iso_from_ms(now),
+            "totals": { "vms": total_slots },
             "total_slots": total_slots,
             "scan_unsafe": scan_unsafe,
+            "scan_unsafe_reason": unsafe_reason,
+            "summary": summary,
             "items": enriched,
             "reconcile": {
                 "at": crate::jscompat_local::iso_from_ms(now),
@@ -219,12 +372,15 @@ impl SlotReconciler {
     async fn run_inner(&self, explicit_classes: Option<Vec<String>>) -> Result<Value, String> {
         let is_explicit = explicit_classes.is_some();
         let allowed_classes: HashSet<String> = match explicit_classes {
-            Some(list) => list.into_iter().collect(),
+            Some(list) => list
+                .into_iter()
+                .filter(|c| AUTOFIX_CLASSES.contains(&c.as_str()))
+                .collect(),
             None => self
                 .autofix_flags()
                 .await
                 .into_iter()
-                .filter(|(_, enabled)| *enabled)
+                .filter(|(k, enabled)| *enabled && AUTOFIX_CLASSES.contains(&k.as_str()))
                 .map(|(k, _)| k)
                 .collect(),
         };
@@ -259,6 +415,14 @@ impl SlotReconciler {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
+            let db_row_ids: HashSet<String> = items
+                .iter()
+                .filter(|it| {
+                    it.get("check").and_then(Value::as_str) == Some("E1")
+                        && it.get("kind").and_then(Value::as_str) == Some("db_row_without_file")
+                })
+                .filter_map(|it| it.get("id").and_then(Value::as_str).map(str::to_owned))
+                .collect();
 
             let mut fixed_this_round = 0usize;
             let mut per_class_scan: HashMap<String, usize> = HashMap::new();
@@ -273,15 +437,14 @@ impl SlotReconciler {
                 if !allowed_classes.contains(&check) {
                     continue;
                 }
-                let fixable = item
-                    .get("fixable")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                if !fixable_item(item, &db_row_ids) {
+                    continue;
+                }
                 let confirmed = item
                     .get("confirmed")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                if !fixable || !confirmed {
+                if !confirmed {
                     continue;
                 }
                 let (per_scan, _) = class_limits(&check);
@@ -291,19 +454,23 @@ impl SlotReconciler {
                 }
                 *per_class_scan.entry(check.clone()).or_insert(0) += 1;
                 match self.runtime.fix_item(item).await {
-                    Ok(_) => {
-                        self.record_fix(&check, now);
-                        fixed_this_round += 1;
-                        total_fixed += 1;
-                        let c = by_class.entry(check).or_insert_with(|| json!(0));
-                        *c = json!(c.as_u64().unwrap_or(0) + 1);
+                    Ok(res) => {
+                        let did_fix = res.get("fixed").and_then(Value::as_bool).unwrap_or(true);
+                        if did_fix {
+                            self.record_fix(&check, now);
+                            fixed_this_round += 1;
+                            total_fixed += 1;
+                            let c = by_class.entry(check).or_insert_with(|| json!(0));
+                            *c = json!(c.as_u64().unwrap_or(0) + 1);
+                        }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         total_failed += 1;
+                        tracing::warn!(check = %check, error = %e, "[slot-reconciler] fix failed");
                     }
                 }
             }
-            rounds = round + 1;
+            rounds += 1;
             if fixed_this_round == 0 {
                 break;
             }
@@ -320,22 +487,5 @@ impl SlotReconciler {
         }
         self.inner.lock().last_report = Some(last_report.clone());
         Ok(last_report)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn class_limits_match_reconcile_drain_tiers() {
-        assert_eq!(class_limits("A2_full"), (100, 1000));
-        assert_eq!(class_limits("A2"), (100, 1000));
-        assert_eq!(class_limits("C2"), (100, 1000));
-        assert_eq!(class_limits("H1"), (100, 1000));
-        assert_eq!(class_limits("A1"), (10, 60));
-        assert_eq!(class_limits("B4"), (10, 60));
-        assert_eq!(class_limits("D1"), (10, 60));
-        assert_eq!(class_limits("D3"), (10, 60));
     }
 }

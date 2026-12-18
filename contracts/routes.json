@@ -6274,7 +6274,29 @@
    "owner_target": "rust"
   },
   {
+   "method": "HEAD",
+   "path": "/cc/pool-share",
+   "aliases": [],
+   "group": "panel",
+   "node_impl": "lib/admin/pool-share.mjs",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
    "method": "GET",
+   "path": "/cc/pool-enter",
+   "aliases": [],
+   "group": "panel",
+   "node_impl": "lib/admin/pool-share.mjs",
+   "owner_default": "rust",
+   "owner_all": "rust",
+   "status": "ported",
+   "owner_target": "rust"
+  },
+  {
+   "method": "HEAD",
    "path": "/cc/pool-enter",
    "aliases": [],
    "group": "panel",

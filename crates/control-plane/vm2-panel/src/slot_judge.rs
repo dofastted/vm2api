@@ -12,6 +12,7 @@
 
 use crate::slot_archive::{is_quarantined, is_retiring, lifecycle_view};
 use crate::slot_retire::{RetireOptions, SlotRetirer};
+use crate::store::SettingsStore;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
@@ -25,7 +26,6 @@ use vm2_slot::schedule_state::{
     apply_clear_unschedulable, apply_schedule_off, apply_unschedulable,
 };
 use vm2_slot::vm_file::Patch;
-use vm2_store::repos::settings::SettingsRepo;
 
 const BREAKER_WINDOW_MS: i64 = 60 * 60 * 1000;
 
@@ -36,7 +36,7 @@ pub trait SlotJudgeRuntime: Send + Sync {
     async fn unrest_node(&self, vm_id: &str);
     async fn probe_slot(&self, vm_id: &str) -> Value;
     async fn refresh_slot(&self, vm_id: &str) -> Value;
-    fn record_event(&self, event: Value);
+    async fn record_event(&self, event: Value);
 }
 
 #[derive(Clone, Debug)]
@@ -330,7 +330,7 @@ struct JudgeInner {
 
 pub struct SlotJudge {
     lifecycle: Arc<SlotLifecycle>,
-    settings: SettingsRepo,
+    settings: Arc<dyn SettingsStore>,
     runtime: Arc<dyn SlotJudgeRuntime>,
     retirer: Option<Arc<SlotRetirer>>,
     running: AtomicBool,
@@ -340,7 +340,7 @@ pub struct SlotJudge {
 impl SlotJudge {
     pub fn new(
         lifecycle: Arc<SlotLifecycle>,
-        settings: SettingsRepo,
+        settings: Arc<dyn SettingsStore>,
         runtime: Arc<dyn SlotJudgeRuntime>,
         retirer: Option<Arc<SlotRetirer>>,
     ) -> Self {
@@ -445,8 +445,15 @@ impl SlotJudge {
         g.breaker_tripped
     }
 
-    /// Manually quarantine a slot.
-    pub fn quarantine(&self, id: &str, actor: &str, note: Option<&str>) -> Value {
+    /// Quarantine a slot (manual operator quarantine sets `manual: true`; automated judge sets `manual: false`).
+    pub async fn quarantine_with_mode(
+        &self,
+        id: &str,
+        actor: &str,
+        reason: &str,
+        note: Option<&str>,
+        manual: bool,
+    ) -> Value {
         let Some(vm) = self.read_vm(id) else {
             return json!({ "ok": false, "status": 404, "code": "vm_not_found", "error": "vm not found" });
         };
@@ -458,7 +465,8 @@ impl SlotJudge {
         let lc_val = json!({
             "state": "quarantined",
             "since": now_iso,
-            "reason": "manual_quarantine",
+            "reason": reason,
+            "manual": manual,
             "note": note,
             "actor": actor,
             "evidence": vm.pointer("/lifecycle/evidence").cloned().unwrap_or_else(|| json!([])),
@@ -469,17 +477,164 @@ impl SlotJudge {
             let _ = apply_unschedulable(rec, "quarantined", note.map(JsValue::from), now);
             Patch::Mutated
         });
-        self.runtime.record_event(json!({
-            "slotId": id,
-            "eventType": "slot_quarantined",
-            "actor": actor,
-            "reason": "manual_quarantine",
-            "detail": note,
-        }));
+        self.runtime
+            .record_event(json!({
+                "slotId": id,
+                "eventType": "lifecycle_quarantined",
+                "actor": actor,
+                "reason": reason,
+                "detail": note,
+                "meta": { "manual": manual },
+            }))
+            .await;
         json!({ "ok": true, "lifecycle": lc_val })
     }
 
-    /// Restore a quarantined slot back to active (optional `dry_run` checks probe without mutating).
+    /// Manually quarantine a slot.
+    pub async fn quarantine(&self, id: &str, actor: &str, note: Option<&str>) -> Value {
+        self.quarantine_with_mode(id, actor, "manual_quarantine", note, true)
+            .await
+    }
+
+    /// Recheck a quarantined slot using the method its death reason allows (`slot-judge.mjs:316-359`).
+    pub async fn recheck(&self, vm: &Value) -> Value {
+        const REFRESH_CHECKED: &[&str] = &[
+            "oauth_revoked",
+            "oauth_refresh_failed",
+            "oauth_invalid_grant",
+            "refresh_failed",
+            "invalid_grant",
+            "token_revoked",
+        ];
+        const ACCOUNT_LEVEL: &[&str] = &[
+            "account_disabled",
+            "account_suspended",
+            "permanent_ban",
+            "org_disabled",
+            "organization_disabled",
+            "ban_suspected",
+        ];
+
+        let id = str_at(vm, "/id");
+        let reason = vm
+            .pointer("/lifecycle/reason")
+            .or_else(|| vm.pointer("/unschedulable/reason"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let manual = vm
+            .pointer("/lifecycle/manual")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_codex = vm.get("platform").and_then(Value::as_str) == Some("openai")
+            || vm.get("codex_kernel").and_then(Value::as_bool) == Some(true);
+        let method = if !manual && !is_codex && REFRESH_CHECKED.contains(&reason) {
+            "refresh"
+        } else {
+            "probe"
+        };
+        let done_at = crate::jscompat_local::iso_from_ms(self.now_ms());
+
+        if method == "refresh"
+            && vm
+                .pointer("/claude/refresh_error_detail/exclusive")
+                .and_then(Value::as_bool)
+                == Some(true)
+        {
+            let code = vm
+                .pointer("/claude/refresh_error_detail/code")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let msg = vm
+                .pointer("/claude/refresh_error_detail/message")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let lower = format!("{code} {msg}").to_ascii_lowercase();
+            if lower.contains("invalid_grant")
+                || lower.contains("revoked")
+                || lower.contains("refresh_token")
+            {
+                return json!({
+                    "method": method,
+                    "result": "dead",
+                    "done_at": done_at,
+                    "death_level": "token",
+                    "detail": format!("refresh_error: {code} {msg}").trim().chars().take(512).collect::<String>(),
+                });
+            }
+        }
+
+        let r = if method == "refresh" {
+            self.runtime.refresh_slot(&id).await
+        } else {
+            self.runtime.probe_slot(&id).await
+        };
+        let ok = r.get("ok").and_then(Value::as_bool).unwrap_or(false);
+        let inconclusive = r
+            .get("inconclusive")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let exclusive = r.get("exclusive").and_then(Value::as_bool).unwrap_or(false);
+        let code = r.get("code").and_then(Value::as_str).unwrap_or("");
+        let err = r
+            .get("error")
+            .and_then(|v| {
+                v.as_str()
+                    .or_else(|| v.get("message").and_then(Value::as_str))
+                    .or_else(|| v.get("code").and_then(Value::as_str))
+            })
+            .unwrap_or("");
+        let text: String = format!("{code} {err}").trim().chars().take(512).collect();
+        let lower = text.to_ascii_lowercase();
+
+        let result = if ok && !inconclusive {
+            "alive"
+        } else if inconclusive {
+            "inconclusive"
+        } else if method == "refresh"
+            && (lower.contains("invalid_grant")
+                || lower.contains("revoked")
+                || lower.contains("refresh_token"))
+        {
+            if exclusive { "dead" } else { "inconclusive" }
+        } else if method == "probe" && !reason.is_empty() {
+            let needle = reason
+                .strip_prefix("oauth_")
+                .unwrap_or(reason)
+                .to_ascii_lowercase();
+            let death_match = lower.contains(&needle)
+                || lower.contains("account_disabled")
+                || lower.contains("account_suspended")
+                || lower.contains("permanent_ban")
+                || lower.contains("organization_disabled")
+                || lower.contains("invalid_grant")
+                || lower.contains("revoked");
+            if death_match { "dead" } else { "inconclusive" }
+        } else {
+            "inconclusive"
+        };
+
+        let mut out = json!({
+            "method": method,
+            "result": result,
+            "done_at": done_at,
+            "detail": if text.is_empty() { Value::Null } else { json!(text) },
+        });
+        if result == "dead"
+            && let Some(m) = out.as_object_mut()
+        {
+            let level = if ACCOUNT_LEVEL.contains(&reason) {
+                "account"
+            } else {
+                "token"
+            };
+            m.insert("death_level".into(), json!(level));
+        }
+        out
+    }
+
+    /// Restore a quarantined slot back to active (`slot-judge.mjs:667-677`).
+    /// Requires a passing recheck (`result == "alive"`, or manual quarantine with `result != "dead"`);
+    /// returns 409 `recheck_failed` without mutating scheduling state when recheck fails.
     pub async fn restore(&self, id: &str, actor: &str, dry_run: bool) -> Value {
         let Some(vm) = self.read_vm(id) else {
             return json!({ "ok": false, "status": 404, "code": "vm_not_found", "error": "vm not found" });
@@ -487,7 +642,27 @@ impl SlotJudge {
         if is_retiring(&vm) {
             return json!({ "ok": false, "status": 409, "code": "slot_retiring", "error": "slot is retiring" });
         }
-        let recheck = self.runtime.probe_slot(id).await;
+        if !is_quarantined(&vm) {
+            return json!({ "ok": false, "status": 409, "code": "not_quarantined", "error": "slot is not quarantined" });
+        }
+        let recheck = self.recheck(&vm).await;
+        let result = recheck
+            .get("result")
+            .and_then(Value::as_str)
+            .unwrap_or("inconclusive");
+        let manual = vm
+            .pointer("/lifecycle/manual")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if result != "alive" && !(manual && result != "dead") {
+            return json!({
+                "ok": false,
+                "status": 409,
+                "code": "recheck_failed",
+                "error": "slot recheck failed; quarantine retained",
+                "recheck": recheck,
+            });
+        }
         if dry_run {
             return json!({ "ok": true, "dry_run": true, "recheck": recheck });
         }
@@ -496,7 +671,7 @@ impl SlotJudge {
         let lc_val = json!({
             "state": "active",
             "since": now_iso,
-            "reason": "restored",
+            "reason": "operator_restore",
             "actor": actor,
             "evidence": vm.pointer("/lifecycle/evidence").cloned().unwrap_or_else(|| json!([])),
         });
@@ -508,12 +683,15 @@ impl SlotJudge {
             Patch::Mutated
         });
         self.runtime.unrest_node(id).await;
-        self.runtime.record_event(json!({
-            "slotId": id,
-            "eventType": "slot_restored",
-            "actor": actor,
-            "reason": "restored",
-        }));
+        self.runtime
+            .record_event(json!({
+                "slotId": id,
+                "eventType": "lifecycle_active",
+                "actor": actor,
+                "reason": "operator_restore",
+                "meta": { "from": "quarantined", "to": "active", "recheck": recheck },
+            }))
+            .await;
         json!({ "ok": true, "lifecycle": lc_val, "recheck": recheck })
     }
 
@@ -679,7 +857,15 @@ impl SlotJudge {
             if verdict.class == "terminal" && !is_quarantined(&vm) && !is_retiring(&vm) {
                 let tripped = self.record_incident_and_check_breaker(total, started);
                 if !tripped && auto_quarantine {
-                    let _ = self.quarantine(id, "slot-judge", verdict.reason.as_deref());
+                    let _ = self
+                        .quarantine_with_mode(
+                            id,
+                            "slot-judge",
+                            verdict.reason.as_deref().unwrap_or("terminal"),
+                            verdict.detail.as_deref(),
+                            false,
+                        )
+                        .await;
                 }
                 if !tripped
                     && auto_retire_mode == "account_level"
@@ -693,6 +879,7 @@ impl SlotJudge {
                                 actor: "slot-judge".into(),
                                 source: "auto_retire".into(),
                                 force: false,
+                                skip_drain: false,
                                 drain_timeout_sec: 15,
                             },
                         )
@@ -744,5 +931,94 @@ mod tests {
             "claude": { "email": "c@b.com", "has_access": true }
         });
         assert_eq!(classify_slot(&off, None).class, "control_lock");
+    }
+
+    #[tokio::test]
+    async fn p1_4_restore_rejects_failed_probe_with_409_and_persists_events() {
+        use crate::store::MemorySettings;
+        use std::sync::atomic::AtomicBool;
+
+        struct StubJudgeRt {
+            probe_ok: AtomicBool,
+            events: Mutex<Vec<Value>>,
+        }
+        #[async_trait]
+        impl SlotJudgeRuntime for StubJudgeRt {
+            async fn live_nodes(&self) -> HashMap<String, Value> {
+                HashMap::new()
+            }
+            async fn unrest_node(&self, _vm_id: &str) {}
+            async fn probe_slot(&self, vm_id: &str) -> Value {
+                if self.probe_ok.load(Ordering::Acquire) {
+                    json!({ "ok": true, "slot_id": vm_id })
+                } else {
+                    json!({ "ok": false, "code": "account_disabled", "error": "account disabled", "slot_id": vm_id })
+                }
+            }
+            async fn refresh_slot(&self, vm_id: &str) -> Value {
+                json!({ "ok": false, "code": "invalid_grant", "exclusive": true, "slot_id": vm_id })
+            }
+            async fn record_event(&self, event: Value) {
+                self.events.lock().push(event);
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("vm2-judge-p1-4-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let vms = tmp.join("vms");
+        std::fs::create_dir_all(&vms).unwrap();
+        std::fs::write(
+            vms.join("vm-q1.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": "vm-q1",
+                "status": "running",
+                "claude": { "email": "q1@example.com", "authenticated": true }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let lc =
+            crate::handlers::slots::credw::refresh::admin_refresh_tests::stub_lifecycle_for_test(
+                &tmp,
+            );
+        let rt = Arc::new(StubJudgeRt {
+            probe_ok: AtomicBool::new(false),
+            events: Mutex::new(Vec::new()),
+        });
+        let judge = SlotJudge::new(lc, Arc::new(MemorySettings::default()), rt.clone(), None);
+
+        // Quarantine slot (automated non-manual quarantine with account_disabled).
+        let q = judge
+            .quarantine_with_mode("vm-q1", "slot-judge", "account_disabled", None, false)
+            .await;
+        assert_eq!(q["ok"], json!(true));
+        assert_eq!(rt.events.lock().len(), 1);
+        assert_eq!(
+            rt.events.lock()[0]["eventType"],
+            json!("lifecycle_quarantined")
+        );
+
+        // Restore with failing upstream probe MUST return 409 recheck_failed and KEEP quarantine!
+        let fail_res = judge.restore("vm-q1", "op", false).await;
+        assert_eq!(fail_res["ok"], json!(false));
+        assert_eq!(fail_res["status"], json!(409));
+        assert_eq!(fail_res["code"], json!("recheck_failed"));
+        let vm_after_fail = judge.read_vm("vm-q1").unwrap();
+        assert!(
+            is_quarantined(&vm_after_fail),
+            "slot must remain quarantined on failed probe"
+        );
+
+        // Once upstream probe passes, restore transitions to active and records lifecycle_active event!
+        rt.probe_ok.store(true, Ordering::Release);
+        let ok_res = judge.restore("vm-q1", "op", false).await;
+        assert_eq!(ok_res["ok"], json!(true));
+        let vm_after_ok = judge.read_vm("vm-q1").unwrap();
+        assert!(!is_quarantined(&vm_after_ok));
+        assert_eq!(rt.events.lock().len(), 2);
+        assert_eq!(rt.events.lock()[1]["eventType"], json!("lifecycle_active"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

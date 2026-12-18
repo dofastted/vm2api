@@ -239,7 +239,7 @@ pub async fn lifecycle_slot_quarantine(
     }
     let body = read_json_body_or_empty(body, 8192).await;
     let note = body.get("note").and_then(Value::as_str);
-    let r = b.judge.quarantine(&id, &actor_of(&auth), note);
+    let r = b.judge.quarantine(&id, &actor_of(&auth), note).await;
     if r.get("ok").and_then(Value::as_bool) == Some(false) {
         let st = r.get("status").and_then(Value::as_u64).unwrap_or(409) as u16;
         return json(
@@ -249,6 +249,7 @@ pub async fn lifecycle_slot_quarantine(
                 "error": {
                     "code": r.get("code").and_then(Value::as_str).unwrap_or("lifecycle_failed"),
                     "message": r.get("error").and_then(Value::as_str).unwrap_or("failed"),
+                    "recheck": r.get("recheck").cloned().unwrap_or(Value::Null),
                 }
             }),
         );
@@ -286,6 +287,7 @@ pub async fn lifecycle_slot_restore(
                 "error": {
                     "code": r.get("code").and_then(Value::as_str).unwrap_or("lifecycle_failed"),
                     "message": r.get("error").and_then(Value::as_str).unwrap_or("failed"),
+                    "recheck": r.get("recheck").cloned().unwrap_or(Value::Null),
                 }
             }),
         );
@@ -313,6 +315,10 @@ pub async fn lifecycle_slot_retire(
     }
     let body = read_json_body_or_empty(body, 8192).await;
     let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let skip_drain = body
+        .get("skip_drain")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let out = b
         .retirer
         .retire_now(
@@ -321,6 +327,7 @@ pub async fn lifecycle_slot_retire(
                 actor: actor_of(&auth),
                 source: "lifecycle_page".into(),
                 force,
+                skip_drain,
                 drain_timeout_sec: DEFAULT_DRAIN_TIMEOUT_SEC,
             },
         )
@@ -406,6 +413,7 @@ pub async fn lifecycle_retire_batch(
                     actor: actor.clone(),
                     source: "lifecycle_batch".into(),
                     force: false,
+                    skip_drain: false,
                     drain_timeout_sec: DEFAULT_DRAIN_TIMEOUT_SEC,
                 },
             )
@@ -511,6 +519,7 @@ pub async fn lifecycle_reconcile_fix(State(state): State<PanelState>, body: Body
         .map(|arr| {
             arr.iter()
                 .filter_map(Value::as_str)
+                .filter(|c| crate::slot_reconciler::AUTOFIX_CLASSES.contains(c))
                 .map(str::to_owned)
                 .collect()
         })
@@ -637,6 +646,10 @@ pub async fn vm_retire(
     }
     let body = read_json_body_or_empty(body, 8192).await;
     let force = body.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let skip_drain = body
+        .get("skip_drain")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let drain_timeout_sec = body
         .get("drain_timeout_sec")
         .and_then(Value::as_u64)
@@ -653,6 +666,7 @@ pub async fn vm_retire(
                     .unwrap_or("panel_retire")
                     .to_owned(),
                 force,
+                skip_drain,
                 drain_timeout_sec,
             },
         )

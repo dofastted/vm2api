@@ -92,12 +92,17 @@ impl Default for PoolHubTiming {
     }
 }
 
-/// A tenant viewer (`role === 'user'`): cache key `user:<id>` and the owner passed to
-/// [`VisibleSlots::visible_vm_ids`].
+/// A scoped SSE subscriber (`user`, `pool_viewer`, or `gemini_viewer`):
+/// - `role == user`: cache key `user:<id>` and `owner` passed to [`VisibleSlots::visible_vm_ids`].
+/// - `role == pool_viewer` / `gemini_viewer`: explicit `allowlist` + `hide_proxies = true` so
+///   initial snapshots and every subsequent `seats` / `proxy` / `quota` update never leak
+///   unscoped slots or proxy infrastructure metadata.
 #[derive(Clone, Debug)]
 pub struct TenantView {
     pub cache_key: String,
     pub owner: Option<String>,
+    pub allowlist: Option<Arc<HashSet<String>>>,
+    pub hide_proxies: bool,
 }
 
 impl TenantView {
@@ -105,6 +110,17 @@ impl TenantView {
         Self {
             cache_key: format!("user:{}", user_id.unwrap_or("")),
             owner: user_id.map(str::to_owned),
+            allowlist: None,
+            hide_proxies: false,
+        }
+    }
+
+    pub fn for_viewer(role_key: &str, allowed_vm_ids: HashSet<String>) -> Self {
+        Self {
+            cache_key: format!("viewer:{role_key}"),
+            owner: None,
+            allowlist: Some(Arc::new(allowed_vm_ids)),
+            hide_proxies: true,
         }
     }
 }
@@ -326,6 +342,9 @@ impl Shared {
 
     /// `resolveSubscriberVisible(sub, now)`.
     fn visible_for(&self, tenant: &TenantView, now: i64) -> Arc<HashSet<String>> {
+        if let Some(ref set) = tenant.allowlist {
+            return Arc::clone(set);
+        }
         let slots = &self.visible_slots;
         self.visible.get_or_load(
             &tenant.cache_key,
@@ -387,6 +406,7 @@ impl Shared {
             None => admin
                 .get_or_insert_with(|| sse_event("proxy", &json!({ "proxies": raw, "ts": now })))
                 .clone(),
+            Some(t) if t.hide_proxies => sse_event("proxy", &json!({ "proxies": {}, "ts": now })),
             Some(t) => {
                 let visible = self.visible_for(t, now);
                 let scoped = scope_by_visible(&raw, Some(&visible));

@@ -1360,9 +1360,21 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
         vm_store: i.slots.vm_store.clone(),
     }))
     .gemini_panel_envs(Arc::new(GeminiPanelLoader(i.gemini_panel.clone())))
+    .afo_meta_on_change({
+        let gw_store = i.gateway_store.clone();
+        Arc::new(move || {
+            let s = gw_store.clone();
+            Box::pin(async move {
+                if let Err(e) = s.runtime_view.refresh_afo_runtime_from_db().await {
+                    tracing::warn!(error = %e, "synchronous afo runtime refresh after key meta write failed");
+                }
+            })
+        })
+    })
     .slot_lifecycle(crate::cp_wire::slot_lifecycle::build_slot_lifecycle_bundle(
         i.slots.clone(),
         i.host.clone(),
+        i.p6r.clone(),
         i.store.clone(),
         i.engine.clone(),
         i.data_dir.clone(),

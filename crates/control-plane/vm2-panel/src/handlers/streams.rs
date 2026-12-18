@@ -35,8 +35,18 @@ async fn pool_stream(
     Extension(auth): Extension<AuthContext>,
 ) -> Response {
     let identity = auth.identity();
-    let tenant =
-        (identity.role == PanelRole::User).then(|| TenantView::for_user(auth.user_id.as_deref()));
+    let tenant = match identity.role {
+        PanelRole::User => Some(TenantView::for_user(auth.user_id.as_deref())),
+        PanelRole::PoolViewer => {
+            let scope = crate::pool_share::pool_viewer_scope(&state).await;
+            Some(TenantView::for_viewer("pool_viewer", scope.vm_ids))
+        }
+        PanelRole::GeminiViewer => Some(TenantView::for_viewer(
+            "gemini_viewer",
+            std::collections::HashSet::new(),
+        )),
+        PanelRole::Admin | PanelRole::Super => None,
+    };
     let ticket = state.streams.register();
     let sub = state.pool_stream.subscribe(tenant);
     sse_raw_response(ticket, sub.into_stream())

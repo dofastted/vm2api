@@ -673,24 +673,26 @@ pub async fn gate(State(state): State<PanelState>, mut req: Request, next: Next)
         }
     }
 
+    let is_mutating = matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
     if res.status().as_u16() < 400 {
-        if let Ok(plan) = mutation_plan(&method, &path) {
-            let sync = should_sync_scheduler(&method, &path);
-            if plan.is_some() || sync {
-                state
-                    .mutations
-                    .on_mutation(&method, &path, plan.as_ref(), sync);
+        let (plan, sync) = match mutation_plan(&method, &path) {
+            Ok(p) => (p, should_sync_scheduler(&method, &path)),
+            Err(_) => (None, false),
+        };
+        if plan.is_some() || sync || is_mutating {
+            state
+                .mutations
+                .on_mutation(&method, &path, plan.as_ref(), sync);
+        }
+        if let (Some(p), Some(d)) = (plan.as_ref(), state.data.as_ref()) {
+            if p.namespaces.contains(&"panel") {
+                d.key_list_cache.clear();
             }
-            if let (Some(p), Some(d)) = (plan.as_ref(), state.data.as_ref()) {
-                if p.namespaces.contains(&"panel") {
-                    d.key_list_cache.clear();
-                }
-            }
-            // P6: the slot list SWR lives in-process (`invalidateNamespaces(['panel', ...])`).
-            if let (Some(p), Some(slots)) = (plan.as_ref(), state.slots.as_ref()) {
-                if p.namespaces.contains(&"panel") {
-                    slots.list_cache.invalidate();
-                }
+        }
+        // P6: the slot list SWR lives in-process (`invalidateNamespaces(['panel', ...])`).
+        if let (Some(p), Some(slots)) = (plan.as_ref(), state.slots.as_ref()) {
+            if p.namespaces.contains(&"panel") {
+                slots.list_cache.invalidate();
             }
         }
     }

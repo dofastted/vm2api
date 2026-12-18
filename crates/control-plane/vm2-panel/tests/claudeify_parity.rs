@@ -6,7 +6,7 @@
 //! - Group D: `reset_priority` defaults to `false` when omitted.
 //! - Group E: `afo_key_meta` CRUD + archive + buyer fail-closed + `aggregate_catalog_with_endpoints`.
 
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::Arc;
 use vm2_panel::acl::{PanelRole, authorize_panel_route, normalize_panel_role};
 use vm2_panel::afo_key_meta::{
@@ -185,7 +185,7 @@ async fn group_e_afo_key_meta_store_archive_and_suppliers_catalog() {
     .unwrap();
     assert!(parsed.present);
     let meta = parsed.meta.unwrap();
-    let saved = store.set("key-1", &meta).await.unwrap();
+    let saved = store.set("key-1", &meta).await.unwrap().unwrap();
     assert_eq!(saved["role"], json!("buyer"));
     assert_eq!(saved["afo_user_id"], json!("buyer-42"));
     assert_eq!(
@@ -203,9 +203,9 @@ async fn group_e_afo_key_meta_store_archive_and_suppliers_catalog() {
     assert_eq!(attached["exclude_from_consumption"], json!(false));
 
     // Archive removes from active map while preserving historical attribution in archive map.
-    store.archive("key-1").await;
-    assert!(store.get("key-1").await.is_none());
-    let with_arch = store.get_all_map(true).await;
+    store.archive("key-1").await.unwrap();
+    assert!(store.get("key-1").await.unwrap().is_none());
+    let with_arch = store.get_all_map(true).await.unwrap();
     assert_eq!(with_arch["key-1"]["archived"], json!(true));
     assert_eq!(with_arch["key-1"]["role"], json!("buyer"));
 
@@ -247,4 +247,420 @@ fn group_e_usage_logs_view_keys_scope_predicate() {
     assert!(vm2_store::usage_logs_view::owner_key_scope("user-1").is_none());
     let empty_scope = vm2_store::usage_logs_view::owner_key_scope("keys:").unwrap();
     assert!(empty_scope.is_empty());
+}
+
+// ============================================================================
+// Round 1 Review Regression Tests (P0, P1-1..P1-7, P2-2)
+// ============================================================================
+
+#[test]
+fn p1_2_reconciler_exact_node_classes_and_unsafe_guards() {
+    use std::collections::HashSet;
+    use vm2_panel::slot_reconciler::{
+        AUTOFIX_CLASSES, SlotReconciler, fixable_item, scan_unsafe_reason,
+    };
+
+    // E1 is NEVER in AUTOFIX_CLASSES and NEVER fixable.
+    assert!(!AUTOFIX_CLASSES.contains(&"E1"));
+    let mut db_row_ids = HashSet::new();
+    db_row_ids.insert("vm-pg-only".to_owned());
+
+    let e1 = json!({
+        "check": "E1",
+        "kind": "db_row_without_file",
+        "id": "vm-pg-only",
+    });
+    assert!(!fixable_item(&e1, &db_row_ids));
+
+    // D1 MUST NOT fix rows whose slot id is in E1 db_row_ids.
+    let d1_for_e1 = json!({
+        "check": "D1",
+        "id": "vm-pg-only",
+        "table": "quota_snapshots",
+    });
+    assert!(!fixable_item(&d1_for_e1, &db_row_ids));
+
+    // D1 for a non-E1 non-Gemini slot IS fixable; Gemini slot is NOT.
+    let d1_ok = json!({
+        "check": "D1",
+        "id": "vm-gone-1",
+        "table": "quota_snapshots",
+    });
+    assert!(fixable_item(&d1_ok, &db_row_ids));
+    let d1_gem = json!({
+        "check": "D1",
+        "id": "gemini-env-1",
+        "table": "quota_snapshots",
+    });
+    assert!(!fixable_item(&d1_gem, &db_row_ids));
+
+    // A1 is keyed per (proxy_id, vm_id) and fixable.
+    let a1 = json!({ "check": "A1", "id": "px-1", "vm_id": "vm-missing" });
+    assert!(fixable_item(&a1, &db_row_ids));
+    assert_eq!(SlotReconciler::item_key(&a1), "A1|px-1|vm-missing");
+
+    // H1 is archive pruning, A2 requires host == "local".
+    assert!(fixable_item(
+        &json!({ "check": "H1", "id": "archive" }),
+        &db_row_ids
+    ));
+    assert!(fixable_item(
+        &json!({ "check": "A2", "id": "px-1", "host": "local" }),
+        &db_row_ids
+    ));
+    assert!(!fixable_item(
+        &json!({ "check": "A2", "id": "px-1", "host": "remote-node" }),
+        &db_row_ids
+    ));
+
+    // Zero-inventory and sudden >20% drop both trigger scan_unsafe (no item-count threshold bypass).
+    assert_eq!(scan_unsafe_reason(0, None), Some("no_slots_read"));
+    assert_eq!(scan_unsafe_reason(0, Some(10)), Some("no_slots_read"));
+    assert_eq!(scan_unsafe_reason(7, Some(10)), Some("slot_count_dropped"));
+    assert_eq!(scan_unsafe_reason(8, Some(10)), None);
+    assert_eq!(scan_unsafe_reason(10, None), None);
+}
+
+#[test]
+fn p1_3_archive_slot_from_package_requires_expected_credential() {
+    use vm2_panel::slot_archive::{archive_slot_from_package, slot_expects_credential};
+
+    let tmp = std::env::temp_dir().join(format!("vm2-p1-3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    let vm_with_cred = json!({
+        "id": "vm-cred-1",
+        "claude": { "email": "alice@example.com", "authenticated": true }
+    });
+    assert!(slot_expects_credential(&vm_with_cred));
+
+    // Missing credential in exported package MUST fail instead of advancing with missing:["credential"].
+    let empty_pkg = json!({ "type": "vm2api-vm-package", "version": 2, "credential": null });
+    let err = archive_slot_from_package(
+        &tmp,
+        &vm_with_cred,
+        &empty_pkg,
+        None,
+        &json!({ "actor": "op" }),
+        true,
+        1_770_000_000_000,
+    )
+    .unwrap_err();
+    assert!(err.contains("archive_missing_credential"), "err={err}");
+
+    // Valid exported package with credential succeeds and writes SHA-256 verified package + credential + record.
+    let good_pkg = json!({
+        "type": "vm2api-vm-package",
+        "version": 2,
+        "credential": { "access_token": "tok-test", "refresh_token": "ref-test" }
+    });
+    let res = archive_slot_from_package(
+        &tmp,
+        &vm_with_cred,
+        &good_pkg,
+        None,
+        &json!({ "actor": "op" }),
+        true,
+        1_770_000_000_000,
+    )
+    .unwrap();
+    assert!(res.missing.is_empty());
+    assert!(res.credential_sha256.is_some());
+    assert!(res.dir.join("package.json").is_file());
+    assert!(res.dir.join("credential.pkg.json").is_file());
+    assert!(res.dir.join("record.json").is_file());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn p1_5_viewer_sse_scopes_seats_and_quotas_and_hides_proxies() {
+    use async_trait::async_trait;
+    use serde_json::Map;
+    use std::collections::HashSet;
+    use std::time::Duration;
+    use vm2_panel::streams::{
+        NoVisibleSlots, PoolHubTiming, PoolSeatSource, PoolStreamHub, SeatSnapshot, TenantView,
+    };
+
+    struct TestSource;
+    #[async_trait]
+    impl PoolSeatSource for TestSource {
+        fn has_live_runtime(&self) -> bool {
+            false
+        }
+        async fn seat_snapshot(&self) -> SeatSnapshot {
+            let mut seats = Map::new();
+            seats.insert("vm-allowed".into(), json!({ "inflight": 1 }));
+            seats.insert("vm-secret".into(), json!({ "inflight": 2 }));
+            SeatSnapshot {
+                seats,
+                ..Default::default()
+            }
+        }
+        fn has_proxy_pool(&self) -> bool {
+            true
+        }
+        fn proxy_status(&self) -> Map<String, Value> {
+            let mut m = Map::new();
+            m.insert(
+                "vm-allowed".into(),
+                json!({ "host": "10.0.0.1", "ok": true }),
+            );
+            m.insert(
+                "vm-secret".into(),
+                json!({ "host": "10.0.0.2", "ok": true }),
+            );
+            m
+        }
+    }
+
+    let hub = PoolStreamHub::new(
+        Arc::new(TestSource),
+        Arc::new(NoVisibleSlots),
+        Arc::new(|| 1_770_000_000_000),
+        PoolHubTiming {
+            throttle: Duration::from_millis(50),
+            poll: Duration::ZERO,
+            ping: Duration::ZERO,
+        },
+    );
+
+    let mut admin_sub = hub.subscribe(None);
+    let mut pv_sub = hub.subscribe(Some(TenantView::for_viewer(
+        "pool_viewer",
+        HashSet::from(["vm-allowed".to_owned()]),
+    )));
+    let mut gv_sub = hub.subscribe(Some(TenantView::for_viewer(
+        "gemini_viewer",
+        HashSet::new(),
+    )));
+
+    // 1. Initial proxy frames: admin sees both proxies; viewers see empty `{}` proxies!
+    let admin_px = String::from_utf8(admin_sub.recv().await.unwrap().to_vec()).unwrap();
+    let pv_px = String::from_utf8(pv_sub.recv().await.unwrap().to_vec()).unwrap();
+    let gv_px = String::from_utf8(gv_sub.recv().await.unwrap().to_vec()).unwrap();
+    assert!(admin_px.contains("10.0.0.1") && admin_px.contains("10.0.0.2"));
+    assert!(pv_px.contains("\"proxies\":{}") && !pv_px.contains("10.0.0."));
+    assert!(gv_px.contains("\"proxies\":{}") && !gv_px.contains("10.0.0."));
+
+    // 2. Initial seats frames: pool_viewer sees ONLY vm-allowed; gemini_viewer sees NEITHER!
+    let admin_seats = String::from_utf8(admin_sub.recv().await.unwrap().to_vec()).unwrap();
+    let pv_seats = String::from_utf8(pv_sub.recv().await.unwrap().to_vec()).unwrap();
+    let gv_seats = String::from_utf8(gv_sub.recv().await.unwrap().to_vec()).unwrap();
+    assert!(admin_seats.contains("vm-allowed") && admin_seats.contains("vm-secret"));
+    assert!(pv_seats.contains("vm-allowed") && !pv_seats.contains("vm-secret"));
+    assert!(!gv_seats.contains("vm-allowed") && !gv_seats.contains("vm-secret"));
+
+    // 3. Incremental quota update: vm-secret MUST NOT leak to pool_viewer or gemini_viewer.
+    let mut changes = Map::new();
+    changes.insert("vm-allowed".into(), json!({ "utilization_5h": 0.42 }));
+    changes.insert("vm-secret".into(), json!({ "utilization_5h": 0.99 }));
+    hub.push_quota(&changes);
+
+    let pv_q = String::from_utf8(pv_sub.recv().await.unwrap().to_vec()).unwrap();
+    assert!(pv_q.contains("vm-allowed") && !pv_q.contains("vm-secret"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), gv_sub.recv())
+            .await
+            .is_err(),
+        "gemini_viewer must not receive out-of-scope quota frames"
+    );
+}
+
+#[tokio::test]
+async fn p1_6_and_p2_2_pool_share_revoke_error_propagation_and_head_parity() {
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use http::{Method, Request, StatusCode};
+    use http_body_util::BodyExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tower::ServiceExt;
+    use vm2_panel::app::panel_app;
+    use vm2_panel::config::PanelConfig;
+    use vm2_panel::state::PanelStateBuilder;
+    use vm2_panel::store::{MemorySessions, MemoryUsers, SettingsStore, StoreError};
+
+    struct FailWriteSettings {
+        inner: MemorySettings,
+        fail_writes: AtomicBool,
+    }
+    #[async_trait]
+    impl SettingsStore for FailWriteSettings {
+        async fn get(&self, key: &str) -> Result<Option<serde_json::Value>, StoreError> {
+            self.inner.get(key).await
+        }
+        async fn set(
+            &self,
+            key: &str,
+            value: &serde_json::Value,
+            updated_at: &str,
+        ) -> Result<(), StoreError> {
+            if self.fail_writes.load(Ordering::Acquire) {
+                return Err(StoreError::Query("simulated pg write error".into()));
+            }
+            self.inner.set(key, value, updated_at).await
+        }
+        async fn remove(&self, key: &str) -> Result<(), StoreError> {
+            if self.fail_writes.load(Ordering::Acquire) {
+                return Err(StoreError::Query("simulated pg write error".into()));
+            }
+            self.inner.remove(key).await
+        }
+    }
+
+    let settings = Arc::new(FailWriteSettings {
+        inner: MemorySettings::default(),
+        fail_writes: AtomicBool::new(false),
+    });
+    let cfg = PanelConfig {
+        api_key: Some("mk-test-admin".into()),
+        ..PanelConfig::default()
+    };
+    let state = PanelStateBuilder::new(
+        cfg,
+        settings.clone(),
+        Arc::new(MemoryUsers::default()),
+        Arc::new(MemorySessions::default()),
+    )
+    .build();
+    let app = panel_app(state);
+
+    // P2-2: HEAD /cc/pool-share and /cc/pool-enter match GET headers with empty body.
+    for path in ["/cc/pool-share", "/cc/pool-enter"] {
+        let get_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let head_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::HEAD)
+                    .uri(path)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_res.status(), StatusCode::OK);
+        assert_eq!(head_res.status(), StatusCode::OK);
+        for hdr in [
+            "content-type",
+            "content-length",
+            "cache-control",
+            "content-security-policy",
+            "x-frame-options",
+            "x-content-type-options",
+            "referrer-policy",
+        ] {
+            assert_eq!(
+                head_res.headers().get(hdr),
+                get_res.headers().get(hdr),
+                "header mismatch for {hdr} on {path}"
+            );
+        }
+        let get_body = get_res.into_body().collect().await.unwrap().to_bytes();
+        let head_body = head_res.into_body().collect().await.unwrap().to_bytes();
+        assert!(!get_body.is_empty());
+        assert!(head_body.is_empty(), "HEAD {path} must return empty body");
+    }
+
+    // P1-6: revoke-all MUST return 500 and NOT advance not_before when settings write fails.
+    settings.fail_writes.store(true, Ordering::Release);
+    let rev_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/panel/pool-share/revoke-all")
+                .header("authorization", "Bearer mk-test-admin")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rev_res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let nb = settings.get("pool_share.not_before").await.unwrap();
+    assert!(nb.is_none(), "not_before must not advance on write failure");
+}
+
+#[tokio::test]
+async fn p1_7_afo_key_meta_concurrent_no_lost_update_and_error_propagation() {
+    use async_trait::async_trait;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use vm2_panel::store::{SettingsStore, StoreError};
+
+    struct ControllableSettings {
+        inner: MemorySettings,
+        fail_reads: AtomicBool,
+        fail_writes: AtomicBool,
+    }
+    #[async_trait]
+    impl SettingsStore for ControllableSettings {
+        async fn get(&self, key: &str) -> Result<Option<serde_json::Value>, StoreError> {
+            if self.fail_reads.load(Ordering::Acquire) {
+                return Err(StoreError::Query("simulated read failure".into()));
+            }
+            tokio::task::yield_now().await;
+            self.inner.get(key).await
+        }
+        async fn set(
+            &self,
+            key: &str,
+            value: &serde_json::Value,
+            updated_at: &str,
+        ) -> Result<(), StoreError> {
+            if self.fail_writes.load(Ordering::Acquire) {
+                return Err(StoreError::Query("simulated write failure".into()));
+            }
+            tokio::task::yield_now().await;
+            self.inner.set(key, value, updated_at).await
+        }
+        async fn remove(&self, key: &str) -> Result<(), StoreError> {
+            if self.fail_writes.load(Ordering::Acquire) {
+                return Err(StoreError::Query("simulated write failure".into()));
+            }
+            self.inner.remove(key).await
+        }
+    }
+
+    let settings = Arc::new(ControllableSettings {
+        inner: MemorySettings::default(),
+        fail_reads: AtomicBool::new(false),
+        fail_writes: AtomicBool::new(false),
+    });
+    let store = Arc::new(AfoKeyMetaStore::new(settings.clone(), None));
+
+    // 1. Concurrent writes to two distinct key IDs MUST NOT lost-update each other.
+    let m1 = json!({ "role": "buyer", "afo_user_id": "u-1", "format": "api" });
+    let m2 = json!({ "role": "buyer", "afo_user_id": "u-2", "format": "api" });
+    let (r1, r2) = tokio::join!(store.set("key-a", &m1), store.set("key-b", &m2));
+    assert!(r1.is_ok() && r2.is_ok());
+    assert!(store.get("key-a").await.unwrap().is_some());
+    assert!(store.get("key-b").await.unwrap().is_some());
+
+    // 2. Read failure MUST return Err (never collapse to empty map and overwrite!).
+    settings.fail_reads.store(true, Ordering::Release);
+    assert!(store.set("key-c", &m1).await.is_err());
+    settings.fail_reads.store(false, Ordering::Release);
+    assert!(store.get("key-a").await.unwrap().is_some());
+    assert!(store.get("key-b").await.unwrap().is_some());
+
+    // 3. Archive write failure MUST propagate Err without removing active metadata.
+    settings.fail_writes.store(true, Ordering::Release);
+    assert!(store.archive("key-a").await.is_err());
+    settings.fail_writes.store(false, Ordering::Release);
+    assert!(
+        store.get("key-a").await.unwrap().is_some(),
+        "active key meta must remain intact when archive write fails"
+    );
 }
