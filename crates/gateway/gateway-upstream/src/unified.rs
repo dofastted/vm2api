@@ -388,7 +388,10 @@ impl FailoverRunner {
             gemini_owner_scope_str,
             gemini_ban_model,
             gemini_ban_session_id,
-        } = match self.run_pre_dispatch_ingress(&ctx, inbound_proto, started_at, cancel_state)? {
+        } = match self
+            .run_pre_dispatch_ingress(&ctx, inbound_proto, started_at, cancel_state)
+            .await?
+        {
             pre_dispatch::PreDispatchIngressOutcome::ShortCircuit(outcome) => return Ok(outcome),
             pre_dispatch::PreDispatchIngressOutcome::Continue(state) => *state,
         };
