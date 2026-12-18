@@ -57,6 +57,7 @@ pub struct CpRoutesState {
     pub resync_wake: Option<Arc<Notify>>,
     pub http_direct: Client,
     pub codex_supervisor: Arc<CodexKernelSupervisor>,
+    pub(crate) codex_per_slot_refresher: Arc<crate::wiring::CodexPerSlotRefresher>,
     pub desktop: Option<Arc<vm2_hostports::desktop::SlotDesktop>>,
     pub handover: Arc<HandoverCoordinator>,
     pub cooldown_revalidator: Arc<CodexCooldownRevalidator>,

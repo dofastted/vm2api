@@ -142,6 +142,10 @@ pub struct NodeTelemetryUpdate {
     /// and suppress every later probe for that window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_official_probe: Option<bool>,
+    /// Original observation time of an in-process Codex probe or restart sample.
+    /// External telemetry cannot supply an ordering timestamp.
+    #[serde(skip)]
+    pub codex_quota_observed_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_memory_pressure: Option<bool>,
     /// 238 exhaustion_guard `continuing` band: only sessions already pinned to

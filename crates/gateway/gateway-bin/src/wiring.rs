@@ -1549,7 +1549,8 @@ impl RustTopologyController {
     }
 
     async fn sync_topology_locked(&self, reason: &str) -> bool {
-        let cur_engine_ver = self.inner.engine.config_snapshot().config_version();
+        let previous = self.inner.engine.config_snapshot();
+        let cur_engine_ver = previous.config_version();
         let next_ver = self
             .inner
             .version
@@ -1583,6 +1584,33 @@ impl RustTopologyController {
             config_snapshot: snap,
         });
         if res.ok && res.applied {
+            // Quota is omitted from regular telemetry. Seed only newly configured slots
+            // so a failed initial sync or a later import gets the same treatment as boot.
+            if self.inner.dataplane_platforms.codex {
+                let current = self.inner.engine.config_snapshot();
+                let slots = gathered.raw_by_id.iter().filter_map(|(id, vm)| {
+                    let key = format!("codex_vm:{id}");
+                    let node = current.get_node(&key)?;
+                    if previous
+                        .get_node(&key)
+                        .is_some_and(|old| old.account_session_key == node.account_session_key)
+                    {
+                        return None;
+                    }
+                    Some((vm.clone(), gathered.input.codex_runtime.get(id).cloned()))
+                });
+                let seeded = crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots(
+                    &self.inner.engine,
+                    slots,
+                    now_u64 as i64,
+                );
+                if seeded > 0 {
+                    info!(
+                        seeded,
+                        "[quota] persisted Codex readings seeded into the scheduler"
+                    );
+                }
+            }
             self.inner
                 .version
                 .store(res.config_version, Ordering::Release);
@@ -1697,9 +1725,12 @@ pub(crate) fn build_anthropic_quota_persist_hook(
 
 pub(crate) fn merge_codex_runtime_event(
     target: &mut CodexRuntimePersistEvent,
-    incoming: CodexRuntimePersistEvent,
+    mut incoming: CodexRuntimePersistEvent,
 ) {
-    target.observed_at_ms = target.observed_at_ms.max(incoming.observed_at_ms);
+    if incoming.observed_at_ms < target.observed_at_ms {
+        std::mem::swap(target, &mut incoming);
+    }
+    target.observed_at_ms = incoming.observed_at_ms;
     for (k, v) in incoming.extra_patch {
         target.extra_patch.insert(k, v);
     }
@@ -1756,6 +1787,15 @@ pub(crate) fn apply_codex_runtime_event_to_record(
         );
     if rec.vm_id.trim().is_empty() {
         rec.vm_id = ev.vm_id.to_string();
+    }
+    // The write-behind queue can drain after a newer explicit refresh committed.
+    if rec
+        .usage_updated_at
+        .as_deref()
+        .and_then(vm2_core::jscompat_local::time::date_parse)
+        .is_some_and(|at| at > ev.observed_at_ms as f64)
+    {
+        return (rec, false);
     }
     if !rec.extra.is_object() {
         rec.extra = Value::Object(Map::new());
@@ -2004,6 +2044,13 @@ impl CodexPerSlotRefresher {
         None
     }
 
+    pub(crate) fn slot_lock(&self, vm_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.locks
+            .entry(vm_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     pub(crate) async fn refresh_per_slot(&self, vm_id: &str) -> CodexAccessRefreshOutcome {
         let vm_id = vm_id.trim();
         if vm_id.is_empty() {
@@ -2016,11 +2063,7 @@ impl CodexPerSlotRefresher {
         let (pre_lock_access, _) =
             Self::first_account_tokens(&read_codex_accounts(&self.project_root, vm_id));
 
-        let lock = self
-            .locks
-            .entry(vm_id.to_owned())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone();
+        let lock = self.slot_lock(vm_id);
         let _guard = lock.lock().await;
 
         let mut accounts = read_codex_accounts(&self.project_root, vm_id);
@@ -2282,6 +2325,7 @@ pub struct WiredGatewayRuntime {
     pub price_catalog: Arc<PriceCatalog>,
     pub direct_dialer: Arc<ClusterDirectDialer>,
     pub agent_sessions: Arc<AgentSessionClient>,
+    pub(crate) codex_per_slot_refresher: Arc<CodexPerSlotRefresher>,
     engine: Arc<SchedulerEngine>,
     vm2_risk_engine: Arc<Vm2RiskEngine>,
     rust_topology_controller: Option<RustTopologyController>,
@@ -2459,7 +2503,7 @@ impl WiredGatewayRuntime {
         .with_observability(store.observability.clone())
         .with_codex_runtime_persist_hook(codex_runtime_persist_hook)
         .with_anthropic_quota_persist_hook(anthropic_quota_persist_hook)
-        .with_codex_per_slot_refresh_hook(codex_per_slot_refresher.as_hook());
+        .with_codex_per_slot_refresh_hook(Arc::clone(&codex_per_slot_refresher).as_hook());
         if let Some(ref gap_cli) = google_ai_plan_client {
             failover_builder = failover_builder.with_google_ai_plan_client(Arc::clone(gap_cli));
         }
@@ -2897,6 +2941,7 @@ impl WiredGatewayRuntime {
             price_catalog,
             direct_dialer,
             agent_sessions,
+            codex_per_slot_refresher,
             engine,
             vm2_risk_engine,
             rust_topology_controller,
@@ -3711,6 +3756,14 @@ mod tests {
         assert_eq!(
             row.extra["codex_primary_used_percent"],
             serde_json::json!(41.0)
+        );
+        pending.observed_at_ms = t0;
+        pending.used_5h_pct = Some(99.0);
+        let (after_late_write, _) = apply_codex_runtime_event_to_record(Some(row), &pending);
+        assert_eq!(after_late_write.used_5h_pct, Some(22.0));
+        assert_eq!(
+            after_late_write.usage_updated_at.as_deref(),
+            Some(observed.as_str())
         );
     }
 

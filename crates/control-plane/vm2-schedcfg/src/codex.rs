@@ -25,6 +25,7 @@ use vm2_core::jscompat_local::time::{date_parse, iso_millis};
 use vm2_core::jscompat_local::value::{
     delete as js_delete, object_like, set as js_set, spread as js_spread,
 };
+use vm2_sched_helpers::dataplane::window::parse_timestamp_ms;
 use vm2_sched_helpers::panel::slots::quota::parse_reset_ms;
 
 /// What one Codex slot contributes to the snapshot (same shape as [`crate::claude::SlotOut`]).
@@ -35,12 +36,23 @@ pub struct CodexOut {
     pub auto_tier_part: Option<String>,
 }
 
-fn codex_chatgpt_account_session_key(vm: &Value) -> Option<String> {
-    let id = vm
-        .pointer("/codex/chatgpt_account_id")
+// `codex_summary_overlay` carries the account as `org_uuid` before the first runtime
+// write. The first probe must not change the identity of an already active node.
+fn codex_account_id(vm: &Value) -> Option<&str> {
+    vm.pointer("/codex/chatgpt_account_id")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            vm.get("org_uuid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn codex_chatgpt_account_session_key(vm: &Value) -> Option<String> {
+    let id = codex_account_id(vm)?;
     use sha2::{Digest, Sha256};
     Some(format!("openai:{:x}", Sha256::digest(id.as_bytes())))
 }
@@ -446,6 +458,26 @@ fn to_iso(ms: Js<'_>) -> Value {
     iso_millis(x.min(8.64e15)).map_or(Value::Null, Value::String)
 }
 
+/// Slot records predating the stored usage view may have only `extra`. A file write
+/// can also succeed while the corresponding database update fails.
+pub fn codex_usage_source(vm: &Value) -> Option<&Value> {
+    let extra = vm
+        .pointer("/codex/extra")
+        .or_else(|| vm.get("codex_extra"))
+        .filter(|e| has_keys(Some(e)));
+    let usage = vm.pointer("/codex/usage").or_else(|| vm.get("codex_usage"));
+    if usage.and_then(usage_time) > extra.and_then(usage_time) {
+        return usage;
+    }
+    extra.or(usage)
+}
+
+fn usage_time(value: &Value) -> Option<f64> {
+    parse_timestamp_ms(value.get("codex_usage_updated_at"))
+        .or_else(|| parse_timestamp_ms(value.pointer("/snapshot/updated_at")))
+        .or_else(|| parse_timestamp_ms(value.get("updated_at")))
+}
+
 /// `mergeCodexRuntimeIntoVm(vm, rt)` (pool/codex-runtime-store.mjs:129): the pure overlay of the
 /// live `codex_slot_runtime` record (see [`build_codex_node`] for its shape) onto a raw record or a
 /// `summarizeVm()` summary. `now` is the clock `buildCodexUsageView` reads (`Date.now()` in Node).
@@ -459,9 +491,23 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     }
     let r = Some(rt);
     let v = Some(vm);
+    if let (Some(vm_account), Some(rt_account)) = (
+        codex_account_id(vm),
+        rt.get("chatgpt_account_id")
+            .and_then(Value::as_str)
+            .map(str::trim),
+    ) && !rt_account.is_empty()
+        && vm_account != rt_account
+    {
+        return vm.clone();
+    }
     let rt_extra = prop(r, "extra");
+    let file_source = codex_usage_source(vm);
+    let runtime_time = rt_extra
+        .and_then(usage_time)
+        .or_else(|| parse_timestamp_ms(rt.get("usage_updated_at")));
     let has_authoritative_usage =
-        !is_nullish(prop(r, "usage_updated_at")) || (truthy(rt_extra) && has_keys(rt_extra));
+        has_keys(rt_extra) && runtime_time >= file_source.and_then(usage_time);
     let mut merged_extra = if has_authoritative_usage {
         js_spread(rt_extra.filter(|x| truthy(Some(x))))
     } else {
@@ -470,6 +516,12 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
                 .filter(|x| truthy(Some(x))),
         )
     };
+    if has_authoritative_usage
+        && !truthy(merged_extra.get("codex_usage_updated_at"))
+        && let Some(at) = rt.get("usage_updated_at").filter(|at| !at.is_null())
+    {
+        js_set(&mut merged_extra, "codex_usage_updated_at", at.clone());
+    }
     if !is_nullish(prop(r, "limited_until_ms")) && !truthy(merged_extra.get("codex_limited_until"))
     {
         js_set(
@@ -480,12 +532,10 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
     }
     let merged_extra_has_keys = !merged_extra.is_empty();
     let merged_extra = Value::Object(merged_extra);
-    let usage = if merged_extra_has_keys {
+    let usage = if has_authoritative_usage && merged_extra_has_keys {
         build_codex_usage_view(Some(&extra_to_codex_snapshot(Some(&merged_extra))), now)
     } else {
-        let src = crate::js::or(path(v, &["codex", "usage"]), prop(v, "codex_usage"))
-            .filter(|x| truthy(Some(x)));
-        build_codex_usage_view(src, now)
+        build_codex_usage_view(file_source, now)
     };
     let empty = json!({});
     let quota = prop(Some(&usage), "quota")
@@ -521,7 +571,10 @@ pub fn merge_codex_runtime_into_vm(vm: &Value, rt: Option<&Value>, now: f64) -> 
             Some(c) => js_set(&mut next_codex, "credits", c.clone()),
             None => js_delete(&mut next_codex, "credits"),
         }
-    } else if let Some(c) = credits {
+    } else if let Some(c) = credits
+        && parse_timestamp_ms(c.get("fetched_at"))
+            >= parse_timestamp_ms(vm.pointer("/codex/credits/fetched_at"))
+    {
         js_set(&mut next_codex, "credits", c.clone());
     }
     for k in ["reset_credits", "window_history"] {
@@ -1496,6 +1549,12 @@ mod codex_credits_tests {
         });
         let key = resolve_codex_account_session_key(&vm_with_acct);
         assert!(key.starts_with("openai:"));
+        let mut summary = json!({"id": "cx-1", "platform": "openai"});
+        crate::codex_summary_overlay(&mut summary, &vm_with_acct, &json!({}));
+        assert_eq!(resolve_codex_account_session_key(&summary), key);
+        let runtime = json!({"chatgpt_account_id":"acct-codex-99"});
+        let merged = merge_codex_runtime_into_vm(&summary, Some(&runtime), 0.0);
+        assert_eq!(resolve_codex_account_session_key(&merged), key);
         // Must match build_codex_node's account_session_key identically (SSOT).
         assert_eq!(
             Some(key.as_str()),

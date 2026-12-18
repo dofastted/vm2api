@@ -827,6 +827,7 @@ async fn sync_codex(
                     &cp,
                     vm_id,
                     vm,
+                    &access,
                     &refresh_tok,
                     proxy_url.as_deref(),
                     user_agent.as_deref(),

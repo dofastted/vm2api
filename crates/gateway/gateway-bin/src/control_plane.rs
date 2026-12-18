@@ -226,24 +226,22 @@ fn seed_scheduler_quota(engine: &SchedulerEngine, book: &AccountQuotaBook) {
 
 /// While the Rust dataplane owns Codex the control plane omits dynamic Codex quota telemetry:
 /// re-enter each slot's persisted GPT quota reading (vm.json merged with `codex_slot_runtime`).
-async fn seed_scheduler_codex_quota(engine: &SchedulerEngine, store: &Vm2Store, vms_dir: &str) {
-    let runtime_repo = store.codex_slot_runtime();
-    let mut slots = Vec::new();
-    for (_, rec) in scan_vm_records(vms_dir).0 {
-        let vm = vm_value(&rec);
-        if !vm2_schedcfg::codex::is_codex_vm(&vm) {
-            continue;
-        }
-        let id = vm.get("id").and_then(Value::as_str).unwrap_or_default();
-        let runtime = match runtime_repo.get(id).await {
-            Ok(row) => row.and_then(|r| serde_json::to_value(r).ok()),
-            Err(e) => {
-                warn!(vm_id = id, error = %e, "[quota] codex_slot_runtime read failed; seeding from vm.json");
-                None
-            }
-        };
-        slots.push((vm, runtime));
-    }
+async fn seed_scheduler_codex_quota(
+    engine: &SchedulerEngine,
+    store: &gateway_store::SchedulerPersistenceStore,
+    vms_dir: &str,
+) {
+    let mut runtime = store
+        .load_topology_codex_runtime()
+        .await
+        .unwrap_or_else(|e| {
+            warn!(error = %e, "[quota] codex_slot_runtime read failed; seeding from vm.json");
+            Default::default()
+        });
+    let slots = scan_vm_records(vms_dir)
+        .0
+        .into_iter()
+        .map(|(id, rec)| (vm_value(&rec), runtime.remove(&id)));
     let seeded = crate::codex_cooldown_revalidation::seed_scheduler_from_codex_slots(
         engine,
         slots,
@@ -274,6 +272,7 @@ pub struct ControlPlaneRuntime {
     quota_flusher: QuotaFlusher,
     /// #4016: re-hydrated from PG at promotion (a standby's rows date from its own boot).
     account_quota_book: Arc<AccountQuotaBook>,
+    scheduler_store: Arc<gateway_store::SchedulerPersistenceStore>,
     engine: Arc<SchedulerEngine>,
     anthropic_dataplane: bool,
     lifecycle_flusher: LifecycleFlusher,
@@ -600,8 +599,10 @@ impl ControlPlaneRuntime {
         if cfg.dataplane_platforms.anthropic {
             seed_scheduler_quota(&engine, &account_quota_book);
         }
-        if cfg.dataplane_platforms.codex {
-            seed_scheduler_codex_quota(&engine, &vm2_store, &vm_store.vms_dir()).await;
+        // The Rust topology owner seeds nodes as they become configured, including retries.
+        if cfg.dataplane_platforms.codex && wired.topology_resync_wake().is_none() {
+            seed_scheduler_codex_quota(&engine, &wired.store.scheduler_store, &vm_store.vms_dir())
+                .await;
         }
         let _ = routing_hooks.usage_plane.set(Arc::clone(&usage_plane));
         {
@@ -664,6 +665,7 @@ impl ControlPlaneRuntime {
             .unwrap_or_else(|_| ReqwestClient::new());
 
         let cp_routes_state = Arc::new(CpRoutesState {
+            codex_per_slot_refresher: Arc::clone(&wired.codex_per_slot_refresher),
             project_root: cfg.project_root.clone(),
             data_dir: cfg.data_dir.clone(),
             public_base_url: public_base_url.clone(),
@@ -687,18 +689,10 @@ impl ControlPlaneRuntime {
         });
         // `buildProbeOne`'s GPT branch (panel probe, probe-all, usage-probe monitor) runs the
         // same `queryOpenaiQuota(rotate)` hop as `openai-quota/refresh`.
-        {
-            let cp = Arc::clone(&cp_routes_state);
-            let _ = usage_plane
-                .host
-                .codex_quota
-                .set(Arc::new(move |vm_id: String| {
-                    let cp = Arc::clone(&cp);
-                    Box::pin(async move {
-                        crate::cp_routes::vm_codex::query_openai_quota_for_slot(&cp, &vm_id).await
-                    })
-                }));
-        }
+        let _ = usage_plane
+            .host
+            .routes
+            .set(Arc::downgrade(&cp_routes_state));
 
         // 9. Scheduler event hub, `GateRebuild` mutation observer, `LateMonitors`, and full
         //    `cp_wire::panel::build` assembly.
@@ -953,6 +947,7 @@ impl ControlPlaneRuntime {
             retention,
             quota_flusher,
             account_quota_book,
+            scheduler_store: Arc::clone(&wired.store.scheduler_store),
             engine: Arc::clone(&engine),
             anthropic_dataplane: cfg.dataplane_platforms.anthropic,
             lifecycle_flusher,
@@ -1140,6 +1135,18 @@ impl ControlPlaneRuntime {
     }
 
     pub async fn promote_to_leader(&self) {
+        // The outgoing leader may have refreshed quota since this standby booted.
+        if self
+            .engine
+            .is_dataplane_owned(scheduler_proto::NodeType::CodexVm)
+        {
+            seed_scheduler_codex_quota(
+                &self.engine,
+                &self.scheduler_store,
+                &self.vm_store.vms_dir(),
+            )
+            .await;
+        }
         self.role.set_overlap(true);
         self.role.set_role(Vm2Role::Leader);
         self.panel_state.lifecycle.set_role(HandoverRole::Leader);

@@ -645,6 +645,7 @@ pub async fn refresh_codex_slot_tokens(
     cp: &CpRoutesState,
     vm_id: &str,
     vm: &Value,
+    rejected_access: &str,
     refresh_token: &str,
     proxy_url: Option<&str>,
     user_agent: Option<&str>,
@@ -656,12 +657,22 @@ pub async fn refresh_codex_slot_tokens(
             .refresh_shared_account(vm, &routing_cur)
             .await
             .map_err(|e| {
-                tracing::warn!(vm_id = %vm_id, error = %e, "codex shared kernel refresh failed");
+                tracing::warn!(vm_id = %vm_id, status = e.status, "codex shared kernel refresh failed");
                 shared_refresh_error(&e)
             })?;
         let outcome = shared_refresh_outcome(&cp.project_root, vm_id, ack.expires_at)?;
         mirror_refreshed_codex_metadata(cp, vm_id, &outcome);
         return Ok(outcome);
+    }
+    // A panel probe and an inference 401 can race for the same rotating grant.
+    let lock = cp.codex_per_slot_refresher.slot_lock(vm_id);
+    let _guard = lock.lock().await;
+    let current = load_codex_slot(cp, vm_id).map_err(|e| (e.code, e.status))?;
+    if current.vm.pointer("/codex/chatgpt_account_id") != vm.pointer("/codex/chatgpt_account_id") {
+        return Err(("account_changed".into(), 409));
+    }
+    if current.access != rejected_access || current.refresh != refresh_token {
+        return shared_refresh_outcome(&cp.project_root, vm_id, None);
     }
     let outcome = refresh_codex_access_token(cp, refresh_token, proxy_url, user_agent).await?;
     persist_refreshed_codex_tokens(cp, vm_id, &outcome);
@@ -1060,6 +1071,7 @@ fn normalize_codex_credits(raw: Option<&Value>, now_ms: i64) -> Option<Value> {
 async fn persist_quota_snapshot_and_runtime(
     cp: &CpRoutesState,
     vm_id: &str,
+    account_id: &str,
     extra: &Map<String, Value>,
     usage: &Value,
     reset_credits: &Value,
@@ -1070,9 +1082,8 @@ async fn persist_quota_snapshot_and_runtime(
 ) {
     let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
     let extra_val = Value::Object(extra.clone());
-    let mut updated_vm_opt: Option<Value> = None;
-
-    if let Ok(Some(patched)) = cp.vm_store.patch(vm_id, |rec| {
+    let mut superseded = false;
+    let patched = cp.vm_store.patch(vm_id, |rec| {
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
             _ => JsObject::new(),
@@ -1081,6 +1092,19 @@ async fn persist_quota_snapshot_and_runtime(
             Some(JsValue::Object(o)) => o.clone(),
             _ => JsObject::new(),
         };
+        let switched_account = codex
+            .get("chatgpt_account_id")
+            .and_then(JsValue::as_str)
+            .is_some_and(|id| !id.is_empty() && !account_id.is_empty() && id != account_id);
+        let newer = merged_extra
+            .get("codex_usage_updated_at")
+            .and_then(JsValue::as_str)
+            .and_then(vm2_core::jscompat_local::time::date_parse)
+            .is_some_and(|at| at > now_ms as f64);
+        if switched_account || newer {
+            superseded = true;
+            return Patch::Skip;
+        }
         for (k, v) in extra {
             merged_extra.set(k.as_str(), from_serde(v));
         }
@@ -1102,9 +1126,17 @@ async fn persist_quota_snapshot_and_runtime(
         rec.set("codex", JsValue::Object(codex));
         rec.set("updated_at", JsValue::String(now_iso.clone()));
         Patch::Mutated
-    }) {
-        updated_vm_opt = Some(to_serde(&JsValue::Object(patched)));
+    });
+    if superseded || matches!(patched, Ok(None)) {
+        return;
     }
+    let updated_vm_opt = match patched {
+        Ok(vm) => vm.map(|rec| to_serde(&JsValue::Object(rec))),
+        Err(_) => {
+            tracing::warn!(vm_id, "[quota] failed to update Codex slot record");
+            None
+        }
+    };
 
     let vm_ref = updated_vm_opt.as_ref();
     let codex_ref = vm_ref.and_then(|v| v.get("codex"));
@@ -1161,8 +1193,11 @@ async fn persist_quota_snapshot_and_runtime(
         usage_updated_at: Some(now_iso.clone()),
         updated_at: now_iso,
     };
-    if let Ok(committed) = cp.vm2_store.codex_slot_runtime().upsert(&rec).await {
-        committed.publish(cp.vm2_store.cache().as_ref());
+    match cp.vm2_store.codex_slot_runtime().upsert(&rec).await {
+        Ok(committed) => {
+            committed.publish(cp.vm2_store.cache().as_ref());
+        }
+        Err(_) => tracing::warn!(vm_id, "[quota] failed to persist Codex runtime"),
     }
     crate::codex_cooldown_revalidation::push_persisted_quota_reading(
         &cp.engine, vm_id, usage, credits, now_ms,
@@ -1271,6 +1306,9 @@ async fn query_openai_quota_upstream(
                     }
                 })?;
             let status = usage_resp.status().as_u16();
+            // Credit details can take another full HTTP timeout. They must not make
+            // this usage reading look newer than intervening rate-limit frames.
+            let observed_at_ms = CpRoutesState::now_ms();
             let usage_payload: Value = usage_resp.json().await.unwrap_or(Value::Null);
             if status == 401 || status == 403 {
                 return Err(QuotaFail::new(
@@ -1290,11 +1328,11 @@ async fn query_openai_quota_upstream(
                 Ok(r) if r.status().is_success() => r.json::<Value>().await.ok(),
                 _ => None,
             };
-            Ok((usage_payload, detail_payload))
+            Ok((usage_payload, detail_payload, observed_at_ms))
         }
     };
 
-    let (usage_payload, detail_payload) =
+    let (usage_payload, detail_payload, now_ms) =
         match fetch_pair(slot.access.clone(), slot.account_id.clone()).await {
             Ok(pair) => pair,
             Err(err) if err.code == "upstream_auth" && rotate && !slot.refresh.is_empty() => {
@@ -1302,6 +1340,7 @@ async fn query_openai_quota_upstream(
                     cp,
                     vm_id,
                     &slot.vm,
+                    &slot.access,
                     &slot.refresh,
                     slot.proxy_url.as_deref(),
                     user_agent,
@@ -1335,7 +1374,6 @@ async fn query_openai_quota_upstream(
             Err(err) => return Err(err),
         };
 
-    let now_ms = CpRoutesState::now_ms();
     let rate_limit = usage_payload
         .get("rate_limit")
         .or_else(|| usage_payload.get("rateLimit"))
@@ -1359,6 +1397,7 @@ async fn query_openai_quota_upstream(
     persist_quota_snapshot_and_runtime(
         cp,
         vm_id,
+        &slot.account_id,
         &extra,
         &usage,
         &reset_credits,
@@ -1386,10 +1425,7 @@ async fn query_openai_quota_upstream(
     out.insert("email".into(), json!(email));
     out.insert(
         "fetched_at".into(),
-        reset_credits
-            .get("fetched_at")
-            .cloned()
-            .unwrap_or_else(|| json!(CpRoutesState::now_iso())),
+        json!(vm2_store::jscompat_local::iso_from_ms(now_ms)),
     );
     Ok(out)
 }
@@ -1504,6 +1540,7 @@ async fn openai_quota_reset(
             &cp,
             &id,
             &slot.vm,
+            &slot.access,
             &slot.refresh,
             slot.proxy_url.as_deref(),
             ua.as_deref(),

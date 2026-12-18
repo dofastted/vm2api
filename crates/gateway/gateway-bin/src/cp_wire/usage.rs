@@ -107,7 +107,7 @@ impl Usage {
         });
         let host = Arc::new(ProbeHostImpl {
             rt,
-            codex_quota: std::sync::OnceLock::new(),
+            routes: std::sync::OnceLock::new(),
         });
         Arc::new(Self {
             cache: Arc::new(UsageCache::production()),
@@ -407,18 +407,9 @@ impl UsagePorts for ProbePorts {
 
 // ------------------------------------------------------------------------------------------- host
 
-/// `queryOpenaiQuota({ vmId, rotate: true, ... })` for `buildProbeOne`'s GPT branch: the panel's
-/// `openai-quota/refresh` hop (`cp_routes::vm_codex::query_openai_quota_for_slot`), bound once
-/// the routes state exists.
-pub type CodexQuotaQuery = Arc<
-    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>
-        + Send
-        + Sync,
->;
-
 pub struct ProbeHostImpl {
     pub rt: Arc<P6Runtime>,
-    pub codex_quota: std::sync::OnceLock<CodexQuotaQuery>,
+    pub routes: std::sync::OnceLock<std::sync::Weak<crate::cp_routes::CpRoutesState>>,
 }
 
 impl ProbeHostImpl {
@@ -893,8 +884,8 @@ impl ProbeHost for ProbeHostImpl {
     }
 
     async fn query_openai_quota(&self, id: &str) -> Value {
-        match self.codex_quota.get() {
-            Some(q) => q(id.to_owned()).await,
+        match self.routes.get().and_then(std::sync::Weak::upgrade) {
+            Some(cp) => crate::cp_routes::vm_codex::query_openai_quota_for_slot(&cp, id).await,
             None => json!({
                 "ok": false,
                 "status": 503,
@@ -921,11 +912,19 @@ struct MonitorHost {
 
 #[async_trait]
 impl UsageMonitorHost for MonitorHost {
-    fn list_vms(&self) -> Vec<Value> {
+    async fn list_vms(&self) -> Vec<Value> {
         let Some(u) = self.usage.upgrade() else {
             return Vec::new();
         };
         let root = &u.host.rt.slots.project_root;
+        let runtime = match u.host.routes.get().and_then(std::sync::Weak::upgrade) {
+            Some(cp) => cp.gateway_store.scheduler_store.load_topology_codex_runtime().await.unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "[usage-probe] Codex runtime unavailable; using slot records");
+                Default::default()
+            }),
+            None => Default::default(),
+        };
+        let now = now_ms() as f64;
         u.host
             .rt
             .slots
@@ -935,7 +934,11 @@ impl UsageMonitorHost for MonitorHost {
                 let mut vm = vm2_slot::json_bridge::to_serde(
                     &vm2_slot::jscompat_local::json::JsValue::Object(o.clone()),
                 );
-                codex_target_presence(root, &mut vm);
+                if vm2_schedcfg::codex::is_codex_vm(&vm) {
+                    let row = vm["id"].as_str().and_then(|id| runtime.get(id));
+                    vm = vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, row, now);
+                    codex_target_presence(root, &mut vm);
+                }
                 vm
             })
             .collect()
@@ -996,7 +999,9 @@ impl UsageMonitorHost for MonitorHost {
     }
 
     fn ipv6_enabled(&self) -> bool {
-        false
+        self.usage.upgrade().is_some_and(|u| {
+            crate::cp_wire::refresh_record::pool_ipv6_enabled(Some(&u.host.rt.slots.proxies))
+        })
     }
 }
 
@@ -1004,11 +1009,15 @@ impl UsageMonitorHost for MonitorHost {
 /// summaries; a raw Codex record keeps its tokens in `codex-credentials.json`, so without this
 /// `isUsageProbeTarget` never selects a GPT slot).
 fn codex_target_presence(project_root: &std::path::Path, vm: &mut Value) {
-    if !vm2_schedcfg::codex::is_codex_vm(vm) {
-        return;
-    }
     let (has_token, has_refresh) =
         crate::cp_routes::vm_codex::codex_credential_presence(project_root, vm);
+    if let Some(error) = vm
+        .pointer("/codex/refresh_error")
+        .filter(|v| truthy(Some(v)))
+        .cloned()
+    {
+        vm["refresh_error"] = error;
+    }
     if let Some(m) = vm.as_object_mut() {
         m.insert("has_token".into(), json!(has_token));
         m.insert("has_refresh".into(), json!(has_refresh));
@@ -1018,11 +1027,7 @@ fn codex_target_presence(project_root: &std::path::Path, vm: &mut Value) {
 /// server.mjs `accountForVm` Codex branch: `{ vm_id, unified: codexUnifiedForUsageProbe(
 /// vm.codex_usage) }` (the summary's `codex_usage` is `buildCodexUsageView(extra || usage)`).
 fn codex_account_for_usage_probe(vm: &Value, now: f64) -> Value {
-    let codex = vm.get("codex");
-    let extra = codex
-        .and_then(|c| c.get("extra"))
-        .filter(|e| e.as_object().is_some_and(|m| !m.is_empty()));
-    let source = extra.or_else(|| codex.and_then(|c| c.get("usage")));
+    let source = vm2_schedcfg::codex::codex_usage_source(vm);
     json!({
         "vm_id": vm.get("id").cloned().unwrap_or(Value::Null),
         "unified": vm2_schedcfg::codex::codex_unified_for_usage_probe(source, now),
@@ -1088,6 +1093,31 @@ mod codex_monitor_tests {
         assert_eq!(vm["has_token"], json!(true));
         assert!(vm2_oauth::usage_monitor::is_usage_probe_target(&vm, false));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_monitor_respects_runtime_sample_and_revocation() {
+        let vm = json!({"id":"vm-cx", "platform":"openai", "status":"running",
+            "proxy":{"id":"px-local"}, "codex":{"has_access":true, "extra":{
+                "codex_usage_updated_at":"2027-01-15T00:00:00.000Z"
+            }}
+        });
+        let runtime = json!({"refresh_error":"oauth_revoked", "extra":{
+            "codex_usage_updated_at":"2027-01-15T04:00:00.000Z",
+            "codex_primary_window_minutes":300, "codex_primary_used_percent":81,
+            "codex_primary_reset_at":"2027-01-15T06:00:00.000Z"
+        }});
+        let mut merged =
+            vm2_schedcfg::codex::merge_codex_runtime_into_vm(&vm, Some(&runtime), NOW as f64);
+        codex_target_presence(std::path::Path::new("/nonexistent"), &mut merged);
+        let account = codex_account_for_usage_probe(&merged, NOW as f64);
+        assert_eq!(
+            account["unified"]["last_probe"]["at"],
+            runtime["extra"]["codex_usage_updated_at"]
+        );
+        assert!(!vm2_oauth::usage_monitor::is_usage_probe_target(
+            &merged, true
+        ));
     }
 
     #[test]

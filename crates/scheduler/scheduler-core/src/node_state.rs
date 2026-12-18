@@ -310,6 +310,8 @@ pub struct NodeMutable {
     pub quota_reset_7d_at_ms: Option<u64>,
     pub quota_sample_account: Option<CompactString>,
     pub quota_samples: [Option<QuotaSample>; 2],
+    /// Admission includes official probes, while `quota_samples` is passive-only.
+    pub quota_observed_ms: [u64; 2],
     pub host_memory_pressure: bool,
     pub new_sessions_blocked: bool,
     pub daily_sessions_used: u32,
@@ -447,6 +449,7 @@ impl Default for NodeMutable {
             quota_reset_7d_at_ms: None,
             quota_sample_account: None,
             quota_samples: [None; 2],
+            quota_observed_ms: [0; 2],
             host_memory_pressure: false,
             new_sessions_blocked: false,
             daily_sessions_used: 0,
@@ -1087,15 +1090,18 @@ impl NodeMutable {
         {
             let incoming_expires = upd.codex_credits_expires_at_ms.flatten().unwrap_or(0);
             let current_expires = self.codex_credits_expires_at_ms.unwrap_or(0);
-            let allow_credits = if source == TelemetrySource::DataPlane {
-                self.dataplane_reported_codex_credits = true;
-                true
-            } else if !control_plane_only || !self.dataplane_reported_codex_credits {
-                true
-            } else {
-                // Allow a newer control-plane `/wham/usage` probe to refresh older dataplane state.
-                incoming_expires > current_expires
-            };
+            let allow_credits =
+                if upd.codex_quota_observed_at_ms.is_some() && incoming_expires < current_expires {
+                    false
+                } else if source == TelemetrySource::DataPlane {
+                    self.dataplane_reported_codex_credits = true;
+                    true
+                } else if !control_plane_only || !self.dataplane_reported_codex_credits {
+                    true
+                } else {
+                    // Allow a newer control-plane `/wham/usage` probe to refresh older dataplane state.
+                    incoming_expires > current_expires
+                };
             if allow_credits {
                 let prev_spendable = self.has_spendable_credits_live == Some(true);
                 if let Some(v) = upd.has_spendable_credits {
@@ -1529,6 +1535,44 @@ impl NodeRuntimeState {
         account: Option<&CompactString>,
     ) -> bool {
         let mut st = self.inner.lock();
+        // Check and install under the same lock. A slow probe can finish after a newer
+        // response frame, and a partial frame only supersedes its own window.
+        let mut filtered;
+        let mut upd = upd;
+        if source == TelemetrySource::DataPlane
+            && (upd.codex_quota_observed_at_ms.is_some()
+                || !upd.quota_official_probe.unwrap_or(false))
+            && (upd.quota_util_5h_pct.is_some()
+                || upd.quota_util_7d_pct.is_some()
+                || upd.quota_reset_5h_at_ms.is_some()
+                || upd.quota_reset_7d_at_ms.is_some())
+        {
+            if st.quota_sample_account.as_ref() != account {
+                st.quota_samples = [None; 2];
+                st.quota_observed_ms = [0; 2];
+                st.quota_sample_account = account.cloned();
+            }
+            let observed = upd.codex_quota_observed_at_ms.unwrap_or(now_ms);
+            let [last_5h, last_7d] = st.quota_observed_ms;
+            if observed < last_5h || observed < last_7d {
+                filtered = upd.clone();
+                if observed < last_5h {
+                    filtered.quota_util_5h_pct = None;
+                    filtered.quota_reset_5h_at_ms = None;
+                }
+                if observed < last_7d {
+                    filtered.quota_util_7d_pct = None;
+                    filtered.quota_reset_7d_at_ms = None;
+                }
+                upd = &filtered;
+            }
+            if upd.quota_util_5h_pct.is_some() || upd.quota_reset_5h_at_ms.is_some() {
+                st.quota_observed_ms[0] = observed;
+            }
+            if upd.quota_util_7d_pct.is_some() || upd.quota_reset_7d_at_ms.is_some() {
+                st.quota_observed_ms[1] = observed;
+            }
+        }
         let freer = st.apply_telemetry_scoped_at(upd, control_plane_only, source, now_ms);
         // Only timestamp the response at ingress. The same headers can be replayed
         // at lease release, after a later official query has already completed.
@@ -1537,12 +1581,8 @@ impl NodeRuntimeState {
         // look newer than the probe itself, and suppress every later probe).
         if source == TelemetrySource::DataPlane
             && !upd.quota_official_probe.unwrap_or(false)
-            && let Some(account) = account
+            && account.is_some()
         {
-            if st.quota_sample_account.as_ref() != Some(account) {
-                st.quota_samples = [None; 2];
-                st.quota_sample_account = Some(account.clone());
-            }
             let windows = [
                 (upd.quota_util_5h_pct, upd.quota_reset_5h_at_ms),
                 (upd.quota_util_7d_pct, upd.quota_reset_7d_at_ms),
