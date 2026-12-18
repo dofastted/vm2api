@@ -58,9 +58,23 @@ const mockQueryState = vi.hoisted(() => ({
   geminiOptions: null as null | UseQueryOptions<unknown>,
   refreshClick: null as null | (() => void),
   probeClick: null as null | (() => void),
+  lastOnRefresh: undefined as
+    undefined | ((qc: QueryClient) => Promise<void> | void),
   toastSuccess: vi.fn(),
   toastError: vi.fn(),
 }))
+
+vi.mock('@/features/fleet/fleet-actions', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('@/features/fleet/fleet-actions')>()
+  return {
+    ...actual,
+    FleetActions: (props: React.ComponentProps<typeof actual.FleetActions>) => {
+      mockQueryState.lastOnRefresh = props?.onRefresh
+      return actual.FleetActions(props)
+    },
+  }
+})
 
 vi.mock('sonner', () => ({
   toast: {
@@ -237,6 +251,7 @@ describe('Overview manual refresh with FleetActions', () => {
     mockQueryState.geminiOptions = null
     mockQueryState.refreshClick = null
     mockQueryState.probeClick = null
+    mockQueryState.lastOnRefresh = undefined
     mockQueryState.toastSuccess.mockReset()
     mockQueryState.toastError.mockReset()
     vi.unstubAllGlobals()
@@ -553,7 +568,7 @@ describe('Overview manual refresh with FleetActions', () => {
     }
   )
 
-  it('sends zero Gemini requests when super clicks refresh on overview', async () => {
+  it('sends zero Gemini requests and skips refresh chunk when super clicks refresh on overview', async () => {
     stubSession()
     mockQueryState.useRealQuery = true
 
@@ -590,13 +605,18 @@ describe('Overview manual refresh with FleetActions', () => {
       views: ['overview', 'vm'],
     })
 
+    const router = await createAuthenticatedTestRouter({
+      initialEntry: '/overview',
+      client,
+    })
+
     renderToStaticMarkup(
       <QueryClientProvider client={client}>
-        <FleetActions onRefresh={(qc) => refreshOverviewGemini(qc, false)} />
-        <OverviewPage />
+        <RouterProvider router={router} />
       </QueryClientProvider>
     )
 
+    expect(mockQueryState.lastOnRefresh).toBeUndefined()
     expect(mockQueryState.geminiOptions?.enabled).toBe(false)
     expect(mockQueryState.geminiOptions?.refetchInterval).toBe(false)
 

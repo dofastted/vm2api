@@ -43,6 +43,7 @@ function Authenticated() {
       ),
   })
   const meQuery = useQuery(meQueryOptions())
+  const isAdmin = meQuery.data?.role === 'admin'
   const setMe = useAuthStore((s) => s.setMe)
   const signOut = useAuthStore((s) => s.signOut)
   useEffect(() => {
@@ -64,14 +65,11 @@ function Authenticated() {
         onKernelPage ? null : (
           <FleetActions
             onRefresh={
-              onOverviewPage
+              onOverviewPage && isAdmin
                 ? async (qc) => {
                     const { refreshOverviewGemini } =
                       await import('@/features/overview/refresh')
-                    await refreshOverviewGemini(
-                      qc,
-                      meQuery.data?.role === 'admin'
-                    )
+                    await refreshOverviewGemini(qc, true)
                   }
                 : undefined
             }
