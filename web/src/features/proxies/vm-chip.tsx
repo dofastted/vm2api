@@ -119,13 +119,13 @@ export function VmChip({
           to='/vm/$id'
           params={{ id }}
           draggable={false}
-          className='min-w-0 truncate underline-offset-2 hover:underline'
+          className='relative inline-flex h-6 max-w-full min-w-6 flex-1 items-center underline-offset-2 hover:underline pointer-coarse:min-w-11 pointer-coarse:after:absolute pointer-coarse:after:inset-x-0 pointer-coarse:after:top-1/2 pointer-coarse:after:min-h-11 pointer-coarse:after:-translate-y-1/2'
         >
-          {name}
+          <span className='min-w-0 truncate'>{name}</span>
         </Link>
       ) : (
         <span
-          className='min-w-0 truncate text-muted-foreground'
+          className='max-w-full min-w-6 flex-1 truncate text-muted-foreground'
           title='槽位已不存在'
         >
           {name}

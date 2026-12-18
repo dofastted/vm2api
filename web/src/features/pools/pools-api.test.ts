@@ -48,6 +48,10 @@ const detailMock = vi.hoisted(() => ({
   textareas: [] as Array<TextareaHTMLAttributes<HTMLTextAreaElement>>,
   inputs: [] as Array<InputHTMLAttributes<HTMLInputElement>>,
   buttons: [] as Array<ButtonHTMLAttributes<HTMLButtonElement>>,
+  forms: [] as Array<{
+    onSubmit?: (e: { preventDefault: () => void }) => void
+  }>,
+  dialogOnOpenChange: undefined as ((v: boolean) => void) | undefined,
   confirmProps: [] as Array<Record<string, unknown>>,
 }))
 
@@ -121,6 +125,10 @@ function capturePoolControls<Rest extends unknown[], Result>(
       } else if (type === 'button') {
         detailMock.buttons.push(
           props as ButtonHTMLAttributes<HTMLButtonElement>
+        )
+      } else if (type === 'form') {
+        detailMock.forms.push(
+          props as { onSubmit?: (e: { preventDefault: () => void }) => void }
         )
       } else if (
         props &&
@@ -252,8 +260,22 @@ vi.mock('@/components/confirm-dialog', () => ({
 }))
 
 vi.mock('@/components/ui/dialog', () => ({
-  Dialog: ({ open, children }: { open?: boolean; children?: ReactNode }) =>
-    open ? createElement('div', { 'data-slot': 'dialog' }, children) : null,
+  Dialog: ({
+    open,
+    onOpenChange,
+    children,
+  }: {
+    open?: boolean
+    onOpenChange?: (v: boolean) => void
+    children?: ReactNode
+  }) => {
+    if (detailMock.enabled && onOpenChange) {
+      detailMock.dialogOnOpenChange = onOpenChange
+    }
+    return open
+      ? createElement('div', { 'data-slot': 'dialog' }, children)
+      : null
+  },
   DialogContent: ({ children }: { children?: ReactNode }) =>
     createElement('div', { role: 'dialog' }, children),
   DialogDescription: ({ children }: { children?: ReactNode }) =>
@@ -274,8 +296,8 @@ vi.mock('@/components/ui/select', () => ({
   SelectValue: () => null,
   SelectContent: ({ children }: { children?: ReactNode }) =>
     createElement('div', null, children),
-  SelectItem: ({ children }: { children?: ReactNode }) =>
-    createElement('div', null, children),
+  SelectItem: ({ value, children }: { value?: string; children?: ReactNode }) =>
+    createElement('div', { 'data-value': value }, children),
 }))
 
 vi.mock('@tanstack/react-router', () => ({
@@ -738,6 +760,7 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       detailMock.textareas = []
       detailMock.inputs = []
       detailMock.buttons = []
+      detailMock.forms = []
       detailMock.confirmProps = []
       const html = renderToStaticMarkup(
         createElement(
@@ -878,6 +901,7 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       detailMock.textareas = []
       detailMock.inputs = []
       detailMock.buttons = []
+      detailMock.forms = []
       detailMock.confirmProps = []
       const html = renderToStaticMarkup(
         createElement(
@@ -1112,6 +1136,7 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       detailMock.textareas = []
       detailMock.inputs = []
       detailMock.buttons = []
+      detailMock.forms = []
       detailMock.confirmProps = []
       const html = renderToStaticMarkup(
         createElement(
@@ -1241,6 +1266,7 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       detailMock.effects = []
       detailMock.inputs = []
       detailMock.buttons = []
+      detailMock.forms = []
       detailMock.confirmProps = []
       return renderToStaticMarkup(
         createElement(
@@ -1341,6 +1367,215 @@ describe('PoolMembersTab member quota ratios, restricted state, and draft preser
       detailMock.qc = undefined
       detailMock.values = []
       detailMock.refs = []
+      detailMock.forms = []
+      detailMock.dialogOnOpenChange = undefined
+      detailMock.confirmProps = []
+    }
+  })
+
+  it('migrates inherit strategy & idle window into PoolFormTail, enforces [-10000, 10000] sort_order bounds, and preserves edit drafts across same-pool polling', async () => {
+    const actualForm =
+      await vi.importActual<typeof import('./pool-form-dialog')>(
+        './pool-form-dialog'
+      )
+    await import('./pool-form-tail')
+    const baseEditPool = {
+      id: 'pool-edit-1',
+      name: 'Original Pool',
+      slug: 'original-pool',
+      description: 'v1',
+      enabled: true,
+      exclusive_members: false,
+      provider_scope: 'anthropic',
+      plan_tags: [],
+      pool_role: 'standard',
+      sort_order: 5,
+      fallback_pool_id: null,
+      allow_cross_prompt_fallback: false,
+      intra_tier_strategy: 'inherit',
+      session_queue_max: 16,
+      session_queue_timeout_ms: 60000,
+      queue_wait_ms: 15000,
+      queue_max: 50,
+      machine_sticky_enabled: true,
+      machine_ttl_seconds: 604800,
+      session_sticky_enabled: true,
+      session_ttl_seconds: 86400,
+      session_overflow_policy: 'spill_immediately',
+      session_busy_wait_ms: 0,
+      unbound_idle_first_window_seconds: null,
+      system_prompt_mode: 'inherit_global',
+      system_prompt_preset: 'official_full',
+      system_prompt_text: '',
+      client_system_policy: 'prepend_pool',
+      jev_profile: 'inherit_global',
+      prompt_mask_mode: 'inherit',
+      allowed_models: [],
+      members: [],
+    } as unknown as SchedulerPool
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: 0 } },
+    })
+
+    detailMock.enabled = true
+    detailMock.qc = qc
+    detailMock.values = []
+    detailMock.refs = []
+    const onSubmit = vi.fn()
+    const onOpenChange = vi.fn()
+    const originalNext = next
+    next = () => ({ items: [], environments: [] })
+
+    const renderEditDialog = (initialPool: SchedulerPool, open = true) => {
+      detailMock.cursor = 0
+      detailMock.refCursor = 0
+      detailMock.effects = []
+      detailMock.inputs = []
+      detailMock.buttons = []
+      detailMock.forms = []
+      detailMock.confirmProps = []
+      const html = renderToStaticMarkup(
+        createElement(
+          QueryClientProvider,
+          { client: qc },
+          createElement(actualForm.PoolFormDialog, {
+            mode: 'edit',
+            open,
+            onOpenChange,
+            initial: initialPool,
+            pending: false,
+            onSubmit,
+          })
+        )
+      )
+      for (const eff of detailMock.effects) eff()
+      return html
+    }
+
+    const settleLazyTail = async () => {
+      for (let i = 0; i < 6; i++) {
+        await Promise.resolve()
+        await new Promise((r) => setTimeout(r, 5))
+      }
+    }
+
+    try {
+      renderEditDialog(baseEditPool, true)
+      await settleLazyTail()
+      const firstOpenHtml = renderEditDialog(baseEditPool, true)
+      // 1. inherit 为首选项，inherit 下显示空闲窗口且包含 Google 默认值说明
+      const strategyOrder = Array.from(
+        firstOpenHtml.matchAll(/data-value="([^"]+)"/g),
+        (m) => m[1]
+      )
+      expect(strategyOrder).toContain('inherit')
+      const inheritIdx = strategyOrder.indexOf('inherit')
+      const balancedIdx = strategyOrder.indexOf('balanced')
+      expect(inheritIdx).toBeGreaterThan(-1)
+      expect(inheritIdx).toBeLessThan(balancedIdx)
+      expect(firstOpenHtml).toContain('id="pool-form-idle-first-window"')
+      expect(firstOpenHtml).toContain('Claude / Google / 混合池默认 300')
+
+      // 2. 改名称和队列深度 -> 同池 ID 轮询返回新对象仅改 description -> 不得冲掉编辑及 dirty 状态
+      const nameInput = detailMock.inputs.find(
+        (el) => el.id === 'pool-form-name'
+      )
+      const queueInput = detailMock.inputs.find(
+        (el) => el.id === 'pool-form-gate-max'
+      )
+      expect(nameInput).toBeDefined()
+      expect(queueInput).toBeDefined()
+      nameInput?.onChange?.({ target: { value: 'newName' } } as never)
+      queueInput?.onChange?.({ target: { value: '37' } } as never)
+      renderEditDialog(baseEditPool, true)
+
+      // 模拟 8 秒轮询回包：同一 pool-edit-1 新对象引用，description 改变
+      const polledHtml = renderEditDialog(
+        { ...baseEditPool, description: 'polled v2' } as SchedulerPool,
+        true
+      )
+      expect(polledHtml).toContain('value="newName"')
+      expect(polledHtml).toContain('id="pool-form-gate-max"')
+      expect(polledHtml).toContain('value="37"')
+
+      // Esc / 关闭应触发放弃确认而不是直接关闭
+      detailMock.dialogOnOpenChange?.(false)
+      renderEditDialog(
+        { ...baseEditPool, description: 'polled v2' } as SchedulerPool,
+        true
+      )
+      expect(detailMock.confirmProps).toHaveLength(1)
+      expect(detailMock.confirmProps[0]?.title).toBe('放弃未保存的改动？')
+      expect(onOpenChange).not.toHaveBeenCalled()
+
+      // 关闭确认并切换到另一个池 ID 时应重新初始化
+      ;(
+        detailMock.confirmProps[0]?.onOpenChange as
+          ((v: boolean) => void) | undefined
+      )?.(false)
+      const switchedHtml = renderEditDialog(
+        {
+          ...baseEditPool,
+          id: 'pool-edit-2',
+          name: 'Second Pool',
+          session_queue_max: 24,
+        } as SchedulerPool,
+        true
+      )
+      // effect 更新 refs 后再渲染一次观察新池初始值
+      const switchedAfterEffect = renderEditDialog(
+        {
+          ...baseEditPool,
+          id: 'pool-edit-2',
+          name: 'Second Pool',
+          session_queue_max: 24,
+        } as SchedulerPool,
+        true
+      )
+      expect(switchedHtml + switchedAfterEffect).toContain(
+        'value="Second Pool"'
+      )
+      expect(switchedAfterEffect).toContain('value="24"')
+
+      // 3. sort_order 边界与越界测试：[-10000, 10000] + 临时空串
+      const cases: Array<[string, number]> = [
+        ['-10000', -10000],
+        ['10000', 10000],
+        ['-10001', -10000],
+        ['10001', 10000],
+        ['', 0],
+      ]
+      for (const [raw, expectedSort] of cases) {
+        onSubmit.mockClear()
+        const sortEl = detailMock.inputs.find(
+          (el) => el.id === 'pool-form-sort'
+        )
+        sortEl?.onChange?.({ target: { value: raw } } as never)
+        const htmlAfterType = renderEditDialog(
+          {
+            ...baseEditPool,
+            id: 'pool-edit-2',
+            name: 'Second Pool',
+            session_queue_max: 24,
+          } as SchedulerPool,
+          true
+        )
+        expect(htmlAfterType).toMatch(
+          new RegExp(`id="pool-form-sort"[^>]*value="${raw}"`)
+        )
+        detailMock.forms[0]?.onSubmit?.({ preventDefault: vi.fn() })
+        expect(onSubmit).toHaveBeenCalledTimes(1)
+        expect(onSubmit.mock.calls[0]?.[0]?.sort_order).toBe(expectedSort)
+      }
+    } finally {
+      next = originalNext
+      detailMock.enabled = false
+      detailMock.qc = undefined
+      detailMock.values = []
+      detailMock.refs = []
+      detailMock.forms = []
+      detailMock.dialogOnOpenChange = undefined
       detailMock.confirmProps = []
     }
   })

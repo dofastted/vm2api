@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { type ComponentType, useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import type { VmProxySnap } from '@/types/panel-vm'
 import { toast } from 'sonner'
@@ -66,6 +66,7 @@ export function ProxyManagePanel({
   dnsPrimary,
   followProxyTimezone,
   onDirtyChange,
+  seatCells: SeatCells,
 }: {
   proxies: VmProxySnap[]
   bindLimit: number
@@ -74,6 +75,12 @@ export function ProxyManagePanel({
   followProxyTimezone: boolean
   /** 有未保存改动时上报，抽屉据此拦住关闭。 */
   onDirtyChange?: (dirty: boolean) => void
+  seatCells: ComponentType<{
+    used: number
+    limit: number
+    color: string
+    className?: string
+  }>
 }) {
   const refresh = useRefreshProxies()
   const saved: Draft = useMemo(
@@ -200,41 +207,12 @@ export function ProxyManagePanel({
               </span>
               <span className='text-xs text-muted-foreground'>台</span>
             </span>
-            <span
-              aria-hidden='true'
-              className='grid min-w-0 flex-1 gap-[2px]'
-              style={{
-                gridTemplateColumns: `repeat(${Math.ceil(draft.bind_limit / (draft.bind_limit > 10 ? 2 : 1))}, minmax(0, 1fr))`,
-              }}
-            >
-              {draft.bind_limit > 20 ? (
-                <span className='relative col-span-full block h-2 overflow-hidden rounded-[3px] track-recessed'>
-                  <span
-                    className='absolute inset-y-0 left-0 rounded-[3px]'
-                    style={{
-                      width: `${(Math.min(maxUsed, draft.bind_limit) / draft.bind_limit) * 100}%`,
-                      backgroundColor: 'var(--status-ok-solid)',
-                    }}
-                  />
-                </span>
-              ) : (
-                Array.from({ length: draft.bind_limit }).map((_, i) => (
-                  <span
-                    key={i}
-                    className={cn(
-                      'rounded-[2px]',
-                      draft.bind_limit > 10 ? 'h-[7px]' : 'h-4',
-                      i < maxUsed ? null : 'track-recessed'
-                    )}
-                    style={
-                      i < maxUsed
-                        ? { backgroundColor: 'var(--status-ok-solid)' }
-                        : undefined
-                    }
-                  />
-                ))
-              )}
-            </span>
+            <SeatCells
+              used={maxUsed}
+              limit={draft.bind_limit}
+              color='var(--status-ok-solid)'
+              className='min-w-0 flex-1'
+            />
           </div>
           <Segmented
             label='每条代理最多带几台机器'

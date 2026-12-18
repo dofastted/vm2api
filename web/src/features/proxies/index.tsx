@@ -66,6 +66,7 @@ import {
   disableConfirmText,
 } from './proxy-results'
 import type { ProxyRowActions } from './proxy-row'
+import { SeatCells } from './proxy-seats'
 import {
   PROXY_SORT_DEFAULT_DIR,
   type ProxyFilter,
@@ -778,6 +779,7 @@ export function ProxiesPage() {
                   dnsPrimary={String(cfg.dns_primary || 'auto')}
                   followProxyTimezone={cfg.follow_proxy_timezone !== false}
                   onDirtyChange={setSettingsDirty}
+                  seatCells={SeatCells}
                 />
               </Suspense>
             ) : null

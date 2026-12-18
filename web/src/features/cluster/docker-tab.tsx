@@ -1,15 +1,9 @@
 import { useState } from 'react'
-import {
-  queryOptions,
-  useMutation,
-  useQuery,
-  useQueryClient,
-} from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import type {
   ClusterApiNode,
   DockerContainer,
   DockerContainerInput,
-  DockerInfo,
   DockerInstallJob,
   DockerLogs,
 } from '@/types/panel-cluster'
@@ -50,36 +44,13 @@ import {
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import { vmsListQueryOptions } from '@/features/vm/queries'
+import type * as clusterQueries from './queries'
 
-const CLUSTER_NODES_KEY = ['panel', 'cluster', 'nodes'] as const
-
-function dockerInfoQueryOptions(nodeId: string, enabled: boolean) {
-  return queryOptions({
-    queryKey: ['panel', 'cluster', nodeId, 'docker', 'info'] as const,
-    queryFn: () =>
-      api<DockerInfo>(`/api/panel/cluster/nodes/${nodeId}/docker/info`),
-    enabled,
-    retry: false,
-  })
-}
-
-function dockerContainersQueryOptions(nodeId: string, enabled: boolean) {
-  return queryOptions({
-    queryKey: ['panel', 'cluster', nodeId, 'docker', 'containers'] as const,
-    queryFn: () =>
-      api<{ items: DockerContainer[] }>(
-        `/api/panel/cluster/nodes/${nodeId}/docker/containers`
-      ).then((d) => d.items),
-    enabled,
-    refetchInterval: enabled ? 5000 : false,
-    refetchIntervalInBackground: false,
-    refetchOnWindowFocus: false,
-    retry: false,
-  })
-}
-
-function jsonBody(body: unknown): RequestInit {
-  return { method: 'POST', body: JSON.stringify(body) }
+export type DockerTabQueries = {
+  clusterNodesKey: typeof clusterQueries.CLUSTER_NODES_KEY
+  dockerInfoQueryOptions: typeof clusterQueries.dockerInfoQueryOptions
+  dockerContainersQueryOptions: typeof clusterQueries.dockerContainersQueryOptions
+  jsonBody: typeof clusterQueries.jsonBody
 }
 
 const STATE_TONE: Record<string, { key: string; cls: string; text: string }> = {
@@ -170,12 +141,20 @@ function absentSlotRow(vm: Vm): DockerContainer & { absent: true } {
     absent: true,
   }
 }
-export function DockerTab({ node }: { node: ClusterApiNode }) {
+export function DockerTab({
+  node,
+  queries,
+}: {
+  node: ClusterApiNode
+  queries: DockerTabQueries
+}) {
   const qc = useQueryClient()
   const ready = node.link.state === 'ready'
   const dockerOk = ready && node.health?.docker.ok === true
-  const info = useQuery(dockerInfoQueryOptions(node.id, dockerOk))
-  const containers = useQuery(dockerContainersQueryOptions(node.id, dockerOk))
+  const info = useQuery(queries.dockerInfoQueryOptions(node.id, dockerOk))
+  const containers = useQuery(
+    queries.dockerContainersQueryOptions(node.id, dockerOk)
+  )
   const slots = useQuery(vmsListQueryOptions())
   const [logsFor, setLogsFor] = useState<string | null>(null)
   const [confirmTarget, setConfirmTarget] =
@@ -231,7 +210,8 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
   const install = useMutation({
     mutationFn: () =>
       api<DockerInstallJob>(`${base}/install`, { method: 'POST' }),
-    onSuccess: () => qc.invalidateQueries({ queryKey: CLUSTER_NODES_KEY }),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: queries.clusterNodesKey }),
     onError: (err) => toast.error(err.message),
   })
 
@@ -317,7 +297,11 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
         </span>
       </div>
 
-      <CreateContainerForm base={base} onCreated={refresh} />
+      <CreateContainerForm
+        base={base}
+        jsonBody={queries.jsonBody}
+        onCreated={refresh}
+      />
 
       <div
         tabIndex={0}
@@ -600,9 +584,11 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
 
 function CreateContainerForm({
   base,
+  jsonBody,
   onCreated,
 }: {
   base: string
+  jsonBody: DockerTabQueries['jsonBody']
   onCreated: () => void
 }) {
   const [image, setImage] = useState('')

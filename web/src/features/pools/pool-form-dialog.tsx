@@ -88,7 +88,7 @@ const COARSE_HIT =
   'pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
 
 const NUM_SPECS = {
-  sort_order: [-9999, 999999, 0],
+  sort_order: [-10000, 10000, 0],
   session_busy_wait_ms: [0, 30000, 0],
   session_queue_max: [1, 128, POOL_LOCKED_DEFAULTS.session_queue_max],
   session_queue_timeout_ms: [
@@ -203,6 +203,7 @@ export function PoolFormDialog({
   const nameInputRef = useRef<HTMLInputElement>(null)
   const promptTextRef = useRef<HTMLTextAreaElement>(null)
   const errorAlertRef = useRef<HTMLDivElement>(null)
+  const initSessionKeyRef = useRef<string | null>(null)
 
   const vmsQ = useQuery({ ...vmsListQueryOptions(), enabled: open })
   const geminiQ = useQuery({ ...geminiInventoryOptions(), enabled: open })
@@ -237,8 +238,21 @@ export function PoolFormDialog({
     )
   }, [platformCandidates, memberSearch])
 
+  const targetSessionKey = !open
+    ? null
+    : mode === 'edit'
+      ? initial
+        ? `edit:${initial.id}`
+        : null
+      : 'create'
+
   useEffect(() => {
-    if (!open) return
+    if (!targetSessionKey) {
+      if (!open) initSessionKeyRef.current = null
+      return
+    }
+    if (initSessionKeyRef.current === targetSessionKey) return
+    initSessionKeyRef.current = targetSessionKey
     setError(null)
     setCustomTag('')
     setZeroConfirmOpen(false)
@@ -261,7 +275,7 @@ export function PoolFormDialog({
     setSelectedNodeKeys(nextKeys)
     setSlugTouched(mode === 'edit' && !!initial)
     setNumTexts(numTextsFromDraft(nextDraft))
-  }, [open, mode, initial])
+  }, [open, targetSessionKey, mode, initial])
 
   const setDraft: typeof setDraftRaw = (next) => {
     setDirty(true)
@@ -613,6 +627,8 @@ export function PoolFormDialog({
                   <Input
                     id='pool-form-sort'
                     type='number'
+                    min={-10000}
+                    max={10000}
                     disabled={pending}
                     {...numInputProps('sort_order')}
                   />

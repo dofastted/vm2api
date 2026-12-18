@@ -17,7 +17,12 @@ import { WsTerminal } from '@/components/ws-terminal-lazy'
 import { DirectLinkConfig } from '@/features/cluster/direct-link-config'
 import { LINK_STATE_TEXT, remoteLinkTone } from '@/features/cluster/model'
 import { NodeConfig } from '@/features/cluster/node-config'
-import { CLUSTER_NODES_KEY } from '@/features/cluster/queries'
+import {
+  CLUSTER_NODES_KEY,
+  dockerContainersQueryOptions,
+  dockerInfoQueryOptions,
+  jsonBody,
+} from '@/features/cluster/queries'
 
 const LazyDockerTab = lazy(() =>
   import('@/features/cluster/docker-tab').then((m) => ({
@@ -109,7 +114,15 @@ function PanelBody({
         <TabsContent value='docker' className='min-h-0 flex-1 overflow-auto'>
           {activeTab === 'docker' ? (
             <Suspense fallback={null}>
-              <LazyDockerTab node={node} />
+              <LazyDockerTab
+                node={node}
+                queries={{
+                  clusterNodesKey: CLUSTER_NODES_KEY,
+                  dockerInfoQueryOptions,
+                  dockerContainersQueryOptions,
+                  jsonBody,
+                }}
+              />
             </Suspense>
           ) : null}
         </TabsContent>

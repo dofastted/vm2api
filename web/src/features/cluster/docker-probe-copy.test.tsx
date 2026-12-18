@@ -11,6 +11,19 @@ import { DockerTab } from './docker-tab'
 import { MachineDetail } from './machine-detail'
 import { MachineTable } from './machine-table'
 import type { ClusterMachine } from './model'
+import {
+  CLUSTER_NODES_KEY,
+  dockerContainersQueryOptions,
+  dockerInfoQueryOptions,
+  jsonBody,
+} from './queries'
+
+const dockerQueries = {
+  clusterNodesKey: CLUSTER_NODES_KEY,
+  dockerInfoQueryOptions,
+  dockerContainersQueryOptions,
+  jsonBody,
+}
 
 const clusterMock = vi.hoisted(() => ({
   enabled: false,
@@ -298,6 +311,7 @@ describe('Docker probe wording', () => {
   it('keeps a pending health check distinct from unavailable Docker', () => {
     const pending = renderToStaticMarkup(
       <DockerTab
+        queries={dockerQueries}
         node={
           {
             id: 'n1',
@@ -313,6 +327,7 @@ describe('Docker probe wording', () => {
 
     const failed = renderToStaticMarkup(
       <DockerTab
+        queries={dockerQueries}
         node={
           {
             id: 'n1',
@@ -571,7 +586,9 @@ describe('Docker probe wording', () => {
       clusterMock.buttons = []
       clusterMock.menuItems = []
       clusterMock.alertDialog = undefined
-      return renderToStaticMarkup(<DockerTab node={node} />)
+      return renderToStaticMarkup(
+        <DockerTab node={node} queries={dockerQueries} />
+      )
     }
     const flush = async () => {
       for (let i = 0; i < 6; i++) await Promise.resolve()

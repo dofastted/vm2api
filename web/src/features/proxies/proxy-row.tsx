@@ -260,7 +260,7 @@ export function ProxyRow({
       <div
         role='row'
         className={cn(
-          'flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5',
+          'flex min-h-10 flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-1.5 pointer-coarse:min-h-12 pointer-coarse:py-2.5',
           selectable ? PROXY_ROW_GRID_SELECT : PROXY_ROW_GRID
         )}
       >
@@ -399,10 +399,10 @@ export function ProxyRow({
           </div>
         </div>
 
-        {/* 卡片排布时放不下就整体换到下一行，不在行内被裁掉。 */}
+        {/* 空间不够时在格内换行，避免链接被压成 0 宽或解绑覆盖 +N / 绑定按钮。 */}
         <div
           role='cell'
-          className='flex min-w-[180px] flex-1 items-center gap-1 @3xl/plist:min-w-0 pointer-coarse:gap-3'
+          className='flex min-w-[180px] flex-1 flex-wrap items-center gap-1.5 @3xl/plist:min-w-0 pointer-coarse:gap-5 pointer-coarse:pe-2'
         >
           {ids.slice(0, INLINE_CHIPS).map((vmId) => (
             <VmChip
@@ -449,7 +449,7 @@ export function ProxyRow({
 
         <div
           role='cell'
-          className='ms-auto flex shrink-0 items-center @3xl/plist:ms-0'
+          className='ms-auto flex shrink-0 items-center gap-0.5 @3xl/plist:ms-0 pointer-coarse:gap-4'
         >
           {onProbe ? (
             <TooltipActionButton
@@ -762,8 +762,8 @@ export function ProxyDetail({
           </span>
         </DetailField>
         <DetailField label='已绑槽位'>
-          <div className='space-y-1.5'>
-            <div className='flex flex-wrap items-center gap-1 pointer-coarse:gap-3'>
+          <div className='space-y-1.5 pointer-coarse:space-y-4'>
+            <div className='flex flex-wrap items-center gap-1.5 pointer-coarse:gap-5'>
               {ids.map(chip)}
               {!ids.length ? (
                 <span className='text-muted-foreground'>还没有绑定槽位</span>

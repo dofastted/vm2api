@@ -50,6 +50,7 @@ const CLIENT_POLICIES = [
 ] as const
 const MASK_MODES = ['inherit', 'on', 'off'] as const
 const INTRA_STRATEGIES = [
+  'inherit',
   'balanced',
   'fill',
   'cache_first',
@@ -353,11 +354,13 @@ export function PoolFormTail({
               }))
             }
           />
-          {draft.intra_tier_strategy === 'cache_first' ? (
+          {draft.intra_tier_strategy === 'cache_first' ||
+          draft.intra_tier_strategy === 'inherit' ? (
             <div className='space-y-1.5 sm:col-span-2'>
               <Label htmlFor='pool-form-idle-first-window'>
-                无绑定会话空闲优先窗口（秒，0–86400，留空跟随全局；未设全局时
-                Claude / 混合池默认 300、其他池为 0；0 关闭）
+                无绑定会话空闲优先窗口（秒，0–86400，留空跟随全局；仅在生效策略为
+                cache_first 时生效，未设全局时 Claude / Google / 混合池默认
+                300、其他池为 0；0 关闭）
               </Label>
               <Input
                 id='pool-form-idle-first-window'
@@ -366,7 +369,7 @@ export function PoolFormTail({
                 max={86400}
                 step={60}
                 disabled={pending}
-                placeholder='留空跟随全局（Claude/混合池默认 300）'
+                placeholder='留空跟随全局（Claude / Google / 混合池默认 300）'
                 value={
                   draft.unbound_idle_first_window_seconds == null
                     ? ''
