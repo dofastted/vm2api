@@ -585,6 +585,16 @@ pub enum PreDispatchDecision {
     },
 }
 
+pub struct PreDispatchSelectionOutcome {
+    pub decision: PreDispatchDecision,
+    pub account_review: Option<crate::vm2_engine::AccountReview>,
+    pub intercept: Option<String>,
+}
+
+fn pass_intercept_json(by: &str) -> String {
+    format!(r#"{{"kind":"pass","by":"{by}","keyword":"","rule":""}}"#)
+}
+
 fn incomplete_review() -> PreDispatchDecision {
     PreDispatchDecision::Block {
         http_status: 400,
@@ -619,17 +629,12 @@ pub trait PreDispatchGate: Send + Sync {
         &self,
         input: &PreDispatchInput<'_>,
         context: &PreDispatchBodyContext<'_>,
-    ) -> Result<
-        (
-            PreDispatchDecision,
-            Option<crate::vm2_engine::AccountReview>,
-        ),
-        RiskError,
-    > {
-        Ok((
-            self.evaluate_with_context(input, Some(context)).await?,
-            None,
-        ))
+    ) -> Result<PreDispatchSelectionOutcome, RiskError> {
+        Ok(PreDispatchSelectionOutcome {
+            decision: self.evaluate_with_context(input, Some(context)).await?,
+            account_review: None,
+            intercept: None,
+        })
     }
 
     /// Evaluate inbound Claude client admission (`vm2-admission`: Sub2 HMAC+nonce relay,
@@ -2447,6 +2452,7 @@ impl UnifiedPreDispatchGate {
         input: &PreDispatchInput<'_>,
         body_ctx: Option<&PreDispatchBodyContext<'_>>,
         deferred: &mut Option<crate::vm2_engine::AccountReview>,
+        intercept_out: &mut Option<String>,
     ) -> Result<PreDispatchDecision, RiskError> {
         let refusal_guard_message = match input.protocol.as_str() {
             _ if is_openai_platform_model(&input.model) => OPENAI_REFUSAL_GUARD_MESSAGE,
@@ -2832,6 +2838,11 @@ impl UnifiedPreDispatchGate {
                 )
                 .await;
             *deferred = review;
+            *intercept_out = outcome
+                .decision
+                .intercept
+                .as_deref()
+                .map(vm2_jscompat::string::lossy);
             if outcome.is_block() {
                 let downgrade_pool = risk_audit
                     .and_then(|v| v.get("downgrade_pool"))
@@ -2862,6 +2873,7 @@ impl UnifiedPreDispatchGate {
         // enforces pre-existing session/device bans above (Stage 3), then skips MinHash & JEV
         // (`src/lib/protocol/intercept-gate.mjs:1442-1446`).
         if input.is_auto_mode_classifier {
+            *intercept_out = Some(pass_intercept_json("classifier"));
             return Ok(PreDispatchDecision::Allow);
         }
 
@@ -2911,6 +2923,7 @@ impl UnifiedPreDispatchGate {
         }
 
         if outside || bypass_api_key {
+            *intercept_out = Some(pass_intercept_json("scope"));
             return Ok(PreDispatchDecision::Allow);
         }
 
@@ -2926,6 +2939,7 @@ impl UnifiedPreDispatchGate {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         if !jev_enabled {
+            *intercept_out = Some(pass_intercept_json("unchecked"));
             return Ok(PreDispatchDecision::Allow);
         }
 
@@ -2976,7 +2990,10 @@ impl UnifiedPreDispatchGate {
             .await
         {
             Ok(v) => v,
-            Err(_) if fail_open => return Ok(PreDispatchDecision::Allow),
+            Err(_) if fail_open => {
+                *intercept_out = Some(pass_intercept_json("fail-open"));
+                return Ok(PreDispatchDecision::Allow);
+            }
             Err(err) => {
                 return Ok(PreDispatchDecision::Block {
                     http_status: 503,
@@ -3005,6 +3022,7 @@ impl UnifiedPreDispatchGate {
             }
             if verdict.unavailable {
                 if fail_open {
+                    *intercept_out = Some(pass_intercept_json("fail-open"));
                     return Ok(PreDispatchDecision::Allow);
                 }
                 let msg = match verdict.detail.as_deref().filter(|s| !s.is_empty()) {
@@ -3105,6 +3123,7 @@ impl UnifiedPreDispatchGate {
             }
         }
 
+        *intercept_out = Some(pass_intercept_json("jev"));
         Ok(PreDispatchDecision::Allow)
     }
 }
@@ -3115,7 +3134,7 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         &self,
         input: &PreDispatchInput<'_>,
     ) -> Result<PreDispatchDecision, RiskError> {
-        self.evaluate_inner(input, None, &mut None).await
+        self.evaluate_inner(input, None, &mut None, &mut None).await
     }
 
     fn has_vm2_engine(&self) -> bool {
@@ -3127,25 +3146,25 @@ impl PreDispatchGate for UnifiedPreDispatchGate {
         input: &PreDispatchInput<'_>,
         context: Option<&PreDispatchBodyContext<'_>>,
     ) -> Result<PreDispatchDecision, RiskError> {
-        self.evaluate_inner(input, context, &mut None).await
+        self.evaluate_inner(input, context, &mut None, &mut None)
+            .await
     }
 
     async fn evaluate_for_selection(
         &self,
         input: &PreDispatchInput<'_>,
         context: &PreDispatchBodyContext<'_>,
-    ) -> Result<
-        (
-            PreDispatchDecision,
-            Option<crate::vm2_engine::AccountReview>,
-        ),
-        RiskError,
-    > {
+    ) -> Result<PreDispatchSelectionOutcome, RiskError> {
         let mut deferred = None;
+        let mut intercept = None;
         let decision = self
-            .evaluate_inner(input, Some(context), &mut deferred)
+            .evaluate_inner(input, Some(context), &mut deferred, &mut intercept)
             .await?;
-        Ok((decision, deferred))
+        Ok(PreDispatchSelectionOutcome {
+            decision,
+            account_review: deferred,
+            intercept,
+        })
     }
 
     fn evaluate_claude_admission(
