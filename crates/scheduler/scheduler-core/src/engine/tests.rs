@@ -1,7 +1,12 @@
 use super::*;
+use compact_str::CompactString;
 use scheduler_proto::{
-    ApiKeyScope, MainPoolKind, NodeCapacityConfig, NodeTelemetryUpdate, ProviderScope,
-    SystemPromptMode, WeightTierMode,
+    AcquireRequest, ApiKeyScope, BackendNodeConfig, BootstrapRequest, ConfigSnapshot, DrainRequest,
+    MainPoolKind, MemberRole, ModelFamily, NodeCapacityConfig, NodeKey, NodePenaltyDto,
+    NodeTelemetryUpdate, NodeType, PoolConfig, PoolId, PoolMemberConfig, Provider, ProviderScope,
+    ReleaseOutcome, ReleaseRequest, Role, ScheduleError, StickyBindingDto, StickyQuery,
+    StickyScopeKind, SystemPromptMode, TelemetryBatchRequest, TelemetrySource, UnrestRequest,
+    WeightTierMode,
 };
 
 fn minimal_acquire_req(pool_id: &str, model: &str) -> AcquireRequest {
