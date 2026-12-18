@@ -43,6 +43,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
 import {
   Select,
   SelectContent,
@@ -51,6 +52,11 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { apiEndpointsQueryOptions } from '@/features/api-endpoints/queries'
 import {
   geminiInventoryOptions,
@@ -583,6 +589,9 @@ export function PoolMembersTab({
                     : row.cooldownReason || '受限'
                   const needsUnrest =
                     isCooling || row.sinkSeq > 0 || !row.healthy || isRestricted
+                  const rowLabel =
+                    row.member.name || row.candidate?.name || row.member.node_id
+                  const subWeightId = `pool-member-subweight-${row.key.replace(/[^a-zA-Z0-9_-]/g, '_')}`
                   return (
                     <div
                       key={row.key}
@@ -710,7 +719,7 @@ export function PoolMembersTab({
                         >
                           <SelectTrigger
                             className='h-8 w-28 text-xs'
-                            aria-label='权重等级覆盖'
+                            aria-label={`权重等级覆盖：${rowLabel}`}
                           >
                             <SelectValue />
                           </SelectTrigger>
@@ -725,15 +734,19 @@ export function PoolMembersTab({
                         </Select>
 
                         <div className='flex items-center gap-1'>
-                          <span className='text-[11px] text-muted-foreground'>
+                          <Label
+                            htmlFor={subWeightId}
+                            className='text-[11px] font-normal text-muted-foreground'
+                          >
                             同级权重
-                          </span>
+                          </Label>
                           <Input
+                            id={subWeightId}
                             type='number'
                             min={1}
                             max={1000}
                             placeholder={String(row.effectiveSubWeight)}
-                            aria-label='同级子权重'
+                            aria-label={`同级权重：${rowLabel}`}
                             value={row.member.sub_weight_override ?? ''}
                             onChange={(e) => {
                               const raw = e.target.value.trim()
@@ -762,7 +775,7 @@ export function PoolMembersTab({
                         >
                           <SelectTrigger
                             className='h-8 w-28 text-xs'
-                            aria-label='提示词遮蔽覆盖'
+                            aria-label={`提示词遮蔽覆盖：${rowLabel}`}
                           >
                             <SelectValue />
                           </SelectTrigger>
@@ -787,7 +800,7 @@ export function PoolMembersTab({
                         >
                           <SelectTrigger
                             className='h-8 w-24 text-xs'
-                            aria-label='成员角色'
+                            aria-label={`成员角色：${rowLabel}`}
                           >
                             <SelectValue />
                           </SelectTrigger>
@@ -801,7 +814,7 @@ export function PoolMembersTab({
 
                         <Switch
                           checked={row.member.enabled !== false}
-                          aria-label={`启停成员 ${row.key}`}
+                          aria-label={`启停成员 ${rowLabel}`}
                           onCheckedChange={(enabled) =>
                             updateMember(row.key, { enabled })
                           }
@@ -812,24 +825,34 @@ export function PoolMembersTab({
                           size='sm'
                           variant={needsUnrest ? 'outline' : 'ghost'}
                           className='h-8 gap-1 px-2 text-xs'
+                          aria-label={`解除冷却 ${rowLabel}`}
+                          loading={
+                            unrestMut.isPending &&
+                            unrestMut.variables === row.key
+                          }
                           disabled={unrestMut.isPending}
                           title='人工解除冷却、清除 429 下沉并唤醒等待队列'
                           onClick={() => unrestMut.mutate(row.key)}
                         >
-                          <RotateCcw className='size-3.5' />
+                          <RotateCcw className='size-3.5' aria-hidden='true' />
                           解除冷却
                         </Button>
 
-                        <Button
-                          type='button'
-                          size='sm'
-                          variant='ghost'
-                          className='h-8 px-2 text-destructive hover:text-destructive'
-                          aria-label={`移除成员 ${row.key}`}
-                          onClick={() => removeMember(row.key)}
-                        >
-                          <Trash2 className='size-3.5' />
-                        </Button>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              type='button'
+                              size='icon'
+                              variant='destructive-outline'
+                              className='size-8'
+                              aria-label={`移除成员 ${rowLabel}`}
+                              onClick={() => removeMember(row.key)}
+                            >
+                              <Trash2 className='size-3.5' aria-hidden='true' />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent>移除成员</TooltipContent>
+                        </Tooltip>
                       </div>
                     </div>
                   )
@@ -983,9 +1006,10 @@ function AddMembersDialog({
             <button
               key={key}
               type='button'
+              aria-pressed={typeFilter === key}
               onClick={() => setTypeFilter(key)}
               className={cn(
-                'cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors',
+                'relative min-h-6 cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
                 typeFilter === key
                   ? 'border-primary bg-primary text-primary-foreground'
                   : 'border-border bg-background text-muted-foreground hover:text-foreground'
@@ -996,15 +1020,20 @@ function AddMembersDialog({
           ))}
         </div>
 
-        <div className='relative'>
-          <Search className='pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground' />
+        <search className='relative'>
+          <Search
+            className='pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground'
+            aria-hidden='true'
+          />
           <Input
+            type='search'
+            aria-label='搜索候选节点'
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder='搜索节点 ID / 名称 / 邮箱 / 套餐…'
             className='h-8 pl-8 text-xs'
           />
-        </div>
+        </search>
 
         {selectedWarnings.length > 0 ? (
           <Alert className='border-amber-500/60 bg-amber-500/10 text-amber-900 dark:text-amber-200'>

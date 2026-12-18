@@ -8,7 +8,6 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { modelPolicyQueryOptions } from '@/features/models/queries'
 import {
   classifyAnthropicModelTier,
@@ -169,27 +168,26 @@ export function PoolModelSelector({
   }
 
   return (
-    <div
+    <fieldset
       className={cn('space-y-2.5 rounded-lg border bg-card/50 p-3', className)}
     >
       <div className='flex flex-wrap items-center justify-between gap-2'>
-        <div className='flex items-center gap-1.5'>
-          <Cpu className='size-3.5 text-muted-foreground' />
-          <Label className='text-xs font-medium'>
-            可用模型范围（一键分层）
-          </Label>
-        </div>
+        <legend className='flex items-center gap-1.5 text-xs font-medium'>
+          <Cpu className='size-3.5 text-muted-foreground' aria-hidden='true' />
+          可用模型范围（一键分层）
+        </legend>
         <Button
           type='button'
           variant='ghost'
           size='sm'
+          aria-expanded={showCustom}
           className='h-6 gap-1 px-2 text-[11px] text-muted-foreground'
           onClick={() => setShowCustom((prev) => !prev)}
         >
           {showCustom ? (
-            <ChevronDown className='size-3' />
+            <ChevronDown className='size-3' aria-hidden='true' />
           ) : (
-            <ChevronRight className='size-3' />
+            <ChevronRight className='size-3' aria-hidden='true' />
           )}
           指定具体模型（可选）
         </Button>
@@ -200,6 +198,7 @@ export function PoolModelSelector({
           type='button'
           size='sm'
           disabled={disabled}
+          aria-pressed={preset === 'all'}
           variant={preset === 'all' ? 'default' : 'outline'}
           className='h-7 text-xs'
           onClick={() => onChange([])}
@@ -212,6 +211,7 @@ export function PoolModelSelector({
               type='button'
               size='sm'
               disabled={disabled}
+              aria-pressed={preset === 'anthropic_new'}
               variant={preset === 'anthropic_new' ? 'default' : 'outline'}
               className='h-7 text-xs'
               onClick={() => onChange([POOL_MODEL_TOKEN_ANTHROPIC_NEW])}
@@ -222,6 +222,7 @@ export function PoolModelSelector({
               type='button'
               size='sm'
               disabled={disabled}
+              aria-pressed={preset === 'anthropic_legacy'}
               variant={preset === 'anthropic_legacy' ? 'default' : 'outline'}
               className='h-7 text-xs'
               onClick={() => onChange([POOL_MODEL_TOKEN_ANTHROPIC_LEGACY])}
@@ -255,10 +256,10 @@ export function PoolModelSelector({
                 <button
                   type='button'
                   aria-label={`移除模型 ${id}`}
-                  className='cursor-pointer hover:text-destructive'
+                  className='relative inline-flex size-4 cursor-pointer items-center justify-center rounded-xs after:absolute after:top-1/2 after:left-1/2 after:min-h-6 after:min-w-6 after:-translate-x-1/2 after:-translate-y-1/2 hover:text-destructive pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
                   onClick={() => toggleExplicitModel(id)}
                 >
-                  <X className='size-3' />
+                  <X className='size-3' aria-hidden='true' />
                 </button>
               ) : null}
             </Badge>
@@ -272,6 +273,7 @@ export function PoolModelSelector({
             <Input
               value={manualId}
               disabled={disabled}
+              aria-label='手动添加模型 ID'
               placeholder='手动添加模型 ID（如 claude-sonnet-4-6）'
               className='h-7 flex-1 font-mono text-xs'
               onChange={(e) => setManualId(e.target.value)}
@@ -289,12 +291,14 @@ export function PoolModelSelector({
               disabled={disabled || !manualId.trim()}
               onClick={addManualModel}
             >
-              <Plus className='size-3' />
+              <Plus className='size-3' aria-hidden='true' />
               添加
             </Button>
           </div>
 
           <Input
+            type='search'
+            aria-label='筛选目录模型'
             value={search}
             placeholder='筛选目录模型…'
             className='h-7 text-xs'
@@ -348,6 +352,6 @@ export function PoolModelSelector({
           </div>
         </div>
       ) : null}
-    </div>
+    </fieldset>
   )
 }

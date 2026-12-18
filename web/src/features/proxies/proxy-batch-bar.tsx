@@ -3,7 +3,6 @@ import {
   Activity,
   CheckSquare,
   Copy,
-  Loader2,
   Globe,
   Network,
   Power,
@@ -150,15 +149,12 @@ export function ProxyBatchBar({
             size='sm'
             variant='outline'
             className='h-7 gap-1 px-2.5 text-xs'
-            disabled={copyCount === 0 || copying}
+            disabled={copyCount === 0}
+            loading={copying}
             title='复制所选外部代理的完整地址（含账密），每行一条，可直接批量导入；自动跳过本地代理'
             onClick={onCopy}
           >
-            {copying ? (
-              <Loader2 className='size-3.5 animate-spin' aria-hidden='true' />
-            ) : (
-              <Copy className='size-3.5' aria-hidden='true' />
-            )}
+            <Copy className='size-3.5' aria-hidden='true' />
             {copying
               ? '复制中…'
               : `复制地址${copyCount > 0 ? ` (${copyCount})` : ''}`}
@@ -268,13 +264,13 @@ export function ProxyBatchBar({
           <Button
             type='button'
             size='sm'
-            variant='destructive'
+            variant='destructive-outline'
             className='h-7 gap-1 px-2.5 text-xs'
             disabled={deleteCount === 0}
             onClick={() => onTrigger('delete')}
           >
             <Trash2 className='size-3.5' aria-hidden='true' />
-            删除{deleteCount > 0 ? ` (${deleteCount})` : ''}
+            删除代理{deleteCount > 0 ? ` (${deleteCount})` : ''}
           </Button>
         ) : null}
         <Separator orientation='vertical' className='mx-0.5 h-4' />

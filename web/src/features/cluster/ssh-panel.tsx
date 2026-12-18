@@ -169,7 +169,7 @@ function LinkTab({
       <Button
         size='sm'
         variant='outline'
-        disabled={reconnect.isPending}
+        loading={reconnect.isPending}
         onClick={() => reconnect.mutate()}
       >
         立即重连

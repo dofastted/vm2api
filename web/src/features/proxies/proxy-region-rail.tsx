@@ -64,7 +64,7 @@ export function ProxyRegionRail({
           aria-expanded={!collapsed}
           aria-label={toggleLabel}
           title={toggleLabel}
-          className='grid size-7 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground'
+          className='relative grid size-7 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-accent/70 hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
         >
           {collapsed ? (
             <PanelLeftOpen className='size-4' aria-hidden='true' />

@@ -105,7 +105,7 @@ export function VmChip({
           title='解绑'
           disabled={disabled}
           onClick={onUnbind}
-          className='-me-0.5 grid size-4 shrink-0 place-items-center rounded-sm text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive disabled:opacity-50'
+          className='relative ms-0.5 -me-0.5 grid size-5 shrink-0 place-items-center rounded-sm text-muted-foreground transition-colors after:absolute after:top-1/2 after:left-1/2 after:min-h-6 after:min-w-6 after:-translate-x-1/2 after:-translate-y-1/2 hover:bg-destructive/10 hover:text-destructive disabled:opacity-50 pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
         >
           <X className='size-3' aria-hidden='true' />
         </button>

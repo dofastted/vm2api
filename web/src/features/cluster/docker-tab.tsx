@@ -8,10 +8,25 @@ import type {
   DockerLogs,
 } from '@/types/panel-cluster'
 import type { Vm } from '@/types/panel-vm'
+import {
+  MoreHorizontal,
+  Play,
+  PowerOff,
+  RotateCw,
+  ScrollText,
+  Trash2,
+} from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -22,6 +37,11 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { StatusMark } from '@/components/status-mark'
 import {
@@ -87,7 +107,13 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
         : api(`${base}/containers/${encodeURIComponent(id)}/${act}`, {
             method: 'POST',
           }),
-    onSuccess: refresh,
+    onSuccess: (_data, vars) => {
+      if (vars.act === 'remove') {
+        if (logsFor === vars.id) setLogsFor(null)
+        setRemoveTarget(null)
+      }
+      return refresh()
+    },
     onError: (err) => toast.error(err.message),
   })
 
@@ -182,15 +208,31 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
 
       <CreateContainerForm base={base} onCreated={refresh} />
 
-      <div className='overflow-x-auto rounded-md border'>
+      <div
+        tabIndex={0}
+        role='region'
+        aria-label='Docker 容器列表'
+        className='overflow-x-auto rounded-md border focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+      >
         <table className='w-full min-w-[640px] text-sm'>
+          <caption className='sr-only'>Docker 容器列表</caption>
           <thead className='bg-muted/30 text-[11px] text-muted-foreground'>
             <tr>
-              <th className='px-3 py-1.5 text-left font-medium'>容器</th>
-              <th className='px-3 py-1.5 text-left font-medium'>镜像</th>
-              <th className='px-3 py-1.5 text-left font-medium'>状态</th>
-              <th className='px-3 py-1.5 text-left font-medium'>端口</th>
-              <th className='px-3 py-1.5 text-right font-medium'>操作</th>
+              <th scope='col' className='px-3 py-1.5 text-left font-medium'>
+                容器
+              </th>
+              <th scope='col' className='px-3 py-1.5 text-left font-medium'>
+                镜像
+              </th>
+              <th scope='col' className='px-3 py-1.5 text-left font-medium'>
+                状态
+              </th>
+              <th scope='col' className='px-3 py-1.5 text-left font-medium'>
+                端口
+              </th>
+              <th scope='col' className='px-3 py-1.5 text-right font-medium'>
+                操作
+              </th>
             </tr>
           </thead>
           <tbody>
@@ -256,47 +298,120 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
                         <span className='text-[11px] text-muted-foreground'>
                           无容器
                         </span>
-                      ) : (
-                        <>
-                          {(running
-                            ? (['stop', 'restart'] as const)
-                            : (['start'] as const)
-                          ).map((act) => (
-                            <Button
-                              key={act}
-                              size='sm'
-                              variant='ghost'
-                              className='h-7 px-2 text-xs'
-                              disabled={busy}
-                              onClick={() => action.mutate({ id: c.id, act })}
-                            >
-                              {act === 'stop'
-                                ? '停止'
-                                : act === 'restart'
-                                  ? '重启'
-                                  : '启动'}
-                            </Button>
-                          ))}
+                      ) : running ? (
+                        <div className='inline-flex items-center gap-1'>
                           <Button
                             size='sm'
                             variant='ghost'
                             className='h-7 px-2 text-xs'
+                            aria-label={`停止容器 ${c.name}`}
+                            disabled={busy}
                             onClick={() =>
-                              setLogsFor(logsFor === c.id ? null : c.id)
+                              action.mutate({ id: c.id, act: 'stop' })
                             }
                           >
-                            日志
+                            <PowerOff className='size-3.5' aria-hidden='true' />
+                            停止
                           </Button>
                           <Button
                             size='sm'
                             variant='ghost'
-                            className='h-7 px-2 text-xs text-red-3'
+                            className='h-7 px-2 text-xs'
+                            aria-label={`查看容器 ${c.name} 日志`}
+                            onClick={() =>
+                              setLogsFor(logsFor === c.id ? null : c.id)
+                            }
+                          >
+                            <ScrollText
+                              className='size-3.5'
+                              aria-hidden='true'
+                            />
+                            日志
+                          </Button>
+                          <DropdownMenu>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <DropdownMenuTrigger asChild>
+                                  <Button
+                                    size='icon'
+                                    variant='ghost'
+                                    className='size-7'
+                                    aria-label={`更多操作 ${c.name}`}
+                                    disabled={busy}
+                                  >
+                                    <MoreHorizontal
+                                      className='size-3.5'
+                                      aria-hidden='true'
+                                    />
+                                  </Button>
+                                </DropdownMenuTrigger>
+                              </TooltipTrigger>
+                              <TooltipContent>更多操作</TooltipContent>
+                            </Tooltip>
+                            <DropdownMenuContent align='end'>
+                              <DropdownMenuItem
+                                disabled={busy}
+                                onSelect={() =>
+                                  action.mutate({ id: c.id, act: 'restart' })
+                                }
+                              >
+                                <RotateCw aria-hidden='true' />
+                                重启容器
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                variant='destructive'
+                                disabled={busy}
+                                onSelect={() => setRemoveTarget(c.id)}
+                              >
+                                <Trash2 aria-hidden='true' />
+                                删除容器
+                              </DropdownMenuItem>
+                            </DropdownMenuContent>
+                          </DropdownMenu>
+                        </div>
+                      ) : (
+                        <div className='inline-flex items-center gap-1'>
+                          <Button
+                            size='sm'
+                            variant='ghost'
+                            className='h-7 px-2 text-xs'
+                            aria-label={`启动容器 ${c.name}`}
+                            disabled={busy}
+                            onClick={() =>
+                              action.mutate({ id: c.id, act: 'start' })
+                            }
+                          >
+                            <Play className='size-3.5' aria-hidden='true' />
+                            启动
+                          </Button>
+                          <Button
+                            size='sm'
+                            variant='ghost'
+                            className='h-7 px-2 text-xs'
+                            aria-label={`查看容器 ${c.name} 日志`}
+                            onClick={() =>
+                              setLogsFor(logsFor === c.id ? null : c.id)
+                            }
+                          >
+                            <ScrollText
+                              className='size-3.5'
+                              aria-hidden='true'
+                            />
+                            日志
+                          </Button>
+                          <Button
+                            size='sm'
+                            variant='destructive-outline'
+                            className='h-7 px-2 text-xs'
+                            aria-label={`删除容器 ${c.name}`}
                             disabled={busy}
                             onClick={() => setRemoveTarget(c.id)}
                           >
-                            删除
+                            <Trash2 className='size-3.5' aria-hidden='true' />
+                            删除容器
                           </Button>
-                        </>
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -316,14 +431,13 @@ export function DockerTab({ node }: { node: ClusterApiNode }) {
         }}
         title='删除容器'
         desc='强制删除容器及其匿名卷，远端立即生效。'
-        confirmText='删除'
+        confirmText='删除容器'
         cancelBtnText='取消'
         destructive
+        isLoading={action.isPending}
         handleConfirm={() => {
           if (!removeTarget) return
           action.mutate({ id: removeTarget, act: 'remove' })
-          if (logsFor === removeTarget) setLogsFor(null)
-          setRemoveTarget(null)
         }}
       />
     </div>
@@ -374,10 +488,19 @@ function CreateContainerForm({
   })
 
   return (
-    <div className='grid grid-cols-12 gap-2 rounded-md border p-3'>
+    <form
+      onSubmit={(e) => {
+        e.preventDefault()
+        if (image.trim() && !create.isPending) create.mutate()
+      }}
+      className='grid grid-cols-12 gap-2 rounded-md border p-3'
+    >
       <div className='col-span-12 space-y-1 sm:col-span-4'>
-        <Label className='text-xs'>镜像</Label>
+        <Label htmlFor='docker-create-image' className='text-xs'>
+          镜像
+        </Label>
         <Input
+          id='docker-create-image'
           placeholder='nginx:alpine'
           spellCheck={false}
           value={image}
@@ -385,8 +508,11 @@ function CreateContainerForm({
         />
       </div>
       <div className='col-span-6 space-y-1 sm:col-span-3'>
-        <Label className='text-xs'>名称</Label>
+        <Label htmlFor='docker-create-name' className='text-xs'>
+          名称
+        </Label>
         <Input
+          id='docker-create-name'
           placeholder='可选'
           spellCheck={false}
           value={name}
@@ -394,8 +520,11 @@ function CreateContainerForm({
         />
       </div>
       <div className='col-span-6 space-y-1 sm:col-span-3'>
-        <Label className='text-xs'>端口</Label>
+        <Label htmlFor='docker-create-ports' className='text-xs'>
+          端口
+        </Label>
         <Input
+          id='docker-create-ports'
           placeholder='8080:80, 8443:443'
           spellCheck={false}
           value={ports}
@@ -403,12 +532,14 @@ function CreateContainerForm({
         />
       </div>
       <div className='col-span-12 space-y-1 sm:col-span-2'>
-        <Label className='text-xs'>重启</Label>
+        <Label htmlFor='docker-create-restart' className='text-xs'>
+          重启
+        </Label>
         <Select
           value={restart}
           onValueChange={(v) => setRestart(v as typeof restart)}
         >
-          <SelectTrigger className='w-full'>
+          <SelectTrigger id='docker-create-restart' className='w-full'>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -420,8 +551,11 @@ function CreateContainerForm({
         </Select>
       </div>
       <div className='col-span-12 space-y-1 sm:col-span-10'>
-        <Label className='text-xs'>环境变量</Label>
+        <Label htmlFor='docker-create-env' className='text-xs'>
+          环境变量
+        </Label>
         <Textarea
+          id='docker-create-env'
           placeholder={'KEY=value，每行一个'}
           spellCheck={false}
           className='h-16 font-mono text-[11px]'
@@ -431,14 +565,15 @@ function CreateContainerForm({
       </div>
       <div className='col-span-12 flex items-end sm:col-span-2'>
         <Button
+          type='submit'
           className='w-full'
           disabled={!image.trim() || create.isPending}
-          onClick={() => create.mutate()}
+          loading={create.isPending}
         >
-          {create.isPending ? '创建中…' : '创建并启动'}
+          创建并启动
         </Button>
       </div>
-    </div>
+    </form>
   )
 }
 

@@ -1,10 +1,25 @@
 import { Link } from '@tanstack/react-router'
 import type { Vm } from '@/types/panel-vm'
+import {
+  ArrowRightLeft,
+  Container,
+  Plus,
+  RefreshCw,
+  Settings2,
+  Terminal,
+  Trash2,
+} from 'lucide-react'
 import { fmtUsd } from '@/lib/format'
 import { cn } from '@/lib/utils'
 import { isHostRuntimeVm, slotDisplayTitle } from '@/lib/vm-kind'
 import { proxyHostLabel } from '@/lib/vm-status'
 import { Button } from '@/components/ui/button'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
 import type { DetailRow } from '@/features/cluster/connection-rows'
 import { MachineChip } from '@/features/cluster/machine-table'
@@ -27,46 +42,7 @@ const DOT: Record<NonNullable<DetailRow['tone']>, string> = {
   bad: 'var(--status-bad)',
 }
 
-function MachineTabs({
-  machines,
-  selectedId,
-  onSelect,
-}: {
-  machines: ClusterMachine[]
-  selectedId: string
-  onSelect: (id: string) => void
-}) {
-  return (
-    <div
-      role='tablist'
-      className='flex gap-0.5 overflow-x-auto border-b px-2.5 pt-1.5'
-    >
-      {machines.map((m) => {
-        const on = m.id === selectedId
-        return (
-          <button
-            key={m.id}
-            type='button'
-            role='tab'
-            aria-selected={on}
-            onClick={() => onSelect(m.id)}
-            className={cn(
-              '-mb-px flex shrink-0 items-center gap-1.5 border-b-2 px-3 pt-2 pb-2.5 text-[13px] whitespace-nowrap',
-              on
-                ? 'border-primary font-semibold text-foreground'
-                : 'border-transparent text-muted-foreground hover:text-foreground'
-            )}
-          >
-            {m.name}
-            <span className='field-metric rounded-full bg-muted px-1.5 text-[11px] font-semibold text-muted-foreground'>
-              {m.slots.length}
-            </span>
-          </button>
-        )
-      })}
-    </div>
-  )
-}
+// MachineTabs replaced by shadcn Tabs in MachineDetail below.
 
 function CapacityBar({ m }: { m: ClusterMachine }) {
   const c = m.capacity
@@ -166,6 +142,7 @@ function SlotTable({
         {canManage ? (
           <div className='mt-2.5'>
             <Button size='sm' variant='outline' onClick={onCreate}>
+              <Plus className='size-3.5' aria-hidden='true' />
               在这台机器上新建槽
             </Button>
           </div>
@@ -174,116 +151,168 @@ function SlotTable({
     )
   }
   return (
-    <div className='overflow-x-auto [contain:inline-size]'>
-      <div className={cn('grid min-w-[900px] gap-x-3', SLOT_GRID)} role='table'>
-        <div
-          role='row'
-          className='col-span-full grid h-[30px] grid-cols-subgrid items-center border-y bg-muted/30 px-4 text-[11px] font-medium tracking-wide text-muted-foreground/80'
-        >
-          {[
-            '槽位',
-            '套餐',
-            '内存',
-            '账号池',
-            '出口',
-            '状态',
-            '在途',
-            '今日花费 · 北京时间',
-            '操作',
-          ].map((h, i) => (
-            <div
-              key={h}
-              role='columnheader'
-              className={i >= 6 ? 'text-right' : undefined}
-            >
-              {h}
-            </div>
-          ))}
+    <div
+      tabIndex={0}
+      role='region'
+      aria-label={`${m.name} 槽位列表`}
+      className='overflow-x-auto [contain:inline-size] focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+    >
+      <div
+        className={cn('grid min-w-[900px] gap-x-3', SLOT_GRID)}
+        role='table'
+        aria-label={`${m.name} 槽位`}
+      >
+        <div role='rowgroup' className='col-span-full grid grid-cols-subgrid'>
+          <div
+            role='row'
+            className='col-span-full grid h-[30px] grid-cols-subgrid items-center border-y bg-muted/30 px-4 text-[11px] font-medium tracking-wide text-muted-foreground/80'
+          >
+            {[
+              '槽位',
+              '套餐',
+              '内存',
+              '账号池',
+              '出口',
+              '状态',
+              '在途',
+              '今日花费 · 北京时间',
+              '操作',
+            ].map((h, i) => (
+              <div
+                key={h}
+                role='columnheader'
+                className={i >= 6 ? 'text-right' : undefined}
+              >
+                {h}
+              </div>
+            ))}
+          </div>
         </div>
-        {m.slots.map((vm) => {
-          const proxy = vm.proxy?.label?.trim() || proxyHostLabel(vm.proxy)
-          const pool = poolNameOf(vm.id)
-          const inflight = Number(vm.inflight) || 0
-          const today = Number(vm.today_cost) || 0
-          return (
-            <div
-              key={vm.id}
-              role='row'
-              className='col-span-full grid h-[38px] grid-cols-subgrid items-center border-b border-border/40 px-4 text-[13px] last:border-b-0 hover:bg-muted/40'
-            >
-              <div className='flex min-w-0 items-center gap-1.5'>
-                <Link
-                  to='/vm/$id'
-                  params={{ id: vm.id }}
-                  className='truncate font-semibold hover:underline'
-                  title={
-                    vm.email
-                      ? `${vm.name || vm.id} · ${vm.email}`
-                      : vm.name || vm.id
-                  }
-                >
-                  {slotDisplayTitle(vm)}
-                </Link>
-                <ActiveVmBadge vm={vm} />
-              </div>
-              <div>
-                <TierBadge vm={vm} />
-              </div>
-              <div className='field-metric font-semibold'>{memText(vm)}</div>
+        <div role='rowgroup' className='col-span-full grid grid-cols-subgrid'>
+          {m.slots.map((vm) => {
+            const proxy = vm.proxy?.label?.trim() || proxyHostLabel(vm.proxy)
+            const pool = poolNameOf(vm.id)
+            const inflight = Number(vm.inflight) || 0
+            const today = Number(vm.today_cost) || 0
+            const vmLabel = slotDisplayTitle(vm)
+            const migrateDisabled = vm.runtime_type !== 'kvm'
+            const migrateHint = isHostRuntimeVm(vm)
+              ? '宿主机服务槽无需迁移 / 扩容'
+              : vm.runtime_type !== 'kvm'
+                ? '仅支持 KVM 槽'
+                : vm.node_id
+                  ? '迁移到其他节点，或在原节点扩内存'
+                  : '本机槽原地扩内存'
+            return (
               <div
-                className={cn('truncate', !pool && 'text-muted-foreground')}
-                title={pool || undefined}
+                key={vm.id}
+                role='row'
+                className='col-span-full grid h-[38px] grid-cols-subgrid items-center border-b border-border/40 px-4 text-[13px] last:border-b-0 hover:bg-muted/40'
               >
-                {pool || '—'}
-              </div>
-              <div className='truncate text-muted-foreground' title={proxy}>
-                {proxy}
-              </div>
-              <div className='min-w-0 truncate'>
-                <StatusMark tone={slotStatusTone(vm)} />
-              </div>
-              <div
-                className={cn(
-                  'field-metric text-right',
-                  !inflight && 'text-muted-foreground'
-                )}
-              >
-                {inflight}
-              </div>
-              <div
-                className={cn(
-                  'field-metric text-right',
-                  !today && 'text-muted-foreground'
-                )}
-              >
-                {fmtUsd(today, 2)}
-              </div>
-              <div className='text-right'>
-                {canManage ? (
-                  <Button
-                    variant='ghost'
-                    size='sm'
-                    disabled={vm.runtime_type !== 'kvm'}
+                <div role='cell' className='flex min-w-0 items-center gap-1.5'>
+                  <Link
+                    to='/vm/$id'
+                    params={{ id: vm.id }}
+                    className='truncate font-semibold hover:underline'
                     title={
-                      isHostRuntimeVm(vm)
-                        ? '宿主机服务槽无需迁移 / 扩容'
-                        : vm.runtime_type !== 'kvm'
-                          ? '仅支持 KVM 槽'
-                          : vm.node_id
-                            ? '迁移到其他节点，或在原节点扩内存'
-                            : '本机槽原地扩内存'
+                      vm.email
+                        ? `${vm.name || vm.id} · ${vm.email}`
+                        : vm.name || vm.id
                     }
-                    onClick={() => onMigrate(vm)}
                   >
-                    迁移 / 扩容
-                  </Button>
-                ) : (
-                  '—'
-                )}
+                    {vmLabel}
+                  </Link>
+                  <ActiveVmBadge vm={vm} />
+                </div>
+                <div role='cell'>
+                  <TierBadge vm={vm} />
+                </div>
+                <div role='cell' className='field-metric font-semibold'>
+                  {memText(vm)}
+                </div>
+                <div
+                  role='cell'
+                  className={cn('truncate', !pool && 'text-muted-foreground')}
+                  title={pool || undefined}
+                >
+                  {pool || '—'}
+                </div>
+                <div
+                  role='cell'
+                  className='truncate text-muted-foreground'
+                  title={proxy}
+                >
+                  {proxy}
+                </div>
+                <div role='cell' className='min-w-0 truncate'>
+                  <StatusMark tone={slotStatusTone(vm)} />
+                </div>
+                <div
+                  role='cell'
+                  className={cn(
+                    'field-metric text-right',
+                    !inflight && 'text-muted-foreground'
+                  )}
+                >
+                  {inflight}
+                </div>
+                <div
+                  role='cell'
+                  className={cn(
+                    'field-metric text-right',
+                    !today && 'text-muted-foreground'
+                  )}
+                >
+                  {fmtUsd(today, 2)}
+                </div>
+                <div role='cell' className='text-right'>
+                  {canManage ? (
+                    migrateDisabled ? (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <span
+                            tabIndex={0}
+                            className='inline-flex rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+                          >
+                            <Button
+                              variant='ghost'
+                              size='sm'
+                              disabled
+                              aria-label={`迁移或扩容 ${vmLabel}`}
+                            >
+                              <ArrowRightLeft
+                                className='size-3.5'
+                                aria-hidden='true'
+                              />
+                              迁移 / 扩容
+                            </Button>
+                          </span>
+                        </TooltipTrigger>
+                        <TooltipContent>{migrateHint}</TooltipContent>
+                      </Tooltip>
+                    ) : (
+                      <Button
+                        variant='ghost'
+                        size='sm'
+                        aria-label={`迁移或扩容 ${vmLabel}`}
+                        title={migrateHint}
+                        onClick={() => onMigrate(vm)}
+                      >
+                        <ArrowRightLeft
+                          className='size-3.5'
+                          aria-hidden='true'
+                        />
+                        迁移 / 扩容
+                      </Button>
+                    )
+                  ) : (
+                    '—'
+                  )}
+                </div>
               </div>
-            </div>
-          )
-        })}
+            )
+          })}
+        </div>
       </div>
     </div>
   )
@@ -385,79 +414,134 @@ export function MachineDetail({
   const m = machines.find((x) => x.id === selectedId) || machines[0]
   if (!m) return null
   return (
-    <>
-      <MachineTabs machines={machines} selectedId={m.id} onSelect={onSelect} />
-      <div className='flex flex-wrap items-center gap-x-2.5 gap-y-2 px-4 py-3'>
-        <span className='text-[15px] font-bold'>{m.name}</span>
-        <MachineChip role={m.role} />
-        <span className='field-host text-xs text-muted-foreground'>
-          {m.address}
-        </span>
-        <StatusMark tone={m.tone} />
-        <div className='ms-auto flex items-center gap-1.5'>
-          {m.role === 'local' ? (
-            <Button
-              size='sm'
-              variant='ghost'
-              className='h-7 px-2.5 text-xs'
-              disabled={localRefresh.pending}
-              onClick={localRefresh.run}
-            >
-              {localRefresh.pending ? '观测中…' : '重新观测'}
-            </Button>
-          ) : canManage && m.remote ? (
+    <Tabs value={m.id} onValueChange={onSelect} className='gap-0'>
+      <TabsList
+        aria-label='集群机器切换'
+        className='h-auto w-full justify-start gap-0.5 rounded-none border-b bg-transparent px-2.5 pt-1.5 pb-0 sm:justify-start'
+      >
+        {machines.map((machine) => (
+          <TabsTrigger
+            key={machine.id}
+            value={machine.id}
+            className='-mb-px flex-none gap-1.5 rounded-none border-0 border-b-2 border-transparent bg-transparent px-3 pt-2 pb-2.5 text-[13px] font-normal whitespace-nowrap text-muted-foreground shadow-none hover:text-foreground data-[state=active]:border-primary data-[state=active]:bg-transparent data-[state=active]:font-semibold data-[state=active]:text-foreground data-[state=active]:shadow-none dark:data-[state=active]:border-primary dark:data-[state=active]:bg-transparent'
+          >
+            {machine.name}
+            <span className='field-metric rounded-full bg-muted px-1.5 text-[11px] font-semibold text-muted-foreground'>
+              {machine.slots.length}
+            </span>
+          </TabsTrigger>
+        ))}
+      </TabsList>
+      {machines.map((machine) => (
+        <TabsContent key={machine.id} value={machine.id} className='mt-0'>
+          {machine.id === m.id ? (
             <>
-              <Button
-                size='sm'
-                variant='outline'
-                className='h-7 px-2.5 text-xs'
-                disabled={m.remote.link.state !== 'ready'}
-                onClick={() => onOpenNode(m.id, 'terminal')}
-              >
-                终端
-              </Button>
-              {m.remote.platform !== 'darwin' ? (
-                <Button
-                  size='sm'
-                  variant='outline'
-                  className='h-7 px-2.5 text-xs'
-                  onClick={() => onOpenNode(m.id, 'docker')}
-                >
-                  Docker
-                </Button>
+              <div className='flex flex-wrap items-center gap-x-2.5 gap-y-2 px-4 py-3'>
+                <span className='text-[15px] font-bold'>{m.name}</span>
+                <MachineChip role={m.role} />
+                <span className='field-host text-xs text-muted-foreground'>
+                  {m.address}
+                </span>
+                <StatusMark tone={m.tone} />
+                <div className='ms-auto flex flex-wrap items-center gap-1.5'>
+                  {m.role === 'local' ? (
+                    <Button
+                      size='sm'
+                      variant='ghost'
+                      className='h-7 px-2.5 text-xs'
+                      loading={localRefresh.pending}
+                      onClick={localRefresh.run}
+                    >
+                      <RefreshCw className='size-3.5' aria-hidden='true' />
+                      重新观测
+                    </Button>
+                  ) : canManage && m.remote ? (
+                    <>
+                      <Button
+                        size='sm'
+                        variant='outline'
+                        className='h-7 px-2.5 text-xs'
+                        disabled={m.remote.link.state !== 'ready'}
+                        onClick={() => onOpenNode(m.id, 'terminal')}
+                      >
+                        <Terminal className='size-3.5' aria-hidden='true' />
+                        终端
+                      </Button>
+                      {m.remote.platform !== 'darwin' ? (
+                        <Button
+                          size='sm'
+                          variant='outline'
+                          className='h-7 px-2.5 text-xs'
+                          onClick={() => onOpenNode(m.id, 'docker')}
+                        >
+                          <Container className='size-3.5' aria-hidden='true' />
+                          Docker
+                        </Button>
+                      ) : null}
+                      <Button
+                        size='sm'
+                        variant='outline'
+                        className='h-7 px-2.5 text-xs'
+                        onClick={() => onOpenNode(m.id, 'link')}
+                      >
+                        <Settings2 className='size-3.5' aria-hidden='true' />
+                        连接设置
+                      </Button>
+                      <span className='w-1' />
+                      {m.slots.length > 0 ? (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span
+                              tabIndex={0}
+                              className='inline-flex rounded-md focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none'
+                            >
+                              <Button
+                                size='sm'
+                                variant='destructive-outline'
+                                className='h-7 px-2.5 text-xs'
+                                disabled
+                              >
+                                <Trash2
+                                  className='size-3.5'
+                                  aria-hidden='true'
+                                />
+                                移除节点
+                              </Button>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent>{removeNodeHint(m)}</TooltipContent>
+                        </Tooltip>
+                      ) : (
+                        <Button
+                          size='sm'
+                          variant='destructive-outline'
+                          className='h-7 px-2.5 text-xs'
+                          title={removeNodeHint(m)}
+                          onClick={() => onRemove(m)}
+                        >
+                          <Trash2 className='size-3.5' aria-hidden='true' />
+                          移除节点
+                        </Button>
+                      )}
+                    </>
+                  ) : null}
+                </div>
+              </div>
+              <CapacityBar m={m} />
+              <SlotTable
+                m={m}
+                poolNameOf={poolNameOf}
+                canManage={canManage}
+                onCreate={() => onCreate(m)}
+                onMigrate={onMigrate}
+              />
+              {m.role === 'local' ? (
+                <ConnectionDetails {...localDetails} />
               ) : null}
-              <Button
-                size='sm'
-                variant='outline'
-                className='h-7 px-2.5 text-xs'
-                onClick={() => onOpenNode(m.id, 'link')}
-              >
-                连接设置
-              </Button>
-              <span className='w-2' />
-              <Button
-                size='sm'
-                variant='ghost'
-                className='h-7 px-2.5 text-xs text-[color:var(--status-bad)] hover:bg-[color:var(--status-bad-bg)] hover:text-[color:var(--status-bad)]'
-                disabled={m.slots.length > 0}
-                title={removeNodeHint(m)}
-                onClick={() => onRemove(m)}
-              >
-                移除节点
-              </Button>
             </>
           ) : null}
-        </div>
-      </div>
-      <CapacityBar m={m} />
-      <SlotTable
-        m={m}
-        poolNameOf={poolNameOf}
-        canManage={canManage}
-        onCreate={() => onCreate(m)}
-        onMigrate={onMigrate}
-      />
-      {m.role === 'local' ? <ConnectionDetails {...localDetails} /> : null}
-    </>
+        </TabsContent>
+      ))}
+    </Tabs>
   )
 }

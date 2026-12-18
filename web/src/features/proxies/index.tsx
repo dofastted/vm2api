@@ -794,7 +794,7 @@ export function ProxiesPage() {
         desc={`解绑后 ${
           vmById.get(unbindTarget?.vmId || '')?.name || unbindTarget?.vmId || ''
         } 将无法转发，确认？`}
-        confirmText='解绑'
+        confirmText='解绑代理'
         cancelBtnText='取消'
         destructive
         isLoading={unbind.isPending}
@@ -807,7 +807,7 @@ export function ProxiesPage() {
         onOpenChange={() => setDelId('')}
         title='删除代理'
         desc={deleteConfirmText(delBound)}
-        confirmText='删除'
+        confirmText='删除代理'
         cancelBtnText='取消'
         destructive
         isLoading={remove.isPending}
@@ -820,7 +820,7 @@ export function ProxiesPage() {
         onOpenChange={() => setDisableId('')}
         title='禁用代理'
         desc={disableConfirmText(proxyBoundIds(disabling).length)}
-        confirmText='禁用'
+        confirmText='禁用代理'
         cancelBtnText='取消'
         destructive
         isLoading={setEnabled.isPending}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import type { VmProxySnap } from '@/types/panel-vm'
 import { toast } from 'sonner'
@@ -90,6 +90,8 @@ export function ProxyManagePanel({
   // 自定义 DoH 的输入框是否展开。null = 跟随 draft 判断，避免一边输入一边
   // 被「这个值不在预设里」的推断反复开合。
   const [customOpen, setCustomOpen] = useState<boolean | null>(null)
+  const [dnsTouched, setDnsTouched] = useState(false)
+  const dnsInputRef = useRef<HTMLInputElement>(null)
 
   const dirtyKeys = useMemo(
     () =>
@@ -139,6 +141,7 @@ export function ProxyManagePanel({
     onSuccess: async (data) => {
       reportEgress(data, '代理池设置已保存')
       setCustomOpen(null)
+      setDnsTouched(false)
       await refresh()
     },
     onError: (error: Error) => toast.error(error.message),
@@ -173,6 +176,7 @@ export function ProxyManagePanel({
     !DNS_CHOICES.some((choice) => choice.value === draft.dns_primary)
   const over = proxies.filter((p) => proxyBoundIds(p).length > draft.bind_limit)
   const dnsInvalid = customShown && !/^https:\/\/.+/.test(draft.dns_primary)
+  const showDnsError = dnsInvalid && dnsTouched
 
   return (
     <div className='flex min-h-0 flex-1 flex-col'>
@@ -261,6 +265,7 @@ export function ProxyManagePanel({
             onValueChange={(value) => {
               if (value === 'custom') {
                 setCustomOpen(true)
+                setDnsTouched(false)
                 setDraft((d) => ({
                   ...d,
                   dns_primary: DNS_CHOICES.some(
@@ -271,6 +276,7 @@ export function ProxyManagePanel({
                 }))
               } else {
                 setCustomOpen(false)
+                setDnsTouched(false)
                 setDraft((d) => ({ ...d, dns_primary: value }))
               }
             }}
@@ -293,18 +299,33 @@ export function ProxyManagePanel({
                 你的加密 DNS 地址
               </label>
               <Input
+                ref={dnsInputRef}
                 id='proxy-dns-url'
                 type='url'
                 value={draft.dns_primary}
+                onBlur={() => setDnsTouched(true)}
                 onChange={(event) =>
                   setDraft((d) => ({ ...d, dns_primary: event.target.value }))
                 }
                 disabled={busy}
-                aria-invalid={dnsInvalid}
+                aria-invalid={showDnsError ? 'true' : 'false'}
                 placeholder='https://dns.example.com/dns-query'
-                aria-describedby='proxy-dns-url-help'
+                aria-describedby={
+                  showDnsError
+                    ? 'proxy-dns-url-help proxy-dns-url-error'
+                    : 'proxy-dns-url-help'
+                }
                 className='h-8 text-xs'
               />
+              {showDnsError ? (
+                <p
+                  id='proxy-dns-url-error'
+                  role='alert'
+                  className='text-[11px] text-[color:var(--status-bad)]'
+                >
+                  请输入以 https:// 开头的完整加密 DNS 地址。
+                </p>
+              ) : null}
               <p
                 id='proxy-dns-url-help'
                 className='text-[11px] text-muted-foreground'
@@ -387,17 +408,25 @@ export function ProxyManagePanel({
           onClick={() => {
             setDraft(saved)
             setCustomOpen(null)
+            setDnsTouched(false)
           }}
         >
           放弃改动
         </Button>
         <Button
           size='sm'
-          disabled={!dirty || busy || dnsInvalid}
+          disabled={!dirty || busy}
           loading={save.isPending}
-          onClick={() => save.mutate()}
+          onClick={() => {
+            if (dnsInvalid) {
+              setDnsTouched(true)
+              dnsInputRef.current?.focus()
+              return
+            }
+            save.mutate()
+          }}
         >
-          保存
+          保存设置
         </Button>
       </div>
 
@@ -410,7 +439,7 @@ export function ProxyManagePanel({
             ? `会把全部 ${outlets.length} 条代理都设为屏蔽，包括现在没开的那些。`
             : `会把全部 ${outlets.length} 条代理都设为不屏蔽，包括现在开着的 ${blocked.length} 条。`
         }
-        confirmText={bulkTarget ? '全部开启' : '全部关闭'}
+        confirmText={bulkTarget ? '全部开启屏蔽' : '全部关闭屏蔽'}
         cancelBtnText='取消'
         isLoading={applyAll.isPending}
         handleConfirm={() => {

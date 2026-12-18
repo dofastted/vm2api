@@ -28,6 +28,11 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
+} from '@/components/ui/tooltip'
 import { StatusMark } from '@/components/status-mark'
 import { anthropicBadgeView } from './proxy-anthropic'
 import { ProxyBindPicker } from './proxy-bind-picker'
@@ -118,6 +123,7 @@ export function ProxyRow({
   actions,
   selected,
   onToggleSelect,
+  deferRender = false,
 }: {
   proxy: VmProxySnap
   vms: Vm[]
@@ -131,6 +137,7 @@ export function ProxyRow({
   actions: ProxyRowActions
   selected?: boolean
   onToggleSelect?: (id: string, shiftKey?: boolean) => void
+  deferRender?: boolean
 }) {
   const id = proxy.id || ''
   const { onBind, onUnbind, onProbe } = actions
@@ -172,6 +179,7 @@ export function ProxyRow({
   return (
     <li
       id={`proxy-row-${id}`}
+      role='none'
       data-selected={selectable && selected ? 'true' : undefined}
       onMouseEnter={() => hover.set(id)}
       onMouseLeave={() => hover.set('')}
@@ -195,6 +203,8 @@ export function ProxyRow({
       }}
       className={cn(
         'scroll-mt-24 transition-[background-color,opacity,box-shadow] duration-200',
+        deferRender &&
+          '[contain-intrinsic-size:auto_48px] [content-visibility:auto]',
         dead && 'bg-red-1/60',
         lit && !dragVm && 'bg-accent/40',
         open && !lit && 'bg-muted/25',
@@ -209,6 +219,7 @@ export function ProxyRow({
       )}
     >
       <div
+        role='row'
         onClick={
           onToggleSelect
             ? (e) => {
@@ -228,7 +239,10 @@ export function ProxyRow({
         )}
       >
         {onToggleSelect ? (
-          <div className='flex shrink-0 items-center justify-center'>
+          <div
+            role='cell'
+            className='flex shrink-0 items-center justify-center'
+          >
             <Checkbox
               checked={Boolean(selected)}
               aria-label={`选择 ${name}`}
@@ -239,103 +253,123 @@ export function ProxyRow({
             />
           </div>
         ) : null}
-        <button
-          type='button'
-          aria-expanded={open}
-          aria-controls={detailId}
-          onClick={() => setOpen((v) => !v)}
-          title={open ? '收起详情' : '展开详情'}
+        <div
+          role='cell'
           className={cn(
-            'group/name flex min-w-0 items-center gap-2 rounded-sm text-start focus-visible:outline-2 focus-visible:outline-ring @3xl/plist:basis-auto',
+            'min-w-0 @3xl/plist:basis-auto',
             selectable ? 'basis-[calc(100%-32px)]' : 'basis-full'
           )}
         >
-          <ChevronDown
-            aria-hidden='true'
-            className={cn(
-              'size-3.5 shrink-0 text-muted-foreground/60 transition-transform duration-200 group-hover/name:text-foreground',
-              !open && '-rotate-90'
-            )}
-          />
-          <span
-            className={cn(
-              'min-w-0 shrink truncate text-[13px] font-medium group-hover/name:underline group-hover/name:underline-offset-2',
-              !proxy.label && !local && 'field-host'
-            )}
+          <button
+            type='button'
+            aria-expanded={open}
+            aria-controls={detailId}
+            onClick={() => setOpen((v) => !v)}
+            title={open ? '收起详情' : '展开详情'}
+            className='group/name flex w-full min-w-0 items-center gap-2 rounded-sm text-start focus-visible:outline-2 focus-visible:outline-ring'
           >
-            {name}
-          </span>
-          {sub ? (
+            <ChevronDown
+              aria-hidden='true'
+              className={cn(
+                'size-3.5 shrink-0 text-muted-foreground/60 transition-transform duration-200 group-hover/name:text-foreground',
+                !open && '-rotate-90'
+              )}
+            />
             <span
               className={cn(
-                'min-w-0 flex-1 truncate text-[11px] text-muted-foreground',
-                !local && 'field-host'
+                'min-w-0 shrink truncate text-[13px] font-medium group-hover/name:underline group-hover/name:underline-offset-2',
+                !proxy.label && !local && 'field-host'
               )}
             >
-              {sub}
+              {name}
             </span>
-          ) : (
-            <span className='flex-1' />
-          )}
-          {proxy.has_auth ? (
-            <Lock
-              className='size-3 shrink-0 text-muted-foreground'
-              aria-label='已配账密'
-            />
-          ) : null}
-          {error ? (
-            <TriangleAlert
-              className={cn(
-                'size-3.5 shrink-0',
-                dead
-                  ? 'text-[color:var(--status-bad)]'
-                  : 'text-[color:var(--status-warn)]'
-              )}
-              aria-label={`最近错误：${error}`}
-            />
-          ) : null}
-        </button>
+            {sub ? (
+              <span
+                className={cn(
+                  'min-w-0 flex-1 truncate text-[11px] text-muted-foreground',
+                  !local && 'field-host'
+                )}
+              >
+                {sub}
+              </span>
+            ) : (
+              <span className='flex-1' />
+            )}
+            {proxy.has_auth ? (
+              <Lock
+                role='img'
+                className='size-3 shrink-0 text-muted-foreground'
+                aria-label='已配账密'
+              />
+            ) : null}
+            {error ? (
+              <TriangleAlert
+                role='img'
+                className={cn(
+                  'size-3.5 shrink-0',
+                  dead
+                    ? 'text-[color:var(--status-bad)]'
+                    : 'text-[color:var(--status-warn)]'
+                )}
+                aria-label={`最近错误：${error}`}
+              />
+            ) : null}
+          </button>
+        </div>
 
-        <GeoText proxy={proxy} local={local} />
+        <div role='cell' className='min-w-0'>
+          <GeoText proxy={proxy} local={local} />
+        </div>
 
-        <StatusMark tone={proxyStatusTone(proxy)} />
+        <div role='cell'>
+          <StatusMark tone={proxyStatusTone(proxy)} />
+        </div>
 
-        <Latency proxy={proxy} local={local} />
+        <div role='cell'>
+          <Latency proxy={proxy} local={local} />
+        </div>
 
-        <AnthropicBadge proxy={proxy} pending={pending.anthropic === id} />
+        <div role='cell'>
+          <AnthropicBadge proxy={proxy} pending={pending.anthropic === id} />
+        </div>
 
-        <div
-          role='meter'
-          aria-label='已绑槽位'
-          aria-valuemin={0}
-          aria-valuemax={limit}
-          aria-valuenow={ids.length}
-          aria-valuetext={`已绑 ${ids.length} / ${limit}`}
-          className='flex w-[88px] shrink-0 items-center gap-2 @3xl/plist:w-auto'
-        >
-          <span className='w-9 shrink-0 text-xs tabular-nums'>
-            <span
-              className={cn(
-                'font-semibold',
-                ids.length > limit
-                  ? 'text-[color:var(--status-warn)]'
-                  : !ids.length && 'text-muted-foreground'
-              )}
-            >
-              {ids.length}
+        <div role='cell'>
+          <div
+            role='meter'
+            aria-label='已绑槽位'
+            aria-valuemin={0}
+            aria-valuemax={limit}
+            aria-valuenow={ids.length}
+            aria-valuetext={`已绑 ${ids.length} / ${limit}`}
+            className='flex w-[88px] shrink-0 items-center gap-2 @3xl/plist:w-auto'
+          >
+            <span className='w-9 shrink-0 text-xs tabular-nums'>
+              <span
+                className={cn(
+                  'font-semibold',
+                  ids.length > limit
+                    ? 'text-[color:var(--status-warn)]'
+                    : !ids.length && 'text-muted-foreground'
+                )}
+              >
+                {ids.length}
+              </span>
+              <span className='text-muted-foreground'>/{limit}</span>
             </span>
-            <span className='text-muted-foreground'>/{limit}</span>
-          </span>
-          <SeatCells
-            used={ids.length}
-            limit={limit}
-            color={PROXY_HEALTH_SOLID[health]}
-            className='min-w-0 flex-1'
-          />
+            <SeatCells
+              used={ids.length}
+              limit={limit}
+              color={PROXY_HEALTH_SOLID[health]}
+              className='min-w-0 flex-1'
+            />
+          </div>
         </div>
 
         {/* 卡片排布时放不下就整体换到下一行，不在行内被裁掉。 */}
-        <div className='flex min-w-[180px] flex-1 items-center gap-1 overflow-hidden @3xl/plist:min-w-0'>
+        <div
+          role='cell'
+          className='flex min-w-[180px] flex-1 items-center gap-1 overflow-hidden @3xl/plist:min-w-0'
+        >
           {ids.slice(0, INLINE_CHIPS).map((vmId) => (
             <VmChip
               key={vmId}
@@ -353,7 +387,7 @@ export function ProxyRow({
               type='button'
               onClick={() => setOpen(true)}
               aria-label={`还有 ${hidden} 台，展开查看`}
-              className='inline-flex h-6 shrink-0 items-center rounded-md bg-muted px-1.5 text-xs text-muted-foreground tabular-nums transition-colors hover:text-foreground'
+              className='relative inline-flex h-6 shrink-0 items-center rounded-md bg-muted px-1.5 text-xs text-muted-foreground tabular-nums transition-colors hover:text-foreground pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
             >
               +{hidden}
             </button>
@@ -379,23 +413,33 @@ export function ProxyRow({
           ) : null}
         </div>
 
-        <div className='ms-auto flex shrink-0 items-center @3xl/plist:ms-0'>
+        <div
+          role='cell'
+          className='ms-auto flex shrink-0 items-center @3xl/plist:ms-0'
+        >
           {onProbe ? (
-            <Button
-              size='icon'
-              variant='ghost'
-              className='size-7'
-              onClick={() => onProbe(id)}
-              loading={pending.probe === id}
-              disabled={!!proxy.blocked_reason}
-              aria-label='测通'
-              title='测通：只测 SOCKS TCP，不打 Anthropic'
-            >
-              <Activity />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size='icon'
+                  variant='ghost'
+                  className='size-7'
+                  onClick={() => onProbe(id)}
+                  loading={pending.probe === id}
+                  disabled={!!proxy.blocked_reason}
+                  aria-label={`测通 ${name}`}
+                >
+                  <Activity aria-hidden='true' />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent>
+                测通：只测 SOCKS TCP，不打 Anthropic
+              </TooltipContent>
+            </Tooltip>
           ) : null}
           <RowMenu
             proxy={proxy}
+            name={name}
             local={local}
             pending={pending}
             actions={actions}
@@ -426,11 +470,13 @@ export function ProxyRow({
 
 function RowMenu({
   proxy,
+  name,
   local,
   pending,
   actions,
 }: {
   proxy: VmProxySnap
+  name: string
   local: boolean
   pending: ProxyRowPending
   actions: ProxyRowActions
@@ -439,22 +485,27 @@ function RowMenu({
   const { onGeo, onAnthropicProbe, onToggleEnabled } = actions
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger asChild>
-        <Button
-          size='icon'
-          variant='ghost'
-          className='size-7'
-          aria-label='更多操作'
-          loading={
-            pending.geo === id ||
-            pending.anthropic === id ||
-            pending.copy === id ||
-            pending.toggle === id
-          }
-        >
-          <Ellipsis />
-        </Button>
-      </DropdownMenuTrigger>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <Button
+              size='icon'
+              variant='ghost'
+              className='size-7'
+              aria-label={`更多操作 ${name}`}
+              loading={
+                pending.geo === id ||
+                pending.anthropic === id ||
+                pending.copy === id ||
+                pending.toggle === id
+              }
+            >
+              <Ellipsis aria-hidden='true' />
+            </Button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent>更多操作</TooltipContent>
+      </Tooltip>
       <DropdownMenuContent align='end' className='w-44'>
         {onAnthropicProbe ? (
           <DropdownMenuItem
@@ -497,7 +548,7 @@ function RowMenu({
           onSelect={() => actions.onDelete(id)}
         >
           <Trash2 />
-          删除
+          删除代理
         </DropdownMenuItem>
       </DropdownMenuContent>
     </DropdownMenu>
@@ -725,12 +776,13 @@ export function ProxyDetail({
         ) : null}
         <Button
           size='sm'
-          variant='ghost'
-          className='ms-auto h-7 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive'
+          variant='destructive-outline'
+          className='ms-auto h-7 text-xs'
+          aria-label={`删除代理 ${proxy.label || proxyHostText(proxy)}`}
           onClick={() => actions.onDelete(pxId)}
         >
           <Trash2 aria-hidden='true' />
-          删除
+          删除代理
         </Button>
       </div>
     </div>

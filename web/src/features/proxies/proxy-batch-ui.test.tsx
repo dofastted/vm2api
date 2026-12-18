@@ -133,7 +133,7 @@ describe('Proxy batch UI components', () => {
     expect(html).toContain('测地理 (2)')
     expect(html).toContain('启用 (1)')
     expect(html).toContain('禁用 (1)')
-    expect(html).toContain('删除 (2)')
+    expect(html).toContain('删除代理 (2)')
 
     const nonAdminHtml = wrap(
       <ProxyBatchBar
@@ -147,7 +147,7 @@ describe('Proxy batch UI components', () => {
         onExit={() => undefined}
       />
     )
-    expect(nonAdminHtml).not.toContain('删除 (')
+    expect(nonAdminHtml).not.toContain('删除代理 (')
     expect(nonAdminHtml).not.toContain('测通 (')
     expect(nonAdminHtml).not.toContain('测 Anthropic')
   })
@@ -528,7 +528,7 @@ describe('Anthropic badge in the proxy list', () => {
       .filter((row) =>
         (row.match(/<button[^>]*>/g) ?? []).some(
           (tag) =>
-            tag.includes('aria-label="更多操作"') &&
+            tag.includes('aria-label="更多操作 SLOW"') &&
             tag.includes('aria-busy="true"')
         )
       )
@@ -592,5 +592,20 @@ describe('Anthropic badge in the proxy list', () => {
     expect(
       html.split(`class="${ANTHROPIC_TEXT_CLS}"`).length - 1
     ).toBeGreaterThanOrEqual(1 + rows.length)
+  })
+
+  it('exposes ARIA table roles and proxy-named row action labels', () => {
+    const html = wrap(
+      <ProxyList
+        {...props}
+        actions={{ ...noopActions, onProbe: () => undefined }}
+      />
+    )
+    expect(html).toContain('role="table"')
+    expect(html).toContain('role="rowgroup"')
+    expect(html).toContain('role="columnheader"')
+    expect(html).toContain('role="cell"')
+    expect(html).toContain('aria-label="测通 FAST"')
+    expect(html).toContain('aria-label="更多操作 FAST"')
   })
 })
