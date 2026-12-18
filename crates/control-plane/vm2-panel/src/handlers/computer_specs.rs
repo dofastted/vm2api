@@ -168,7 +168,10 @@ macro_rules! try_resp {
 
 async fn list_specs(State(state): State<PanelState>) -> Response {
     let st = try_resp!(store(&state));
-    ok(json!({ "items": st.list_specs() }))
+    match st.list_specs() {
+        Ok(items) => ok(json!({ "items": items })),
+        Err(e) => err(&e),
+    }
 }
 
 async fn create_spec(
@@ -310,11 +313,12 @@ pub fn create_options_sources(state: &PanelState) -> Value {
     let Some(st) = state.slots.as_ref().and_then(|s| s.computer_specs.clone()) else {
         return json!({ "custom_specs": [], "computer_database": null });
     };
-    let specs: Vec<Value> = st
-        .list_specs()
-        .into_iter()
-        .map(|s| json!({ "id": s["id"], "name": s["name"], "os": s["os"] }))
-        .collect();
+    // An unreadable spec list is unavailable (`null`) too, never an empty one.
+    let specs = st.list_specs().ok().map(|list| {
+        list.into_iter()
+            .map(|s| json!({ "id": s["id"], "name": s["name"], "os": s["os"] }))
+            .collect::<Vec<Value>>()
+    });
     // An unreadable database is shown as unavailable (`null`), never as an empty one.
     let database = st.database_summary().ok().map(|db| {
         json!({

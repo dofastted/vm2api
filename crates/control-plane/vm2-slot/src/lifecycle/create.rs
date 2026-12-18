@@ -88,6 +88,11 @@ pub trait RecordFactory: Send + Sync {
     /// Undo what [`Self::build`] made on disk outside the record (the computer) when the
     /// record write fails afterwards.
     fn discard(&self, _id: &str, _built: &BuiltRecord) {}
+
+    /// Write the slot's guest machine-id file (after the record).
+    fn write_machine_id(&self, path: &str, machine_id: &str) -> std::io::Result<()> {
+        crate::protocols::write_guest_machine_id(path, machine_id)
+    }
 }
 
 /// Create request (the part the route reads before the factory).
@@ -1297,9 +1302,14 @@ impl SlotLifecycle {
         let built = factory
             .build_with_cluster(&id, idx, &live, self.deps.cluster.as_deref())
             .await?;
-        if let Err(e) = self.write(&id, &built.record).await {
-            // Roll back: no record, no computer, no exit, no pinned spec copy, id free again.
+        // Roll back: no record (nor its PG row), no computer, no exit, no pinned spec copy, id
+        // free again. Every step up to the guest machine-id goes through it.
+        let rollback = async |mirrored: bool| {
             let _ = std::fs::remove_file(self.deps.store.record_path(&id));
+            if mirrored && self.deps.mirror.delete(&id).await.is_err() {
+                self.mirror_failures
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             factory.discard(&id, &built);
             if built.record.contains_key("computer_spec_snapshot") {
                 ComputerSpecStore::new(crate::identity::custom_spec::computer_specs_root(
@@ -1309,16 +1319,26 @@ impl SlotLifecycle {
                 .unpin_slot(&id);
             }
             self.deps.exit.release_create(&id);
+        };
+        if let Err(e) = self.write(&id, &built.record).await {
+            rollback(false).await;
             reservation.release();
             return Err(e);
         }
-        reservation.release();
-        drop(reservation);
         if let Some(mid) = &built.machine_id {
             let p = crate::naming::guest_machine_id_path(&self.deps.project_root, &id);
-            crate::protocols::write_guest_machine_id(&p, mid)
-                .map_err(|e| StepError::new(500, "machine_id_write_failed", &e.to_string()))?;
+            if let Err(e) = factory.write_machine_id(&p, mid) {
+                rollback(true).await;
+                reservation.release();
+                return Err(StepError::new(
+                    500,
+                    "machine_id_write_failed",
+                    &e.to_string(),
+                ));
+            }
         }
+        reservation.release();
+        drop(reservation);
         let this = self.clone();
         let id2 = id.clone();
         let spec2 = merge_spec(&spec, &built);
@@ -1767,12 +1787,15 @@ pub(crate) mod codex_lifecycle_tests {
         pub(crate) ops: Mutex<Vec<String>>,
         /// `seed_fresh_home` fails (a reset step after the record write).
         pub(crate) fail_seed: std::sync::atomic::AtomicBool,
+        /// `start_ready` fails (a reset's boot after the rebuild).
+        pub(crate) fail_start: std::sync::atomic::AtomicBool,
     }
     impl StubRuntime {
         pub(crate) fn new() -> Self {
             Self {
                 ops: Mutex::new(Vec::new()),
                 fail_seed: std::sync::atomic::AtomicBool::new(false),
+                fail_start: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -1783,7 +1806,16 @@ pub(crate) mod codex_lifecycle_tests {
             let mut rt = JsObject::new();
             rt.set("type", "host");
             rt.set("stopped", false);
+            let fail = self.fail_start.load(std::sync::atomic::Ordering::SeqCst);
             Box::pin(async move {
+                if fail {
+                    return Boot {
+                        ok: false,
+                        code: Some("runtime_start_failed".into()),
+                        error: Some("boom".into()),
+                        ..Boot::default()
+                    };
+                }
                 Boot {
                     ok: true,
                     runtime: Some(rt),

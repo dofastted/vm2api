@@ -2647,6 +2647,201 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    /// Round 2 P1-4: a failure after the record write (the guest machine-id) rolls the whole
+    /// create back (record, computer, pinned copy), so a retry under the same id succeeds.
+    #[tokio::test]
+    async fn a_failed_machine_id_write_rolls_the_create_back() {
+        use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
+        use crate::lifecycle::create::{
+            BodyFactory, BuiltRecord, Caller, CreateDefaults, CreateSpec, RecordFactory,
+        };
+        struct FailingMid<'a>(BodyFactory<'a>);
+        impl RecordFactory for FailingMid<'_> {
+            fn build<'a>(
+                &'a self,
+                id: &'a str,
+                index: u64,
+                live: &'a [JsObject],
+            ) -> crate::lifecycle::BoxFut<'a, Result<BuiltRecord, crate::lifecycle::StepError>>
+            {
+                self.0.build(id, index, live)
+            }
+            fn discard(&self, id: &str, built: &BuiltRecord) {
+                self.0.discard(id, built)
+            }
+            fn write_machine_id(&self, _path: &str, _mid: &str) -> std::io::Result<()> {
+                Err(std::io::Error::other("disk full"))
+            }
+        }
+        let root = scratch("mid-rollback");
+        fs::create_dir_all(format!("{root}/vms")).unwrap();
+        let store = ComputerSpecStore::new(computer_specs_root(&root, &SlotEnv::empty()));
+        let (a, _) = store
+            .create_spec(
+                Some("u"),
+                &mac_spec_doc("A", "Mac14,2", "Apple M2"),
+                "2026-01-01T00:00:00.000Z",
+            )
+            .unwrap();
+        let tool = Arc::new(FakeTool::new(CUSTOM_FLAGS, false));
+        let (lc, _) = real_lifecycle(&root, tool.clone());
+        let env = create_env(&root, tool.clone(), true);
+        let id = "vm-m1";
+        let factory = |env| BodyFactory {
+            body: spec_body(&a["id"]).with("id", id).with("start", false),
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: "admin".into(),
+                ..Default::default()
+            },
+            env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        let spec = || CreateSpec {
+            requested_id: Some(id.to_string()),
+            ..Default::default()
+        };
+        let e = lc
+            .create(spec(), &FailingMid(factory(&env)))
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, "machine_id_write_failed");
+        assert!(lc.deps.store.read(id).unwrap().is_none(), "record left");
+        assert!(
+            !Path::new(&format!("{root}/vms/{id}")).exists(),
+            "slot dir left"
+        );
+        assert!(!Path::new(&pinned(&root, id)).exists(), "pinned copy left");
+        // A retry under the same id goes through.
+        lc.create(spec(), &factory(&env)).await.unwrap();
+        assert!(Path::new(&pinned(&root, id)).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Round 2 P1-6: every bin entry of a pinned slot is self-contained: a delete entry whose
+    /// copy is missing is refused (entry kept, nothing restored), and a reset entry carries
+    /// its own copy, so it restores after the live slot was deleted and purged.
+    #[tokio::test]
+    async fn every_bin_entry_carries_its_pinned_copy() {
+        use super::super::custom_spec::{ComputerSpecStore, computer_specs_root};
+        use crate::lifecycle::{ResetMode, SlotCmd};
+        use sha2::Digest as _;
+        let root = scratch("bin-self");
+        fs::create_dir_all(format!("{root}/vms")).unwrap();
+        let store = ComputerSpecStore::new(computer_specs_root(&root, &SlotEnv::empty()));
+        let (a, _) = store
+            .create_spec(
+                Some("u"),
+                &mac_spec_doc("A", "Mac14,2", "Apple M2"),
+                "2026-01-01T00:00:00.000Z",
+            )
+            .unwrap();
+        let tool = Arc::new(FakeTool::new(CUSTOM_FLAGS, false));
+        let (lc, _) = real_lifecycle(&root, tool.clone());
+        let env = create_env(&root, tool.clone(), true);
+        let id = "vm-b1";
+        let cmd = |lc: Arc<crate::lifecycle::SlotLifecycle>, c: SlotCmd| async move {
+            lc.execute(id, c).await.unwrap()
+        };
+        let delete = || SlotCmd::Delete {
+            force: false,
+            actor: "admin".into(),
+        };
+        let entry_of = |d: &crate::lifecycle::Done| {
+            d.extra
+                .get("trash_entry")
+                .and_then(JsValue::as_str)
+                .unwrap()
+                .to_string()
+        };
+        let digest = |p: &str| hex::encode(sha2::Sha256::digest(fs::read(p).unwrap()));
+
+        // (a) A delete entry without its computer-spec/ copy: refused, entry kept.
+        let vm = create_slot(&lc, &env, id, spec_body(&a["id"]))
+            .await
+            .unwrap();
+        let sha = vm
+            .get("computer_spec_snapshot")
+            .and_then(|s| s.get("sha256"))
+            .and_then(JsValue::as_str)
+            .unwrap()
+            .to_string();
+        let entry = entry_of(&cmd(lc.clone(), delete()).await);
+        fs::remove_dir_all(format!("{root}/vms/.slot-trash/{entry}/computer-spec")).unwrap();
+        assert!(lc.deps.trash.restore(&entry).is_err());
+        assert!(
+            lc.deps.store.read(id).unwrap().is_none(),
+            "restored without its copy"
+        );
+        assert!(
+            Path::new(&format!("{root}/vms/.slot-trash/{entry}")).exists(),
+            "the entry was dropped"
+        );
+        lc.deps.trash.purge(&entry).unwrap();
+
+        // (b) reset → delete the live slot → purge its entry → restore the reset entry.
+        create_slot(&lc, &env, id, spec_body(&a["id"]))
+            .await
+            .unwrap();
+        let sha2 = lc
+            .deps
+            .store
+            .read(id)
+            .unwrap()
+            .unwrap()
+            .get("computer_spec_snapshot")
+            .and_then(|s| s.get("sha256"))
+            .and_then(JsValue::as_str)
+            .unwrap()
+            .to_string();
+        assert_eq!(sha2, sha);
+        cmd(
+            lc.clone(),
+            SlotCmd::Reset {
+                mode: ResetMode::Traits,
+                actor: "admin".into(),
+            },
+        )
+        .await;
+        let reset_entry = lc
+            .deps
+            .trash
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|(_, m)| m.as_ref().is_some_and(|m| m.reason == "reset"))
+            .map(|(n, _)| n)
+            .expect("a reset entry");
+        assert!(
+            Path::new(&format!(
+                "{root}/vms/.slot-trash/{reset_entry}/computer-spec/spec.json"
+            ))
+            .exists(),
+            "the reset entry has no copy of its pin"
+        );
+        assert!(
+            Path::new(&pinned(&root, id)).exists(),
+            "reset moved the live pin"
+        );
+        let live_entry = entry_of(&cmd(lc.clone(), delete()).await);
+        lc.deps.trash.purge(&live_entry).unwrap();
+        assert!(!Path::new(&pinned(&root, id)).exists());
+        lc.deps.trash.restore(&reset_entry).unwrap();
+        assert_eq!(digest(&pinned(&root, id)), sha);
+        let restored = lc.deps.store.read(id).unwrap().unwrap();
+        assert!(
+            super::super::custom_spec::slot_computer_input(
+                &root,
+                &SlotEnv::empty(),
+                &JsValue::Object(restored)
+            )
+            .unwrap()
+            .is_some()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// A lifecycle around the real [`super::super::source::SlotIdentity`] (kin-computer stand-in
     /// `tool`) and the real recycle bin; runtime, exit and PG are stubs.
     fn real_lifecycle(
@@ -2887,6 +3082,29 @@ pub(crate) mod tests {
             lc_f.deps.trash.list().unwrap().is_empty(),
             "the reset entry was not dropped"
         );
+        // 1b. (Round 2) A copy whose digest matches the record but whose content is not a
+        //     valid spec (the record's digest rewritten to it): 409 before teardown.
+        {
+            let rec = lc.deps.store.read(id).unwrap().unwrap();
+            let bad = b"{\"not\":\"a spec\"}".to_vec();
+            fs::write(pinned(&root, id), &bad).unwrap();
+            let mut forged = rec.clone();
+            if let Some(JsValue::Object(snap)) = forged.get_mut("computer_spec_snapshot") {
+                use sha2::Digest as _;
+                snap.set("sha256", hex::encode(sha2::Sha256::digest(&bad)));
+            }
+            lc.deps.store.write(id, &forged).unwrap();
+            let before = destroys(&rt);
+            let e = reset(lc.clone()).await.unwrap_err();
+            assert_eq!(
+                (e.status, e.code.as_str()),
+                (409, "computer_spec_snapshot_missing")
+            );
+            assert_eq!(destroys(&rt), before, "torn down for an invalid copy");
+            assert_eq!(fs::read_to_string(&marker).unwrap(), "old tree");
+            fs::write(pinned(&root, id), &good).unwrap();
+            lc.deps.store.write(id, &rec).unwrap();
+        }
         // 4. A step after the record write fails (home seeding): old tree and old record back.
         rt.fail_seed
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2906,6 +3124,27 @@ pub(crate) mod tests {
                 .cloned(),
             hostname,
             "the rewritten record was not put back"
+        );
+        assert!(lc.deps.trash.list().unwrap().is_empty());
+        // 5. (Round 2) The boot after the rebuild fails: old tree and old record back too.
+        rt.fail_start
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let e = reset(lc.clone()).await.unwrap_err();
+        rt.fail_start
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(e.code, "runtime_start_failed");
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "old tree");
+        assert!(
+            container_computer(&fp).is_some(),
+            "old computer not put back"
+        );
+        let rec = lc.deps.store.read(id).unwrap().unwrap();
+        assert_eq!(
+            rec.get("fingerprint")
+                .and_then(|f| f.get("hostname"))
+                .cloned(),
+            hostname,
+            "the old record was not put back after a failed boot"
         );
         assert!(lc.deps.trash.list().unwrap().is_empty());
         // A good reset still works afterwards.

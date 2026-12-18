@@ -545,13 +545,12 @@ impl SlotTrash {
         r.map(|()| p.meta)
     }
 
-    /// A delete keeps the slot's pinned copy in its entry (a reset leaves it in the store: the
-    /// rebuild reads it). Nothing of the slot is moved yet when this fails.
+    /// Every entry keeps the slot's pinned copy (`computer-spec/`), so it restores on its own
+    /// even after the live slot and its pin are gone. A reset copies it and leaves the live pin
+    /// in the store (the rebuild reads it); a delete's live pin is dropped after the commit.
+    /// Nothing of the slot is moved yet when this fails.
     fn copy_pin(&self, p: &Prepared) -> Result<(), TrashError> {
-        let Some(store) = self
-            .spec_store()
-            .filter(|_| p.reason == TrashReason::Delete)
-        else {
+        let Some(store) = self.spec_store() else {
             return Ok(());
         };
         let dest = jspath::join(&[&p.entry_dir, PIN_SUBDIR]);
@@ -764,8 +763,9 @@ impl SlotTrash {
     }
 
     /// Put the entry's `computer-spec/` copy back into the store when the entry's record pins
-    /// a file. `Ok(true)`: written. An entry from before the copy moved with the slot (no
-    /// `computer-spec/`) restores as it did.
+    /// a file. `Ok(true)`: written. A record that pins a file needs `computer-spec/<file>` with
+    /// the record's digest: without it the entry is damaged (refused, kept), never restored
+    /// into a slot that cannot rebuild its computer.
     fn restore_pin(
         &self,
         name: &str,
@@ -791,7 +791,7 @@ impl SlotTrash {
             return Ok(false);
         };
         if !has_copy {
-            return Ok(false);
+            return Err(TrashError::Damaged(name.to_string()));
         }
         let sha = snap
             .as_ref()

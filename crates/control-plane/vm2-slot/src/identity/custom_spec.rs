@@ -222,10 +222,11 @@ const IDENTIFIER_SUFFIXES: [&str; 8] = [
 /// `socks4a://` logins are refused too).
 static SECRET_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
+        // kin-computer's patterns, never weaker than the earlier scan (6-character tokens).
         r"(?:^|[^A-Za-z0-9])sk-(?:ant|proj)-",
-        r"|(?:^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}",
-        r"|(?:^|[^A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})",
-        r"|(?i:\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}",
+        r"|(?:^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{6,}",
+        r"|(?:^|[^A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{6,}|github_pat_[A-Za-z0-9_]{6,})",
+        r"|(?i:\bbearer\s+)[A-Za-z0-9._~+/=-]{6,}",
         r"|(?i:socks(?:4a?|5h?)://)[^\s@]*:[^\s@]*@",
         r"|(?i:https?://)[^\s@]*:[^\s@]*@",
         r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
@@ -406,13 +407,14 @@ fn inspect_at(v: &Value, path: &str, depth: usize) -> Result<(), SpecError> {
         }
         Value::Object(map) => {
             for (k, item) in map {
-                if forbidden_env_key(k) {
-                    return Err(forbidden_error(&join_key(path, &key_label(k))));
-                }
-                // A credential-shaped key or a sensitive key name: the path names the parent
-                // and `<redacted>`, never the key (Codex round 1 P1-2; bc2f143a9).
+                // A credential-shaped key or a sensitive key name first (a forbidden env key
+                // such as ANTHROPIC_API_KEY is both): the path names the parent and
+                // `<redacted>`, never the key (Codex round 1 P1-2 / round 2 P1-2; bc2f143a9).
                 if sensitive_key(k) || secret_value(k) {
                     return Err(secret_error(&join_key(path, REDACTED)));
+                }
+                if forbidden_env_key(k) {
+                    return Err(forbidden_error(&join_key(path, &key_label(k))));
                 }
                 inspect_at(item, &join_key(path, &key_label(k)), depth + 1)?;
             }
@@ -439,6 +441,10 @@ fn is_placeholder(s: &str) -> bool {
 /// kin-computer `reject_fixed_identifiers` + `_check_strings` over every kept string: no full
 /// 6-byte MAC, no UUID, no control characters, at most 256 characters, no virtualisation marker,
 /// and (macOS) no empty or placeholder value. Messages name the path, never the value.
+fn has_fixed_identifier(s: &str) -> bool {
+    HEX_RUN.find_iter(s).any(|m| FULL_MAC.is_match(m.as_str())) || UUID_TEXT.is_match(s)
+}
+
 fn check_strings(v: &Value, path: &str, placeholders: bool) -> Result<(), String> {
     match v {
         Value::String(s) => {
@@ -903,12 +909,13 @@ static DIMM_SIZE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[0-9]+\s*(?:GB|MB)").expect("static regex"));
 
 /// The macOS releases bundled with kin-computer (`product_version`, `build_version`,
-/// `darwin_release`): a spec naming one of them gets the rest from kin-computer; any other
-/// release needs its build.
-pub const BUNDLED_MACOS_RELEASES: [(&str, &str, &str); 3] = [
-    ("15.8.2", "24H232", "24.6.0"),
-    ("15.7.3", "24G419", "24.6.0"),
-    ("14.8.4", "23J319", "23.6.0"),
+/// `darwin_release`, `marketing`): a spec naming one of them gets the rest from kin-computer;
+/// any other release needs its build. A database entry naming one may not contradict any of
+/// these identity fields (kin-computer `VERSION_IDENTITY_KEYS`).
+pub const BUNDLED_MACOS_RELEASES: [(&str, &str, &str, &str); 3] = [
+    ("15.8.2", "24H232", "24.6.0", "Sequoia"),
+    ("15.7.3", "24G419", "24.6.0", "Sequoia"),
+    ("14.8.4", "23J319", "23.6.0", "Sonoma"),
 ];
 
 /// `15.7.3` → `[15, 7, 3]` (kin-computer `_ver`).
@@ -999,15 +1006,21 @@ fn check_mac_version(v: &Map<String, Value>, path: &str) -> Result<(), String> {
             "{path}.kernel_date 应形如 Sun Oct 11 23:36:58 PDT 2026"
         ));
     }
-    if let Some((_, build, darwin)) = BUNDLED_MACOS_RELEASES
+    if let Some((_, build, darwin, marketing)) = BUNDLED_MACOS_RELEASES
         .iter()
-        .find(|(pv, _, _)| *pv == t("product_version"))
+        .find(|(pv, _, _, _)| *pv == t("product_version"))
     {
-        if t("build_version") != *build || t("darwin_release") != *darwin {
-            return Err(format!(
-                "{path} 与 kin-computer 内置的 macOS {} 不一致",
-                t("product_version")
-            ));
+        for (k, want) in [
+            ("build_version", build),
+            ("darwin_release", darwin),
+            ("marketing", marketing),
+        ] {
+            if t(k) != *want {
+                return Err(format!(
+                    "{path}.{k} 与 kin-computer 内置的 macOS {} 不一致（应为 {want}）",
+                    t("product_version")
+                ));
+            }
         }
     }
     check_strings(&Value::Object(v.clone()), path, true)
@@ -1213,9 +1226,8 @@ fn check_pc_profile(p: &Map<String, Value>, path: &str) -> Result<(), String> {
             return Err(format!("{path}.os_release.id 必填"));
         }
     }
-    let mut body = p.clone();
-    body.remove("profile_id");
-    check_strings(&Value::Object(body), path, false)
+    // `profile_id` is kept too: it gets the same checks (a fixed MAC / UUID is refused).
+    check_strings(&Value::Object(p.clone()), path, false)
 }
 
 /// `aa:bb:cc` (lowercase) when `raw` is a unicast OUI, else `None`.
@@ -1528,6 +1540,11 @@ pub fn sanitize_database(input: &ParsedInput) -> DbReport {
                 ouis.push(v);
             }
         }
+        if let Some(w) = root.get("arch_weights") {
+            if let Err(m) = arch_weights_cover(w, &mac) {
+                r.errors.push(json!({ "index": null, "message": m }));
+            }
+        }
         let mut corpus = Map::new();
         corpus.insert("schema_version".into(), json!(2));
         corpus.insert("profiles".into(), Value::Array(mac));
@@ -1548,6 +1565,23 @@ pub fn sanitize_database(input: &ParsedInput) -> DbReport {
         r.pc_corpus = Some(Value::Array(pc));
     }
     r
+}
+
+/// kin-computer `load_mac_corpus`: `arch_weights` must give weight to an arch the macOS
+/// templates actually have, or the whole corpus is refused when a slot is built.
+fn arch_weights_cover(weights: &Value, profiles: &[Value]) -> Result<(), String> {
+    let covered = profiles.iter().any(|p| {
+        p.get("arch")
+            .and_then(Value::as_str)
+            .and_then(|a| weights.get(a))
+            .and_then(Value::as_i64)
+            .is_some_and(|w| w > 0)
+    });
+    if profiles.is_empty() || covered {
+        Ok(())
+    } else {
+        Err("arch_weights 给现有 macOS 模板的架构权重都是 0（kin-computer 会拒收整个库）".into())
+    }
 }
 
 // ----------------------------------------------------------------------------- spec intake
@@ -1580,6 +1614,10 @@ pub fn sanitize_spec_input(input: &Value) -> Result<SpecBody, SpecError> {
         .unwrap_or("");
     if name.is_empty() || name.chars().count() > 64 || !printable(name) {
         return Err(field_error("name", "名称必填，最多 64 个字符"));
+    }
+    // The name is stored and shown with the slot: no fixed MAC / UUID there either.
+    if has_fixed_identifier(name) {
+        return Err(field_error("name", "名称里不能含完整 MAC 地址或 UUID"));
     }
     let os = match crate::machine_spec::normalize_computer_os(o.get("os").and_then(Value::as_str)) {
         Some(os @ ("macos" | "linux" | "windows")) => os,
@@ -1823,8 +1861,8 @@ fn check_spec_hardware(os: &str, hw: &Map<String, Value>) -> Result<(), SpecErro
         if hw.contains_key("macos_version") {
             let pv = text("macos_version");
             let bv = hw.get("macos_build").and_then(Value::as_str);
-            match BUNDLED_MACOS_RELEASES.iter().find(|(v, _, _)| *v == pv) {
-                Some((_, build, _)) => {
+            match BUNDLED_MACOS_RELEASES.iter().find(|(v, _, _, _)| *v == pv) {
+                Some((_, build, _, _)) => {
                     if bv.is_some_and(|b| b != *build) {
                         return Err(field_error(
                             "hardware.macos_build",
@@ -1836,7 +1874,7 @@ fn check_spec_hardware(os: &str, hw: &Map<String, Value>) -> Result<(), SpecErro
                     let major = version_tuple(pv)[0];
                     let majors: Vec<u32> = BUNDLED_MACOS_RELEASES
                         .iter()
-                        .map(|(v, _, _)| version_tuple(v)[0])
+                        .map(|(v, _, _, _)| version_tuple(v)[0])
                         .collect();
                     if !majors.contains(&major) {
                         return Err(field_error(
@@ -2089,6 +2127,48 @@ fn read_regular(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     Ok(out)
 }
 
+fn storage_corrupt() -> SpecError {
+    SpecError::new(
+        500,
+        "storage_corrupt",
+        "共享规格 / 真机库文件已损坏，未做任何修改。请管理员检查数据目录。",
+    )
+}
+
+/// The shared database as this store writes it: `macos` / `pc` sections (absent = empty)
+/// whose `entries` are `{id, profile}` objects. Anything else is damage.
+fn database_shape_ok(doc: &Value) -> bool {
+    let Some(o) = doc.as_object() else {
+        return false;
+    };
+    if !o.contains_key("macos") && !o.contains_key("pc") {
+        return false;
+    }
+    ["macos", "pc"].iter().all(|k| match o.get(*k) {
+        None => true,
+        Some(Value::Object(sec)) => match sec.get("entries") {
+            None => true,
+            Some(Value::Array(items)) => items.iter().all(|e| {
+                e.get("id").is_some_and(Value::is_string)
+                    && e.get("profile").is_some_and(Value::is_object)
+            }),
+            Some(_) => false,
+        },
+        Some(_) => false,
+    })
+}
+
+/// A stored spec: `id`, `name`, `os` strings and a `hardware` object.
+fn spec_shape_ok(doc: &Value) -> bool {
+    ["id", "name", "os"]
+        .iter()
+        .all(|k| doc.get(*k).is_some_and(Value::is_string))
+        && doc.get("hardware").is_some_and(Value::is_object)
+        && doc
+            .get("preset")
+            .is_none_or(|p| p.is_object() || p.is_null())
+}
+
 /// A store document: `Ok(None)` only when it does not exist; unreadable or corrupt JSON is a
 /// storage error (never treated as empty and overwritten).
 fn read_doc(path: &Path) -> Result<Option<Value>, SpecError> {
@@ -2282,28 +2362,88 @@ impl ComputerSpecStore {
     /// Create `dir` (0700) and prove it is a real directory under the store root: no component
     /// below the root may be a symlink, so nothing is ever written outside the store.
     fn ensure_dir(&self, dir: &Path) -> Result<(), SpecError> {
+        self.checked_dir(dir, true)?;
+        Ok(())
+    }
+
+    /// Walk from the store root down to `dir`, one component at a time: the root and every
+    /// directory below it must be a real directory (never a symlink). `create`: a missing
+    /// component is made (0700) and checked again; otherwise a missing one answers `Ok(false)`.
+    /// Every read, write, removal and sweep inside the store goes through this first.
+    fn checked_dir(&self, dir: &Path, create: bool) -> Result<bool, SpecError> {
+        let unsafe_dir = || {
+            SpecError::new(
+                500,
+                "storage_failed",
+                "规格存储目录中有符号链接或非目录项，已拒绝访问",
+            )
+        };
         let rel = dir
             .strip_prefix(&self.root)
             .map_err(|_| SpecError::new(500, "storage_failed", "目录不在规格存储目录下"))?;
-        mkdir_0700(dir).map_err(io_error)?;
+        let step = |cur: &Path| -> Result<bool, SpecError> {
+            match fs::symlink_metadata(cur) {
+                Ok(m) if m.file_type().is_dir() => Ok(true),
+                Ok(_) => Err(unsafe_dir()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if !create {
+                        return Ok(false);
+                    }
+                    match fs::DirBuilder::new().mode(0o700).create(cur) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                        Err(e) => return Err(io_error(e)),
+                    }
+                    if fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_dir()) {
+                        Ok(true)
+                    } else {
+                        Err(unsafe_dir())
+                    }
+                }
+                Err(e) => Err(io_error(e)),
+            }
+        };
+        // The chain starts at the store root (`computer-specs`), checked itself before anything
+        // below it is made. The data directory above it is the deployment's (a mount, or a
+        // symlink to another disk): it is only made when missing, never walked into the store.
+        if create {
+            if let Some(parent) = self.root.parent().filter(|p| !p.as_os_str().is_empty()) {
+                if fs::symlink_metadata(parent).is_err() {
+                    mkdir_0700(parent).map_err(io_error)?;
+                }
+            }
+        }
+        if !step(&self.root)? {
+            return Ok(false);
+        }
         let mut cur = self.root.clone();
         for c in rel.components() {
             match c {
                 std::path::Component::Normal(n) => cur.push(n),
-                _ => {
-                    return Err(SpecError::new(500, "storage_failed", "目录路径无效"));
-                }
+                _ => return Err(SpecError::new(500, "storage_failed", "目录路径无效")),
             }
-            let ok = fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_dir());
-            if !ok {
-                return Err(SpecError::new(
-                    500,
-                    "storage_failed",
-                    "规格存储目录中有符号链接或非目录项，已拒绝写入",
-                ));
+            if !step(&cur)? {
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
+    }
+
+    /// A store file read: the directory chain is checked first, the file itself is read
+    /// without following a symlink.
+    fn read_store_doc(&self, path: &Path) -> Result<Option<Value>, SpecError> {
+        let dir = path.parent().unwrap_or(&self.root);
+        if !self.checked_dir(dir, false)? {
+            return Ok(None);
+        }
+        read_doc(path)
+    }
+
+    /// `slots/<vm>/` when the whole chain down to it is real directories (`None`: absent or
+    /// not safe to touch).
+    fn safe_slot_dir(&self, vm_id: &str) -> Option<PathBuf> {
+        let dir = self.slot_dir(vm_id)?;
+        matches!(self.checked_dir(&dir, false), Ok(true)).then_some(dir)
     }
 
     fn write_json(&self, path: &Path, doc: &Value) -> Result<(), SpecError> {
@@ -2328,22 +2468,28 @@ impl ComputerSpecStore {
 
     // ---- specs
 
-    /// Every saved spec, oldest first.
-    pub fn list_specs(&self) -> Vec<Value> {
-        let Ok(rd) = fs::read_dir(self.specs_dir()) else {
-            return Vec::new();
-        };
-        let mut out: Vec<Value> = rd
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                let id = name.strip_suffix(".json")?;
-                // A listing skips a file it cannot read; opening that spec reports the error.
-                SPEC_ID
-                    .is_match(id)
-                    .then(|| read_doc(&e.path()).ok().flatten())?
-            })
-            .collect();
+    /// Every saved spec, oldest first. Only a missing `specs/` is an empty list: an unsafe or
+    /// unreadable directory, or a spec file that is unreadable or not a spec, is an error.
+    pub fn list_specs(&self) -> Result<Vec<Value>, SpecError> {
+        if !self.checked_dir(&self.specs_dir(), false)? {
+            return Ok(Vec::new());
+        }
+        let rd = fs::read_dir(self.specs_dir()).map_err(io_error)?;
+        let mut out: Vec<Value> = Vec::new();
+        for e in rd {
+            let e = e.map_err(io_error)?;
+            let Ok(name) = e.file_name().into_string() else {
+                continue;
+            };
+            let Some(id) = name.strip_suffix(".json").filter(|id| SPEC_ID.is_match(id)) else {
+                continue;
+            };
+            match self.read_store_doc(&self.specs_dir().join(format!("{id}.json")))? {
+                Some(doc) if spec_shape_ok(&doc) => out.push(doc),
+                Some(_) => return Err(storage_corrupt()),
+                None => {}
+            }
+        }
         let key = |v: &Value| {
             (
                 v.get("created_at")
@@ -2357,7 +2503,7 @@ impl ComputerSpecStore {
             )
         };
         out.sort_by_key(key);
-        out
+        Ok(out)
     }
 
     /// A spec by id: `Ok(None)` when there is none, `Err` when its file is unreadable.
@@ -2365,7 +2511,10 @@ impl ComputerSpecStore {
         if !SPEC_ID.is_match(id) {
             return Ok(None);
         }
-        read_doc(&self.specs_dir().join(format!("{id}.json")))
+        match self.read_store_doc(&self.specs_dir().join(format!("{id}.json")))? {
+            Some(doc) if !spec_shape_ok(&doc) => Err(storage_corrupt()),
+            other => Ok(other),
+        }
     }
 
     fn spec_doc(
@@ -2401,7 +2550,7 @@ impl ComputerSpecStore {
     ) -> Result<(Value, Dropped), SpecError> {
         let b = sanitize_spec_input(body)?;
         let _g = self.lock();
-        if self.list_specs().len() >= MAX_SHARED_SPECS {
+        if self.list_specs()?.len() >= MAX_SHARED_SPECS {
             return Err(SpecError::new(
                 409,
                 "limit_reached",
@@ -2451,7 +2600,16 @@ impl ComputerSpecStore {
     /// The whole shared database document (profiles included; never sent to the browser).
     /// Only a missing file is an empty database; a corrupt or unreadable one is an error.
     pub fn database(&self) -> Result<Value, SpecError> {
-        Ok(read_doc(&self.db_path())?.unwrap_or_else(|| {
+        if let Some(doc) = self.read_store_doc(&self.db_path())? {
+            // Only a missing file is an empty database: a wrong shape is damage, never data
+            // the next append may overwrite (Codex round 2 P2-6).
+            return if database_shape_ok(&doc) {
+                Ok(doc)
+            } else {
+                Err(storage_corrupt())
+            };
+        }
+        Ok(self.read_store_doc(&self.db_path())?.unwrap_or_else(|| {
             json!({
                 "schema_version": 1,
                 "id": SHARED_DB_ID,
@@ -2609,6 +2767,7 @@ impl ComputerSpecStore {
             }
             db[kind] = Value::Object(section);
         }
+        Self::check_final_database(&db)?;
         for kind in ["macos", "pc"] {
             if entries_of(&db, kind).is_empty() {
                 continue;
@@ -2642,6 +2801,20 @@ impl ComputerSpecStore {
         db["updated_by"] = json!(actor);
         self.write_json(&self.db_path(), &db)?;
         Ok(out)
+    }
+
+    /// What kin-computer checks across the whole macOS corpus, on the result about to be saved
+    /// (an import or a deletion may leave `arch_weights` pointing at no template).
+    fn check_final_database(db: &Value) -> Result<(), SpecError> {
+        let profiles: Vec<Value> = entries_of(db, "macos")
+            .iter()
+            .filter_map(|e| e.get("profile").cloned())
+            .collect();
+        if let Some(w) = db["macos"].get("arch_weights") {
+            arch_weights_cover(w, &profiles)
+                .map_err(|m| SpecError::new(400, "invalid_database", m))?;
+        }
+        Ok(())
     }
 
     /// Union of `macos_versions` (by `product_version`) and `apple_ouis`; `arch_weights` of the
@@ -2705,6 +2878,7 @@ impl ComputerSpecStore {
         if !hit {
             return Err(SpecError::not_found());
         }
+        Self::check_final_database(&db)?;
         db["updated_at"] = json!(now);
         db["updated_by"] = json!(actor);
         self.write_json(&self.db_path(), &db)
@@ -2787,6 +2961,11 @@ impl ComputerSpecStore {
         let Some(dir) = self.slot_dir(vm_id) else {
             return Ok(false);
         };
+        match self.checked_dir(&dir, false) {
+            Ok(true) => {}
+            Ok(false) => return Ok(false),
+            Err(e) => return Err(std::io::Error::other(e.message)),
+        }
         let mut copied = false;
         for f in PINNED_FILES {
             let bytes = match read_regular(&dir.join(f), MAX_PAYLOAD_BYTES as u64) {
@@ -2805,7 +2984,7 @@ impl ComputerSpecStore {
 
     /// Remove the slot's pinned files (the slot went to the bin with its own copy).
     pub fn forget_slot_pin(&self, vm_id: &str) {
-        if let Some(dir) = self.slot_dir(vm_id) {
+        if let Some(dir) = self.safe_slot_dir(vm_id) {
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -2945,7 +3124,7 @@ impl ComputerSpecStore {
 
     /// Drop a slot's pinned copy (a create that failed after pinning).
     pub fn unpin_slot(&self, vm_id: &str) {
-        if let Some(dir) = self.slot_dir(vm_id) {
+        if let Some(dir) = self.safe_slot_dir(vm_id) {
             let _ = fs::remove_dir_all(dir);
         }
     }
@@ -2959,7 +3138,11 @@ impl ComputerSpecStore {
         now_ms: i64,
         grace_ms: i64,
     ) -> Vec<String> {
-        let Ok(rd) = fs::read_dir(self.root.join("slots")) else {
+        let slots = self.root.join("slots");
+        if !matches!(self.checked_dir(&slots, false), Ok(true)) {
+            return Vec::new();
+        }
+        let Ok(rd) = fs::read_dir(&slots) else {
             return Vec::new();
         };
         let mut removed = Vec::new();
@@ -2977,6 +3160,10 @@ impl ComputerSpecStore {
                 .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                 .map(|d| d.as_millis() as i64);
             if modified_ms.is_none_or(|ms| ms + grace_ms > now_ms) {
+                continue;
+            }
+            // Only a real directory is removed (a symlink planted here is left alone).
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
             if fs::remove_dir_all(e.path()).is_ok() {
@@ -3134,9 +3321,13 @@ pub fn slot_computer_input(
     }
     let id = vm.get("id").and_then(JsValue::as_str).unwrap_or("");
     let store = ComputerSpecStore::new(computer_specs_root(project_root, env));
-    let path = store.slot_dir(id).ok_or_else(missing)?.join(file);
+    let path = store.safe_slot_dir(id).ok_or_else(missing)?.join(file);
     let bytes = read_regular(&path, MAX_PAYLOAD_BYTES as u64).map_err(|_| missing())?;
     if sha256_hex(&bytes) != digest {
+        return Err(missing());
+    }
+    let os = snap.get("os").and_then(JsValue::as_str).unwrap_or("");
+    if !pinned_content_ok(file, os, &bytes) {
         return Err(missing());
     }
     let flag = match file {
@@ -3195,6 +3386,47 @@ const PC_KIN_SECTIONS: &[(&str, &[(&str, &str)])] = &[
     ),
     ("disk_hint", &[("disk_model", "model")]),
 ];
+
+/// The pinned bytes have the structure kin-computer builds from (a matching digest alone does
+/// not make a copy usable): a spec file is an object naming the machine (`model_identifier`
+/// for macOS, an SMBIOS section for PC); a macOS corpus is `{schema_version: 2, profiles: [..]}`
+/// and a PC corpus `[..]`, every template an object of that system. Nothing in it may look
+/// like a credential.
+fn pinned_content_ok(file: &str, os: &str, bytes: &[u8]) -> bool {
+    let Ok(doc) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    if inspect(&doc, "").is_err() {
+        return false;
+    }
+    let mac = |p: &Value| {
+        p.get("model_identifier")
+            .and_then(Value::as_str)
+            .is_some_and(|m| !m.trim().is_empty())
+    };
+    let pc = |p: &Value| {
+        p.is_object()
+            && PC_KIN_SECTIONS
+                .iter()
+                .all(|(k, _)| p.get(*k).is_none_or(Value::is_object))
+            && ["system", "bios", "baseboard", "processor"]
+                .iter()
+                .any(|k| p.get(*k).is_some_and(Value::is_object))
+    };
+    let all = |a: Option<&Vec<Value>>, f: &dyn Fn(&Value) -> bool| {
+        a.is_some_and(|a| !a.is_empty() && a.iter().all(f))
+    };
+    match (file, os == "macos") {
+        ("spec.json", true) => mac(&doc),
+        ("spec.json", false) => pc(&doc),
+        ("macos-corpus.json", true) => {
+            doc.get("schema_version").and_then(Value::as_u64) == Some(2)
+                && all(doc.get("profiles").and_then(Value::as_array), &mac)
+        }
+        ("pc-corpus.json", false) => all(doc.as_array(), &pc),
+        _ => false,
+    }
+}
 
 /// A `--spec-file` document back into the `/specs` form body, so an imported copy goes through
 /// the same [`sanitize_spec_input`] as a hand-filled spec. Keys it does not know go into
@@ -3324,7 +3556,9 @@ pub fn parse_packaged_source(v: &Value) -> Result<PackagedSource, SpecError> {
         .get("name")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|n| !n.is_empty() && n.chars().count() <= 64 && printable(n))
+        .filter(|n| {
+            !n.is_empty() && n.chars().count() <= 64 && printable(n) && !has_fixed_identifier(n)
+        })
         .unwrap_or("导入的规格");
     let content = o.get("content").cloned().unwrap_or(Value::Null);
     let doc = match source {
@@ -3910,7 +4144,7 @@ mod tests {
             .unwrap();
 
         // Everyone sees the one list and the one database, and may change either.
-        assert_eq!(store.list_specs().len(), 1);
+        assert_eq!(store.list_specs().unwrap().len(), 1);
         let sum = store.database_summary().unwrap();
         assert_eq!(sum["id"], "shared");
         assert_eq!(sum["distribution"], json!({ "macos": 2, "pc": 3 }));
@@ -4695,6 +4929,305 @@ mod tests {
                 .code,
             "computer_spec_snapshot_missing"
         );
+        let _ = fs::remove_dir_all(project);
+    }
+
+    /// Round 2 P1-1: a release kin-computer bundles may not be contradicted in any identity
+    /// field (build, marketing name, Darwin release).
+    #[test]
+    fn bundled_releases_cannot_be_contradicted() {
+        let (mac, ver) = first_mac();
+        assert_eq!(ver["product_version"], "15.8.2");
+        for (k, bad) in [
+            ("marketing", "Sonoma"),
+            ("build_version", "24H999"),
+            ("darwin_release", "24.5.0"),
+        ] {
+            let mut v = ver.clone();
+            v[k] = json!(bad);
+            let m = refused(json!({ "macos_versions": [v], "profiles": [mac.clone()] }));
+            assert!(m.contains("15.8.2"), "{k}: {m}");
+        }
+        // The correct bundled release and a complete unknown release both pass.
+        let ok = |v: Value| {
+            let r = sanitize_database(
+                &parse_database_input(&json!({ "macos_versions": [v], "profiles": [mac.clone()] }))
+                    .unwrap(),
+            );
+            assert!(r.valid(), "{:?}", r.errors);
+        };
+        ok(ver.clone());
+        let mut unknown = ver.clone();
+        unknown["product_version"] = json!("15.6");
+        unknown["build_version"] = json!("24G84");
+        unknown["darwin_release"] = json!("24.6.0");
+        ok(unknown);
+    }
+
+    /// Round 2 P1-2: the short tokens the earlier scan refused are refused again, and a key
+    /// that is both forbidden and a credential is reported as a secret, never echoed.
+    #[test]
+    fn short_tokens_and_forbidden_credential_keys_are_refused_without_echo() {
+        for v in [
+            "Bearer abcdef",
+            "sk-abcdef",
+            "ghp_abcdef",
+            "gho_abcdef",
+            "ghs_abcdef",
+            "github_pat_abcdef",
+        ] {
+            let e = inspect(&json!({ "note": v }), "").unwrap_err();
+            assert_eq!(e.code, "secret_detected", "{v}");
+        }
+        for key in [
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "OPENAI_API_KEY",
+        ] {
+            let body = json!({ "name": "x", "os": "macos", "preset_env": { key: "abc" } });
+            let e = sanitize_spec_input(&body).unwrap_err();
+            assert_eq!(e.code, "secret_detected", "{key}");
+            let shown = format!("{} {:?} {}", e.message, e.path, e.code);
+            assert!(!shown.contains(key), "{key} echoed: {shown}");
+            assert!(!shown.contains("abc"), "value echoed: {shown}");
+        }
+    }
+
+    /// Round 2 P1-3: a stored PC `profile_id` and a spec name are checked like every other
+    /// kept string (a fixed MAC / UUID there would reach every slot).
+    #[test]
+    fn profile_ids_and_spec_names_hold_no_fixed_identifiers() {
+        for bad in [
+            "Desktop/Dell/12345678-1234-4234-8234-123456789abc",
+            "Desktop/Dell/a4:83:e7:00:00:01",
+        ] {
+            let mut pc = first_pc();
+            pc["profile_id"] = json!(bad);
+            let m = refused(json!([pc]));
+            assert!(!m.contains(bad), "{m}");
+        }
+        for bad in [
+            "Air 12345678-1234-4234-8234-123456789abc",
+            "Air a4:83:e7:00:00:01",
+        ] {
+            let mut spec = mac_spec("x");
+            spec["name"] = json!(bad);
+            let e = sanitize_spec_input(&spec).unwrap_err();
+            assert!(!e.message.contains(bad), "{e:?}");
+            assert_eq!(e.status, 400);
+        }
+    }
+
+    /// Round 2 P2 (new): `arch_weights` must leave some weight on an arch the final macOS
+    /// template set has, on import and when a template is deleted.
+    #[test]
+    fn arch_weights_must_cover_the_final_template_set() {
+        let (mac, _) = first_mac();
+        assert_eq!(mac["arch"], "arm64");
+        let m = refused(
+            json!({ "arch_weights": { "arm64": 0, "x64": 100 }, "profiles": [mac.clone()] }),
+        );
+        assert!(m.contains("arch_weights"), "{m}");
+
+        let root = scratch("arch");
+        let store = ComputerSpecStore::new(&root);
+        let now = "2026-01-01T00:00:00.000Z";
+        let x64: Value = serde_json::from_str::<Value>(MAC_SAMPLE).unwrap()["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["arch"] == "x64")
+            .cloned()
+            .expect("an x64 sample");
+        let content = json!({ "arch_weights": { "arm64": 0, "x64": 100 }, "profiles": [mac, x64] })
+            .to_string();
+        store
+            .import_database(None, &json!({ "content": content }), now)
+            .unwrap();
+        let db = store.database().unwrap();
+        let x64_id = db["macos"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["profile"]["arch"] == "x64")
+            .and_then(|e| e["id"].as_str())
+            .unwrap()
+            .to_string();
+        let before = fs::read(root.join("database.json")).unwrap();
+        let e = store.delete_database_entry(None, &x64_id, now).unwrap_err();
+        assert_eq!(e.status, 400, "{e:?}");
+        assert_eq!(fs::read(root.join("database.json")).unwrap(), before);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Round 2 P2-5: the store root and every directory below it must be real directories;
+    /// a symlinked root or `slots` is never read, written, removed or swept through.
+    #[test]
+    fn symlinked_store_directories_are_never_followed() {
+        let base = scratch("chain");
+        let now = "2026-01-01T00:00:00.000Z";
+        let outside = base.join("outside");
+        fs::create_dir_all(outside.join("slots/vm-gone")).unwrap();
+        fs::write(outside.join("slots/vm-gone/spec.json"), "{}").unwrap();
+        fs::write(outside.join("database.json"), "{}").unwrap();
+        let spec_body = mac_spec("Air");
+
+        // The root itself is a symlink.
+        let root = base.join("root");
+        std::os::unix::fs::symlink(&outside, &root).unwrap();
+        let store = ComputerSpecStore::new(&root);
+        assert!(store.database().is_err(), "read through a symlinked root");
+        assert!(store.create_spec(None, &spec_body, now).is_err());
+        assert!(
+            store
+                .import_database(None, &json!({ "content": PC_SAMPLE }), now)
+                .is_err()
+        );
+        assert!(
+            store
+                .sweep_orphan_pins(&|_| false, i64::MAX / 2, 0)
+                .is_empty()
+        );
+        assert!(outside.join("slots/vm-gone/spec.json").exists());
+        assert_eq!(
+            fs::read_to_string(outside.join("database.json")).unwrap(),
+            "{}"
+        );
+
+        // `slots` below a real root is a symlink: no pin, unpin or sweep goes through it.
+        let root2 = base.join("root2");
+        fs::create_dir_all(&root2).unwrap();
+        std::os::unix::fs::symlink(outside.join("slots"), root2.join("slots")).unwrap();
+        let store2 = ComputerSpecStore::new(&root2);
+        store2.forget_slot_pin("vm-gone");
+        store2.unpin_slot("vm-gone");
+        assert!(
+            store2
+                .sweep_orphan_pins(&|_| false, i64::MAX / 2, 0)
+                .is_empty()
+        );
+        assert!(outside.join("slots/vm-gone/spec.json").exists());
+        let (spec, _) = ComputerSpecStore::new(base.join("real"))
+            .create_spec(None, &spec_body, now)
+            .unwrap();
+        assert!(
+            store2
+                .pin_for_slot("vm-new", ComputerSource::CustomSpec, &spec, "macos", now)
+                .is_err()
+        );
+        assert!(!outside.join("slots/vm-new").exists());
+
+        // An intermediate directory (`specs`) is a symlink: no spec is written through it.
+        let root3 = base.join("root3");
+        fs::create_dir_all(&root3).unwrap();
+        std::os::unix::fs::symlink(&outside, root3.join("specs")).unwrap();
+        let store3 = ComputerSpecStore::new(&root3);
+        assert!(store3.create_spec(None, &spec_body, now).is_err());
+        assert!(store3.list_specs().is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 2);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    /// Round 2 P2-6: a database or spec file with a broken structure is a storage error,
+    /// never an empty store that the next append overwrites.
+    #[test]
+    fn structurally_broken_documents_are_never_treated_as_empty() {
+        let now = "2026-01-01T00:00:00.000Z";
+        for broken in [
+            json!({ "pc": { "entries": "corrupt" } }),
+            json!({ "macos": { "entries": 123 } }),
+            json!({ "macos": "x", "pc": { "entries": [] } }),
+            json!({ "pc": { "entries": [ "not an entry" ] } }),
+            json!({ "unexpected": true }),
+        ] {
+            let root = scratch("broken");
+            let text = broken.to_string();
+            fs::write(root.join("database.json"), &text).unwrap();
+            let store = ComputerSpecStore::new(&root);
+            assert!(store.database().is_err(), "{text}");
+            assert!(store.database_summary().is_err(), "{text}");
+            assert!(
+                store
+                    .import_database(None, &json!({ "content": PC_SAMPLE }), now)
+                    .is_err(),
+                "{text}"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("database.json")).unwrap(),
+                text
+            );
+            let _ = fs::remove_dir_all(root);
+        }
+        // A spec file without its body is corrupt too.
+        let root = scratch("broken-spec");
+        fs::create_dir_all(root.join("specs")).unwrap();
+        let path = root.join("specs/cs_0123456789abcdef.json");
+        fs::write(&path, r#"{"id":"cs_0123456789abcdef","hardware":"x"}"#).unwrap();
+        let store = ComputerSpecStore::new(&root);
+        assert!(store.get_spec("cs_0123456789abcdef").is_err());
+        // The list does not hide it as "no specs", and nothing new is written beside it.
+        assert!(store.list_specs().is_err());
+        assert!(store.create_spec(None, &mac_spec("Air"), now).is_err());
+        assert_eq!(fs::read_dir(root.join("specs")).unwrap().count(), 1);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// Every spec the form accepts and both sample corpora pin into copies that
+    /// [`slot_computer_input`] takes: the structure check never strands a valid slot.
+    #[test]
+    fn valid_specs_and_sample_corpora_pass_the_pinned_structure_check() {
+        let project = scratch("pin-roundtrip");
+        let env = SlotEnv::empty();
+        let store = ComputerSpecStore::new(computer_specs_root(project.to_str().unwrap(), &env));
+        let now = "2026-01-01T00:00:00.000Z";
+        let pc = |os: &str| {
+            json!({ "name": "Dell", "os": os, "hardware": { "manufacturer": "Dell Inc.",
+                "product_name": "OptiPlex 7010", "cpu_model": "i5-13500", "ram_gb": 16 } })
+        };
+        let input = |vm: &str, source: ComputerSource, snap: &Value| {
+            let rec = crate::jscompat_local::json::JsObject::new()
+                .with("id", vm)
+                .with("computer_source", source.as_str())
+                .with(
+                    "computer_spec_snapshot",
+                    crate::json_bridge::from_serde(snap),
+                );
+            slot_computer_input(project.to_str().unwrap(), &env, &JsValue::Object(rec))
+        };
+        for (i, (body, os)) in [
+            (mac_spec("Air"), "macos"),
+            (pc("linux"), "linux"),
+            (pc("windows"), "windows"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (doc, _) = store.create_spec(None, &body, now).unwrap();
+            let vm = format!("vm-s{i}");
+            let snap = store
+                .pin_for_slot(&vm, ComputerSource::CustomSpec, &doc, os, now)
+                .unwrap();
+            assert!(
+                input(&vm, ComputerSource::CustomSpec, &snap)
+                    .unwrap()
+                    .is_some(),
+                "{os}"
+            );
+        }
+        for sample in [MAC_SAMPLE, PC_SAMPLE] {
+            store
+                .import_database(None, &json!({ "content": sample }), now)
+                .unwrap();
+        }
+        let db = store.database().unwrap();
+        for (i, os) in ["macos", "linux", "windows"].into_iter().enumerate() {
+            for source in [ComputerSource::UserDb, ComputerSource::MergedPreferUser] {
+                let vm = format!("vm-d{i}{}", source.as_str().len());
+                let snap = store.pin_for_slot(&vm, source, &db, os, now).unwrap();
+                assert!(input(&vm, source, &snap).unwrap().is_some(), "{os}");
+            }
+        }
         let _ = fs::remove_dir_all(project);
     }
 
