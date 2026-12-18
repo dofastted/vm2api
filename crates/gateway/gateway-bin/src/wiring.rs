@@ -1795,13 +1795,19 @@ pub(crate) fn apply_codex_runtime_event_to_record(
         let ms_i64 = ms as i64;
         rec.limited_until_ms = Some(rec.limited_until_ms.map_or(ms_i64, |prev| prev.max(ms_i64)));
     }
+    let mut cleared_refresh_error = false;
+    if rec.refresh_error.is_some() || rec.refresh_error_at.is_some() {
+        rec.refresh_error = None;
+        rec.refresh_error_at = None;
+        cleared_refresh_error = true;
+    }
     let observed_iso = vm2_store::jscompat_local::iso_from_ms(ev.observed_at_ms as i64);
     rec.usage_updated_at = Some(observed_iso.clone());
     // Ensure `updated_at >= existing.updated_at` so `WHERE updated_at <= EXCLUDED.updated_at` never drops our write.
     if rec.updated_at.as_str() < observed_iso.as_str() {
         rec.updated_at = observed_iso;
     }
-    (rec, credits_spendable_changed)
+    (rec, credits_spendable_changed || cleared_refresh_error)
 }
 
 pub(crate) fn should_trigger_codex_runtime_topology_resync(
@@ -3682,12 +3688,20 @@ mod tests {
             vm_id: "vm-ws".into(),
             used_5h_pct: Some(90.0),
             used_7d_pct: Some(100.0),
+            refresh_error: Some("oauth_revoked".into()),
+            refresh_error_at: Some("2026-12-18T07:23:41.000Z".into()),
             usage_updated_at: Some("2030-01-01T00:00:00.000Z".into()),
             extra: serde_json::json!({}),
             updated_at: "2030-01-01T00:00:00.000Z".into(),
             ..Default::default()
         };
-        let (row, _) = apply_codex_runtime_event_to_record(Some(existing), &pending);
+        let (row, critical) = apply_codex_runtime_event_to_record(Some(existing), &pending);
+        assert!(
+            critical,
+            "clearing stale refresh_error must mark batch critical"
+        );
+        assert!(row.refresh_error.is_none());
+        assert!(row.refresh_error_at.is_none());
         assert_eq!(row.used_5h_pct, Some(22.0));
         assert_eq!(row.used_7d_pct, Some(41.0));
         assert_eq!(

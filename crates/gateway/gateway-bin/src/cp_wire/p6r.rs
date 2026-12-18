@@ -2146,6 +2146,7 @@ impl P6Runtime {
             ),
             codex_supervisor: i.codex_cred.codex_supervisor.clone(),
             routing: i.codex_cred.routing.clone(),
+            store: i.store.clone(),
         };
         Arc::new(Self {
             proxies_view: PoolProxies(i.slots.proxies.clone()),
@@ -2901,6 +2902,7 @@ struct GatewayPackageCredentials {
     claude: vm2_panel::handlers::slots::fleet::CoordinatorPackageCredentials,
     codex_supervisor: Arc<crate::codex_supervisor::CodexKernelSupervisor>,
     routing: Arc<vm2_panel::routing::RoutingRuntime>,
+    store: vm2_store::Store,
 }
 
 impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials {
@@ -2957,10 +2959,24 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
                 ));
             }
         };
-        out.map_err(|e| {
+        let written = out.map_err(|e| {
             tracing::error!(vm_id = %vm_id, error = %e, "codex package credential import through the shared kernel failed");
             pkg_err(e.status, &e.code, e.message)
-        })
+        })?;
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            let store = self.store.clone();
+            let vid = vm_id.to_owned();
+            if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                let _ = tokio::task::block_in_place(|| {
+                    h.block_on(async move {
+                        if let Ok(c) = store.codex_slot_runtime().delete(&vid).await {
+                            let _ = c.publish(store.cache().as_ref());
+                        }
+                    })
+                });
+            }
+        }
+        Ok(written)
     }
 }
 
@@ -4220,6 +4236,18 @@ impl SlotCredRuntime for P6Runtime {
                         error = %e,
                         "[p6r] codex_supervisor.stop_codex_kernel_and_wait failed during credential wipe"
                     );
+                }
+                match self.store.codex_slot_runtime().delete(&id).await {
+                    Ok(c) => {
+                        let _ = c.publish(self.store.cache().as_ref());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            vm = %id,
+                            error = %e,
+                            "[p6r] codex_slot_runtime.delete failed during credential wipe"
+                        );
+                    }
                 }
             }
             return;

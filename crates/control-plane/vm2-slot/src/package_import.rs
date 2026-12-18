@@ -3503,6 +3503,10 @@ impl PackageCommit<'_> {
                     codex.set("expires_at", exp);
                 }
                 codex.set("source", "vm_package_import");
+                codex.remove("refresh_error");
+                codex.remove("refresh_error_at");
+                record.remove("refresh_error");
+                record.remove("refresh_error_at");
                 record.set("codex", codex);
                 record.set("updated_at", iso_from_ms(self.now_ms));
                 self.store
