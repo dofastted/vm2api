@@ -1,6 +1,5 @@
 import { createFileRoute } from '@tanstack/react-router'
 import { canOpenPath } from '@/config/nav'
-import { ApiError } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
 import { hasSession } from '@/lib/session'
 import { meQueryOptions } from '@/features/auth/queries'
@@ -21,23 +20,20 @@ export const Route = createFileRoute('/_authenticated/overview')({
       const query = qc.getQueryCache().find({ queryKey: options.queryKey })
       const state = query?.state
       const meta = query?.options.meta as { silent?: boolean } | undefined
+      const wasSilent = !preload && Boolean(meta?.silent)
+      if (wasSilent) meta!.silent = false
       if (
         state?.status === 'error' &&
         state.data === undefined &&
         Date.now() - state.errorUpdatedAt < ERROR_COOLDOWN_MS
       ) {
         if (
-          !preload &&
-          meta?.silent &&
-          !(state.error instanceof ApiError && state.error.status === 401)
+          wasSilent &&
+          (state.error as { status?: number } | null)?.status !== 401
         ) {
-          meta.silent = false
           handleServerError(state.error)
         }
         return
-      }
-      if (!preload && state?.fetchStatus === 'fetching' && meta?.silent) {
-        meta.silent = false
       }
       void qc
         .ensureQueryData(

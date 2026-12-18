@@ -14,8 +14,8 @@ import {
 import { fmtNum, pct } from '@/lib/format'
 import {
   MAIN_POOL_LABELS,
+  MAIN_POOL_ORDER,
   accountUsable,
-  healthScore,
   mainPoolCounts,
   vmBuckets,
   vmRunning,
@@ -35,45 +35,24 @@ import {
 import { HostColumn } from '@/features/overview/host-column'
 import { KpiCard } from '@/features/overview/kpi-card'
 import { OverviewSkeleton } from '@/features/overview/overview-skeleton'
-import { PoolQuota } from '@/features/overview/pool-quota'
-import { dashboardQueryOptions } from '@/features/overview/queries'
-import { TrafficOps } from '@/features/overview/traffic-ops'
 import {
+  PoolQuota,
   credExpiryDeadlines,
   useDeadlineCountdown,
-} from '@/features/overview/use-deadline-countdown'
+} from '@/features/overview/pool-quota'
+import { dashboardQueryOptions } from '@/features/overview/queries'
+import { TrafficOps } from '@/features/overview/traffic-ops'
 import { geminiSlot } from '@/features/vm/gemini-slot'
 
 type AlertTone = 'caution' | 'warn' | 'bad'
 type AlertTarget = '/import' | '/logs' | '/vm'
 
 const EMPTY_VMS: Vm[] = []
-
-function AlertChip({
-  t,
-  to,
-  tone,
-}: {
-  t: string
-  to: AlertTarget
-  tone: AlertTone
-}) {
-  return (
-    <Link
-      to={to}
-      search={to === '/logs' ? { kind: 'error' } : undefined}
-      className='inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-80'
-      style={{
-        color: `var(--status-${tone})`,
-        backgroundColor: `var(--status-${tone}-bg)`,
-        borderColor: `var(--status-${tone})`,
-      }}
-    >
-      {t}
-      <ChevronRight className='size-3 opacity-70' aria-hidden />
-    </Link>
-  )
-}
+const kpiSub = (text: React.ReactNode) => (
+  <small className='ml-1 text-[13px] font-medium text-muted-foreground'>
+    {text}
+  </small>
+)
 
 export function OverviewPage() {
   const dash = useQuery({
@@ -94,12 +73,11 @@ export function OverviewPage() {
   const summary = (d.summary || {}) as Record<string, unknown>
   const gstat = (d.gateway_stats || {}) as Record<string, unknown>
   const credDeadlines = useMemo(() => credExpiryDeadlines(vms), [vms])
-  const { passed: credEpoch } = useDeadlineCountdown(credDeadlines)
+  const credEpoch = useDeadlineCountdown(credDeadlines)
   const {
     running,
     withToken,
     available,
-    noToken,
     buckets,
     score,
     fableCooldownDeadlines,
@@ -118,17 +96,23 @@ export function OverviewPage() {
       const until = Number(v.fable_cooldown_until)
       if (until > 0) deadlines.push(until)
     }
+    const buckets = vmBuckets(vms)
+    const unrestricted = Math.max(0, buckets.available - buckets.restricted)
     return {
       running,
       withToken,
       available,
-      noToken: vms.length - withToken,
-      buckets: vmBuckets(vms),
-      score: healthScore(vms),
+      buckets,
+      score: vms.length
+        ? Math.round(
+            (unrestricted * 100 + buckets.restricted * 75) / vms.length
+          )
+        : 0,
       fableCooldownDeadlines: deadlines,
     }
   }, [vms, credEpoch])
-  const { active: fableCool } = useDeadlineCountdown(fableCooldownDeadlines)
+  const fableCool =
+    fableCooldownDeadlines.length - useDeadlineCountdown(fableCooldownDeadlines)
   const tokensIn = Number(summary.tokens_in ?? 0)
   const tokensOut = Number(summary.tokens_out ?? 0)
   const reqs = Number(summary.requests ?? 0)
@@ -147,14 +131,13 @@ export function OverviewPage() {
     void credEpoch
     return mainPoolCounts([...vms, ...geminiSlots])
   }, [vms, geminiSlots, credEpoch])
-  const cacheHitRate = summary.cache_hit_rate as number | null | undefined
   const cachePct =
-    cacheHitRate != null
-      ? cacheHitRate * 100
+    summary.cache_hit_rate != null
+      ? Number(summary.cache_hit_rate) * 100
       : cacheHitPct(
           tokensIn,
-          summary.cache_read_tokens as number | undefined,
-          summary.cache_creation_tokens as number | undefined
+          summary.cache_read_tokens,
+          summary.cache_creation_tokens
         )
 
   // `/api/panel/dashboard` 已返回近 1 小时 `ops` 与 `muted_error_classes`，避免重复拉取 `/request-logs/stats`。
@@ -168,7 +151,7 @@ export function OverviewPage() {
   }[] = []
   if (available === 0 && withToken)
     alerts.push({ t: '无可用账号', to: '/import', tone: 'bad' })
-  if (noToken > 0 && withToken === 0)
+  if (vms.length > 0 && withToken === 0)
     alerts.push({ t: '无凭证', to: '/import', tone: 'bad' })
   if (fableCool > 0)
     alerts.push({
@@ -192,14 +175,14 @@ export function OverviewPage() {
           <Card className='shadow-none'>
             <CardContent className='flex flex-wrap items-center gap-6 pt-6'>
               <HealthDonut score={score} label='健康' />
-              <div className='min-w-[min(100%,240px)] flex-1 space-y-2.5'>
+              <div className='min-w-0 flex-1 space-y-2.5 sm:min-w-60'>
                 <HealthBar buckets={buckets} total={vms.length} />
                 <HealthLegend buckets={buckets} />
                 <div
                   className='flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground'
                   aria-label='三主池二态汇总'
                 >
-                  {(['anthropic', 'openai', 'google'] as const).map((pool) => {
+                  {MAIN_POOL_ORDER.map((pool) => {
                     const pc = poolCounts[pool]
                     return (
                       <span
@@ -216,9 +199,7 @@ export function OverviewPage() {
                             : ''}
                         </span>
                         <span>·</span>
-                        <span className='text-muted-foreground'>
-                          不可用 {pc.unavailable}
-                        </span>
+                        <span>不可用 {pc.unavailable}</span>
                       </span>
                     )
                   })}
@@ -239,7 +220,20 @@ export function OverviewPage() {
                     </span>
                   </span>
                   {alerts.map((a) => (
-                    <AlertChip key={a.t} t={a.t} to={a.to} tone={a.tone} />
+                    <Link
+                      key={a.t}
+                      to={a.to}
+                      search={a.to === '/logs' ? { kind: 'error' } : undefined}
+                      className='inline-flex items-center gap-1 rounded-full border px-2.5 py-1.5 text-xs font-medium transition-opacity hover:opacity-80'
+                      style={{
+                        color: `var(--status-${a.tone})`,
+                        backgroundColor: `var(--status-${a.tone}-bg)`,
+                        borderColor: `var(--status-${a.tone})`,
+                      }}
+                    >
+                      {a.t}
+                      <ChevronRight className='size-3 opacity-70' aria-hidden />
+                    </Link>
                   ))}
                 </div>
               </div>
@@ -249,22 +243,18 @@ export function OverviewPage() {
 
           <PoolQuota vms={vms} />
 
-          <div className='grid grid-cols-2 gap-3 @4xl/content:grid-cols-4'>
+          <div className='grid grid-cols-2 gap-3 xl:grid-cols-4'>
             <KpiCard
               icon={ShieldCheck}
               label='可用账号'
               value={
                 <>
                   {available}
-                  <small className='ml-1 text-[13px] font-medium text-muted-foreground'>
-                    / {withToken}
-                  </small>
+                  {kpiSub(`/ ${withToken}`)}
                 </>
               }
               hint='分母：有凭证的账号'
-              ringPct={
-                withToken ? (available / Math.max(withToken, 1)) * 100 : 0
-              }
+              ringPct={withToken ? (available / withToken) * 100 : 0}
               tone='good'
             />
             <KpiCard
@@ -273,9 +263,7 @@ export function OverviewPage() {
               value={
                 <>
                   {running}
-                  <small className='ml-1 text-[13px] font-medium text-muted-foreground'>
-                    / {vms.length}
-                  </small>
+                  {kpiSub(`/ ${vms.length}`)}
                 </>
               }
               hint='分母：全部虚拟机'
@@ -289,9 +277,7 @@ export function OverviewPage() {
               value={
                 <>
                   {peak5.toFixed(0)}
-                  <small className='ml-1 text-[13px] font-medium text-muted-foreground'>
-                    %
-                  </small>
+                  {kpiSub('%')}
                 </>
               }
               ringPct={peak5}

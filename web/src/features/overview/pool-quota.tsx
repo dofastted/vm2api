@@ -3,12 +3,39 @@ import type { Vm } from '@/types/panel-vm'
 import { statusColorForPct } from '@/lib/fable-status'
 import { fmtCountdown, fmtUsd } from '@/lib/format'
 import { poolQuota, type PoolWindow } from '@/lib/pool-quota'
+import { credExpiry } from '@/lib/vm-status'
 import { useNow } from '@/hooks/use-now'
 import { PanelCard } from '@/features/overview/panel-card'
-import {
-  credExpiryDeadlines,
-  useDeadlineCountdown,
-} from '@/features/overview/use-deadline-countdown'
+
+/** 收集会影响凭证有效性的未来过期时间戳（涵盖 `worker_credential.expires_at` 与 `expires_at`）。 */
+export function credExpiryDeadlines(vms: readonly Vm[]): number[] {
+  const out: number[] = []
+  for (const vm of vms) {
+    if (!vm.has_token || vm.gemini) continue
+    const { ms, cls } = credExpiry(vm)
+    if (ms != null && cls !== 'bad') out.push(ms)
+  }
+  return out
+}
+
+/** 仅在下一个截止点到来时触发一次刷新，返回已跨过截止点计数（普通心跳不触发失效）。 */
+export function useDeadlineCountdown(deadlines: readonly number[]): number {
+  const [, setTick] = useState(0)
+  const now = Date.now()
+  let passed = 0
+  let next = Infinity
+  for (const at of deadlines) {
+    if (at <= now) passed += 1
+    else if (at < next) next = at
+  }
+  useEffect(() => {
+    if (!Number.isFinite(next)) return
+    const delay = Math.min(Math.max(next - Date.now(), 1), 2_147_483_647)
+    const id = setTimeout(() => setTick((n) => n + 1), delay)
+    return () => clearTimeout(id)
+  }, [next])
+  return passed
+}
 
 /**
  * 单凭证竖条：高度 = 已用比例，颜色走 `statusColorForPct` 三档阈值
@@ -164,7 +191,7 @@ function WindowCell({
  */
 export function PoolQuota({ vms }: { vms: Vm[] }) {
   const credDeadlines = useMemo(() => credExpiryDeadlines(vms), [vms])
-  const { passed: credEpoch } = useDeadlineCountdown(credDeadlines)
+  const credEpoch = useDeadlineCountdown(credDeadlines)
   const { windows, eligible, withToken } = useMemo(() => {
     void credEpoch
     return poolQuota(vms)

@@ -1,5 +1,4 @@
 import type { LucideIcon } from 'lucide-react'
-import { cn } from '@/lib/utils'
 import { Card, CardContent } from '@/components/ui/card'
 
 function ringColor(tone: 'good' | 'usage', pct: number): string {
@@ -89,11 +88,7 @@ export function KpiCard({
           <div className='text-[11.5px] leading-snug text-muted-foreground'>
             {label}
           </div>
-          <div
-            className={cn(
-              'mt-0.5 text-[24px] leading-tight font-semibold tracking-tight tabular-nums'
-            )}
-          >
+          <div className='mt-0.5 text-[24px] leading-tight font-semibold tracking-tight tabular-nums'>
             {value}
           </div>
           {hint ? (

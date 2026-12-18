@@ -1,31 +1,9 @@
-import type { ReactNode } from 'react'
 import { Card, CardContent } from '@/components/ui/card'
+import { HERO_HOST_COL_CLASS } from '@/features/overview/host-column'
+import { PanelCard } from '@/features/overview/panel-card'
 
 function Sk({ className }: { className: string }) {
-  return <div aria-hidden className={`rounded-md bg-accent ${className}`} />
-}
-
-function SkPanel({
-  metaWidth = 'w-12',
-  right,
-  children,
-}: {
-  metaWidth?: string
-  right?: ReactNode
-  children: ReactNode
-}) {
-  return (
-    <Card className='gap-0 overflow-hidden py-0 shadow-none'>
-      <div className='flex min-h-11 items-center justify-between gap-2 border-b px-4 py-2'>
-        <div className='flex items-center gap-2'>
-          <Sk className='h-4 w-16' />
-          <Sk className={`h-3 ${metaWidth}`} />
-        </div>
-        {right}
-      </div>
-      {children}
-    </Card>
-  )
+  return <div className={`rounded-md bg-accent ${className}`} />
 }
 
 const repeat = <T,>(n: number, fn: (i: number) => T) =>
@@ -37,12 +15,14 @@ const repeat = <T,>(n: number, fn: (i: number) => T) =>
  * 占位块为静态元素，不带无限脉冲动画，满足减弱动效要求。
  */
 export function OverviewSkeleton() {
+  const skTitle = <Sk className='h-4 w-16' />
+  const skMeta = <Sk className='h-3 w-12' />
   return (
-    <div className='space-y-3'>
+    <div aria-hidden className='space-y-3'>
       <Card className='shadow-none'>
         <CardContent className='flex flex-wrap items-center gap-6 pt-6'>
           <Sk className='size-[92px] shrink-0 rounded-full' />
-          <div className='min-w-[min(100%,240px)] flex-1 space-y-2.5'>
+          <div className='min-w-0 flex-1 space-y-2.5 sm:min-w-60'>
             <Sk className='h-2.5 w-full max-w-md rounded-full' />
             <Sk className='h-5 w-40' />
             <div className='flex flex-wrap items-center gap-2'>
@@ -52,31 +32,31 @@ export function OverviewSkeleton() {
             </div>
             <Sk className='h-8 w-32 rounded-full' />
           </div>
-          <div className='flex w-full shrink-0 flex-col gap-2 border-t pt-3 @2xl/content:w-[220px] @2xl/content:border-t-0 @2xl/content:border-l @2xl/content:pt-0 @2xl/content:pl-5'>
+          <div className={HERO_HOST_COL_CLASS}>
             {repeat(3, (i) => (
               <Sk key={i} className='h-4 w-full' />
             ))}
           </div>
         </CardContent>
       </Card>
-      <SkPanel metaWidth='w-40'>
+      <PanelCard title={skTitle} meta={<Sk className='h-3 w-40' />}>
         <div className='grid gap-px bg-border/60 sm:grid-cols-3'>
           {repeat(3, (i) => (
             <div key={i} className='bg-card px-4 py-3'>
               <Sk className='h-4 w-16' />
               <Sk className='mt-0.5 h-6 w-24' />
-              <Sk className={i < 2 ? 'mt-0.5 h-4 w-32' : 'mt-0.5 h-4 w-24'} />
+              <Sk className='mt-0.5 h-4 w-28' />
               <Sk className='mt-2 h-9 w-full' />
             </div>
           ))}
         </div>
-      </SkPanel>
-      <div className='grid grid-cols-2 gap-3 @4xl/content:grid-cols-4'>
+      </PanelCard>
+      <div className='grid grid-cols-2 gap-3 xl:grid-cols-4'>
         {repeat(4, (i) => (
           <Sk key={i} className='h-24 rounded-xl' />
         ))}
       </div>
-      <SkPanel>
+      <PanelCard title={skTitle} meta={skMeta}>
         <div className='grid grid-cols-2 gap-px bg-border/60 xl:grid-cols-5'>
           {repeat(10, (i) => (
             <div key={i} className='bg-card px-4 py-3'>
@@ -86,17 +66,21 @@ export function OverviewSkeleton() {
             </div>
           ))}
         </div>
-      </SkPanel>
-      <SkPanel>
+      </PanelCard>
+      <PanelCard title={skTitle} meta={skMeta}>
         <div className='px-4 py-3'>
-          <Sk className='h-38 w-full' />
+          <Sk className='h-40 w-full' />
         </div>
-      </SkPanel>
-      <SkPanel metaWidth='w-20' right={<Sk className='h-8 w-28' />}>
+      </PanelCard>
+      <PanelCard
+        title={skTitle}
+        meta={<Sk className='h-3 w-20' />}
+        action={<Sk className='h-8 w-28' />}
+      >
         <div className='px-4 py-3'>
           <Sk className='h-12 w-full' />
         </div>
-      </SkPanel>
+      </PanelCard>
     </div>
   )
 }
