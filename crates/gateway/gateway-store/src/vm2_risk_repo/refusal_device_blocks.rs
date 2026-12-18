@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Row;
 
-pub const DEFAULT_BAN_STEPS: &[i64] = &[10, 30, 60];
+pub const DEFAULT_BAN_STEPS: &[i64] = &[10, 30, 1440, 0];
 pub const MAX_TIMED_BAN_MINUTES: i64 = 60;
 const LOCK_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtext('vm2store:refusal_device_blocks'), 0)";
@@ -20,12 +20,17 @@ pub fn timed_ban_steps(steps: &[f64]) -> Vec<i64> {
     } else {
         steps.to_vec()
     };
+    let last_idx = list.len().saturating_sub(1);
     let mut longest = 0i64;
     list.iter()
-        .map(|&m| {
+        .enumerate()
+        .map(|(i, &m)| {
             if m.is_finite() && m.fract() == 0.0 && m > 0.0 {
-                longest = longest.max(m as i64);
-                m as i64
+                let mins = (m as i64).min(525_600);
+                longest = longest.max(mins);
+                mins
+            } else if m == 0.0 && i == last_idx {
+                0
             } else if longest > 0 {
                 longest
             } else {
@@ -76,15 +81,18 @@ impl DeviceRow {
     }
 
     fn expiry(&self) -> String {
-        if let Some(e) = self.expires_at.as_ref().filter(|e| !e.is_empty()) {
-            return e.clone();
-        }
-        let since = parse_date_ms(&self.first_seen_at).unwrap_or(0);
-        iso_from_ms(since + MAX_TIMED_BAN_MINUTES * 60_000)
+        self.expires_at
+            .as_ref()
+            .filter(|e| !e.is_empty())
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn active(&self, now_ms: i64) -> bool {
-        parse_date_ms(&self.expiry()).is_some_and(|t| t > now_ms)
+        match self.expires_at.as_deref().filter(|e| !e.is_empty()) {
+            None => true,
+            Some(e) => parse_date_ms(e).is_some_and(|t| t > now_ms),
+        }
     }
 
     fn to_rec(&self) -> DeviceBanRecord {
@@ -375,7 +383,7 @@ impl RefusalDeviceBlocksRepo {
             None => prior.as_ref().map(|p| p.violations as i64).unwrap_or(0) + 1,
         };
         let minutes = ban_minutes_for(&input.steps, violations);
-        let expires_at = iso_from_ms(now + minutes * 60_000);
+        let expires_at: Option<String> = (minutes > 0).then(|| iso_from_ms(now + minutes * 60_000));
         if let (Some(dk), None) = (&device_key, &existing) {
             let identity_value = prior
                 .as_ref()
@@ -422,8 +430,14 @@ impl RefusalDeviceBlocksRepo {
                 Some(p) => !p.active(now) || accepts.is_some_and(|f| !f(&p.to_rec())),
             };
             if rewrite {
-                let session_expires =
-                    iso_from_ms(now + minutes.max(MAX_TIMED_BAN_MINUTES) * 60_000);
+                let sess_violations = prior_session
+                    .as_ref()
+                    .map(|p| p.violations as i64)
+                    .unwrap_or(0)
+                    + 1;
+                let sess_minutes = ban_minutes_for(&input.steps, sess_violations);
+                let session_expires: Option<String> =
+                    (sess_minutes > 0).then(|| iso_from_ms(now + sess_minutes * 60_000));
                 tx.execute(
                     VIOLATION_SQL,
                     &[
@@ -436,7 +450,7 @@ impl RefusalDeviceBlocksRepo {
                         &"session",
                         &nz(&identity.session_id),
                         &nz(&identity.session_id),
-                        &(violations as i32),
+                        &(sess_violations as i32),
                         &session_expires,
                     ],
                 )
@@ -490,7 +504,8 @@ impl RefusalDeviceBlocksRepo {
         }
         let violations = row.as_ref().map(|r| r.violations as i64).unwrap_or(0) + 1;
         let at = iso_from_ms(now);
-        let expires_at = iso_from_ms(now + ban_minutes_for(&input.steps, violations) * 60_000);
+        let minutes = ban_minutes_for(&input.steps, violations);
+        let expires_at: Option<String> = (minutes > 0).then(|| iso_from_ms(now + minutes * 60_000));
         let first_seen = row
             .as_ref()
             .map(|r| r.first_seen_at.clone())
@@ -595,5 +610,58 @@ impl RefusalDeviceBlocksRepo {
         drop(c);
         self.changed();
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_ban_steps_and_active_support_four_tier_and_permanent() {
+        assert_eq!(timed_ban_steps(&[]), vec![10, 30, 1440, 0]);
+        assert_eq!(
+            timed_ban_steps(&[10.0, 30.0, 1440.0, 0.0]),
+            vec![10, 30, 1440, 0]
+        );
+        assert_eq!(ban_minutes_for(&[], 1), 10);
+        assert_eq!(ban_minutes_for(&[], 2), 30);
+        assert_eq!(ban_minutes_for(&[], 3), 1440);
+        assert_eq!(ban_minutes_for(&[], 4), 0);
+        assert_eq!(ban_minutes_for(&[], 10), 0);
+
+        let base_row = DeviceRow {
+            device_id: "d1".into(),
+            first_seen_at: "2026-01-01T00:00:00.000Z".into(),
+            last_seen_at: "2026-01-01T00:00:00.000Z".into(),
+            hit_count: 0,
+            source_request_id: None,
+            fingerprint: None,
+            reason: None,
+            subject_kind: "device".into(),
+            identity_value: Some("dev-1".into()),
+            session_id: None,
+            violations: 4,
+            expires_at: None,
+        };
+        let far_future = parse_date_ms("2099-01-01T00:00:00.000Z").unwrap();
+        assert!(base_row.active(far_future));
+        assert_eq!(base_row.expiry(), "");
+
+        let empty_exp = DeviceRow {
+            expires_at: Some(String::new()),
+            ..base_row.clone()
+        };
+        assert!(empty_exp.active(far_future));
+        assert_eq!(empty_exp.expiry(), "");
+
+        let expired = DeviceRow {
+            expires_at: Some("2026-01-01T00:10:00.000Z".into()),
+            ..base_row
+        };
+        let after = parse_date_ms("2026-01-01T00:10:01.000Z").unwrap();
+        let before = parse_date_ms("2026-01-01T00:09:59.000Z").unwrap();
+        assert!(expired.active(before));
+        assert!(!expired.active(after));
     }
 }

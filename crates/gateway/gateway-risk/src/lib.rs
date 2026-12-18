@@ -1,3 +1,5 @@
+pub mod auto_backfill;
+pub mod canary_corpus;
 pub mod crag_license;
 pub mod error;
 pub mod jev_protocol;
@@ -5,8 +7,11 @@ pub mod minhash;
 pub mod pre_dispatch;
 pub mod rules;
 pub mod text_prepare;
+pub mod traffic_guard;
 pub mod vm2_engine;
 
+pub use auto_backfill::*;
+pub use canary_corpus::*;
 pub use crag_license::*;
 pub use error::*;
 pub use jev_protocol::*;
@@ -14,6 +19,7 @@ pub use minhash::*;
 pub use pre_dispatch::*;
 pub use rules::*;
 pub use text_prepare::*;
+pub use traffic_guard::*;
 pub use vm2_admission::classify::ClientClass;
 pub use vm2_engine::*;
 

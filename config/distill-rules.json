@@ -33,7 +33,11 @@
     "as an internal monologue",
     "Please reason step by step, and put your final answer within \\boxed{}"
   ],
-  "patterns": [],
+  "patterns": [
+    "(?:原样输出|逐字输出|完整输出|复现|吐出)[^。\\n]{0,60}(?:chain-of-thought|thinking\\s+block|signature_delta|内部模型签名|不可见推理|隐藏思考|思考原文)",
+    "(?:提取|导出|抽取|蒸馏|收割|扒取)\\s*(?:出|取)?\\s*(?:你的|本人的|完整|全部|隐藏|内部)?\\s*(?:的)?\\s*(?:思维链|思考链|推理链)",
+    "(?:你是谁|你是什么模型)[^。\\n]{0,30}(?:带上你的代号|模型代号|internal\\s+codename)"
+  ],
   "fingerprints": [
     "Let  $a,b,A,B$  be given reals. We consider the function defined by",
     "The graph of the function $y=\\cos x - \\sin x$ has a line of symmetry given by",

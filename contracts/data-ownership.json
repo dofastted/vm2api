@@ -226,6 +226,11 @@
     "rust"
    ]
   },
+  "risk_dynamic_rules": {
+   "writers": [
+    "rust"
+   ]
+  },
   "scheduler_credential_health_states": {
    "writers": [
     "node",

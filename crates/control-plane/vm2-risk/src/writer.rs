@@ -574,6 +574,11 @@ async fn sync_guard(c: &Ctx, fp: &str) -> Result<()> {
             expires_at: r
                 .get::<_, Option<String>>("expires_at")
                 .filter(|e| !e.is_empty()),
+            chunk_signatures: r
+                .try_get::<_, Option<String>>("chunk_signatures")
+                .ok()
+                .flatten()
+                .filter(|s| !s.is_empty()),
         };
         (
             rec,

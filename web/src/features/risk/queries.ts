@@ -1,8 +1,14 @@
 import { queryOptions } from '@tanstack/react-query'
 import type {
+  AggregatedRiskLogsResponse,
+  AggregatedRiskSource,
   DistillRules,
+  DynamicRuleMutationRequest,
   JevInterceptConfig,
+  ManualDeviceBlockRequest,
+  ManualSessionBlockRequest,
   RefusalGuardConfig,
+  RiskDynamicRule,
 } from '@/types/panel-routing'
 import type {
   UsageLogRow,
@@ -127,4 +133,96 @@ export function jevInterceptQueryOptions() {
     queryKey: ['panel', 'jev-intercept'] as const,
     queryFn: () => api<JevInterceptConfig>('/api/panel/jev-intercept'),
   })
+}
+
+export function aggregatedRiskLogsQueryOptions(params: {
+  since?: string
+  source?: AggregatedRiskSource
+  q?: string
+  limit?: number
+}) {
+  const source = params.source ?? 'all'
+  const q = (params.q ?? '').trim()
+  const limit = params.limit ?? 150
+  return queryOptions({
+    queryKey: [
+      'panel',
+      'risk-aggregated-logs',
+      params.since ?? '',
+      source,
+      q,
+      limit,
+    ] as const,
+    queryFn: () => {
+      const qs = new URLSearchParams()
+      if (params.since) qs.set('since', params.since)
+      if (source) qs.set('source', source)
+      if (q) qs.set('q', q)
+      qs.set('limit', String(limit))
+      return api<AggregatedRiskLogsResponse>(
+        `/api/panel/risk/aggregated-logs?${qs}`
+      )
+    },
+    ...LIVE,
+  })
+}
+
+export type DynamicRuleMutationResponse = {
+  ok?: boolean
+  dynamic_rules_count?: number
+  dynamic_rules?: RiskDynamicRule[]
+}
+
+export function mutateDynamicRule(payload: DynamicRuleMutationRequest) {
+  return api<DynamicRuleMutationResponse>('/api/panel/risk/dynamic-rules', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function blockRefusalDevice(payload: ManualDeviceBlockRequest) {
+  return api<RefusalGuardConfig>('/api/panel/refusal-device-blocks', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function unblockRefusalDevice(deviceId: string) {
+  return api<RefusalGuardConfig>('/api/panel/refusal-device-blocks', {
+    method: 'DELETE',
+    body: JSON.stringify({ device_id: deviceId }),
+  })
+}
+
+export function blockRefusalSession(payload: ManualSessionBlockRequest) {
+  return api<RefusalGuardConfig>('/api/panel/refusal-session-blocks', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function unblockRefusalSession(sessionId: string) {
+  return api<RefusalGuardConfig>('/api/panel/refusal-session-blocks', {
+    method: 'DELETE',
+    body: JSON.stringify({ session_id: sessionId }),
+  })
+}
+
+export async function fetchUsageLogByRequestId(
+  requestId: string,
+  sessionId?: string | null
+): Promise<UsageLogRow> {
+  const params = new URLSearchParams({
+    request_id: requestId,
+    include_muted: '1',
+    limit: '1',
+  })
+  if (sessionId) params.set('session_id', sessionId)
+  const result = await api<UsageLogsBatchResult>(
+    `/api/panel/usage-logs?${params}`
+  )
+  if (!result.logs[0]) {
+    throw new Error('原始请求日志已过保留期或未保存。')
+  }
+  return result.logs[0]
 }

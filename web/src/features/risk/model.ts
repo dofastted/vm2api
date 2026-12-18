@@ -1,10 +1,33 @@
-import type { JevEndpointKey, JevScopeAccount } from '@/types/panel-routing'
+import type {
+  AggregatedDeviceBanState,
+  AggregatedRiskCluster,
+  AggregatedRiskSource,
+  AggregatedRiskStage,
+  AggregatedSessionBanState,
+  JevEndpointKey,
+  JevScopeAccount,
+  RefusalGuardConfig,
+  RiskDynamicRuleStatus,
+} from '@/types/panel-routing'
 import type { UsageLogRow } from '@/types/panel-usage-logs'
 import type { StatusTone } from '@/types/status'
+import { fmtCountdown } from '@/lib/format'
 
 export type PreflightRule = 'distill' | 'hard-regex' | 'refusal'
 type StageId = PreflightRule | 'jev'
-export type RiskView = 'preflight' | 'jev' | 'copy' | 'status'
+export type RiskView = 'logs' | 'bans' | 'policy'
+export type PolicySection =
+  'tier1' | 'tier2' | 'tier3' | 'copy' | 'distill' | 'hard-regex' | 'refusal'
+
+const POLICY_SECTIONS = new Set<PolicySection>([
+  'tier1',
+  'tier2',
+  'tier3',
+  'copy',
+  'distill',
+  'hard-regex',
+  'refusal',
+])
 
 export const PREFLIGHT_RULES = [
   {
@@ -28,21 +51,34 @@ export function isPreflightRule(value: unknown): value is PreflightRule {
   return PREFLIGHT_RULES.some((rule) => rule.id === value)
 }
 
+function isPolicySection(value: unknown): value is PolicySection {
+  return (
+    typeof value === 'string' && POLICY_SECTIONS.has(value as PolicySection)
+  )
+}
+
 export function riskSearch(search: Record<string, unknown>): {
-  view?: RiskView
-  rule?: PreflightRule
+  view: RiskView
+  section?: PolicySection
 } {
-  if (isPreflightRule(search.view))
-    return { view: 'preflight', rule: search.view }
+  if (search.view === 'bans') return { view: 'bans' }
+  if (search.view === 'policy') {
+    return isPolicySection(search.section)
+      ? { view: 'policy', section: search.section }
+      : { view: 'policy' }
+  }
+  if (isPreflightRule(search.view)) {
+    return { view: 'policy', section: search.view }
+  }
   if (search.view === 'preflight') {
     return {
-      view: 'preflight',
-      rule: isPreflightRule(search.rule) ? search.rule : 'distill',
+      view: 'policy',
+      section: isPreflightRule(search.rule) ? search.rule : 'distill',
     }
   }
-  if (search.view === 'jev') return { view: 'jev' }
-  if (search.view === 'copy') return { view: 'copy' }
-  return { view: 'status' }
+  if (search.view === 'jev') return { view: 'policy', section: 'tier3' }
+  if (search.view === 'copy') return { view: 'policy', section: 'copy' }
+  return { view: 'logs' }
 }
 
 export const PASS_REASONS: Record<string, { label: string; hint: string }> = {
@@ -194,4 +230,209 @@ export function share(part: number, whole: number) {
   const value = (part / whole) * 100
   if (value < 0.1) return '<0.1%'
   return `${value < 10 ? value.toFixed(1) : Math.round(value)}%`
+}
+
+export const AGGREGATED_SOURCE_OPTIONS: ReadonlyArray<{
+  id: AggregatedRiskSource
+  label: string
+}> = [
+  { id: 'all', label: '全部' },
+  { id: 'upstream_400_refusal', label: '400 拒答/封锁' },
+  { id: 'upstream_400_other', label: '400 清洗豁免' },
+  { id: 'tier1', label: 'Tier 1 拒答' },
+  { id: 'tier2', label: 'Tier 2 硬/自动规则' },
+  { id: 'tier3', label: 'Tier 3 JEV' },
+]
+
+export const AGGREGATED_STAGE_META: Record<
+  AggregatedRiskStage,
+  {
+    label: string
+    badgeCls: string
+  }
+> = {
+  tier1_refusal: {
+    label: 'Tier 1 · Refuse Guide',
+    badgeCls: 'bg-[var(--status-bad-bg)] text-[var(--status-bad)]',
+  },
+  tier2_hard: {
+    label: 'Tier 2 · 硬规则',
+    badgeCls: 'bg-[var(--status-warn-bg)] text-[var(--status-warn)]',
+  },
+  tier2_auto: {
+    label: 'Tier 2 · 自动回填',
+    badgeCls: 'bg-select-surface text-select-fg',
+  },
+  tier3_jev: {
+    label: 'Tier 3 · JEV',
+    badgeCls: 'bg-[var(--status-caution-bg)] text-[var(--status-caution)]',
+  },
+  upstream_400_refusal: {
+    label: '上游 400 · 拒答封锁',
+    badgeCls: 'bg-[var(--status-bad-bg)] text-[var(--status-bad)]',
+  },
+  upstream_400_exempt: {
+    label: '上游 400 · 清洗豁免',
+    badgeCls: 'bg-[var(--status-none-bg)] text-[var(--status-none)]',
+  },
+}
+
+export const QUICK_BAN_TIERS = [
+  { minutes: 10, label: '10分钟' },
+  { minutes: 30, label: '30分钟' },
+  { minutes: 1440, label: '1天' },
+  { minutes: 0, label: '永久' },
+] as const
+
+export const DYNAMIC_RULE_STATUS_META: Record<
+  RiskDynamicRuleStatus,
+  {
+    label: string
+    tone: StatusTone
+    badgeCls: string
+  }
+> = {
+  active: {
+    label: 'Active',
+    tone: { key: 'ok', cls: 'ok', text: 'Active' },
+    badgeCls: 'bg-[var(--status-ok-bg)] text-[var(--status-ok)]',
+  },
+  shadow: {
+    label: 'Shadow',
+    tone: { key: 'caution', cls: 'caution', text: 'Shadow' },
+    badgeCls: 'bg-[var(--status-caution-bg)] text-[var(--status-caution)]',
+  },
+  circuit_broken: {
+    label: 'Circuit Broken',
+    tone: { key: 'bad', cls: 'bad', text: 'Circuit Broken' },
+    badgeCls: 'bg-[var(--status-bad-bg)] text-[var(--status-bad)]',
+  },
+  disabled: {
+    label: 'Disabled',
+    tone: { key: 'off', cls: 'off', text: 'Disabled' },
+    badgeCls: 'bg-[var(--status-none-bg)] text-[var(--status-none)]',
+  },
+}
+
+export const DYNAMIC_RULE_CATEGORY_LABELS: Record<string, string> = {
+  distill: '蒸馏',
+  nsfw: 'NSFW',
+  malicious: '恶意请求',
+}
+
+export const DYNAMIC_RULE_SOURCE_LABELS: Record<string, string> = {
+  cluster_3a: '3A 跨主体聚类',
+  jev_3b: '3B JEV 提炼',
+  manual: '人工规则',
+}
+
+export function formatDynamicRuleCategory(category: string): string {
+  return DYNAMIC_RULE_CATEGORY_LABELS[category] || category || '未知类别'
+}
+
+export function formatDynamicRuleSource(sourceKind: string): string {
+  return DYNAMIC_RULE_SOURCE_LABELS[sourceKind] || sourceKind || '未知来源'
+}
+
+export function matchesAggregatedSource(
+  stage: AggregatedRiskStage,
+  source: AggregatedRiskSource
+): boolean {
+  if (source === 'all') return true
+  if (source === 'tier1') return stage === 'tier1_refusal'
+  if (source === 'tier2')
+    return stage === 'tier2_hard' || stage === 'tier2_auto'
+  if (source === 'tier3') return stage === 'tier3_jev'
+  if (source === 'upstream_400_refusal') return stage === 'upstream_400_refusal'
+  if (source === 'upstream_400_other') return stage === 'upstream_400_exempt'
+  return true
+}
+
+export function filterAggregatedClusters(
+  clusters: ReadonlyArray<AggregatedRiskCluster>,
+  source: AggregatedRiskSource,
+  query: string
+): AggregatedRiskCluster[] {
+  const needle = query.trim().toLowerCase()
+  return clusters.filter((cluster) => {
+    if (!matchesAggregatedSource(cluster.stage, source)) return false
+    if (!needle) return true
+    return [
+      cluster.category,
+      cluster.category_label,
+      cluster.ban_reason,
+      cluster.content_preview,
+      cluster.upstream_error_message,
+      cluster.device_id,
+      cluster.session_id,
+      cluster.auto_rule_id,
+      cluster.model,
+      cluster.user_label,
+      cluster.sample_request_id,
+    ].some((value) =>
+      String(value || '')
+        .toLowerCase()
+        .includes(needle)
+    )
+  })
+}
+
+export type BanStatusBadge = {
+  active: boolean
+  permanent: boolean
+  label: string
+  tone: 'none' | 'warn' | 'bad'
+}
+
+export function formatBanStatusBadge(
+  ban:
+    | Pick<AggregatedDeviceBanState, 'active' | 'expires_at'>
+    | Pick<AggregatedSessionBanState, 'active' | 'expires_at'>
+    | null
+    | undefined,
+  nowMs = Date.now()
+): BanStatusBadge {
+  if (!ban || !ban.active) {
+    return { active: false, permanent: false, label: '未封禁', tone: 'none' }
+  }
+  if (!ban.expires_at) {
+    return { active: true, permanent: true, label: '永久封禁', tone: 'bad' }
+  }
+  const expiresMs = Date.parse(ban.expires_at)
+  if (!Number.isFinite(expiresMs)) {
+    return { active: true, permanent: false, label: '冷却中', tone: 'warn' }
+  }
+  const leftMs = expiresMs - nowMs
+  if (leftMs <= 0) {
+    return { active: false, permanent: false, label: '已到期', tone: 'none' }
+  }
+  return {
+    active: true,
+    permanent: false,
+    label: `封禁中 ${fmtCountdown(leftMs)}`,
+    tone: 'warn',
+  }
+}
+
+export function formatDeviceBanSummary(
+  ban: AggregatedDeviceBanState | null | undefined,
+  nowMs = Date.now()
+): string {
+  const badge = formatBanStatusBadge(ban, nowMs)
+  if (!ban || !badge.active) return '未封禁'
+  const parts = [badge.label]
+  if (ban.tier_label) parts.push(ban.tier_label)
+  if (ban.violations > 0) parts.push(`${ban.violations} 次违规`)
+  return parts.join(' · ')
+}
+
+export function countActiveBans(
+  config: RefusalGuardConfig | undefined,
+  nowMs = Date.now()
+): number {
+  if (!config) return 0
+  const activeDevices = (config.devices ?? []).filter(
+    (item) => !item.expires_at || Date.parse(item.expires_at) > nowMs
+  ).length
+  return activeDevices + (config.sessions?.length ?? 0)
 }

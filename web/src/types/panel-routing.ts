@@ -181,6 +181,20 @@ export type SessionBlockCopyScenario = {
   label: string
 }
 
+export type HardRulesPolicy = {
+  distill_enabled?: boolean
+  nsfw_enabled?: boolean
+  malicious_enabled?: boolean
+  rpm_enabled?: boolean
+  concurrency_enabled?: boolean
+  duplicate_enabled?: boolean
+  max_rpm?: number
+  max_concurrency?: number
+  duplicate_window_sec?: number
+  duplicate_max_repeats?: number
+  [key: string]: unknown
+}
+
 export type RiskAuditPolicy = {
   ban_steps: number[]
   session_block_minutes?: number
@@ -194,6 +208,125 @@ export type RiskAuditPolicy = {
   model_margin: number
   commercial_400_notice_enabled?: boolean
   commercial_400_preset?: SessionBlockCopyPresetId
+  hard_rules_enabled?: boolean
+  hard_rules?: HardRulesPolicy
+  auto_backfill_enabled?: boolean
+}
+
+export type RiskDynamicRuleCategory =
+  'distill' | 'nsfw' | 'malicious' | (string & {})
+
+export type RiskDynamicRuleSourceKind =
+  'cluster_3a' | 'jev_3b' | 'manual' | (string & {})
+
+export type RiskDynamicRuleStatus =
+  'active' | 'shadow' | 'circuit_broken' | 'disabled'
+
+export type RiskDynamicRule = {
+  rule_id: string
+  category: RiskDynamicRuleCategory
+  source_kind: RiskDynamicRuleSourceKind
+  status: RiskDynamicRuleStatus
+  phrases: string[]
+  confidence: number
+  distinct_principals: number
+  source_request_id: string | null
+  upstream_error_preview: string | null
+  sample_preview: string | null
+  hit_count: number
+  shadow_hit_count: number
+  created_at: string
+  updated_at: string
+  promoted_at: string | null
+  expires_at: string | null
+}
+
+export type AggregatedRiskStage =
+  | 'tier1_refusal'
+  | 'tier2_hard'
+  | 'tier2_auto'
+  | 'tier3_jev'
+  | 'upstream_400_refusal'
+  | 'upstream_400_exempt'
+
+export type AggregatedRiskSource =
+  | 'all'
+  | 'upstream_400_refusal'
+  | 'upstream_400_other'
+  | 'tier1'
+  | 'tier2'
+  | 'tier3'
+
+export type AggregatedDeviceBanState = {
+  active: boolean
+  subject_key: string | null
+  violations: number
+  tier_label: string | null
+  expires_at: string | null
+  reason: string | null
+}
+
+export type AggregatedSessionBanState = {
+  active: boolean
+  expires_at: string | null
+  reason: string | null
+}
+
+export type AggregatedRiskCluster = {
+  cluster_id: string
+  stage: AggregatedRiskStage
+  category: string
+  category_label: string
+  hit_count: number
+  first_seen_at: string
+  last_seen_at: string
+  sample_request_id: string | null
+  ban_reason: string | null
+  content_preview: string | null
+  upstream_error_message: string | null
+  device_id: string | null
+  device_ban: AggregatedDeviceBanState | null
+  session_id: string | null
+  session_ban: AggregatedSessionBanState | null
+  auto_rule_id: string | null
+  auto_rule_status: RiskDynamicRuleStatus | (string & {}) | null
+  model: string | null
+  user_label: string | null
+}
+
+export type AggregatedRiskLogsResponse = {
+  ok?: boolean
+  since: string
+  total_events: number
+  truncated: boolean
+  clusters: AggregatedRiskCluster[]
+}
+
+export type DynamicRuleMutationRequest =
+  | {
+      op: 'set_status'
+      rule_id: string
+      status: 'active' | 'shadow' | 'disabled'
+    }
+  | { op: 'delete'; rule_id: string }
+  | { op: 'clear'; confirm: true }
+  | {
+      op: 'create'
+      category: 'distill' | 'nsfw' | 'malicious'
+      phrases: string[]
+      status?: 'active' | 'shadow'
+    }
+
+export type ManualDeviceBlockRequest = {
+  device_id: string
+  duration_minutes?: number | null
+  reason?: string
+}
+
+export type ManualSessionBlockRequest = {
+  session_id: string
+  duration_minutes?: number | null
+  reason?: string
 }
 
 export type RefusalSessionBlock = {
@@ -227,6 +360,8 @@ export type RefusalGuardConfig = {
   devices: RefusalDeviceBlock[]
   session_count: number
   sessions: RefusalSessionBlock[]
+  dynamic_rules_count?: number
+  dynamic_rules?: RiskDynamicRule[]
 }
 
 export type PolicyQuestion = {

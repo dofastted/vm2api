@@ -363,11 +363,12 @@ pub const UPSTREAM_400_CATEGORIES: &[Upstream400Category] = &[
     cat("gateway_local", "网关/内核本地前置拒绝", false),
     cat("account_disabled", "上游账号/组织被禁用或受限", false),
     cat("auth_credential", "上游凭据或鉴权失效", false),
+    cat("upstream_overloaded", "上游过载或瞬时容量抖动", false),
     cat("billing_credit", "上游账号余额或额度不足", false),
     cat("model_unavailable", "上游模型不可用或无权限", false),
     cat("policy_refusal", "上游内容/使用政策拒答", true),
     cat("third_party_client", "第三方客户端计费拒绝", true),
-    cat("context_too_long", "上下文或 Token 超限", true),
+    cat("context_too_long", "上下文或 Token 超限", false),
     cat("tool_pair_broken", "工具调用历史配对损坏", true),
     cat(
         "thinking_history_broken",
@@ -383,6 +384,8 @@ pub const UPSTREAM_400_CATEGORIES: &[Upstream400Category] = &[
     ),
     cat("tool_schema_invalid", "工具 Schema 或参数校验失败", true),
     cat("state_reference_invalid", "会话/响应引用 ID 已失效", false),
+    cat("encrypted_content_invalid", "加密推理内容校验失败", false),
+    cat("advisor_result_invalid", "Advisor 工具结果不可回放", false),
     cat("beta_or_header_invalid", "Beta 请求头或采样参数非法", true),
     cat("unknown", "其他上游 400 请求错误", true),
 ];
@@ -479,6 +482,7 @@ const GATEWAY_LOCAL_CODES: &[&str] = &[
     "classifier_invalid_cache",
     "invalid_request_context",
     "slot_oauth_unavailable",
+    "native_handoff_conflict",
 ];
 static LICENSE_CODE_RE: Re = Re::new(
     r"^license_(?:required|expired|not_yet_valid|invalid|binding_mismatch|unconfigured|crag_host_over_quota|crag_host_usage_unverified)$",
@@ -489,7 +493,7 @@ static AUTH_ACCOUNT_BAN_RE: Re = Re::new(
     "i",
 );
 static ACCOUNT_DISABLED_RE: Re = Re::new(
-    r"organization has been disabled|oauth authentication is currently not allowed|organization[^.\n]{0,60}(?:blocked|banned|disabled)|account[_\s-]?(?:disabled|suspended|banned|ineligible)|account has been (?:disabled|suspended|banned|terminated)|tos_violation|verification_required|location_unsupported|unsupported_region|country,\s*region,\s*or\s*territory\s*not\s*supported",
+    r"organization has been disabled|oauth authentication is currently not allowed|organization[^.\n]{0,60}(?:blocked|banned|disabled)|account[_\s-]?(?:disabled|suspended|banned|ineligible)|account has been (?:disabled|suspended|banned|terminated)|deactivated_workspace|tos_violation|verification_required|location_unsupported|unsupported_region|country,\s*region,\s*or\s*territory\s*not\s*supported",
     "i",
 );
 const AUTH_CREDENTIAL_CODES: &[&str] = &[
@@ -504,6 +508,14 @@ static AUTH_CREDENTIAL_RE: Re = Re::new(
     r"\b(?:token has been revoked|token_revoked|invalidated oauth token|oauth_revoked|invalid_grant|api[_\s-]?key[_\s-]+(?:not[_\s-]+valid|invalid|expired)|invalid[_\s-]+x-api-key|credential[_\s-]+(?:needs refresh|refresh failed|required)|slot has no credential)\b",
     "i",
 );
+const UPSTREAM_OVERLOADED_CODES: &[&str] = &[
+    "overloaded_error",
+    "provider_overloaded",
+    "pool_overloaded",
+    "server_is_overloaded",
+    "slow_down",
+];
+static UPSTREAM_OVERLOADED_RE: Re = Re::new(r"overloaded|selected model is at capacity", "i");
 const BILLING_CREDIT_CODES: &[&str] = &[
     "billing_error",
     "insufficient_quota",
@@ -529,11 +541,20 @@ static MODEL_UNAVAILABLE_RE: Re = Re::new(
 const CONTEXT_TOO_LONG_CODES: &[&str] = &[
     "context_length_exceeded",
     "prompt_too_long",
+    "prompt_part_too_long",
     "request_too_large",
     "max_tokens_exceeded",
 ];
 static CONTEXT_TOO_LONG_RE: Re = Re::new(
-    r"prompt is too long|input is too long|context[_\s-]?length[_\s-]?exceeded|maximum context length|exceeds? (?:the )?(?:maximum|max) (?:number of )?(?:tokens|context|input|length)|too many (?:input )?tokens|token count exceeds|request (?:payload )?size exceeds|input exceeds the context window",
+    r"prompt is too long|input is too long|context[_\s-]?length[_\s-]?exceeded|prompt_part_too_long|maximum context length|exceeds? (?:the )?(?:maximum|max) (?:number of )?(?:tokens|context|input|length)|too many (?:input )?tokens|input token count|token count exceeds|request (?:payload )?size exceeds|input exceeds the context window|max_?message_?tokens must be positive|acp systemprompt\.append length|compiled acp prompt length|exceeds acp (?:oom safety|single-part) limit|reduce the size of the prompt or conversation history",
+    "i",
+);
+static ENCRYPTED_CONTENT_INVALID_RE: Re = Re::new(
+    r"invalid_encrypted_content|encrypted[^.\n]{0,120}could not be verified",
+    "i",
+);
+static ADVISOR_RESULT_INVALID_RE: Re = Re::new(
+    r"advisor tool result content could not be processed|advisor_tool_result[^.\n]{0,120}could not be processed",
     "i",
 );
 static TOOL_PAIR_RE: Re = Re::new(
@@ -577,6 +598,7 @@ static TOOL_SCHEMA_RE: Re = Re::new(
 );
 const STATE_REF_CODES: &[&str] = &[
     "previous_response_not_found",
+    "state_reference_invalid",
     "item_not_found",
     "conversation_not_found",
     "thread_not_found",
@@ -652,6 +674,9 @@ pub fn classify_upstream_400(
     if any_code(&codes, AUTH_CREDENTIAL_CODES) || AUTH_CREDENTIAL_RE.test(&text) {
         return verdict("auth_credential");
     }
+    if any_code(&codes, UPSTREAM_OVERLOADED_CODES) || UPSTREAM_OVERLOADED_RE.test(&text) {
+        return verdict("upstream_overloaded");
+    }
     if is_third_party_client_message(&text) {
         return verdict("third_party_client");
     }
@@ -663,6 +688,15 @@ pub fn classify_upstream_400(
     }
     if !upstream_risk_reason(result, phrases).is_empty() {
         return verdict("policy_refusal");
+    }
+    if any_code(&codes, STATE_REF_CODES) || STATE_REF_RE.test(&text) {
+        return verdict("state_reference_invalid");
+    }
+    if ENCRYPTED_CONTENT_INVALID_RE.test(&text) {
+        return verdict("encrypted_content_invalid");
+    }
+    if ADVISOR_RESULT_INVALID_RE.test(&text) {
+        return verdict("advisor_result_invalid");
     }
     if any_code(&codes, CONTEXT_TOO_LONG_CODES) || CONTEXT_TOO_LONG_RE.test(&text) {
         return verdict("context_too_long");
@@ -687,9 +721,6 @@ pub fn classify_upstream_400(
     }
     if any_code(&codes, TOOL_SCHEMA_CODES) || TOOL_SCHEMA_RE.test(&text) {
         return verdict("tool_schema_invalid");
-    }
-    if any_code(&codes, STATE_REF_CODES) || STATE_REF_RE.test(&text) {
-        return verdict("state_reference_invalid");
     }
     if BETA_OR_HEADER_RE.test(&text) {
         return verdict("beta_or_header_invalid");
@@ -737,4 +768,119 @@ pub fn is_upstream_session_block_reason(reason: &str) -> bool {
             | "upstream:reasoning_extraction"
             | "upstream:unable_to_respond"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_400(code: Option<&str>, message: &str) -> Value {
+        let mut err = Obj::new().str("message", message);
+        if let Some(c) = code {
+            err = err.str("code", c);
+        }
+        Obj::new()
+            .num("status", 400.0)
+            .set("body", Obj::new().set("error", err.done()).done())
+            .done()
+    }
+
+    #[test]
+    fn non_poisoning_400_categories_never_block_session() {
+        let cases = [
+            (
+                "context_too_long",
+                mk_400(
+                    Some("context_length_exceeded"),
+                    "prompt is too long: 1215740 tokens > 1000000 maximum",
+                ),
+            ),
+            (
+                "context_too_long",
+                mk_400(
+                    Some("prompt_part_too_long"),
+                    "ACP systemPrompt.append length exceeds limit",
+                ),
+            ),
+            (
+                "account_disabled",
+                mk_400(
+                    Some("invalid_request_error"),
+                    "This organization has been disabled.",
+                ),
+            ),
+            (
+                "auth_credential",
+                mk_400(Some("authentication_error"), "OAuth token has been revoked"),
+            ),
+            (
+                "billing_credit",
+                mk_400(Some("insufficient_quota"), "Your credit balance is too low"),
+            ),
+            (
+                "model_unavailable",
+                mk_400(Some("model_not_found"), "model not found"),
+            ),
+            (
+                "upstream_overloaded",
+                mk_400(Some("overloaded_error"), "Overloaded"),
+            ),
+            (
+                "state_reference_invalid",
+                mk_400(
+                    Some("previous_response_not_found"),
+                    "previous_response_id not found",
+                ),
+            ),
+            (
+                "gateway_local",
+                mk_400(Some("invalid_kernel_request"), "bad envelope"),
+            ),
+            (
+                "encrypted_content_invalid",
+                mk_400(
+                    Some("invalid_encrypted_content"),
+                    "The encrypted content for item rs_00e9ebc5216b5f34016b2294c1e9d087 could not be verified. Reason: Encrypted content item_id did not match the target item id.",
+                ),
+            ),
+            (
+                "advisor_result_invalid",
+                mk_400(
+                    Some("invalid_request_error"),
+                    "Advisor tool result content could not be processed.",
+                ),
+            ),
+        ];
+        for (expected_cat, payload) in cases {
+            let v = classify_upstream_400(&payload, &[], None).expect("400 verdict");
+            assert_eq!(v.category, expected_cat, "payload={payload:?}");
+            assert!(
+                !v.block_session,
+                "{expected_cat} must have block_session=false"
+            );
+            assert_eq!(v.group, "skip");
+        }
+
+        let auto_mode = Obj::new().str("purpose", "auto_mode_classifier").done();
+        let auto_v = classify_upstream_400(&mk_400(None, "anything"), &[], Some(&auto_mode))
+            .expect("auto_mode verdict");
+        assert_eq!(auto_v.category, "auto_mode_classifier");
+        assert!(!auto_v.block_session);
+    }
+
+    #[test]
+    fn real_policy_refusal_400_blocks_session() {
+        let v = classify_upstream_400(
+            &mk_400(
+                Some("invalid_request_error"),
+                "Output blocked by content filtering policy (Usage Policy)",
+            ),
+            &[],
+            None,
+        )
+        .expect("refusal verdict");
+        assert_eq!(v.category, "policy_refusal");
+        assert!(v.block_session);
+        assert_eq!(v.group, "session_block");
+    }
 }

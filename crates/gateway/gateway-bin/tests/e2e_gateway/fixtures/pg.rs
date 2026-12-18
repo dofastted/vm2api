@@ -350,8 +350,30 @@ pub(crate) async fn seed_e2e_pg(pool: &PgPool, raw_api_key: &str, upstream_base_
                 error_message TEXT,
                 preview TEXT,
                 expires_at TEXT,
-                signature TEXT
+                signature TEXT,
+                chunk_signatures TEXT
             );
+            CREATE TABLE IF NOT EXISTS risk_dynamic_rules (
+                rule_id TEXT PRIMARY KEY,
+                category TEXT NOT NULL,
+                source_kind TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'shadow',
+                phrases_json TEXT NOT NULL,
+                confidence DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+                distinct_principals INTEGER NOT NULL DEFAULT 1,
+                principal_hashes_json TEXT NOT NULL DEFAULT '[]',
+                source_request_id TEXT,
+                upstream_error_preview TEXT,
+                sample_preview TEXT,
+                hit_count BIGINT NOT NULL DEFAULT 0,
+                shadow_hit_count BIGINT NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                promoted_at TEXT,
+                expires_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_risk_dynamic_rules_status_expires
+                ON risk_dynamic_rules (status, expires_at);
             CREATE TABLE IF NOT EXISTS refusal_device_blocks (
                 device_id TEXT PRIMARY KEY,
                 first_seen_at TEXT NOT NULL,

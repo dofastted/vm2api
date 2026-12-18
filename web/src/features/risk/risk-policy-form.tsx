@@ -49,8 +49,11 @@ import {
   type PolicyOption,
 } from './policy-options'
 import {
+  DEFAULT_BAN_STEPS,
+  formatBanStepLabel,
   formatDurationMinutes,
   resolveSessionBlockMinutes,
+  validateBanSteps,
 } from './upstream-400'
 
 const BAN_DURATIONS = [
@@ -60,7 +63,7 @@ const BAN_DURATIONS = [
   [30, '30 分钟'],
   [60, '1 小时'],
   [360, '6 小时'],
-  [1440, '24 小时'],
+  [1440, '1 天（1440 分钟）'],
   [4320, '3 天'],
   [10080, '7 天'],
   [43200, '30 天'],
@@ -87,12 +90,14 @@ export function RiskPolicyForm({
   section,
   value,
   pending,
+  hideHardRulesSection = false,
   onSave,
   onDirtyChange,
 }: {
   section: 'preflight' | 'jev'
   value: RiskAuditPolicy
   pending: boolean
+  hideHardRulesSection?: boolean
   onSave: (value: RiskAuditPolicy) => void
   onDirtyChange: (dirty: boolean) => void
 }) {
@@ -128,7 +133,11 @@ export function RiskPolicyForm({
 
   useEffect(() => onDirtyChange(dirty), [dirty, onDirtyChange])
 
-  const lastTimedBan = draft.ban_steps[draft.ban_steps.length - 2] ?? 0
+  const hasTrailingPermanent = draft.ban_steps[draft.ban_steps.length - 1] === 0
+  const timedSteps = hasTrailingPermanent
+    ? draft.ban_steps.slice(0, -1)
+    : draft.ban_steps
+  const lastTimedBan = timedSteps[timedSteps.length - 1] ?? 0
   const sessionBlockMinutes = resolveSessionBlockMinutes(
     draft.session_block_minutes
   )
@@ -137,11 +146,7 @@ export function RiskPolicyForm({
     (Number.isInteger(draft.session_block_minutes) &&
       draft.session_block_minutes >= 1 &&
       draft.session_block_minutes <= 525600)
-  const validSteps = draft.ban_steps.every(
-    (minutes, index, steps) =>
-      index === steps.length - 1 ||
-      (minutes > 0 && (index === 0 || minutes >= steps[index - 1]))
-  )
+  const validSteps = validateBanSteps(draft.ban_steps)
   const validMargins = draft.model_margin <= draft.route_margin
   const validTools = draft.blocked_tools.every((rule) => rule.message.trim())
   const validPhrases = draft.upstream_policy_phrases.every(
@@ -277,7 +282,7 @@ export function RiskPolicyForm({
 
               <Group
                 title='分级封禁'
-                hint={`按违规次数非递减配置，最后一级为永久。JEV 边缘分仅单次拦截不封禁，仅命中蒸馏封会话 ${formatDurationMinutes(sessionBlockMinutes)}；非永久拦截返回 429 伪装负载，永久封禁返回 400。`}
+                hint={`默认四档：10 分钟 → 30 分钟 → 1 天（1440 分钟）→ 永久封禁（0），同时覆盖设备与会话。按违规次数非递减配置，末项 0 表示永久封禁。JEV 边缘分仅单次拦截不封禁，仅命中蒸馏封会话 ${formatDurationMinutes(sessionBlockMinutes)}；非永久拦截返回 429 伪装负载，永久封禁返回 400。`}
                 action={
                   <ResetButton
                     label='恢复默认阶梯'
@@ -286,7 +291,7 @@ export function RiskPolicyForm({
                         title: '恢复默认分级封禁阶梯？',
                         desc: '将重置违规阶梯为默认值（保存后生效）。',
                         confirmText: '恢复默认阶梯',
-                        run: () => change('ban_steps', [10, 10, 0]),
+                        run: () => change('ban_steps', [...DEFAULT_BAN_STEPS]),
                       })
                     }
                   />
@@ -297,10 +302,8 @@ export function RiskPolicyForm({
                   className='flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--hairline)] bg-muted/25 px-3 py-2 text-xs'
                 >
                   {draft.ban_steps.map((minutes, index) => {
-                    const isPermanent = index === draft.ban_steps.length - 1
-                    const label = isPermanent
-                      ? '永久封禁'
-                      : formatDurationMinutes(minutes)
+                    const isPermanent = minutes === 0
+                    const label = formatBanStepLabel(minutes, isPermanent)
                     return (
                       <div key={index} className='flex items-center gap-1.5'>
                         {index > 0 ? (
@@ -324,7 +327,7 @@ export function RiskPolicyForm({
                   })}
                 </div>
                 <div className='grid items-start gap-3 sm:grid-cols-2 xl:grid-cols-3'>
-                  {draft.ban_steps.slice(0, -1).map((minutes, index) => (
+                  {timedSteps.map((minutes, index) => (
                     <div key={index} className='flex min-w-0 items-end gap-1'>
                       <PresetNumber
                         label={`第 ${index + 1} 次违规`}
@@ -355,18 +358,21 @@ export function RiskPolicyForm({
                       />
                     </div>
                   ))}
-                  <div className='space-y-2'>
-                    <p className='text-sm leading-none font-medium'>
-                      第 {draft.ban_steps.length} 次违规
-                    </p>
-                    <p className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm'>
-                      永久封禁
-                    </p>
-                  </div>
+                  {hasTrailingPermanent && (
+                    <div className='space-y-2'>
+                      <p className='text-sm leading-none font-medium'>
+                        第 {draft.ban_steps.length} 次违规
+                      </p>
+                      <p className='flex h-9 items-center rounded-md border bg-muted/40 px-3 text-sm'>
+                        永久封禁（0）
+                      </p>
+                    </div>
+                  )}
                 </div>
                 {!validSteps && (
                   <p className='text-xs text-destructive' role='alert'>
-                    封禁时长不能小于上一级。
+                    封禁阶梯须为 1–10 级非递减整数分钟（1–525600），末级可为 0
+                    表示永久封禁。
                   </p>
                 )}
                 <Button
@@ -381,12 +387,8 @@ export function RiskPolicyForm({
                     const next =
                       BAN_DURATIONS.find(
                         ([minutes]) => minutes > lastTimedBan
-                      )?.[0] ?? Math.min(525600, lastTimedBan * 2)
-                    change('ban_steps', [
-                      ...draft.ban_steps.slice(0, -1),
-                      next,
-                      0,
-                    ])
+                      )?.[0] ?? Math.min(525600, Math.max(10, lastTimedBan * 2))
+                    change('ban_steps', [...timedSteps, next, 0])
                   }}
                 >
                   <Plus /> 添加一级
@@ -455,21 +457,34 @@ export function RiskPolicyForm({
                   </p>
                 )}
               </Group>
-              <Group title='系统提示词'>
-                <ToggleList>
-                  <ToggleItem
-                    label='拦截改写或绕过'
-                    desc='命中后仅拒绝本次请求并返回 400，不封设备也不封会话。关闭后这类请求继续走后续关卡。'
-                  >
-                    <Switch
-                      checked={draft.block_system_prompt_rewrite !== false}
-                      onCheckedChange={(checked) =>
-                        change('block_system_prompt_rewrite', checked)
-                      }
-                    />
-                  </ToggleItem>
-                </ToggleList>
-              </Group>
+              {!hideHardRulesSection ? (
+                <Group title='系统提示词与前置硬规则'>
+                  <ToggleList>
+                    <ToggleItem
+                      label='启用前置硬规则总开关'
+                      desc='单开关控制全部 6 类前置硬规则（蒸馏、NSFW、恶意请求、RPM 限流、并发限流、重复请求拦截）；关闭后跳过第 2 档硬规则，第 1 档 Refuse Guide 封禁仍生效。'
+                    >
+                      <Switch
+                        checked={draft.hard_rules_enabled !== false}
+                        onCheckedChange={(checked) =>
+                          change('hard_rules_enabled', checked)
+                        }
+                      />
+                    </ToggleItem>
+                    <ToggleItem
+                      label='拦截改写或绕过'
+                      desc='命中后仅拒绝本次请求并返回 400，不封设备也不封会话。关闭后这类请求继续走后续关卡。'
+                    >
+                      <Switch
+                        checked={draft.block_system_prompt_rewrite !== false}
+                        onCheckedChange={(checked) =>
+                          change('block_system_prompt_rewrite', checked)
+                        }
+                      />
+                    </ToggleItem>
+                  </ToggleList>
+                </Group>
+              ) : null}
 
               <details
                 className='rounded-md border px-3 py-2.5'
