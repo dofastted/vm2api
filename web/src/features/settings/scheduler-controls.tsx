@@ -199,6 +199,7 @@ export function ChipGroup<T extends string | number>({
     </div>
   )
 }
+ChipGroup.settingRowControl = false
 
 export function FamilyLimitSelect({
   label,

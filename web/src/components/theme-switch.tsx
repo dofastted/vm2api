@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Check, Moon, Sun } from 'lucide-react'
 import { cn } from '@/lib/utils'
 import { useTheme } from '@/context/theme-provider'
@@ -15,6 +15,8 @@ const THEME_COLOR_LIGHT = '#fdfdfe'
 
 export function ThemeSwitch() {
   const { theme, resolvedTheme, setTheme } = useTheme()
+  const [tipOpen, setTipOpen] = useState(false)
+  const pointerDownRef = useRef(false)
 
   /* Update theme-color meta tag
    * when resolved theme is updated */
@@ -45,33 +47,76 @@ export function ThemeSwitch() {
   }, [theme, resolvedTheme])
 
   return (
-    <DropdownMenu modal={false}>
-      <DropdownMenuTrigger asChild>
-        <Button variant='ghost' size='icon' className='scale-95 rounded-full'>
-          <Sun className='size-[1.2rem] scale-100 rotate-0 transition-all dark:scale-0 dark:-rotate-90' />
-          <Moon className='absolute size-[1.2rem] scale-0 rotate-90 transition-all dark:scale-100 dark:rotate-0' />
-          <span className='sr-only'>Toggle theme</span>
-        </Button>
-      </DropdownMenuTrigger>
+    <DropdownMenu
+      modal={false}
+      onOpenChange={(open) => open && setTipOpen(false)}
+    >
+      <span className='relative inline-flex'>
+        <DropdownMenuTrigger asChild>
+          <Button
+            variant='ghost'
+            size='icon'
+            aria-label='切换主题'
+            className='rounded-full'
+            onPointerDown={() => {
+              pointerDownRef.current = true
+              setTipOpen(false)
+            }}
+            onPointerEnter={() => setTipOpen(true)}
+            onPointerLeave={() => {
+              pointerDownRef.current = false
+              setTipOpen(false)
+            }}
+            onFocus={() => {
+              if (!pointerDownRef.current) setTipOpen(true)
+              pointerDownRef.current = false
+            }}
+            onBlur={() => setTipOpen(false)}
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') setTipOpen(false)
+            }}
+          >
+            <Sun
+              className='size-[1.2rem] scale-100 rotate-0 transition-all motion-reduce:transition-none dark:scale-0 dark:-rotate-90'
+              aria-hidden='true'
+            />
+            <Moon
+              className='absolute size-[1.2rem] scale-0 rotate-90 transition-all motion-reduce:transition-none dark:scale-100 dark:rotate-0'
+              aria-hidden='true'
+            />
+          </Button>
+        </DropdownMenuTrigger>
+        {tipOpen ? (
+          <span
+            role='tooltip'
+            className='pointer-events-none absolute end-0 top-full z-50 mt-1.5 rounded-md bg-primary px-2.5 py-1 text-xs whitespace-nowrap text-primary-foreground shadow-sm'
+          >
+            切换主题
+          </span>
+        ) : null}
+      </span>
       <DropdownMenuContent align='end'>
         <DropdownMenuItem onClick={() => setTheme('light')}>
-          Light{' '}
+          浅色
           <Check
             size={14}
+            aria-hidden='true'
             className={cn('ms-auto', theme !== 'light' && 'hidden')}
           />
         </DropdownMenuItem>
         <DropdownMenuItem onClick={() => setTheme('dark')}>
-          Dark
+          深色
           <Check
             size={14}
+            aria-hidden='true'
             className={cn('ms-auto', theme !== 'dark' && 'hidden')}
           />
         </DropdownMenuItem>
         <DropdownMenuItem onClick={() => setTheme('system')}>
-          System
+          跟随系统
           <Check
             size={14}
+            aria-hidden='true'
             className={cn('ms-auto', theme !== 'system' && 'hidden')}
           />
         </DropdownMenuItem>
