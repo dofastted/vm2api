@@ -2967,12 +2967,12 @@ impl vm2_slot::package_import::PackageCredentials for GatewayPackageCredentials 
             let store = self.store.clone();
             let vid = vm_id.to_owned();
             if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                let _ = tokio::task::block_in_place(|| {
+                tokio::task::block_in_place(|| {
                     h.block_on(async move {
                         if let Ok(c) = store.codex_slot_runtime().delete(&vid).await {
                             let _ = c.publish(store.cache().as_ref());
                         }
-                    })
+                    });
                 });
             }
         }
