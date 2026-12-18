@@ -17,6 +17,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { GEMINI_INVENTORY_KEY } from '@/features/import/gemini-operations'
+import { dateTime } from '@/features/vm/crag-runtime-counts'
 import {
   cragHostMigrateErrors,
   cragSubscriptionErrors,
@@ -32,11 +33,6 @@ import {
   type GeminiHostStatus,
 } from '@/features/vm/queries'
 import { paymentLabels, yuan, type PaymentMethod } from './crag-plan-content'
-
-const dateTime = new Intl.DateTimeFormat('zh-CN', {
-  dateStyle: 'medium',
-  timeStyle: 'short',
-})
 
 function formatSeconds(seconds?: number | null) {
   if (!seconds) return '—'

@@ -13,6 +13,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { PageHeader } from '@/components/page-header'
 import { StatusMark } from '@/components/status-mark'
+import { dateTime } from '@/features/vm/crag-runtime-counts'
 import {
   describeCragOrderActivationFailure,
   type CragOrderActivationRecovery,
@@ -186,10 +187,6 @@ type PendingPurchase = {
   amountLabel: string
   deliveryLabel: string
 }
-const dateTime = new Intl.DateTimeFormat('zh-CN', {
-  dateStyle: 'medium',
-  timeStyle: 'short',
-})
 const orderSteps = [
   { label: '建单', done: '已建单' },
   { label: '付款', done: '已付款' },
