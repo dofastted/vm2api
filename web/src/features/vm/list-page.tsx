@@ -268,6 +268,35 @@ function OpsZoneFilterStrip({
   )
 }
 
+export function VmListEmptyState({
+  hasSlots,
+  canCreate,
+  onClearFilters,
+  onCreate,
+}: {
+  hasSlots: boolean
+  canCreate: boolean
+  onClearFilters: () => void
+  onCreate: () => void
+}) {
+  if (hasSlots) {
+    return (
+      <EmptyState
+        reason='没有符合当前筛选的槽位。'
+        actionLabel='清除筛选'
+        onAction={onClearFilters}
+      />
+    )
+  }
+  return (
+    <EmptyState
+      reason='暂无槽位，创建一个开始使用。'
+      actionLabel={canCreate ? '创建' : undefined}
+      onAction={canCreate ? onCreate : undefined}
+    />
+  )
+}
+
 export function VmListPage() {
   const me = useQuery(meQueryOptions())
   const vmsQ = useQuery(vmsListQueryOptions(5000))
@@ -909,10 +938,16 @@ export function VmListPage() {
               />
             )
           ) : (
-            <EmptyState
-              reason='没有符合当前筛选的槽位。'
-              actionLabel={canCreate ? '创建' : undefined}
-              onAction={canCreate ? () => setCreateOpen(true) : undefined}
+            <VmListEmptyState
+              hasSlots={slots.length > 0}
+              canCreate={canCreate}
+              onClearFilters={() => {
+                setQ('')
+                setFilter('all')
+                setKind('all')
+                setSupplierFilter('all')
+              }}
+              onCreate={() => setCreateOpen(true)}
             />
           )}
         </VmActionsProvider>

@@ -671,7 +671,7 @@ export function VmRowDetail({
       role='region'
       aria-label={`${vm.id} 明细`}
       className={cn(
-        'border-b py-3 pr-3 sm:pr-4',
+        'animate-vm-row-detail-in border-b py-3 pr-3 sm:pr-4',
         isOps
           ? 'border-border bg-[color:var(--ops-drawer-bg)] pl-3 sm:pl-4'
           : 'border-border/40 bg-muted/40 pl-3 sm:pl-12'

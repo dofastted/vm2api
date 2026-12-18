@@ -9,7 +9,7 @@ import * as useNowMod from '@/hooks/use-now'
 import { AllowedModelsCard } from './allowed-models-card'
 import { HealthScopePills } from './health-status-badges'
 import { vmHealthQueryOptions } from './queries'
-import { HealthAxis } from './vm-row-detail'
+import { HealthAxis, VmRowDetail } from './vm-row-detail'
 
 describe('request health axis marks', () => {
   it('places seven-day marks by elapsed fractions of the rolling window', () => {
@@ -83,5 +83,19 @@ describe('request health axis marks', () => {
     } finally {
       spy.mockRestore()
     }
+  })
+
+  it('adds GPU-composited entrance animation class to VmRowDetail', () => {
+    const html = renderToStaticMarkup(
+      <QueryClientProvider client={new QueryClient()}>
+        <VmRowDetail
+          id='vm-detail-vm-01'
+          vm={{ id: 'vm-01' }}
+          now={1_700_000_000_000}
+          onOpenDetail={() => {}}
+        />
+      </QueryClientProvider>
+    )
+    expect(html).toContain('animate-vm-row-detail-in')
   })
 })

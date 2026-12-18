@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useCreateExit } from './create-exit-field'
 import { VmDetailBody, VmDetailPage } from './detail-page'
-import { VmListPage } from './list-page'
+import { VmListEmptyState, VmListPage } from './list-page'
 import {
   officialCcBootstrapQueryOptions,
   vmSeedQueryOptions,
@@ -337,5 +337,34 @@ describe('VM today sort wording and query convergence', () => {
 
     expect(renderProvider(true)?.enabled).toBe(false)
     expect(renderProvider(false)?.enabled).toBe(true)
+  })
+
+  it('distinguishes empty VM list from empty filter results with clear-filter action', () => {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['panel', 'me'], { role: 'admin' })
+    client.setQueryData(['panel', 'vms'], { items: [] })
+
+    const noDataPage = renderToStaticMarkup(
+      <QueryClientProvider client={client}>
+        <VmListPage />
+      </QueryClientProvider>
+    )
+    expect(noDataPage).toContain('暂无槽位，创建一个开始使用。')
+    expect(noDataPage).toContain('>创建<')
+    expect(noDataPage).not.toContain('清除筛选')
+
+    const filteredEmpty = renderToStaticMarkup(
+      <VmListEmptyState
+        hasSlots
+        canCreate
+        onClearFilters={() => {}}
+        onCreate={() => {}}
+      />
+    )
+    expect(filteredEmpty).toContain('没有符合当前筛选的槽位。')
+    expect(filteredEmpty).toContain('>清除筛选<')
+    expect(filteredEmpty).not.toContain('>创建<')
   })
 })
