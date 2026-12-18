@@ -694,6 +694,9 @@ fn parse_gemini_model_for_audit(raw: &str) -> Option<(String, Option<&'static st
     if let Some(stripped) = work.strip_suffix("-thinking") {
         work = stripped.to_owned();
     }
+    if work == "gemini-4-helium" {
+        work = "gemini-helium".to_owned();
+    }
     Some((work, effort))
 }
 
@@ -1052,6 +1055,18 @@ mod tests {
         );
         assert_eq!(
             compute_model_mismatch("gemini-4-neon-high", "gemini-4-neon-low"),
+            Some(1)
+        );
+        assert_eq!(
+            compute_model_mismatch("gemini-4-helium", "gemini-helium"),
+            Some(0)
+        );
+        assert_eq!(
+            compute_model_mismatch("gemini-4-Helium-high", "gemini-helium"),
+            Some(0)
+        );
+        assert_eq!(
+            compute_model_mismatch("gemini-4-helium-high", "gemini-helium-low"),
             Some(1)
         );
         assert_eq!(compute_model_mismatch("", "claude-opus-5-5"), None);

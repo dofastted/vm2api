@@ -289,6 +289,7 @@ const BUILTIN_ALIASES: &[(&str, &str)] = &[
     ("o3-mini-2025-01-31", "o3-mini"),
     ("o3-pro-2025-06-10", "o3-pro"),
     ("o4-mini-2025-04-16", "o4-mini"),
+    ("gemini-4-helium", "gemini-helium"),
 ];
 
 pub fn lookup_builtin_alias(id: &str) -> Option<&'static str> {
@@ -437,11 +438,37 @@ fn strip_preview_suffix(s: &str) -> &str {
     s
 }
 
-/// Strip Antigravity thinking/effort variants and `-preview(-MM-DD)?` up to 3 passes (`price-catalog.mjs:116-124`).
+/// Strip Antigravity thinking/effort variants (dash or parenthesized) and `-preview(-MM-DD)?` up to 3 passes (`price-catalog.mjs:116-124`).
 fn strip_antigravity_variants(id: &str) -> String {
     let mut cur = id.to_owned();
     for _ in 0..3 {
         let mut next: &str = &cur;
+        if let Some(open) = next.rfind('(')
+            && next.ends_with(')')
+            && open > 0
+        {
+            let inner = next[open + 1..next.len() - 1].trim();
+            if matches!(
+                inner,
+                "minimal"
+                    | "min"
+                    | "low"
+                    | "medium"
+                    | "med"
+                    | "high"
+                    | "xhigh"
+                    | "extra-high"
+                    | "extra_high"
+                    | "max"
+                    | "ultra"
+                    | "auto"
+                    | "adaptive"
+                    | "none"
+                    | "off"
+            ) {
+                next = next[..open].trim();
+            }
+        }
         for suf in [
             "-thinking",
             "-minimal",
@@ -2028,6 +2055,7 @@ fn google_builtin_map() -> &'static BTreeMap<&'static str, ModelPriceSpec> {
             ("gemini-4-argon", gemini_spec(4.0, 20.0, 0.2, None)),
             ("gemini-4-carbon", gemini_spec(4.0, 20.0, 0.2, None)),
             ("gemini-4-hydrogen", gemini_spec(1.5, 7.5, 0.075, None)),
+            ("gemini-helium", gemini_spec(1.5, 7.5, 0.075, None)),
         ];
         rows.iter().cloned().collect()
     })
@@ -3705,11 +3733,11 @@ mod tests {
     fn pricing_builtin_counts_aliases_and_decorations_match_node_ssot() {
         assert_eq!(anthropic_builtin_map().len(), 26);
         assert_eq!(openai_builtin_map().len(), 59);
-        assert_eq!(google_builtin_map().len(), 17);
-        assert_eq!(BUILTIN_ALIASES.len(), 47);
+        assert_eq!(google_builtin_map().len(), 18);
+        assert_eq!(BUILTIN_ALIASES.len(), 48);
 
         let cat = PriceCatalog::new();
-        assert_eq!(cat.list_catalog(0).len(), 26 + 59 + 17);
+        assert_eq!(cat.list_catalog(0).len(), 26 + 59 + 18);
 
         // Family & dated aliases + vendor/bracket/ag-/variant/preview decorations
         assert_eq!(cat.resolve_price("fable", 0).unwrap().id, "claude-fable-5");
@@ -4407,6 +4435,11 @@ mod tests {
             ("gemini-4-neon", 3.0, 15.0, 0.15),
             ("gemini-4-argon", 4.0, 20.0, 0.2),
             ("gemini-4-hydrogen", 1.5, 7.5, 0.075),
+            ("gemini-helium", 1.5, 7.5, 0.075),
+            ("gemini-Helium", 1.5, 7.5, 0.075),
+            ("gemini-4-helium", 1.5, 7.5, 0.075),
+            ("gemini-4-Helium-high", 1.5, 7.5, 0.075),
+            ("gemini-4-helium(xhigh)", 1.5, 7.5, 0.075),
         ] {
             let resolved = cat.resolve_price(model, 0).expect(model);
             assert_eq!(resolved.source, "builtin");

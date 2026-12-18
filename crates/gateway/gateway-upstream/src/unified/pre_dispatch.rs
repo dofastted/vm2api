@@ -1665,7 +1665,9 @@ impl FailoverRunner {
             resolve_google_ai_plan_model(facts.requested_model.as_str()).map(|(spec, _)| spec.id);
         let sched_model = if model_family == ModelFamily::Openai {
             effective_routing_model
-        } else if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly) {
+        } else if gemini_transport_override != Some(GeminiTransportOverride::CragGeminiOnly)
+            || gap_canonical_model == Some("gemini-helium")
+        {
             gap_canonical_model.unwrap_or(facts.requested_model.as_str())
         } else {
             facts.requested_model.as_str()

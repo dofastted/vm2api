@@ -875,13 +875,15 @@ pub(crate) async fn shared_account_overlay_proxy_and_key_authz_regressions_e2e()
         .await
         .unwrap();
     assert_eq!(pool_gem_models.status(), StatusCode::OK);
-    assert_eq!(
-        json_body(pool_gem_models).await["data"]
-            .as_array()
-            .unwrap()
-            .len(),
-        4
-    );
+    let pool_gem_body = json_body(pool_gem_models).await;
+    let pool_gem_ids: Vec<&str> = pool_gem_body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_str())
+        .collect();
+    assert_eq!(pool_gem_ids.len(), 5);
+    assert!(pool_gem_ids.contains(&"gemini-helium"));
     let _ = PoolBindingMode::StrictPool; // keep import explicit
 
     // `allowed_gemini_envs: ["env-pin-target"]` MUST bypass higher-tier `env-shared-proxied`

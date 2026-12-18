@@ -838,6 +838,11 @@ pub(crate) fn resolve_gemini_model_group(
     }
     s = strip_gemini_or_anti_prefix(s);
     let cleaned = s.trim().to_ascii_lowercase();
+    let cleaned = cleaned
+        .strip_prefix("gemini-4-helium")
+        .filter(|rest| rest.is_empty() || rest.starts_with('-'))
+        .map(|rest| format!("gemini-helium{rest}"))
+        .unwrap_or(cleaned);
     if cleaned.is_empty() {
         return None;
     }

@@ -176,6 +176,14 @@ export const DEFAULT_GOOGLE_AI_PLAN_CONFIG: GoogleAiPlanConfigView = {
 
 export const GOOGLE_AI_PLAN_DEFAULT_MODELS: readonly GoogleAiPlanModelSpec[] = [
   {
+    id: 'gemini-helium',
+    display_name: 'Gemini Helium',
+    context_window: 1_048_576,
+    max_tokens: 65_536,
+    thinking_levels: ['minimal', 'low', 'medium', 'high', 'xhigh'],
+    input_modalities: ['text', 'image'],
+  },
+  {
     id: 'gemini-4-hydrogen',
     display_name: 'Gemini 4 Hydrogen',
     context_window: 1_048_576,
@@ -1100,7 +1108,7 @@ function GoogleAiPlanConfigSectionBody() {
                 独立接入点地址（强制仅走官方 Google AI Plan，不回退 CRAGGemini）
               </span>
               <span className='text-[11px] text-muted-foreground'>
-                支持模型：gemini-4-hydrogen / neon / carbon /
+                支持模型：gemini-helium / gemini-4-hydrogen / neon / carbon /
                 gemini-3.5-flash-lite
               </span>
             </div>

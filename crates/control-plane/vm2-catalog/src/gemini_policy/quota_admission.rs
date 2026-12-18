@@ -153,7 +153,11 @@ pub fn parse_antigravity_model_spec(raw_id: &str) -> AntigravityModelSpec {
 fn model_spec(id: &str) -> AntigravityModelSpec {
     let without_models = MODELS_PREFIX_RE.replace_first(id, "");
     let stripped = strip_antigravity_prefix(&without_models).to_lowercase();
-    parse_antigravity_model_spec(&stripped)
+    let mut spec = parse_antigravity_model_spec(&stripped);
+    if spec.base == "gemini-4-helium" {
+        spec.base = "gemini-helium".to_owned();
+    }
+    spec
 }
 
 fn matches_model(quota_model: &str, resolved: &Resolved) -> bool {
