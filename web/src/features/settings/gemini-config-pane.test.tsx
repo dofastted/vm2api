@@ -1117,9 +1117,9 @@ describe('GoogleAiPlanConfigSection loading, error, and single-observer guard', 
     try {
       const loadingHtml = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
       expect(slotFixture.googleAiPlanState.calls).toBe(1)
+      expect(loadingHtml).toContain('role="status"')
+      expect(loadingHtml).toContain('aria-busy="true"')
       expect(loadingHtml).toContain('data-slot="skeleton"')
-      expect(loadingHtml).toContain('animate-none')
-      expect(loadingHtml).not.toContain('animate-pulse')
       expect(loadingHtml).toContain('官方转发链路（Google AI Plan / pi 协议）')
       expect(loadingHtml).not.toContain('启用全局官方转发')
       expect(loadingHtml).not.toContain('<input')

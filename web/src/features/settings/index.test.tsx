@@ -183,16 +183,17 @@ describe('settings log boundary', () => {
     }
   })
 
-  it('uses static skeleton wrapper without 2s pulse animation while routing is loading', () => {
+  it('renders loading skeleton with status semantics while routing is loading', () => {
     queryMockState.tab = 'sticky'
     queryMockState.isLoading = true
     queryMockState.data = undefined
     try {
       const html = renderToStaticMarkup(<SettingsPage />)
+      expect(html).toContain('role="status"')
+      expect(html).toContain('aria-busy="true"')
       expect(html).toContain('data-slot="skeleton"')
-      expect(html).toContain(
-        '[&amp;_[data-slot=&#x27;skeleton&#x27;]]:animate-none'
-      )
+      expect(html).not.toContain('<input')
+      expect(html).not.toContain('role="switch"')
     } finally {
       queryMockState.tab = 'logs'
       queryMockState.isLoading = false

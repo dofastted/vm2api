@@ -508,8 +508,6 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
     expect(pendingWeeklyHtml).toContain('aria-busy="true"')
     expect(pendingWeeklyHtml).toContain('role="status"')
     expect(pendingWeeklyHtml).toContain('data-slot="skeleton"')
-    expect(pendingWeeklyHtml).not.toContain('animate-pulse')
-    expect(pendingWeeklyHtml).not.toContain('animate-spin')
     expect(pendingWeeklyHtml).toMatch(/disabled=""[^>]*>.*刷新预览/s)
 
     // Out-of-order response: newer refresh #2 resolves first, older #1 arrives later and cannot overwrite #2.

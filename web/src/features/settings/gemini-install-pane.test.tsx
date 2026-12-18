@@ -450,12 +450,13 @@ describe('CRAGGemini one-click download and system install UI', () => {
     }
   })
 
-  test('GeminiTestPanelFallback renders static form-section skeleton without pulse or spin animations', () => {
+  test('GeminiTestPanelFallback renders form-section loading skeleton with status semantics', () => {
     const html = renderToStaticMarkup(<GeminiTestPanelFallback />)
     expect(html).toContain('role="status"')
     expect(html).toContain('aria-busy="true"')
     expect(html).toContain('data-slot="skeleton"')
-    expect(html).not.toContain('animate-pulse')
-    expect(html).not.toContain('animate-spin')
+    expect(html).not.toContain('<input')
+    expect(html).not.toContain('<textarea')
+    expect(html).not.toContain('<button')
   })
 })

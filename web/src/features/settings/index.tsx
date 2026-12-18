@@ -124,7 +124,12 @@ const ThinkingSignaturesPane = lazy(() =>
 
 function StaticSettingsSkeleton() {
   return (
-    <div className="[&_[data-slot='skeleton']]:animate-none">
+    <div
+      role='status'
+      aria-busy='true'
+      aria-label='正在加载设置'
+      className="[&_[data-slot='skeleton']]:animate-none"
+    >
       <SettingsSkeleton />
     </div>
   )

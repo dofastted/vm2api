@@ -990,7 +990,12 @@ function StaticSkeleton({
 
 function GoogleAiPlanLoadingSkeleton() {
   return (
-    <div id='gemini-google-ai-plan' aria-busy='true'>
+    <div
+      id='gemini-google-ai-plan'
+      role='status'
+      aria-busy='true'
+      aria-label='正在加载官方转发链路配置'
+    >
       <PaneSection
         icon={Link2}
         title={GOOGLE_AI_PLAN_SECTION_TITLE}
