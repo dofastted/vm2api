@@ -426,7 +426,17 @@ async fn stage3_unified_crag_caller_cwd_and_delegated_count_tokens() {
 
 #[tokio::test]
 async fn execute_unified_codex_astra_responses_lite_passthrough_1to1() {
-    session_identity_and_codex::execute_unified_codex_astra_responses_lite_passthrough_1to1().await;
+    session_identity_and_codex::run_codex_astra_stream(false).await;
+}
+
+#[tokio::test]
+async fn codex_committed_eof_allows_immediate_next_request() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        session_identity_and_codex::run_codex_astra_stream(true),
+    )
+    .await
+    .expect("Codex EOF must not block a new request for the 30s server_5xx ban");
 }
 
 #[test]
