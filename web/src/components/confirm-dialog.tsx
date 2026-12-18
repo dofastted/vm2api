@@ -55,8 +55,7 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
     useRef<React.RefObject<HTMLElement | null> | null>(null)
   const fallbackFocusRef = useRef<HTMLElement[]>([])
 
-  useEffect(() => {
-    if (!open || !isLoading) return
+  const focusContentIfLost = () => {
     const content = contentRef.current
     if (!content || typeof document === 'undefined') return
     const active = document.activeElement
@@ -68,6 +67,11 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
     if (!content.contains(active) || activeDisabled) {
       content.focus({ preventScroll: true })
     }
+  }
+
+  useEffect(() => {
+    if (!open || !isLoading) return
+    focusContentIfLost()
   }, [open, isLoading])
 
   const handleOpenChange = (nextOpen: boolean) => {
@@ -121,6 +125,34 @@ export function ConfirmDialog(props: ConfirmDialogProps) {
         }}
         onEscapeKeyDown={(event) => {
           if (isLoading) event.preventDefault()
+        }}
+        onMouseDown={(event) => {
+          if (!isLoading) return
+          const target = event.target as HTMLElement | null
+          if (
+            target?.closest?.(
+              'input:not(:disabled),textarea:not(:disabled),select:not(:disabled)'
+            )
+          ) {
+            return
+          }
+          event.preventDefault()
+          focusContentIfLost()
+        }}
+        onBlur={(event) => {
+          if (!open || !isLoading) return
+          const content = contentRef.current
+          if (!content) return
+          const next = event.relatedTarget as Node | null
+          if (next && content.contains(next)) return
+          if (
+            typeof document !== 'undefined' &&
+            typeof document.hasFocus === 'function' &&
+            !document.hasFocus()
+          ) {
+            return
+          }
+          content.focus({ preventScroll: true })
         }}
       >
         <AlertDialogHeader className='text-start'>

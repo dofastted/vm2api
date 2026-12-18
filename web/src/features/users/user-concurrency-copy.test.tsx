@@ -36,21 +36,34 @@ const usersHarness = vi.hoisted(() => ({
     onOpenChange: (open: boolean) => void
     handleConfirm?: () => void
   }>,
+  menuItems: [] as Array<{
+    label: string
+    ariaLabel?: string
+    onSelect?: () => void
+    disabled?: boolean
+    variant?: string
+  }>,
   buttonClicks: [] as Array<{
     label: string
     onClick?: () => void
     disabled?: boolean
   }>,
   inputs: [] as Array<{
+    id?: string
     ariaLabel?: string
     value?: unknown
     onChange?: (e: { target: { value: string } }) => void
+    onBlur?: () => void
     onKeyDown?: (e: {
       key: string
       preventDefault: () => void
       nativeEvent: { isComposing: boolean }
       keyCode: number
     }) => void
+  }>,
+  dialogs: [] as Array<{
+    open?: boolean
+    onOpenChange?: (open: boolean) => void
   }>,
   mutations: [] as Array<{
     options: UseMutationOptions<unknown, Error, unknown, unknown>
@@ -100,11 +113,13 @@ vi.mock('@/components/ui/input', async (importOriginal) => {
     ...actual,
     Input: (props: React.ComponentProps<typeof actual.Input>) => {
       usersHarness.inputs.push({
+        id: props.id,
         ariaLabel: props['aria-label'],
         value: props.value,
         onChange: props.onChange as unknown as (e: {
           target: { value: string }
         }) => void,
+        onBlur: props.onBlur as unknown as (() => void) | undefined,
         onKeyDown: props.onKeyDown as unknown as (e: {
           key: string
           preventDefault: () => void
@@ -217,6 +232,88 @@ vi.mock('@/components/ui/button', async (importOriginal) => {
   }
 })
 
+vi.mock('@/components/ui/dropdown-menu', () => {
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number')
+      return String(node)
+    if (Array.isArray(node)) return node.map(textOf).join('')
+    if (node && typeof node === 'object' && 'props' in node) {
+      return textOf(
+        (node as { props?: { children?: unknown } }).props?.children
+      )
+    }
+    return ''
+  }
+  return {
+    DropdownMenu: ({ children }: { children?: ReactNode }) => <>{children}</>,
+    DropdownMenuTrigger: ({ children }: { children?: ReactNode }) => (
+      <>{children}</>
+    ),
+    DropdownMenuContent: ({ children }: { children?: ReactNode }) => (
+      <div>{children}</div>
+    ),
+    DropdownMenuSeparator: () => <hr />,
+    DropdownMenuItem: ({
+      children,
+      onSelect,
+      disabled,
+      variant,
+      'aria-label': ariaLabel,
+    }: {
+      children?: ReactNode
+      onSelect?: () => void
+      disabled?: boolean
+      variant?: string
+      'aria-label'?: string
+    }) => {
+      usersHarness.menuItems.push({
+        label: textOf(children).trim(),
+        ariaLabel,
+        onSelect,
+        disabled,
+        variant,
+      })
+      return (
+        <button type='button' disabled={disabled} aria-label={ariaLabel}>
+          {children}
+        </button>
+      )
+    },
+  }
+})
+
+vi.mock('@/components/ui/dialog', () => ({
+  Dialog: ({
+    open,
+    onOpenChange,
+    children,
+  }: {
+    open?: boolean
+    onOpenChange?: (open: boolean) => void
+    children?: ReactNode
+  }) => {
+    usersHarness.dialogs.push({ open, onOpenChange })
+    return open ? <div data-slot='dialog'>{children}</div> : null
+  },
+  DialogContent: ({ children }: { children?: ReactNode }) => (
+    <div data-slot='dialog-content'>{children}</div>
+  ),
+  DialogHeader: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  DialogFooter: ({ children }: { children?: ReactNode }) => (
+    <div>{children}</div>
+  ),
+  DialogTitle: ({ children }: { children?: ReactNode }) => <h2>{children}</h2>,
+  DialogDescription: ({
+    id,
+    children,
+  }: {
+    id?: string
+    children?: ReactNode
+  }) => <p id={id}>{children}</p>,
+}))
+
 describe('user concurrency wording', () => {
   it('names the configured limit rather than a live count', async () => {
     vi.stubGlobal('localStorage', { getItem: () => '', setItem: () => {} })
@@ -254,7 +351,9 @@ describe('users destructive confirmations', () => {
       usersHarness.hooks!.cursor = 0
       usersHarness.confirmDialogs.length = 0
       usersHarness.buttonClicks.length = 0
+      usersHarness.menuItems.length = 0
       usersHarness.inputs.length = 0
+      usersHarness.dialogs.length = 0
       usersHarness.mutations.length = 0
       return renderToStaticMarkup(
         <QueryClientProvider client={client}>
@@ -276,7 +375,9 @@ describe('users destructive confirmations', () => {
     try {
       // 1. Reset 2FA confirmation + isLoading lock
       renderPage()
-      usersHarness.buttonClicks.find((b) => b.label === '重置 2FA')?.onClick?.()
+      usersHarness.menuItems
+        .find((m) => m.ariaLabel === '重置 alice 两步验证')
+        ?.onSelect?.()
       expect(resetSpy).not.toHaveBeenCalled()
 
       const twoFaHtml = renderPage()
@@ -320,7 +421,9 @@ describe('users destructive confirmations', () => {
         .find((d) => d.title === '重置 alice 的两步验证')
         ?.onOpenChange(false)
       renderPage()
-      usersHarness.buttonClicks.find((b) => b.label === '删除')?.onClick?.()
+      usersHarness.menuItems
+        .find((m) => m.ariaLabel === '删除用户 alice')
+        ?.onSelect?.()
       expect(apiSpy).not.toHaveBeenCalled()
 
       const delEmptyHtml = renderPage()
@@ -352,9 +455,9 @@ describe('users destructive confirmations', () => {
       // Cancel clears input, switching to bob starts empty
       delDialogWrong?.onOpenChange(false)
       renderPage()
-      usersHarness.buttonClicks
-        .filter((b) => b.label === '删除')[1]
-        ?.onClick?.()
+      usersHarness.menuItems
+        .find((m) => m.ariaLabel === '删除用户 bob')
+        ?.onSelect?.()
       renderPage()
       expect(
         usersHarness.confirmDialogs.find((d) => d.title === '删除用户 bob')
@@ -415,6 +518,75 @@ describe('users destructive confirmations', () => {
       )
       renderPage()
       expect(usersHarness.confirmDialogs.find((d) => d.open)).toBeUndefined()
+
+      // 3. CreateUserDialog & PasswordForm link aria-describedby, validate quota integers & username v-mode pattern,
+      // and persist create lock across close/reopen without stale close
+      usersHarness.buttonClicks.find((b) => b.label === '新建用户')?.onClick?.()
+      const createDlgHtml = renderPage()
+      expect(createDlgHtml).toContain('aria-describedby=')
+      expect(createDlgHtml).toContain('autoCorrect="off"')
+      expect(createDlgHtml).toContain('autoCapitalize="none"')
+      expect(createDlgHtml).toContain('spellCheck="false"')
+      expect(createDlgHtml).toContain(
+        'pattern="[A-Za-z][A-Za-z0-9._\\-]{1,31}"'
+      )
+      expect(createDlgHtml).not.toContain('密码至少 8 位')
+      expect(createDlgHtml).not.toContain('请输入 0–100 的整数')
+      const createSubmitBtn = usersHarness.buttonClicks.find(
+        (b) => b.label === '创建用户'
+      )
+      expect(createSubmitBtn?.disabled).toBeUndefined()
+
+      // Quota 1.5 shows integer error after blur and links aria-describedby
+      const quotaInput = usersHarness.inputs.find((i) => i.id === 'user-quota')
+      quotaInput?.onChange?.({ target: { value: '1.5' } })
+      quotaInput?.onBlur?.()
+      const badQuotaHtml = renderPage()
+      expect(badQuotaHtml).toContain('value="1.5"')
+      expect(badQuotaHtml).toContain('请输入 0–100 的整数')
+      expect(badQuotaHtml).toContain(
+        'aria-invalid="true" aria-describedby="user-quota-error user-quota-help"'
+      )
+      const createMut = usersHarness.mutations.find(
+        (m) =>
+          String(m.options.mutationFn).includes('/api/panel/users') &&
+          String(m.options.mutationFn).includes('POST')
+      )
+      expect(createMut).toBeDefined()
+
+      // Closing and reopening while create POST is pending keeps submit button locked (disabled via loading)
+      usersHarness.pendingPredicate = (opts) =>
+        String(opts.mutationFn).includes('/api/panel/users') &&
+        String(opts.mutationFn).includes('POST')
+      const reopenWhilePending = usersHarness.dialogs.find((d) => d.open)
+      reopenWhilePending?.onOpenChange?.(false)
+      renderPage()
+      expect(usersHarness.dialogs.find((d) => d.open)).toBeUndefined()
+
+      usersHarness.buttonClicks.find((b) => b.label === '新建用户')?.onClick?.()
+      const pendingCreateHtml = renderPage()
+      expect(pendingCreateHtml).toContain('aria-busy="true"')
+      expect(pendingCreateHtml).toContain(
+        'disabled="" aria-busy="true" type="submit"'
+      )
+
+      // Stale onSuccess from an earlier openId must NOT close reopened session
+      await createMut?.options.onSuccess?.(
+        { ok: true },
+        { body: {}, openId: 999 },
+        undefined,
+        {} as never
+      )
+      expect(renderPage()).toContain('data-slot="dialog"')
+
+      // Matching openId closes the dialog on success
+      await createMut?.options.onSuccess?.(
+        { ok: true },
+        { body: {}, openId: 1 },
+        undefined,
+        {} as never
+      )
+      expect(renderPage()).not.toContain('data-slot="dialog"')
     } finally {
       usersHarness.hooks = null
       usersHarness.pendingPredicate = null
