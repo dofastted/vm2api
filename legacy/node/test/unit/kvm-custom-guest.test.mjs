@@ -845,100 +845,349 @@ unixTest('macOS slot computer: persona tools reach the state disk 0755 and the C
   assert.doesNotMatch(initSrc, /^PATH=.*kin-persona/m)
 })
 
-unixTest('kin-guest-init apply_macos_persona runs under sh with and without the persona mountpoint', (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-guest-persona-'))
-  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
-  const initSrc = fs.readFileSync(GUEST_INIT, 'utf8')
-  const markerIdx = initSrc.indexOf('\ntrap shutdown_guest ')
-  assert.ok(markerIdx > 0, 'kin-guest-init missing main trap marker')
-  const libPath = path.join(tmp, 'init-lib.sh')
-  fs.writeFileSync(libPath, initSrc.slice(0, markerIdx + 1))
+unixTest(
+  'kin-guest-init apply_macos_persona stays inside KIN_GUEST_ROOT with and without the image mountpoints',
+  (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-guest-persona-'))
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+    const initSrc = fs.readFileSync(GUEST_INIT, 'utf8')
+    const markerIdx = initSrc.indexOf('\ntrap shutdown_guest ')
+    assert.ok(markerIdx > 0, 'kin-guest-init missing main trap marker')
+    const libPath = path.join(tmp, 'init-lib.sh')
+    fs.writeFileSync(libPath, initSrc.slice(0, markerIdx + 1))
 
-  // Mount stand-ins: record the calls; never touch the host.
-  const fakeBin = path.join(tmp, 'fake-bin')
-  fs.mkdirSync(fakeBin)
-  const callLog = path.join(tmp, 'calls')
-  for (const tool of ['mount', 'chown']) {
-    fs.writeFileSync(path.join(fakeBin, tool), `#!/bin/sh\nprintf '${tool} %s\\n' "$*" >> "$CALL_LOG"\n`, {
-      mode: 0o755,
-    })
-  }
-
-  const run = (withMountpoint) => {
-    const root = path.join(tmp, withMountpoint ? 'with' : 'without')
-    const state = path.join(root, 'state')
-    fs.mkdirSync(path.join(state, 'etc-override'), { recursive: true })
-    fs.mkdirSync(path.join(state, 'persona-bin'), { recursive: true })
-    fs.mkdirSync(path.join(state, 'persona-lib'), { recursive: true })
-    fs.writeFileSync(path.join(state, 'etc-override', 'macos_persona.json'), '{"macos_product_version":"15.8.2"}')
-    fs.writeFileSync(path.join(state, 'etc-override', 'SystemVersion.plist'), '<plist/>')
-    fs.writeFileSync(path.join(state, 'persona-bin', 'sw_vers'), '#!/bin/sh\n', { mode: 0o755 })
-    fs.writeFileSync(path.join(state, 'persona-lib', 'persona_volume.py'), 'x = 1\n')
-    const runKin = path.join(root, 'run-kin')
-    fs.mkdirSync(runKin, { recursive: true })
-    const personaRoot = path.join(root, 'kin-persona')
-    if (withMountpoint) fs.mkdirSync(personaRoot)
-    fs.writeFileSync(callLog, '')
-    const out = execFileSync(
-      '/bin/sh',
+    // Watchdog: every absolute path handed to mount/chown/mkdir/chmod/cp/find must lie in the
+    // scratch dir. Anything else (/Library, /Users, /etc, /System, /run/kin, ...) is recorded
+    // and the call exits 97 before it runs. mount and chown are only logged; the others run.
+    const fakeBin = path.join(tmp, 'fake-bin')
+    fs.mkdirSync(fakeBin)
+    const callLog = path.join(tmp, 'calls')
+    const violations = path.join(tmp, 'violations')
+    const guard = (tool, then) =>
       [
-        '-eu',
-        '-c',
-        `
+        '#!/bin/sh',
+        'for a in "$@"; do',
+        '  case "$a" in',
+        `    *'/../'*|*/..) printf '${tool} %s\\n' "$a" >> "$KIN_TEST_VIOLATIONS"; exit 97 ;;`,
+        '    "$KIN_TEST_TMP"|"$KIN_TEST_TMP"/*) ;;',
+        `    /*) printf '${tool} %s\\n' "$a" >> "$KIN_TEST_VIOLATIONS"; exit 97 ;;`,
+        '  esac',
+        'done',
+        then,
+        '',
+      ].join('\n')
+    for (const tool of ['mount', 'chown']) {
+      fs.writeFileSync(
+        path.join(fakeBin, tool),
+        guard(tool, `{ printf '${tool}'; for a in "$@"; do printf '|%s' "$a"; done; printf '\\n'; } >> "$CALL_LOG"`),
+        { mode: 0o755 },
+      )
+    }
+    for (const tool of ['mkdir', 'chmod', 'cp', 'find']) {
+      fs.writeFileSync(path.join(fakeBin, tool), guard(tool, `PATH="$KIN_REAL_PATH" exec ${tool} "$@"`), {
+        mode: 0o755,
+      })
+    }
+    const shEnv = {
+      ...process.env,
+      CALL_LOG: callLog,
+      KIN_TEST_TMP: tmp,
+      KIN_TEST_VIOLATIONS: violations,
+      KIN_REAL_PATH: process.env.PATH || '/usr/bin:/bin',
+    }
+
+    // The watchdog itself bites on a host path (the stubs never run anything).
+    for (const [tool, args] of [
+      ['chown', ['0:0', '/etc/passwd']],
+      ['mount', ['--bind', path.join(tmp, 'x'), '/Users/demo']],
+      ['mkdir', ['-p', `${tmp}/../escape`]],
+    ]) {
+      fs.writeFileSync(violations, '')
+      const r = spawnSync(path.join(fakeBin, tool), args, { encoding: 'utf8', env: shEnv })
+      assert.equal(r.status, 97, `${tool} ${args.join(' ')}`)
+      assert.notEqual(fs.readFileSync(violations, 'utf8'), '')
+    }
+    assert.equal(fs.existsSync(path.join(path.dirname(tmp), 'escape')), false)
+
+    const persona = '{"macos_product_version":"15.8.2"}'
+    const run = (name, image) => {
+      // The guest's own (production) paths, under a scratch root.
+      const root = path.join(tmp, name)
+      const at = (p) => path.join(root, p)
+      fs.mkdirSync(at('var/lib/kin-slot/etc-override'), { recursive: true })
+      fs.mkdirSync(at('var/lib/kin-slot/persona-bin'), { recursive: true })
+      fs.mkdirSync(at('var/lib/kin-slot/persona-lib'), { recursive: true })
+      fs.mkdirSync(at('var/lib/kin-slot/home'), { recursive: true })
+      fs.mkdirSync(at('var/lib/kin-slot/managed-settings.d'), { recursive: true })
+      fs.mkdirSync(at('run/kin'), { recursive: true })
+      fs.writeFileSync(at('var/lib/kin-slot/etc-override/macos_persona.json'), persona)
+      fs.writeFileSync(at('var/lib/kin-slot/etc-override/SystemVersion.plist'), '<plist/>')
+      fs.writeFileSync(at('var/lib/kin-slot/persona-bin/sw_vers'), '#!/bin/sh\n', { mode: 0o755 })
+      fs.writeFileSync(at('var/lib/kin-slot/persona-lib/persona_volume.py'), 'x = 1\n')
+      if (image) {
+        // The read-only image's mountpoints.
+        fs.mkdirSync(at('var/lib/kin-persona'), { recursive: true })
+        fs.mkdirSync(at('etc'), { recursive: true })
+        fs.writeFileSync(at('etc/macos_persona.json'), '')
+        for (const d of ['System', 'Library', 'Users']) fs.mkdirSync(at(d))
+      }
+      fs.writeFileSync(callLog, '')
+      fs.writeFileSync(violations, '')
+      const r = spawnSync(
+        '/bin/sh',
+        [
+          '-eu',
+          '-c',
+          `
         . "$1"
         PATH="$2:$PATH"
-        export PATH CALL_LOG
-        STATE_DIR="$3"
-        RUN_KIN="$4"
-        PERSONA_ROOT="$5"
-        PERSONA_PATH=''
+        export PATH
+        KIN_GUEST_ROOT="$3"
         SLOT_USER=demo
-        SLOT_UID="$(id -u)"
-        SLOT_GID="$(id -g)"
+        SLOT_UID=4242
+        SLOT_GID=4343
         apply_macos_persona
         printf '%s\\n%s\\n' "$PERSONA_ROOT" "$PERSONA_PATH"
         `,
-        '--',
-        libPath,
-        fakeBin,
-        state,
-        runKin,
-        personaRoot,
-      ],
-      { encoding: 'utf8', env: { ...process.env, CALL_LOG: callLog } },
+          '--',
+          libPath,
+          fakeBin,
+          root,
+        ],
+        { encoding: 'utf8', env: shEnv },
+      )
+      const bad = fs.readFileSync(violations, 'utf8')
+      assert.equal(bad, '', `apply_macos_persona touched paths outside ${tmp}:\n${bad}`)
+      assert.equal(r.status, 0, r.stderr)
+      const [personaRoot, personaPath] = r.stdout.trim().split('\n')
+      const calls = fs.readFileSync(callLog, 'utf8').trim().split('\n').filter(Boolean)
+      return { root, at, personaRoot, personaPath, calls }
+    }
+    const mode = (p) => fs.statSync(p).mode & 0o777
+
+    // An image with every mountpoint: tmpfs on the persona root, then /etc, /System, /Library
+    // and /Users projected, all under the root.
+    const full = run('full', true)
+    const r = full.root
+    const ro = 'remount,bind,ro,nosuid,nodev,noexec'
+    const ms = `${r}/Library/Application Support/ClaudeCode/managed-settings.d`
+    assert.deepEqual(full.calls, [
+      `mount|-t|tmpfs|-o|mode=0755,nosuid,nodev,size=8m|tmpfs|${r}/var/lib/kin-persona`,
+      `chown|-R|0:0|${r}/var/lib/kin-persona`,
+      `mount|--bind|${r}/var/lib/kin-persona/macos_persona.json|${r}/etc/macos_persona.json`,
+      `mount|-o|${ro}|${r}/etc/macos_persona.json`,
+      `mount|--bind|${r}/var/lib/kin-persona/persona/System|${r}/System`,
+      `mount|-o|${ro}|${r}/System`,
+      `mount|-t|tmpfs|-o|mode=0755,nosuid,nodev,noexec,size=1m|tmpfs|${r}/Library`,
+      `mount|--bind|${r}/var/lib/kin-slot/managed-settings.d|${ms}`,
+      `mount|-o|${ro}|${ms}`,
+      `mount|-t|tmpfs|-o|mode=0755,nosuid,nodev,noexec,size=4m|tmpfs|${r}/Users`,
+      `chown|4242:4343|${r}/Users/demo`,
+      `mount|--bind|${r}/var/lib/kin-slot/home|${r}/Users/demo`,
+    ])
+    // The guest-side globals keep the guest's paths; only the files moved under the root.
+    assert.equal(full.personaRoot, '/var/lib/kin-persona')
+    assert.equal(full.personaPath, `${r}/var/lib/kin-persona/persona/usr/local/bin`)
+    assert.equal(fs.readFileSync(full.at('var/lib/kin-persona/macos_persona.json'), 'utf8'), persona)
+    assert.equal(fs.readFileSync(full.at('var/lib/kin-persona/persona/etc/macos_persona.json'), 'utf8'), persona)
+    assert.equal(fs.readFileSync(full.at('run/kin/macos_persona.json'), 'utf8'), persona)
+    assert.equal(mode(full.at('run/kin/macos_persona.json')), 0o644)
+    assert.equal(
+      fs.readFileSync(full.at('var/lib/kin-persona/persona/System/Library/CoreServices/SystemVersion.plist'), 'utf8'),
+      '<plist/>',
     )
-    const [effectiveRoot, personaPath] = out.trim().split('\n')
-    return { effectiveRoot, personaPath, runKin, personaRoot, calls: fs.readFileSync(callLog, 'utf8') }
+    assert.equal(mode(path.join(full.personaPath, 'sw_vers')), 0o755)
+    assert.equal(mode(full.at('var/lib/kin-persona/persona/usr/local/lib/persona_volume.py')), 0o644)
+    assert.ok(fs.statSync(ms).isDirectory())
+    assert.ok(fs.statSync(full.at('Users/demo')).isDirectory())
+    assert.equal(mode(full.at('Users/demo')), 0o750)
+    // The image's placeholder is only bind-mounted over, never written.
+    assert.equal(fs.readFileSync(full.at('etc/macos_persona.json'), 'utf8'), '')
+
+    // An image without any of those mountpoints: the tree lives under /run/kin, nothing is
+    // mounted and no mountpoint is created.
+    const bare = run('bare', false)
+    const b = bare.root
+    assert.deepEqual(bare.calls, [`chown|-R|0:0|${b}/run/kin/kin-persona`])
+    assert.equal(bare.personaRoot, '/run/kin/kin-persona')
+    assert.equal(bare.personaPath, `${b}/run/kin/kin-persona/persona/usr/local/bin`)
+    assert.equal(fs.readFileSync(bare.at('run/kin/kin-persona/macos_persona.json'), 'utf8'), persona)
+    assert.equal(
+      fs.readFileSync(bare.at('run/kin/kin-persona/persona/System/Library/CoreServices/SystemVersion.plist'), 'utf8'),
+      '<plist/>',
+    )
+    assert.equal(mode(path.join(bare.personaPath, 'sw_vers')), 0o755)
+    for (const d of ['var/lib/kin-persona', 'etc', 'System', 'Library', 'Users']) {
+      assert.equal(fs.existsSync(bare.at(d)), false, d)
+    }
+  },
+)
+
+unixTest('state disk persona sync fails closed on debugfs errors and re-checks /persona-bin before the switch', (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kin-persona-sync-'))
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }))
+  const envPath = { ...process.env, PATH: `/usr/sbin:/sbin:${process.env.PATH || '/usr/bin:/bin'}` }
+  const realDbg = execFileSync('/bin/sh', ['-c', 'command -v debugfs'], { encoding: 'utf8', env: envPath }).trim()
+  assert.ok(realDbg, 'debugfs (e2fsprogs) is required')
+  const img = path.join(tmp, 'slot-state.ext4')
+  execFileSync('mke2fs', ['-q', '-F', '-t', 'ext4', img, '16M'], { env: envPath, stdio: 'ignore' })
+
+  const entry = fs.readFileSync(KVM_ENTRY, 'utf8')
+  const functions = [
+    'debugfs_path_exists',
+    'debugfs_ensure_dir',
+    'debugfs_replace_file',
+    'debugfs_list_dir',
+    'debugfs_prune_files',
+    'debugfs_verify_dir_manifest',
+    'debugfs_remove_file',
+    'sync_state_ext4_macos_persona',
+  ]
+    .map((name) => {
+      const match = entry.match(new RegExp(`^${name}\\(\\) \\{[\\s\\S]*?^\\}`, 'm'))
+      assert.ok(match, name)
+      return match[0]
+    })
+    .join('\n')
+
+  // The real debugfs behind one injected fault at a time.
+  const fakeDbg = path.join(tmp, 'debugfs')
+  fs.writeFileSync(
+    fakeDbg,
+    `#!/bin/sh
+case "$FAULT:$1:$2" in
+  'ls-io:-R:ls -p /persona-bin')
+    echo 'debugfs 1.47.0 (5-Feb-2023)' >&2
+    echo 'ls: EXT2 directory corrupted while reading directory /persona-bin' >&2
+    exit 0 ;;
+  'ls-exit:-R:ls -p /persona-bin') exit 3 ;;
+esac
+if [ "$1" = -w ] && [ "$2" = -f ]; then
+  f="$3.fault"
+  case "$FAULT" in
+    keep-rm) sed '/^rm \\/persona-bin\\/ioreg$/d' "$3" > "$f" ;;
+    mode-644) sed 's|^set_inode_field /persona-bin/sw_vers mode 0100755$|set_inode_field /persona-bin/sw_vers mode 0100644|' "$3" > "$f" ;;
+    *) cp "$3" "$f" ;;
+  esac
+  "$REAL_DBG" -w -f "$f" "$4"
+  rc=$?
+  rm -f "$f"
+  exit $rc
+fi
+exec "$REAL_DBG" "$@"
+`,
+    { mode: 0o755 },
+  )
+
+  // The slot computer: a macOS persona with two tools and a library.
+  const fp = path.join(tmp, 'fingerprint')
+  const bin = path.join(fp, 'persona', 'usr', 'local', 'bin')
+  fs.mkdirSync(bin, { recursive: true })
+  fs.mkdirSync(path.join(fp, 'persona', 'usr', 'local', 'lib'), { recursive: true })
+  fs.writeFileSync(path.join(fp, 'macos_persona.json'), '{"macos_product_version":"15.8.2"}')
+  fs.writeFileSync(path.join(bin, 'sw_vers'), '#!/usr/bin/env python3\n', { mode: 0o755 })
+  fs.writeFileSync(path.join(bin, 'ioreg'), '#!/usr/bin/env python3\n', { mode: 0o755 })
+  fs.writeFileSync(path.join(fp, 'persona', 'usr', 'local', 'lib', 'persona_volume.py'), 'layout = {}\n')
+
+  const sync = (fault = '', disk = img) => {
+    const syncDir = fs.mkdtempSync(path.join(tmp, 'sync-'))
+    return spawnSync(
+      'bash',
+      [
+        '-eu',
+        '-c',
+        `${functions}\ndie() { echo "FATAL: $*" >&2; exit 1; }\nlog() { :; }\nsync_state_ext4_macos_persona "$FAKE_DBG" "$SYNC_DIR"`,
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          ...envPath,
+          FAKE_DBG: fakeDbg,
+          REAL_DBG: realDbg,
+          FAULT: fault,
+          SYNC_DIR: syncDir,
+          STATE_IMG: disk,
+          KIN_KVM_FINGERPRINT_DIR: fp,
+          TMPDIR: tmp,
+        },
+      },
+    )
+  }
+  const dbg = (...cmds) => {
+    const f = path.join(tmp, 'cmds')
+    fs.writeFileSync(f, `${cmds.join('\n')}\n`)
+    execFileSync(realDbg, ['-w', '-f', f, img], { env: envPath, stdio: 'ignore' })
+  }
+  const ls = (dir) =>
+    execFileSync(realDbg, ['-R', `ls -p ${dir}`, img], {
+      encoding: 'utf8',
+      env: envPath,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+      .split('\n')
+      .map((l) => l.split('/'))
+      .filter((f) => f.length >= 7 && f[5] !== '' && f[5] !== '.' && f[5] !== '..')
+      .map((f) => `${f[5]} ${f[2]}`)
+      .sort()
+  const published = () =>
+    /^Inode:\s+\d+/m.test(
+      execFileSync(realDbg, ['-R', 'stat /etc-override/macos_persona.json', img], {
+        encoding: 'utf8',
+        env: envPath,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }),
+    )
+  const blocked = (fault, why) => {
+    const r = sync(fault)
+    assert.notEqual(r.status, 0, `${fault}: sync must fail\n${r.stderr}`)
+    assert.match(r.stderr, why, fault)
+    assert.equal(published(), false, `${fault}: the persona switch must stay off`)
   }
 
-  // Mountpoint present: a tmpfs goes on it, then the tree is rebuilt there.
-  const withMp = run(true)
-  assert.equal(withMp.effectiveRoot, withMp.personaRoot)
-  assert.match(
-    withMp.calls,
-    new RegExp(`^mount -t tmpfs -o mode=0755,nosuid,nodev,size=8m tmpfs ${withMp.personaRoot}$`, 'm'),
-  )
-  assert.equal(withMp.personaPath, path.join(withMp.personaRoot, 'persona', 'usr', 'local', 'bin'))
-  assert.equal(
-    fs.readFileSync(path.join(withMp.personaRoot, 'persona', 'etc', 'macos_persona.json'), 'utf8'),
-    '{"macos_product_version":"15.8.2"}',
-  )
-  assert.equal(fs.statSync(path.join(withMp.personaPath, 'sw_vers')).mode & 0o777, 0o755)
-  assert.equal(
-    fs.readFileSync(path.join(withMp.runKin, 'macos_persona.json'), 'utf8'),
-    '{"macos_product_version":"15.8.2"}',
-  )
+  // A fresh disk (no /persona-bin yet): the not-found listing is empty, everything lands.
+  dbg('mkdir /etc-override')
+  let r = sync()
+  assert.equal(r.status, 0, r.stderr)
+  assert.deepEqual(ls('/persona-bin'), ['ioreg 100755', 'sw_vers 100755'])
+  assert.deepEqual(ls('/persona-lib'), ['persona_volume.py 100644'])
+  assert.equal(published(), true)
 
-  // No mountpoint in the image: the tree lives under the run dir, nothing is mounted for it.
-  const without = run(false)
-  assert.equal(without.effectiveRoot, path.join(without.runKin, 'kin-persona'))
-  assert.doesNotMatch(without.calls, /tmpfs/)
-  assert.equal(without.personaPath, path.join(without.runKin, 'kin-persona', 'persona', 'usr', 'local', 'bin'))
-  assert.equal(
-    fs.readFileSync(
-      path.join(without.effectiveRoot, 'persona', 'System', 'Library', 'CoreServices', 'SystemVersion.plist'),
-      'utf8',
-    ),
-    '<plist/>',
-  )
+  // Reused disk: the persona dropped ioreg, and the disk carries a stale tool and a stale
+  // symlink. All of them go, only the current tool stays.
+  fs.rmSync(path.join(bin, 'ioreg'))
+  const stale = path.join(tmp, 'stale')
+  fs.writeFileSync(stale, '#!/bin/sh\n')
+  dbg(`write ${stale} /persona-bin/old-tool`, 'symlink /persona-bin/old-link /usr/bin/true')
+  r = sync()
+  assert.equal(r.status, 0, r.stderr)
+  assert.deepEqual(ls('/persona-bin'), ['sw_vers 100755'])
+  assert.equal(published(), true)
+
+  // A stale tool the prune failed to remove is caught by the re-check before the switch.
+  dbg(`write ${stale} /persona-bin/ioreg`, 'set_inode_field /persona-bin/ioreg mode 0100755')
+  blocked('keep-rm', /unexpected entry on .*\/persona-bin\/ioreg/)
+  // A tool that is not 0755 on the disk.
+  blocked('mode-644', /\/persona-bin\/sw_vers on .* is 100644, want 100755/)
+  // A directory where only tools belong.
+  // (the failed run above already pruned ioreg).
+  dbg('mkdir /persona-bin/nested')
+  blocked('', /unexpected entry on .*\/persona-bin\/nested/)
+  dbg('rmdir /persona-bin/nested')
+  // debugfs cannot read the directory (it still exits 0), or exits non-zero.
+  blocked('ls-io', /debugfs ls \/persona-bin failed .*EXT2 directory corrupted/)
+  blocked('ls-exit', /debugfs ls \/persona-bin failed .*exit=3/)
+
+  // Back to a clean run: the switch is on again with exactly the current tool.
+  r = sync()
+  assert.equal(r.status, 0, r.stderr)
+  assert.deepEqual(ls('/persona-bin'), ['sw_vers 100755'])
+  assert.equal(published(), true)
+
+  // A Linux computer on a disk debugfs cannot open fails instead of keeping old tools.
+  fs.rmSync(path.join(fp, 'macos_persona.json'))
+  const garbage = path.join(tmp, 'garbage.ext4')
+  fs.writeFileSync(garbage, Buffer.alloc(64 * 1024, 0x5a))
+  r = sync('', garbage)
+  assert.notEqual(r.status, 0)
+  assert.match(r.stderr, /debugfs ls \/persona-bin failed/)
 })

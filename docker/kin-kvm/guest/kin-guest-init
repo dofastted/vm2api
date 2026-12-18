@@ -574,62 +574,72 @@ start_sshd() {
 # mountpoint). Its tools (uname, sw_vers, df, ...) reach only crag via PATH: the guest's
 # own /usr/bin and the slot agent (which runs mount) stay Linux. /System, /Library and
 # /Users are projected only where the read-only image has their mountpoints.
+#
+# KIN_GUEST_ROOT (unset in the guest, so every path is the real one) prefixes every
+# absolute path this touches, so a host test runs it inside a scratch tree only.
 apply_macos_persona() {
-  _amp_src="$STATE_DIR/etc-override/macos_persona.json"
+  _amp_root="${KIN_GUEST_ROOT:-}"
+  _amp_state="$_amp_root$STATE_DIR"
+  _amp_run="$_amp_root$RUN_KIN"
+  _amp_src="$_amp_state/etc-override/macos_persona.json"
   [ -f "$_amp_src" ] && [ ! -L "$_amp_src" ] || return 0
-  if [ -d "$PERSONA_ROOT" ]; then
-    mount_if_needed tmpfs tmpfs "$PERSONA_ROOT" "mode=0755,nosuid,nodev,size=8m"
+  if [ -d "$_amp_root$PERSONA_ROOT" ]; then
+    mount_if_needed tmpfs tmpfs "$_amp_root$PERSONA_ROOT" "mode=0755,nosuid,nodev,size=8m"
   else
     PERSONA_ROOT="$RUN_KIN/kin-persona"
-    mkdir -p "$PERSONA_ROOT"
+    mkdir -p "$_amp_root$PERSONA_ROOT"
   fi
-  _amp_tree="$PERSONA_ROOT/persona"
+  _amp_proot="$_amp_root$PERSONA_ROOT"
+  _amp_tree="$_amp_proot/persona"
   mkdir -p "$_amp_tree/etc" "$_amp_tree/usr/local/bin" "$_amp_tree/usr/local/lib" "$_amp_tree/System/Library/CoreServices"
-  cp "$_amp_src" "$PERSONA_ROOT/macos_persona.json"
+  cp "$_amp_src" "$_amp_proot/macos_persona.json"
   cp "$_amp_src" "$_amp_tree/etc/macos_persona.json"
-  cp "$_amp_src" "$RUN_KIN/macos_persona.json"
-  _amp_plist="$STATE_DIR/etc-override/SystemVersion.plist"
+  cp "$_amp_src" "$_amp_run/macos_persona.json"
+  _amp_plist="$_amp_state/etc-override/SystemVersion.plist"
   if [ -f "$_amp_plist" ] && [ ! -L "$_amp_plist" ]; then
     cp "$_amp_plist" "$_amp_tree/System/Library/CoreServices/SystemVersion.plist"
   fi
-  for _amp_f in "$STATE_DIR"/persona-bin/*; do
+  for _amp_f in "$_amp_state"/persona-bin/*; do
     [ -f "$_amp_f" ] && [ ! -L "$_amp_f" ] || continue
     cp "$_amp_f" "$_amp_tree/usr/local/bin/${_amp_f##*/}"
   done
-  for _amp_f in "$STATE_DIR"/persona-lib/*.py; do
+  for _amp_f in "$_amp_state"/persona-lib/*.py; do
     [ -f "$_amp_f" ] && [ ! -L "$_amp_f" ] || continue
     cp "$_amp_f" "$_amp_tree/usr/local/lib/${_amp_f##*/}"
   done
-  chown -R 0:0 "$PERSONA_ROOT"
-  find "$PERSONA_ROOT" -type d -exec chmod 0755 {} +
-  find "$PERSONA_ROOT" -type f -exec chmod 0644 {} +
+  chown -R 0:0 "$_amp_proot"
+  find "$_amp_proot" -type d -exec chmod 0755 {} +
+  find "$_amp_proot" -type f -exec chmod 0644 {} +
   for _amp_f in "$_amp_tree"/usr/local/bin/*; do
     [ -f "$_amp_f" ] && chmod 0755 "$_amp_f"
   done
-  chmod 0644 "$RUN_KIN/macos_persona.json"
-  if [ -f /etc/macos_persona.json ] && [ ! -L /etc/macos_persona.json ]; then
-    bind_ro "$PERSONA_ROOT/macos_persona.json" /etc/macos_persona.json
+  chmod 0644 "$_amp_run/macos_persona.json"
+  _amp_etc="$_amp_root/etc/macos_persona.json"
+  if [ -f "$_amp_etc" ] && [ ! -L "$_amp_etc" ]; then
+    bind_ro "$_amp_proot/macos_persona.json" "$_amp_etc"
   fi
-  if [ -d /System ]; then
-    bind_ro "$_amp_tree/System" /System || log "macOS persona: /System bind failed"
+  if [ -d "$_amp_root/System" ]; then
+    bind_ro "$_amp_tree/System" "$_amp_root/System" || log "macOS persona: /System bind failed"
   fi
-  if [ -d /Library ]; then
-    if mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=1m tmpfs /Library; then
-      mkdir -p "/Library/Application Support/ClaudeCode/managed-settings.d"
-      bind_ro "$STATE_DIR/managed-settings.d" "/Library/Application Support/ClaudeCode/managed-settings.d" \
+  if [ -d "$_amp_root/Library" ]; then
+    if mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=1m tmpfs "$_amp_root/Library"; then
+      _amp_ms="$_amp_root/Library/Application Support/ClaudeCode/managed-settings.d"
+      mkdir -p "$_amp_ms"
+      bind_ro "$_amp_state/managed-settings.d" "$_amp_ms" \
         || log "macOS persona: /Library managed settings bind failed"
     fi
   fi
-  if [ -d /Users ]; then
-    if mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=4m tmpfs /Users; then
-      mkdir -p "/Users/$SLOT_USER"
-      chown "${SLOT_UID}:${SLOT_GID}" "/Users/$SLOT_USER"
-      chmod 0750 "/Users/$SLOT_USER"
-      mount --bind "$STATE_DIR/home" "/Users/$SLOT_USER" || log "macOS persona: /Users/$SLOT_USER bind failed"
+  if [ -d "$_amp_root/Users" ]; then
+    if mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=4m tmpfs "$_amp_root/Users"; then
+      _amp_home="$_amp_root/Users/$SLOT_USER"
+      mkdir -p "$_amp_home"
+      chown "${SLOT_UID}:${SLOT_GID}" "$_amp_home"
+      chmod 0750 "$_amp_home"
+      mount --bind "$_amp_state/home" "$_amp_home" || log "macOS persona: /Users/$SLOT_USER bind failed"
     fi
   fi
   PERSONA_PATH="$_amp_tree/usr/local/bin"
-  log "macOS persona projected at $PERSONA_ROOT (tools on crag PATH only)"
+  log "macOS persona projected at $_amp_proot (tools on crag PATH only)"
 }
 
 start_slot_agent() {

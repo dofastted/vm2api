@@ -624,29 +624,46 @@ debugfs_replace_file() {
   debugfs_path_exists "$dbg_bin" "$img" "$dest" || die "debugfs post-write stat missing $dest on $img"
 }
 
-# Regular files of a state-disk directory (`debugfs ls -p`: /inode/mode/uid/gid/name/size/);
-# none when the directory does not exist.
-debugfs_list_files() {
-  local dbg_bin=$1 img=$2 dir=$3
-  "$dbg_bin" -R "ls -p $dir" "$img" 2>/dev/null \
-    | awk -F/ '$3 ~ /^10/ && $6 != "" { print $6 }' || true
+# Entries of a state-disk directory but . and .. (`debugfs ls -p`: /inode/mode/uid/gid/name/size/)
+# as "<mode> <name>" lines; none when the directory does not exist. debugfs exits 0 even when
+# it cannot open or read the image, so its stderr decides: anything but its version banner and
+# a not-found lookup of $dir fails. Call it as `x=$(debugfs_list_dir ...) || die ...`.
+debugfs_list_dir() {
+  local dbg_bin=$1 img=$2 dir=$3 errfile out line err='' rc=0
+  errfile=$(mktemp "${TMPDIR:-/tmp}/kin-dbg-ls.XXXXXX")
+  out=$("$dbg_bin" -R "ls -p $dir" "$img" 2>"$errfile") || rc=$?
+  while IFS= read -r line; do
+    case "$line" in
+      ''|"debugfs "[0-9]*")") ;;
+      "$dir: File not found by ext2_lookup"|"$dir: File not found by ext2_lookup ") ;;
+      *) err="$err $line" ;;
+    esac
+  done < "$errfile"
+  rm -f "$errfile"
+  if [ "$rc" -ne 0 ] || [ -n "$err" ]; then
+    die "debugfs ls $dir failed on $img (exit=$rc):$err"
+  fi
+  printf '%s\n' "$out" | awk -F/ 'NF >= 7 && $6 != "" && $6 != "." && $6 != ".." { print $3 " " $6 }'
 }
 
-# Remove $dir/<name> for every regular file of $dir not listed (one per line) in $keep.
+# Remove $dir/<name> for every non-directory entry of $dir not listed (one per line) in $keep.
 debugfs_prune_files() {
-  local dbg_bin=$1 img=$2 dir=$3 keep=$4 name cmdfile out removed=0
+  local dbg_bin=$1 img=$2 dir=$3 keep=$4 listing fmode name cmdfile out removed=0
+  listing=$(debugfs_list_dir "$dbg_bin" "$img" "$dir") || die "cannot list $dir on $img"
   cmdfile=$(mktemp "${TMPDIR:-/tmp}/kin-dbg-prune.XXXXXX")
-  while IFS= read -r name; do
+  while read -r fmode name; do
     [ -n "$name" ] || continue
     case "$name" in
-      *[!A-Za-z0-9._-]*|.*) die "unsafe file name on $img: $dir/$name" ;;
+      *[!A-Za-z0-9._-]*|.*) rm -f "$cmdfile"; die "unsafe file name on $img: $dir/$name" ;;
     esac
-    if ! printf '%s\n' "$keep" | grep -Fxq -- "$name"; then
-      printf 'rm %s/%s\n' "$dir" "$name" >> "$cmdfile"
-      removed=$((removed + 1))
-    fi
+    printf '%s\n' "$keep" | grep -Fxq -- "$name" && continue
+    case "$fmode" in
+      04*) log "state disk: leaving directory $dir/$name in place"; continue ;;
+    esac
+    printf 'rm %s/%s\n' "$dir" "$name" >> "$cmdfile"
+    removed=$((removed + 1))
   done <<EOF
-$(debugfs_list_files "$dbg_bin" "$img" "$dir")
+$listing
 EOF
   if [ "$removed" -gt 0 ]; then
     out=$("$dbg_bin" -w -f "$cmdfile" "$img" 2>&1) || {
@@ -655,6 +672,28 @@ EOF
     }
   fi
   rm -f "$cmdfile"
+}
+
+# $dir on the state disk holds exactly the names in $keep (one per line), each a regular
+# file of mode $want (`ls -p` octal, e.g. 100755): nothing missing, stale or of another type.
+debugfs_verify_dir_manifest() {
+  local dbg_bin=$1 img=$2 dir=$3 keep=$4 want=$5 listing fmode name seen=''
+  listing=$(debugfs_list_dir "$dbg_bin" "$img" "$dir") || die "cannot list $dir on $img"
+  while read -r fmode name; do
+    [ -n "$name" ] || continue
+    printf '%s\n' "$keep" | grep -Fxq -- "$name" || die "unexpected entry on $img: $dir/$name ($fmode)"
+    [ "$fmode" = "$want" ] || die "$dir/$name on $img is $fmode, want $want"
+    seen="$seen$name
+"
+  done <<EOF
+$listing
+EOF
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    printf '%s' "$seen" | grep -Fxq -- "$name" || die "$dir/$name missing on $img"
+  done <<EOF
+$keep
+EOF
 }
 
 # Remove one state-disk file if present.
@@ -672,9 +711,10 @@ debugfs_remove_file() {
 #
 # The state disk is reused across boots, so a slot that is no longer macOS (or a persona that
 # dropped a tool) must not keep the old files: the persona JSON is the guest's switch, so it is
-# removed first and written last, after every tool is in place and verified 0755.
+# removed first and written last, after the disk's /persona-bin and /persona-lib were read
+# back and hold exactly the current tools (0755) and libraries.
 sync_state_ext4_macos_persona() {
-  local dbg_bin=$1 sync_dir=$2 persona_json plist bin_dir lib_dir f name verify keep_bin='' keep_lib=''
+  local dbg_bin=$1 sync_dir=$2 persona_json plist bin_dir lib_dir f name keep_bin='' keep_lib=''
   persona_json="$KIN_KVM_FINGERPRINT_DIR/macos_persona.json"
   debugfs_remove_file "$dbg_bin" "$STATE_IMG" /etc-override/macos_persona.json
   if [ ! -f "$persona_json" ] || [ -L "$persona_json" ]; then
@@ -726,9 +766,6 @@ sync_state_ext4_macos_persona() {
     [ -n "$name" ] || continue
     cp -L "$bin_dir/$name" "$sync_dir/persona/$name"
     debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/$name" "/persona-bin/$name" 0100755
-    verify=$("$dbg_bin" -R "stat /persona-bin/$name" "$STATE_IMG" 2>&1) || true
-    printf '%s\n' "$verify" | grep -Eq 'Type: regular[[:space:]]+Mode:[[:space:]]+0755' \
-      || die "persona tool /persona-bin/$name is not 0755 on $STATE_IMG: $verify"
   done <<EOF
 $keep_bin
 EOF
@@ -745,6 +782,10 @@ EOF
   else
     debugfs_remove_file "$dbg_bin" "$STATE_IMG" /etc-override/SystemVersion.plist
   fi
+  # What the guest will project, read back from the disk: exactly the current tools (0755)
+  # and libraries (0644), before the persona JSON switches the projection on.
+  debugfs_verify_dir_manifest "$dbg_bin" "$STATE_IMG" /persona-bin "$keep_bin" 100755
+  debugfs_verify_dir_manifest "$dbg_bin" "$STATE_IMG" /persona-lib "$keep_lib" 100644
   cp -L "$persona_json" "$sync_dir/persona/macos_persona.json"
   debugfs_replace_file "$dbg_bin" "$STATE_IMG" "$sync_dir/persona/macos_persona.json" /etc-override/macos_persona.json 0100644
   log "synced macOS persona into $STATE_IMG (/etc-override/macos_persona.json, /persona-bin)"
@@ -1161,9 +1202,9 @@ if [ "$KIN_KVM_MODE" = custom-erofs ]; then
       "$KIN_KVM_KERNEL_TRACK" "$BOOT_ENV_SYNCED" "${KIN_KVM_ACPI_OEM_ID:-}" "${KIN_KVM_ACPI_OEM_TABLE_ID:-}" \
       "$KIN_SLOT_USER" "$KIN_SLOT_UID" "$KIN_SLOT_GID" \
       --qemu "${QEMU[@]}" \
-      --virtiofsd "${VIRTIOFSD_CMD[@]}" \
-      --socat-kernel "${SOCAT_KERNEL_CMD[@]}" \
-      --socat-agent "${SOCAT_AGENT_CMD[@]}" <<'PY'
+      --virtiofsd ${VIRTIOFSD_CMD[@]+"${VIRTIOFSD_CMD[@]}"} \
+      --socat-kernel ${SOCAT_KERNEL_CMD[@]+"${SOCAT_KERNEL_CMD[@]}"} \
+      --socat-agent ${SOCAT_AGENT_CMD[@]+"${SOCAT_AGENT_CMD[@]}"} <<'PY'
 import json, os, sys
 (
     mode,
