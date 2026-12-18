@@ -1,6 +1,7 @@
 pub mod agent_sessions;
 pub mod api_direct;
 pub mod cluster_direct;
+pub mod codex_rate_limits;
 pub mod codex_uds;
 pub mod codex_ws;
 pub mod crag_uds;

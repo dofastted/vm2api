@@ -771,6 +771,11 @@ async fn unified_gemini_zero_freezes_negotiated_acp_caps_per_session_across_work
 }
 
 #[tokio::test]
+async fn codex_in_stream_rate_limit_frames_update_scheduler_and_runtime_over_stale_headers() {
+    unified_observability_and_codex::codex_in_stream_rate_limit_frames_update_scheduler_and_runtime_over_stale_headers().await;
+}
+
+#[tokio::test]
 async fn codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips() {
     unified_observability_and_codex::codex_per_slot_401_token_expired_refreshes_and_replays_once_while_shared_skips().await;
 }
