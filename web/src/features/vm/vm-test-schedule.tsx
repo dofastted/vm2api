@@ -775,10 +775,10 @@ export function VmTestSchedule({
         }
         desc={
           confirmKind === 'remove'
-            ? `将删除槽位 ${vm.id} 的定时测试并恢复默认配置，不可恢复。`
+            ? `删除槽位 ${vm.id} 定时测试并恢复默认，不可恢复。`
             : confirmKind === 'sync'
-              ? `将当前表单调度时间、运行模式与自动续热写入本槽${saved ? '' : '（无计划将创建并保持关闭）'}，不改 Prompt、模型与开关。`
-              : `把本槽设置（${enabled ? '启用' : '暂停'}、频率、时刻/分钟、星期、时区、模式、自动续热、模型、Prompt、${codex ? 'effort' : 'token 上限'}）覆盖全部有权限槽，不用先保存；跨类型槽保留各自模型与 Prompt，仍同步开关、时间、模式与自动续热。`
+              ? `同步调度时间、模式与自动续热到本槽${saved ? '' : '（无计划将新建且暂停）'}，不改 Prompt、模型与开关。`
+              : `将本槽配置（${enabled ? '启用' : '暂停'}、调度、模式、自动续热、模型、Prompt、${codex ? 'effort' : 'token 上限'}）覆盖有权限槽；跨类型槽仅同步开关、调度与模式。`
         }
         confirmText={
           confirmKind === 'remove'
@@ -791,11 +791,11 @@ export function VmTestSchedule({
         isLoading={
           confirmKind === 'remove' ? remove.isPending : syncSchedule.isPending
         }
-        handleConfirm={() => {
-          if (confirmKind === 'remove') remove.mutate()
-          else if (confirmKind)
-            syncSchedule.mutate(confirmKind === 'syncAll' ? 'all' : 'ids')
-        }}
+        handleConfirm={() =>
+          confirmKind === 'remove'
+            ? remove.mutate()
+            : syncSchedule.mutate(confirmKind === 'sync' ? 'ids' : 'all')
+        }
       />
     </section>
   )

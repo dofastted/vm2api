@@ -212,7 +212,7 @@ export function FleetPulse({
                   aria-pressed={filter === z.key}
                   onClick={() => onFilter(filter === z.key ? 'all' : z.key)}
                   className={cn(
-                    "flex h-8 max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-[7px] px-2 text-xs font-semibold whitespace-nowrap before:h-3.5 before:w-[3px] before:shrink-0 before:rounded-[2px] before:bg-[color:var(--zc)] before:content-[''] motion-safe:transition-[flex-grow,opacity] motion-safe:duration-500 motion-safe:ease-[cubic-bezier(0.16,1,0.3,1)] sm:min-w-max sm:px-2.5",
+                    "flex h-8 max-w-full min-w-0 items-center gap-1.5 overflow-hidden rounded-[7px] px-2 text-xs font-semibold whitespace-nowrap before:h-3.5 before:w-[3px] before:shrink-0 before:rounded-[2px] before:bg-[color:var(--zc)] before:content-[''] motion-safe:transition-opacity motion-safe:duration-200 motion-reduce:transition-none sm:min-w-max sm:px-2.5",
                     'bg-[color:color-mix(in_oklch,var(--zc)_20%,var(--card))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--zc)_40%,transparent)]',
                     focused && filter !== z.key && 'opacity-35'
                   )}
@@ -349,7 +349,7 @@ export function FleetPulse({
             {weekTotal > 0 ? (
               <>
                 <span
-                  className='h-full motion-safe:transition-[flex-grow] motion-safe:duration-500'
+                  className='h-full'
                   style={{
                     flexGrow: pulse.weekSuccess,
                     flexBasis: 0,

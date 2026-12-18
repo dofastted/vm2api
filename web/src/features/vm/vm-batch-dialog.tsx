@@ -41,6 +41,23 @@ import {
   type VmBatchResetMode,
 } from '@/features/vm/vm-batch-model'
 
+export const VM_RESET_CHOICES: {
+  value: 'keep' | 'traits'
+  title: string
+  detail: string
+}[] = [
+  {
+    value: 'keep',
+    title: '保留原数据重建',
+    detail: '留下凭证、指纹、主机名和统计，只换容器里的服务。',
+  },
+  {
+    value: 'traits',
+    title: '重建新特征',
+    detail: '清掉凭证和家目录，重新生成主机名、machine-id 和设备特征。',
+  },
+]
+
 const ACTION_META: Record<
   VmBatchAction,
   {
@@ -295,19 +312,7 @@ export function VmBatchDialog({
                 label='重建方式'
                 value={resetMode}
                 onChange={setResetMode}
-                choices={[
-                  {
-                    value: 'keep',
-                    title: '保留原数据重建',
-                    detail: '留下凭证、指纹、主机名和统计，只换容器里的服务。',
-                  },
-                  {
-                    value: 'traits',
-                    title: '重建新特征',
-                    detail:
-                      '清掉凭证和家目录，重新生成主机名、machine-id 和设备特征。',
-                  },
-                ]}
+                choices={VM_RESET_CHOICES}
               />
             ) : null}
 

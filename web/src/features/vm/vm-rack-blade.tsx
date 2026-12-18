@@ -114,6 +114,32 @@ export const BLADE_STATE_CLASS: Record<BladeState, string> = {
   vacant: 'bg-transparent shadow-[inset_0_0_0_1px_var(--border)]',
 }
 
+export function CardOverlayTrigger({
+  vmId,
+  selected,
+  selectable,
+  onClick,
+}: {
+  vmId: string
+  selected?: boolean
+  selectable?: boolean
+  onClick: (shiftKey: boolean) => void
+}) {
+  return (
+    <button
+      type='button'
+      aria-label={
+        selectable
+          ? `${selected ? '取消勾选' : '勾选'} ${vmId}`
+          : `查看 ${vmId} 详情`
+      }
+      aria-pressed={selectable ? selected : undefined}
+      onClick={(e) => onClick(e.shiftKey)}
+      className='absolute inset-0 z-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring'
+    />
+  )
+}
+
 /** 底栏右侧：调度开关 + 扩展菜单。点击不冒泡到卡片。 */
 export function BladeControls({
   vm,
@@ -677,19 +703,13 @@ export const VmBlade = memo(function VmBlade({
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
     >
-      <button
-        type='button'
-        aria-label={
-          onToggleSelect
-            ? `${selected ? '取消勾选' : '勾选'} ${vm.id}`
-            : `查看 ${vm.id} 详情`
+      <CardOverlayTrigger
+        vmId={vm.id}
+        selected={selected}
+        selectable={Boolean(onToggleSelect)}
+        onClick={(shiftKey) =>
+          onToggleSelect ? onToggleSelect(shiftKey) : actions.openDetail(vm)
         }
-        aria-pressed={onToggleSelect ? selected : undefined}
-        onClick={(e) => {
-          if (onToggleSelect) onToggleSelect(e.shiftKey)
-          else actions.openDetail(vm)
-        }}
-        className='absolute inset-0 z-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring'
       />
       <div className='grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1'>
         <div

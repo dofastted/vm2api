@@ -77,7 +77,7 @@ import { vmsListQueryOptions } from '@/features/vm/queries'
 import { usePoolSeatStream } from '@/features/vm/use-pool-seat-stream'
 import { VmActionsProvider } from '@/features/vm/vm-actions-provider'
 import { VmBatchBar } from '@/features/vm/vm-batch-bar'
-import { VmBatchDialog } from '@/features/vm/vm-batch-dialog'
+import { VmBatchDialog, VM_RESET_CHOICES } from '@/features/vm/vm-batch-dialog'
 import {
   batchActionPermissions,
   canUseVmBatch,
@@ -112,8 +112,9 @@ import {
 } from '@/features/vm/vm-table'
 import { resetNotice } from './reset-start-copy'
 
+const loadCreateVmDialog = () => import('@/features/vm/create-vm-dialog')
 const CreateVmDialog = lazy(() =>
-  import('@/features/vm/create-vm-dialog').then((m) => ({
+  loadCreateVmDialog().then((m) => ({
     default: m.CreateVmDialog,
   }))
 )
@@ -284,11 +285,13 @@ function OpsZoneFilterStrip({
 export function VmListEmptyState({
   hasSlots,
   canCreate,
+  creating,
   onClearFilters,
   onCreate,
 }: {
   hasSlots: boolean
   canCreate: boolean
+  creating?: boolean
   onClearFilters: () => void
   onCreate: () => void
 }) {
@@ -304,7 +307,7 @@ export function VmListEmptyState({
   return (
     <EmptyState
       reason='暂无槽位，创建一个开始使用。'
-      actionLabel={canCreate ? '创建' : undefined}
+      actionLabel={canCreate ? (creating ? '加载中…' : '创建') : undefined}
       onAction={canCreate ? onCreate : undefined}
     />
   )
@@ -383,9 +386,26 @@ export function VmListPage() {
   const [forceDelete, setForceDelete] = useState(false)
   const nodeGone = useNodeGone(deleteTarget)
   const [createOpen, setCreateOpen] = useState(false)
-  const [createOpened, setCreateOpened] = useState(false)
-  const createBtnRef = useRef<HTMLButtonElement>(null)
-  if (createOpen && !createOpened) setCreateOpened(true)
+  const [createLoading, setCreateLoading] = useState(false)
+  const [createLoaded, setCreateLoaded] = useState(false)
+  const createTriggerRef = useRef<HTMLElement | null>(null)
+  const openCreate = (e?: { currentTarget?: EventTarget | null }) => {
+    const el = e?.currentTarget ?? document.activeElement
+    createTriggerRef.current = el instanceof HTMLElement ? el : null
+    if (createLoaded) {
+      setCreateOpen(true)
+      return
+    }
+    setCreateLoading(true)
+    void loadCreateVmDialog().then(
+      () => {
+        setCreateLoaded(true)
+        setCreateLoading(false)
+        setCreateOpen(true)
+      },
+      () => setCreateLoading(false)
+    )
+  }
   const [batchMode, setBatchMode] = useState(false)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set())
   const [selectAnchor, setSelectAnchor] = useState<string | null>(null)
@@ -615,15 +635,32 @@ export function VmListPage() {
       ) : null}
       {canCreate ? (
         <Button
-          ref={createBtnRef}
           size={isOpsTheme ? 'sm' : 'default'}
-          onClick={() => setCreateOpen(true)}
+          loading={createLoading}
+          onClick={openCreate}
         >
           创建
         </Button>
       ) : null}
     </div>
   )
+
+  const submitReset = () =>
+    resetTarget &&
+    !resetVm.isPending &&
+    resetInput.trim() === resetTarget.id &&
+    resetVm.mutate({ id: resetTarget.id, mode: resetMode })
+  const submitDelete = () =>
+    deleteTarget &&
+    !deleteVm.isPending &&
+    !deleteBlocked &&
+    deleteInput.trim() === deleteTarget.id &&
+    deleteVm.mutate({
+      id: deleteTarget.id,
+      gemini: Boolean(deleteTarget.gemini),
+      switchTo: deleteSwitchId,
+      force: forceDelete && !!nodeGone,
+    })
 
   const pageBody = (
     <>
@@ -948,7 +985,8 @@ export function VmListPage() {
                   showSlotCode={showSlotCode}
                   theme={vmTheme}
                   selection={batchSelection}
-                  onCreate={canCreate ? () => setCreateOpen(true) : undefined}
+                  onCreate={canCreate ? openCreate : undefined}
+                  creating={createLoading}
                 />
               )
             ) : (
@@ -965,13 +1003,14 @@ export function VmListPage() {
             <VmListEmptyState
               hasSlots={slots.length > 0}
               canCreate={canCreate}
+              creating={createLoading}
               onClearFilters={() => {
                 setQ('')
                 setFilter('all')
                 setKind('all')
                 setSupplierFilter('all')
               }}
-              onCreate={() => setCreateOpen(true)}
+              onCreate={openCreate}
             />
           )}
         </VmActionsProvider>
@@ -1007,50 +1046,22 @@ export function VmListPage() {
           )
         }
         confirmText={resetMode === 'keep' ? '保留原数据重建' : '重建新特征'}
-        cancelBtnText='取消'
         destructive={resetMode === 'traits'}
         disabled={resetInput.trim() !== resetTarget?.id}
         isLoading={resetVm.isPending}
-        handleConfirm={() => {
-          if (resetTarget)
-            resetVm.mutate({ id: resetTarget.id, mode: resetMode })
-        }}
+        handleConfirm={submitReset}
       >
         <ChoiceTiles
           label='重建方式'
           value={resetMode}
           onChange={setResetMode}
-          choices={[
-            {
-              value: 'keep',
-              title: '保留原数据重建',
-              detail: '留下凭证、指纹、主机名和统计，只换容器里的服务。',
-            },
-            {
-              value: 'traits',
-              title: '重建新特征',
-              detail:
-                '清掉凭证和家目录，重新生成主机名、machine-id 和设备特征。',
-            },
-          ]}
+          choices={VM_RESET_CHOICES}
         />
-        <Input
-          autoComplete='off'
-          spellCheck={false}
+        <ConfirmIdInput
           placeholder={resetTarget?.id}
-          aria-label='确认 ID'
           value={resetInput}
-          onChange={(e) => setResetInput(e.target.value)}
-          onKeyDown={(event) => {
-            if (
-              resetInput.trim() === resetTarget?.id &&
-              !resetVm.isPending &&
-              resetTarget &&
-              consumeSubmitEnter(event)
-            ) {
-              resetVm.mutate({ id: resetTarget.id, mode: resetMode })
-            }
-          }}
+          onChange={setResetInput}
+          onSubmit={submitReset}
         />
       </ConfirmDialog>
       <ConfirmDialog
@@ -1087,48 +1098,21 @@ export function VmListPage() {
           )
         }
         confirmText={deletePlan.kind === 'switch' ? '切换活跃并删除' : '删除'}
-        cancelBtnText='取消'
         destructive
         disabled={deleteBlocked || deleteInput.trim() !== deleteTarget?.id}
         isLoading={deleteVm.isPending}
-        handleConfirm={() => {
-          if (deleteTarget && !deleteBlocked) {
-            deleteVm.mutate({
-              id: deleteTarget.id,
-              gemini: Boolean(deleteTarget.gemini),
-              switchTo: deleteSwitchId,
-              force: forceDelete && !!nodeGone,
-            })
-          }
-        }}
+        handleConfirm={submitDelete}
       >
         <NodeGoneDeleteOption
           gone={nodeGone}
           checked={forceDelete}
           onCheckedChange={setForceDelete}
         />
-        <Input
-          autoComplete='off'
-          spellCheck={false}
+        <ConfirmIdInput
           placeholder={deleteTarget?.id}
-          aria-label='确认 ID'
           value={deleteInput}
-          onChange={(e) => setDeleteInput(e.target.value)}
-          onKeyDown={(event) => {
-            if (
-              deleteInput.trim() === deleteTarget?.id &&
-              !deleteVm.isPending &&
-              !deleteBlocked &&
-              consumeSubmitEnter(event)
-            ) {
-              deleteVm.mutate({
-                id: deleteTarget.id,
-                gemini: Boolean(deleteTarget.gemini),
-                switchTo: deleteSwitchId,
-                force: forceDelete && !!nodeGone,
-              })
-            }
-          }}
+          onChange={setDeleteInput}
+          onSubmit={submitDelete}
         />
       </ConfirmDialog>
       <VmBatchDialog
@@ -1150,30 +1134,12 @@ export function VmListPage() {
           })
         }}
       />
-      {createOpened ? (
-        <Suspense
-          fallback={
-            createOpen ? (
-              <div
-                role='dialog'
-                aria-modal='true'
-                aria-label='创建槽位'
-                className='fixed inset-0 z-50 grid place-items-center bg-black/50'
-              >
-                <div
-                  role='status'
-                  className='rounded-lg border bg-card px-5 py-3 text-sm shadow'
-                >
-                  正在加载创建表单…
-                </div>
-              </div>
-            ) : null
-          }
-        >
+      {createLoaded ? (
+        <Suspense fallback={null}>
           <CreateVmDialog
             open={createOpen}
             onOpenChange={setCreateOpen}
-            returnFocusRef={createBtnRef}
+            returnFocusRef={createTriggerRef}
           />
         </Suspense>
       ) : null}
@@ -1212,5 +1178,31 @@ export function VmListPage() {
     >
       {pageBody}
     </PageHeader>
+  )
+}
+
+function ConfirmIdInput({
+  placeholder,
+  value,
+  onChange,
+  onSubmit,
+}: {
+  placeholder?: string
+  value: string
+  onChange: (value: string) => void
+  onSubmit: () => void
+}) {
+  return (
+    <Input
+      autoComplete='off'
+      spellCheck={false}
+      placeholder={placeholder}
+      aria-label='确认 ID'
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={(event) => {
+        if (consumeSubmitEnter(event)) onSubmit()
+      }}
+    />
   )
 }

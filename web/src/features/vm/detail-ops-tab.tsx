@@ -6,17 +6,6 @@ import {
   isLegacyContainerCodexVm,
   isRemoteVm,
 } from '@/lib/vm-kind'
-import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
-} from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import {
@@ -153,14 +142,13 @@ export function VmOpsTab(props: VmOpsTabProps) {
   const stopIfBusy = (e: Event) => {
     if (repairingKernel) e.preventDefault()
   }
-  const runKernelRepair = async (mode: 'keep' | 'traits') => {
-    const ok = await onAction('/wrap-cli/repair', { mode })
-    if (ok !== false) {
+  const runThen = (p: Promise<boolean> | void, onOk: () => void) =>
+    void Promise.resolve(p).then((ok) => ok !== false && onOk())
+  const runKernelRepair = (mode: 'keep' | 'traits') =>
+    runThen(onAction('/wrap-cli/repair', { mode }), () => {
       setConfirmKernelTraits(false)
       setKernelOpen(false)
-    }
-    return ok
-  }
+    })
   return (
     <TabsContent value='ops' className='space-y-3 pt-4'>
       <VmOwnerAdminCard vm={vm} />
@@ -171,50 +159,16 @@ export function VmOpsTab(props: VmOpsTabProps) {
         <Card className='border-amber-500/40 bg-amber-500/5'>
           <CardHeader className='flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 pb-2'>
             <CardTitle className='text-sm'>宿主机迁移</CardTitle>
-            <AlertDialog open={migrateOpen} onOpenChange={setMigrateOpen}>
-              <AlertDialogTrigger asChild>
-                <Button
-                  type='button'
-                  size='sm'
-                  variant='outline'
-                  className='h-7 text-xs'
-                  loading={migrating}
-                  disabled={migrating}
-                >
-                  迁移至宿主机并清理空壳容器
-                </Button>
-              </AlertDialogTrigger>
-              <AlertDialogContent>
-                <AlertDialogHeader>
-                  <AlertDialogTitle>
-                    确认迁移至宿主机并清理空壳容器？
-                  </AlertDialogTitle>
-                  <AlertDialogDescription>
-                    将把存量 Codex 实例「{vm.name || vm.id}
-                    」切换为宿主机 Rust 内核运行形态（runtime.type =
-                    host），并安全停用、清理原空壳{' '}
-                    {vm.runtime_type === 'kvm' ? 'KVM 虚拟机' : 'Docker 容器'}；
-                    已绑定的 OAuth 凭证、代理节点、历史统计与原有
-                    installation_id 均会完整保留。
-                  </AlertDialogDescription>
-                </AlertDialogHeader>
-                <AlertDialogFooter>
-                  <AlertDialogCancel disabled={migrating}>
-                    取消
-                  </AlertDialogCancel>
-                  <AlertDialogAction
-                    disabled={migrating}
-                    onClick={(event) => {
-                      event.preventDefault()
-                      setMigrateOpen(false)
-                      onAction('/migrate-host')
-                    }}
-                  >
-                    {migrating ? '迁移中…' : '确认迁移'}
-                  </AlertDialogAction>
-                </AlertDialogFooter>
-              </AlertDialogContent>
-            </AlertDialog>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              className='h-7 text-xs'
+              loading={migrating}
+              onClick={() => setMigrateOpen(true)}
+            >
+              迁移至宿主机并清理空壳容器
+            </Button>
           </CardHeader>
           <CardContent className='pt-0 text-xs text-muted-foreground'>
             该 Codex 实例当前仍登记为旧版{' '}
@@ -408,11 +362,22 @@ export function VmOpsTab(props: VmOpsTabProps) {
         open={confirmKernelTraits}
         onOpenChange={setConfirmKernelTraits}
         title='重建新特征？'
-        desc={`将清空 ${vm.id} 家目录与凭证并重抽身份。`}
+        desc={`清空 ${vm.id} 家目录与凭证并重抽身份。`}
         confirmText='确认重建'
         destructive
         isLoading={repairingKernel}
         handleConfirm={() => void runKernelRepair('traits')}
+      />
+      <ConfirmDialog
+        open={migrateOpen}
+        onOpenChange={setMigrateOpen}
+        title='确认迁移至宿主机并清理空壳容器？'
+        desc={`把 ${vm.name || vm.id} 切为宿主机 Rust 内核并清理原 ${vm.runtime_type === 'kvm' ? 'KVM' : 'Docker'} 容器；凭证、代理与统计保留。`}
+        confirmText='确认迁移'
+        isLoading={migrating}
+        handleConfirm={() =>
+          runThen(onAction('/migrate-host'), () => setMigrateOpen(false))
+        }
       />
     </TabsContent>
   )

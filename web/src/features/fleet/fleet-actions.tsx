@@ -193,10 +193,12 @@ export function FleetActions({
   const restoreFocus = (e: Event) => {
     e.preventDefault()
     const t = returnFocusRef.current
-    ;(t?.offsetParent !== null || !moreBtnRef.current?.offsetParent
-      ? t
-      : moreBtnRef.current
-    )?.focus()
+    ;(t?.offsetParent ? t : moreBtnRef.current)?.focus()
+  }
+  const dialogProps = {
+    onCloseAutoFocus: restoreFocus,
+    onEscapeKeyDown: stopBusy,
+    onPointerDownOutside: stopBusy,
   }
 
   return (
@@ -238,11 +240,9 @@ export function FleetActions({
                 size='icon'
                 aria-label='更多全局操作'
                 title='更多全局操作'
-                className='size-8 md:hidden'
+                className='size-8 text-base leading-none md:hidden'
               >
-                <span aria-hidden='true' className='text-base leading-none'>
-                  ⋯
-                </span>
+                ⋯
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align='end'>
@@ -267,11 +267,7 @@ export function FleetActions({
         open={fleetOpen}
         onOpenChange={(open) => !fleet.isPending && setFleetOpen(open)}
       >
-        <DialogContent
-          onCloseAutoFocus={restoreFocus}
-          onEscapeKeyDown={stopBusy}
-          onPointerDownOutside={stopBusy}
-        >
+        <DialogContent {...dialogProps}>
           <DialogHeader>
             <DialogTitle>全槽更新</DialogTitle>
             <DialogDescription>
@@ -312,11 +308,7 @@ export function FleetActions({
         open={kernelOpen}
         onOpenChange={(open) => !wrapSync.isPending && setKernelOpen(open)}
       >
-        <DialogContent
-          onCloseAutoFocus={restoreFocus}
-          onEscapeKeyDown={stopBusy}
-          onPointerDownOutside={stopBusy}
-        >
+        <DialogContent {...dialogProps}>
           <DialogHeader>
             <DialogTitle>重装当前内核</DialogTitle>
             <DialogDescription>

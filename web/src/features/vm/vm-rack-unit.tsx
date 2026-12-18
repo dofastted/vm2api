@@ -20,6 +20,7 @@ import type { VmPageTheme } from '@/features/vm/vm-page-theme'
 import {
   BLADE_STATE_CLASS,
   BladeControls,
+  CardOverlayTrigger,
   GeminiSlotStatus,
   tierStyle,
   VmSeats,
@@ -127,19 +128,13 @@ export const VmUnit = memo(function VmUnit({
         selected && 'bg-primary/[0.05] ring-2 ring-primary'
       )}
     >
-      <button
-        type='button'
-        aria-label={
-          onToggleSelect
-            ? `${selected ? '取消勾选' : '勾选'} ${vm.id}`
-            : `查看 ${vm.id} 详情`
+      <CardOverlayTrigger
+        vmId={vm.id}
+        selected={selected}
+        selectable={Boolean(onToggleSelect)}
+        onClick={(shiftKey) =>
+          onToggleSelect ? onToggleSelect(shiftKey) : actions.openDetail(vm)
         }
-        aria-pressed={onToggleSelect ? selected : undefined}
-        onClick={(e) => {
-          if (onToggleSelect) onToggleSelect(e.shiftKey)
-          else actions.openDetail(vm)
-        }}
-        className='absolute inset-0 z-0 cursor-pointer rounded-[inherit] focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-ring'
       />
       <div
         className={cn('min-w-0', onToggleSelect ? 'col-span-1' : 'col-span-2')}

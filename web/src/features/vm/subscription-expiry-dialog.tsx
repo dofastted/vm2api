@@ -21,6 +21,7 @@ import {
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   GEMINI_INVENTORY_KEY,
   type GeminiEnvironmentMutationResponse,
@@ -38,35 +39,53 @@ const PRESETS: ReadonlyArray<[string, number]> = [
 ]
 
 function ClearManualExpiry({
+  vmLabel,
   isPending,
   onClear,
 }: {
+  vmLabel: string
   isPending: boolean
-  onClear: () => void
+  onClear: () => Promise<unknown>
 }) {
-  const [confirmClear, setConfirmClear] = useState(false)
+  const [confirmOpen, setConfirmOpen] = useState(false)
+  const [clearError, setClearError] = useState<string | null>(null)
   return (
-    <div className='flex items-center gap-1.5'>
+    <>
       <Button
-        variant={confirmClear ? 'destructive' : 'destructive-outline'}
+        variant='destructive-outline'
         size='sm'
         disabled={isPending}
-        loading={confirmClear && isPending}
-        onClick={() => (confirmClear ? onClear() : setConfirmClear(true))}
+        onClick={() => setConfirmOpen(true)}
       >
-        {confirmClear ? '确认清除' : '清除手工日期'}
+        清除手工日期
       </Button>
-      {confirmClear ? (
-        <Button
-          variant='outline'
-          size='sm'
-          disabled={isPending}
-          onClick={() => setConfirmClear(false)}
-        >
-          取消
-        </Button>
-      ) : null}
-    </div>
+      <ConfirmDialog
+        open={confirmOpen}
+        onOpenChange={(next) => {
+          if (!next) setClearError(null)
+          setConfirmOpen(next)
+        }}
+        title='清除手工日期？'
+        desc={`将清除 ${vmLabel} 的手工日期并恢复凭证自动读取。`}
+        confirmText='确认清除'
+        destructive
+        isLoading={isPending}
+        handleConfirm={() => {
+          setClearError(null)
+          void onClear().then(
+            () => setConfirmOpen(false),
+            (err) =>
+              setClearError(err instanceof Error ? err.message : String(err))
+          )
+        }}
+      >
+        {clearError ? (
+          <p role='alert' className='text-sm text-destructive'>
+            {clearError}
+          </p>
+        ) : null}
+      </ConfirmDialog>
+    </>
   )
 }
 
@@ -94,7 +113,11 @@ export function SubscriptionExpiryDialog({
     setDateValue(subscriptionDateInputValue(vm))
   }, [open, vm, vmId])
 
-  const { mutate: saveExpiry, isPending } = useMutation({
+  const {
+    mutate: saveExpiry,
+    mutateAsync: saveExpiryAsync,
+    isPending,
+  } = useMutation({
     mutationFn: async (nextValue: string | null) => {
       if (!vm) throw new Error('missing slot')
       if (vm.gemini) {
@@ -216,8 +239,9 @@ export function SubscriptionExpiryDialog({
           {hasManual ? (
             <ClearManualExpiry
               key={vmId}
+              vmLabel={vm.name || vm.id}
               isPending={isPending}
-              onClear={() => saveExpiry(null)}
+              onClear={() => saveExpiryAsync(null)}
             />
           ) : (
             <span />

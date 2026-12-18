@@ -239,10 +239,11 @@ export function VmPackageDialog({
               size='sm'
               variant='ghost'
               disabled={!text || busy}
-              onClick={async () => {
-                if (await copyText(text)) toast.success('已复制到剪贴板')
-                else toast.error('复制失败')
-              }}
+              onClick={() =>
+                void copyText(text).then((ok) =>
+                  ok ? toast.success('已复制到剪贴板') : toast.error('复制失败')
+                )
+              }
             >
               复制
             </Button>

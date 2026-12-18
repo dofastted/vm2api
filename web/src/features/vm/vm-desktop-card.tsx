@@ -60,6 +60,7 @@ export function VmDesktopCard({
   const frameRef = useRef<HTMLDivElement>(null)
   const toolbarInputRef = useRef<HTMLInputElement>(null)
   const viewer = useRef<NoVncHandle | null>(null)
+  const pendingEscapeRef = useRef(false)
 
   const desktopKey = ['panel', 'vm', id, 'desktop'] as const
 
@@ -129,7 +130,22 @@ export function VmDesktopCard({
           if (e.ctrlKey && e.altKey && e.shiftKey && e.code === 'KeyF') {
             e.preventDefault()
             e.stopPropagation()
-            toolbarInputRef.current?.focus()
+            pendingEscapeRef.current = true
+            return
+          }
+          if (pendingEscapeRef.current && e.key.length === 1) {
+            pendingEscapeRef.current = false
+          }
+        }}
+        onKeyUpCapture={(e) => {
+          if (!pendingEscapeRef.current) return
+          if (e.code === 'KeyF') {
+            e.preventDefault()
+            e.stopPropagation()
+          }
+          if (!e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey) {
+            pendingEscapeRef.current = false
+            queueMicrotask(() => toolbarInputRef.current?.focus())
           }
         }}
       >
@@ -186,11 +202,13 @@ export function VmDesktopCard({
                 variant='outline'
                 disabled={!remoteClip}
                 title={remoteClip}
-                onClick={async () => {
-                  const ok = await copyText(remoteClip)
-                  if (ok) toast.success('已复制到本机剪贴板')
-                  else toast.error('复制失败，请手动复制预览内容')
-                }}
+                onClick={() =>
+                  void copyText(remoteClip).then((ok) =>
+                    ok
+                      ? toast.success('已复制到本机剪贴板')
+                      : toast.error('复制失败，请手动复制预览内容')
+                  )
+                }
               >
                 带回桌面剪贴板
               </Button>

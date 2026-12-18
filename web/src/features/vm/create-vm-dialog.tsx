@@ -22,7 +22,7 @@ export function CreateVmDialog({
   onOpenChange: (open: boolean) => void
   /** 预选放在哪台机器（集群页「在这台机器上新建槽」）；空 = 本机。 */
   nodeId?: string
-  returnFocusRef?: RefObject<HTMLButtonElement | null>
+  returnFocusRef?: RefObject<HTMLElement | null>
 }) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>

@@ -243,7 +243,7 @@ export function VmProxyTab(props: VmProxyTabProps) {
                   className='size-3.5'
                   aria-hidden
                 >
-                  <path d='m18.84 12.25 1.72-1.71h-.02a5 5 0 0 0-.12-7.07 5 5 0 0 0-6.95 0l-1.72 1.71M5.17 11.75l-1.71 1.71a5 5 0 0 0 .12 7.07 5 5 0 0 0 6.95 0l1.71-1.71M8 2v3M2 8h3M16 19v3M19 16h3' />
+                  <path d='m18.8 12.3 1.7-1.7a5 5 0 0 0-7-7L11.8 5.2M5.2 11.8l-1.7 1.7a5 5 0 0 0 7 7l1.7-1.7M8 2v3M2 8h3m11 11v3m3-3h3' />
                 </svg>
                 解绑代理
               </Button>

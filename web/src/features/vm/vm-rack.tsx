@@ -134,6 +134,7 @@ export function VmRack({
   showSlotCode = true,
   theme = 'default',
   onCreate,
+  creating,
   selection,
 }: {
   vms: Vm[]
@@ -143,6 +144,7 @@ export function VmRack({
   showSlotCode?: boolean
   theme?: VmPageTheme
   onCreate?: () => void
+  creating?: boolean
   selection?: VmBatchSelection
 }) {
   // 倒计时精度到分钟即可；整个机架共用一个时钟，不在每块刀片各起计时器。
@@ -255,13 +257,15 @@ export function VmRack({
             <div className='flex justify-end px-4 pb-3'>
               <button
                 type='button'
+                disabled={creating}
+                aria-busy={creating || undefined}
                 onClick={onCreate}
                 className={cn(
-                  'inline-flex h-7 items-center gap-1.5 rounded-lg border border-dashed px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:h-9 pointer-coarse:px-3'
+                  'inline-flex h-7 items-center gap-1.5 rounded-lg border border-dashed px-2.5 text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground disabled:opacity-60 pointer-coarse:h-9 pointer-coarse:px-3'
                 )}
               >
                 <Plus className='size-3.5' aria-hidden='true' />
-                创建槽位
+                {creating ? '加载中…' : '创建槽位'}
               </button>
             </div>
           ) : null}

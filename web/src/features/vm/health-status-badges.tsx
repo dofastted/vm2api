@@ -54,7 +54,7 @@ function stopAndOpen(e: MouseEvent<HTMLButtonElement>, onOpen: () => void) {
 }
 
 const PILL_CLS =
-  'inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-[4px] border px-1.5 py-px text-[10.5px] leading-[1.4] font-semibold transition-colors'
+  'inline-flex min-h-6 min-w-6 shrink-0 cursor-pointer items-center justify-center gap-1 rounded-[4px] border px-1.5 py-px text-[10.5px] leading-[1.4] font-semibold transition-colors pointer-coarse:min-h-11 pointer-coarse:min-w-11'
 
 function pillToneClass(tone: 'warn' | 'caution' | 'bad' | 'neutral'): string {
   switch (tone) {
@@ -516,26 +516,30 @@ export function HealthEvidenceDialog({
 
           {showRecover || showUnban ? (
             <div className='mt-2 flex flex-wrap items-center justify-end gap-2 border-t pt-3'>
-              {(
-                [
-                  ['recover', showRecover, RefreshCw, '一键恢复'],
-                  ['unban', showUnban, ShieldAlert, '强制解封'],
-                ] as const
-              ).map(([k, visible, Icon, label]) =>
-                visible ? (
-                  <Button
-                    key={k}
-                    size='sm'
-                    variant='destructive-outline'
-                    disabled={busy !== null}
-                    loading={busy === k}
-                    onClick={() => setConfirmStep(k)}
-                  >
-                    <Icon className='mr-1.5 size-3.5' aria-hidden />
-                    {label}
-                  </Button>
-                ) : null
-              )}
+              {showRecover ? (
+                <Button
+                  size='sm'
+                  variant='destructive-outline'
+                  disabled={busy !== null}
+                  loading={busy === 'recover'}
+                  onClick={() => setConfirmStep('recover')}
+                >
+                  <RefreshCw className='mr-1.5 size-3.5' aria-hidden />
+                  一键恢复
+                </Button>
+              ) : null}
+              {showUnban ? (
+                <Button
+                  size='sm'
+                  variant='destructive-outline'
+                  disabled={busy !== null}
+                  loading={busy === 'unban'}
+                  onClick={() => setConfirmStep('unban')}
+                >
+                  <ShieldAlert className='mr-1.5 size-3.5' aria-hidden />
+                  强制解封
+                </Button>
+              ) : null}
             </div>
           ) : null}
         </DialogContent>
@@ -546,15 +550,13 @@ export function HealthEvidenceDialog({
         title={isUnban ? '强制解封账号？' : '一键恢复调度？'}
         desc={
           isUnban
-            ? `清除 ${vm.id} 封禁并恢复调度，无效会再触发。`
-            : `清除 ${vm.id} 冷却与熔断限制并恢复调度。`
+            ? `清除 ${vm.id} 封禁并恢复调度。`
+            : `清除 ${vm.id} 冷却与熔断并恢复调度。`
         }
         confirmText={isUnban ? '确认解封' : '确认恢复'}
         destructive
         isLoading={busy !== null}
-        handleConfirm={() => {
-          if (confirmStep) void runAction(isUnban)
-        }}
+        handleConfirm={() => void runAction(isUnban)}
       >
         {errBanner}
       </ConfirmDialog>

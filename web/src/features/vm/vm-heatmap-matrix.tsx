@@ -5,6 +5,7 @@ import {
   type CSSProperties,
   type KeyboardEvent,
   type MouseEvent,
+  type ReactElement,
 } from 'react'
 import type { UsageAccountRow } from '@/types/panel-usage'
 import type { Vm } from '@/types/panel-vm'
@@ -102,6 +103,21 @@ import { windowTiming } from '@/features/vm/window-timing'
 
 const HEAT_ICON_BTN =
   'relative z-[1] inline-grid size-6 shrink-0 place-items-center rounded-[5px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground pointer-coarse:size-8 pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+
+function HeatTip({
+  label,
+  children,
+}: {
+  label: string
+  children: ReactElement
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>{children}</TooltipTrigger>
+      <TooltipContent>{label}</TooltipContent>
+    </Tooltip>
+  )
+}
 
 const SLOT_HEIGHT: Record<SlotState, string> = {
   ok: '55%',
@@ -240,80 +256,60 @@ export function HeatQuotaTile({
   const lb = WINDOW_SHORT[windowKey] ?? w?.label
   const heightCls = compact ? 'h-[20px]' : 'h-[22px]'
 
-  if (!w) {
-    if (vm.gemini?.auth_method === 'api_key') {
-      return (
-        <div
-          data-heat-quota={windowKey}
-          className={cn('vm-heat-q vm-heat-q-na', heightCls)}
-          title='API Key 按量计费，无订阅额度窗口'
-        >
-          {showLabel ? (
-            <span className='font-sans text-[9.5px] font-semibold text-muted-foreground'>
-              {lb}
+  const labelNode = showLabel ? (
+    <span className='font-sans text-[9.5px] font-semibold text-muted-foreground'>
+      {lb}
+    </span>
+  ) : null
+
+  if (!w || w.note || w.pct == null) {
+    const apiKey = !w && vm.gemini?.auth_method === 'api_key'
+    const cls = !w ? 'vm-heat-q-na' : w.note ? 'vm-heat-q-warn' : 'vm-heat-q-un'
+    const title = !w
+      ? apiKey
+        ? 'API Key 按量计费，无订阅额度窗口'
+        : `这个档位没有 ${lb} 窗口`
+      : w.note || `${lb} 尚未探测`
+    return (
+      <div
+        data-heat-quota={windowKey}
+        className={cn('vm-heat-q', cls, heightCls)}
+        style={w?.note ? ({ '--p': 80 } as CSSProperties) : undefined}
+        title={title}
+      >
+        {w?.note ? (
+          showLabel ? (
+            <span className='font-sans text-[9.5px] font-semibold'>{lb}</span>
+          ) : null
+        ) : (
+          labelNode
+        )}
+        {!w ? (
+          <span
+            className={cn(
+              'font-sans text-[10.5px] text-[color:var(--text-tertiary)]',
+              !apiKey && 'min-w-0 truncate'
+            )}
+          >
+            {apiKey ? '按量' : '不适用'}
+          </span>
+        ) : w.note ? (
+          <>
+            <span className='truncate font-sans text-[10.5px] font-semibold text-foreground'>
+              {w.note}
             </span>
-          ) : null}
-          <span className='font-sans text-[10.5px] text-[color:var(--text-tertiary)]'>
-            按量
-          </span>
-        </div>
-      )
-    }
-    return (
-      <div
-        data-heat-quota={windowKey}
-        className={cn('vm-heat-q vm-heat-q-na', heightCls)}
-        title={`这个档位没有 ${lb} 窗口`}
-      >
-        {showLabel ? (
-          <span className='font-sans text-[9.5px] font-semibold text-muted-foreground'>
-            {lb}
-          </span>
-        ) : null}
-        <span className='min-w-0 truncate font-sans text-[10.5px] text-[color:var(--text-tertiary)]'>
-          不适用
-        </span>
-      </div>
-    )
-  }
-
-  if (w.note) {
-    return (
-      <div
-        data-heat-quota={windowKey}
-        className={cn('vm-heat-q vm-heat-q-warn', heightCls)}
-        style={{ '--p': 80 } as CSSProperties}
-        title={w.note}
-      >
-        {showLabel ? (
-          <span className='font-sans text-[9.5px] font-semibold'>{lb}</span>
-        ) : null}
-        <span className='truncate font-sans text-[10.5px] font-semibold text-foreground'>
-          {w.note}
-        </span>
-        <span className='vm-heat-q-bar' aria-hidden='true'>
-          <i />
-        </span>
-      </div>
-    )
-  }
-
-  if (w.pct == null) {
-    return (
-      <div
-        data-heat-quota={windowKey}
-        className={cn('vm-heat-q vm-heat-q-un', heightCls)}
-        title={`${lb} 尚未探测`}
-      >
-        {showLabel ? (
-          <span className='font-sans text-[9.5px] font-semibold text-muted-foreground'>
-            {lb}
-          </span>
-        ) : null}
-        <span className='font-sans text-muted-foreground'>—</span>
-        <span className='ml-auto min-w-0 truncate font-sans text-[10px] text-muted-foreground'>
-          未探测
-        </span>
+            <span className='vm-heat-q-bar' aria-hidden='true'>
+              <i />
+            </span>
+          </>
+        ) : (
+          <>
+            <span className='font-sans text-muted-foreground'>—</span>
+            <span className='ml-auto min-w-0 truncate font-sans text-[10px] text-muted-foreground'>
+              未探测
+            </span>
+          </>
+        )}
       </div>
     )
   }
@@ -525,19 +521,16 @@ function HeatCard({
             />
           </span>
         ) : (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button
-                type='button'
-                onClick={onOpenDetail}
-                aria-label={`打开 ${m.displayName} 详情页`}
-                className={cn(HEAT_ICON_BTN, '-ml-[5px] pointer-coarse:ml-0')}
-              >
-                <ExternalLink className='size-3.5' />
-              </button>
-            </TooltipTrigger>
-            <TooltipContent>打开详情页（Shift+Enter）</TooltipContent>
-          </Tooltip>
+          <HeatTip label='打开详情页（Shift+Enter）'>
+            <button
+              type='button'
+              onClick={onOpenDetail}
+              aria-label={`打开 ${m.displayName} 详情页`}
+              className={cn(HEAT_ICON_BTN, '-ml-[5px] pointer-coarse:ml-0')}
+            >
+              <ExternalLink className='size-3.5' />
+            </button>
+          </HeatTip>
         )}
         <span
           className={cn(
@@ -614,28 +607,23 @@ function HeatCard({
         >
           {fmtUsd(m.spend, 2)}
         </b>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <button
-              type='button'
-              aria-expanded={open}
-              aria-controls={detailId}
-              aria-label={`${open ? '收起' : '展开'} ${m.displayName} 明细`}
-              onClick={onToggle}
-              className={HEAT_ICON_BTN}
-            >
-              <ChevronDown
-                className={cn(
-                  'size-3.5 transition-transform duration-150 motion-reduce:transition-none',
-                  open && 'rotate-180'
-                )}
-              />
-            </button>
-          </TooltipTrigger>
-          <TooltipContent>
-            {open ? '收起明细（Enter）' : '展开明细（Enter）'}
-          </TooltipContent>
-        </Tooltip>
+        <HeatTip label={open ? '收起明细（Enter）' : '展开明细（Enter）'}>
+          <button
+            type='button'
+            aria-expanded={open}
+            aria-controls={detailId}
+            aria-label={`${open ? '收起' : '展开'} ${m.displayName} 明细`}
+            onClick={onToggle}
+            className={HEAT_ICON_BTN}
+          >
+            <ChevronDown
+              className={cn(
+                'size-3.5 transition-transform duration-150 motion-reduce:transition-none',
+                open && 'rotate-180'
+              )}
+            />
+          </button>
+        </HeatTip>
         <VmActionMenu
           vm={vm}
           className='relative z-[1] pointer-coarse:size-8'

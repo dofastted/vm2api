@@ -224,7 +224,7 @@ function CodexPhysicalFeaturesCard({
               open={resetDialogOpen}
               onOpenChange={setResetDialogOpen}
               title='确认重置硬件指纹？'
-              desc={`将为 Codex 槽位「${vm.name || vm.id}」重新生成一套全新的原生 ${platformLabel} (${machineArch}) 电脑特征（hostname、MAC 地址、系统发行版与硬件标识）及新的 installation_id，并同步到宿主机 Codex 内核；已绑定的 OAuth 凭证、出口代理与统计保持不变。`}
+              desc={`将为 ${vm.name || vm.id} 重抽 ${platformLabel} (${machineArch}) 指纹与 installation_id 并同步内核；凭证、代理与统计保留。`}
               confirmText='确认重置'
               destructive
               isLoading={resetting}

@@ -371,18 +371,21 @@ export function buildVmTableGridTemplate(
   colWidths: Readonly<Record<string, number>> = {},
   accountCol = false,
   order: readonly string[] = DEFAULT_COL_ORDER,
-  mobile = false
+  mobile = false,
+  coarse = false
 ): string {
   const firstTrack = mobile
     ? `${FIRST_COL_MOBILE_WIDTH}px`
     : firstColWidth == null
       ? `minmax(${FIRST_COL_DEFAULT_MIN}px,max-content)`
       : `${clampFirstColWidth(firstColWidth)}px`
-  const prefix = selection ? '34px 34px' : '34px'
+  const pre = coarse ? '44px' : '34px'
+  const trail = coarse ? '96px' : '56px'
+  const prefix = selection ? `${pre} ${pre}` : pre
   const tracks = visibleColOrder(order, accountCol).map((id) =>
     colTrack(id, colWidths)
   )
-  return `${prefix} ${firstTrack} ${tracks.join(' ')} 56px`
+  return `${prefix} ${firstTrack} ${tracks.join(' ')} ${trail}`
 }
 
 export function buildVmTableMinWidth(
@@ -1314,7 +1317,7 @@ function ProdCell({
           }
         }}
         className={cn(
-          'flex min-h-6 cursor-pointer items-center text-left hover:underline focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11',
+          'flex min-h-6 min-w-6 cursor-pointer items-center text-left hover:underline focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 pointer-coarse:min-w-11',
           truncatePrimary
             ? cn('min-w-0', (email || mobile || vm.gemini) && 'flex-1')
             : 'shrink-0'
@@ -1891,6 +1894,12 @@ function ColResizer({
   id,
   width,
   resizing,
+  min = DATA_COL_MIN_WIDTH,
+  max = DATA_COL_MAX_WIDTH,
+  valueNow,
+  label = '拖拽调整该列宽度，双击或按 Home 键恢复默认',
+  title = '拖拽调整列宽；双击或按 Home 恢复默认',
+  activeBar = width != null,
   onPointerDown,
   onReset,
   onKeyDown,
@@ -1898,6 +1907,12 @@ function ColResizer({
   id: string
   width?: number
   resizing: boolean
+  min?: number
+  max?: number
+  valueNow?: number
+  label?: string
+  title?: string
+  activeBar?: boolean
   onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => void
   onReset: () => void
   onKeyDown: (e: KeyboardEvent<HTMLDivElement>) => void
@@ -1906,10 +1921,10 @@ function ColResizer({
     <div
       role='separator'
       aria-orientation='vertical'
-      aria-label='拖拽调整该列宽度，双击或按 Home 键恢复默认'
-      aria-valuemin={DATA_COL_MIN_WIDTH}
-      aria-valuemax={DATA_COL_MAX_WIDTH}
-      aria-valuenow={width ?? DATA_COL_MIN_WIDTH}
+      aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={valueNow ?? width ?? min}
       tabIndex={0}
       data-col-resizer={id}
       draggable={false}
@@ -1917,13 +1932,14 @@ function ColResizer({
         e.preventDefault()
         e.stopPropagation()
       }}
-      title='拖拽调整列宽；双击或按 Home 恢复默认'
+      title={title}
       onPointerDown={onPointerDown}
       onDoubleClick={(e) => {
         e.preventDefault()
         e.stopPropagation()
         onReset()
       }}
+      onClick={(e) => e.stopPropagation()}
       onKeyDown={onKeyDown}
       className='group/resizer absolute top-0 right-0 z-[3] flex h-full w-2.5 cursor-col-resize touch-none items-center justify-center outline-none select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
     >
@@ -1933,7 +1949,7 @@ function ColResizer({
           'h-4 w-[2px] rounded-full transition-colors duration-150 motion-reduce:transition-none',
           resizing
             ? 'h-full bg-primary'
-            : width != null
+            : activeBar
               ? 'bg-primary/60 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
               : 'bg-border/70 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
         )}
@@ -2069,22 +2085,20 @@ export function VmTable({
     return firstColWidth ?? FIRST_COL_DEFAULT_MIN
   }
 
-  const onResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+  const startColDrag = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    startWidth: number,
+    applyWidth: (next: number) => void
+  ) => {
     e.preventDefault()
     e.stopPropagation()
     dragCleanupRef.current?.()
     const startX = e.clientX
-    const startWidth = measureFirstCol()
     const scale = zoom / 100 || 1
     setResizing(true)
     e.currentTarget.setPointerCapture?.(e.pointerId)
-
-    const onMove = (ev: PointerEvent) => {
-      const next = clampFirstColWidth(
-        startWidth + (ev.clientX - startX) / scale
-      )
-      setFirstColWidth(next)
-    }
+    const onMove = (ev: PointerEvent) =>
+      applyWidth(startWidth + (ev.clientX - startX) / scale)
     const finish = () => {
       setResizing(false)
       window.removeEventListener('pointermove', onMove)
@@ -2098,11 +2112,10 @@ export function VmTable({
     dragCleanupRef.current = finish
   }
 
-  const onResizeDoubleClick = (e: MouseEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    e.stopPropagation()
-    setFirstColWidth(null)
-  }
+  const onResizePointerDown = (e: ReactPointerEvent<HTMLDivElement>) =>
+    startColDrag(e, measureFirstCol(), (w) =>
+      setFirstColWidth(clampFirstColWidth(w))
+    )
 
   const onResizeKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     const result = nextFirstColWidthForKey(
@@ -2121,10 +2134,6 @@ export function VmTable({
     key: string,
     e: ReactPointerEvent<HTMLDivElement>
   ) => {
-    e.preventDefault()
-    e.stopPropagation()
-    dragCleanupRef.current?.()
-    const startX = e.clientX
     const headerCell = (e.currentTarget as HTMLElement).closest(
       '[role="columnheader"]'
     ) as HTMLElement | null
@@ -2132,26 +2141,9 @@ export function VmTable({
     const startWidth =
       dataColWidths[key] ??
       (rawWidth > 0 ? rawWidth / (zoom / 100) : DATA_COL_MIN_WIDTH)
-    const scale = zoom / 100 || 1
-    setResizing(true)
-    e.currentTarget.setPointerCapture?.(e.pointerId)
-    const onMove = (ev: PointerEvent) => {
-      setDataColWidth(
-        key,
-        clampDataColWidth(startWidth + (ev.clientX - startX) / scale)
-      )
-    }
-    const finish = () => {
-      setResizing(false)
-      window.removeEventListener('pointermove', onMove)
-      window.removeEventListener('pointerup', finish)
-      window.removeEventListener('pointercancel', finish)
-      dragCleanupRef.current = null
-    }
-    window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', finish)
-    window.addEventListener('pointercancel', finish)
-    dragCleanupRef.current = finish
+    startColDrag(e, startWidth, (w) =>
+      setDataColWidth(key, clampDataColWidth(w))
+    )
   }
 
   const onDataColResizeKeyDown = (
@@ -2183,12 +2175,7 @@ export function VmTable({
     })
   const toggle = (id: string) => setOpen(id, !expanded.has(id))
   const runRowAction = (e: { shiftKey?: boolean }, vm: Vm) => {
-    if (
-      typeof window !== 'undefined' &&
-      String(window.getSelection?.() ?? '')
-    ) {
-      return
-    }
+    if (String(globalThis.getSelection?.() ?? '')) return
     if (selection) {
       selection.onToggle(vm.id, Boolean(e.shiftKey))
       return
@@ -2211,26 +2198,23 @@ export function VmTable({
     if (e.key === 'Escape' && expanded.has(vm.id)) {
       e.preventDefault()
       setOpen(vm.id, false)
-      ;(
-        e.currentTarget.querySelector(
-          '[data-vm-row-trigger]'
-        ) as HTMLElement | null
-      )?.focus()
+      e.currentTarget
+        .querySelector<HTMLElement>('[data-vm-row-trigger]')
+        ?.focus()
       return
     }
     if (
       (e.key === 'ArrowDown' || e.key === 'ArrowUp') &&
       target.hasAttribute('data-vm-row-trigger')
     ) {
-      const table = e.currentTarget.closest('[role="table"]')
-      const triggers = table
-        ? Array.from(
-            table.querySelectorAll<HTMLElement>('[data-vm-row-trigger]')
-          )
-        : []
-      const idx = triggers.indexOf(target)
-      if (idx < 0) return
-      const next = triggers[idx + (e.key === 'ArrowDown' ? 1 : -1)]
+      const list = [
+        ...(e.currentTarget
+          .closest('[role="table"]')
+          ?.querySelectorAll<HTMLElement>('[data-vm-row-trigger]') ?? []),
+      ]
+      const idx = list.indexOf(target)
+      const next =
+        idx >= 0 ? list[idx + (e.key === 'ArrowDown' ? 1 : -1)] : undefined
       if (next) {
         e.preventDefault()
         next.focus()
@@ -2238,6 +2222,22 @@ export function VmTable({
     }
   }
 
+  const [coarse, setCoarse] = useState(false)
+  useEffect(() => {
+    const mq = window.matchMedia?.('(pointer: coarse)')
+    if (!mq) return
+    const sync = () => setCoarse(mq.matches)
+    sync()
+    mq.addEventListener?.('change', sync)
+    return () => mq.removeEventListener?.('change', sync)
+  }, [])
+
+  const detailLeft = selection
+    ? 'left-[34px] pointer-coarse:left-[44px]'
+    : 'left-0'
+  const firstLeft = selection
+    ? 'left-[68px] pointer-coarse:left-[88px]'
+    : 'left-[34px] pointer-coarse:left-[44px]'
   const stickyLeft = 'sticky z-[2] bg-[var(--row-bg)]'
   // 账号、出口单独成列只在「次要信息常显」时；不常显时不占槽位格宽度。
   const accountCol = pinSec
@@ -2250,7 +2250,8 @@ export function VmTable({
     dataColWidths,
     accountCol,
     colOrder,
-    isMobile
+    isMobile,
+    coarse
   )
   const tableMinWidth = buildVmTableMinWidth(
     Boolean(selection),
@@ -2395,10 +2396,7 @@ export function VmTable({
                 />
               </div>
             ) : null}
-            <div
-              role='columnheader'
-              className={cn(stickyLeft, selection ? 'left-[34px]' : 'left-0')}
-            >
+            <div role='columnheader' className={cn(stickyLeft, detailLeft)}>
               <span className='sr-only'>详情页</span>
             </div>
             <div
@@ -2406,41 +2404,27 @@ export function VmTable({
               role='columnheader'
               className={cn(
                 stickyLeft,
-                selection ? 'left-[68px]' : 'left-[34px]',
+                firstLeft,
                 'flex items-center justify-between border-r border-[color:var(--hairline)]',
                 isMobile ? 'px-1.5' : 'pr-3 pl-2'
               )}
             >
               <span className='truncate'>槽位</span>
               {!isMobile ? (
-                <div
-                  role='separator'
-                  aria-orientation='vertical'
-                  aria-label='拖拽调整首列宽度，双击或按 Home 键恢复完整显示'
-                  aria-valuemin={FIRST_COL_MIN_WIDTH}
-                  aria-valuemax={FIRST_COL_MAX_WIDTH}
-                  aria-valuenow={firstColWidth ?? FIRST_COL_DEFAULT_MIN}
-                  tabIndex={0}
-                  data-col-resizer='first'
+                <ColResizer
+                  id='first'
+                  width={firstColWidth ?? undefined}
+                  resizing={resizing}
+                  min={FIRST_COL_MIN_WIDTH}
+                  max={FIRST_COL_MAX_WIDTH}
+                  valueNow={firstColWidth ?? FIRST_COL_DEFAULT_MIN}
+                  label='拖拽调整首列宽度，双击或按 Home 键恢复完整显示'
                   title='拖拽调整首列宽度；双击或按 Home 恢复完整显示'
+                  activeBar={customWidth}
                   onPointerDown={onResizePointerDown}
-                  onDoubleClick={onResizeDoubleClick}
+                  onReset={() => setFirstColWidth(null)}
                   onKeyDown={onResizeKeyDown}
-                  onClick={(e) => e.stopPropagation()}
-                  className='group/resizer absolute top-0 right-0 z-[3] flex h-full w-2.5 cursor-col-resize touch-none items-center justify-center outline-none select-none focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring'
-                >
-                  <span
-                    aria-hidden
-                    className={cn(
-                      'h-4 w-[2px] rounded-full transition-colors duration-150 motion-reduce:transition-none',
-                      resizing
-                        ? 'h-full bg-primary'
-                        : customWidth
-                          ? 'bg-primary/60 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
-                          : 'bg-border/70 group-hover/resizer:h-full group-hover/resizer:bg-primary group-focus-visible/resizer:h-full group-focus-visible/resizer:bg-primary'
-                    )}
-                  />
-                </div>
+                />
               ) : null}
             </div>
             {visibleCols.map((c) => {
@@ -2691,7 +2675,7 @@ export function VmTable({
                             onClick={(e) => onRowClick(e, vm)}
                             onKeyDown={(e) => onRowKeyDown(e, vm)}
                             className={cn(
-                              'group relative col-span-full grid cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] [--row-bg:var(--card)]',
+                              'group relative col-span-full grid cursor-pointer grid-cols-subgrid border-b border-[color:var(--hairline)] bg-[var(--row-bg)] [--row-bg:var(--card)] pointer-coarse:h-12',
                               isOps ? 'h-[32px]' : 'h-[38px]',
                               isOps
                                 ? 'hover:[--row-bg:var(--ops-row-hover)]'
@@ -2730,9 +2714,8 @@ export function VmTable({
                               role='cell'
                               className={cn(
                                 stickyLeft,
-                                selection
-                                  ? 'left-[34px] flex items-center justify-center'
-                                  : 'left-0 flex items-center justify-center',
+                                detailLeft,
+                                'flex items-center justify-center',
                                 !selection &&
                                   max &&
                                   'shadow-[inset_2px_0_0_var(--tier-max-border)]',
@@ -2745,9 +2728,7 @@ export function VmTable({
                                 type='button'
                                 size='icon'
                                 variant='ghost'
-                                className={cn(
-                                  'size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
-                                )}
+                                className='size-6 text-muted-foreground hover:text-foreground pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11'
                                 title='打开详情页（Shift+Enter）'
                                 aria-label={`打开 ${vm.id} 详情页`}
                                 onClick={() => actions.openDetail(vm)}
@@ -2759,7 +2740,7 @@ export function VmTable({
                               role='cell'
                               className={cn(
                                 stickyLeft,
-                                selection ? 'left-[68px]' : 'left-[34px]',
+                                firstLeft,
                                 'flex min-w-0 items-center overflow-hidden border-r border-[color:var(--hairline)] whitespace-nowrap',
                                 isMobile ? 'gap-1 px-1.5' : 'gap-1.5 px-2',
                                 dim && 'opacity-50'
@@ -2804,13 +2785,13 @@ export function VmTable({
                             ))}
                             <div
                               role='cell'
-                              className='flex items-center justify-end gap-px pr-1'
+                              className='flex items-center justify-end gap-px pr-1 pointer-coarse:gap-1 pointer-coarse:pr-2'
                             >
                               <Button
                                 type='button'
                                 size='icon'
                                 variant='ghost'
-                                className='size-6 text-muted-foreground pointer-coarse:after:right-0 pointer-coarse:after:left-auto pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:translate-x-0'
+                                className='size-6 text-muted-foreground pointer-coarse:size-11 pointer-coarse:after:right-0 pointer-coarse:after:left-auto pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:translate-x-0'
                                 aria-expanded={open}
                                 aria-controls={detailId}
                                 aria-label={`${open ? '收起' : '展开'} ${vm.id} 明细`}
