@@ -778,6 +778,7 @@ fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &Re
     let email = jwt_email.or(id_email);
     let plan_type = jwt_plan.or(id_plan);
     let active_until = jwt_until.or(id_until);
+    let now_iso = CpRoutesState::now_iso();
     let _ = cp.vm_store.patch(vm_id, |rec| {
         let mut codex = match rec.get("codex") {
             Some(JsValue::Object(o)) => o.clone(),
@@ -806,7 +807,7 @@ fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &Re
         rec.remove("refresh_error");
         rec.remove("refresh_error_at");
         rec.set("codex", JsValue::Object(codex));
-        rec.set("updated_at", JsValue::String(CpRoutesState::now_iso()));
+        rec.set("updated_at", JsValue::String(now_iso.clone()));
         Patch::Mutated
     });
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -815,7 +816,7 @@ fn mirror_refreshed_codex_metadata(cp: &CpRoutesState, vm_id: &str, outcome: &Re
         handle.spawn(async move {
             match store
                 .codex_slot_runtime()
-                .clear_refresh_error(&vm_id_owned)
+                .clear_refresh_error(&vm_id_owned, &now_iso)
                 .await
             {
                 Ok(c) => {

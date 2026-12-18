@@ -111,6 +111,34 @@ fn decode_row(row: &tokio_postgres::Row) -> CodexSlotRuntimeRecord {
     }
 }
 
+const CLEAR_REFRESH_ERROR_SQL: &str = "\
+UPDATE codex_slot_runtime \
+SET refresh_error = NULL, \
+    refresh_error_at = NULL, \
+    updated_at = $2 \
+WHERE vm_id = $1 \
+  AND (refresh_error IS NOT NULL OR refresh_error_at IS NOT NULL) \
+  AND updated_at <= $2 \
+  AND (refresh_error_at IS NULL OR refresh_error_at <= $2)";
+
+const SET_REFRESH_ERROR_SQL: &str = "\
+INSERT INTO codex_slot_runtime (vm_id, refresh_error, refresh_error_at, updated_at) \
+VALUES ($1, $2, $3, $3) \
+ON CONFLICT (vm_id) DO UPDATE SET \
+  refresh_error = EXCLUDED.refresh_error, \
+  refresh_error_at = EXCLUDED.refresh_error_at, \
+  updated_at = EXCLUDED.updated_at \
+WHERE codex_slot_runtime.updated_at <= EXCLUDED.updated_at";
+
+fn resolve_refresh_error_at_iso(at_iso: &str, fallback: impl FnOnce() -> String) -> String {
+    let trimmed = at_iso.trim();
+    if trimmed.is_empty() {
+        fallback()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 pub struct CodexSlotRuntimeRepo {
     store: Store,
 }
@@ -280,23 +308,15 @@ impl CodexSlotRuntimeRepo {
         Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
     }
 
-    pub async fn clear_refresh_error(&self, vm_id: &str) -> Result<Committed<bool>> {
+    pub async fn clear_refresh_error(&self, vm_id: &str, at_iso: &str) -> Result<Committed<bool>> {
         let id = vm_id.trim();
         if id.is_empty() {
             return Ok(Committed::new(false, super::Invalidation::none()));
         }
-        let updated_at = crate::jscompat_local::iso_from_ms(self.store.now_ms());
+        let updated_at = resolve_refresh_error_at_iso(at_iso, || self.store.now_iso());
         let c = self.store.db().write().await?;
         let n = c
-            .execute(
-                "UPDATE codex_slot_runtime \
-                 SET refresh_error = NULL, \
-                     refresh_error_at = NULL, \
-                     updated_at = GREATEST(updated_at, $2) \
-                 WHERE vm_id = $1 \
-                   AND (refresh_error IS NOT NULL OR refresh_error_at IS NOT NULL)",
-                &[&id, &updated_at],
-            )
+            .execute(CLEAR_REFRESH_ERROR_SQL, &[&id, &updated_at])
             .await?;
         Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
     }
@@ -312,23 +332,51 @@ impl CodexSlotRuntimeRepo {
         if id.is_empty() || err_code.is_empty() {
             return Ok(Committed::new(false, super::Invalidation::none()));
         }
-        let at_val = if at_iso.trim().is_empty() {
-            crate::jscompat_local::iso_from_ms(self.store.now_ms())
-        } else {
-            at_iso.trim().to_owned()
-        };
+        let at_val = resolve_refresh_error_at_iso(at_iso, || self.store.now_iso());
         let c = self.store.db().write().await?;
         let n = c
-            .execute(
-                "INSERT INTO codex_slot_runtime (vm_id, refresh_error, refresh_error_at, updated_at) \
-                 VALUES ($1, $2, $3, $3) \
-                 ON CONFLICT (vm_id) DO UPDATE SET \
-                   refresh_error = EXCLUDED.refresh_error, \
-                   refresh_error_at = EXCLUDED.refresh_error_at, \
-                   updated_at = GREATEST(codex_slot_runtime.updated_at, EXCLUDED.updated_at)",
-                &[&id, &err_code, &at_val],
-            )
+            .execute(SET_REFRESH_ERROR_SQL, &[&id, &err_code, &at_val])
             .await?;
         Ok(committed_if(n > 0, n > 0, &["codex_slot_runtime"]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_error_sql_enforces_monotonic_updated_at_and_caller_timestamp() {
+        assert!(
+            SET_REFRESH_ERROR_SQL
+                .contains("WHERE codex_slot_runtime.updated_at <= EXCLUDED.updated_at"),
+            "set_refresh_error must guard ON CONFLICT updates with monotonic updated_at: {SET_REFRESH_ERROR_SQL}"
+        );
+        assert!(
+            SET_REFRESH_ERROR_SQL.contains("updated_at = EXCLUDED.updated_at"),
+            "set_refresh_error must advance updated_at monotonically via EXCLUDED.updated_at: {SET_REFRESH_ERROR_SQL}"
+        );
+        assert!(
+            CLEAR_REFRESH_ERROR_SQL.contains("AND updated_at <= $2"),
+            "clear_refresh_error must reject delayed clears older than updated_at: {CLEAR_REFRESH_ERROR_SQL}"
+        );
+        assert!(
+            CLEAR_REFRESH_ERROR_SQL
+                .contains("AND (refresh_error_at IS NULL OR refresh_error_at <= $2)"),
+            "clear_refresh_error must reject delayed clears older than refresh_error_at: {CLEAR_REFRESH_ERROR_SQL}"
+        );
+        assert!(
+            CLEAR_REFRESH_ERROR_SQL.contains("updated_at = $2"),
+            "clear_refresh_error must stamp the caller-supplied timestamp: {CLEAR_REFRESH_ERROR_SQL}"
+        );
+
+        let caller_ts = "2026-12-18T10:00:00.000Z";
+        let resolved = resolve_refresh_error_at_iso(&format!("  {caller_ts}  "), || {
+            panic!("caller-supplied timestamp must not fall back to current wall clock");
+        });
+        assert_eq!(resolved, caller_ts);
+
+        let fallback = resolve_refresh_error_at_iso("   ", || "2026-12-18T10:00:01.000Z".into());
+        assert_eq!(fallback, "2026-12-18T10:00:01.000Z");
     }
 }
