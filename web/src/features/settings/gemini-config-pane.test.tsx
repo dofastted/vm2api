@@ -19,6 +19,7 @@ import {
   DEFAULT_GOOGLE_AI_PLAN_CONFIG,
   formatTransportLabel,
   GoogleAiPlanAccountCard,
+  GoogleAiPlanConfigSection,
   normalizeGoogleAiPlanStatus,
   resolveOAuthPollOutcome,
 } from './google-ai-plan-section'
@@ -30,6 +31,12 @@ const slotFixture = vi.hoisted(() => ({
   unknown: false,
   inventoryQueryFn: null as
     ((ctx: { signal: AbortSignal }) => Promise<unknown>) | null,
+  googleAiPlanState: {
+    calls: 0,
+    isLoading: false,
+    isError: false,
+    error: null as Error | null,
+  },
 }))
 const configFixture = vi.hoisted(() => ({
   telemetry_enabled: true,
@@ -99,6 +106,22 @@ vi.mock('@tanstack/react-query', async (importOriginal) => ({
         },
         isFetching: false,
         isError: false,
+        refetch: vi.fn(),
+      }
+    }
+    if (key.includes('google-ai-plan')) {
+      slotFixture.googleAiPlanState.calls += 1
+      return {
+        data:
+          slotFixture.googleAiPlanState.isLoading ||
+          slotFixture.googleAiPlanState.isError
+            ? undefined
+            : { ok: true, runtime: 'rust', config: {} },
+        dataUpdatedAt: 1,
+        isLoading: slotFixture.googleAiPlanState.isLoading,
+        isFetching: false,
+        isError: slotFixture.googleAiPlanState.isError,
+        error: slotFixture.googleAiPlanState.error,
         refetch: vi.fn(),
       }
     }
@@ -666,6 +689,42 @@ describe('GeminiConfigPane native side-request controls', () => {
         })
       )
       value = next
+    }
+  })
+})
+
+describe('GoogleAiPlanConfigSection loading, error, and single-observer guard', () => {
+  it('uses one query observer and shows skeleton on loading and alert on error', () => {
+    slotFixture.googleAiPlanState.calls = 0
+    slotFixture.googleAiPlanState.isLoading = true
+    slotFixture.googleAiPlanState.isError = false
+    slotFixture.googleAiPlanState.error = null
+    try {
+      const loadingHtml = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+      expect(slotFixture.googleAiPlanState.calls).toBe(1)
+      expect(loadingHtml).toContain('data-slot="skeleton"')
+      expect(loadingHtml).not.toContain('启用全局官方转发')
+
+      slotFixture.googleAiPlanState.calls = 0
+      slotFixture.googleAiPlanState.isLoading = false
+      slotFixture.googleAiPlanState.isError = true
+      slotFixture.googleAiPlanState.error = new Error('gateway 502')
+      const errorHtml = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+      expect(slotFixture.googleAiPlanState.calls).toBe(1)
+      expect(errorHtml).toContain('role="alert"')
+      expect(errorHtml).toContain('gateway 502')
+      expect(errorHtml).not.toContain('启用全局官方转发')
+
+      slotFixture.googleAiPlanState.calls = 0
+      slotFixture.googleAiPlanState.isError = false
+      slotFixture.googleAiPlanState.error = null
+      const okHtml = renderToStaticMarkup(<GoogleAiPlanConfigSection />)
+      expect(slotFixture.googleAiPlanState.calls).toBe(1)
+      expect(okHtml).toContain('启用全局官方转发')
+    } finally {
+      slotFixture.googleAiPlanState.isLoading = false
+      slotFixture.googleAiPlanState.isError = false
+      slotFixture.googleAiPlanState.error = null
     }
   })
 })

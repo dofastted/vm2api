@@ -18,12 +18,14 @@ import { toast } from 'sonner'
 import { api, isApiError } from '@/lib/api'
 import { copyText } from '@/lib/clipboard'
 import { cn } from '@/lib/utils'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { SectionSkeleton } from '@/components/page-skeletons'
 import { SettingRow } from '@/components/setting-row'
 import { ChipGroup, PaneSection } from './scheduler-controls'
 
@@ -915,14 +917,59 @@ function GoogleAiPlanAccountCardBody({
  */
 export function GoogleAiPlanConfigSection() {
   const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
+  if (statusQuery.isLoading) {
+    return (
+      <div id='gemini-google-ai-plan'>
+        <SectionSkeleton titleWidth='w-56' descriptionWidth='w-80' rows={4} />
+      </div>
+    )
+  }
+  if (statusQuery.isError) {
+    return (
+      <div id='gemini-google-ai-plan'>
+        <PaneSection
+          icon={Link2}
+          title='官方转发链路（Google AI Plan / pi 协议）'
+          desc='纯 Rust 网关实现 Google Interactions API (:createPerUserQuota) 与 PKCE + ES256 DPoP 授权，可作为独立接入点使用，也支持每个 Gemini 账号独立选择官方转发或原生 CRAGGemini。'
+        >
+          <Alert variant='destructive'>
+            <AlertTitle>无法读取官方转发链路状态</AlertTitle>
+            <AlertDescription className='flex flex-wrap items-center justify-between gap-2'>
+              <span>
+                {errorMessage(statusQuery.error, '请检查控制面状态后重试')}
+              </span>
+              <Button
+                type='button'
+                size='sm'
+                variant='outline'
+                onClick={() => void statusQuery.refetch()}
+              >
+                重试
+              </Button>
+            </AlertDescription>
+          </Alert>
+        </PaneSection>
+      </div>
+    )
+  }
   if (isGoogleAiPlanUnsupported(statusQuery.data)) return null
-  return <GoogleAiPlanConfigSectionBody />
+  return (
+    <GoogleAiPlanConfigSectionBody
+      data={statusQuery.data}
+      dataUpdatedAt={statusQuery.dataUpdatedAt}
+    />
+  )
 }
 
-function GoogleAiPlanConfigSectionBody() {
+function GoogleAiPlanConfigSectionBody({
+  data,
+  dataUpdatedAt,
+}: {
+  data: unknown
+  dataUpdatedAt: number
+}) {
   const queryClient = useQueryClient()
-  const statusQuery = useQuery(googleAiPlanStatusQueryOptions())
-  const status = normalizeGoogleAiPlanStatus(statusQuery.data)
+  const status = normalizeGoogleAiPlanStatus(data)
   const serverCfg = status?.config ?? DEFAULT_GOOGLE_AI_PLAN_CONFIG
 
   const [draft, setDraft] = useState<GoogleAiPlanConfigView>(serverCfg)
@@ -933,7 +980,7 @@ function GoogleAiPlanConfigSectionBody() {
   const [creatingEnv, setCreatingEnv] = useState(false)
 
   useEffect(() => {
-    const nextStatus = normalizeGoogleAiPlanStatus(statusQuery.data)
+    const nextStatus = normalizeGoogleAiPlanStatus(data)
     if (!nextStatus) return
     setDraft(nextStatus.config)
     setHeadersJson(
@@ -942,7 +989,7 @@ function GoogleAiPlanConfigSectionBody() {
         : '{}'
     )
     setHeadersError(null)
-  }, [statusQuery.data, statusQuery.dataUpdatedAt])
+  }, [data, dataUpdatedAt])
 
   const saveMutation = useMutation({
     mutationFn: async (payload: Record<string, unknown>) =>
