@@ -2,10 +2,10 @@
 
 use super::{
     AnyUpstreamDecoder, AttemptDiagnostics, AttemptIdMap, BTreeMap, Bytes, BytesMut,
-    CanonicalStreamError, ClientOutputLimiter, ClientStreamEncoder, CodexBodyStream,
-    CollectedFlatResponse, CompactString, DebugResponseCapture, DecodeError, ExtraBillingUsage,
-    FlatResultCollector, FlatStopReason, FlatStreamEvent, FlatUsage, Instant, PersonaHideConfig,
-    PersonaResponseMaskConfig, PersonaTextStreamMasker, SseCollectionDeadline,
+    CanonicalStreamError, ClientCancelDropState, ClientOutputLimiter, ClientStreamEncoder,
+    CodexBodyStream, CollectedFlatResponse, CompactString, DebugResponseCapture, DecodeError,
+    ExtraBillingUsage, FlatResultCollector, FlatStopReason, FlatStreamEvent, FlatUsage, Instant,
+    PersonaHideConfig, PersonaResponseMaskConfig, PersonaTextStreamMasker, SseCollectionDeadline,
     SseRedactionRestorer, UpstreamStreamError, Utf8SseFrameDecoder, Value,
     apply_persona_hide_to_flat_usage, flat_stop_reason_to_log, is_context_length_exceeded_message,
     mpsc,
@@ -462,6 +462,7 @@ pub(super) fn responses_output_started(decoder: &AnyUpstreamDecoder) -> bool {
     matches!(decoder, AnyUpstreamDecoder::Responses(d) if d.has_started_output())
 }
 
+#[cfg(test)]
 pub(super) async fn hold_until_first_stream_commit(
     diagnostics: &mut AttemptDiagnostics,
     up_stream: &mut UnifiedRawStream,
@@ -470,7 +471,54 @@ pub(super) async fn hold_until_first_stream_commit(
     upstream_model: &str,
     deadline: Instant,
 ) -> Result<(Vec<FlatStreamEvent>, bool, Utf8SseFrameDecoder, Vec<u8>), CanonicalStreamError> {
+    let (evs, eof, framer, utf8_rem, _) = hold_until_first_stream_commit_with_cancel(
+        diagnostics,
+        up_stream,
+        decoder,
+        upstream_is_sse,
+        upstream_model,
+        deadline,
+        None,
+    )
+    .await?;
+    Ok((evs, eof, framer, utf8_rem))
+}
+
+pub(super) async fn hold_until_first_stream_commit_with_cancel(
+    diagnostics: &mut AttemptDiagnostics,
+    up_stream: &mut UnifiedRawStream,
+    decoder: &mut AnyUpstreamDecoder,
+    upstream_is_sse: bool,
+    upstream_model: &str,
+    deadline: Instant,
+    mut cancel_state: Option<&mut ClientCancelDropState>,
+) -> Result<
+    (
+        Vec<FlatStreamEvent>,
+        bool,
+        Utf8SseFrameDecoder,
+        Vec<u8>,
+        ExtraBillingUsage,
+    ),
+    CanonicalStreamError,
+> {
     let tokio_deadline = tokio::time::Instant::from_std(deadline);
+    let mut initial_extra_billing = ExtraBillingUsage::default();
+    let observe_events =
+        |events: &[FlatStreamEvent],
+         decoder: &AnyUpstreamDecoder,
+         extra: &ExtraBillingUsage,
+         cancel_state: &mut Option<&mut ClientCancelDropState>| {
+            if let Some(cs) = cancel_state.as_deref_mut() {
+                for ev in events {
+                    if let FlatStreamEvent::Usage(u) = ev {
+                        cs.observe_usage(u);
+                    }
+                }
+                cs.extra_billing = extra.clone();
+                cs.observe_service_tier(decoder.upstream_service_tier().as_deref());
+            }
+        };
     if !upstream_is_sse && !decoder.is_gemini() {
         // Upstream returned a full JSON response instead of SSE (e.g. non-streaming mock):
         // decode once into canonical events and deliver immediately.
@@ -503,9 +551,17 @@ pub(super) async fn hold_until_first_stream_commit(
         let body = serde_json::from_slice::<Value>(&bytes)
             .map_err(|e| decode_err(DecodeError::from(e).to_string()))?;
         diagnostics.observe_body(&body);
+        initial_extra_billing.merge_from_json(&body);
         let evs = decode_upstream_json_events(decoder, &body, upstream_model)
             .map_err(|e| decode_err(e.to_string()))?;
-        return Ok((evs, true, new_upstream_sse_framer(), Vec::new()));
+        observe_events(&evs, decoder, &initial_extra_billing, &mut cancel_state);
+        return Ok((
+            evs,
+            true,
+            new_upstream_sse_framer(),
+            Vec::new(),
+            initial_extra_billing,
+        ));
     }
 
     let mut framer = new_upstream_sse_framer();
@@ -528,6 +584,7 @@ pub(super) async fn hold_until_first_stream_commit(
         };
         match next_chunk {
             Some(Ok(chunk)) => {
+                let prev_len = buffered.len();
                 if upstream_is_sse {
                     let batch = framer
                         .push_events(&chunk)
@@ -540,6 +597,7 @@ pub(super) async fn hold_until_first_stream_commit(
                         })?;
                     for (ev_name, data) in batch {
                         diagnostics.observe_frame(ev_name.as_deref(), &data);
+                        initial_extra_billing.maybe_merge_raw_str(&data);
                         decoder
                             .decode_chunk(ev_name.as_deref(), &data, &mut buffered)
                             .map_err(|e| CanonicalStreamError {
@@ -569,11 +627,17 @@ pub(super) async fn hold_until_first_stream_commit(
                         })?;
                     }
                 }
+                observe_events(
+                    &buffered[prev_len..],
+                    decoder,
+                    &initial_extra_billing,
+                    &mut cancel_state,
+                );
 
                 // Drain the whole batch before handing off. A hosted tool can start and
                 // fail in the same chunk without producing a single flat content event.
                 if responses_output_started(decoder) {
-                    return Ok((buffered, false, framer, utf8_rem));
+                    return Ok((buffered, false, framer, utf8_rem, initial_extra_billing));
                 }
 
                 // Errors before content still go through the normal retry policy.
@@ -603,7 +667,7 @@ pub(super) async fn hold_until_first_stream_commit(
                         .iter()
                         .any(|e| !matches!(e, FlatStreamEvent::KeepAlive));
                 if has_meaningful {
-                    return Ok((buffered, false, framer, utf8_rem));
+                    return Ok((buffered, false, framer, utf8_rem, initial_extra_billing));
                 }
             }
             Some(Err(e)) => {
@@ -616,9 +680,11 @@ pub(super) async fn hold_until_first_stream_commit(
                 });
             }
             None => {
+                let prev_len = buffered.len();
                 if upstream_is_sse {
                     if let Some((ev_name, data)) = framer.finish_events() {
                         diagnostics.observe_frame(ev_name.as_deref(), &data);
+                        initial_extra_billing.maybe_merge_raw_str(&data);
                         decoder
                             .decode_chunk(ev_name.as_deref(), &data, &mut buffered)
                             .map_err(|e| CanonicalStreamError {
@@ -639,6 +705,12 @@ pub(super) async fn hold_until_first_stream_commit(
                         retryable: !responses_output_started(decoder),
                         is_context_length_exceeded: false,
                     })?;
+                observe_events(
+                    &buffered[prev_len..],
+                    decoder,
+                    &initial_extra_billing,
+                    &mut cancel_state,
+                );
                 if let Some(FlatStreamEvent::Error(err)) = buffered
                     .iter()
                     .find(|e| matches!(e, FlatStreamEvent::Error(_)))
@@ -663,7 +735,7 @@ pub(super) async fn hold_until_first_stream_commit(
                         is_context_length_exceeded: false,
                     });
                 }
-                return Ok((buffered, true, framer, utf8_rem));
+                return Ok((buffered, true, framer, utf8_rem, initial_extra_billing));
             }
         }
     }
@@ -744,6 +816,7 @@ pub(super) async fn collect_full_response_from_upstream(
     id_map: &AttemptIdMap,
     limiter: &mut Option<ClientOutputLimiter>,
     mut collection: SseCollectionDeadline,
+    cancel_state: &mut ClientCancelDropState,
 ) -> Result<
     (
         CollectedFlatResponse,
@@ -762,7 +835,8 @@ pub(super) async fn collect_full_response_from_upstream(
                       restorer: &mut SseRedactionRestorer,
                       limiter: &mut Option<ClientOutputLimiter>,
                       collector: &mut FlatResultCollector,
-                      explicit_stream_err: &mut Option<CanonicalStreamError>| {
+                      explicit_stream_err: &mut Option<CanonicalStreamError>,
+                      cancel_state: &mut ClientCancelDropState| {
         for mut ev in events {
             if limiter
                 .as_ref()
@@ -772,6 +846,14 @@ pub(super) async fn collect_full_response_from_upstream(
             }
             let mut pre_flushed = Vec::new();
             restorer.restore_stream_event(&mut ev, id_map, &mut pre_flushed);
+            for pf in &pre_flushed {
+                if let FlatStreamEvent::Usage(u) = pf {
+                    cancel_state.observe_usage(u);
+                }
+            }
+            if let FlatStreamEvent::Usage(ref u) = ev {
+                cancel_state.observe_usage(u);
+            }
             if let Some(lim) = limiter.as_mut() {
                 let mut filtered = Vec::new();
                 for pf in pre_flushed {
@@ -824,6 +906,7 @@ pub(super) async fn collect_full_response_from_upstream(
             .map_err(|e| decode_err(DecodeError::from(e).to_string()))?;
         diagnostics.observe_body(&val);
         extra_billing.merge_from_json(&val);
+        cancel_state.extra_billing = extra_billing.clone();
         if let Some(iters) = val
             .get("usage")
             .and_then(|u| u.get("iterations"))
@@ -841,8 +924,11 @@ pub(super) async fn collect_full_response_from_upstream(
             limiter,
             &mut collector,
             &mut explicit_stream_err,
+            cancel_state,
         );
-        decoder.upstream_service_tier()
+        let tier = decoder.upstream_service_tier();
+        cancel_state.observe_service_tier(tier.as_deref());
+        tier
     } else {
         let mut framer = new_upstream_sse_framer();
         let mut utf8_rem = Vec::new();
@@ -898,6 +984,7 @@ pub(super) async fn collect_full_response_from_upstream(
                             is_context_length_exceeded: false,
                         })?;
                 }
+                cancel_state.extra_billing = extra_billing.clone();
             } else {
                 utf8_rem.extend_from_slice(&chunk);
                 let valid_len = valid_utf8_prefix_len(&utf8_rem);
@@ -925,12 +1012,14 @@ pub(super) async fn collect_full_response_from_upstream(
                     collection.progress();
                 }
             }
+            cancel_state.observe_service_tier(decoder.upstream_service_tier().as_deref());
             push_batch(
                 evs,
                 &mut restorer,
                 limiter,
                 &mut collector,
                 &mut explicit_stream_err,
+                cancel_state,
             );
             if limiter
                 .as_ref()
@@ -948,6 +1037,7 @@ pub(super) async fn collect_full_response_from_upstream(
                 if let Some((ev_name, data)) = framer.finish_events() {
                     diagnostics.observe_frame(ev_name.as_deref(), &data);
                     extra_billing.maybe_merge_raw_str(&data);
+                    cancel_state.extra_billing = extra_billing.clone();
                     decoder
                         .decode_chunk(ev_name.as_deref(), &data, &mut tail_evs)
                         .map_err(|e| CanonicalStreamError {
@@ -968,12 +1058,14 @@ pub(super) async fn collect_full_response_from_upstream(
                     retryable: false,
                     is_context_length_exceeded: false,
                 })?;
+            cancel_state.observe_service_tier(decoder.upstream_service_tier().as_deref());
             push_batch(
                 tail_evs,
                 &mut restorer,
                 limiter,
                 &mut collector,
                 &mut explicit_stream_err,
+                cancel_state,
             );
         }
         decoder.upstream_service_tier()

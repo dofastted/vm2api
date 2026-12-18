@@ -643,6 +643,7 @@ pub(super) struct DecodedStreamTaskArgs {
     pub(super) generic_persona_hide: Option<PersonaHideConfig>,
     pub(super) record_prev: bool,
     pub(super) initial_events: Vec<FlatStreamEvent>,
+    pub(super) initial_extra_billing: ExtraBillingUsage,
     pub(super) decoder: AnyUpstreamDecoder,
     pub(super) encoder: Box<dyn ClientStreamEncoder>,
     pub(super) client_output_limiter: Option<ClientOutputLimiter>,
@@ -728,6 +729,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         generic_persona_hide,
         record_prev,
         initial_events,
+        initial_extra_billing,
         mut decoder,
         mut encoder,
         mut client_output_limiter,
@@ -839,7 +841,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut restorer = SseRedactionRestorer::new();
     let mut mask_state = GenericStreamMaskState::new(generic_persona_mask, generic_persona_hide);
     let mut usage = FlatUsage::default();
-    let mut extra_billing = ExtraBillingUsage::default();
+    let mut extra_billing = initial_extra_billing;
     let mut collector = record_prev.then(FlatResultCollector::new);
     let mut truncated = false;
     let mut saw_error_event = false;
@@ -1089,6 +1091,17 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                             tap.push_bytes(&frozen);
                         }
                         if tx.send(frozen).await.is_err() {
+                            up_stream.take();
+                            if target_channel == TargetChannel::GeminiCrag && !is_gemini_compact {
+                                clear_gemini_continuation_ids(
+                                    &gemini_cont_store,
+                                    decoder
+                                        .gemini_provider_result_meta()
+                                        .and_then(|m| m.conversation_id.as_deref()),
+                                    outbound_session_clone.as_deref(),
+                                    &stream_continuation_call_ids,
+                                );
+                            }
                             let _ = lease_guard.release_aborted(Some("client_disconnected".into()));
                             let mut cancel_usage = mask_state.raw_usage;
                             if limiter_triggered && usage.output_tokens.is_some() {
