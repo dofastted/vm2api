@@ -1,7 +1,6 @@
 import { type ComponentProps, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Link } from '@tanstack/react-router'
-import { ArrowRight, Plus, RefreshCw, X } from 'lucide-react'
+import { Plus, RefreshCw, X } from 'lucide-react'
 import { consumeSubmitEnter } from '@/lib/submit-enter'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -25,7 +24,6 @@ type Obj = Record<string, unknown>
 
 type HealthPaneProps = {
   title: string
-  failover: Obj
   healthProbe: Obj | undefined
   compatibility: Obj
   onHealthProbeChange: (next: Obj) => void
@@ -326,7 +324,6 @@ function DeferredIntInput({
 export function HealthPane(props: HealthPaneProps) {
   const {
     title,
-    failover,
     healthProbe,
     compatibility,
     onHealthProbeChange,
@@ -449,7 +446,6 @@ export function HealthPane(props: HealthPaneProps) {
         probe={probe}
         onProbeReplace={onHealthProbeChange}
       />
-      <SignatureRepairCard failover={failover} />
     </>
   )
 }
@@ -1402,41 +1398,5 @@ function ModelSnapshotRow({
         ) : null}
       </div>
     </div>
-  )
-}
-
-function SignatureRepairCard({ failover }: { failover: Obj }) {
-  // 默认值在 gateway HEAD 与工作区之间相反（!== false vs === true），
-  // 所以不硬编码默认态，严格按 GET /routing 的实际值回显。
-  const enabled = failover.signature_repair === true
-  return (
-    <Card>
-      <CardHeader className='flex flex-row items-center justify-between gap-3'>
-        <CardTitle>签名修复</CardTitle>
-        <Badge variant={enabled ? 'default' : 'secondary'}>
-          {enabled ? '当前：已开启' : '当前：已关闭'}
-        </Badge>
-      </CardHeader>
-      <CardContent className='space-y-3'>
-        <div className='space-y-1 text-sm text-muted-foreground'>
-          <p>
-            上游因思考签名返回 400
-            时，清理思考历史后重试一次；最终结果取决于重试。
-          </p>
-          <p>
-            关闭自动修复时不因签名错误重试。入站和切槽时是否保留历史签名，请在「设置
-            → 思考签名」中分别配置。
-          </p>
-        </div>
-        <Link
-          to='/settings/$tab'
-          params={{ tab: 'thinking-signatures' }}
-          className='inline-flex items-center gap-1 text-xs font-medium text-primary underline-offset-4 hover:underline'
-        >
-          前往「设置 → 思考签名」调整
-          <ArrowRight className='size-3' aria-hidden />
-        </Link>
-      </CardContent>
-    </Card>
   )
 }

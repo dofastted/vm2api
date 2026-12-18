@@ -510,7 +510,6 @@ export function SettingsPage() {
               {tab === 'health' ? (
                 <HealthPane
                   title={SETTINGS_TAB_LABELS[tab]}
-                  failover={failover}
                   healthProbe={
                     draft.health_probe as Record<string, unknown> | undefined
                   }
