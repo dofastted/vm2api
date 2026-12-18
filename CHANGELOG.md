@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.0.230 — 2026-12-19
+
+- **KVM 槽位能造出真正的 macOS 电脑**（#4630）：kin-computer 升级后，KVM + macOS 槽会拿到完整的 Mac 身份（机型、序列号、固件，以及 `sw_vers`、`sysctl`、`ioreg` 等命令的输出），不再悄悄退回 Linux。Docker 的 macOS 槽也可以选 Apple 芯片或 Intel，并支持自定义电脑规格和真机库。现有 Linux、Windows 槽的身份完全不变。
+- **调度策略真正生效**（#4626）：平衡、填充、缓存优先三种策略不再被「剩余额度最多」抢先，新会话不会再挤到同一个账号上。Gemini 和新建的命名池默认「跟随全局」，改全局策略对它们也生效。
+- **新增 Gemini Helium 模型**（#4628）：Gemini 账号可以用 `gemini-helium`（别名 `gemini-4-helium`），支持五档思考强度，自带计价。已有部署会自动补上这个模型，不覆盖自定义修改。
+- **冷启动的 Claude 槽不再一直卡在「额度用尽」**（#4623）：上游拒绝 5H 却没给重置时间时，等待结束后槽位会自动回到调度，不用再手动刷新。
+- **Codex 槽诊断不会被别的内核蒙混过关**（#4624）：没有共享 socket 时也会校验内核确实属于本槽；诊断和推理用同一套规则找内核地址，配错的槽不会再被当成健康。
+- **自定义电脑规格校验更严**（#4617）：模板没写最低 macOS 版本时，按机型的真实下限检查；字段名和值一样过敏感信息筛查；建槽中途取消或失败会干净回滚；规格库损坏时不能再被读取或清空。
+- **号池、代理、集群页操作统一**（#4615）：按钮层级一致，危险操作要二次确认，键盘和读屏都能操作，正在编辑的内容不会被刷新冲掉。
+- **升级说明**：槽位载荷换成 `payload-2026.12.19-kin-computer-3`，只换了 kin-computer，镜像启动时会自动刷新 `bin/kin-computer`。已建好的槽保持原身份；想让已有的 KVM macOS 槽变成真 Mac，需要重建它的电脑。CRAG 仍为 `6.0.34`，CRAGGemini 仍为 `0.6.48`。无数据库迁移，无破坏性变更。
+
 ## 2.0.229 — 2026-12-19
 
 - **Gemini accounts flagged for Google verification now show the verification link** (#4594): when Google returns 403 `VALIDATION_REQUIRED`, the verification or appeal link comes all the way through to the panel and the error response, so you no longer see only a generic error or a stale "available" status.
