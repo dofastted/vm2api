@@ -109,6 +109,17 @@ export function ReportView({ report }: { report: ComputerDatabaseReport }) {
   )
 }
 
+/** 「校验并预览」：干跑按所选导入方式判定（满库选「按系统替换」不会被当成追加误禁）。 */
+export function validateDatabaseImport(req: {
+  content: string
+  mode: DatabaseImportMode
+}): Promise<ComputerDatabaseReport> {
+  return api<ComputerDatabaseReport>('/api/panel/computer-databases/validate', {
+    method: 'POST',
+    body: JSON.stringify(databaseImportBody(req)),
+  })
+}
+
 function useInvalidateDatabase() {
   const qc = useQueryClient()
   return () =>
@@ -151,12 +162,17 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
   }
 
   const validate = useMutation({
-    mutationFn: async (req: { id: number; key: string; content: string }) => ({
+    mutationFn: async (req: {
+      id: number
+      key: string
+      content: string
+      mode: DatabaseImportMode
+    }) => ({
       req,
-      report: await api<ComputerDatabaseReport>(
-        '/api/panel/computer-databases/validate',
-        { method: 'POST', body: JSON.stringify({ content: req.content }) }
-      ),
+      report: await validateDatabaseImport({
+        content: req.content,
+        mode: req.mode,
+      }),
     }),
     onSuccess: ({ req, report: r }) => {
       if (
@@ -183,6 +199,7 @@ function DatabaseImport({ onDone }: { onDone: () => void }) {
       id: latestRequest.current,
       key: currentKey,
       content,
+      mode,
     })
   }
 

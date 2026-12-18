@@ -453,6 +453,10 @@ impl CreateEnv for IdentityCreateEnv {
         self.host.sync_slot_display_name(id, provider, display_name)
     }
 
+    fn release_slot(&self, id: &str, provider: &str) {
+        self.host.release_slot(id, provider)
+    }
+
     fn ensure_profile(&self, vm: &mut JsObject) {
         super::profile::ensure_new_slot_machine_profile(
             vm,
