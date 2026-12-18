@@ -1435,6 +1435,126 @@ async fn assert_ineligible_standby_keeps_fifo_wait(live_allowlist: bool) {
 }
 
 #[tokio::test]
+async fn claude_spill_reuses_stand_in_without_repeating_the_gate_wait() {
+    let engine = build_two_node_engine();
+    let request = |id: &str| make_req(id, "pool_1", ModelFamily::Claude, "busy-session");
+    let release = |lease_id| {
+        engine.release(ReleaseRequest {
+            lease_id,
+            outcome: ReleaseOutcome::Ok,
+            ..Default::default()
+        });
+    };
+    let holder = engine.acquire(request("holder")).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: holder.lease_id.clone(),
+    });
+    let first = tokio::time::timeout(Duration::from_secs(4), engine.acquire(request("first")))
+        .await
+        .expect("a committed Claude turn should spill before the 5s gate timeout")
+        .unwrap();
+    assert!(first.stood_in);
+    assert_ne!(first.selected_node.node_key, holder.selected_node.node_key);
+    engine.commit(CommitRequest {
+        lease_id: first.lease_id.clone(),
+    });
+    release(first.lease_id);
+
+    let repeat = tokio::time::timeout(
+        Duration::from_millis(500),
+        engine.acquire(request("repeat")),
+    )
+    .await
+    .expect("a free stand-in should be reused without another long wait")
+    .unwrap();
+    assert_eq!(repeat.selected_node.node_key, first.selected_node.node_key);
+    assert_eq!(
+        repeat.explain.affinity.why,
+        Some(AffinityWhy::SessionStandInHit)
+    );
+    assert!(repeat.stood_in && repeat.preserve_machine_home);
+    assert!(repeat.explain.slot_switch.is_some());
+    release(repeat.lease_id);
+
+    let mut excluded = request("excluded");
+    excluded.exclude_nodes.push(first.selected_node.node_key);
+    let mut continuation = request("tool");
+    continuation.is_tool_continuation = true;
+    let mut ahead = std::pin::pin!(engine.acquire(continuation));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut ahead)
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), engine.acquire(request("behind")))
+            .await
+            .is_err()
+    );
+    release(holder.lease_id);
+    let home = ahead.await.unwrap();
+    assert_eq!(home.selected_node.node_key, holder.selected_node.node_key);
+    assert!(!home.stood_in);
+    engine.commit(CommitRequest {
+        lease_id: home.lease_id.clone(),
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), engine.acquire(excluded))
+            .await
+            .is_err()
+    );
+    release(home.lease_id);
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
+async fn claude_early_spill_keeps_fifo_budget_when_standby_loses_eligibility() {
+    let engine = build_two_node_engine();
+    let request = |id: &str| make_req(id, "pool_1", ModelFamily::Claude, "changing-standby");
+    let standby = engine.config_snapshot().raw.nodes[1].node_key.clone();
+    let mut initial = request("holder");
+    initial.exclude_nodes.push(standby.clone());
+    let holder = engine.acquire(initial).await.unwrap();
+    engine.commit(CommitRequest {
+        lease_id: holder.lease_id.clone(),
+    });
+
+    let mut waiting = std::pin::pin!(engine.acquire(request("waiter")));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut waiting)
+            .await
+            .is_err()
+    );
+    engine.update_telemetry(TelemetryBatchRequest {
+        source: TelemetrySource::Full,
+        nodes: vec![NodeTelemetryUpdate {
+            node_key: standby,
+            model_allowlist: Some(Some(vec!["other-model".into()])),
+            ..Default::default()
+        }],
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(3_200), &mut waiting)
+            .await
+            .is_err()
+    );
+    engine.release(ReleaseRequest {
+        lease_id: holder.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    let next = waiting.await.unwrap();
+    assert_eq!(next.selected_node.node_key, holder.selected_node.node_key);
+    assert!(!next.stood_in);
+    engine.release(ReleaseRequest {
+        lease_id: next.lease_id,
+        outcome: ReleaseOutcome::Ok,
+        ..Default::default()
+    });
+    assert_eq!(engine.health().active_session_gates, 0);
+}
+
+#[tokio::test]
 async fn committed_long_turn_overflows_session_gate_to_stand_in_and_strict_keeps_timeout() {
     let engine = build_two_node_engine();
     let mut snap = engine.config_snapshot().raw.clone();
