@@ -441,8 +441,14 @@ async fn codex_host_slot_create_export_stop_and_delete_lifecycle() {
         r#"{"accounts":[{"id":"acc1","access_token":"tok-a","refresh_token":"tok-r","email":"codex@example.com","chatgpt_account_id":"acct_123","chatgpt_plan_type":"plus"}]}"#,
     )
     .unwrap();
-    let pkg = export_vm_package(&root, &vm, &EmptyProxies, 1_770_000_000_000)
-        .expect("export_vm_package must succeed for host Codex slot");
+    let pkg = export_vm_package(
+        &root,
+        &vm2_slot::env::SlotEnv::empty(),
+        &vm,
+        &EmptyProxies,
+        1_770_000_000_000,
+    )
+    .expect("export_vm_package must succeed for host Codex slot");
     assert_eq!(
         pkg.get("vm")
             .and_then(|v| v.get("platform"))

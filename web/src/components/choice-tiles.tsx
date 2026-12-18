@@ -82,6 +82,7 @@ export function ChoiceTiles<T extends string>({
     </RadioGroupPrimitive.Root>
   )
 }
+ChoiceTiles.settingRowControl = false
 
 /** 紧凑的分段选择（一排短值，如内存档位）。与 ChoiceTiles 同一套选中语言。 */
 export function Segmented<T extends string>({
@@ -126,3 +127,4 @@ export function Segmented<T extends string>({
     </RadioGroupPrimitive.Root>
   )
 }
+Segmented.settingRowControl = false

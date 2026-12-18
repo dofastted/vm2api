@@ -1299,7 +1299,7 @@ impl GatewaySlotCredRuntime {
     /// resync so the revoked slot is removed from scheduling immediately.
     fn mark_codex_grant_dead(&self, vm_id: &str, detail_msg: &str, upstream_status: Option<u16>) {
         let now_ms = CpRoutesState::now_ms();
-        let now_iso = CpRoutesState::now_iso();
+        let now_iso = vm2_store::jscompat_local::iso_from_ms(now_ms);
         let truncated = vm2_slot::schedule_state::js_slice_prefix(
             if detail_msg.trim().is_empty() {
                 "oauth_revoked"
@@ -1380,6 +1380,30 @@ impl GatewaySlotCredRuntime {
             rec.set("updated_at", JsValue::String(now_iso.clone()));
             Patch::Mutated
         });
+
+        let store = Vm2Store::from_gateway(&self.gateway_store);
+        let vm_id_owned = vm_id.to_owned();
+        let now_iso_owned = now_iso.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                match store
+                    .codex_slot_runtime()
+                    .set_refresh_error(&vm_id_owned, "oauth_revoked", &now_iso_owned)
+                    .await
+                {
+                    Ok(c) => {
+                        let _ = c.publish(store.cache().as_ref());
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            vm_id = %vm_id_owned,
+                            error = %e,
+                            "codex_slot_runtime.set_refresh_error failed after grant revocation"
+                        );
+                    }
+                }
+            });
+        }
 
         let _ = self.engine.observe_health(HealthObserveRequest {
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
@@ -1525,6 +1549,8 @@ impl GatewaySlotCredRuntime {
                 CodexCredError::new(500, "vm_patch_failed", format!("更新槽位记录失败: {e}"))
             })?
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
+        self.sync_codex_slot_runtime_after_commit(vm_id, false, &now_iso)
+            .await;
         let _ = self.engine.unrest(UnrestRequest {
             node_key: NodeKey::from(format!("codex_vm:{vm_id}")),
             model_scope: None,
@@ -1549,6 +1575,34 @@ impl GatewaySlotCredRuntime {
             "credential_generation": ack.credential_generation,
             "vm": summarize_vm_with_routing(&updated_val, CpRoutesState::now_ms() as f64, Some(&routing_cur)),
         }))
+    }
+
+    async fn sync_codex_slot_runtime_after_commit(
+        &self,
+        vm_id: &str,
+        replace_credentials: bool,
+        at_iso: &str,
+    ) {
+        let store = Vm2Store::from_gateway(&self.gateway_store);
+        let repo = store.codex_slot_runtime();
+        let res = if replace_credentials {
+            repo.delete(vm_id).await
+        } else {
+            repo.clear_refresh_error(vm_id, at_iso).await
+        };
+        match res {
+            Ok(committed) => {
+                let _ = committed.publish(store.cache().as_ref());
+            }
+            Err(e) => {
+                tracing::warn!(
+                    vm_id = %vm_id,
+                    replace_credentials,
+                    error = %e,
+                    "failed to clear stale codex_slot_runtime after credential update"
+                );
+            }
+        }
     }
 
     async fn commit_codex_tokens(
@@ -1741,6 +1795,7 @@ impl GatewaySlotCredRuntime {
             .and_then(Value::as_f64)
             .unwrap_or(0.0);
 
+        let commit_iso = CpRoutesState::now_iso();
         let updated = self
             .vm_store
             .patch(vm_id, |rec| {
@@ -1917,7 +1972,7 @@ impl GatewaySlotCredRuntime {
                     );
                 }
                 vm2_slot::schedule_state::derive_schedule_fields(rec, true);
-                rec.set("updated_at", JsValue::String(now_iso.clone()));
+                rec.set("updated_at", JsValue::String(commit_iso.clone()));
                 Patch::Mutated
             })
             .map_err(|e| {
@@ -1926,6 +1981,8 @@ impl GatewaySlotCredRuntime {
             .ok_or_else(|| CodexCredError::new(404, "vm_not_found", "VM not found"))?;
 
         let updated_val = to_serde(&JsValue::Object(updated));
+        self.sync_codex_slot_runtime_after_commit(vm_id, replace_credentials, &commit_iso)
+            .await;
 
         // Unrest `codex_vm:<id>` and reset credential-health state in SchedulerEngine.
         let node_key = NodeKey::from(format!("codex_vm:{vm_id}"));

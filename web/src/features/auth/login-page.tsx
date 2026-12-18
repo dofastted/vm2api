@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useSearch } from '@tanstack/react-router'
 import { DOCS_URL } from '@/config/repo'
@@ -41,6 +41,12 @@ export function LoginPage() {
   const [recoveryMode, setRecoveryMode] = useState(false)
   const hideBase = sameOriginPanel()
   const needsCode = !!challenge
+
+  useEffect(() => {
+    if (typeof document !== 'undefined') {
+      document.title = `${needsCode ? '两步验证' : '登录'} · vm2api`
+    }
+  }, [needsCode])
 
   async function completeSignIn(result: { token: string; user: string }) {
     signIn(result.token, result.user)
@@ -163,7 +169,11 @@ export function LoginPage() {
         <ThemeSwitch />
       </header>
 
-      <main className='relative flex flex-1 items-center justify-center px-6 pb-20'>
+      <main
+        id='main-content'
+        tabIndex={-1}
+        className='relative flex flex-1 items-center justify-center px-6 pb-20 outline-none'
+      >
         <div className='welcome-fade-up w-full max-w-[22rem]'>
           <h1 className='text-xl font-semibold tracking-tight'>
             {needsCode ? '两步验证' : '登录控制台'}

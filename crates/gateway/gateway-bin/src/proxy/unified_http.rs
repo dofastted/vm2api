@@ -54,6 +54,37 @@ pub(crate) fn localized_error_response(
     rendered_to_axum_response(write_error_as(proto, &canonical))
 }
 
+pub(crate) fn is_body_length_limit_error(err: &axum::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        cur = e.source();
+    }
+    err.to_string()
+        .to_ascii_lowercase()
+        .contains("length limit exceeded")
+}
+
+pub(crate) fn body_read_error_response(proto: WireProtocol, err: axum::Error) -> Response {
+    if is_body_length_limit_error(&err) {
+        localized_error_response(
+            proto,
+            413,
+            "payload_too_large",
+            format!("request body error: {err}"),
+        )
+    } else {
+        localized_error_response(
+            proto,
+            400,
+            "request_stream_error",
+            format!("request body read error: {err}"),
+        )
+    }
+}
+
 /// Response extension set on anything streamed back from hosted Node: Node already owns that
 /// response's `x-request-id` header and `error.request_id`, so [`stamp_dataplane_response`] leaves
 /// it untouched (a Rust-generated id would disagree with Node's header).
@@ -295,12 +326,7 @@ async fn handle_unified_http_inner(
     {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
-            return localized_error_response(
-                proto,
-                413,
-                "payload_too_large",
-                format!("request body error: {e}"),
-            );
+            return body_read_error_response(proto, e);
         }
         Err(_) => {
             return localized_error_response(

@@ -263,7 +263,7 @@ const INFERENCE_ERROR_LABELS: Readonly<Record<string, string>> = {
   gemini_proxy_unavailable: '绑定代理不可用',
   gemini_model_unavailable: '所选模型不可用',
   gemini_models_empty: '未发现可调用模型',
-  gemini_oauth_required: 'OAuth 授权已失效（401 / invalid_grant）',
+  gemini_oauth_required: 'Google 登录状态无效，需要重新授权',
   gemini_api_key_invalid: 'Gemini API Key 无效或被拒绝',
   gemini_api_key_rejected: 'Gemini API Key 无效或被拒绝',
   gemini_quota_exhausted: '上游配额已耗尽（429）',
@@ -882,7 +882,7 @@ const INFERENCE_ERROR_ACTIONS: Readonly<Record<string, string>> = {
   gemini_auth_failed:
     '处理方式：Google 拒绝了该账号的认证凭据（403），请在「账号」页重新授权或更换账号。',
   gemini_oauth_required:
-    '处理方式：Google OAuth 凭据已失效或被吊销（401 / invalid_grant），请在「账号」页重新完成官方 Google 授权，并确保授权浏览器与绑定代理出口地区一致。',
+    '处理方式：Antigravity 未识别到有效的 Google 登录（可能是凭据过期、被吊销，或导入的账号类型与凭据不符）。请在「账号」页重新完成官方 Google 授权；若通过 RT / JSON 导入，请导入 AGY 导出的完整 JSON（保留 auth_method 与 unified 字段）。授权浏览器需与绑定代理出口地区一致。',
   gemini_api_key_invalid:
     '处理方式：请在 Google AI Studio 核对 API Key 有效性、计费状态与项目权限后重新填写。',
   gemini_api_key_rejected:

@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useContext,
   useEffect,
@@ -250,7 +251,7 @@ function CostBadges({ row }: { row: UsageLogRow }) {
   return null
 }
 
-function LogRow({
+const LogRow = memo(function LogRow({
   row,
   hidden,
   timeMode,
@@ -702,10 +703,10 @@ function LogRow({
       </div>
     </>
   )
-}
+})
 
 /** 手机端（<md）紧凑 3 行日志卡片行，复用同一虚拟列表数据源与点击详情回调。 */
-function MobileLogRow({
+const MobileLogRow = memo(function MobileLogRow({
   row,
   hidden,
   timeMode,
@@ -862,7 +863,7 @@ function MobileLogRow({
       </div>
     </div>
   )
-}
+})
 
 /**
  * 键集游标的无限虚拟列表（hub `VirtualizedLogsTable`）。
@@ -927,7 +928,13 @@ export function VirtualizedLogsTable({
     shouldPoll: () => autoRefreshEnabled && !scrolledDownRef.current,
   })
   const query = useInfiniteQuery(batchQueryOptions)
-  const { data, fetchNextPage, hasNextPage, isFetchingNextPage } = query
+  const {
+    data,
+    fetchNextPage,
+    hasNextPage,
+    isFetchingNextPage,
+    isPlaceholderData,
+  } = query
   const allLogs = useMemo(
     () => dedupeUsageLogs(data?.pages.flatMap((page) => page.logs) ?? []),
     [data]
@@ -969,9 +976,20 @@ export function VirtualizedLogsTable({
   // 后端在屏蔽类 / 错误类的 JS 后过滤扫到上限时会回一页空数据但 hasMore=true：
   // 这时虚拟列表里没有新行可触发「接近末尾」，需要主动接着拉。
   useEffect(() => {
-    if (lastPageEmpty && hasNextPage && !isFetchingNextPage)
+    if (
+      !isPlaceholderData &&
+      lastPageEmpty &&
+      hasNextPage &&
+      !isFetchingNextPage
+    )
       void fetchNextPage()
-  }, [lastPageEmpty, hasNextPage, isFetchingNextPage, fetchNextPage])
+  }, [
+    isPlaceholderData,
+    lastPageEmpty,
+    hasNextPage,
+    isFetchingNextPage,
+    fetchNextPage,
+  ])
 
   const filtersKey = JSON.stringify(filters)
   const filtersRef = useRef(filters)
@@ -1168,7 +1186,14 @@ export function VirtualizedLogsTable({
   }
   if (!allLogs.length && !hasNextPage) {
     return (
-      <div className='py-8 text-center text-muted-foreground'>
+      <div
+        data-placeholder={isPlaceholderData ? 'true' : undefined}
+        className={cn(
+          'py-8 text-center text-muted-foreground',
+          isPlaceholderData &&
+            'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
+        )}
+      >
         {Object.entries(filters).some(
           ([key, value]) => key !== 'excludeErrorClass' && Boolean(value)
         )
@@ -1181,7 +1206,12 @@ export function VirtualizedLogsTable({
     return (
       <div
         role='status'
-        className='flex items-center justify-center py-12 text-muted-foreground'
+        data-placeholder={isPlaceholderData ? 'true' : undefined}
+        className={cn(
+          'flex items-center justify-center py-12 text-muted-foreground',
+          isPlaceholderData &&
+            'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
+        )}
       >
         <Loader2 className='h-6 w-6 animate-spin' />
         <span className='ml-2'>正在查找符合条件的日志…</span>
@@ -1194,6 +1224,7 @@ export function VirtualizedLogsTable({
       data-logs-table=''
       data-logs-font-size={appearance.fontSize}
       data-resizing={resizingCol ? 'true' : undefined}
+      data-placeholder={isPlaceholderData ? 'true' : undefined}
       data-layout={isMobile ? 'mobile-cards' : 'table'}
       className={cn(
         'space-y-2 md:space-y-4',
@@ -1214,7 +1245,9 @@ export function VirtualizedLogsTable({
               </button>
             ) : null}
           </div>
-          {isFetchingNextPage ? (
+          {isPlaceholderData ? (
+            <span>更新中...</span>
+          ) : isFetchingNextPage ? (
             <span className='flex items-center gap-1.5'>
               <Loader2 className='h-3 w-3 animate-spin' />
               加载更多中...
@@ -1228,7 +1261,13 @@ export function VirtualizedLogsTable({
           ) : null}
         </div>
       )}
-      <div className={cn(!isMobile && 'overflow-x-auto overscroll-y-auto')}>
+      <div
+        className={cn(
+          !isMobile && 'overflow-x-auto overscroll-y-auto',
+          isPlaceholderData &&
+            'opacity-60 transition-opacity duration-150 motion-reduce:transition-none'
+        )}
+      >
         <div style={isMobile ? undefined : { minWidth: `${tableMinWidth}px` }}>
           {/* Same scrollbar gutter as the body below so flex columns resolve to the same widths. */}
           {isMobile ? null : (

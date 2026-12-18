@@ -116,6 +116,9 @@ struct RuntimeViewInner {
     /// the notify thread acknowledges it.
     pending_watch_dirs: Mutex<HashSet<PathBuf>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
+    refresh_dirty_ep: AtomicBool,
+    refresh_dirty_vm: AtomicBool,
+    refresh_wake: Arc<tokio::sync::Notify>,
     closed: AtomicBool,
 }
 
@@ -155,6 +158,9 @@ impl RuntimeViewStore {
             watched_dirs: Mutex::new(HashSet::new()),
             pending_watch_dirs: Mutex::new(HashSet::new()),
             watcher: Mutex::new(None),
+            refresh_dirty_ep: AtomicBool::new(false),
+            refresh_dirty_vm: AtomicBool::new(false),
+            refresh_wake: Arc::new(tokio::sync::Notify::new()),
             closed: AtomicBool::new(false),
         });
 
@@ -196,33 +202,73 @@ impl RuntimeViewStore {
             });
         }
 
-        // Wire cache invalidation listener (`sched:` / `entity:` / `vm:` / `account:`).
+        // Wire cache invalidation listener with narrowed prefixes and a single coalesced
+        // refresh worker so high-frequency `entity:evidence_files:` / bursts never spawn storms.
         if let Some(cache) = cache {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let worker_store = Arc::downgrade(&store);
+                tokio::spawn(async move {
+                    loop {
+                        let Some(s) = worker_store.upgrade() else {
+                            break;
+                        };
+                        if s.inner.closed.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let do_ep = s.inner.refresh_dirty_ep.swap(false, Ordering::AcqRel);
+                        let do_vm = s.inner.refresh_dirty_vm.swap(false, Ordering::AcqRel);
+                        if !do_ep && !do_vm {
+                            let notified = Arc::clone(&s.inner.refresh_wake).notified_owned();
+                            if s.inner.closed.load(Ordering::Acquire) {
+                                break;
+                            }
+                            if s.inner.refresh_dirty_ep.load(Ordering::Acquire)
+                                || s.inner.refresh_dirty_vm.load(Ordering::Acquire)
+                            {
+                                continue;
+                            }
+                            drop(s);
+                            notified.await;
+                            continue;
+                        }
+                        if do_ep {
+                            let _ = s.refresh_api_endpoints_from_db().await;
+                        }
+                        if do_vm {
+                            let _ = s.refresh_vm_runtime_states_from_db().await;
+                        }
+                    }
+                });
+            }
             let store_weak = Arc::downgrade(&store);
             cache.register_listener(move |prefixes, _reason| {
-                let hit_ep = prefixes
-                    .iter()
-                    .any(|p| p.starts_with("sched:") || p.starts_with("entity:"));
+                let hit_ep = prefixes.iter().any(|p| {
+                    p.starts_with("sched:")
+                        || p.starts_with("entity:api_endpoint")
+                        || p.starts_with("api_endpoint")
+                });
                 let hit_vm = prefixes.iter().any(|p| {
                     p.starts_with("sched:")
-                        || p.starts_with("entity:")
                         || p.starts_with("vm:")
                         || p.starts_with("account:")
+                        || p.starts_with("entity:vm")
+                        || p.starts_with("entity:account")
+                        || p.starts_with("entity:names:accounts:")
+                        || p.starts_with("entity:names:vms:")
+                        || p.starts_with("entity:gemini")
+                        || p.starts_with("entity:prox")
                 });
                 if !hit_ep && !hit_vm {
                     return;
                 }
                 if let Some(s) = store_weak.upgrade() {
-                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                        rt.spawn(async move {
-                            if hit_ep {
-                                let _ = s.refresh_api_endpoints_from_db().await;
-                            }
-                            if hit_vm {
-                                let _ = s.refresh_vm_runtime_states_from_db().await;
-                            }
-                        });
+                    if hit_ep {
+                        s.inner.refresh_dirty_ep.store(true, Ordering::Release);
                     }
+                    if hit_vm {
+                        s.inner.refresh_dirty_vm.store(true, Ordering::Release);
+                    }
+                    s.inner.refresh_wake.notify_one();
                 }
             });
         }
@@ -445,6 +491,7 @@ impl RuntimeViewStore {
 
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
+        self.inner.refresh_wake.notify_waiters();
         *self.inner.watcher.lock() = None;
     }
 }

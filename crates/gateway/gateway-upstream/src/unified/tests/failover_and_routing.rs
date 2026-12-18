@@ -695,9 +695,12 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
         method: "POST".to_owned(),
         path: "/v1/messages".to_owned(),
         endpoint_kind: InboundEndpointKind::AnthropicMessages,
-        headers: HeaderMap::new(),
+        headers: HeaderMap::from_iter([(
+            http::header::HeaderName::from_static("x-session-id"),
+            http::HeaderValue::from_static("550e8400-e29b-41d4-a716-446655440999"),
+        )]),
         raw_body: Bytes::from(
-            r#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"Inspect keep_session_home affinity."},{"role":"assistant","content":"Inspecting."},{"role":"user","content":"Continue waiting on home slot."}],"metadata":{"user_id":"sess-keep-home-1"}}"#,
+            r#"{"model":"claude-sonnet-4-6","stream":false,"max_tokens":16,"messages":[{"role":"user","content":"Inspect keep_session_home affinity."},{"role":"assistant","content":"Inspecting."},{"role":"user","content":"Continue waiting on home slot."}],"metadata":{"user_id":"550e8400-e29b-41d4-a716-446655440999"}}"#,
         ),
         api_key: ApiKeyAuthRecord {
             id: CompactString::const_new("ak-home"),
@@ -720,6 +723,11 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
     }
     assert_eq!(home_hits.load(Ordering::SeqCst), 1);
     assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+
+    let scheduler_session = attempts.take_usage_rows()[0]
+        .scheduler_session_id
+        .clone()
+        .expect("stable scheduler session");
 
     // A) Continuing turn with `runtime_queue_full` retries `anth-home`, never touches `anth-other`,
     //    and returns 529 `pool_overloaded` / `session_home_slot_busy` after `max_wait_ms`.
@@ -875,18 +883,38 @@ pub(super) async fn execute_unified_keep_session_home_slot_busy_waits_emits_529_
     //    and stops with home node's error without touching `anth-other`.
     home_hits.store(0, Ordering::SeqCst);
     home_status_mode.store(500, Ordering::SeqCst);
-    let out_500 = runner.execute_unified(mk_ctx("req-500")).await.unwrap();
+    // A genuine FIFO wait must be charged once, even when the same lease is retried.
+    let gate_key = scheduler_proto::ScopedSessionKey::for_api_key(
+        "__virtual_claude__",
+        ModelFamily::Claude,
+        "ak-home",
+        &scheduler_session,
+    );
+    let gate = engine.session_gates.try_acquire(&gate_key).unwrap();
+    let release_gate = async {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drop(gate);
+    };
+    let (out_500, _) = tokio::join!(runner.execute_unified(mk_ctx("req-500")), release_gate);
+    let out_500 = out_500.unwrap();
     let rows: Vec<_> = attempts
         .take_attempt_rows()
         .into_iter()
         .filter(|row| row.request_id == "req-500")
         .collect();
     assert_eq!(rows.len(), 2);
-    assert!(rows[0].queue_wait_ms.is_some());
+    assert!(rows[0].queue_wait_ms.unwrap_or(0) >= 20);
     assert_eq!(
-        rows[1].queue_wait_ms, None,
-        "same-slot retry did not queue again"
+        rows[0].wait_ms,
+        scheduler_wait_ms(rows[0].queue_wait_ms, rows[0].scheduling_ms)
     );
+    assert_eq!(
+        rows[1].queue_wait_ms,
+        Some(0),
+        "same-lease retry must not double-count FIFO wait"
+    );
+    assert_eq!(rows[1].scheduling_ms, Some(0));
+    assert_eq!(rows[1].wait_ms, Some(0));
     match out_500 {
         UnifiedExecutionOutcome::Immediate(resp) => assert_eq!(resp.status.as_u16(), 500),
         other => panic!("expected Immediate 500, got {other:?}"),
@@ -1446,6 +1474,7 @@ pub(super) async fn session_home_node_gives_up_the_home_on_every_account_side_fa
             4,
             1,
             4,
+            true,
             0,
             now,
             now + Duration::from_secs(30),
@@ -1522,6 +1551,7 @@ pub(super) async fn codex_account_model_unsupported_400_switches_nodes_and_keeps
             4,
             distinct_nodes_count,
             4,
+            true,
             prior_account_model_unsupported_nodes,
             now,
             now + Duration::from_secs(30),

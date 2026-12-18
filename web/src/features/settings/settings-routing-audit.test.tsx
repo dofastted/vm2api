@@ -1604,4 +1604,30 @@ describe('3-pool scheduling strategies (balanced | fill | cache_first) & live ma
     expect(html).toContain('可用 3')
     expect(html).toContain('可用 2（含受限 1）')
   })
+
+  it('wires all four LogsPane SettingRow labels to their SelectTrigger and BoundedLogIntInput controls', () => {
+    const html = renderToStaticMarkup(
+      <LogsPane
+        value={{
+          mode: 'normal',
+          retain_days: 7,
+          debug_retain_days: 3,
+          max_mb: 2048,
+        }}
+        onChange={() => undefined}
+      />
+    )
+    const labels = [
+      ...html.matchAll(/<label[^>]*for="([^"]+)"[^>]*>([^<]+)<\/label>/g),
+    ]
+    expect(labels.map((m) => m[2])).toEqual([
+      '记录模式',
+      '保留天数',
+      'Debug 保留天数',
+      'Debug 载荷上限 (MiB)',
+    ])
+    for (const [, targetId] of labels) {
+      expect(html).toContain(`id="${targetId}"`)
+    }
+  })
 })
