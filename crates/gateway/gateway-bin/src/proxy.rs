@@ -5560,6 +5560,21 @@ impl WsConnectionReplay {
         if !explicit_prev_key && !is_warmup {
             if let Some(last_snap) = self.latest() {
                 let incoming_input = normalize_ws_responses_input(body.get("input"));
+                // Codex resends a replacement history after remote compaction. Prepending
+                // the prior snapshot would replay compaction_trigger and duplicate the summary.
+                if last_snap.output.iter().any(|item| {
+                    matches!(
+                        item.get("type").and_then(serde_json::Value::as_str),
+                        Some("compaction" | "compaction_summary")
+                    )
+                }) && incoming_input.iter().any(|item| {
+                    matches!(
+                        item.get("type").and_then(serde_json::Value::as_str),
+                        Some("compaction" | "compaction_summary")
+                    )
+                }) {
+                    return Ok(last_snap.ws_chain_session_id.clone());
+                }
                 let prev_input = normalize_ws_responses_input(Some(&last_snap.input));
                 let already_full = !prev_input.is_empty()
                     && incoming_input.len()
@@ -7512,6 +7527,30 @@ mod tests {
         )
         .unwrap();
         assert!(!is_ws_protocol_warmup(&normal));
+    }
+
+    #[test]
+    fn ws_compacted_history_replaces_previous_snapshot() {
+        let mut replay = WsConnectionReplay::new(4, 65536);
+        for kind in ["compaction", "compaction_summary"] {
+            let summary = json!({"type":kind,"encrypted_content":"opaque-test"});
+            replay.remember(
+                "resp_c",
+                json!([{"type":"message"},{"type":"compaction_trigger"}]),
+                vec![summary.clone()],
+                None,
+                None,
+                Some("chain".to_string()),
+                false,
+            );
+            let mut body = json!({"input":[{"type":"additional_tools"},summary,{"type":"message","role":"user"}]});
+            let expected = body.clone();
+            let chain = replay
+                .apply_to_turn(body.as_object_mut().unwrap(), false)
+                .unwrap();
+            assert_eq!(chain.as_deref(), Some("chain"));
+            assert_eq!(body, expected);
+        }
     }
 
     #[test]
