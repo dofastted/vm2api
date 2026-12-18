@@ -622,7 +622,7 @@ mod kernel_error_redaction_tests {
             ok: false,
             json: Some(json!({ "error": {
                 "code": "refresh_failed",
-                "message": "upstream 401: Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2ln refresh_token=rt_live_abcdef123456",
+                "message": "upstream 401: Authorization: Bearer fake-bearer-value-0001 refresh_token=fake-refresh-value-0002",
             } })),
             raw: String::new(),
             error: None,
@@ -632,7 +632,7 @@ mod kernel_error_redaction_tests {
         let shown = err.to_string();
 
         assert_eq!(err.code, "refresh_failed");
-        for secret in ["eyJhbGciOiJSUzI1NiJ9", "rt_live_abcdef123456"] {
+        for secret in ["fake-bearer-value-0001", "fake-refresh-value-0002"] {
             assert!(
                 !err.message.contains(secret),
                 "message leaks: {}",
