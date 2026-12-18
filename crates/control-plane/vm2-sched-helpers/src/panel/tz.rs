@@ -1,9 +1,9 @@
 //! Report time zones: `reportTimezone`, `zonedParts`, `zonedWallToMs`, `zonedDayStartMs`
 //! (`src/lib/core/timezone.mjs:38-124`). Node asks ICU; here the zone name is resolved with the
-//! ICU table vm2-core already carries (`validTimezone`) and offsets come from TZif bytes, including
-//! the POSIX footer rule for instants after the last transition. The bytes are supplied by an
-//! installed [`ZoneSource`] (this crate does no IO; kin-gateway installs a `/usr/share/zoneinfo`
-//! reader at startup). Without a source, or for a missing zone, the zone is UTC (logged once).
+//! ICU table vm2-core already carries (`validTimezone`) and offsets come from the system TZif files
+//! (`/usr/share/zoneinfo`), including the POSIX footer rule for instants after the last transition.
+//! Only canonical ids from that table are ever turned into a path. A zone whose file is missing or
+//! unparsable is treated as UTC; every outcome is cached, so the fallback is logged once per zone.
 
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -293,15 +293,23 @@ fn parse_tzif(raw: &[u8]) -> Option<Zone> {
     Some(zone)
 }
 
-/// Supplies the raw TZif bytes of a canonical zone name (`None` = unknown / missing).
-pub type ZoneSource = fn(&str) -> Option<Vec<u8>>;
+/// Root of the system TZif database.
+const ZONEINFO_DIR: &str = "/usr/share/zoneinfo";
 
-static ZONE_SOURCE: OnceLock<ZoneSource> = OnceLock::new();
+/// Parsed offsets of `name`, or `None` when it is UTC, not a canonical zone id, or `read` has no
+/// valid TZif for it. Only exact canonical ids from vm2-core's ICU table (`validTimezone` output)
+/// reach `read`, so a name can never escape the zoneinfo directory (`..`, absolute, backslash,
+/// non-canonical case and unknown names are rejected before any IO).
+fn load_zone(name: &str, read: impl FnOnce(&str) -> Option<Vec<u8>>) -> Option<Zone> {
+    let canonical = vm2_core::routing::tz::valid_timezone_str(name);
+    if canonical.is_empty() || canonical != name || name == "UTC" {
+        return None;
+    }
+    parse_tzif(&read(name)?)
+}
 
-/// Install the TZif reader once per process (later calls are ignored). Must run before the first
-/// [`zone`] lookup of a non-UTC zone, otherwise that zone is cached as UTC.
-pub fn install_zone_source(src: ZoneSource) {
-    let _ = ZONE_SOURCE.set(src);
+fn read_system_zone(name: &str) -> Option<Vec<u8>> {
+    std::fs::read(format!("{ZONEINFO_DIR}/{name}")).ok()
 }
 
 fn zones() -> &'static Mutex<HashMap<String, Arc<Zone>>> {
@@ -309,30 +317,18 @@ fn zones() -> &'static Mutex<HashMap<String, Arc<Zone>>> {
     Z.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Offsets of a canonical zone name (`UTC` for unknown / missing files).
+/// Offsets of a canonical zone name (`UTC` for unknown / missing files). Cached per name.
 pub fn zone(name: &str) -> Arc<Zone> {
     if let Some(z) = zones().lock().get(name) {
         return z.clone();
     }
-    let loaded = if name == "UTC" || name.contains("..") || name.starts_with('/') {
-        None
-    } else {
-        ZONE_SOURCE
-            .get()
-            .and_then(|src| src(name))
-            .and_then(|b| parse_tzif(&b))
-    };
-    let z = Arc::new(loaded.unwrap_or_else(|| {
+    let z = Arc::new(load_zone(name, read_system_zone).unwrap_or_else(|| {
         if name != "UTC" {
             tracing::warn!(zone = name, "time zone data missing; using UTC");
         }
         Zone::utc()
     }));
-    // Without an installed source the UTC fallback is not cached, so a later install still applies.
-    if name == "UTC" || ZONE_SOURCE.get().is_some() {
-        zones().lock().insert(name.to_owned(), z.clone());
-    }
-    z
+    zones().lock().entry(name.to_owned()).or_insert(z).clone()
 }
 
 /// `seenWallMs(ms, tz)`: the wall clock (second precision) as a UTC-epoch ms.
@@ -415,4 +411,84 @@ pub fn zoned_day_start_ms(tz: &str, ms: i64, day_offset: i64) -> i64 {
     let z = zone(tz);
     let (y, m, d, _, _, _) = zoned_parts(&z, ms);
     zoned_wall_to_ms(&z, y, m, d + day_offset, 0, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// 2026-12-17T16:00:00Z = 2026-12-18 00:00 in Asia/Shanghai (UTC+8, no DST).
+    const SHANGHAI_MIDNIGHT_MS: i64 = 1_797_523_200_000;
+
+    #[test]
+    fn non_utc_zone_is_read_from_the_system_database() {
+        let z = zone("Asia/Shanghai");
+        assert_eq!(z.offset_at(SHANGHAI_MIDNIGHT_MS / 1000), 8 * 3600);
+        assert_eq!(
+            zoned_parts(&z, SHANGHAI_MIDNIGHT_MS - 1000),
+            (2026, 12, 17, 23, 59, 59)
+        );
+        assert_eq!(
+            zoned_parts(&z, SHANGHAI_MIDNIGHT_MS),
+            (2026, 12, 18, 0, 0, 0)
+        );
+        assert_eq!(
+            zoned_day_start_ms("Asia/Shanghai", SHANGHAI_MIDNIGHT_MS + 3_600_000, 0),
+            SHANGHAI_MIDNIGHT_MS
+        );
+    }
+
+    #[test]
+    fn zones_are_loaded_once_and_cached_including_the_utc_fallback() {
+        let a = zone("Asia/Shanghai");
+        assert!(Arc::ptr_eq(&a, &zone("Asia/Shanghai")));
+        // Unknown / unsafe names fall back to UTC once and are then served from the cache, so the
+        // "time zone data missing" warning is not repeated on every call.
+        for name in ["Not/AZone", "../../etc/passwd"] {
+            let first = zone(name);
+            assert_eq!(first.offset_at(0), 0);
+            assert!(Arc::ptr_eq(&first, &zone(name)));
+        }
+        assert_eq!(zone("UTC").offset_at(SHANGHAI_MIDNIGHT_MS / 1000), 0);
+    }
+
+    #[test]
+    fn load_zone_only_hands_canonical_ids_to_the_reader() {
+        let shanghai = std::fs::read(format!("{ZONEINFO_DIR}/Asia/Shanghai")).ok();
+        for bad in [
+            "UTC",
+            "",
+            "../../etc/passwd",
+            "/etc/localtime",
+            "Asia/../../etc/passwd",
+            "Asia/Shanghai/..",
+            "Asia\\Shanghai",
+            "asia/shanghai",
+            " Asia/Shanghai",
+            "Asia/Kolkata", // valid alias, but not the canonical id the table resolves it to
+            "+08:00",
+            "Not/AZone",
+        ] {
+            let calls = RefCell::new(Vec::<String>::new());
+            let got = load_zone(bad, |n| {
+                calls.borrow_mut().push(n.to_owned());
+                shanghai.clone()
+            });
+            assert!(got.is_none(), "{bad:?} must not load");
+            assert!(
+                calls.borrow().is_empty(),
+                "{bad:?} must not reach the reader"
+            );
+        }
+
+        let calls = RefCell::new(Vec::<String>::new());
+        let fake = |n: &str| {
+            calls.borrow_mut().push(n.to_owned());
+            None
+        };
+        assert!(load_zone("Asia/Shanghai", fake).is_none());
+        assert_eq!(*calls.borrow(), ["Asia/Shanghai"]);
+        assert!(load_zone("Europe/Berlin", |_| Some(b"not tzif".to_vec())).is_none());
+    }
 }

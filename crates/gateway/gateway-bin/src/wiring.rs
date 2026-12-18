@@ -3181,6 +3181,31 @@ mod tests {
     }
 
     #[test]
+    fn day_key_follows_reset_timezone_across_local_and_utc_midnight() {
+        // 2026-12-17T16:00:00Z is 2026-12-18 00:00 in Asia/Shanghai.
+        const LOCAL_MIDNIGHT: u64 = 1_797_523_200_000;
+        const UTC_MIDNIGHT: u64 = LOCAL_MIDNIGHT + 8 * 3_600_000;
+        let cases = [
+            (LOCAL_MIDNIGHT - 1_000, "2026-12-17", "2026-12-17"),
+            (LOCAL_MIDNIGHT, "2026-12-18", "2026-12-17"),
+            // 02:00 local: Node already writes 2026-12-18; UTC is still the day before.
+            (LOCAL_MIDNIGHT + 2 * 3_600_000, "2026-12-18", "2026-12-17"),
+            (UTC_MIDNIGHT - 1_000, "2026-12-18", "2026-12-17"),
+            (UTC_MIDNIGHT, "2026-12-18", "2026-12-18"),
+        ];
+        for (now, local, utc) in cases {
+            assert_eq!(resolve_day_key_in_tz(now, "Asia/Shanghai"), local, "{now}");
+            assert_eq!(
+                resolve_day_key_in_tz(now, " Asia/Shanghai "),
+                local,
+                "{now}"
+            );
+            assert_eq!(resolve_day_key_in_tz(now, "UTC"), utc, "{now}");
+            assert_eq!(resolve_day_key_in_tz(now, ""), utc, "{now}");
+        }
+    }
+
+    #[test]
     fn pg_notify_policy_and_env_bool() {
         assert!(should_run_pg_notify_listener(false, false, false));
         assert!(should_run_pg_notify_listener(false, true, false));
