@@ -215,7 +215,10 @@ export function NumericDraftInput({
   integer,
   onCommit,
   ...props
-}: Omit<ComponentProps<typeof Input>, 'type' | 'value' | 'onChange' | 'onBlur'> & {
+}: Omit<
+  ComponentProps<typeof Input>,
+  'type' | 'value' | 'onChange' | 'onBlur'
+> & {
   value: number | string
   min: number
   max?: number
@@ -437,7 +440,8 @@ export function ToggleItem({
     ? children
     : null
   const canLabel = child !== null && typeof child.type !== 'string'
-  const resolvedId = htmlFor ?? child?.props.id ?? (canLabel ? autoId : undefined)
+  const resolvedId =
+    htmlFor ?? child?.props.id ?? (canLabel ? autoId : undefined)
   const control =
     canLabel && child
       ? cloneElement(child, {

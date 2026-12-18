@@ -280,8 +280,9 @@ export function ModelSettings({
   const [prescreenOpen, setPrescreenOpen] = useState(defaultPrescreenOpen)
   const [prescreenApiKey, setPrescreenApiKey] = useState('')
   const [clearPrescreenApiKey, setClearPrescreenApiKey] = useState(false)
-  const [pendingAction, setPendingAction] =
-    useState<PendingRiskAction | null>(null)
+  const [pendingAction, setPendingAction] = useState<PendingRiskAction | null>(
+    null
+  )
   const [synced, setSynced] = useState(() =>
     q.data ? savedBases(q.data).join('\n') : ''
   )

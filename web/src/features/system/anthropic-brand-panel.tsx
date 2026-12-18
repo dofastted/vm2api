@@ -22,6 +22,7 @@ import {
   type AnthropicBrandReplacementMode,
   type AnthropicBrandSanitizerConfig,
 } from './anthropic-brand'
+import CatalogTrackTabs from './catalog-tabs'
 import { buildStableRuleKeys, isReplacementRuleProblem } from './compat-patch'
 import { previewAnthropicBrandSanitizer } from './queries'
 import {
@@ -33,8 +34,6 @@ import {
   renderSanitizerRuleRow,
   sanitizerTrackTone,
 } from './rule-helpers'
-
-import CatalogTrackTabs from './catalog-tabs'
 
 type BooleanBrandKey =
   | 'clean_competitor_brands'
@@ -446,10 +445,12 @@ export function AnthropicBrandConfigControls({
                 maxLabelLength: limits.max_label_length,
                 labelPlaceholder: '备注（可选，例如：替换某第三方助手前缀）',
                 patternPlaceholder: '例如：You are powered by *',
-                replacementPlaceholder: '留空表示直接删除，或填写 Claude 等替换文案',
+                replacementPlaceholder:
+                  '留空表示直接删除，或填写 Claude 等替换文案',
                 scopeOptions: CUSTOM_RULE_SCOPE_OPTIONS,
                 deleteTooltip: `删除第 ${index + 1} 条规则`,
-                deleteDesc: '删除后将从草稿中移除该条厂牌清洗规则，保存配置后生效。',
+                deleteDesc:
+                  '删除后将从草稿中移除该条厂牌清洗规则，保存配置后生效。',
                 onUpdate: (patch) => updateCustomRule(index, patch),
                 onRemove: () => removeCustomRule(index),
               })
@@ -641,51 +642,49 @@ export function AnthropicBrandCatalogSection({
                   官方 Claude Code 透传豁免
                 </span>
               ) : null}
-                      {catalog.invariants.anthropic_direct_exempt ? (
-                        <span className='inline-flex items-center gap-1 font-medium'>
-                          <Check className='size-3.5' aria-hidden />
-                          Anthropic 直连 API Key 豁免
-                        </span>
-                      ) : null}
-                      {catalog.invariants
-                        .anthropic_claude_and_billing_untouched ? (
-                        <span className='inline-flex items-center gap-1'>
-                          <Check className='size-3.5' aria-hidden />
-                          Anthropic / Claude 与计费头零改动
-                        </span>
-                      ) : null}
-                      {catalog.invariants.kv_cache_prefix_stable ? (
-                        <span className='inline-flex items-center gap-1'>
-                          <Check className='size-3.5' aria-hidden />
-                          KV 缓存前缀稳定
-                        </span>
-                      ) : null}
-                      {catalog.invariants.fenced_and_inline_code_protected ? (
-                        <span className='inline-flex items-center gap-1'>
-                          <Check className='size-3.5' aria-hidden />
-                          围栏与行内代码保护
-                        </span>
-                      ) : null}
-                      {catalog.invariants
-                        .thinking_and_media_blocks_immutable ? (
-                        <span className='inline-flex items-center gap-1'>
-                          <Check className='size-3.5' aria-hidden />
-                          thinking / 工具与媒体块不可变
-                        </span>
-                      ) : null}
-                      {catalog.invariants.tool_name_and_schema_immutable ? (
-                        <span className='inline-flex items-center gap-1'>
-                          <Check className='size-3.5' aria-hidden />
-                          工具名与 Schema 不可变
-                        </span>
-                      ) : null}
-                    </div>
-                    {catalog.relationship_note ? (
-                      <p className='text-[11px] leading-4 text-foreground/80'>
-                        {sanitizeAnthropicUiText(catalog.relationship_note)}
-                      </p>
-                    ) : null}
-                  </div>
+              {catalog.invariants.anthropic_direct_exempt ? (
+                <span className='inline-flex items-center gap-1 font-medium'>
+                  <Check className='size-3.5' aria-hidden />
+                  Anthropic 直连 API Key 豁免
+                </span>
+              ) : null}
+              {catalog.invariants.anthropic_claude_and_billing_untouched ? (
+                <span className='inline-flex items-center gap-1'>
+                  <Check className='size-3.5' aria-hidden />
+                  Anthropic / Claude 与计费头零改动
+                </span>
+              ) : null}
+              {catalog.invariants.kv_cache_prefix_stable ? (
+                <span className='inline-flex items-center gap-1'>
+                  <Check className='size-3.5' aria-hidden />
+                  KV 缓存前缀稳定
+                </span>
+              ) : null}
+              {catalog.invariants.fenced_and_inline_code_protected ? (
+                <span className='inline-flex items-center gap-1'>
+                  <Check className='size-3.5' aria-hidden />
+                  围栏与行内代码保护
+                </span>
+              ) : null}
+              {catalog.invariants.thinking_and_media_blocks_immutable ? (
+                <span className='inline-flex items-center gap-1'>
+                  <Check className='size-3.5' aria-hidden />
+                  thinking / 工具与媒体块不可变
+                </span>
+              ) : null}
+              {catalog.invariants.tool_name_and_schema_immutable ? (
+                <span className='inline-flex items-center gap-1'>
+                  <Check className='size-3.5' aria-hidden />
+                  工具名与 Schema 不可变
+                </span>
+              ) : null}
+            </div>
+            {catalog.relationship_note ? (
+              <p className='text-[11px] leading-4 text-foreground/80'>
+                {sanitizeAnthropicUiText(catalog.relationship_note)}
+              </p>
+            ) : null}
+          </div>
         </>
       ) : null}
     </SanitizerCatalogShell>

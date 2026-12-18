@@ -9,13 +9,7 @@ import type {
   UsageLogRow,
   UsageLogsBatchResult,
 } from '@/types/panel-usage-logs'
-import {
-  Fingerprint,
-  Search,
-  ShieldBan,
-  ShieldOff,
-  X,
-} from 'lucide-react'
+import { Fingerprint, Search, ShieldBan, ShieldOff, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { fmtExpiresAt } from '@/lib/format'
@@ -59,9 +53,17 @@ type GuardConfirm = {
   toastText: string
 }
 
-function matchesNeedle(values: Array<string | null | undefined>, needle: string) {
+function matchesNeedle(
+  values: Array<string | null | undefined>,
+  needle: string
+) {
   return (
-    !needle || values.some((v) => String(v || '').toLowerCase().includes(needle))
+    !needle ||
+    values.some((v) =>
+      String(v || '')
+        .toLowerCase()
+        .includes(needle)
+    )
   )
 }
 
@@ -219,7 +221,9 @@ export function RefusalSettings({
                         index,
                         (next) => {
                           if (!save.isPending) {
-                            save.mutate({ similarity: SIMILARITY_CHOICES[next] })
+                            save.mutate({
+                              similarity: SIMILARITY_CHOICES[next],
+                            })
                           }
                         }
                       )
@@ -372,11 +376,7 @@ export function RefusalRecords({
           className='h-auto flex-wrap justify-start gap-1 rounded-lg border bg-muted/40 p-1'
         >
           {recordTabs.map(({ id, label, count, icon: Icon }) => (
-            <TabsTrigger
-              key={id}
-              value={id}
-              className={RISK_TAB_TRIGGER_CLASS}
-            >
+            <TabsTrigger key={id} value={id} className={RISK_TAB_TRIGGER_CLASS}>
               <Icon className='size-3.5 shrink-0' aria-hidden='true' />
               <span>{label}</span>
               <span className='py-0.2 rounded bg-muted px-1.5 font-mono text-[11px] text-muted-foreground tabular-nums'>

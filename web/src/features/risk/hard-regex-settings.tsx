@@ -112,8 +112,9 @@ export function HardRegexSettings({
   const guards = useQuery(refusalGuardsQueryOptions())
   const [draft, setDraft] = useServerDraft(q.data, draftOf, draftDiffers)
   const listRef = useRef<HTMLUListElement>(null)
-  const [pendingAction, setPendingAction] =
-    useState<PendingRiskAction | null>(null)
+  const [pendingAction, setPendingAction] = useState<PendingRiskAction | null>(
+    null
+  )
 
   const focusIndex =
     draft && focusRule ? ruleIndexOf(draft.rules, focusRule) : -1

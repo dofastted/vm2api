@@ -219,10 +219,7 @@ function mergeObjectKeys(
   onSpecial?: (key: string) => unknown
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {}
-  const keys = new Set([
-    ...Object.keys(nextObj ?? {}),
-    ...Object.keys(prevObj),
-  ])
+  const keys = new Set([...Object.keys(nextObj ?? {}), ...Object.keys(prevObj)])
   for (const k of keys) {
     const special = onSpecial?.(k)
     if (special !== undefined) {
@@ -260,7 +257,11 @@ export function mergeRoutingDraftFromServer({
     const prevCompat = asRecord(prevDraft.compatibility)
     const nextCompat = asRecord(nextServer.compatibility)
     if (!prevCompat) return nextCompat
-    return mergeObjectKeys(prevCompat, asRecord(baseline.compatibility), nextCompat)
+    return mergeObjectKeys(
+      prevCompat,
+      asRecord(baseline.compatibility),
+      nextCompat
+    )
   })
 }
 

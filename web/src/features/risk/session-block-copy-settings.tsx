@@ -258,8 +258,11 @@ export function SessionBlockCopySettings({
                       disabled={save.isPending}
                       onClick={() => setDraft({ ...draft, preset: preset.id })}
                       onKeyDown={(e) =>
-                        handleRovingRadioKeyDown(e, presets.length, index, (n) =>
-                          setDraft({ ...draft, preset: presets[n].id })
+                        handleRovingRadioKeyDown(
+                          e,
+                          presets.length,
+                          index,
+                          (n) => setDraft({ ...draft, preset: presets[n].id })
                         )
                       }
                       className={cn(

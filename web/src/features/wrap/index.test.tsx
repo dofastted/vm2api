@@ -43,6 +43,8 @@ const state = vi.hoisted(() => ({
   cancelConfirm: undefined as ConfirmProps | undefined,
   licenseDialogOpen: false,
   licenseDialogOnOpenChange: undefined as ((open: boolean) => void) | undefined,
+  licenseDialogOnCloseAutoFocus: undefined as
+    ((event: { preventDefault: () => void }) => void) | undefined,
   invalidateQueries: vi.fn(),
 }))
 
@@ -172,9 +174,16 @@ vi.mock('@/components/ui/dialog', () => ({
     state.licenseDialogOnOpenChange = onOpenChange
     return open ? <div data-testid='wrap-license-dialog'>{children}</div> : null
   },
-  DialogContent: ({ children }: { children?: ReactNode }) => (
-    <div role='dialog'>{children}</div>
-  ),
+  DialogContent: ({
+    children,
+    onCloseAutoFocus,
+  }: {
+    children?: ReactNode
+    onCloseAutoFocus?: (event: { preventDefault: () => void }) => void
+  }) => {
+    state.licenseDialogOnCloseAutoFocus = onCloseAutoFocus
+    return <div role='dialog'>{children}</div>
+  },
   DialogTitle: ({ children }: { children?: ReactNode }) => <h2>{children}</h2>,
   DialogDescription: ({ children }: { children?: ReactNode }) => (
     <p>{children}</p>
@@ -238,6 +247,8 @@ beforeEach(() => {
   state.confirm = undefined
   state.cancelConfirm = undefined
   state.licenseDialogOpen = false
+  state.licenseDialogOnOpenChange = undefined
+  state.licenseDialogOnCloseAutoFocus = undefined
   state.licenseDialogOnOpenChange = undefined
   state.invalidateQueries.mockReset()
   vi.mocked(installKernelTargets).mockReset()
@@ -1089,16 +1100,26 @@ describe('one-click kernel update to latest release', () => {
   })
 
   it('opens the license dialog shell with loading feedback while the lazy body chunk loads and closes via onOpenChange', () => {
+    const triggerFocus = vi.fn()
     render({ runtime_type: 'docker', resolved_dataplane: 'crag' })
     const trigger = state.buttons.find(
       (entry) => entry['aria-label'] === '管理 vm-old CRAG 授权'
     )
     expect(trigger?.disabled).toBe(false)
-    trigger?.onClick?.({} as Parameters<NonNullable<ButtonProps['onClick']>>[0])
+    trigger?.onClick?.({
+      currentTarget: {
+        focus: triggerFocus,
+        isConnected: true,
+      } as unknown as HTMLButtonElement,
+    } as Parameters<NonNullable<ButtonProps['onClick']>>[0])
     const html = render({ runtime_type: 'docker', resolved_dataplane: 'crag' })
     expect(state.licenseDialogOpen).toBe(true)
     expect(html).toContain('role="dialog"')
     expect(html).toContain('正在加载授权窗口…')
+    const preventDefault = vi.fn()
+    state.licenseDialogOnCloseAutoFocus?.({ preventDefault })
+    expect(preventDefault).toHaveBeenCalledTimes(1)
+    expect(triggerFocus).toHaveBeenCalledTimes(1)
     state.licenseDialogOnOpenChange?.(false)
     render({ runtime_type: 'docker', resolved_dataplane: 'crag' })
     expect(state.licenseDialogOpen).toBe(false)

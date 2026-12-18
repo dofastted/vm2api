@@ -30,7 +30,6 @@ import {
 import { Switch } from '@/components/ui/switch'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { geminiInventoryOptions } from '@/features/import/gemini-environments'
-import { KernelOverflowMenu, VersionSelectNotices } from './codex-row'
 import {
   compareGeminiVersions,
   GEMINI_INSTALL_COMMAND,
@@ -49,6 +48,7 @@ import {
   useArtifactAccess,
   useArtifactCatalog,
 } from './artifact-download'
+import { KernelOverflowMenu, VersionSelectNotices } from './codex-row'
 import { kernelCatalogQueryOptions } from './queries'
 
 type ReleaseOption = {
@@ -808,8 +808,7 @@ export function CragGeminiKernelRow({
             const hasPin = Boolean(pinOption)
             const hasRb = Boolean(snapshot?.rollback.available)
             const overflow = hasSel && hasPin && hasRb
-            const updDis =
-              !canEdit || busy || !snapshot || !downloadAllowed
+            const updDis = !canEdit || busy || !snapshot || !downloadAllowed
             const updLoading = actRunning('update_native')
             const pinItem = {
               key: 'pin',

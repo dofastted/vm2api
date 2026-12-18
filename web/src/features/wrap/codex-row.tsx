@@ -124,12 +124,18 @@ export function VersionSelectNotices({
   return (
     <>
       {fetching ? (
-        <div role='status' className='px-2 py-1.5 text-sm text-muted-foreground'>
+        <div
+          role='status'
+          className='px-2 py-1.5 text-sm text-muted-foreground'
+        >
           正在读取历史版本…
         </div>
       ) : null}
       {error ? (
-        <div role='status' className='px-2 py-1.5 text-sm text-muted-foreground'>
+        <div
+          role='status'
+          className='px-2 py-1.5 text-sm text-muted-foreground'
+        >
           历史版本暂不可用，重开菜单可重试
         </div>
       ) : null}

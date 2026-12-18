@@ -218,7 +218,9 @@ export function DistillSettings({
                 aria-label={title as string}
                 className='min-h-36 font-mono text-xs'
                 value={value as string}
-                onChange={(e) => (onChange as (s: string) => void)(e.target.value)}
+                onChange={(e) =>
+                  (onChange as (s: string) => void)(e.target.value)
+                }
               />
             </Fold>
           ))}

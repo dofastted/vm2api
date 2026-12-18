@@ -53,9 +53,6 @@ import { ArtifactDownload } from './artifact-download'
 import { CodexKernelRow, VersionSelectNotices } from './codex-row'
 import { CragGeminiKernelRow } from './craggemini-row'
 import { createInstallBatch } from './install-batch'
-const LazyKernelLicenseBody = lazy(() =>
-  import('./license-dialog').then((m) => ({ default: m.KernelLicenseBody }))
-)
 import {
   installKernelTargets,
   cancelKernelInstall,
@@ -68,6 +65,10 @@ import {
   type KernelInstallItem,
   type KernelTarget,
 } from './queries'
+
+const LazyKernelLicenseBody = lazy(() =>
+  import('./license-dialog').then((m) => ({ default: m.KernelLicenseBody }))
+)
 
 const KERNEL_NAMES = { 'cli-node': 'cli-node', crag: 'CRAG' } as const
 const LICENSE_LABELS: Record<CragLicenseStatus['status'], string> = {
@@ -149,6 +150,7 @@ export function WrapSamplePage() {
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [licenseVm, setLicenseVm] = useState<Vm | null>(null)
+  const licenseTriggerRef = useRef<HTMLButtonElement | null>(null)
   const [installing, setInstalling] = useState(false)
   const [job, setJob] = useState<InstallProgress | null>(null)
   const installBatch = useRef<ReturnType<typeof createInstallBatch> | null>(
@@ -1180,7 +1182,11 @@ export function WrapSamplePage() {
                                 variant='ghost'
                                 className='h-11'
                                 disabled={!canEdit || busy || macNative}
-                                onClick={() => setLicenseVm(vm)}
+                                onClick={(event) => {
+                                  licenseTriggerRef.current =
+                                    event.currentTarget ?? null
+                                  setLicenseVm(vm)
+                                }}
                                 aria-label={`管理 ${vm.name || vm.id} CRAG 授权`}
                               >
                                 <KeyRound aria-hidden='true' />
@@ -1371,6 +1377,12 @@ export function WrapSamplePage() {
           <DialogContent
             className='max-h-[88dvh] overflow-y-auto motion-reduce:animate-none sm:max-w-xl [&_button]:min-h-11 [&_svg]:motion-reduce:animate-none [&>section]:border-t-0 [&>section]:pt-0'
             showCloseButton={false}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault()
+              const trigger = licenseTriggerRef.current
+              licenseTriggerRef.current = null
+              if (trigger?.isConnected !== false) trigger?.focus()
+            }}
           >
             <DialogTitle>{licenseVm.name || licenseVm.id}</DialogTitle>
             <DialogDescription className='sr-only'>

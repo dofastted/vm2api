@@ -97,8 +97,9 @@ export function RiskPolicyForm({
   onDirtyChange: (dirty: boolean) => void
 }) {
   const [draft, setDraft] = useState(value)
-  const [pendingAction, setPendingAction] =
-    useState<PendingRiskAction | null>(null)
+  const [pendingAction, setPendingAction] = useState<PendingRiskAction | null>(
+    null
+  )
   const isRouting = section === 'jev'
   const pools = useQuery({
     ...schedulerPoolsQueryOptions(),

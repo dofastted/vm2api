@@ -12,6 +12,7 @@ import { cn } from '@/lib/utils'
 import { Button } from '@/components/ui/button'
 import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
+import CatalogTrackTabs from './catalog-tabs'
 import { buildStableRuleKeys, isReplacementRuleProblem } from './compat-patch'
 import {
   GEMINI_WAF_QUICK_PRESETS,
@@ -42,8 +43,6 @@ import {
   renderSanitizerRuleRow,
   sanitizerTrackTone,
 } from './rule-helpers'
-
-import CatalogTrackTabs from './catalog-tabs'
 
 type BooleanWafKey =
   | 'strip_billing_headers'
@@ -743,45 +742,44 @@ export function GoogleWafCatalogSection({
           />
           <div className='space-y-2 rounded-xl border border-ok-2/60 bg-ok-1/35 px-3.5 py-3 text-xs dark:bg-ok-1/25'>
             <div className='flex flex-wrap items-center gap-x-4 gap-y-1.5 text-ok-5'>
-                      {(catalog.invariants.google_direct_exempt ??
-                      catalog.invariants
-                        .google_direct_zero_antigravity_identity) ? (
-                        <span className='inline-flex items-center gap-1 font-medium'>
-                          <Check className='size-3.5' aria-hidden />
-                          Google API Key 直连已豁免 WAF（原样透传）
-                        </span>
-                      ) : null}
-                      {catalog.invariants.signed_thought_immutable ? (
-                        <span className='inline-flex items-center gap-1'>
-                          <Check className='size-3.5' aria-hidden />
-                          签名思考块不可变
-                        </span>
-                      ) : null}
-                      {catalog.invariants.kv_cache_prefix_stable ? (
-                        <span className='inline-flex items-center gap-1'>
-                          <Check className='size-3.5' aria-hidden />
-                          首轮缓存前缀稳定
-                        </span>
-                      ) : null}
-                      {catalog.invariants.fenced_code_protected ? (
-                        <span className='inline-flex items-center gap-1'>
-                          <Check className='size-3.5' aria-hidden />
-                          代码块保护
-                        </span>
-                      ) : null}
-                      {catalog.invariants.tool_name_and_schema_immutable ? (
-                        <span className='inline-flex items-center gap-1'>
-                          <Check className='size-3.5' aria-hidden />
-                          工具名与参数结构不可变
-                        </span>
-                      ) : null}
-                    </div>
-                    {catalog.relationship_note ? (
-                      <p className='text-[11px] leading-4 text-foreground/80'>
-                        {sanitizeGoogleUiText(catalog.relationship_note)}
-                      </p>
-                    ) : null}
-                  </div>
+              {(catalog.invariants.google_direct_exempt ??
+              catalog.invariants.google_direct_zero_antigravity_identity) ? (
+                <span className='inline-flex items-center gap-1 font-medium'>
+                  <Check className='size-3.5' aria-hidden />
+                  Google API Key 直连已豁免 WAF（原样透传）
+                </span>
+              ) : null}
+              {catalog.invariants.signed_thought_immutable ? (
+                <span className='inline-flex items-center gap-1'>
+                  <Check className='size-3.5' aria-hidden />
+                  签名思考块不可变
+                </span>
+              ) : null}
+              {catalog.invariants.kv_cache_prefix_stable ? (
+                <span className='inline-flex items-center gap-1'>
+                  <Check className='size-3.5' aria-hidden />
+                  首轮缓存前缀稳定
+                </span>
+              ) : null}
+              {catalog.invariants.fenced_code_protected ? (
+                <span className='inline-flex items-center gap-1'>
+                  <Check className='size-3.5' aria-hidden />
+                  代码块保护
+                </span>
+              ) : null}
+              {catalog.invariants.tool_name_and_schema_immutable ? (
+                <span className='inline-flex items-center gap-1'>
+                  <Check className='size-3.5' aria-hidden />
+                  工具名与参数结构不可变
+                </span>
+              ) : null}
+            </div>
+            {catalog.relationship_note ? (
+              <p className='text-[11px] leading-4 text-foreground/80'>
+                {sanitizeGoogleUiText(catalog.relationship_note)}
+              </p>
+            ) : null}
+          </div>
         </>
       ) : null}
     </SanitizerCatalogShell>
@@ -991,7 +989,8 @@ export function GoogleWafPreviewDrawer({
         id: 'google-waf-preview-user-message',
         label: '样板首轮用户消息（可选）',
         value: sampleUserMsg,
-        placeholder: '可选：粘贴用户消息文本，验证围栏代码块保护与首轮净化边界…',
+        placeholder:
+          '可选：粘贴用户消息文本，验证围栏代码块保护与首轮净化边界…',
         onChange: setSampleUserMsg,
       }}
       runButtonTestId='google-waf-run-preview-btn'
@@ -1006,7 +1005,9 @@ export function GoogleWafPreviewDrawer({
         setResult(null)
         setError(null)
       }}
-      resultNode={result ? <GoogleWafPreviewResultView result={result} /> : null}
+      resultNode={
+        result ? <GoogleWafPreviewResultView result={result} /> : null
+      }
     />
   )
 }
