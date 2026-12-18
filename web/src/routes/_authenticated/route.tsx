@@ -38,8 +38,9 @@ function Authenticated() {
   })
   const onOverviewPage = useRouterState({
     select: (state) =>
-      state.location.pathname === '/' ||
-      state.location.pathname === '/overview',
+      state.matches.some(
+        (match) => match.routeId === '/_authenticated/overview'
+      ),
   })
   const meQuery = useQuery(meQueryOptions())
   const setMe = useAuthStore((s) => s.setMe)
