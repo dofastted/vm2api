@@ -6,6 +6,7 @@ import { formatCurrency } from '@/lib/usage-format'
 import { Button } from '@/components/ui/button'
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
+import type { LogsTableColumn } from './column-visibility'
 import { LogsAppearanceControls } from './logs-appearance-popover'
 import {
   DEFAULT_LOGS_APPEARANCE,
@@ -15,6 +16,8 @@ import {
 } from './logs-display-prefs'
 import { usageLogsOverviewQueryOptions } from './queries'
 import { VirtualizedLogsTable, type OpenDetail } from './virtualized-logs-table'
+
+const FULLSCREEN_HIDDEN_COLUMNS: readonly LogsTableColumn[] = ['provider']
 
 const MS_FORMAT = new Intl.NumberFormat('zh-CN', {
   style: 'unit',
@@ -199,7 +202,7 @@ export function LogsFullscreen({
           autoRefreshIntervalMs={3000}
           hideStatusBar
           hideScrollToTop
-          hiddenColumns={hideProvider ? ['provider'] : undefined}
+          hiddenColumns={hideProvider ? FULLSCREEN_HIDDEN_COLUMNS : undefined}
           columnWidths={columnWidths}
           onColumnWidthChange={onColumnWidthChange}
           onResetColumnWidth={onResetColumnWidth}

@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useContext,
   useEffect,
@@ -250,7 +251,7 @@ function CostBadges({ row }: { row: UsageLogRow }) {
   return null
 }
 
-function LogRow({
+const LogRow = memo(function LogRow({
   row,
   hidden,
   timeMode,
@@ -702,10 +703,10 @@ function LogRow({
       </div>
     </>
   )
-}
+})
 
 /** 手机端（<md）紧凑 3 行日志卡片行，复用同一虚拟列表数据源与点击详情回调。 */
-function MobileLogRow({
+const MobileLogRow = memo(function MobileLogRow({
   row,
   hidden,
   timeMode,
@@ -862,7 +863,7 @@ function MobileLogRow({
       </div>
     </div>
   )
-}
+})
 
 /**
  * 键集游标的无限虚拟列表（hub `VirtualizedLogsTable`）。

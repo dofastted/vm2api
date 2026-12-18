@@ -153,8 +153,11 @@ export function LogsPage() {
   // 屏蔽集来自 stats 响应而非 `GET /routing`：后者只对 admin 放行。
   const since = opsSince('1h')
   const stats = useQuery(logStatsQueryOptions(since))
-  const muted =
-    mutedOverride ?? resolveMutedClasses(stats.data?.muted_error_classes)
+  const serverMutedClasses = stats.data?.muted_error_classes
+  const muted = useMemo(
+    () => mutedOverride ?? resolveMutedClasses(serverMutedClasses),
+    [mutedOverride, serverMutedClasses]
+  )
   const errorCollection = stats.data?.window?.error_collection as
     ErrorCollection | undefined
 
