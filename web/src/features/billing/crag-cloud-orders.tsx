@@ -31,8 +31,7 @@ import {
   type CragHostStatus,
   type GeminiHostStatus,
 } from '@/features/vm/queries'
-import { yuan } from './crag-catalog'
-import { paymentLabels, type PaymentMethod } from './crag-commerce'
+import { paymentLabels, yuan, type PaymentMethod } from './crag-plan-content'
 
 const dateTime = new Intl.DateTimeFormat('zh-CN', {
   dateStyle: 'medium',
@@ -608,6 +607,7 @@ export function CragCloudOrdersPanel({
       >
         <form
           id={migrateFormId}
+          autoComplete='off'
           className='space-y-3'
           onSubmit={(event) => {
             event.preventDefault()

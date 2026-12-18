@@ -1,4 +1,6 @@
+import type { RefObject } from 'react'
 import type { ComputerDatabaseKind } from '@/types/panel-computer-specs'
+import { RotateCcw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import {
   DropdownMenu,
@@ -7,76 +9,47 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
-
-function MenuMoreIcon() {
-  return (
-    <svg
-      viewBox='0 0 24 24'
-      fill='none'
-      stroke='currentColor'
-      strokeWidth='2'
-      strokeLinecap='round'
-      strokeLinejoin='round'
-      className='lucide lucide-more-horizontal size-3.5'
-      aria-hidden='true'
-    >
-      <circle cx='12' cy='12' r='1' />
-      <circle cx='19' cy='12' r='1' />
-      <circle cx='5' cy='12' r='1' />
-    </svg>
-  )
-}
-
-function MenuResetIcon() {
-  return (
-    <svg
-      viewBox='0 0 24 24'
-      fill='none'
-      stroke='currentColor'
-      strokeWidth='2'
-      strokeLinecap='round'
-      strokeLinejoin='round'
-      className='lucide lucide-rotate-ccw size-3.5'
-      aria-hidden='true'
-    >
-      <path d='M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8' />
-      <path d='M3 3v5h5' />
-    </svg>
-  )
-}
+import { MoreHorizontalIcon } from './spec-icons'
 
 export default function DatabaseClearMenu({
   secondaryKind,
   kindLabel,
-  defaultOpen = true,
+  defaultOpen = false,
+  triggerRef,
   onClear,
 }: {
   secondaryKind: ComputerDatabaseKind
   kindLabel: string
   defaultOpen?: boolean
+  triggerRef?: RefObject<HTMLButtonElement | null>
   onClear: (kind: ComputerDatabaseKind | 'all') => void
 }) {
   return (
     <DropdownMenu defaultOpen={defaultOpen}>
       <DropdownMenuTrigger asChild>
         <Button
+          ref={triggerRef}
           type='button'
           size='sm'
           variant='ghost'
           aria-label='更多清空操作'
         >
-          <MenuMoreIcon />
+          <MoreHorizontalIcon className='size-3.5' />
           更多
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align='end'>
-        <DropdownMenuItem onSelect={() => onClear(secondaryKind)}>
-          <MenuResetIcon />
+        <DropdownMenuSeparator />
+        <DropdownMenuItem
+          variant='destructive'
+          onSelect={() => onClear(secondaryKind)}
+        >
+          <RotateCcw className='size-3.5' aria-hidden='true' />
           清空 {kindLabel}
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem variant='destructive' onSelect={() => onClear('all')}>
-          <MenuResetIcon />
+          <RotateCcw className='size-3.5' aria-hidden='true' />
           清空全部模板
         </DropdownMenuItem>
       </DropdownMenuContent>

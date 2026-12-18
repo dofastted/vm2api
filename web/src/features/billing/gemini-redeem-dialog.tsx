@@ -357,7 +357,7 @@ export function GeminiRedeemDialog({
           }
         }}
         title='重建 CRAGGemini 设备标识？'
-        desc='重建后将重新生成本机 CRAGGemini 设备标识并刷新授权凭证；如原标识与其他宿主机冲突，完成后需重新提交原兑换码或按订单号取回订阅。'
+        desc='重建后将重新生成本机标识并刷新授权；如与其他宿主机冲突，请重交兑换码或按订单号取回。'
         confirmText='确认重建设备标识'
         cancelBtnText='取消'
         destructive

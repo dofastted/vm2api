@@ -15,7 +15,12 @@ import {
   featuredFallback,
   type ResolvedLayout,
 } from './crag-layout'
-import { CommercePlanContent, CommerceRulesSummary } from './crag-plan-content'
+import {
+  CommercePlanContent,
+  CommerceRulesSummary,
+  paymentLabels,
+  type PaymentMethod,
+} from './crag-plan-content'
 
 export type { CommerceRules } from './crag-catalog'
 
@@ -28,8 +33,7 @@ export type CommerceSelection = {
   include_access_pass?: boolean
 }
 
-export const paymentLabels = { wxpay: '微信支付', alipay: '支付宝' }
-export type PaymentMethod = keyof typeof paymentLabels
+export { paymentLabels, type PaymentMethod }
 
 export function CragPaymentButtons({
   channels,

@@ -92,6 +92,16 @@ function localeLabel(id: string): string {
   return row ? `${row[1]} (${row[0].replace('.UTF-8', '')})` : id
 }
 
+function SubLabel({ children }: { children: string }) {
+  return (
+    <span className='block text-sm leading-none font-medium'>{children}</span>
+  )
+}
+
+function errProps(id: string, err?: string) {
+  return err ? ({ 'aria-invalid': true, 'aria-describedby': id } as const) : {}
+}
+
 function Group({
   title,
   desc,
@@ -376,9 +386,7 @@ function AdminDefaults() {
             >
               <div className='space-y-4'>
                 <div className='space-y-2'>
-                  <span className='block text-sm leading-none font-medium'>
-                    平台
-                  </span>
+                  <SubLabel>平台</SubLabel>
                   <ChoiceTiles
                     label='默认平台'
                     value={cfg.default_platform}
@@ -412,9 +420,7 @@ function AdminDefaults() {
                 </div>
                 {cfg.default_platform === 'anthropic' ? (
                   <div className='space-y-2'>
-                    <span className='block text-sm leading-none font-medium'>
-                      推理内核
-                    </span>
+                    <SubLabel>推理内核</SubLabel>
                     <ChoiceTiles
                       label='默认推理内核'
                       value={cragOs ? 'crag' : cfg.default_dataplane}
@@ -459,9 +465,7 @@ function AdminDefaults() {
             >
               <div className='space-y-4'>
                 <div className='space-y-2'>
-                  <span className='block text-sm leading-none font-medium'>
-                    客体系统
-                  </span>
+                  <SubLabel>客体系统</SubLabel>
                   <ChoiceTiles
                     label='默认客体系统'
                     value={cfg.default_kernel}
@@ -598,10 +602,7 @@ function AdminDefaults() {
                       <SelectTrigger
                         className='w-28'
                         aria-label='默认 vCPU'
-                        aria-invalid={!!errors.vcpus}
-                        aria-describedby={
-                          errors.vcpus ? 'specs-vcpus-error' : undefined
-                        }
+                        {...errProps('specs-vcpus-error', errors.vcpus)}
                       >
                         <SelectValue />
                       </SelectTrigger>
@@ -632,10 +633,7 @@ function AdminDefaults() {
                           const raw = e.target.value
                           set({ disk_gb: raw === '' ? raw : Number(raw) })
                         }}
-                        aria-invalid={!!errors.disk_gb}
-                        aria-describedby={
-                          errors.disk_gb ? 'specs-disk-error' : undefined
-                        }
+                        {...errProps('specs-disk-error', errors.disk_gb)}
                         aria-label='默认磁盘 GB'
                       />
                       <span className='text-sm text-muted-foreground'>GB</span>
@@ -685,10 +683,7 @@ function AdminDefaults() {
                       placeholder='52:54:00'
                       value={macValue}
                       onChange={(e) => set({ mac_oui: e.target.value })}
-                      aria-invalid={!!errors.mac_oui}
-                      aria-describedby={
-                        errors.mac_oui ? 'specs-mac-error' : undefined
-                      }
+                      {...errProps('specs-mac-error', errors.mac_oui)}
                       aria-label='MAC 前缀'
                     />
                     <FieldError id='specs-mac-error' text={errors.mac_oui} />

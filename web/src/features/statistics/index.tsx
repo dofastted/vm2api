@@ -63,12 +63,11 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
     boardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   }
 
-  const vsYesterday = (value: number | null) =>
-    value == null ? undefined : [{ value, label: '较昨日同期' }]
-  const durationChange = percentChange(
-    overview?.todayAvgDurationMs,
-    overview?.yesterdayAvgDurationMs
-  )
+  const fmtInt = (v: number) => Math.round(v).toLocaleString()
+  const vsYesterday = (cur?: number | null, prev?: number | null) => {
+    const value = percentChange(cur, prev)
+    return value == null ? undefined : [{ value, label: '较昨日同期' }]
+  }
 
   return (
     <div className='space-y-6'>
@@ -76,7 +75,7 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
         <BentoMetricCard
           title='活跃 Session'
           value={overview ? overview.activeSessions : null}
-          formatter={(v) => Math.round(v).toLocaleString()}
+          formatter={fmtInt}
           icon={Activity}
           accentColor='emerald'
           className='min-h-[120px]'
@@ -89,12 +88,13 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
         <BentoMetricCard
           title='今日请求'
           value={overview ? overview.todayRequests : null}
-          formatter={(v) => Math.round(v).toLocaleString()}
+          formatter={fmtInt}
           icon={TrendingUp}
           accentColor='blue'
           className='min-h-[120px]'
           comparisons={vsYesterday(
-            percentChange(overview?.todayRequests, overview?.yesterdayRequests)
+            overview?.todayRequests,
+            overview?.yesterdayRequests
           )}
         />
         <BentoMetricCard
@@ -105,7 +105,8 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
           accentColor='amber'
           className='min-h-[120px]'
           comparisons={vsYesterday(
-            percentChange(overview?.todayCost, overview?.yesterdayCost)
+            overview?.todayCost,
+            overview?.yesterdayCost
           )}
         />
         <BentoMetricCard
@@ -116,7 +117,10 @@ function StatisticsDashboard({ isUser }: { isUser: boolean }) {
           accentColor='purple'
           className='min-h-[120px]'
           // 响应时间变短是好事：保留下降箭头，只把颜色反过来。
-          comparisons={vsYesterday(durationChange)}
+          comparisons={vsYesterday(
+            overview?.todayAvgDurationMs,
+            overview?.yesterdayAvgDurationMs
+          )}
           invertSentiment
         />
       </BentoGrid>

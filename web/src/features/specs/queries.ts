@@ -1,6 +1,7 @@
-import { queryOptions } from '@tanstack/react-query'
+import { queryOptions, type QueryClient } from '@tanstack/react-query'
 import type { CustomSpec, SharedDatabase } from '@/types/panel-computer-specs'
 import { api } from '@/lib/api'
+import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 
 /** 全员共享的自定义规格列表。 */
 export function customSpecsQueryOptions() {
@@ -20,4 +21,14 @@ export function sharedDatabaseQueryOptions() {
     queryFn: () => api<SharedDatabase>('/api/panel/computer-databases'),
     staleTime: 30_000,
   })
+}
+
+export function invalidateSpecData(
+  qc: QueryClient,
+  queryKey: readonly unknown[]
+) {
+  return Promise.all([
+    qc.invalidateQueries({ queryKey }),
+    qc.invalidateQueries({ queryKey: vmCreateOptionsQueryOptions().queryKey }),
+  ])
 }

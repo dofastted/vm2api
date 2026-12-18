@@ -1,4 +1,12 @@
-import { useContext, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  Suspense,
+  lazy,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { QueryClientContext, useQuery } from '@tanstack/react-query'
 import type {
   StatsDimension,
@@ -22,11 +30,14 @@ import { ModelVendorIcon } from '@/components/model-vendor-icon'
 import { BentoCard } from './bento'
 import { statisticsQueryOptions } from './queries'
 import {
+  COARSE_TAP,
   STATS_RANGES,
   formatBucketTick,
   formatBucketTitle,
   seriesColor,
 } from './stats-format'
+
+const LazyChartTable = lazy(() => import('./statistics-chart-table'))
 
 const METRIC_TABS: { id: StatsMetric; label: string }[] = [
   { id: 'cost', label: '总消耗金额' },
@@ -41,20 +52,14 @@ const DIMENSION_LABELS: Record<StatsDimension, string> = {
   vm: '槽位',
 }
 
-const CHART_HEIGHT_WITH_LEGEND = 240
-const CHART_HEIGHT_NO_LEGEND = 280
-const COARSE_TAP =
-  'relative pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2'
+function seriesLabel(series: StatsSeries): string {
+  return series.id === '__others__' ? '其他' : series.name || series.id
+}
 
 function formatMetric(metric: StatsMetric, value: number): string {
   if (metric === 'cost') return formatCurrency(value)
   if (metric === 'tokens') return formatTokenAmount(value)
   return value.toLocaleString()
-}
-
-function seriesLabel(series: StatsSeries): string {
-  if (series.id === '__others__') return '其他'
-  return series.name || series.id
 }
 
 function SeriesName({
@@ -136,12 +141,6 @@ export function StatisticsChartCard({
       sum + visible.reduce((acc, s) => acc + (Number(row[s.dataKey]) || 0), 0),
     0
   )
-  const tabTotals = Object.fromEntries(
-    METRIC_TABS.map((tab) => [
-      tab.id,
-      visible.reduce((sum, s) => sum + (totalsOf(s)?.[tab.id] ?? 0), 0),
-    ])
-  ) as Record<StatsMetric, number>
   // overlay 时把总量大的画在最底层，避免小序列被盖住。
   const drawOrder =
     chartMode === 'overlay'
@@ -189,11 +188,8 @@ export function StatisticsChartCard({
       const max = box.scrollHeight - box.clientHeight
       if (max <= 0) return
       const delta =
-        event.deltaMode === 1
-          ? event.deltaY * 16
-          : event.deltaMode === 2
-            ? event.deltaY * 240
-            : event.deltaY
+        event.deltaY *
+        (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? 240 : 1)
       if (!Number.isFinite(delta) || delta === 0) return
       const next = Math.min(max, Math.max(0, box.scrollTop + delta))
       if (next === box.scrollTop) return
@@ -204,10 +200,10 @@ export function StatisticsChartCard({
     return () => wrapper.removeEventListener('wheel', onWheel)
   }, [])
 
+  const dimLabel =
+    dimensionLabels?.[activeDimension] ?? DIMENSION_LABELS[activeDimension]
   const resolution = data?.resolution ?? 'hour'
-  const chartHeight = enableFilter
-    ? CHART_HEIGHT_WITH_LEGEND
-    : CHART_HEIGHT_NO_LEGEND
+  const chartHeight = enableFilter ? 240 : 280
   const failed = Boolean(stats.error) && !stats.isPlaceholderData && !data
   const allVisible = hidden.size === 0
   const oneVisible = visible.length <= 1
@@ -244,7 +240,7 @@ export function StatisticsChartCard({
           {visible.length > 1 ? (
             <div
               role='group'
-              aria-label='图表展示模式'
+              aria-label='展示模式'
               className='inline-flex rounded-md border bg-muted/30 p-0.5'
             >
               <ToggleChip
@@ -264,7 +260,7 @@ export function StatisticsChartCard({
           {visible.length > 0 ? (
             <div
               role='group'
-              aria-label='图表视图切换'
+              aria-label='视图'
               className='inline-flex rounded-md border bg-muted/30 p-0.5'
             >
               <ToggleChip
@@ -284,7 +280,7 @@ export function StatisticsChartCard({
         </div>
         <div
           role='group'
-          aria-label='统计时间范围'
+          aria-label='时间范围'
           className='flex flex-wrap items-center border-t border-border/50 sm:border-t-0 sm:border-l dark:border-white/[0.06]'
         >
           {STATS_RANGES.map((option) => (
@@ -313,118 +309,74 @@ export function StatisticsChartCard({
       <div
         role='group'
         aria-label='统计指标'
-        className='grid grid-cols-1 divide-y divide-border/50 border-b border-border/50 sm:grid-cols-3 sm:divide-x sm:divide-y-0 dark:divide-white/[0.06] dark:border-white/[0.06]'
+        className='grid grid-cols-1 divide-y border-b border-border/50 sm:grid-cols-3 sm:divide-x sm:divide-y-0 dark:border-white/[0.06]'
       >
-        {METRIC_TABS.map((tab) => (
-          <button
-            key={tab.id}
-            type='button'
-            data-active={metric === tab.id}
-            aria-pressed={metric === tab.id}
-            onClick={() => setMetric(tab.id)}
-            className={cn(
-              'flex cursor-pointer flex-col items-start gap-0.5 px-4 py-2 transition-colors',
-              'hover:bg-muted/30 dark:hover:bg-white/[0.02]',
-              'data-[active=true]:bg-muted/50 dark:data-[active=true]:bg-white/[0.04]'
-            )}
-          >
-            <span className='text-[10px] tracking-wide text-muted-foreground uppercase'>
-              {tab.label}
-            </span>
-            <span className='text-base font-bold tabular-nums'>
-              {awaitingSelection
-                ? '—'
-                : formatMetric(tab.id, tabTotals[tab.id])}
-            </span>
-          </button>
-        ))}
+        {METRIC_TABS.map((tab) => {
+          const total = visible.reduce(
+            (sum, s) => sum + (totalsOf(s)?.[tab.id] ?? 0),
+            0
+          )
+          return (
+            <button
+              key={tab.id}
+              type='button'
+              data-active={metric === tab.id}
+              aria-pressed={metric === tab.id}
+              onClick={() => setMetric(tab.id)}
+              className={cn(
+                'flex cursor-pointer flex-col items-start gap-0.5 px-4 py-2 transition-colors',
+                'hover:bg-muted/30 dark:hover:bg-white/[0.02]',
+                'data-[active=true]:bg-muted/50 dark:data-[active=true]:bg-white/[0.04]'
+              )}
+            >
+              <span className='text-[10px] tracking-wide text-muted-foreground uppercase'>
+                {tab.label}
+              </span>
+              <span className='text-base font-bold tabular-nums'>
+                {awaitingSelection ? '—' : formatMetric(tab.id, total)}
+              </span>
+            </button>
+          )
+        })}
       </div>
 
       <div ref={chartWrapperRef} className='px-4 py-2'>
         {awaitingSelection ? (
-          <div role='status' aria-busy='true' aria-label='正在加载统计图表'>
+          <div role='status' aria-busy='true' aria-label='加载图表'>
             <Skeleton
               aria-hidden='true'
               className='w-full'
               style={{ height: chartHeight }}
             />
           </div>
-        ) : failed ? (
+        ) : failed || series.length === 0 || visibleTotal === 0 ? (
           <div
-            className='grid place-items-center text-sm text-destructive'
+            className={cn(
+              'grid place-items-center text-sm',
+              failed ? 'text-destructive' : 'text-muted-foreground'
+            )}
             style={{ height: chartHeight }}
           >
-            获取统计数据失败
-          </div>
-        ) : series.length === 0 ? (
-          <div
-            className='grid place-items-center text-sm text-muted-foreground'
-            style={{ height: chartHeight }}
-          >
-            暂无统计数据
-          </div>
-        ) : visibleTotal === 0 ? (
-          <div
-            className='grid place-items-center text-sm text-muted-foreground'
-            style={{ height: chartHeight }}
-          >
-            当前显示的系列在所选时段内此指标为 0
+            {failed
+              ? '获取统计数据失败'
+              : series.length === 0
+                ? '暂无统计数据'
+                : '当前显示的系列在所选时段内此指标为 0'}
           </div>
         ) : viewMode === 'table' ? (
-          <div
-            tabIndex={0}
-            role='region'
-            aria-label='使用统计数据表'
-            className='overflow-auto rounded-md border'
-            style={{ maxHeight: chartHeight }}
-          >
-            <table className='w-full text-xs tabular-nums'>
-              <caption className='sr-only'>
-                {`${DIMENSION_LABELS[activeDimension]}维度的${METRIC_TABS.find((t) => t.id === metric)?.label ?? ''}明细（共 ${visible.length} 个序列）`}
-              </caption>
-              <thead className='sticky top-0 bg-muted/90 text-left backdrop-blur-sm'>
-                <tr>
-                  <th scope='col' className='px-3 py-2 font-medium'>
-                    时间
-                  </th>
-                  {visible.map((s) => (
-                    <th
-                      key={s.id}
-                      scope='col'
-                      className='px-3 py-2 text-right font-medium'
-                    >
-                      {seriesLabel(s)}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody className='divide-y'>
-                {(data?.metrics[metric] ?? []).map((row) => (
-                  <tr key={String(row.date)}>
-                    <td className='px-3 py-1.5 whitespace-nowrap'>
-                      {formatBucketTitle(String(row.date), resolution, tz)}
-                    </td>
-                    {visible.map((s) => {
-                      const val = Number(row[s.dataKey] ?? 0)
-                      return (
-                        <td
-                          key={s.id}
-                          className='px-3 py-1.5 text-right font-mono'
-                        >
-                          {formatMetric(metric, val)}
-                        </td>
-                      )
-                    })}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <Suspense fallback={null}>
+            <LazyChartTable
+              caption={`${dimLabel}统计表`}
+              maxHeight={chartHeight}
+              columns={visible.map(seriesLabel)}
+              dataKeys={visible.map((s) => s.dataKey)}
+              rows={data?.metrics[metric] ?? []}
+              formatTime={(d) => formatBucketTitle(d, resolution, tz)}
+              formatValue={(v) => formatMetric(metric, v)}
+            />
+          </Suspense>
         ) : (
-          <figure className='m-0'>
-            <figcaption className='sr-only'>
-              {`${dimensionLabels?.[activeDimension] ?? DIMENSION_LABELS[activeDimension]}维度 · ${STATS_RANGES.find((r) => r.id === range)?.label ?? ''} · ${METRIC_TABS.find((t) => t.id === metric)?.label ?? ''}，共 ${visible.length} 个序列`}
-            </figcaption>
+          <div role='img' aria-label={`${dimLabel}统计图`}>
             <ResponsiveContainer width='100%' height={chartHeight}>
               <AreaChart
                 data={data?.metrics[metric] ?? []}
@@ -563,7 +515,7 @@ export function StatisticsChartCard({
                 })}
               </AreaChart>
             </ResponsiveContainer>
-          </figure>
+          </div>
         )}
         {stats.error && data ? (
           <p className='pt-2 text-xs text-destructive'>获取统计数据失败</p>
@@ -577,15 +529,28 @@ export function StatisticsChartCard({
             aria-label='图例批量操作'
             className='flex flex-wrap items-center justify-end gap-x-2 gap-y-0.5'
           >
-            <LegendAction
-              disabled={allVisible}
-              onClick={() => setHidden(new Set())}
-            >
-              全选
-            </LegendAction>
-            <LegendAction disabled={oneVisible} onClick={keepFirstWithUsage}>
-              仅保留一项
-            </LegendAction>
+            {(
+              [
+                ['全选', allVisible, () => setHidden(new Set())],
+                ['仅保留一项', oneVisible, keepFirstWithUsage],
+              ] as const
+            ).map(([label, disabled, onClick]) => (
+              <button
+                key={label}
+                type='button'
+                disabled={disabled}
+                onClick={onClick}
+                className={cn(
+                  COARSE_TAP,
+                  'min-h-6 cursor-pointer rounded px-2 py-0.5 text-[10px] whitespace-nowrap transition-colors',
+                  disabled
+                    ? 'cursor-not-allowed text-muted-foreground/50'
+                    : 'text-primary hover:bg-primary/10 hover:text-primary/80'
+                )}
+              >
+                {label}
+              </button>
+            ))}
           </div>
           <div className='max-h-[72px] overflow-y-auto'>
             <div
@@ -657,33 +622,6 @@ function ToggleChip({
       className={cn(
         COARSE_TAP,
         'min-h-6 cursor-pointer rounded px-2 py-0.5 text-[10px] text-muted-foreground transition-colors hover:text-foreground data-[active=true]:bg-background data-[active=true]:text-foreground data-[active=true]:shadow-sm'
-      )}
-    >
-      {children}
-    </button>
-  )
-}
-
-function LegendAction({
-  disabled,
-  onClick,
-  children,
-}: {
-  disabled: boolean
-  onClick: () => void
-  children: string
-}) {
-  return (
-    <button
-      type='button'
-      disabled={disabled}
-      onClick={onClick}
-      className={cn(
-        COARSE_TAP,
-        'min-h-6 cursor-pointer rounded px-2 py-0.5 text-[10px] whitespace-nowrap transition-colors',
-        disabled
-          ? 'cursor-not-allowed text-muted-foreground/50'
-          : 'text-primary hover:bg-primary/10 hover:text-primary/80'
       )}
     >
       {children}

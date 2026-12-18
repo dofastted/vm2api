@@ -21,21 +21,21 @@ import {
 import { Segmented } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { VM_LOCALES } from '@/features/vm/create-options'
-import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import {
   SPEC_OS_OPTIONS,
-  STRIPPED_LABELS,
   draftFromSpec,
   emptySpecDraft,
   fieldsFor,
   specDraftErrors,
   specPayload,
   specPreviewRows,
-  strippedTotal,
+  strippedSummary,
   type SpecDraft,
 } from './custom-spec-model'
-import { customSpecsQueryOptions } from './queries'
+import { customSpecsQueryOptions, invalidateSpecData } from './queries'
 import { PencilIcon, PlusIcon, Trash2Icon } from './spec-icons'
+
+export { strippedSummary } from './custom-spec-model'
 
 const NONE = '__none__'
 
@@ -63,23 +63,45 @@ function specSummary(s: CustomSpec): string {
     .join(' · ')
 }
 
-export function strippedSummary(
-  fields: Record<string, number> | undefined
-): string {
-  const total = strippedTotal(fields)
-  if (!total) return ''
-  const names = [
-    ...new Set(Object.keys(fields || {}).map((k) => STRIPPED_LABELS[k] || k)),
-  ]
-  return `已自动剥离 ${total} 个个人设备标识（${names.join('、')}），每槽重新随机派生。`
-}
-
 function FieldError({ id, text }: { id?: string; text?: string }) {
   if (!text) return null
   return (
     <p id={id} role='alert' className='text-xs text-[color:var(--status-bad)]'>
       {text}
     </p>
+  )
+}
+
+function errA11y(id: string, err?: string) {
+  return err ? ({ 'aria-invalid': true, 'aria-describedby': id } as const) : {}
+}
+
+function SpecFieldRow({
+  id,
+  label,
+  required,
+  errorId,
+  error,
+  children,
+}: {
+  id: string
+  label: string
+  required?: boolean
+  errorId?: string
+  error?: string
+  children: React.ReactNode
+}) {
+  return (
+    <div className='space-y-1'>
+      <Label htmlFor={id}>
+        {label}
+        {required ? (
+          <span className='text-[color:var(--status-bad)]'> *</span>
+        ) : null}
+      </Label>
+      {children}
+      <FieldError id={errorId ?? `${id}-error`} text={error} />
+    </div>
   )
 }
 
@@ -131,12 +153,7 @@ function SpecEditor({
       toast.success(editingId ? '规格已更新' : '规格已保存', {
         description: stripped || undefined,
       })
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: customSpecsQueryOptions().queryKey }),
-        qc.invalidateQueries({
-          queryKey: vmCreateOptionsQueryOptions().queryKey,
-        }),
-      ])
+      await invalidateSpecData(qc, customSpecsQueryOptions().queryKey)
       onDone()
     },
     onError: (error: Error) => toast.error(error.message),
@@ -162,6 +179,7 @@ function SpecEditor({
       <form
         ref={formRef}
         noValidate
+        autoComplete='off'
         className='min-w-0 space-y-4'
         onSubmit={handleSubmit}
       >
@@ -173,10 +191,7 @@ function SpecEditor({
               value={d.name}
               maxLength={64}
               onChange={(e) => set({ name: e.target.value })}
-              aria-invalid={!!show('name')}
-              aria-describedby={
-                show('name') ? 'custom-spec-name-error' : undefined
-              }
+              {...errA11y('custom-spec-name-error', show('name'))}
             />
             <FieldError id='custom-spec-name-error' text={show('name')} />
           </div>
@@ -210,13 +225,13 @@ function SpecEditor({
               const id = `custom-spec-hw-${f.key}`
               const err = show(`hardware.${f.key}`)
               return (
-                <div key={f.key} className='space-y-1'>
-                  <Label htmlFor={id}>
-                    {f.label}
-                    {f.required ? (
-                      <span className='text-[color:var(--status-bad)]'> *</span>
-                    ) : null}
-                  </Label>
+                <SpecFieldRow
+                  key={f.key}
+                  id={id}
+                  label={f.label}
+                  required={f.required}
+                  error={err}
+                >
                   {f.options ? (
                     <Select
                       value={d.hardware[f.key] || NONE}
@@ -225,8 +240,7 @@ function SpecEditor({
                       <SelectTrigger
                         id={id}
                         aria-label={f.label}
-                        aria-invalid={!!err}
-                        aria-describedby={err ? `${id}-error` : undefined}
+                        {...errA11y(`${id}-error`, err)}
                       >
                         <SelectValue />
                       </SelectTrigger>
@@ -248,13 +262,11 @@ function SpecEditor({
                       placeholder={f.placeholder}
                       value={d.hardware[f.key] ?? ''}
                       onChange={(e) => setHw(f.key, e.target.value)}
-                      aria-invalid={!!err}
-                      aria-describedby={err ? `${id}-error` : undefined}
+                      {...errA11y(`${id}-error`, err)}
                       className={cn(f.kind === 'int' && 'tabular-nums')}
                     />
                   )}
-                  <FieldError id={`${id}-error`} text={err} />
-                </div>
+                </SpecFieldRow>
               )
             })}
           </div>
@@ -265,23 +277,22 @@ function SpecEditor({
             网卡与预设
           </legend>
           <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-4'>
-            <div className='space-y-1'>
-              <Label htmlFor='custom-spec-oui'>MAC 前缀（可选）</Label>
+            <SpecFieldRow
+              id='custom-spec-oui'
+              label='MAC 前缀（可选）'
+              errorId='custom-spec-oui-error'
+              error={show('mac_oui')}
+            >
               <Input
                 id='custom-spec-oui'
                 className='font-mono tabular-nums'
                 placeholder={d.os === 'macos' ? '3c:22:fb' : '00:1b:21'}
                 value={d.macOui}
                 onChange={(e) => set({ macOui: e.target.value })}
-                aria-invalid={!!show('mac_oui')}
-                aria-describedby={
-                  show('mac_oui') ? 'custom-spec-oui-error' : undefined
-                }
+                {...errA11y('custom-spec-oui-error', show('mac_oui'))}
               />
-              <FieldError id='custom-spec-oui-error' text={show('mac_oui')} />
-            </div>
-            <div className='space-y-1'>
-              <Label htmlFor='custom-spec-theme'>主题</Label>
+            </SpecFieldRow>
+            <SpecFieldRow id='custom-spec-theme' label='主题'>
               <Select
                 value={d.theme || NONE}
                 onValueChange={(v) =>
@@ -297,9 +308,13 @@ function SpecEditor({
                   <SelectItem value='light'>light</SelectItem>
                 </SelectContent>
               </Select>
-            </div>
-            <div className='space-y-1'>
-              <Label htmlFor='custom-spec-locale'>语言</Label>
+            </SpecFieldRow>
+            <SpecFieldRow
+              id='custom-spec-locale'
+              label='语言'
+              errorId='custom-spec-locale-error'
+              error={show('preset.locale')}
+            >
               <Select
                 value={d.locale || NONE}
                 onValueChange={(v) => set({ locale: v === NONE ? '' : v })}
@@ -307,12 +322,10 @@ function SpecEditor({
                 <SelectTrigger
                   id='custom-spec-locale'
                   aria-label='语言'
-                  aria-invalid={!!show('preset.locale')}
-                  aria-describedby={
+                  {...errA11y(
+                    'custom-spec-locale-error',
                     show('preset.locale')
-                      ? 'custom-spec-locale-error'
-                      : undefined
-                  }
+                  )}
                 >
                   <SelectValue />
                 </SelectTrigger>
@@ -325,28 +338,21 @@ function SpecEditor({
                   ))}
                 </SelectContent>
               </Select>
-              <FieldError
-                id='custom-spec-locale-error'
-                text={show('preset.locale')}
-              />
-            </div>
-            <div className='space-y-1'>
-              <Label htmlFor='custom-spec-tz'>时区</Label>
+            </SpecFieldRow>
+            <SpecFieldRow
+              id='custom-spec-tz'
+              label='时区'
+              errorId='custom-spec-tz-error'
+              error={show('preset.timezone')}
+            >
               <Input
                 id='custom-spec-tz'
                 placeholder='跟随出口'
                 value={d.timezone}
                 onChange={(e) => set({ timezone: e.target.value })}
-                aria-invalid={!!show('preset.timezone')}
-                aria-describedby={
-                  show('preset.timezone') ? 'custom-spec-tz-error' : undefined
-                }
+                {...errA11y('custom-spec-tz-error', show('preset.timezone'))}
               />
-              <FieldError
-                id='custom-spec-tz-error'
-                text={show('preset.timezone')}
-              />
-            </div>
+            </SpecFieldRow>
           </div>
         </fieldset>
 
@@ -428,12 +434,7 @@ export function CustomSpecManager() {
     onSuccess: async () => {
       toast.success('规格已删除；已用它创建的槽位不受影响')
       setPendingDelete(null)
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: customSpecsQueryOptions().queryKey }),
-        qc.invalidateQueries({
-          queryKey: vmCreateOptionsQueryOptions().queryKey,
-        }),
-      ])
+      await invalidateSpecData(qc, customSpecsQueryOptions().queryKey)
     },
     onError: (error: Error) => toast.error(error.message),
   })

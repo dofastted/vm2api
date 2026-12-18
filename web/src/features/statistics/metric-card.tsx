@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { ArrowDown, ArrowRight, ArrowUp, type LucideIcon } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
-type Accent = 'primary' | 'emerald' | 'blue' | 'amber' | 'purple' | 'rose'
+type Accent = 'primary' | 'emerald' | 'blue' | 'amber' | 'purple'
 
 function MetricComparisonBadge({
   value,
@@ -62,11 +62,6 @@ const ACCENTS: Record<Accent, { glow: string; iconBg: string; text: string }> =
       iconBg: 'bg-purple-500/10 dark:bg-purple-500/15',
       text: 'text-purple-500',
     },
-    rose: {
-      glow: 'bg-rose-500/10',
-      iconBg: 'bg-rose-500/10 dark:bg-rose-500/15',
-      text: 'text-rose-500',
-    },
   }
 
 export type MetricComparison = {
@@ -86,10 +81,7 @@ function useAnimatedNumber(value: number) {
   useEffect(() => {
     const start = fromRef.current
     if (start === value) return
-    if (
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
-    ) {
+    if (globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
       fromRef.current = value
       setDisplay(value)
       setAnimating(false)

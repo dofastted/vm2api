@@ -1,3 +1,6 @@
+import type { ElementType } from 'react'
+import type * as JsxDevRuntime from 'react/jsx-dev-runtime'
+import type * as JsxRuntime from 'react/jsx-runtime'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type {
   ComputerDatabaseReport,
@@ -10,11 +13,11 @@ import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
 import {
-  ComputerDatabaseManager,
   ReportView,
   rejectionText,
   validateDatabaseImport,
-} from './computer-database-manager'
+} from './computer-database-import'
+import { ComputerDatabaseManager } from './computer-database-manager'
 import {
   canImportDatabase,
   claudeComputerFields,
@@ -32,6 +35,76 @@ import {
 import DatabaseClearMenu from './database-clear-menu'
 import { SpecsPage } from './index'
 import { customSpecsQueryOptions, sharedDatabaseQueryOptions } from './queries'
+
+const specsHookState = vi.hoisted(() => ({
+  active: false,
+  values: [] as unknown[],
+  refs: [] as Array<{ current: unknown }>,
+  cursor: 0,
+  refCursor: 0,
+  clearMenuProps: undefined as Record<string, unknown> | undefined,
+  confirmProps: undefined as Record<string, unknown> | undefined,
+}))
+
+function captureSpecsControls<Rest extends unknown[], Result>(
+  jsx: (type: ElementType, props: unknown, ...rest: Rest) => Result
+) {
+  return (type: ElementType, props: unknown, ...rest: Rest) => {
+    if (specsHookState.active && props && typeof props === 'object') {
+      const record = props as Record<string, unknown>
+      if (typeof record.onClear === 'function' && 'secondaryKind' in record) {
+        specsHookState.clearMenuProps = record
+      }
+      if ('handleConfirm' in record && 'confirmText' in record) {
+        specsHookState.confirmProps = record
+      }
+    }
+    return jsx(type, props, ...rest)
+  }
+}
+
+vi.mock('react/jsx-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof JsxRuntime>()
+  return {
+    ...actual,
+    jsx: captureSpecsControls(actual.jsx),
+    jsxs: captureSpecsControls(actual.jsxs),
+  }
+})
+vi.mock('react/jsx-dev-runtime', async (importOriginal) => {
+  const actual = await importOriginal<typeof JsxDevRuntime>()
+  return { ...actual, jsxDEV: captureSpecsControls(actual.jsxDEV) }
+})
+
+vi.mock('react', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react')>()
+  return {
+    ...actual,
+    useState: (initial: unknown) => {
+      if (!specsHookState.active) return actual.useState(initial)
+      const idx = specsHookState.cursor++
+      if (idx >= specsHookState.values.length) {
+        specsHookState.values[idx] =
+          typeof initial === 'function' ? (initial as () => unknown)() : initial
+      }
+      return [
+        specsHookState.values[idx],
+        (next: unknown) => {
+          specsHookState.values[idx] =
+            typeof next === 'function'
+              ? (next as (prev: unknown) => unknown)(specsHookState.values[idx])
+              : next
+        },
+      ]
+    },
+    useRef: (initial: unknown) => {
+      if (!specsHookState.active) return actual.useRef(initial)
+      const idx = specsHookState.refCursor++
+      specsHookState.refs[idx] ??= { current: initial }
+      return specsHookState.refs[idx]
+    },
+  }
+})
 
 const apiMock = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/api', async (orig) => ({
@@ -562,5 +635,98 @@ describe('Codex round 1 P2-9: the picked spec must still exist', () => {
         locale: 'invalid_LOCALE',
       })
     ).toHaveProperty('preset.locale')
+  })
+
+  it('marks both 更多 clear actions destructive with separators and passes returnFocusRef to ConfirmDialog', () => {
+    const collectNodes = (
+      node: unknown,
+      out: Array<{ type: unknown; props: Record<string, unknown> }> = []
+    ) => {
+      if (!node || typeof node !== 'object') return out
+      if (Array.isArray(node)) {
+        for (const item of node) collectNodes(item, out)
+        return out
+      }
+      const el = node as { type?: unknown; props?: Record<string, unknown> }
+      if (el.props) {
+        out.push({ type: el.type, props: el.props })
+        collectNodes(el.props.children, out)
+      }
+      return out
+    }
+
+    const menuTree = DatabaseClearMenu({
+      secondaryKind: 'pc',
+      kindLabel: 'PC',
+      defaultOpen: true,
+      onClear: () => {},
+    })
+    const nodes = collectNodes(menuTree)
+    const destructiveItems = nodes.filter(
+      (n) => n.props.variant === 'destructive'
+    )
+    expect(destructiveItems).toHaveLength(2)
+    expect(
+      JSON.stringify(destructiveItems.map((n) => n.props.children))
+    ).toContain('PC')
+    expect(
+      JSON.stringify(destructiveItems.map((n) => n.props.children))
+    ).toContain('清空全部模板')
+    expect(
+      nodes.filter(
+        (n) =>
+          typeof n.props.children === 'undefined' &&
+          typeof n.type === 'function' &&
+          (n.type as { name?: string }).name === 'DropdownMenuSeparator'
+      )
+    ).toHaveLength(2)
+
+    const qc = new QueryClient()
+    qc.setQueryData(sharedDatabaseQueryOptions().queryKey, {
+      ...DB,
+      kinds: ['macos', 'pc'],
+      distribution: { macos: 2, pc: 1 },
+    } satisfies SharedDatabase)
+
+    specsHookState.active = true
+    specsHookState.values = []
+    specsHookState.refs = []
+    try {
+      const renderManager = () => {
+        specsHookState.cursor = 0
+        specsHookState.refCursor = 0
+        specsHookState.clearMenuProps = undefined
+        specsHookState.confirmProps = undefined
+        renderToStaticMarkup(
+          <QueryClientProvider client={qc}>
+            <ComputerDatabaseManager />
+          </QueryClientProvider>
+        )
+      }
+
+      renderManager()
+      const triggerRef = specsHookState.clearMenuProps?.triggerRef
+      expect(triggerRef).toBeDefined()
+
+      ;(specsHookState.clearMenuProps?.onClear as (kind: string) => void)('pc')
+      renderManager()
+      expect(specsHookState.confirmProps?.open).toBe(true)
+      expect(specsHookState.confirmProps?.confirmText).toBe('清空 PC')
+      expect(specsHookState.confirmProps?.returnFocusRef).toBe(triggerRef)
+
+      ;(specsHookState.confirmProps?.onOpenChange as (open: boolean) => void)(
+        false
+      )
+      renderManager()
+      expect(specsHookState.confirmProps?.open).toBe(false)
+
+      ;(specsHookState.clearMenuProps?.onClear as (kind: string) => void)('all')
+      renderManager()
+      expect(specsHookState.confirmProps?.open).toBe(true)
+      expect(specsHookState.confirmProps?.confirmText).toBe('清空全部模板')
+      expect(specsHookState.confirmProps?.returnFocusRef).toBe(triggerRef)
+    } finally {
+      specsHookState.active = false
+    }
   })
 })

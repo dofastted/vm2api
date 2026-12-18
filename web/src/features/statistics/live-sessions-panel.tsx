@@ -10,7 +10,7 @@ import {
 } from '@/components/ui/tooltip'
 import { BentoCard } from './bento'
 import { activeSessionsQueryOptions } from './queries'
-import { sessionDisplay } from './stats-format'
+import { COARSE_TAP, sessionDisplay } from './stats-format'
 
 const PING_COLOR: Record<string, string> = {
   FAIL: 'bg-rose-500',
@@ -146,7 +146,8 @@ export function LiveSessionsPanel({ className }: { className?: string }) {
                           type='button'
                           aria-label={`${status.label}：${status.tooltip}`}
                           className={cn(
-                            'relative mr-1 inline-flex min-h-6 shrink-0 cursor-help items-center rounded px-1.5 text-xs font-bold tracking-wide pointer-coarse:after:absolute pointer-coarse:after:top-1/2 pointer-coarse:after:left-1/2 pointer-coarse:after:size-full pointer-coarse:after:min-h-11 pointer-coarse:after:min-w-11 pointer-coarse:after:-translate-x-1/2 pointer-coarse:after:-translate-y-1/2',
+                            COARSE_TAP,
+                            'mr-1 inline-flex min-h-6 shrink-0 cursor-help items-center rounded px-1.5 text-xs font-bold tracking-wide',
                             status.color,
                             status.label === 'IDLE' && 'font-normal'
                           )}
@@ -154,8 +155,11 @@ export function LiveSessionsPanel({ className }: { className?: string }) {
                           {status.label}
                         </button>
                       </TooltipTrigger>
-                      <TooltipContent side='left' className='max-w-[200px]'>
-                        <p className='text-xs'>{status.tooltip}</p>
+                      <TooltipContent
+                        side='left'
+                        className='max-w-[200px] text-xs'
+                      >
+                        {status.tooltip}
                       </TooltipContent>
                     </Tooltip>
                   </li>
@@ -172,7 +176,7 @@ export function LiveSessionsPanel({ className }: { className?: string }) {
           onClick={() => navigate({ to: '/logs' })}
           className='flex cursor-pointer items-center justify-center gap-1 border-t border-slate-200 bg-slate-100/50 p-2 text-xs text-slate-600 transition-colors hover:text-slate-900 dark:border-white/[0.06] dark:bg-white/[0.02] dark:text-muted-foreground dark:hover:text-foreground'
         >
-          <span>查看请求日志</span>
+          查看请求日志
         </button>
       ) : null}
     </BentoCard>

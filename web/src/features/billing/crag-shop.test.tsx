@@ -2100,4 +2100,92 @@ describe('CRAG 画布本地缓存、哈希跳过与防超时加载', () => {
     if (typeof cleanup === 'function') cleanup()
     vi.useRealTimers()
   })
+
+  it('以 /plans 返回的 presentation 驱动唯一 PageHeader 并在切换产品时保持页签挂载且不残留旧文案', async () => {
+    state.role = 'user'
+    state.values = []
+    vi.stubGlobal('localStorage', makeStorage())
+    stubBrowserEnv()
+    vi.mocked(api).mockImplementation((path) => {
+      if (path === '/api/panel/crag-shop/plans') {
+        return Promise.resolve({
+          ...catalog,
+          presentation: {
+            title: 'CRAG 页头标题',
+            description: 'CRAG 页头说明',
+          },
+        })
+      }
+      if (path === '/api/panel/gemini/crag-shop/plans') {
+        return Promise.resolve({
+          plans: [
+            {
+              sku: 'gemini-monthly',
+              name: 'CRAGGemini 月卡',
+              term: '1m',
+              amount_minor: 9900,
+              slot_limit: 10,
+              product: 'craggemini',
+              stackable: true,
+            },
+          ],
+          payment_methods: ['alipay'],
+          presentation: {
+            title: 'Gemini 页头标题',
+            description: 'Gemini 页头说明',
+          },
+        })
+      }
+      return Promise.resolve({ orders: [] })
+    })
+
+    render()
+    const firstCatalogEffect = vi.mocked(useEffect).mock.calls[1]?.[0]
+    const firstCleanup = firstCatalogEffect?.()
+    await settle()
+
+    const cragHtml = render()
+    expect(cragHtml.match(/<h1[^>]*>CRAG 页头标题<\/h1>/g)).toHaveLength(1)
+    expect(cragHtml.split('CRAG 页头说明')).toHaveLength(2)
+    expect(cragHtml).not.toContain('<h2>CRAG 页头标题</h2>')
+    expect(cragHtml).not.toContain('订阅 CRAG')
+    expect(cragHtml).toContain('role="tablist"')
+    expect(cragHtml).toContain('data-value="crag-v2"')
+    expect(cragHtml).toContain('data-value="craggemini"')
+
+    click('CRAGGemini')
+    try {
+      vi.mocked(useEffect).mockClear()
+      render()
+      const loadingGeminiHtml = render()
+      expect(loadingGeminiHtml).toContain('role="tablist"')
+      expect(loadingGeminiHtml).not.toContain('CRAG 页头标题')
+      expect(loadingGeminiHtml).not.toContain('CRAG 页头说明')
+
+      const geminiCatalogEffect = vi.mocked(useEffect).mock.calls[1]?.[0]
+      const secondCleanup = geminiCatalogEffect?.()
+      await settle()
+
+      const geminiHtml = render()
+      expect(geminiHtml.match(/<h1[^>]*>Gemini 页头标题<\/h1>/g)).toHaveLength(
+        1
+      )
+      expect(geminiHtml.split('Gemini 页头说明')).toHaveLength(2)
+      expect(geminiHtml).not.toContain('<h2>Gemini 页头标题</h2>')
+      expect(geminiHtml).not.toContain('CRAG 页头标题')
+      expect(geminiHtml).not.toContain('CRAG 页头说明')
+
+      const planCalls = vi
+        .mocked(api)
+        .mock.calls.filter(([path]) => String(path).endsWith('/plans'))
+      expect(planCalls.map(([path]) => path)).toEqual([
+        '/api/panel/crag-shop/plans',
+        '/api/panel/gemini/crag-shop/plans',
+      ])
+      if (typeof secondCleanup === 'function') secondCleanup()
+    } finally {
+      click('Claude CRAG')
+      if (typeof firstCleanup === 'function') firstCleanup()
+    }
+  })
 })

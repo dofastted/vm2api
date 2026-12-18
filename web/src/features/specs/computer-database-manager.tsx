@@ -1,34 +1,18 @@
 import { Suspense, lazy, useRef, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import type {
-  ComputerDatabaseKind,
-  ComputerDatabaseReport,
-  DatabaseImportMode,
-  SharedDatabase,
-} from '@/types/panel-computer-specs'
+import type { ComputerDatabaseKind } from '@/types/panel-computer-specs'
+import { RotateCcw } from 'lucide-react'
 import { toast } from 'sonner'
-import { api, isApiError, panelFetch } from '@/lib/api'
+import { api } from '@/lib/api'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
-import { Textarea } from '@/components/ui/textarea'
 import { Segmented } from '@/components/choice-tiles'
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { vmCreateOptionsQueryOptions } from '@/features/vm/queries'
-import { strippedSummary } from './custom-spec-manager'
-import {
-  DATABASE_FILE_ACCEPT,
-  DATABASE_IMPORT_MODES,
-  DATABASE_MAX_BYTES,
-  canImportDatabase,
-  databaseImportBody,
-  importPreviewKey,
-  previewStillCurrent,
-} from './custom-spec-model'
-import { sharedDatabaseQueryOptions } from './queries'
-import { MoreHorizontalIcon, RotateCcwIcon, Trash2Icon } from './spec-icons'
+import { DATABASE_IMPORT_MODES } from './custom-spec-model'
+import DatabaseClearMenu from './database-clear-menu'
+import { invalidateSpecData, sharedDatabaseQueryOptions } from './queries'
+import { Trash2Icon } from './spec-icons'
 
-const LazyDatabaseClearMenu = lazy(() => import('./database-clear-menu'))
+const LazyDatabaseImport = lazy(() => import('./computer-database-import'))
 
 const KIND_LABEL: Record<ComputerDatabaseKind, string> = {
   macos: 'macOS',
@@ -41,327 +25,6 @@ function formatTime(iso: string | null | undefined): string {
   if (Number.isNaN(d.getTime())) return iso
   const p = (n: number) => String(n).padStart(2, '0')
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`
-}
-
-async function downloadTemplate(kind: 'macos' | 'pc') {
-  try {
-    const res = await panelFetch(
-      `/api/panel/computer-databases/template?kind=${kind}`
-    )
-    if (!res.ok) throw new Error(`下载失败（HTTP ${res.status}）`)
-    const url = URL.createObjectURL(await res.blob())
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `computer-db-${kind}-template.json`
-    a.click()
-    URL.revokeObjectURL(url)
-  } catch (error) {
-    toast.error((error as Error).message)
-  }
-}
-
-/** 后端拒收（密钥、超限、格式错）时给出带路径的说明；从不回显原文。 */
-export function rejectionText(error: unknown): string {
-  if (!isApiError(error)) return (error as Error)?.message || '校验失败'
-  const details = error.details as { path?: unknown } | undefined
-  const path =
-    typeof details?.path === 'string' && details.path ? details.path : ''
-  return path ? `${error.message}（位置：${path}）` : error.message
-}
-
-export function ReportView({ report }: { report: ComputerDatabaseReport }) {
-  const stripped = strippedSummary(report.stripped_fields)
-  const ignored = Object.keys(report.ignored_fields || {})
-  return (
-    <div
-      className='space-y-2 rounded-md border p-3 text-sm'
-      data-testid='database-report'
-    >
-      <p className='tabular-nums'>
-        有效模板 <strong>{report.entries}</strong> / {report.total} 条
-        <span className='text-muted-foreground'>
-          {' '}
-          · macOS {report.distribution.macos} · PC {report.distribution.pc}
-        </span>
-      </p>
-      {stripped ? (
-        <p className='text-xs text-muted-foreground'>{stripped}</p>
-      ) : null}
-      {ignored.length ? (
-        <p className='text-xs text-muted-foreground'>
-          已忽略非白名单字段：{ignored.slice(0, 8).join('、')}
-          {ignored.length > 8 ? ` 等 ${ignored.length} 个` : ''}
-        </p>
-      ) : null}
-      {report.warnings.map((w) => (
-        <p key={w} className='text-xs text-[color:var(--status-caution)]'>
-          {w}
-        </p>
-      ))}
-      {report.errors.length ? (
-        <ul className='space-y-0.5 text-xs text-[color:var(--status-bad)]'>
-          {report.errors.slice(0, 10).map((e, i) => (
-            <li key={i}>{e.message}</li>
-          ))}
-          {report.errors.length > 10 ? (
-            <li>另有 {report.errors.length - 10} 条错误</li>
-          ) : null}
-        </ul>
-      ) : null}
-    </div>
-  )
-}
-
-/** 「校验并预览」：干跑按所选导入方式判定（满库选「按系统替换」不会被当成追加误禁）。 */
-export function validateDatabaseImport(req: {
-  content: string
-  mode: DatabaseImportMode
-}): Promise<ComputerDatabaseReport> {
-  return api<ComputerDatabaseReport>('/api/panel/computer-databases/validate', {
-    method: 'POST',
-    body: JSON.stringify(databaseImportBody(req)),
-  })
-}
-
-function useInvalidateDatabase() {
-  const qc = useQueryClient()
-  return () =>
-    Promise.all([
-      qc.invalidateQueries({ queryKey: sharedDatabaseQueryOptions().queryKey }),
-      qc.invalidateQueries({
-        queryKey: vmCreateOptionsQueryOptions().queryKey,
-      }),
-    ])
-}
-
-function DatabaseImport({ onDone }: { onDone: () => void }) {
-  const invalidate = useInvalidateDatabase()
-  const [content, setContent] = useState('')
-  const [mode, setMode] = useState<DatabaseImportMode>('append')
-  // 预览绑定到发起它的那次请求与内容指纹：迟到的旧响应丢弃，内容或方式变了就作废。
-  const [preview, setPreview] = useState<{
-    report: ComputerDatabaseReport
-    key: string
-  } | null>(null)
-  const [rejected, setRejected] = useState('')
-  const latestRequest = useRef(0)
-  const currentKey = importPreviewKey(content, mode)
-  const report = preview && preview.key === currentKey ? preview.report : null
-
-  const reset = () => {
-    latestRequest.current += 1
-    setPreview(null)
-    setRejected('')
-  }
-
-  const pickFile = async (file: File | undefined) => {
-    reset()
-    if (!file) return
-    if (file.size > DATABASE_MAX_BYTES) {
-      setRejected('文件超过 2 MiB 上限')
-      return
-    }
-    setContent(await file.text())
-  }
-
-  const validate = useMutation({
-    mutationFn: async (req: {
-      id: number
-      key: string
-      content: string
-      mode: DatabaseImportMode
-    }) => ({
-      req,
-      report: await validateDatabaseImport({
-        content: req.content,
-        mode: req.mode,
-      }),
-    }),
-    onSuccess: ({ req, report: r }) => {
-      if (
-        previewStillCurrent({
-          requestId: req.id,
-          latestId: latestRequest.current,
-          key: req.key,
-          currentKey: importPreviewKey(contentRef.current, modeRef.current),
-        })
-      )
-        setPreview({ report: r, key: req.key })
-    },
-    onError: (error, req) => {
-      if (req.id === latestRequest.current) setRejected(rejectionText(error))
-    },
-  })
-  const contentRef = useRef(content)
-  contentRef.current = content
-  const modeRef = useRef(mode)
-  modeRef.current = mode
-  const startValidate = () => {
-    reset()
-    validate.mutate({
-      id: latestRequest.current,
-      key: currentKey,
-      content,
-      mode,
-    })
-  }
-
-  const save = useMutation({
-    mutationFn: () =>
-      api<{ database: SharedDatabase; report: ComputerDatabaseReport }>(
-        '/api/panel/computer-databases',
-        {
-          method: 'POST',
-          body: JSON.stringify(databaseImportBody({ content, mode })),
-        }
-      ),
-    onSuccess: async (res) => {
-      const r = res.report
-      const parts = [`新增 ${r.added ?? 0} 条`]
-      if (r.duplicates) parts.push(`跳过重复 ${r.duplicates} 条`)
-      if (r.replaced) parts.push(`替换掉 ${r.replaced} 条`)
-      toast.success(`已导入共享真机数据库：${parts.join('，')}`, {
-        description: strippedSummary(r.stripped_fields) || undefined,
-      })
-      await invalidate()
-      onDone()
-    },
-    onError: (error) => setRejected(rejectionText(error)),
-  })
-
-  const tooBig = new Blob([content]).size > DATABASE_MAX_BYTES
-  const canSave =
-    canImportDatabase(report) && !save.isPending && !validate.isPending
-
-  return (
-    <div className='space-y-3 rounded-md border p-4'>
-      <div className='space-y-1.5'>
-        <Label htmlFor='computer-db-file'>
-          选择文件（.json / .jsonl / .ndjson）
-        </Label>
-        <Input
-          id='computer-db-file'
-          type='file'
-          accept={DATABASE_FILE_ACCEPT}
-          aria-invalid={!!rejected || tooBig}
-          aria-describedby={
-            rejected || tooBig ? 'computer-db-error' : undefined
-          }
-          onChange={(e) => void pickFile(e.target.files?.[0])}
-        />
-      </div>
-      <div className='space-y-1.5'>
-        <Label htmlFor='computer-db-content'>或直接粘贴</Label>
-        <Textarea
-          id='computer-db-content'
-          className='h-40 font-mono text-xs'
-          spellCheck={false}
-          placeholder='macos_machine_profiles.json / pc_dmi_profiles.json 格式，或每行一条的 JSONL'
-          value={content}
-          aria-invalid={!!rejected || tooBig}
-          aria-describedby={
-            rejected || tooBig ? 'computer-db-error' : undefined
-          }
-          onChange={(e) => {
-            setContent(e.target.value)
-            reset()
-          }}
-        />
-        <p className='text-xs text-muted-foreground'>
-          单次最多 200 条、2 MiB；共享库每种系统最多 200
-          条。序列号、UUID、MAC、用户名、主机名等个人设备标识会在保存前剥离；含
-          API 密钥或凭证的内容整批拒收、不落盘。
-        </p>
-      </div>
-      <div className='flex flex-wrap items-center gap-2'>
-        <Button
-          type='button'
-          size='sm'
-          variant='ghost'
-          onClick={() => void downloadTemplate('macos')}
-        >
-          下载 macOS 样例
-        </Button>
-        <Button
-          type='button'
-          size='sm'
-          variant='ghost'
-          onClick={() => void downloadTemplate('pc')}
-        >
-          下载 PC 样例
-        </Button>
-      </div>
-
-      {rejected ? (
-        <p
-          id='computer-db-error'
-          role='alert'
-          className='text-sm text-[color:var(--status-bad)]'
-        >
-          {rejected}
-        </p>
-      ) : null}
-      {report ? <ReportView report={report} /> : null}
-
-      <div className='space-y-1.5'>
-        <span
-          id='computer-db-mode-label'
-          className='block text-sm leading-none font-medium'
-        >
-          导入方式
-        </span>
-        <Segmented
-          label='导入方式'
-          value={mode}
-          onChange={(m) => {
-            setMode(m)
-            reset()
-          }}
-          options={DATABASE_IMPORT_MODES.map(([value, label]) => ({
-            value,
-            label,
-          }))}
-        />
-        <p className='text-xs text-muted-foreground'>
-          {DATABASE_IMPORT_MODES.find(([m]) => m === mode)?.[2]}
-        </p>
-      </div>
-
-      <div className='flex flex-wrap items-center gap-2'>
-        <Button
-          type='button'
-          size='sm'
-          variant='outline'
-          loading={validate.isPending}
-          disabled={!content.trim() || tooBig || validate.isPending}
-          onClick={startValidate}
-        >
-          {validate.isPending ? '校验中…' : '校验并预览'}
-        </Button>
-        <Button
-          type='button'
-          size='sm'
-          loading={save.isPending}
-          disabled={!canSave}
-          onClick={() => save.mutate()}
-        >
-          {save.isPending ? '导入中…' : '确认导入'}
-        </Button>
-        <Button type='button' size='sm' variant='ghost' onClick={onDone}>
-          取消
-        </Button>
-        {tooBig ? (
-          <span
-            id={!rejected ? 'computer-db-error' : undefined}
-            role='alert'
-            className='text-xs text-[color:var(--status-bad)]'
-          >
-            内容超过 2 MiB 上限
-          </span>
-        ) : null}
-      </div>
-    </div>
-  )
 }
 
 type ClearTarget = ComputerDatabaseKind | 'all'
@@ -377,12 +40,14 @@ const CLEAR_LABEL: Record<ClearTarget, string> = {
 
 /** 系统唯一的共享真机数据库：统计、条目、导入（干跑预览 → 确认）、删除单条 / 按系统清空。 */
 export function ComputerDatabaseManager() {
-  const invalidate = useInvalidateDatabase()
+  const qc = useQueryClient()
+  const invalidate = () =>
+    invalidateSpecData(qc, sharedDatabaseQueryOptions().queryKey)
   const db = useQuery(sharedDatabaseQueryOptions())
   const [importing, setImporting] = useState(false)
   const [showItems, setShowItems] = useState(false)
-  const [clearMenuReady, setClearMenuReady] = useState(false)
   const [pending, setPending] = useState<PendingDelete | null>(null)
+  const moreBtnRef = useRef<HTMLButtonElement>(null)
   const remove = useMutation({
     mutationFn: (p: PendingDelete) =>
       p.type === 'entry'
@@ -444,45 +109,17 @@ export function ComputerDatabaseManager() {
                   variant='destructive-outline'
                   onClick={() => setPending({ type: 'clear', kind: k })}
                 >
-                  <RotateCcwIcon className='size-3.5' />
+                  <RotateCcw className='size-3.5' aria-hidden='true' />
                   清空 {KIND_LABEL[k]}
                 </Button>
               ))}
               {clearKinds.length > 1 ? (
-                clearMenuReady ? (
-                  <Suspense
-                    fallback={
-                      <Button
-                        type='button'
-                        size='sm'
-                        variant='ghost'
-                        aria-label='更多清空操作'
-                      >
-                        <MoreHorizontalIcon className='size-3.5' />
-                        更多
-                      </Button>
-                    }
-                  >
-                    <LazyDatabaseClearMenu
-                      secondaryKind={clearKinds[1]}
-                      kindLabel={KIND_LABEL[clearKinds[1]]}
-                      onClear={(kind) => setPending({ type: 'clear', kind })}
-                    />
-                  </Suspense>
-                ) : (
-                  <Button
-                    type='button'
-                    size='sm'
-                    variant='ghost'
-                    aria-label='更多清空操作'
-                    aria-haspopup='menu'
-                    aria-expanded={false}
-                    onClick={() => setClearMenuReady(true)}
-                  >
-                    <MoreHorizontalIcon className='size-3.5' />
-                    更多
-                  </Button>
-                )
+                <DatabaseClearMenu
+                  secondaryKind={clearKinds[1]}
+                  kindLabel={KIND_LABEL[clearKinds[1]]}
+                  triggerRef={moreBtnRef}
+                  onClear={(kind) => setPending({ type: 'clear', kind })}
+                />
               ) : (
                 <Button
                   type='button'
@@ -490,7 +127,7 @@ export function ComputerDatabaseManager() {
                   variant='destructive-outline'
                   onClick={() => setPending({ type: 'clear', kind: 'all' })}
                 >
-                  <RotateCcwIcon className='size-3.5' />
+                  <RotateCcw className='size-3.5' aria-hidden='true' />
                   清空全部模板
                 </Button>
               )}
@@ -537,7 +174,38 @@ export function ComputerDatabaseManager() {
       ) : null}
 
       {importing ? (
-        <DatabaseImport onDone={() => setImporting(false)} />
+        <Suspense
+          fallback={
+            <p className='text-xs text-muted-foreground'>正在加载导入表单…</p>
+          }
+        >
+          <LazyDatabaseImport
+            onSaved={invalidate}
+            onDone={() => setImporting(false)}
+            renderMode={(mode, onChange) => (
+              <div className='space-y-1.5'>
+                <span
+                  id='computer-db-mode-label'
+                  className='block text-sm leading-none font-medium'
+                >
+                  导入方式
+                </span>
+                <Segmented
+                  label='导入方式'
+                  value={mode}
+                  onChange={onChange}
+                  options={DATABASE_IMPORT_MODES.map(([value, label]) => ({
+                    value,
+                    label,
+                  }))}
+                />
+                <p className='text-xs text-muted-foreground'>
+                  {DATABASE_IMPORT_MODES.find(([m]) => m === mode)?.[2]}
+                </p>
+              </div>
+            )}
+          />
+        </Suspense>
       ) : (
         <Button
           type='button'
@@ -552,6 +220,13 @@ export function ComputerDatabaseManager() {
       <ConfirmDialog
         open={!!pending}
         onOpenChange={(open) => !open && setPending(null)}
+        returnFocusRef={
+          pending?.type === 'clear' &&
+          clearKinds.length > 1 &&
+          pending.kind !== clearKinds[0]
+            ? moreBtnRef
+            : undefined
+        }
         title={
           pending?.type === 'entry'
             ? '删除模板'

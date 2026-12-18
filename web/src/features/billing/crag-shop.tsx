@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_TITLES } from '@/config/nav'
 import type { StatusTone } from '@/types/status'
-import { Check, Copy, RefreshCw, RotateCcw, Trash2 } from 'lucide-react'
+import { Check, Copy, RefreshCw, RotateCcw, X } from 'lucide-react'
 import { IconTelegram } from '@/assets/brand-icons'
 import { api, cragDeviceApi, isApiError } from '@/lib/api'
 import { randomUUID } from '@/lib/random-uuid'
@@ -38,6 +38,12 @@ import {
 } from './crag-commerce'
 import { normalizeLayout, ordersSideClass } from './crag-layout'
 import { CragPlanPicker } from './crag-plan-picker'
+
+let atomicOrdersRevealHandler: (() => void) | null = null
+
+export function setAtomicOrdersRevealHandler(handler: (() => void) | null) {
+  atomicOrdersRevealHandler = handler
+}
 
 export { formatPlanDetails, termLabel } from './crag-catalog'
 export type { CragPlan, Presentation } from './crag-catalog'
@@ -419,9 +425,9 @@ export type OverviewContext = {
 
 export function ShopOrders({
   device = false,
-  embedded = false,
   product = 'crag-v2',
   shopApiRoot,
+  renderProductTabs,
   onFulfilledActive,
   extraAction,
   onApplyRenewal,
@@ -433,9 +439,9 @@ export function ShopOrders({
   overview,
 }: {
   device?: boolean
-  embedded?: boolean
   product?: ShopProduct
   shopApiRoot?: string
+  renderProductTabs?: (content: ReactNode) => ReactNode
   onFulfilledActive?: () => void
   extraAction?: ReactNode
   onApplyRenewal?: (orderId: string) => Promise<void>
@@ -495,6 +501,28 @@ export function ShopOrders({
     ok: boolean
   } | null>(null)
   const [cancelProblem, setCancelProblem] = useState('')
+  const prevProduct = useRef(product)
+  if (prevProduct.current !== product) {
+    prevProduct.current = product
+    intent.current = null
+    setApplied([])
+    setCatalog(
+      cachedCatalog
+        ? { status: 'ready', data: cachedCatalog }
+        : { status: 'loading' }
+    )
+    setCatalogRevision(0)
+    setOrders(undefined)
+    setOffset(0)
+    setNextOffset(null)
+    setStaleOrders([])
+    setOrdersFailed(false)
+    setLoading(true)
+    setPlanSku(cachedCatalog ? defaultPlanSku(cachedCatalog) : undefined)
+    setProblem('')
+    setNotice('')
+    setOrdersProblem('')
+  }
   // A cancelled or expired checkout is history, not work. It stays reachable, but the
   // order the buyer came for should not have to be found among closed ones.
   const activeOrders = orders?.filter((order) => order.status !== 'cancelled')
@@ -727,32 +755,33 @@ export function ShopOrders({
   }, [offset, request, revision, root])
 
   function resolveActionProblem(error: unknown, fallback: string) {
-    return isApiError(error) &&
-      (error.code === 'shop_order_paid' ||
-        error.code === 'shop_order_cannot_cancel')
-      ? error.code === 'shop_order_paid'
+    if (!isApiError(error)) return fallback
+    const code = error.code
+    const mapped =
+      code === 'shop_order_paid'
         ? '此订单已完成支付，不能取消。请刷新查看交付状态。'
-        : '订单状态已变化，无法取消。请刷新订单核对状态。'
-      : isApiError(error) && error.code === 'shop_device_package_unready'
-        ? '本机缺少可用的 CRAG 发行包。请让管理员从内核页拉取后，重试应用原订单。'
-        : isApiError(error) &&
-            /^shop_(device_(unavailable|checkout_required)|host_identity_changed|private_storage_unavailable|order_recover_conflict)$/.test(
-              error.code
-            )
-          ? quoteProblem(error)
-          : isApiError(error) && error.status === 401
-            ? '登录已过期，请重新登录后查看历史订单。'
-            : isApiError(error) &&
-                error.code === 'shop_activation_target_unavailable'
-              ? '所选槽位暂不可用。请先核对历史订单，再刷新激活目标或选择仅领取兑换码。'
-              : isApiError(error) && error.code === 'shop_activation_disabled'
-                ? '当前实例已暂停自动激活（VM2API_CRAG_SHOP_AUTO_ACTIVATION=0）。请先恢复自动激活配置后再重试原订单。'
-                : isApiError(error) &&
-                    /access_pass|coupon|stock|sold_out|inventory|renew|price|amount|cap/.test(
-                      error.code ?? ''
-                    )
-                  ? quoteProblem(error)
-                  : fallback
+        : code === 'shop_order_cannot_cancel'
+          ? '订单状态已变化，无法取消。请刷新订单核对状态。'
+          : code === 'shop_device_package_unready'
+            ? '本机缺少可用的 CRAG 发行包。请让管理员从内核页拉取后，重试应用原订单。'
+            : undefined
+    if (mapped) return mapped
+    if (
+      /^shop_(device_(unavailable|checkout_required)|host_identity_changed|private_storage_unavailable|order_recover_conflict)$/.test(
+        code
+      )
+    )
+      return quoteProblem(error)
+    if (error.status === 401) return '登录已过期，请重新登录后查看历史订单。'
+    if (code === 'shop_activation_target_unavailable')
+      return '所选槽位暂不可用。请先核对历史订单，再刷新激活目标或选择仅领取兑换码。'
+    if (code === 'shop_activation_disabled')
+      return '当前实例已暂停自动激活（VM2API_CRAG_SHOP_AUTO_ACTIVATION=0）。请先恢复自动激活配置后再重试原订单。'
+    return /access_pass|coupon|stock|sold_out|inventory|renew|price|amount|cap/.test(
+      code ?? ''
+    )
+      ? quoteProblem(error)
+      : fallback
   }
 
   async function run(action: () => Promise<void>, fallback: string) {
@@ -997,7 +1026,7 @@ export function ShopOrders({
     selection: CommerceSelection,
     paymentMethod: Method,
     price?: number
-  ): Intent | null {
+  ): (Omit<Intent, 'request_id'> & { request_id?: string }) | null {
     const lockedOrderRenewal =
       selection.sku === 'renewal' && !!selection.renew_order_id
     if (
@@ -1034,7 +1063,6 @@ export function ShopOrders({
       : {
           ...selection,
           payment_method: paymentMethod,
-          request_id: randomUUID(),
           ...(price !== undefined ? { expected_amount_minor: price } : {}),
           ...(activation_target ? { activation_target } : {}),
         }
@@ -1045,8 +1073,11 @@ export function ShopOrders({
     paymentMethod: Method,
     price?: number
   ) {
-    const next = resolveOrderIntent(selection, paymentMethod, price)
-    if (!next) return Promise.resolve()
+    const draft = resolveOrderIntent(selection, paymentMethod, price)
+    if (!draft) return Promise.resolve()
+    const next: Intent = draft.request_id
+      ? (draft as Intent)
+      : { ...draft, request_id: randomUUID() }
     return start(next)
   }
 
@@ -1165,6 +1196,7 @@ export function ShopOrders({
   }
 
   function showSection(id: string) {
+    if (id === 'crag-atomic-orders') atomicOrdersRevealHandler?.()
     const section = document.getElementById(id)
     section?.focus({ preventScroll: true })
     section?.scrollIntoView({ block: 'start' })
@@ -1224,7 +1256,7 @@ export function ShopOrders({
                 ? '正在查询目标…'
                 : !eligibleTargets.length
                   ? '暂无可用目标，可先领码。'
-                  : '交付后自动兑换并绑定，不更改 VM 的内核选择。'}
+                  : '交付后自动兑换绑定，不改内核选择。'}
           </p>
         </div>
       </details>
@@ -1234,18 +1266,6 @@ export function ShopOrders({
     typeof summary === 'function' ? summary(allPlans) : summary
   const content = (
     <div className='grid min-w-0 gap-4'>
-      {embedded && (presentation?.title || presentation?.description) ? (
-        <div className='space-y-0.5'>
-          {presentation.title ? (
-            <h2 className='text-base font-semibold'>{presentation.title}</h2>
-          ) : null}
-          {presentation.description ? (
-            <p className='text-xs text-muted-foreground'>
-              {presentation.description}
-            </p>
-          ) : null}
-        </div>
-      ) : null}
       {resolvedSummary}
       {hostDeck?.(() => refresh((n) => n + 1))}
       {problem ? (
@@ -1273,7 +1293,7 @@ export function ShopOrders({
           }
         }}
         title='取消这笔订单？'
-        desc='未支付的订单会在核对商城状态后关闭。已支付的订单不会被取消。此操作不退款，也不会关闭已打开的收银台。'
+        desc='将核对商城状态并关闭未支付订单；已支付订单不受影响，不涉及退款或关闭收银台。'
         confirmText='取消订单'
         cancelBtnText='返回'
         destructive
@@ -1297,7 +1317,7 @@ export function ShopOrders({
           }
         }}
         title='用订单号找回订单'
-        desc='免登录订单按浏览器保存，换浏览器或清除 Cookie 后就看不到了。输入下单时的订单号即可把它取回到这个浏览器，付款和已到账的权益都不受影响。订单号就是这笔订单的凭据——持有它的人就能把订单取到自己的浏览器，请妥善保存、不要外传。'
+        desc='输入下单时的订单号即可把订单取回到当前浏览器，付款与权益不受影响。订单号即凭据，请妥善保存勿外传。'
         confirmText='找回订单'
         cancelBtnText='返回'
         disabled={!isOrderId(recoverId.trim())}
@@ -1308,6 +1328,7 @@ export function ShopOrders({
       >
         <form
           id='crag-recover-order-form'
+          autoComplete='off'
           className='grid gap-2'
           onSubmit={(event) => {
             event.preventDefault()
@@ -1330,7 +1351,6 @@ export function ShopOrders({
             placeholder='订单号，例如 3f8a1c2e-...'
             autoComplete='off'
             spellCheck={false}
-            aria-label='订单号'
             aria-invalid={!!recoverProblem}
             aria-describedby={
               recoverProblem ? 'crag-recover-order-error' : undefined
@@ -1412,7 +1432,7 @@ export function ShopOrders({
                 {presentation?.plans_title ?? '购买订阅'}
               </h2>
               <p className='mt-0.5 text-xs text-muted-foreground'>
-                选择套餐后点击付款方式，核对确认弹窗即可前往收银台。
+                选择套餐后点付款方式，核对确认后前往收银台。
               </p>
             </div>
             <Button
@@ -1536,7 +1556,7 @@ export function ShopOrders({
                     className='h-7 text-xs'
                     onClick={() => showSection('crag-atomic-orders')}
                   >
-                    查看 30 天原子订单与续费
+                    查看原子订单与续费
                   </Button>
                 ) : null}
                 {device ? (
@@ -1636,7 +1656,7 @@ export function ShopOrders({
                             setCancelTarget(order)
                           }}
                         >
-                          <Trash2 className='size-3.5' aria-hidden='true' />
+                          <X className='size-3.5' aria-hidden='true' />
                           取消订单
                         </Button>
                       ) : null}
@@ -2105,7 +2125,6 @@ export function ShopOrders({
       </div>
     </div>
   )
-  if (embedded) return content
   return (
     <PageHeader
       title={
@@ -2150,18 +2169,16 @@ export function ShopOrders({
           ) : null}
           {!isGemini ? (
             <Button size='sm' variant='outline' asChild>
-              {device ? (
-                <Link to='/login'>登录控制台</Link>
-              ) : (
-                <Link to='/crag-purchase'>免登录购买到本机</Link>
-              )}
+              <Link to={device ? '/login' : '/crag-purchase'}>
+                {device ? '登录控制台' : '免登录购买到本机'}
+              </Link>
             </Button>
           ) : null}
           {extraAction}
         </div>
       }
     >
-      {content}
+      {!device && renderProductTabs ? renderProductTabs(content) : content}
     </PageHeader>
   )
 }
