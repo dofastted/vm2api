@@ -8,21 +8,18 @@ import { dashboardQueryOptions } from '@/features/overview/queries'
 export const Route = createFileRoute('/_authenticated/overview')({
   loader: ({ context }) => {
     if (!hasSession()) return
-    const cachedMe = context.queryClient.getQueryData(meQueryOptions().queryKey)
-    if (cachedMe) {
-      if (canOpenPath(cachedMe.views, '/overview')) {
-        void context.queryClient.prefetchQuery(dashboardQueryOptions())
+    const qc = context.queryClient
+    const prefetch = (views?: readonly string[] | null) => {
+      if (canOpenPath(views, '/overview')) {
+        void qc.prefetchQuery(dashboardQueryOptions())
       }
-      return
     }
+    const cachedMe = qc.getQueryData(meQueryOptions().queryKey)
+    if (cachedMe) return prefetch(cachedMe.views)
     // `_authenticated` 的 `beforeLoad` 已走 `guardPanelRoute`；仅兜底直接调用 loader 的场景。
-    return context.queryClient
+    return qc
       .ensureQueryData(meQueryOptions())
-      .then((me) => {
-        if (canOpenPath(me.views, '/overview')) {
-          void context.queryClient.prefetchQuery(dashboardQueryOptions())
-        }
-      })
+      .then((me) => prefetch(me.views))
       .catch(() => undefined)
   },
   component: OverviewPage,

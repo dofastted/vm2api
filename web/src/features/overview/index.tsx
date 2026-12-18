@@ -98,18 +98,24 @@ export function OverviewPage() {
     score,
     fableCooldownDeadlines,
   } = useMemo(() => {
+    let running = 0
+    let withToken = 0
+    let available = 0
     const deadlines: number[] = []
     for (const v of vms) {
-      if (v.fable_cooldown_until) {
-        const until = Number(v.fable_cooldown_until)
-        if (until > 0) deadlines.push(until)
+      if (vmRunning(v)) running += 1
+      if (v.has_token) {
+        withToken += 1
+        if (accountUsable(v)) available += 1
       }
+      const until = Number(v.fable_cooldown_until)
+      if (until > 0) deadlines.push(until)
     }
     return {
-      running: vms.filter(vmRunning).length,
-      withToken: vms.filter((v) => v.has_token).length,
-      available: vms.filter((v) => v.has_token && accountUsable(v)).length,
-      noToken: vms.filter((v) => !v.has_token).length,
+      running,
+      withToken,
+      available,
+      noToken: vms.length - withToken,
       buckets: vmBuckets(vms),
       score: healthScore(vms),
       fableCooldownDeadlines: deadlines,
