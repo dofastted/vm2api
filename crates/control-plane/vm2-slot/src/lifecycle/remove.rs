@@ -93,6 +93,12 @@ pub trait IdentitySource: Send + Sync {
     ) -> Result<Option<JsObject>, StepError> {
         Ok(None)
     }
+    /// Whether [`Self::computer_pack`] can rebuild `prev`'s computer, checked before the slot is
+    /// torn down: a pinned spec / corpus copy that is missing or altered, or a kin-computer that
+    /// cannot take it, refuses the reset (409) while the slot still runs.
+    fn preflight_rebuild(&self, _prev: &JsObject) -> Result<(), StepError> {
+        Ok(())
+    }
 }
 
 /// `applyGeneratedFingerprint(prev, generated)` (identity/workstation-fingerprint.mjs:88).
@@ -966,8 +972,38 @@ impl SlotLifecycle {
             Some(p) => Some(self.deps.trash.commit(p).map_err(|e| trash_failed(&e))?),
             None => None,
         };
+        match self
+            .rebuild_files(prev, keep, entry.as_ref(), &slot_dir)
+            .await
+        {
+            Ok(vm) => Ok(vm),
+            Err(e) => {
+                // Any step of the rebuild failed after the old tree went to the bin: the old
+                // tree and the old record come back, the bin entry goes (Codex round 1 P1-5).
+                if let Some(entry) = &entry {
+                    // The record only changed when the failure came after its write.
+                    if self.put_back_reset_tree(&slot_dir, entry)
+                        && self.read(&id).as_ref() != Some(prev)
+                    {
+                        let _ = self.write(&id, prev).await;
+                    }
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The part of [`Self::recreate_files`] after the old tree is in the bin.
+    async fn rebuild_files(
+        &self,
+        prev: &JsObject,
+        keep: bool,
+        entry: Option<&crate::trash::TrashEntry>,
+        slot_dir: &Path,
+    ) -> Result<JsObject, StepError> {
+        let id = str_or_empty(prev.get("id"));
         if keep {
-            if let Some(e) = &entry {
+            if let Some(e) = entry {
                 let old = Path::new(&self.deps.trash.trash_dir())
                     .join(&e.entry)
                     .join(SLOT_SUBDIR);
@@ -1131,6 +1167,24 @@ impl SlotLifecycle {
         Ok(vm)
     }
 
+    /// Undo a reset's move into the bin: anything the rebuild left in `vms/<id>/` goes, the old
+    /// tree comes back from the entry, and the entry is removed.
+    /// `true`: the old tree is back.
+    fn put_back_reset_tree(&self, slot_dir: &Path, entry: &crate::trash::TrashEntry) -> bool {
+        let from = Path::new(&self.deps.trash.trash_dir())
+            .join(&entry.entry)
+            .join(SLOT_SUBDIR);
+        if fs::symlink_metadata(&from).is_err() {
+            return false;
+        }
+        let _ = fs::remove_dir_all(slot_dir);
+        if fs::rename(&from, slot_dir).is_ok() {
+            let _ = fs::remove_dir_all(Path::new(&self.deps.trash.trash_dir()).join(&entry.entry));
+            return true;
+        }
+        false
+    }
+
     /// `POST /vms/:id/reset { mode }` (exclusive job).
     pub(crate) async fn reset_route(
         &self,
@@ -1151,6 +1205,11 @@ impl SlotLifecycle {
             .or_else(|| prev.get("account_uuid"))
             .filter(|v| v.truthy())
             .map(JsValue::to_js_string);
+        // A traits reset rebuilds the computer: everything that rebuild needs is checked while
+        // the slot still runs (Codex round 1 P1-5).
+        if !keep && !is_host_runtime(&prev_val) {
+            self.deps.identity.preflight_rebuild(&prev)?;
+        }
         // SLOTDEL: the bin entry for the old tree before the teardown, so a bin that cannot take
         // it (other filesystem) refuses the reset while the slot is still running.
         let slot_dir = Path::new(&self.deps.project_root).join("vms").join(id);

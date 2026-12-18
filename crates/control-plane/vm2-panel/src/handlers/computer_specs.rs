@@ -210,7 +210,10 @@ async fn delete_spec(State(state): State<PanelState>, Path(id): Path<String>) ->
 
 async fn database_summary(State(state): State<PanelState>) -> Response {
     let st = try_resp!(store(&state));
-    ok(st.database_summary())
+    match st.database_summary() {
+        Ok(v) => ok(v),
+        Err(e) => err(&e),
+    }
 }
 
 /// Dry run: parse, scan and rebuild; answers the report, stores nothing.
@@ -238,7 +241,7 @@ async fn import_database(
     let st = try_resp!(store(&state));
     let body = try_resp!(body_json(body).await);
     match st.import_database(actor(&auth).as_deref(), &body, &now(&state)) {
-        Ok(out) => ok(json!({ "database": st.database_summary(), "report": out.to_json() })),
+        Ok(out) => ok(json!({ "database": st.database_summary().ok(), "report": out.to_json() })),
         Err(e) => err(&e),
     }
 }
@@ -252,7 +255,7 @@ async fn clear_database(
     let body = try_resp!(body_json(body).await);
     let kind = body.get("kind").and_then(Value::as_str).unwrap_or("");
     match st.clear_database(actor(&auth).as_deref(), kind, &now(&state)) {
-        Ok(removed) => ok(json!({ "removed": removed, "database": st.database_summary() })),
+        Ok(removed) => ok(json!({ "removed": removed, "database": st.database_summary().ok() })),
         Err(e) => err(&e),
     }
 }
@@ -264,7 +267,7 @@ async fn delete_entry(
 ) -> Response {
     let st = try_resp!(store(&state));
     match st.delete_database_entry(actor(&auth).as_deref(), &id, &now(&state)) {
-        Ok(()) => ok(json!({ "deleted": id, "database": st.database_summary() })),
+        Ok(()) => ok(json!({ "deleted": id, "database": st.database_summary().ok() })),
         Err(e) => err(&e),
     }
 }
@@ -312,14 +315,14 @@ pub fn create_options_sources(state: &PanelState) -> Value {
         .into_iter()
         .map(|s| json!({ "id": s["id"], "name": s["name"], "os": s["os"] }))
         .collect();
-    let db = st.database_summary();
-    json!({
-        "custom_specs": specs,
-        "computer_database": {
+    // An unreadable database is shown as unavailable (`null`), never as an empty one.
+    let database = st.database_summary().ok().map(|db| {
+        json!({
             "id": db["id"], "name": db["name"], "entries": db["entries"],
             "kinds": db["kinds"], "distribution": db["distribution"],
-        },
-    })
+        })
+    });
+    json!({ "custom_specs": specs, "computer_database": database })
 }
 
 #[cfg(test)]
@@ -689,6 +692,48 @@ mod tests {
         )
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Codex round 1 P1-2: github_pat_ / ghs_ / socks4 logins / credential key names refuse the
+    /// whole batch; neither the key name nor the value comes back, nothing is stored.
+    #[tokio::test]
+    async fn kin_credential_patterns_are_refused_without_echo() {
+        let root = scratch();
+        let st = state(&root);
+        let a = who("user", "u-a");
+        let cases = [
+            ("note", "github_pat_11ABCDEFG0123456789_abcdefghijk"),
+            ("note", "ghs_abcdefghijklmnop1234"),
+            ("note", "socks4://u:p@host:1080"),
+            ("X-Api-Key", "plainvalue123"),
+        ];
+        for (k, v) in cases {
+            let mut entry = serde_json::Map::new();
+            entry.insert("model_identifier".into(), json!("Mac14,2"));
+            entry.insert(k.into(), json!(v));
+            let body = json!({ "content": Value::Array(vec![Value::Object(entry)]).to_string() });
+            for uri in [
+                "/api/panel/computer-databases/validate",
+                "/api/panel/computer-databases",
+            ] {
+                let (s, out) = call(&st, a.clone(), "POST", uri, body.clone()).await;
+                assert_eq!(s, StatusCode::BAD_REQUEST, "{k} {uri}");
+                assert_eq!(out["error"]["code"], "secret_detected", "{k} {uri}");
+                let text = out.to_string();
+                assert!(!text.contains(v), "{uri} echoed the value: {text}");
+                if k != "note" {
+                    assert!(!text.contains(k), "{uri} echoed the key: {text}");
+                    assert!(text.contains("<redacted>"), "{text}");
+                }
+            }
+        }
+        let mut spec = mac_spec();
+        spec["preset"] = json!({ "apikey": "plainvalue123" });
+        let (s, out) = call(&st, a, "POST", "/api/panel/computer-specs", spec).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        assert!(!out.to_string().contains("apikey") && !out.to_string().contains("plainvalue"));
+        assert!(!root.exists() || std::fs::read_dir(&root).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -135,76 +135,188 @@ impl std::fmt::Display for SpecError {
 }
 
 // ------------------------------------------------------------------- credential / depth scan
+//
+// The same rules as kin-computer `custom_corpus.py` (`scan_secrets`, `strip_identifiers`,
+// `reject_fixed_identifiers`, `_check_strings`), so whatever is stored here also passes there.
 
-const SENSITIVE_KEYS: [&str; 9] = [
+/// Credential key names (normalised; a key also matches when it ends with `_<name>`).
+const SECRET_KEYS: [&str; 18] = [
     "api_key",
+    "apikey",
     "token",
     "access_token",
     "refresh_token",
+    "id_token",
+    "auth_token",
     "password",
+    "passwd",
+    "passphrase",
     "secret",
+    "client_secret",
     "cookie",
+    "cookies",
+    "set_cookie",
     "authorization",
+    "proxy_authorization",
     "private_key",
 ];
 
-/// Personal device identifiers: never stored, counted in `stripped_fields`.
-pub const IDENTIFIER_KEYS: [&str; 21] = [
+/// Personal device identifiers (normalised key names): never stored, counted in
+/// `stripped_fields`. Keys starting with `serial` or ending in [`IDENTIFIER_SUFFIXES`] too.
+pub const IDENTIFIER_KEYS: [&str; 41] = [
+    "serial",
     "serial_number",
     "serial_number_12",
+    "serialnumber",
     "mlb",
     "mlb_serial_17",
-    "hardware_uuid",
     "uuid",
+    "hardware_uuid",
+    "platform_uuid",
+    "ioplatformuuid",
+    "ioplatformserialnumber",
+    // The same two as `normalize_key` spells them from IOKit's camel case.
+    "io_platform_uuid",
+    "io_platform_serial_number",
     "provisioning_udid",
+    "udid",
     "machine_id",
     "guest_machine_id",
     "en0_mac",
     "mac",
+    "mac_address",
+    "macaddress",
+    "secondary_mac",
+    "rom",
     "rom_hex",
     "ssd_serial",
     "disk_serial",
     "chassis_serial",
     "baseboard_serial",
+    "board_serial",
+    "sys_serial",
+    "system_serial",
+    "cpu_serial",
+    "asset_tag",
     "username",
+    "user_name",
     "full_name",
     "hostname",
+    "host_name",
     "local_hostname",
     "computer_name",
+    "home_dir",
+];
+const IDENTIFIER_SUFFIXES: [&str; 8] = [
+    "_serial",
+    "_serial_number",
+    "_uuid",
+    "_udid",
+    "_mac",
+    "_mac_address",
+    "_hostname",
+    "_username",
 ];
 
+/// kin-computer `SECRET_VALUE_PATTERNS` (look-behinds written as a consumed boundary;
+/// `socks4a://` logins are refused too).
 static SECRET_VALUE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"(?:^|[^A-Za-z0-9])sk-(?:ant-|proj-)?[A-Za-z0-9_\-]{6,}",
-        r"|(?:^|[^A-Za-z0-9])gh[po]_[A-Za-z0-9]{6,}",
-        r"|\b(?i:bearer)\s+[A-Za-z0-9._~+/=\-]{6,}",
-        r"|(?i:socks5h?)://[^\s/@]*:[^\s/@]*@",
-        r"|(?i:https?)://[^\s/@]*:[^\s/@]*@",
+        r"(?:^|[^A-Za-z0-9])sk-(?:ant|proj)-",
+        r"|(?:^|[^A-Za-z0-9_-])sk-[A-Za-z0-9_-]{8,}",
+        r"|(?:^|[^A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})",
+        r"|(?i:\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}",
+        r"|(?i:socks(?:4a?|5h?)://)[^\s@]*:[^\s@]*@",
+        r"|(?i:https?://)[^\s@]*:[^\s@]*@",
         r"|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
     ))
     .expect("static secret regex")
 });
+static SAFE_KEY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9 _.()-]{1,40}$").expect("static regex"));
+static UUID_TEXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+        .expect("static regex")
+});
+static HEX_RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[0-9A-Fa-f:-]+").expect("static regex"));
+static FULL_MAC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$").expect("static regex")
+});
+static VIRT_MARKER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)qemu|kvm|bochs|seabios|virtual|vmware|vbox|parallels|\bxen\b|hyper-v|innotek|docker",
+    )
+    .expect("static regex")
+});
+/// kin-computer `pc_profile_engine._PLACEHOLDER_EXACT` / `_PLACEHOLDER_PREFIXES`.
+const PLACEHOLDERS: [&str; 33] = [
+    "",
+    "-",
+    "--",
+    "---",
+    "none",
+    "null",
+    "n/a",
+    "na",
+    "not specified",
+    "not available",
+    "not applicable",
+    "unknown",
+    "default",
+    "default string",
+    "system serial number",
+    "system product name",
+    "system manufacturer",
+    "system version",
+    "chassis serial number",
+    "chassis version",
+    "base board serial number",
+    "base board product name",
+    "base board version",
+    "fill by oem",
+    "oem",
+    "sku",
+    "00000000",
+    "0000000000",
+    "123456789",
+    "ffffffff",
+    "no asset tag",
+    "asset tag",
+    "to be filled by o.e.m.",
+];
+const PLACEHOLDER_PREFIXES: [&str; 4] =
+    ["to be filled", "filled by o.e.m", "fill by oem", "no asset"];
+/// What a refused key name is shown as.
+pub const REDACTED: &str = "<redacted>";
 
-/// `Serial Number` / `serial-number` / `SerialNumber`-ish keys → `serial_number`.
+/// kin-computer `_norm_key`: lower case, every run of non `[a-z0-9]` → `_`, trimmed.
 pub fn normalize_key(k: &str) -> String {
+    // Word boundaries first (`apiKey` / `APIKey` → `api_key`, bc2f143a9), then every run of
+    // anything but `[a-z0-9]` is one `_` with none at either end.
     let chars: Vec<char> = k.trim().chars().collect();
     let mut out = String::with_capacity(chars.len() + 4);
+    let mut sep = false;
     for (i, &c) in chars.iter().enumerate() {
-        match c {
-            ' ' | '-' | '.' => out.push('_'),
-            c => {
-                // Word boundaries: `apiKey` → `api_key`, `APIKey` → `api_key`.
-                if c.is_ascii_uppercase() && i > 0 {
-                    let prev = chars[i - 1];
-                    let next_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
-                    if prev.is_ascii_lowercase()
-                        || prev.is_ascii_digit()
-                        || (prev.is_ascii_uppercase() && next_lower)
-                    {
-                        out.push('_');
-                    }
+        if c.is_ascii_uppercase() && i > 0 {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(char::is_ascii_lowercase);
+            if prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase() && next_lower)
+            {
+                sep = true;
+            }
+        }
+        for c in c.to_lowercase() {
+            if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                if sep && !out.is_empty() {
+                    out.push('_');
                 }
-                out.push(c.to_ascii_lowercase());
+                sep = false;
+                out.push(c);
+            } else {
+                sep = true;
             }
         }
     }
@@ -213,17 +325,57 @@ pub fn normalize_key(k: &str) -> String {
 
 fn sensitive_key(k: &str) -> bool {
     let n = normalize_key(k);
-    SENSITIVE_KEYS
+    SECRET_KEYS
         .iter()
         .any(|s| n == *s || n.ends_with(&format!("_{s}")))
+}
+
+/// kin-computer `_is_identifier_key`.
+pub fn is_identifier_key(k: &str) -> bool {
+    let n = normalize_key(k);
+    IDENTIFIER_KEYS.contains(&n.as_str())
+        || n.starts_with("serial")
+        || IDENTIFIER_SUFFIXES.iter().any(|s| n.ends_with(s))
 }
 
 fn secret_value(s: &str) -> bool {
     SECRET_VALUE.is_match(s)
 }
 
+/// A key as it may appear in a path or report: itself when plainly safe, else `<key>`
+/// (kin-computer `_key_label`).
+pub fn key_label(k: &str) -> String {
+    if SAFE_KEY.is_match(k) && !secret_value(k) {
+        k.to_string()
+    } else {
+        "<key>".to_string()
+    }
+}
+
+fn join_key(path: &str, label: &str) -> String {
+    if path.is_empty() {
+        label.to_string()
+    } else {
+        format!("{path}.{label}")
+    }
+}
+
+fn forbidden_env_key(k: &str) -> bool {
+    super::projection::FORBIDDEN_PRESET_ENV_KEYS.contains(&k.trim().to_ascii_uppercase().as_str())
+}
+
+fn forbidden_error(path: &str) -> SpecError {
+    SpecError::new(
+        400,
+        "forbidden_preset_env_key",
+        "包含禁止写入槽位预设的环境变量键，整批已拒收",
+    )
+    .at(path)
+}
+
 /// Depth, credential and forbidden-preset-env scan of a whole submitted document. The first hit
-/// refuses everything; the error names the JSON path, never the value.
+/// refuses everything; the error names the JSON path (a credential key name as `<redacted>`,
+/// any other unsafe key as `<key>`), never the value.
 pub fn inspect(v: &Value, path: &str) -> Result<(), SpecError> {
     inspect_at(v, path, 1)
 }
@@ -235,7 +387,17 @@ fn inspect_at(v: &Value, path: &str, depth: usize) -> Result<(), SpecError> {
         );
     }
     match v {
-        Value::String(s) if secret_value(s) => Err(secret_error(path)),
+        Value::String(s) => {
+            if secret_value(s) {
+                return Err(secret_error(path));
+            }
+            if s.split_once('=')
+                .is_some_and(|(head, _)| forbidden_env_key(head))
+            {
+                return Err(forbidden_error(path));
+            }
+            Ok(())
+        }
         Value::Array(items) => {
             for (i, item) in items.iter().enumerate() {
                 inspect_at(item, &format!("{path}[{i}]"), depth + 1)?;
@@ -244,32 +406,15 @@ fn inspect_at(v: &Value, path: &str, depth: usize) -> Result<(), SpecError> {
         }
         Value::Object(map) => {
             for (k, item) in map {
-                let p = if path.is_empty() {
-                    k.clone()
-                } else {
-                    format!("{path}.{k}")
-                };
-                if secret_value(k) {
-                    // The key itself looks like a credential: name its parent, never the key.
-                    let redacted = if path.is_empty() {
-                        "<redacted>".to_string()
-                    } else {
-                        format!("{path}.<redacted>")
-                    };
-                    return Err(secret_error(&redacted));
+                if forbidden_env_key(k) {
+                    return Err(forbidden_error(&join_key(path, &key_label(k))));
                 }
-                if sensitive_key(k) {
-                    return Err(secret_error(&p));
+                // A credential-shaped key or a sensitive key name: the path names the parent
+                // and `<redacted>`, never the key (Codex round 1 P1-2; bc2f143a9).
+                if sensitive_key(k) || secret_value(k) {
+                    return Err(secret_error(&join_key(path, REDACTED)));
                 }
-                if super::projection::FORBIDDEN_PRESET_ENV_KEYS.contains(&k.trim()) {
-                    return Err(SpecError::new(
-                        400,
-                        "forbidden_preset_env_key",
-                        "包含禁止写入槽位预设的环境变量键，整批已拒收",
-                    )
-                    .at(&p));
-                }
-                inspect_at(item, &p, depth + 1)?;
+                inspect_at(item, &join_key(path, &key_label(k)), depth + 1)?;
             }
             Ok(())
         }
@@ -286,13 +431,56 @@ fn secret_error(path: &str) -> SpecError {
     .at(path)
 }
 
+fn is_placeholder(s: &str) -> bool {
+    let f = s.trim().to_lowercase();
+    PLACEHOLDERS.contains(&f.as_str()) || PLACEHOLDER_PREFIXES.iter().any(|p| f.starts_with(p))
+}
+
+/// kin-computer `reject_fixed_identifiers` + `_check_strings` over every kept string: no full
+/// 6-byte MAC, no UUID, no control characters, at most 256 characters, no virtualisation marker,
+/// and (macOS) no empty or placeholder value. Messages name the path, never the value.
+fn check_strings(v: &Value, path: &str, placeholders: bool) -> Result<(), String> {
+    match v {
+        Value::String(s) => {
+            if HEX_RUN.find_iter(s).any(|m| FULL_MAC.is_match(m.as_str())) {
+                return Err(format!(
+                    "{path} 含完整 MAC 地址；只能填 3 字节 MAC 前缀，其余每槽派生"
+                ));
+            }
+            if UUID_TEXT.is_match(s) {
+                return Err(format!("{path} 含 UUID；UUID 每槽派生，不能固定"));
+            }
+            if !printable(s) {
+                return Err(format!("{path} 含控制字符"));
+            }
+            if s.chars().count() > 256 {
+                return Err(format!("{path} 超过 256 个字符"));
+            }
+            if VIRT_MARKER.is_match(s) {
+                return Err(format!("{path} 含虚拟化标记（如 QEMU / VMware / Virtual）"));
+            }
+            if placeholders && is_placeholder(s) {
+                return Err(format!("{path} 为空或是占位值"));
+            }
+            Ok(())
+        }
+        Value::Array(items) => items
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, x)| check_strings(x, &format!("{path}[{i}]"), placeholders)),
+        Value::Object(map) => map
+            .iter()
+            .try_for_each(|(k, x)| check_strings(x, &join_key(path, &key_label(k)), placeholders)),
+        _ => Ok(()),
+    }
+}
+
 // ----------------------------------------------------------------------------- whitelist
 
 #[derive(Clone, Copy)]
 enum F {
     Str(usize),
     Int(f64, f64),
-    Num(f64, f64),
     Bool,
     StrList(usize, usize),
     IntList(f64, f64, usize),
@@ -303,9 +491,9 @@ enum F {
 }
 
 const MAC_CORES: &[(&str, F)] = &[
-    ("total", F::Int(1.0, 256.0)),
-    ("perf", F::Int(0.0, 256.0)),
-    ("eff", F::Int(0.0, 256.0)),
+    ("total", F::Int(0.0, 64.0)),
+    ("perf", F::Int(0.0, 64.0)),
+    ("eff", F::Int(0.0, 64.0)),
 ];
 const MAC_DISPLAY: &[(&str, F)] = &[
     ("name", F::Str(64)),
@@ -332,13 +520,13 @@ const MAC_PROFILE: &[(&str, F)] = &[
     ("kernel_soc", F::Str(32)),
     ("chip_brand", F::Str(96)),
     ("cores", F::Obj(MAC_CORES)),
-    ("threads", F::Int(1.0, 512.0)),
-    ("gpu_cores", F::Int(0.0, 512.0)),
-    ("ram_options_gb", F::IntList(1.0, 4096.0, 16)),
+    ("threads", F::Int(1.0, 128.0)),
+    ("gpu_cores", F::Int(1.0, 128.0)),
+    ("ram_options_gb", F::IntList(8.0, 192.0, 16)),
     ("memory_type", F::Str(32)),
-    ("memory_vendors", F::StrList(8, 32)),
+    ("memory_vendors", F::StrList(32, 32)),
     ("memory_speed", F::Str(32)),
-    ("ssd_models", F::StrList(16, 64)),
+    ("ssd_models", F::StrList(32, 64)),
     ("ssd_revision", F::Str(32)),
     ("display", F::ObjOrNull(MAC_DISPLAY)),
     ("battery", F::Bool),
@@ -350,18 +538,18 @@ const MAC_PROFILE: &[(&str, F)] = &[
     ("plant_codes", F::StrList(32, 8)),
     ("mlb_board_codes", F::StrList(32, 8)),
     ("ssn_config_codes", F::StrList(32, 8)),
-    ("mfg_years", F::IntList(1990.0, 2100.0, 4)),
+    ("mfg_years", F::IntList(2010.0, 2035.0, 2)),
     ("cpu_name", F::Str(96)),
     ("cpu_speed", F::Str(32)),
-    ("cpu_family", F::Int(0.0, 1e6)),
-    ("cpu_model", F::Int(0.0, 1e6)),
-    ("cpu_stepping", F::Int(0.0, 1e6)),
-    ("cpu_cur_mhz", F::Int(0.0, 1e5)),
-    ("cpu_max_mhz", F::Int(0.0, 1e5)),
-    ("l2_per_core_kb", F::Int(0.0, 1e6)),
-    ("l3_mb", F::Num(0.0, 1e4)),
+    ("cpu_family", F::Int(0.0, 255.0)),
+    ("cpu_model", F::Int(0.0, 255.0)),
+    ("cpu_stepping", F::Int(0.0, 15.0)),
+    ("cpu_cur_mhz", F::Int(800.0, 6000.0)),
+    ("cpu_max_mhz", F::Int(800.0, 6000.0)),
+    ("l2_per_core_kb", F::Int(64.0, 4096.0)),
+    ("l3_mb", F::Int(1.0, 256.0)),
     ("socket", F::Str(64)),
-    ("dimm_slots", F::Int(0.0, 64.0)),
+    ("dimm_slots", F::Int(1.0, 12.0)),
     ("dimm_parts", F::StrMap(8, 64)),
     ("gpu", F::Obj(MAC_GPU)),
 ];
@@ -381,10 +569,10 @@ const MAC_VERSION: &[(&str, F)] = &[
     ("firmware_x64", F::Str(96)),
     ("os_loader_x64", F::Str(64)),
     ("ibridge", F::Str(64)),
-    ("weight", F::Num(0.0, 1000.0)),
+    ("weight", F::Int(1.0, 100.0)),
 ];
 const MAC_ARCH_WEIGHTS: &[(&str, F)] =
-    &[("arm64", F::Num(0.0, 1000.0)), ("x64", F::Num(0.0, 1000.0))];
+    &[("arm64", F::Int(0.0, 1000.0)), ("x64", F::Int(0.0, 1000.0))];
 
 const PC_BIOS: &[(&str, F)] = &[
     ("Vendor", F::Str(64)),
@@ -416,13 +604,13 @@ const PC_PROCESSOR: &[(&str, F)] = &[
     ("Manufacturer", F::Str(64)),
     ("Version", F::Str(96)),
     ("Part Number", F::Str(64)),
-    ("cpu_family_num", F::Int(0.0, 1e6)),
-    ("cpu_model_num", F::Int(0.0, 1e6)),
-    ("cpu_stepping_num", F::Int(0.0, 1e6)),
-    ("core_count_num", F::Int(1.0, 512.0)),
-    ("thread_count_num", F::Int(1.0, 1024.0)),
-    ("max_speed_mhz", F::Int(0.0, 1e5)),
-    ("current_speed_mhz", F::Int(0.0, 1e5)),
+    ("cpu_family_num", F::Int(0.0, 255.0)),
+    ("cpu_model_num", F::Int(0.0, 255.0)),
+    ("cpu_stepping_num", F::Int(0.0, 15.0)),
+    ("core_count_num", F::Int(1.0, 64.0)),
+    ("thread_count_num", F::Int(1.0, 128.0)),
+    ("max_speed_mhz", F::Int(400.0, 7000.0)),
+    ("current_speed_mhz", F::Int(400.0, 7000.0)),
     ("cpuid_vendor", F::Str(16)),
     ("cpu_model_id", F::Str(96)),
 ];
@@ -468,8 +656,8 @@ const PC_PROFILE: &[(&str, F)] = &[
     ("baseboard", F::Obj(PC_BASEBOARD)),
     ("chassis", F::Obj(PC_CHASSIS)),
     ("processor", F::Obj(PC_PROCESSOR)),
-    ("mem_array_max_gb", F::Int(0.0, 65536.0)),
-    ("mem_devices", F::ObjList(PC_MEM_DEVICE, 32)),
+    ("mem_array_max_gb", F::Int(4.0, 4096.0)),
+    ("mem_devices", F::ObjList(PC_MEM_DEVICE, 16)),
     ("disk_hint", F::Obj(PC_DISK_HINT)),
     ("acpi", F::Obj(PC_ACPI)),
     ("kernel_profile", F::Obj(PC_KERNEL)),
@@ -536,9 +724,14 @@ pub struct Dropped {
 impl Dropped {
     fn note(&mut self, key: &str, v: &Value) {
         let n = normalize_key(key);
-        if IDENTIFIER_KEYS.contains(&n.as_str()) {
-            *self.stripped.entry(n.clone()).or_default() += 1;
-            if n == "en0_mac" || n == "mac" {
+        if is_identifier_key(key) {
+            let label = if SAFE_KEY.is_match(&n) {
+                n.clone()
+            } else {
+                "<key>".to_string()
+            };
+            *self.stripped.entry(label).or_default() += 1;
+            if n == "mac" || n.ends_with("_mac") || n.contains("mac_address") {
                 if let Some(o) = v.as_str().and_then(oui_of_mac) {
                     if !self.ouis.contains(&o) {
                         self.ouis.push(o);
@@ -546,8 +739,7 @@ impl Dropped {
                 }
             }
         } else {
-            let k: String = key.chars().take(64).collect();
-            *self.ignored.entry(k).or_default() += 1;
+            *self.ignored.entry(key_label(key)).or_default() += 1;
         }
     }
 
@@ -610,10 +802,6 @@ fn rebuild_val(f: F, v: &Value, path: &str, d: &mut Dropped) -> Result<Value, St
             Some(n) if int_ok(n, lo, hi) => Ok(json!(n as i64)),
             _ => Err(format!("{path} 应为 {lo}–{hi} 的整数")),
         },
-        F::Num(lo, hi) => match v.as_f64() {
-            Some(n) if n.is_finite() && n >= lo && n <= hi => Ok(v.clone()),
-            _ => Err(format!("{path} 应为 {lo}–{hi} 的数字")),
-        },
         F::Bool => v
             .as_bool()
             .map(Value::Bool)
@@ -669,8 +857,9 @@ fn rebuild_val(f: F, v: &Value, path: &str, d: &mut Dropped) -> Result<Value, St
             }
             let mut out = Map::new();
             for (k, x) in o {
-                let n = normalize_key(k);
-                if IDENTIFIER_KEYS.contains(&n.as_str()) {
+                // Dynamic keys (DIMM vendors): a serial / UDID / MAC alias is dropped like any
+                // identifier field, never kept as a "vendor".
+                if is_identifier_key(k) {
                     d.note(k, x);
                     continue;
                 }
@@ -679,7 +868,7 @@ fn rebuild_val(f: F, v: &Value, path: &str, d: &mut Dropped) -> Result<Value, St
                 }
                 out.insert(
                     k.clone(),
-                    rebuild_val(F::Str(max_len), x, &format!("{path}.{k}"), d)?,
+                    rebuild_val(F::Str(max_len), x, &join_key(path, &key_label(k)), d)?,
                 );
             }
             Ok(Value::Object(out))
@@ -693,33 +882,209 @@ fn nonempty_str(o: &Map<String, Value>, k: &str) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
+/// kin-computer `_MODEL_ID_RE`.
 static MODEL_IDENTIFIER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z]+[0-9]+,[0-9]+$").expect("static regex"));
+    LazyLock::new(|| Regex::new(r"^[A-Za-z]{3,16}[0-9]{1,3},[0-9]{1,3}$").expect("static regex"));
+/// kin-computer `_X64_PART_RE`: an Intel Core iN-xxxx or Xeon W-xxxx part.
+static X64_PART: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?:i[0-9]|W)-\w+").expect("static regex"));
+static HEX4: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9A-Fa-f]{4}$").expect("static regex"));
+static SOC: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^T[0-9]{4}$").expect("static regex"));
+static MIN_MACOS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9]{2}(?:\.[0-9]{1,2}){0,2}$").expect("static regex"));
+static BASE34_3: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9A-HJ-NP-Z]{3}$").expect("static regex"));
+static BASE34_4: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9A-HJ-NP-Z]{4}$").expect("static regex"));
+static DARWIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9]{2}\.[0-9]{1,2}\.[0-9]{1,2}$").expect("static regex"));
+static DIMM_SIZE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)[0-9]+\s*(?:GB|MB)").expect("static regex"));
+
+/// The macOS releases bundled with kin-computer (`product_version`, `build_version`,
+/// `darwin_release`): a spec naming one of them gets the rest from kin-computer; any other
+/// release needs its build.
+pub const BUNDLED_MACOS_RELEASES: [(&str, &str, &str); 3] = [
+    ("15.8.2", "24H232", "24.6.0"),
+    ("15.7.3", "24G419", "24.6.0"),
+    ("14.8.4", "23J319", "23.6.0"),
+];
+
+/// `15.7.3` → `[15, 7, 3]` (kin-computer `_ver`).
+fn version_tuple(v: &str) -> Vec<u32> {
+    v.split('.').map(|p| p.parse().unwrap_or(0)).collect()
+}
+
+/// kin-computer `_validate_versions` `kernel_date`: `Sun Oct 11 23:36:58 PDT 2026` (month, day
+/// and year must form a real date).
+fn valid_kernel_date(s: &str) -> bool {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    let parts: Vec<&str> = s.split_whitespace().collect();
+    if parts.len() < 4 {
+        return false;
+    }
+    let Some(m) = MONTHS.iter().position(|x| x.eq_ignore_ascii_case(parts[1])) else {
+        return false;
+    };
+    let year = parts[parts.len() - 1];
+    if year.len() != 4 || !year.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let y: u32 = year.parse().unwrap_or(0);
+    let day = parts[2];
+    if day.is_empty() || day.len() > 2 || !day.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let d: u32 = day.parse().unwrap_or(0);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ][m];
+    (1..=days).contains(&d)
+}
+
+/// One rebuilt `macos_versions` entry against kin-computer: every release field present and
+/// well formed, `weight` 1–100, a bundled release not contradicted.
+fn check_mac_version(v: &Map<String, Value>, path: &str) -> Result<(), String> {
+    const REQUIRED: [&str; 12] = [
+        "product_version",
+        "build_version",
+        "marketing",
+        "darwin_release",
+        "xnu",
+        "kernel_date",
+        "ios_support_version",
+        "copyright",
+        "firmware_arm64",
+        "os_loader_arm64",
+        "firmware_x64",
+        "os_loader_x64",
+    ];
+    let missing: Vec<&str> = REQUIRED
+        .iter()
+        .copied()
+        .filter(|k| !nonempty_str(v, k))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "{path} 缺少 {}（kin-computer 要求每个 macOS 版本都写全）",
+            missing.join(", ")
+        ));
+    }
+    let t = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or("");
+    if !MACOS_VERSION.is_match(t("product_version")) {
+        return Err(format!("{path}.product_version 应形如 15.7.3"));
+    }
+    if !MACOS_BUILD.is_match(t("build_version")) || !DARWIN.is_match(t("darwin_release")) {
+        return Err(format!(
+            "{path}.build_version / darwin_release 格式不对（如 24G419 / 24.6.0）"
+        ));
+    }
+    if !valid_kernel_date(t("kernel_date")) {
+        return Err(format!(
+            "{path}.kernel_date 应形如 Sun Oct 11 23:36:58 PDT 2026"
+        ));
+    }
+    if let Some((_, build, darwin)) = BUNDLED_MACOS_RELEASES
+        .iter()
+        .find(|(pv, _, _)| *pv == t("product_version"))
+    {
+        if t("build_version") != *build || t("darwin_release") != *darwin {
+            return Err(format!(
+                "{path} 与 kin-computer 内置的 macOS {} 不一致",
+                t("product_version")
+            ));
+        }
+    }
+    check_strings(&Value::Object(v.clone()), path, true)
+}
 
 fn check_mac_profile(p: &Map<String, Value>, path: &str) -> Result<(), String> {
-    let model = p
-        .get("model_identifier")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !MODEL_IDENTIFIER.is_match(model) {
+    let text = |k: &str| p.get(k).and_then(Value::as_str).unwrap_or("");
+    let int = |o: Option<&Value>| o.and_then(Value::as_i64);
+    if !MODEL_IDENTIFIER.is_match(text("model_identifier")) {
         return Err(format!(
             "{path}.model_identifier 应形如 Mac14,2 / MacBookPro18,3"
         ));
     }
-    match p.get("arch").and_then(Value::as_str) {
-        Some("arm64" | "x64") => {}
-        _ => return Err(format!("{path}.arch 应为 arm64 或 x64")),
+    let arch = text("arch");
+    if !matches!(arch, "arm64" | "x64") {
+        return Err(format!("{path}.arch 应为 arm64 或 x64"));
     }
     for k in ["model_name", "marketing_name", "chip_brand"] {
         if !nonempty_str(p, k) {
             return Err(format!("{path}.{k} 必填"));
         }
     }
-    if p.get("cores").and_then(|c| c.get("total")).is_none() {
-        return Err(format!("{path}.cores.total 必填"));
+    if !MAC_CHASSIS_NAMES.contains(&text("model_name")) {
+        return Err(format!(
+            "{path}.model_name 应为 {}",
+            MAC_CHASSIS_NAMES.join(" / ")
+        ));
     }
-    if p.get("threads").is_none() {
+    // kin-computer `_mac_field("cores")`: total, perf and eff all given, perf + eff == total.
+    let cores = p.get("cores");
+    let (total, perf, eff) = (
+        int(cores.and_then(|c| c.get("total"))),
+        int(cores.and_then(|c| c.get("perf"))),
+        int(cores.and_then(|c| c.get("eff"))),
+    );
+    let (Some(total), Some(perf), Some(eff)) = (total, perf, eff) else {
+        return Err(format!("{path}.cores 需要 total、perf、eff 三项"));
+    };
+    if !(2..=64).contains(&total) || perf < 1 || perf + eff != total {
+        return Err(format!(
+            "{path}.cores：总核数 2–64，性能核至少 1 个，且性能核 + 能效核 = 总核数"
+        ));
+    }
+    let Some(threads) = int(p.get("threads")) else {
         return Err(format!("{path}.threads 必填"));
+    };
+    if threads < total || threads > 2 * total {
+        return Err(format!("{path}.threads 应在总核数与其 2 倍之间"));
+    }
+    if arch == "arm64" {
+        if !text("chip_brand").starts_with("Apple M") {
+            return Err(format!(
+                "{path}.chip_brand：arm64 机型应为 Apple M 系列芯片"
+            ));
+        }
+        if eff < 1 {
+            return Err(format!("{path}.cores：Apple 芯片至少有 1 个能效核"));
+        }
+        if p.contains_key("smc_version")
+            && p.contains_key("boot_rom_version")
+            && text("smc_version") != text("boot_rom_version")
+        {
+            return Err(format!(
+                "{path}.smc_version 在 Apple 芯片上应等于 boot_rom_version"
+            ));
+        }
+    } else {
+        if !X64_PART.is_match(text("chip_brand")) {
+            return Err(format!(
+                "{path}.chip_brand：x64 机型应写明 Intel Core iN-xxxx 或 Xeon W-xxxx 型号"
+            ));
+        }
+        if let (Some(max), Some(cur)) = (int(p.get("cpu_max_mhz")), int(p.get("cpu_cur_mhz"))) {
+            if max < cur {
+                return Err(format!("{path}.cpu_max_mhz 不能小于 cpu_cur_mhz"));
+            }
+        }
     }
     for k in ["ram_options_gb", "ssd_models"] {
         if !p
@@ -730,7 +1095,65 @@ fn check_mac_profile(p: &Map<String, Value>, path: &str) -> Result<(), String> {
             return Err(format!("{path}.{k} 至少一项"));
         }
     }
-    Ok(())
+    for (i, m) in p["ssd_models"].as_array().into_iter().flatten().enumerate() {
+        if !MAC_SSD.is_match(m.as_str().unwrap_or("")) {
+            return Err(format!(
+                "{path}.ssd_models[{i}] 应为 Apple AP0256–AP4096 部件，如 APPLE SSD AP0512Z"
+            ));
+        }
+    }
+    let list_ok = |k: &str, re: Option<&Regex>| {
+        p.get(k).and_then(Value::as_array).is_none_or(|a| {
+            !a.is_empty()
+                && re.is_none_or(|re| a.iter().all(|x| re.is_match(x.as_str().unwrap_or(""))))
+        })
+    };
+    for (k, re) in [
+        ("memory_vendors", None),
+        ("plant_codes", Some(&*BASE34_3)),
+        ("mlb_board_codes", Some(&*BASE34_4)),
+        ("ssn_config_codes", Some(&*BASE34_4)),
+    ] {
+        if !list_ok(k, re) {
+            return Err(format!("{path}.{k} 为空或格式不对"));
+        }
+    }
+    if let Some(y) = p.get("mfg_years").and_then(Value::as_array) {
+        if y.len() != 2 || y[0].as_i64() > y[1].as_i64() {
+            return Err(format!("{path}.mfg_years 应为 [起始年, 结束年]"));
+        }
+    }
+    if p.get("en0").is_some() && !matches!(text("en0"), "wifi" | "ethernet") {
+        return Err(format!("{path}.en0 应为 wifi 或 ethernet"));
+    }
+    if p.get("chip_id").is_some() && !HEX4.is_match(text("chip_id")) {
+        return Err(format!("{path}.chip_id 应为 4 位十六进制"));
+    }
+    for k in ["soc", "kernel_soc"] {
+        if p.get(k).is_some() && !SOC.is_match(text(k)) {
+            return Err(format!("{path}.{k} 应形如 T8112"));
+        }
+    }
+    if p.get("min_macos").is_some() && !MIN_MACOS.is_match(text("min_macos")) {
+        return Err(format!("{path}.min_macos 应形如 12.4"));
+    }
+    for (k, keys) in [
+        ("display", &["name", "type", "resolution"][..]),
+        ("gpu", &["name", "vram", "vendor", "device_id"][..]),
+    ] {
+        if let Some(o) = p.get(k).and_then(Value::as_object) {
+            if let Some(miss) = keys.iter().find(|x| !nonempty_str(o, x)) {
+                return Err(format!("{path}.{k}.{miss} 必填"));
+            }
+        }
+    }
+    if p.get("dimm_parts")
+        .and_then(Value::as_object)
+        .is_some_and(Map::is_empty)
+    {
+        return Err(format!("{path}.dimm_parts 至少一项"));
+    }
+    check_strings(&Value::Object(p.clone()), path, true)
 }
 
 fn check_pc_profile(p: &Map<String, Value>, path: &str) -> Result<(), String> {
@@ -746,21 +1169,53 @@ fn check_pc_profile(p: &Map<String, Value>, path: &str) -> Result<(), String> {
             return Err(format!("{path}.{s}.{k} 必填"));
         }
     }
-    if let Some(v) = sect("processor").and_then(|o| o.get("cpuid_vendor")) {
+    let proc = sect("processor");
+    if let Some(v) = proc.and_then(|o| o.get("cpuid_vendor")) {
         if !matches!(v.as_str(), Some("GenuineIntel" | "AuthenticAMD")) {
             return Err(format!(
                 "{path}.processor.cpuid_vendor 应为 GenuineIntel 或 AuthenticAMD"
             ));
         }
     }
-    if !p
-        .get("mem_devices")
-        .and_then(Value::as_array)
-        .is_some_and(|a| !a.is_empty())
-    {
-        return Err(format!("{path}.mem_devices 至少一项"));
+    // kin-computer `_pc_processor`: 6 cores when only threads are given, 12 threads (or twice
+    // the cores) when neither; threads never below cores.
+    let num = |k: &str| proc.and_then(|o| o.get(k)).and_then(Value::as_i64);
+    let cores = num("core_count_num").unwrap_or(6);
+    let threads = num("thread_count_num").unwrap_or(if num("core_count_num").is_some() {
+        cores * 2
+    } else {
+        12
+    });
+    if threads > 128 {
+        return Err(format!("{path}.processor.thread_count_num 最多 128"));
     }
-    Ok(())
+    if threads < cores {
+        return Err(format!(
+            "{path}.processor.thread_count_num 不能少于核心数（未填核心数时按 6 核计）"
+        ));
+    }
+    let devices = p.get("mem_devices").and_then(Value::as_array);
+    let Some(devices) = devices.filter(|a| !a.is_empty()) else {
+        return Err(format!("{path}.mem_devices 至少一项"));
+    };
+    for (i, d) in devices.iter().enumerate() {
+        if !DIMM_SIZE.is_match(d.get("Size").and_then(Value::as_str).unwrap_or("")) {
+            return Err(format!("{path}.mem_devices[{i}].Size 应形如 16 GB"));
+        }
+    }
+    for k in ["category", "vendor_key", "smbios_version"] {
+        if p.get(k).is_some() && !nonempty_str(p, k) {
+            return Err(format!("{path}.{k} 不能为空"));
+        }
+    }
+    if let Some(os) = sect("os_release") {
+        if !nonempty_str(os, "id") {
+            return Err(format!("{path}.os_release.id 必填"));
+        }
+    }
+    let mut body = p.clone();
+    body.remove("profile_id");
+    check_strings(&Value::Object(body), path, false)
 }
 
 /// `aa:bb:cc` (lowercase) when `raw` is a unicast OUI, else `None`.
@@ -1002,10 +1457,38 @@ pub fn sanitize_database(input: &ParsedInput) -> DbReport {
     let mut root_drop = Dropped::default();
     for (k, v) in &input.root {
         let res = match k.as_str() {
-            "macos_versions" => rebuild_val(F::ObjList(MAC_VERSION, 32), v, k, &mut root_drop),
-            "arch_weights" => rebuild_val(F::Obj(MAC_ARCH_WEIGHTS), v, k, &mut root_drop),
+            "macos_versions" => rebuild_val(
+                F::ObjList(MAC_VERSION, MAX_MACOS_VERSIONS),
+                v,
+                k,
+                &mut root_drop,
+            )
+            .and_then(|list| {
+                let items = list.as_array().map(Vec::as_slice).unwrap_or(&[]);
+                if items.is_empty() {
+                    return Err("macos_versions 至少一项".to_string());
+                }
+                for (i, x) in items.iter().enumerate() {
+                    let o = x.as_object().cloned().unwrap_or_default();
+                    check_mac_version(&o, &format!("macos_versions[{i}]"))?;
+                }
+                Ok(list)
+            }),
+            "arch_weights" => {
+                rebuild_val(F::Obj(MAC_ARCH_WEIGHTS), v, k, &mut root_drop).and_then(|w| {
+                    let sum: i64 = ["arm64", "x64"]
+                        .iter()
+                        .filter_map(|a| w.get(*a).and_then(Value::as_i64))
+                        .sum();
+                    if sum <= 0 {
+                        Err("arch_weights 至少一项大于 0".to_string())
+                    } else {
+                        Ok(w)
+                    }
+                })
+            }
             "apple_ouis" => match v.as_array() {
-                Some(a) if a.len() <= 64 => {
+                Some(a) if a.len() <= MAX_APPLE_OUIS => {
                     let mut ok = Vec::new();
                     for x in a {
                         match x.as_str().and_then(normalize_oui) {
@@ -1116,6 +1599,13 @@ pub fn sanitize_spec_input(input: &Value) -> Result<SpecBody, SpecError> {
     let hardware = rebuild_obj(schema, &hw_src, "hardware", &mut dropped)
         .map_err(|m| field_error("hardware", m))?;
     check_spec_hardware(os, &hardware)?;
+    if let Some((k, v)) = hardware.iter().find_map(|(k, v)| {
+        check_strings(v, &format!("hardware.{k}"), os == "macos")
+            .err()
+            .map(|m| (k.clone(), m))
+    }) {
+        return Err(field_error(&format!("hardware.{k}"), v));
+    }
     let preset_src = match o.get("preset") {
         Some(Value::Object(p)) => p.clone(),
         None | Some(Value::Null) => Map::new(),
@@ -1273,6 +1763,12 @@ fn check_spec_hardware(os: &str, hw: &Map<String, Value>) -> Result<(), SpecErro
                 "性能核至少 1 个，且性能核 + 能效核 = 总核数",
             ));
         }
+        if arch == "x64" && !X64_PART.is_match(text("chip_brand")) {
+            return Err(field_error(
+                "hardware.chip_brand",
+                "x64 机型的芯片应写明 Intel Core iN-xxxx 或 Xeon W-xxxx 型号（如 Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz）",
+            ));
+        }
         if arch == "arm64" {
             if !text("chip_brand").starts_with("Apple M") {
                 return Err(field_error(
@@ -1322,6 +1818,47 @@ fn check_spec_hardware(os: &str, hw: &Map<String, Value>) -> Result<(), SpecErro
                 ));
             }
         }
+        // kin-computer `_resolve_version`: a bundled release keeps its own build; any other
+        // release needs a build of the same major, and only majors in the pool are known.
+        if hw.contains_key("macos_version") {
+            let pv = text("macos_version");
+            let bv = hw.get("macos_build").and_then(Value::as_str);
+            match BUNDLED_MACOS_RELEASES.iter().find(|(v, _, _)| *v == pv) {
+                Some((_, build, _)) => {
+                    if bv.is_some_and(|b| b != *build) {
+                        return Err(field_error(
+                            "hardware.macos_build",
+                            format!("macOS {pv} 的 Build 是 {build}"),
+                        ));
+                    }
+                }
+                None => {
+                    let major = version_tuple(pv)[0];
+                    let majors: Vec<u32> = BUNDLED_MACOS_RELEASES
+                        .iter()
+                        .map(|(v, _, _)| version_tuple(v)[0])
+                        .collect();
+                    if !majors.contains(&major) {
+                        return Err(field_error(
+                            "hardware.macos_version",
+                            "kin-computer 只带 macOS 14 / 15 的版本数据",
+                        ));
+                    }
+                    let Some(bv) = bv else {
+                        return Err(field_error(
+                            "hardware.macos_build",
+                            "内置版本池以外的 macOS 版本必须填写 Build（如 24G84）",
+                        ));
+                    };
+                    if bv.get(..2) != Some((major + 9).to_string().as_str()) {
+                        return Err(field_error(
+                            "hardware.macos_build",
+                            format!("Build 与 macOS {pv} 不匹配（应以 {} 开头）", major + 9),
+                        ));
+                    }
+                }
+            }
+        }
     } else {
         if hw.contains_key("cpuid_vendor")
             && !matches!(text("cpuid_vendor"), "GenuineIntel" | "AuthenticAMD")
@@ -1334,9 +1871,13 @@ fn check_spec_hardware(os: &str, hw: &Map<String, Value>) -> Result<(), SpecErro
         range("cores", 1, 64)?;
         range("threads", 1, 128)?;
         range("ram_gb", 2, 1024)?;
-        if let (Some(t), Some(c)) = (num("threads"), num("cores")) {
-            if t < c {
-                return Err(field_error("hardware.threads", "线程数不能少于核心数"));
+        // kin-computer `_pc_processor`: threads alone are checked against its 6-core default.
+        if let Some(t) = num("threads") {
+            if t < num("cores").unwrap_or(6) {
+                return Err(field_error(
+                    "hardware.threads",
+                    "线程数不能少于核心数（未填核心数时按 6 核计）",
+                ));
             }
         }
     }
@@ -1441,11 +1982,7 @@ pub fn database_template(kind: &str) -> Option<Value> {
     match kind {
         "macos" => Some(json!({
             "schema_version": 2,
-            "note": "macOS 机型模板示例：只填公开机型规格。序列号、MLB、硬件 UUID、MAC、用户名 / 主机名不要填，导入时会自动剥离，每槽独立随机派生。",
-            "macos_versions": [{
-                "product_version": "15.7.3", "build_version": "24G419", "marketing": "Sequoia",
-                "darwin_release": "24.6.0", "weight": 1
-            }],
+            "note": "macOS 机型模板示例：只填公开机型规格。序列号、MLB、硬件 UUID、MAC、用户名 / 主机名不要填，导入时会自动剥离，每槽独立随机派生。macOS 版本不填时用 kin-computer 内置版本池；要自带 macos_versions，每条须写全 product_version、build_version、marketing、darwin_release、xnu、kernel_date、ios_support_version、copyright、firmware_arm64、os_loader_arm64、firmware_x64、os_loader_x64。",
             "profiles": [{
                 "model_identifier": "Mac14,2", "arch": "arm64", "model_name": "MacBook Air",
                 "marketing_name": "MacBook Air (M2, 2022)", "board_id": "J413AP", "soc": "T8112",
@@ -1520,11 +2057,97 @@ fn io_error(e: std::io::Error) -> SpecError {
     SpecError::new(500, "storage_failed", format!("写入失败：{}", e.kind()))
 }
 
-fn read_doc(path: &Path) -> Option<Value> {
-    let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str::<Value>(&text)
-        .ok()
-        .filter(Value::is_object)
+/// Largest store document read back (the shared database holds two 2 MiB corpora).
+const MAX_STORE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Read a regular file without following a symlink (`lstat` + `O_NOFOLLOW` + `fstat`), at most
+/// `limit` bytes. A symlink, a directory or a device is an error, never read through.
+fn read_regular(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let refuse =
+        |what: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, what.to_string());
+    if !fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(refuse("not a regular file"));
+    }
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = f.metadata()?;
+    if !meta.is_file() {
+        return Err(refuse("not a regular file"));
+    }
+    if meta.len() > limit {
+        return Err(refuse("file too large"));
+    }
+    let mut out = Vec::with_capacity(meta.len() as usize);
+    f.take(limit + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > limit {
+        return Err(refuse("file too large"));
+    }
+    Ok(out)
+}
+
+/// A store document: `Ok(None)` only when it does not exist; unreadable or corrupt JSON is a
+/// storage error (never treated as empty and overwritten).
+fn read_doc(path: &Path) -> Result<Option<Value>, SpecError> {
+    let bytes = match read_regular(path, MAX_STORE_FILE_BYTES) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(SpecError::new(
+                500,
+                "storage_failed",
+                format!("读取失败：{}", e.kind()),
+            ));
+        }
+    };
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(v @ Value::Object(_)) => Ok(Some(v)),
+        _ => Err(SpecError::new(
+            500,
+            "storage_corrupt",
+            "共享规格 / 真机库文件已损坏，未做任何修改。请管理员检查数据目录。",
+        )),
+    }
+}
+
+/// Write `bytes` to `path` atomically: a fresh temp file (`create_new`, `O_NOFOLLOW`, 0600) in
+/// the same directory, fsync, rename over the target, fsync the directory.
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        crate::util::random_hex(6)?
+    ));
+    let res = (|| {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    if let Err(e) = res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Ok(d) = fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
+    Ok(())
 }
 
 /// Key-order independent text of a value (duplicate detection).
@@ -1656,14 +2279,40 @@ impl ComputerSpecStore {
         self.root.join("database.json")
     }
 
-    fn write_json(path: &Path, doc: &Value) -> Result<(), SpecError> {
-        if let Some(dir) = path.parent() {
-            mkdir_0700(dir).map_err(io_error)?;
+    /// Create `dir` (0700) and prove it is a real directory under the store root: no component
+    /// below the root may be a symlink, so nothing is ever written outside the store.
+    fn ensure_dir(&self, dir: &Path) -> Result<(), SpecError> {
+        let rel = dir
+            .strip_prefix(&self.root)
+            .map_err(|_| SpecError::new(500, "storage_failed", "目录不在规格存储目录下"))?;
+        mkdir_0700(dir).map_err(io_error)?;
+        let mut cur = self.root.clone();
+        for c in rel.components() {
+            match c {
+                std::path::Component::Normal(n) => cur.push(n),
+                _ => {
+                    return Err(SpecError::new(500, "storage_failed", "目录路径无效"));
+                }
+            }
+            let ok = fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_dir());
+            if !ok {
+                return Err(SpecError::new(
+                    500,
+                    "storage_failed",
+                    "规格存储目录中有符号链接或非目录项，已拒绝写入",
+                ));
+            }
         }
-        let text = serde_json::to_string_pretty(doc)
+        Ok(())
+    }
+
+    fn write_json(&self, path: &Path, doc: &Value) -> Result<(), SpecError> {
+        if let Some(dir) = path.parent() {
+            self.ensure_dir(dir)?;
+        }
+        let text = serde_json::to_vec_pretty(doc)
             .map_err(|e| SpecError::new(500, "storage_failed", format!("序列化失败：{e}")))?;
-        crate::vm_file::write_atomic_text(&path.to_string_lossy(), &text, Some(0o600))
-            .map_err(io_error)
+        write_private_atomic(path, &text).map_err(io_error)
     }
 
     fn new_id(prefix: &str) -> Result<String, SpecError> {
@@ -1689,7 +2338,10 @@ impl ComputerSpecStore {
             .filter_map(|e| {
                 let name = e.file_name().into_string().ok()?;
                 let id = name.strip_suffix(".json")?;
-                SPEC_ID.is_match(id).then(|| read_doc(&e.path()))?
+                // A listing skips a file it cannot read; opening that spec reports the error.
+                SPEC_ID
+                    .is_match(id)
+                    .then(|| read_doc(&e.path()).ok().flatten())?
             })
             .collect();
         let key = |v: &Value| {
@@ -1708,9 +2360,10 @@ impl ComputerSpecStore {
         out
     }
 
-    pub fn get_spec(&self, id: &str) -> Option<Value> {
+    /// A spec by id: `Ok(None)` when there is none, `Err` when its file is unreadable.
+    pub fn get_spec(&self, id: &str) -> Result<Option<Value>, SpecError> {
         if !SPEC_ID.is_match(id) {
-            return None;
+            return Ok(None);
         }
         read_doc(&self.specs_dir().join(format!("{id}.json")))
     }
@@ -1757,7 +2410,7 @@ impl ComputerSpecStore {
         }
         let id = Self::new_id("cs")?;
         let doc = Self::spec_doc(&id, &b, (now, actor), now, actor);
-        Self::write_json(&self.specs_dir().join(format!("{id}.json")), &doc)?;
+        self.write_json(&self.specs_dir().join(format!("{id}.json")), &doc)?;
         Ok((doc, b.dropped))
     }
 
@@ -1770,7 +2423,7 @@ impl ComputerSpecStore {
     ) -> Result<(Value, Dropped), SpecError> {
         let b = sanitize_spec_input(body)?;
         let _g = self.lock();
-        let cur = self.get_spec(id).ok_or_else(SpecError::not_found)?;
+        let cur = self.get_spec(id)?.ok_or_else(SpecError::not_found)?;
         let created = cur
             .get("created_at")
             .and_then(Value::as_str)
@@ -1781,13 +2434,13 @@ impl ComputerSpecStore {
             .and_then(Value::as_str)
             .map(str::to_string);
         let doc = Self::spec_doc(id, &b, (&created, created_by.as_deref()), now, actor);
-        Self::write_json(&self.specs_dir().join(format!("{id}.json")), &doc)?;
+        self.write_json(&self.specs_dir().join(format!("{id}.json")), &doc)?;
         Ok((doc, b.dropped))
     }
 
     pub fn delete_spec(&self, id: &str) -> Result<(), SpecError> {
         let _g = self.lock();
-        if self.get_spec(id).is_none() {
+        if self.get_spec(id)?.is_none() {
             return Err(SpecError::not_found());
         }
         fs::remove_file(self.specs_dir().join(format!("{id}.json"))).map_err(io_error)
@@ -1796,8 +2449,9 @@ impl ComputerSpecStore {
     // ---- the shared database
 
     /// The whole shared database document (profiles included; never sent to the browser).
-    pub fn database(&self) -> Value {
-        read_doc(&self.db_path()).unwrap_or_else(|| {
+    /// Only a missing file is an empty database; a corrupt or unreadable one is an error.
+    pub fn database(&self) -> Result<Value, SpecError> {
+        Ok(read_doc(&self.db_path())?.unwrap_or_else(|| {
             json!({
                 "schema_version": 1,
                 "id": SHARED_DB_ID,
@@ -1808,12 +2462,12 @@ impl ComputerSpecStore {
                 "updated_at": null,
                 "updated_by": null,
             })
-        })
+        }))
     }
 
     /// Counts plus one label line per template (no profile content).
-    pub fn database_summary(&self) -> Value {
-        let db = self.database();
+    pub fn database_summary(&self) -> Result<Value, SpecError> {
+        let db = self.database()?;
         let mut items = Vec::new();
         for kind in ["macos", "pc"] {
             for e in entries_of(&db, kind) {
@@ -1835,7 +2489,7 @@ impl ComputerSpecStore {
         if pc > 0 {
             kinds.push("pc");
         }
-        json!({
+        Ok(json!({
             "id": SHARED_DB_ID,
             "name": SHARED_DB_NAME,
             "entries": mac + pc,
@@ -1846,7 +2500,7 @@ impl ComputerSpecStore {
             "updated_at": db.get("updated_at").cloned().unwrap_or(Value::Null),
             "updated_by": db.get("updated_by").cloned().unwrap_or(Value::Null),
             "items": items,
-        })
+        }))
     }
 
     /// Validate, sanitise and add (or replace by system) templates in the shared database.
@@ -1882,7 +2536,7 @@ impl ComputerSpecStore {
             return Err(e);
         }
         let _g = self.lock();
-        let mut db = self.database();
+        let mut db = self.database()?;
         let mut out = ImportOutcome {
             mode,
             added: 0,
@@ -1955,6 +2609,15 @@ impl ComputerSpecStore {
             }
             db[kind] = Value::Object(section);
         }
+        for kind in ["macos", "pc"] {
+            if entries_of(&db, kind).is_empty() {
+                continue;
+            }
+            let bytes = serde_json::to_vec(&corpus_of(&db, kind)).map_or(usize::MAX, |b| b.len());
+            if bytes > MAX_PAYLOAD_BYTES {
+                return Err(corpus_too_large(kind));
+            }
+        }
         for (kind, label) in [("macos", "macOS"), ("pc", "PC")] {
             let n = entries_of(&db, kind).len();
             if n > MAX_PROFILES_PER_DB {
@@ -1977,7 +2640,7 @@ impl ComputerSpecStore {
         db["stripped_fields"] = json!(stripped);
         db["updated_at"] = json!(now);
         db["updated_by"] = json!(actor);
-        Self::write_json(&self.db_path(), &db)?;
+        self.write_json(&self.db_path(), &db)?;
         Ok(out)
     }
 
@@ -2030,7 +2693,7 @@ impl ComputerSpecStore {
             return Err(SpecError::not_found());
         }
         let _g = self.lock();
-        let mut db = self.database();
+        let mut db = self.database()?;
         let mut hit = false;
         for kind in ["macos", "pc"] {
             if let Some(list) = db[kind].get_mut("entries").and_then(Value::as_array_mut) {
@@ -2044,7 +2707,7 @@ impl ComputerSpecStore {
         }
         db["updated_at"] = json!(now);
         db["updated_by"] = json!(actor);
-        Self::write_json(&self.db_path(), &db)
+        self.write_json(&self.db_path(), &db)
     }
 
     /// Empty one system (`macos` / `pc`) or everything (`all`) → templates removed.
@@ -2067,7 +2730,7 @@ impl ComputerSpecStore {
             }
         };
         let _g = self.lock();
-        let mut db = self.database();
+        let mut db = self.database()?;
         let mut removed = 0;
         for k in kinds {
             removed += entries_of(&db, k).len();
@@ -2078,7 +2741,7 @@ impl ComputerSpecStore {
         }
         db["updated_at"] = json!(now);
         db["updated_by"] = json!(actor);
-        Self::write_json(&self.db_path(), &db)?;
+        self.write_json(&self.db_path(), &db)?;
         Ok(removed)
     }
 
@@ -2101,11 +2764,11 @@ impl ComputerSpecStore {
                         "computer_source=custom_spec 需要 computer_spec_id",
                     )
                 })?;
-                self.get_spec(id).ok_or_else(SpecError::not_found)
+                self.get_spec(id)?.ok_or_else(SpecError::not_found)
             }
             ComputerSource::UserDb | ComputerSource::MergedPreferUser => {
                 match req.db_id.as_deref() {
-                    None | Some(SHARED_DB_ID) => Ok(self.database()),
+                    None | Some(SHARED_DB_ID) => self.database(),
                     Some(_) => Err(SpecError::not_found()),
                 }
             }
@@ -2116,6 +2779,71 @@ impl ComputerSpecStore {
         VM_ID
             .is_match(vm_id)
             .then(|| self.root.join("slots").join(vm_id))
+    }
+
+    /// Copy the slot's pinned files (if any) into `dest` (created 0700, files 0600, fsynced):
+    /// the recycle bin keeps them with a deleted slot. `Ok(false)`: nothing pinned.
+    pub fn export_slot_pin(&self, vm_id: &str, dest: &Path) -> std::io::Result<bool> {
+        let Some(dir) = self.slot_dir(vm_id) else {
+            return Ok(false);
+        };
+        let mut copied = false;
+        for f in PINNED_FILES {
+            let bytes = match read_regular(&dir.join(f), MAX_PAYLOAD_BYTES as u64) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if !copied {
+                fs::DirBuilder::new().mode(0o700).create(dest)?;
+                copied = true;
+            }
+            write_private_atomic(&dest.join(f), &bytes)?;
+        }
+        Ok(copied)
+    }
+
+    /// Remove the slot's pinned files (the slot went to the bin with its own copy).
+    pub fn forget_slot_pin(&self, vm_id: &str) {
+        if let Some(dir) = self.slot_dir(vm_id) {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
+
+    /// Put a pinned copy kept by the recycle bin back for `vm_id`: `src/<file>` must hash to
+    /// `sha256` (the record's `computer_spec_snapshot`), else nothing is written.
+    pub fn import_slot_pin(
+        &self,
+        vm_id: &str,
+        src: &Path,
+        file: &str,
+        sha256: &str,
+    ) -> Result<(), SpecError> {
+        let damaged = || {
+            SpecError::new(
+                409,
+                "computer_spec_snapshot_missing",
+                "回收站中的固定副本缺失或与槽位记录不一致",
+            )
+        };
+        if !PINNED_FILES.contains(&file) || sha256.is_empty() {
+            return Err(damaged());
+        }
+        let bytes =
+            read_regular(&src.join(file), MAX_PAYLOAD_BYTES as u64).map_err(|_| damaged())?;
+        if sha256_hex(&bytes) != sha256 {
+            return Err(damaged());
+        }
+        let dir = self
+            .slot_dir(vm_id)
+            .ok_or_else(|| SpecError::new(400, "invalid_id", "槽位 id 无效"))?;
+        self.ensure_dir(&dir)?;
+        for f in PINNED_FILES {
+            if f != file {
+                let _ = fs::remove_file(dir.join(f));
+            }
+        }
+        write_private_atomic(&dir.join(file), &bytes).map_err(io_error)
     }
 
     /// Copy what `kin-computer` reads for this slot to `slots/<vm>/` (0600) and return the
@@ -2152,29 +2880,14 @@ impl ComputerSpecStore {
                 } else {
                     ("pc-corpus.json", "pc")
                 };
-                let profiles: Vec<Value> = entries_of(doc, kind)
-                    .iter()
-                    .filter_map(|e| e.get("profile").cloned())
-                    .collect();
-                let n = profiles.len();
+                let n = entries_of(doc, kind).len();
                 if n == 0 {
                     if source == ComputerSource::UserDb {
                         return Err(database_empty_error(target_os));
                     }
                     (None, Value::Null, 0)
-                } else if kind == "macos" {
-                    let mut corpus = json!({ "schema_version": 2, "profiles": profiles });
-                    for k in ["macos_versions", "apple_ouis", "arch_weights"] {
-                        if let Some(v) = doc["macos"].get(k).filter(|v| match v {
-                            Value::Array(a) => !a.is_empty(),
-                            v => !v.is_null(),
-                        }) {
-                            corpus[k] = v.clone();
-                        }
-                    }
-                    (Some(file), corpus, n)
                 } else {
-                    (Some(file), Value::Array(profiles), n)
+                    (Some(file), corpus_of(doc, kind), n)
                 }
             }
             ComputerSource::Builtin => {
@@ -2185,7 +2898,7 @@ impl ComputerSpecStore {
                 ));
             }
         };
-        mkdir_0700(&dir).map_err(io_error)?;
+        self.ensure_dir(&dir)?;
         for f in PINNED_FILES {
             if Some(f) != file {
                 let _ = fs::remove_file(dir.join(f));
@@ -2206,11 +2919,14 @@ impl ComputerSpecStore {
             "pinned_at": now,
         });
         if let Some(f) = file {
-            let text = serde_json::to_string_pretty(&content)
+            // Compact, as kin-computer reads it (its 2 MiB cap counts these bytes).
+            let text = serde_json::to_vec(&content)
                 .map_err(|e| SpecError::new(500, "storage_failed", format!("序列化失败：{e}")))?;
-            crate::vm_file::write_atomic_text(&dir.join(f).to_string_lossy(), &text, Some(0o600))
-                .map_err(io_error)?;
-            snap["sha256"] = json!(sha256_hex(text.as_bytes()));
+            if text.len() > MAX_PAYLOAD_BYTES {
+                return Err(corpus_too_large(target_os));
+            }
+            write_private_atomic(&dir.join(f), &text).map_err(io_error)?;
+            snap["sha256"] = json!(sha256_hex(&text));
         }
         if let Some(m) = source.corpus_mode() {
             snap["corpus_mode"] = json!(m);
@@ -2292,6 +3008,39 @@ pub fn sweep_orphan_slot_pins(
     let keep = |id: &str| held.contains(id) || vms.join(format!("{id}.json")).exists();
     let store = ComputerSpecStore::new(computer_specs_root(project_root, env));
     Ok(store.sweep_orphan_pins(&keep, now_ms, crate::trash::UNFINISHED_GRACE_MS))
+}
+
+/// The kin-computer corpus document of one system of the shared database: macOS
+/// `{schema_version: 2, profiles, macos_versions?, apple_ouis?, arch_weights?}`, PC `[...]`.
+fn corpus_of(doc: &Value, kind: &str) -> Value {
+    let profiles: Vec<Value> = entries_of(doc, kind)
+        .iter()
+        .filter_map(|e| e.get("profile").cloned())
+        .collect();
+    if kind != "macos" {
+        return Value::Array(profiles);
+    }
+    let mut corpus = json!({ "schema_version": 2, "profiles": profiles });
+    for k in ["macos_versions", "apple_ouis", "arch_weights"] {
+        if let Some(v) = doc["macos"].get(k).filter(|v| match v {
+            Value::Array(a) => !a.is_empty(),
+            v => !v.is_null(),
+        }) {
+            corpus[k] = v.clone();
+        }
+    }
+    corpus
+}
+
+fn corpus_too_large(os: &str) -> SpecError {
+    SpecError::new(
+        400,
+        "corpus_too_large",
+        format!(
+            "{} 模板合计超过 2 MiB（kin-computer 单个语料文件上限），未保存。请删减模板或改用「按系统替换」。",
+            if os == "macos" { "macOS" } else { "PC" }
+        ),
+    )
 }
 
 fn database_empty_error(os: &str) -> SpecError {
@@ -2386,7 +3135,7 @@ pub fn slot_computer_input(
     let id = vm.get("id").and_then(JsValue::as_str).unwrap_or("");
     let store = ComputerSpecStore::new(computer_specs_root(project_root, env));
     let path = store.slot_dir(id).ok_or_else(missing)?.join(file);
-    let bytes = fs::read(&path).map_err(|_| missing())?;
+    let bytes = read_regular(&path, MAX_PAYLOAD_BYTES as u64).map_err(|_| missing())?;
     if sha256_hex(&bytes) != digest {
         return Err(missing());
     }
@@ -2403,6 +3152,255 @@ pub fn slot_computer_input(
         path: path.to_string_lossy().into_owned(),
         corpus_mode: source.corpus_mode(),
     }))
+}
+
+// ----------------------------------------------------------------------------- packages
+
+/// The PC `--spec-file` sections ([`spec_kin_file`]): `(section, [(form key, SMBIOS key)])`.
+const PC_KIN_SECTIONS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "system",
+        &[
+            ("manufacturer", "Manufacturer"),
+            ("product_name", "Product Name"),
+            ("version", "Version"),
+            ("sku", "SKU Number"),
+            ("family", "Family"),
+        ],
+    ),
+    (
+        "bios",
+        &[
+            ("bios_vendor", "Vendor"),
+            ("bios_version", "Version"),
+            ("bios_date", "Release Date"),
+        ],
+    ),
+    (
+        "baseboard",
+        &[
+            ("board_manufacturer", "Manufacturer"),
+            ("board_product", "Product Name"),
+        ],
+    ),
+    ("chassis", &[("chassis_type", "Type")]),
+    (
+        "processor",
+        &[
+            ("cpu_model", "Version"),
+            ("cpuid_vendor", "cpuid_vendor"),
+            ("cores", "cores"),
+            ("threads", "threads"),
+        ],
+    ),
+    ("disk_hint", &[("disk_model", "model")]),
+];
+
+/// A `--spec-file` document back into the `/specs` form body, so an imported copy goes through
+/// the same [`sanitize_spec_input`] as a hand-filled spec. Keys it does not know go into
+/// `hardware`, where the whitelist drops (and counts) them.
+fn spec_input_from_kin(kin: &Map<String, Value>, os: &str, name: &str) -> Value {
+    let mut hw = Map::new();
+    let mut preset = Map::new();
+    let mut mac_oui = Value::Null;
+    for (k, v) in kin {
+        match k.as_str() {
+            "locale" | "theme" | "timezone" => {
+                preset.insert(k.clone(), v.clone());
+            }
+            "mac_oui" => mac_oui = v.clone(),
+            "cores" if os == "macos" => {
+                for (src, dst) in [
+                    ("total", "cores_total"),
+                    ("perf", "cores_perf"),
+                    ("eff", "cores_eff"),
+                ] {
+                    if let Some(x) = v.get(src) {
+                        hw.insert(dst.into(), x.clone());
+                    }
+                }
+            }
+            "macos_product_version" if os == "macos" => {
+                hw.insert("macos_version".into(), v.clone());
+            }
+            "macos_build_version" if os == "macos" => {
+                hw.insert("macos_build".into(), v.clone());
+            }
+            section if os != "macos" && v.is_object() => {
+                match PC_KIN_SECTIONS.iter().find(|(s, _)| *s == section) {
+                    Some((_, pairs)) => {
+                        for (form, smbios) in *pairs {
+                            if let Some(x) = v.get(*smbios) {
+                                hw.insert((*form).into(), x.clone());
+                            }
+                        }
+                    }
+                    None => {
+                        hw.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            _ => {
+                hw.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    json!({ "name": name, "os": os, "hardware": hw, "preset": preset, "mac_oui": mac_oui })
+}
+
+/// A slot's pinned source as a VM package carries it (`computer_spec`): the source, the system,
+/// the snapshot's name / digest and the pinned content itself (no paths, no host data). `None`:
+/// a builtin slot (the package is as before). A pinned copy that is missing or altered refuses
+/// the export (409), never a package that would rebuild as builtin elsewhere.
+pub fn export_slot_source(
+    project_root: &str,
+    env: &SlotEnv,
+    vm: &JsValue,
+) -> Result<Option<Value>, SpecError> {
+    let source = record_computer_source(vm);
+    if source == ComputerSource::Builtin {
+        return Ok(None);
+    }
+    let snap = vm
+        .get("computer_spec_snapshot")
+        .map(crate::json_bridge::to_serde)
+        .unwrap_or(Value::Null);
+    let input = slot_computer_input(project_root, env, vm)?;
+    let missing = || {
+        SpecError::new(
+            409,
+            "computer_spec_snapshot_missing",
+            "槽位的自定义规格 / 真机库固定副本缺失或已损坏，无法导出",
+        )
+    };
+    let content = match input {
+        None => Value::Null,
+        Some(i) => {
+            let bytes = read_regular(Path::new(&i.path), MAX_PAYLOAD_BYTES as u64)
+                .map_err(|_| missing())?;
+            if Some(sha256_hex(&bytes).as_str()) != snap.get("sha256").and_then(Value::as_str) {
+                return Err(missing());
+            }
+            serde_json::from_slice::<Value>(&bytes).map_err(|_| missing())?
+        }
+    };
+    Ok(Some(json!({
+        "source": source.as_str(),
+        "spec_id": snap.get("spec_id").cloned().unwrap_or(Value::Null),
+        "os": snap.get("os").cloned().unwrap_or(Value::Null),
+        "name": snap.get("name").cloned().unwrap_or(Value::Null),
+        "sha256": snap.get("sha256").cloned().unwrap_or(Value::Null),
+        "content": content,
+    })))
+}
+
+/// A package's `computer_spec`, re-validated: the document [`ComputerSpecStore::pin_for_slot`]
+/// pins for the new slot.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackagedSource {
+    pub source: ComputerSource,
+    pub os: &'static str,
+    /// A spec document, or the shared-database shape holding only this system's templates.
+    pub doc: Value,
+}
+
+/// Re-validate a package's `computer_spec` exactly like the `/specs` intake (secrets refused,
+/// identifiers stripped, kin-computer's bounds): nothing of it is trusted as exported.
+pub fn parse_packaged_source(v: &Value) -> Result<PackagedSource, SpecError> {
+    inspect(v, "computer_spec")?;
+    let bad = |m: &str| SpecError::new(400, "invalid_package", format!("computer_spec：{m}"));
+    let o = v.as_object().ok_or_else(|| bad("应为对象"))?;
+    let source = o
+        .get("source")
+        .and_then(Value::as_str)
+        .and_then(ComputerSource::parse)
+        .filter(|s| *s != ComputerSource::Builtin)
+        .ok_or_else(|| bad("source 无效"))?;
+    let os = match crate::machine_spec::normalize_computer_os(o.get("os").and_then(Value::as_str)) {
+        Some(os @ ("macos" | "linux" | "windows")) => os,
+        _ => return Err(bad("os 无效")),
+    };
+    let name = o
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|n| !n.is_empty() && n.chars().count() <= 64 && printable(n))
+        .unwrap_or("导入的规格");
+    let content = o.get("content").cloned().unwrap_or(Value::Null);
+    let doc = match source {
+        ComputerSource::CustomSpec => {
+            let kin = content.as_object().ok_or_else(|| bad("content 应为对象"))?;
+            let b = sanitize_spec_input(&spec_input_from_kin(kin, os, name))?;
+            if b.os != os {
+                return Err(bad("规格系统与 os 不一致"));
+            }
+            let id = o
+                .get("spec_id")
+                .and_then(Value::as_str)
+                .filter(|s| SPEC_ID.is_match(s));
+            let mut doc = json!({
+                "id": id,
+                "name": b.name,
+                "os": b.os,
+                "hardware": b.hardware,
+                "preset": b.preset,
+            });
+            if let Some(m) = b.mac_oui {
+                doc["mac_oui"] = json!(m);
+            }
+            doc
+        }
+        _ => {
+            let kind = if os == "macos" { "macos" } else { "pc" };
+            let mut section = Map::new();
+            let mut entries = Vec::new();
+            if content.is_null() {
+                if source != ComputerSource::MergedPreferUser {
+                    return Err(bad("content 缺失"));
+                }
+            } else {
+                let report = sanitize_database(&parse_database_input(&content)?);
+                if !report.valid() || report.kinds() != vec![kind] {
+                    let first = report
+                        .errors
+                        .first()
+                        .and_then(|e| e.get("message"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("模板与系统不一致")
+                        .to_string();
+                    return Err(SpecError::new(400, "invalid_database", first));
+                }
+                let corpus = if kind == "macos" {
+                    report.macos_corpus
+                } else {
+                    report.pc_corpus
+                }
+                .unwrap_or(Value::Null);
+                let profiles = match &corpus {
+                    Value::Array(a) => a.clone(),
+                    c => c
+                        .get("profiles")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default(),
+                };
+                entries = profiles
+                    .into_iter()
+                    .map(|p| json!({ "profile": p }))
+                    .collect();
+                for k in ["macos_versions", "apple_ouis", "arch_weights"] {
+                    if let Some(x) = corpus.get(k) {
+                        section.insert(k.into(), x.clone());
+                    }
+                }
+            }
+            section.insert("entries".into(), Value::Array(entries));
+            let mut doc = json!({ "id": SHARED_DB_ID, "name": name });
+            doc[kind] = Value::Object(section);
+            doc
+        }
+    };
+    Ok(PackagedSource { source, os, doc })
 }
 
 #[cfg(test)]
@@ -2470,9 +3468,9 @@ mod tests {
         assert!(!path.contains("sk-"));
         let e = inspect(&json!({ key: 1 }), "").unwrap_err();
         assert_eq!(e.path.as_deref(), Some("<redacted>"));
-        // A sensitive but non-secret key name is still named.
+        // A sensitive key name is redacted too (Codex round 1 P1-2: no key in path/details).
         let e = inspect(&json!({ "profiles": [{ "password": "x" }] }), "").unwrap_err();
-        assert_eq!(e.path.as_deref(), Some("profiles[0].password"));
+        assert_eq!(e.path.as_deref(), Some("profiles[0].<redacted>"));
     }
 
     #[test]
@@ -2565,7 +3563,8 @@ mod tests {
         let text = "{\"model_identifier\":\"Mac14,2\"}\n{\"system\":{\"Manufacturer\":\"x\"},\"password\":\"hunter2\"}\n";
         let e = parse_database_input(&Value::String(text.into())).unwrap_err();
         assert_eq!(e.code, "secret_detected");
-        assert_eq!(e.path.as_deref(), Some("line 2.password"));
+        // The path says where, never which credential key (Codex round 1 P1-2).
+        assert_eq!(e.path.as_deref(), Some("line 2.<redacted>"));
     }
 
     #[test]
@@ -2912,7 +3911,7 @@ mod tests {
 
         // Everyone sees the one list and the one database, and may change either.
         assert_eq!(store.list_specs().len(), 1);
-        let sum = store.database_summary();
+        let sum = store.database_summary().unwrap();
         assert_eq!(sum["id"], "shared");
         assert_eq!(sum["distribution"], json!({ "macos": 2, "pc": 3 }));
         assert_eq!(sum["kinds"], json!(["macos", "pc"]));
@@ -2974,7 +3973,7 @@ mod tests {
             .unwrap();
         assert_eq!((out.added, out.replaced), (1, 3));
         assert_eq!(
-            store.database_summary()["distribution"],
+            store.database_summary().unwrap()["distribution"],
             json!({ "macos": 2, "pc": 1 })
         );
         assert_eq!(
@@ -2987,7 +3986,7 @@ mod tests {
         );
 
         // Single-entry delete, clear by system, clear all.
-        let first_mac = store.database_summary()["items"]
+        let first_mac = store.database_summary().unwrap()["items"]
             .as_array()
             .unwrap()
             .iter()
@@ -3007,17 +4006,17 @@ mod tests {
             404
         );
         assert_eq!(
-            store.database_summary()["distribution"],
+            store.database_summary().unwrap()["distribution"],
             json!({ "macos": 1, "pc": 1 })
         );
         assert_eq!(store.clear_database(None, "pc", now).unwrap(), 1);
-        assert_eq!(store.database_summary()["kinds"], json!(["macos"]));
+        assert_eq!(store.database_summary().unwrap()["kinds"], json!(["macos"]));
         assert_eq!(
             store.clear_database(None, "bogus", now).unwrap_err().code,
             "invalid_kind"
         );
         assert_eq!(store.clear_database(None, "all", now).unwrap(), 1);
-        assert_eq!(store.database_summary()["entries"], 0);
+        assert_eq!(store.database_summary().unwrap()["entries"], 0);
         store.delete_spec(&a_id).unwrap();
         assert_eq!(store.delete_spec(&a_id).unwrap_err().status, 404);
 
@@ -3053,7 +4052,7 @@ mod tests {
             "/etc/passwd",
             "ce_../x",
         ] {
-            assert!(store.get_spec(id).is_none(), "{id}");
+            assert!(store.get_spec(id).unwrap().is_none(), "{id}");
             assert_eq!(store.delete_spec(id).unwrap_err().status, 404);
             assert_eq!(
                 store
@@ -3101,7 +4100,7 @@ mod tests {
             .unwrap_err();
         assert_eq!((e.status, e.code), (409, "limit_reached"));
         assert_eq!(
-            store.database_summary()["entries"],
+            store.database_summary().unwrap()["entries"],
             MAX_PROFILES_PER_DB,
             "a refused import writes nothing"
         );
@@ -3170,7 +4169,7 @@ mod tests {
         store
             .import_database(Some("u-b"), &json!({ "content": PC_SAMPLE }), now)
             .unwrap();
-        let doc = store.database();
+        let doc = store.database().unwrap();
         assert!(database_supports(&doc, "macos") && database_supports(&doc, "windows"));
         // The macOS pin is a kin-computer corpus document with the shared root extras.
         let snap = store
@@ -3235,7 +4234,7 @@ mod tests {
         );
 
         // The database is empty now: user_db is refused, merged pins nothing and rebuilds builtin.
-        let empty = store.database();
+        let empty = store.database().unwrap();
         assert_eq!(
             store
                 .pin_for_slot("vm-09", ComputerSource::UserDb, &empty, "macos", now)
@@ -3271,5 +4270,486 @@ mod tests {
             "computer_spec_snapshot_missing"
         );
         let _ = fs::remove_dir_all(project);
+    }
+
+    // ------------------------------------------------------- Codex round 1 (#4563) regressions
+
+    /// The release fields kin-computer requires of every `macos_versions` entry.
+    const KIN_VERSION_KEYS: [&str; 12] = [
+        "product_version",
+        "build_version",
+        "marketing",
+        "darwin_release",
+        "xnu",
+        "kernel_date",
+        "ios_support_version",
+        "copyright",
+        "firmware_arm64",
+        "os_loader_arm64",
+        "firmware_x64",
+        "os_loader_x64",
+    ];
+
+    fn first_pc() -> Value {
+        serde_json::from_str::<Vec<Value>>(PC_SAMPLE).unwrap()[0].clone()
+    }
+
+    fn first_mac() -> (Value, Value) {
+        let mac: Value = serde_json::from_str(MAC_SAMPLE).unwrap();
+        (mac["profiles"][0].clone(), mac["macos_versions"][0].clone())
+    }
+
+    fn refused(content: Value) -> String {
+        let r = sanitize_database(&parse_database_input(&content).unwrap());
+        assert!(!r.valid(), "accepted: {content}");
+        r.errors[0]["message"].as_str().unwrap_or("").to_string()
+    }
+
+    /// P1-1: the import panel's download samples are what kin-computer accepts, end to end.
+    #[test]
+    fn downloaded_templates_import_and_pin_cleanly() {
+        for (kind, os, file) in [
+            ("macos", "macos", "macos-corpus.json"),
+            ("pc", "linux", "pc-corpus.json"),
+        ] {
+            let project = scratch("tmpl");
+            let p = project.to_string_lossy().to_string();
+            let store = ComputerSpecStore::new(computer_specs_root(&p, &SlotEnv::empty()));
+            let now = "2026-01-01T00:00:00.000Z";
+            let t = database_template(kind).unwrap();
+            for v in t
+                .get("macos_versions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                for k in KIN_VERSION_KEYS {
+                    assert!(
+                        v.get(k).is_some(),
+                        "{kind}: sample macos_versions lacks {k}"
+                    );
+                }
+            }
+            let out = store
+                .import_database(None, &json!({ "content": t.to_string() }), now)
+                .unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+            assert!(out.added >= 1 && out.report.errors.is_empty(), "{kind}");
+            let req = SourceRequest {
+                source: ComputerSource::UserDb,
+                db_id: None,
+                spec_id: None,
+            };
+            let doc = store.resolve(&req).unwrap();
+            let snap = store
+                .pin_for_slot("vm-01", ComputerSource::UserDb, &doc, os, now)
+                .unwrap();
+            assert_eq!(snap["file"], file);
+            let vm = JsValue::Object(
+                crate::jscompat_local::json::JsObject::new()
+                    .with("id", "vm-01")
+                    .with("computer_source", "user_db")
+                    .with(
+                        "computer_spec_snapshot",
+                        crate::json_bridge::from_serde(&snap),
+                    ),
+            );
+            assert!(
+                slot_computer_input(&p, &SlotEnv::empty(), &vm)
+                    .unwrap()
+                    .is_some()
+            );
+            let _ = fs::remove_dir_all(project);
+        }
+    }
+
+    /// P1-1: kin-computer's own rules for releases, cores, DIMMs and CPU names.
+    #[test]
+    fn database_entries_follow_kin_computer_rules() {
+        let (mac, ver) = first_mac();
+        // Every release field is required (a slim entry breaks kin-computer).
+        for k in ["xnu", "kernel_date", "firmware_x64", "os_loader_arm64"] {
+            let mut v = ver.clone();
+            v.as_object_mut().unwrap().remove(k);
+            refused(json!({ "macos_versions": [v], "profiles": [mac.clone()] }));
+        }
+        for (k, bad) in [
+            ("weight", json!(0)),
+            ("weight", json!(1.5)),
+            ("weight", json!(101)),
+            ("kernel_date", json!("yesterday")),
+            ("build_version", json!("24-G419")),
+            ("darwin_release", json!("24.6")),
+        ] {
+            let mut v = ver.clone();
+            v[k] = bad;
+            refused(json!({ "macos_versions": [v], "profiles": [mac.clone()] }));
+        }
+        // cores: total / perf / eff all present, non-negative, perf + eff == total.
+        for cores in [
+            json!({ "total": 8 }),
+            json!({ "total": 8, "perf": 4 }),
+            json!({ "total": 8, "perf": 6, "eff": 4 }),
+            json!({ "total": 8, "perf": 9, "eff": -1 }),
+            json!({ "total": 8, "perf": 0, "eff": 8 }),
+        ] {
+            let mut m = mac.clone();
+            m["cores"] = cores;
+            refused(json!([m]));
+        }
+        let mut m = mac.clone();
+        m["threads"] = json!(17);
+        refused(json!([m]));
+        // x64 chip names an Intel Core iN-xxxx or Xeon W-xxxx part.
+        let x64: Value = serde_json::from_str::<Value>(MAC_SAMPLE).unwrap()["profiles"][1].clone();
+        let mut m = x64.clone();
+        m["chip_brand"] = json!("Intel Core");
+        refused(json!([m]));
+        let mut m = mac.clone();
+        m["model_name"] = json!("PowerBook");
+        refused(json!([m]));
+        // PC: 1-16 DIMMs, each with a Size like "16 GB".
+        let pc = first_pc();
+        let dimm = pc["mem_devices"][0].clone();
+        let mut p = pc.clone();
+        p["mem_devices"] = Value::Array(vec![dimm.clone(); 17]);
+        refused(json!([p]));
+        for size in [None, Some("lots")] {
+            let mut d = dimm.clone();
+            match size {
+                None => {
+                    d.as_object_mut().unwrap().remove("Size");
+                }
+                Some(s) => d["Size"] = json!(s),
+            }
+            let mut p = pc.clone();
+            p["mem_devices"] = json!([d]);
+            refused(json!([p]));
+        }
+        // Threads without a core count: kin-computer assumes 6 cores.
+        let mut p = pc.clone();
+        p["processor"]
+            .as_object_mut()
+            .unwrap()
+            .remove("core_count_num");
+        p["processor"]["thread_count_num"] = json!(4);
+        refused(json!([p]));
+        let mut p = pc.clone();
+        p["processor"]["core_count_num"] = json!(65);
+        refused(json!([p]));
+        // Virtualisation markers never reach a computer.
+        let mut p = pc.clone();
+        p["system"]["Product Name"] = json!("VMware Virtual Platform");
+        refused(json!([p]));
+        // The real corpus still passes unchanged.
+        let r =
+            sanitize_database(&parse_database_input(&Value::String(MAC_SAMPLE.into())).unwrap());
+        assert!(r.valid(), "{:?}", r.errors);
+    }
+
+    /// P1-2: kin-computer's credential patterns; the refusal names neither the key nor the value.
+    #[test]
+    fn credential_patterns_match_kin_computer_and_paths_are_redacted() {
+        let values = [
+            "github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+            "ghs_abcdefghijklmnop1234",
+            "ghu_abcdefghijklmnop1234",
+            "ghr_abcdefghijklmnop1234",
+            "socks4://u:p@host:1080",
+            "socks4a://u:p@host:1080",
+            "socks5h://u:p@host:1080",
+            "socks5://u:pa/ss@host:1080",
+        ];
+        for v in values {
+            let c = json!([{ "model_identifier": "Mac14,2", "note": v }]);
+            let e = parse_database_input(&c).unwrap_err();
+            assert_eq!((e.status, e.code), (400, "secret_detected"), "{v}");
+            assert!(!format!("{e:?}").contains(v), "{v} echoed");
+        }
+        for k in [
+            "apikey",
+            "api-key",
+            "X-Api-Key",
+            "x_api_key",
+            "Proxy-Authorization",
+            "id_token",
+        ] {
+            let mut o = Map::new();
+            o.insert("model_identifier".into(), json!("Mac14,2"));
+            o.insert(k.into(), json!("v4lue-zzz"));
+            let e = parse_database_input(&Value::Array(vec![Value::Object(o)])).unwrap_err();
+            assert_eq!((e.status, e.code), (400, "secret_detected"), "{k}");
+            let shown = format!("{:?} {}", e.path, e.message);
+            assert!(
+                !shown.contains(k) && !shown.contains("v4lue"),
+                "{k}: {shown}"
+            );
+            assert!(shown.contains("<redacted>"), "{k}: {shown}");
+        }
+        // A key that is itself a token is never echoed either.
+        let c = json!([{ "model_identifier": "Mac14,2", "ghp_abcdefghijklmnop": 1 }]);
+        let e = parse_database_input(&c).unwrap_err();
+        assert!(!format!("{e:?}").contains("ghp_"));
+        // Preset host keys: any case, and `KEY=value` strings.
+        for c in [
+            json!([{ "model_identifier": "Mac14,2", "anthropic_base_url": "x" }]),
+            json!([{ "model_identifier": "Mac14,2", "note": "ANTHROPIC_BASE_URL=http://x" }]),
+        ] {
+            assert_eq!(
+                parse_database_input(&c).unwrap_err().code,
+                "forbidden_preset_env_key",
+                "{c}"
+            );
+        }
+    }
+
+    /// P1-3: a fixed MAC or UUID in any kept string is refused; identifier aliases in dynamic
+    /// maps are stripped and counted.
+    #[test]
+    fn fixed_identifiers_are_refused_and_aliases_stripped() {
+        let (mac, _) = first_mac();
+        let x64: Value = serde_json::from_str::<Value>(MAC_SAMPLE).unwrap()["profiles"][1].clone();
+        let mut m = mac.clone();
+        m["marketing_name"] = json!("MacBook Air a4:83:e7:12:34:56");
+        let msg = refused(json!([m]));
+        assert!(!msg.contains("12:34:56"), "{msg}");
+        let mut m = mac.clone();
+        m["board_id"] = json!("A4-83-E7-12-34-56");
+        refused(json!([m]));
+        let mut p = first_pc();
+        p["system"]["Version"] = json!("4C4C4544-0035-3010-8052-B4C04F4E3732");
+        refused(json!([p]));
+        let mut m = x64.clone();
+        m["dimm_parts"]["Samsung"] = json!("M471 501725b8-5020-445c-b5a1-7abc85ca2107");
+        refused(json!([m]));
+        // Dynamic map keys: serial / udid / MAC aliases are dropped and reported.
+        let mut m = x64.clone();
+        let parts = m["dimm_parts"].as_object_mut().unwrap();
+        parts.insert("serial".into(), json!("S1"));
+        parts.insert("UDID".into(), json!("U1"));
+        parts.insert("Mac Address".into(), json!("a4:83:e7:00:00:01"));
+        let mut top = m.as_object().unwrap().clone();
+        top.insert("IOPlatformSerialNumber".into(), json!("C02X"));
+        top.insert("wifi_mac".into(), json!("a4:83:e7:00:00:02"));
+        top.insert("board_serial".into(), json!("B1"));
+        let r = sanitize_database(&parse_database_input(&json!([top])).unwrap());
+        assert!(r.valid(), "{:?}", r.errors);
+        for k in [
+            "serial",
+            "udid",
+            "mac_address",
+            // `IOPlatformSerialNumber` after the camelCase split (bc2f143a9).
+            "io_platform_serial_number",
+            "wifi_mac",
+            "board_serial",
+        ] {
+            assert!(
+                r.dropped.stripped.contains_key(k),
+                "{k}: {:?}",
+                r.dropped.stripped
+            );
+        }
+        let kept = r.macos_corpus.unwrap().to_string();
+        for needle in ["S1", "U1", "00:00:0", "C02X", "B1\""] {
+            assert!(!kept.contains(needle), "{needle} kept");
+        }
+        // Hand-filled specs too.
+        let mut s = mac_spec("Air");
+        s["hardware"]["board_id"] = json!("Mac-501725B8-5020-445C-B5A1-7ABC85CA2107");
+        assert_eq!(sanitize_spec_input(&s).unwrap_err().status, 400);
+    }
+
+    /// P2-1: pinned corpora are compact JSON, and no system's corpus may outgrow 2 MiB.
+    #[test]
+    fn corpus_files_are_compact_and_capped_at_two_mib() {
+        let project = scratch("compact");
+        let p = project.to_string_lossy().to_string();
+        let root = computer_specs_root(&p, &SlotEnv::empty());
+        let store = ComputerSpecStore::new(&root);
+        let now = "2026-01-01T00:00:00.000Z";
+        store
+            .import_database(None, &json!({ "content": MAC_SAMPLE }), now)
+            .unwrap();
+        let req = SourceRequest {
+            source: ComputerSource::UserDb,
+            db_id: None,
+            spec_id: None,
+        };
+        let doc = store.resolve(&req).unwrap();
+        store
+            .pin_for_slot("vm-01", ComputerSource::UserDb, &doc, "macos", now)
+            .unwrap();
+        let bytes = fs::read(root.join("slots/vm-01/macos-corpus.json")).unwrap();
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            bytes,
+            serde_json::to_vec(&v).unwrap(),
+            "pinned corpus is compact"
+        );
+
+        // 200 PC templates with long multi-byte DIMM fields: > 2 MiB as one corpus.
+        let wide = |s: usize| "中".repeat(s);
+        let big: Vec<Value> = (0..MAX_PROFILES_PER_DB)
+            .map(|i| {
+                let mut p = first_pc();
+                p["system"]["Version"] = json!(format!("v{i}"));
+                let d = json!({ "Size": "2 GB", "Locator": wide(32), "Bank Locator": wide(32),
+                    "Type": wide(16), "Speed": wide(32), "Manufacturer": wide(64),
+                    "Part Number": wide(64) });
+                p["mem_devices"] = Value::Array(vec![d; 16]);
+                p
+            })
+            .collect();
+        let before = fs::read(root.join("database.json")).unwrap();
+        let e = store
+            .import_database(None, &json!({ "content": Value::Array(big) }), now)
+            .unwrap_err();
+        assert_eq!((e.status, e.code), (400, "corpus_too_large"));
+        assert_eq!(fs::read(root.join("database.json")).unwrap(), before);
+        let _ = fs::remove_dir_all(project);
+    }
+
+    /// P2-5 / P2-6: a corrupt database is an error (never an empty one that gets overwritten),
+    /// and symlinks are never followed.
+    #[test]
+    fn corrupt_database_and_symlinks_are_refused() {
+        let project = scratch("io");
+        let p = project.to_string_lossy().to_string();
+        let root = computer_specs_root(&p, &SlotEnv::empty());
+        let store = ComputerSpecStore::new(&root);
+        let now = "2026-01-01T00:00:00.000Z";
+        let req = SourceRequest {
+            source: ComputerSource::MergedPreferUser,
+            db_id: None,
+            spec_id: None,
+        };
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("database.json"), "{broken").unwrap();
+        let e = store
+            .import_database(None, &json!({ "content": PC_SAMPLE }), now)
+            .unwrap_err();
+        assert_eq!(e.status, 500, "{e:?}");
+        assert_eq!(
+            fs::read_to_string(root.join("database.json")).unwrap(),
+            "{broken"
+        );
+        assert_eq!(store.resolve(&req).unwrap_err().status, 500);
+        assert!(store.clear_database(None, "all", now).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("database.json")).unwrap(),
+            "{broken"
+        );
+
+        // database.json as a symlink to a valid document outside the store.
+        let outside = project.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let other = ComputerSpecStore::new(&outside);
+        other
+            .import_database(None, &json!({ "content": PC_SAMPLE }), now)
+            .unwrap();
+        fs::remove_file(root.join("database.json")).unwrap();
+        std::os::unix::fs::symlink(outside.join("database.json"), root.join("database.json"))
+            .unwrap();
+        assert!(
+            store.resolve(&req).is_err(),
+            "a symlinked database is never read"
+        );
+
+        // A slot directory that is a symlink is never written through.
+        fs::remove_file(root.join("database.json")).unwrap();
+        store
+            .import_database(None, &json!({ "content": PC_SAMPLE }), now)
+            .unwrap();
+        let doc = store.resolve(&req).unwrap();
+        let elsewhere = project.join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        fs::create_dir_all(root.join("slots")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, root.join("slots/vm-02")).unwrap();
+        assert!(
+            store
+                .pin_for_slot("vm-02", ComputerSource::UserDb, &doc, "linux", now)
+                .is_err()
+        );
+        assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+
+        // A pinned file swapped for a symlink to identical bytes is refused.
+        let snap = store
+            .pin_for_slot("vm-03", ComputerSource::UserDb, &doc, "linux", now)
+            .unwrap();
+        let pinned = root.join("slots/vm-03/pc-corpus.json");
+        let copy = project.join("copy.json");
+        fs::copy(&pinned, &copy).unwrap();
+        fs::remove_file(&pinned).unwrap();
+        std::os::unix::fs::symlink(&copy, &pinned).unwrap();
+        let vm = JsValue::Object(
+            crate::jscompat_local::json::JsObject::new()
+                .with("id", "vm-03")
+                .with("computer_source", "user_db")
+                .with(
+                    "computer_spec_snapshot",
+                    crate::json_bridge::from_serde(&snap),
+                ),
+        );
+        assert_eq!(
+            slot_computer_input(&p, &SlotEnv::empty(), &vm)
+                .unwrap_err()
+                .code,
+            "computer_spec_snapshot_missing"
+        );
+        let _ = fs::remove_dir_all(project);
+    }
+
+    /// P2-2: the hand-filled form follows kin-computer's spec-file rules.
+    #[test]
+    fn spec_form_follows_kin_computer_rules() {
+        let mut s = mac_spec("Mini");
+        let hw = s["hardware"].as_object_mut().unwrap();
+        hw.insert("model_identifier".into(), json!("Macmini8,1"));
+        hw.insert("model_name".into(), json!("Mac mini"));
+        hw.insert("arch".into(), json!("x64"));
+        hw.insert(
+            "chip_brand".into(),
+            json!("Intel(R) Core(TM) i7-8700B CPU @ 3.20GHz"),
+        );
+        hw.insert("cores_total".into(), json!(6));
+        hw.insert("cores_perf".into(), json!(6));
+        hw.insert("cores_eff".into(), json!(0));
+        hw.insert("threads".into(), json!(12));
+        assert!(sanitize_spec_input(&s).is_ok());
+        s["hardware"]["chip_brand"] = json!("Intel Core");
+        assert_eq!(
+            sanitize_spec_input(&s).unwrap_err().path.as_deref(),
+            Some("hardware.chip_brand")
+        );
+        // A release outside kin-computer's bundled pool needs its build, of the same major.
+        let mut s = mac_spec("Air");
+        s["hardware"]["macos_version"] = json!("15.6");
+        s["hardware"].as_object_mut().unwrap().remove("macos_build");
+        assert_eq!(
+            sanitize_spec_input(&s).unwrap_err().path.as_deref(),
+            Some("hardware.macos_build")
+        );
+        s["hardware"]["macos_build"] = json!("23G100");
+        assert!(sanitize_spec_input(&s).is_err(), "build of another major");
+        s["hardware"]["macos_build"] = json!("24G84");
+        assert!(sanitize_spec_input(&s).is_ok());
+        let mut s = mac_spec("Air");
+        s["hardware"]["macos_build"] = json!("24G1");
+        assert!(
+            sanitize_spec_input(&s).is_err(),
+            "a bundled release keeps its own build"
+        );
+        // Threads alone: kin-computer assumes 6 cores.
+        let pc = |hw: Value| json!({ "name": "Dell", "os": "linux", "hardware": hw });
+        let base = json!({ "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010",
+            "cpu_model": "i5-13500", "ram_gb": 16 });
+        let mut h = base.clone();
+        h["threads"] = json!(4);
+        assert_eq!(
+            sanitize_spec_input(&pc(h)).unwrap_err().path.as_deref(),
+            Some("hardware.threads")
+        );
+        let mut h = base.clone();
+        h["threads"] = json!(6);
+        assert!(sanitize_spec_input(&pc(h)).is_ok());
     }
 }

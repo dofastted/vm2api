@@ -68,6 +68,8 @@ pub const LEGACY_TRASH_DIR: &str = "data/slot-trash";
 pub const META_FILE: &str = "meta.json";
 pub const RECORD_FILE: &str = "record.json";
 pub const SLOT_SUBDIR: &str = "slot";
+/// A deleted slot's pinned custom spec / database copy (`/specs` store `slots/<id>/`).
+pub const PIN_SUBDIR: &str = "computer-spec";
 
 /// Why a slot went to the bin.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +247,8 @@ pub struct SlotTrash {
     /// in this process: [`SlotTrash::maintain`] leaves them alone (they look meta-only while the
     /// teardown runs).
     in_flight: std::sync::Mutex<std::collections::BTreeSet<String>>,
+    /// The `/specs` store root whose `slots/<id>/` pinned copies travel with a deleted slot.
+    pinned_specs: Option<std::path::PathBuf>,
 }
 
 fn dir_size(path: &Path) -> u64 {
@@ -326,6 +330,7 @@ impl SlotTrash {
             project_root: project_root.into(),
             clock,
             in_flight: std::sync::Mutex::default(),
+            pinned_specs: None,
         }
     }
 
@@ -343,6 +348,20 @@ impl SlotTrash {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(entry)
+    }
+
+    /// The `/specs` store whose `slots/<id>/` pinned copies travel with a slot: a delete copies
+    /// them into the entry (`computer-spec/`, the store may be on another mount) and drops them
+    /// from the store once committed; a restore verifies and puts them back first.
+    pub fn with_pinned_specs(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.pinned_specs = Some(root.into());
+        self
+    }
+
+    fn spec_store(&self) -> Option<crate::identity::custom_spec::ComputerSpecStore> {
+        self.pinned_specs
+            .as_ref()
+            .map(|r| crate::identity::custom_spec::ComputerSpecStore::new(r.clone()))
     }
 
     pub fn trash_dir(&self) -> String {
@@ -513,9 +532,42 @@ impl SlotTrash {
     /// error). A delete moves the directory first and the record last, so the slot "exists"
     /// (has its record) until the very last step.
     pub fn commit(&self, p: Prepared) -> Result<TrashEntry, TrashError> {
-        let r = self.commit_moves(&p);
+        let r = self.copy_pin(&p).and_then(|()| self.commit_moves(&p));
+        if r.is_ok() && p.reason == TrashReason::Delete {
+            if let Some(store) = self.spec_store() {
+                store.forget_slot_pin(&p.meta.slot_id);
+            }
+        }
+        if r.is_err() {
+            let _ = fs::remove_dir_all(jspath::join(&[&p.entry_dir, PIN_SUBDIR]));
+        }
         self.set_in_flight(&p.meta.entry, false);
         r.map(|()| p.meta)
+    }
+
+    /// A delete keeps the slot's pinned copy in its entry (a reset leaves it in the store: the
+    /// rebuild reads it). Nothing of the slot is moved yet when this fails.
+    fn copy_pin(&self, p: &Prepared) -> Result<(), TrashError> {
+        let Some(store) = self
+            .spec_store()
+            .filter(|_| p.reason == TrashReason::Delete)
+        else {
+            return Ok(());
+        };
+        let dest = jspath::join(&[&p.entry_dir, PIN_SUBDIR]);
+        match store.export_slot_pin(&p.meta.slot_id, Path::new(&dest)) {
+            Ok(_) => {
+                sync_dir(&p.entry_dir);
+                Ok(())
+            }
+            Err(source) => {
+                let _ = fs::remove_dir_all(&p.entry_dir);
+                Err(TrashError::MoveFailed {
+                    what: "the pinned computer spec",
+                    source,
+                })
+            }
+        }
     }
 
     fn commit_moves(&self, p: &Prepared) -> Result<(), TrashError> {
@@ -679,9 +731,22 @@ impl SlotTrash {
         if device_of(&entry_dir)? != device_of(&vms)? {
             return Err(cross(std::io::Error::from_raw_os_error(libc::EXDEV)));
         }
+        // The pinned copy first, verified against the record it belongs to: a copy that is
+        // missing or altered refuses the restore with nothing moved.
+        let pinned = self.restore_pin(&name, &entry_dir, &rec_src, &meta.slot_id)?;
+        let unpin = || {
+            if pinned {
+                if let Some(store) = self.spec_store() {
+                    store.forget_slot_pin(&meta.slot_id);
+                }
+            }
+        };
         let has_dir = Path::new(&slot_src).is_dir();
         if has_dir {
-            fs::rename(&slot_src, &dir).map_err(cross)?;
+            if let Err(e) = fs::rename(&slot_src, &dir) {
+                unpin();
+                return Err(cross(e));
+            }
         }
         // The record goes last: a slot only "exists" again once its record is back.
         if Path::new(&rec_src).is_file() {
@@ -689,12 +754,55 @@ impl SlotTrash {
                 if has_dir {
                     let _ = fs::rename(&dir, &slot_src);
                 }
+                unpin();
                 return Err(cross(e));
             }
         }
         sync_dir(&vms);
         fs::remove_dir_all(&entry_dir)?;
         Ok(meta)
+    }
+
+    /// Put the entry's `computer-spec/` copy back into the store when the entry's record pins
+    /// a file. `Ok(true)`: written. An entry from before the copy moved with the slot (no
+    /// `computer-spec/`) restores as it did.
+    fn restore_pin(
+        &self,
+        name: &str,
+        entry_dir: &str,
+        rec_src: &str,
+        slot_id: &str,
+    ) -> Result<bool, TrashError> {
+        let Some(store) = self.spec_store() else {
+            return Ok(false);
+        };
+        let pin_src = jspath::join(&[entry_dir, PIN_SUBDIR]);
+        let has_copy = fs::symlink_metadata(&pin_src).is_ok();
+        let snap = fs::read_to_string(rec_src)
+            .ok()
+            .and_then(|t| jsjson::parse(&t).ok())
+            .and_then(|v| v.get("computer_spec_snapshot").cloned());
+        let file = snap
+            .as_ref()
+            .and_then(|s| s.get("file"))
+            .and_then(JsValue::as_str)
+            .map(str::to_string);
+        let Some(file) = file else {
+            return Ok(false);
+        };
+        if !has_copy {
+            return Ok(false);
+        }
+        let sha = snap
+            .as_ref()
+            .and_then(|s| s.get("sha256"))
+            .and_then(JsValue::as_str)
+            .unwrap_or("")
+            .to_string();
+        store
+            .import_slot_pin(slot_id, Path::new(&pin_src), &file, &sha)
+            .map_err(|_| TrashError::Damaged(name.to_string()))?;
+        Ok(true)
     }
 
     fn mtime_ms(path: &str) -> Option<i64> {
