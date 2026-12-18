@@ -72,7 +72,7 @@ pub(super) enum PreDispatchIngressOutcome {
 }
 
 impl FailoverRunner {
-    pub(super) fn run_pre_dispatch_ingress(
+    pub(super) async fn run_pre_dispatch_ingress(
         &self,
         ctx: &UnifiedRequestContext,
         inbound_proto: WireProtocol,
@@ -550,6 +550,64 @@ impl FailoverRunner {
                 return Ok(PreDispatchIngressOutcome::ShortCircuit(
                     UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
                 ));
+            }
+        }
+
+        // Step 1c1e: Enforce `gpt_model_policy.image_tools` on Codex requests carrying an
+        // `image_generation` / `image_gen` builtin tool (`handle-codex.mjs:456-464, 920-932`),
+        // including continuation turns that omit `tools` and inherit them from `PreviousResponseStore`.
+        if model_family == ModelFamily::Openai && !prefer_virtual_api_pool && key_cat != "api" {
+            if let Some(raw_json) = parsed_inbound.raw_json().filter(|v| v.is_object()) {
+                let mut image_tool_models =
+                    gateway_ir::collect_image_generation_tool_models(raw_json);
+                if raw_json.get("tools").is_none() {
+                    if let Some(prev_id) = raw_json
+                        .get("previous_response_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| is_valid_previous_response_id(s))
+                    {
+                        image_tool_models
+                            .extend(self.previous_responses().lookup_image_tool_models(prev_id));
+                    }
+                }
+                let known_models: Vec<String> = image_tool_models
+                    .into_iter()
+                    .filter(|m| gateway_ir::canonical_image_tool_model(m).is_some())
+                    .collect();
+                if !known_models.is_empty() {
+                    let gpt_policy = match self
+                        .auth_store()
+                        .read_setting_json("gpt_model_policy")
+                        .await
+                    {
+                        Ok(val) => val,
+                        Err(err) => {
+                            tracing::warn!(
+                                error = %err,
+                                "failed to read gpt_model_policy for image_generation tool check; failing open"
+                            );
+                            None
+                        }
+                    };
+                    if let Some(disabled_model) = known_models.into_iter().find(|m| {
+                        gateway_ir::is_image_tool_model_enabled(gpt_policy.as_ref(), m)
+                            == Some(false)
+                    }) {
+                        let err = CanonicalStreamError {
+                            code: CompactString::const_new("model_disabled"),
+                            message: format!(
+                                "image_generation model '{disabled_model}' is disabled by gateway GPT model policy"
+                            ),
+                            status: 400,
+                            retryable: false,
+                            is_context_length_exceeded: false,
+                        };
+                        return Ok(PreDispatchIngressOutcome::ShortCircuit(
+                            UnifiedExecutionOutcome::Immediate(write_error_as(inbound_proto, &err)),
+                        ));
+                    }
+                }
             }
         }
 
