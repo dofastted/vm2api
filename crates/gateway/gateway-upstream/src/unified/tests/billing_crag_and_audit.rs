@@ -366,6 +366,65 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
     assert_eq!(attempts[0].ttft_ms, Some(320));
     assert_eq!(attempts[0].latency_ms, Some(1600));
 
+    let until = test_engine.now_ms() + 120_000;
+    test_engine.hydrate_persisted_state(
+        &[],
+        &[scheduler_proto::NodePenaltyDto {
+            node_key: "gemini_env:gemini-1".into(),
+            node_id: "gemini-1".into(),
+            node_type: NodeType::GeminiEnv,
+            model_scope: "*".into(),
+            reason: "auth_error".into(),
+            cooldown_until_ms: until,
+            permanent: false,
+            ladder_step: 1,
+            updated_at_ms: test_engine.now_ms(),
+        }],
+        &[],
+    );
+    record_usage_and_billing_standalone(
+        Some(&test_engine),
+        &auth_store,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &gemini_ctx,
+        None,
+        "gemini-3.1-pro",
+        "gemini-3.1-pro-high",
+        "gemini:gemini-1",
+        "acct-gem-1",
+        TargetChannel::GeminiCrag,
+        &gateway_ir::FlatUsage::default(),
+        &ExtraBillingUsage::default(),
+        true,
+        None,
+        false,
+        None,
+        1100,
+        None,
+        UnifiedUsageLogMeta {
+            final_state: "incomplete",
+            error_code: Some("upstream_stream_error".into()),
+            diagnostics: AttemptDiagnostics {
+                cooldown_scope: Some(AttemptCooldownScope {
+                    node_key: "gemini_env:gemini-1".into(),
+                    model: "gemini-3.1-pro".into(),
+                    model_group: None,
+                    quota_group: Some("gemini".into()),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        log_sink.take_attempt_rows()[0].cooldown_until,
+        Some(until as i64)
+    );
+    log_sink.take_usage_rows();
+
     // Pre-commit switch failure also emits a structured request_attempts row.
     let pending = PendingAttemptFailure {
         scheduler_signature: None,

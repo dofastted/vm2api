@@ -44,7 +44,7 @@ impl SchedulerView for Sched {
     async fn sync_config_now(&self, reason: &str) {
         self.syncs.lock().push(reason.to_owned());
     }
-    async fn clear_restriction(&self, env_id: &str) {
+    async fn credential_replaced(&self, env_id: &str) {
         self.cleared.lock().push(env_id.to_owned());
     }
 }

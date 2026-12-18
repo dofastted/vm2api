@@ -4892,6 +4892,47 @@ async fn gemini_health_403_survives_drain_and_hydration() {
 }
 
 #[tokio::test]
+async fn gemini_review_inflight_success_respects_admin_stop() {
+    for reason in [
+        "manual_off",
+        "manual_disabled",
+        "schedulable_false",
+        "permanent_ban",
+    ] {
+        let eng = gemini_health_pool(&["a"]);
+        eng.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+        let turn = eng.acquire(gemini_health_req("live")).await.unwrap();
+        eng.commit(CommitRequest {
+            lease_id: turn.lease_id.clone(),
+        });
+        eng.observe_health(HealthObserveRequest {
+            node_key: "gemini_env:a".into(),
+            source: "inference".into(),
+            http_status: Some(403),
+            error_code: Some("auth_dead".into()),
+            ..Default::default()
+        });
+        eng.update_telemetry_from(
+            TelemetrySource::ControlPlane,
+            TelemetryBatchRequest {
+                source: TelemetrySource::ControlPlane,
+                nodes: vec![NodeTelemetryUpdate {
+                    node_key: "gemini_env:a".into(),
+                    schedulable: Some(false),
+                    unschedulable_reason: Some(Some(reason.into())),
+                    ..Default::default()
+                }],
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        release_ok(&eng, &turn.lease_id);
+        let live = eng.live_snapshot();
+        assert!(!live.nodes[0].schedulable, "{reason}");
+        assert_eq!(live.nodes[0].unschedulable_reason.as_deref(), Some(reason));
+    }
+}
+
+#[tokio::test]
 async fn gemini_health_committed_success_recovers_inference_lock() {
     let eng = gemini_health_pool(&["a"]);
     let turn = eng.acquire(gemini_health_req("live")).await.unwrap();

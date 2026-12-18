@@ -124,7 +124,7 @@ pub(super) fn is_codex_account_model_unsupported(
 pub(super) struct PendingAttemptFailure {
     pub(super) canonical: CanonicalStreamError,
     pub(super) error_class: ErrorClass,
-    pub(super) scheduler_signature: Option<&'static str>,
+    pub(super) scheduler_signature: Option<CompactString>,
     pub(super) retry_after_sec: Option<u64>,
     pub(super) quota_headers: Option<QuotaHeaders>,
     pub(super) cooldown_scope: Option<CompactString>,
@@ -279,7 +279,9 @@ impl PendingAttemptFailure {
         Self {
             canonical,
             error_class: class.error_class,
-            scheduler_signature: None,
+            // Preserve the original wire code for diagnostics. The scheduler
+            // consumes the same normalized signature as the HTTP path.
+            scheduler_signature: Some(class.reason),
             retry_after_sec: class.retry_after_sec,
             quota_headers,
             cooldown_scope: None,
@@ -345,7 +347,8 @@ impl PendingAttemptFailure {
             && self.canonical.code == "timeout_error"
             && self.canonical.message == "request timed out: first_output"
         {
-            self.scheduler_signature = Some(scheduler_core::health::FIRST_BYTE_TIMEOUT_SIGNATURE);
+            self.scheduler_signature =
+                Some(scheduler_core::health::FIRST_BYTE_TIMEOUT_SIGNATURE.into());
         }
         self
     }
@@ -358,7 +361,7 @@ impl PendingAttemptFailure {
         if is_codex_account_model_unsupported(channel, &self.canonical) {
             self.canonical.retryable = true;
             self.scheduler_signature =
-                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
+                Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE.into());
         }
         self
     }
@@ -369,6 +372,7 @@ impl PendingAttemptFailure {
             error_class: self.error_class,
             error_signature: Some(
                 self.scheduler_signature
+                    .as_deref()
                     .unwrap_or(self.canonical.code.as_str())
                     .to_owned(),
             ),
@@ -483,8 +487,30 @@ pub(super) fn selection_notes(
     (!notes.is_empty()).then(|| Value::Array(notes).to_string())
 }
 
+/// Keep the scheduler identity through streaming. Logged slot IDs and public
+/// model aliases may differ from the keys used for cooldowns.
+#[derive(Clone, Debug)]
+pub(super) struct AttemptCooldownScope {
+    pub(super) node_key: NodeKey,
+    pub(super) model: CompactString,
+    pub(super) model_group: Option<CompactString>,
+    pub(super) quota_group: Option<CompactString>,
+}
+
+impl AttemptCooldownScope {
+    pub(super) fn lookup(&self, engine: &SchedulerEngine) -> Option<u64> {
+        engine.attempt_cooldown_until(
+            &self.node_key,
+            &self.model,
+            self.model_group.as_deref(),
+            self.quota_group.as_deref(),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct AttemptDiagnostics {
+    pub(super) cooldown_scope: Option<AttemptCooldownScope>,
     pub(super) cc_echo_headers: CcEchoHeaders,
     pub(super) selection_reason: String,
     pub(super) selection_notes_json: Option<String>,
@@ -1008,7 +1034,7 @@ pub(super) async fn resolve_unified_pre_commit_failure(
 ) -> UnifiedAttemptFailureAction {
     // How many distinct nodes already answered this request with the Codex account-level
     // "model not supported" wording. Counted here so every call site shares one ledger.
-    let is_account_model_unsupported = pending.scheduler_signature
+    let is_account_model_unsupported = pending.scheduler_signature.as_deref()
         == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
     let prior_account_model_unsupported_nodes = if is_account_model_unsupported {
         *account_model_unsupported_nodes
@@ -1271,7 +1297,7 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
     inbound_proto: WireProtocol,
 ) -> UnifiedAttemptFailureAction {
     let now = Instant::now();
-    let account_model_unsupported = pending.scheduler_signature
+    let account_model_unsupported = pending.scheduler_signature.as_deref()
         == Some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE);
     // Break `keep_session_home` lock immediately on account-side failures (429 / QuotaExhausted /
     // AuthError / PermanentBan) and `model_not_found`, while retaining home wait/retry on

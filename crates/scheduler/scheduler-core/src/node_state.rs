@@ -297,6 +297,9 @@ pub struct NodeMutable {
     /// `hard_fault_cooldown`; non-`DataPlane` telemetry cannot flip `schedulable` back to `true`
     /// (only `DataPlane` or `/internal/v1/admin/unrest` may clear it).
     pub dataplane_locked_unschedulable: bool,
+    /// An operator stop can precede or follow a concurrent inference rejection.
+    /// Keep its reason independently while the data plane owns the displayed lock.
+    pub gemini_operator_stop: Option<CompactString>,
     pub active_hours_ok: bool,
     pub quota_util_5h_pct: f32,
     pub quota_util_7d_pct: f32,
@@ -432,6 +435,7 @@ impl Default for NodeMutable {
             schedulable: true,
             unschedulable_reason: None,
             dataplane_locked_unschedulable: false,
+            gemini_operator_stop: None,
             active_hours_ok: true,
             quota_util_5h_pct: 0.0,
             quota_util_7d_pct: 0.0,
@@ -518,8 +522,8 @@ impl NodeMutable {
             )
         {
             self.dataplane_locked_unschedulable = false;
-            self.schedulable = true;
-            self.unschedulable_reason = None;
+            self.schedulable = self.gemini_operator_stop.is_none();
+            self.unschedulable_reason = self.gemini_operator_stop.clone();
         }
     }
 
@@ -849,6 +853,30 @@ impl NodeMutable {
         let mut became_freer = false;
         let prev_eff_sched = self.effective_schedulable();
         let prev_eff_lic = self.effective_crag_license_ok();
+
+        if source != TelemetrySource::DataPlane && upd.node_key.starts_with("gemini_env:") {
+            if upd.schedulable == Some(true) {
+                self.gemini_operator_stop = None;
+            } else if upd.schedulable == Some(false) {
+                let reason = upd
+                    .unschedulable_reason
+                    .as_ref()
+                    .and_then(|r| r.as_deref())
+                    .unwrap_or("schedulable_false");
+                if matches!(
+                    reason,
+                    "manual_off"
+                        | "manual_disabled"
+                        | "schedulable_false"
+                        | "disabled"
+                        | "account_suspended"
+                        | "account_tos_disabled"
+                ) || reason.contains("ban")
+                {
+                    self.gemini_operator_stop = Some(reason.into());
+                }
+            }
+        }
 
         if control_plane_only {
             // Only lock out ControlPlane `schedulable=true` writes when the Rust DataPlane itself

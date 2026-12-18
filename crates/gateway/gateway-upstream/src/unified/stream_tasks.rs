@@ -845,7 +845,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
     let mut collector = record_prev.then(FlatResultCollector::new);
     let mut truncated = false;
     let mut saw_error_event = false;
-    let mut stream_error_code = None;
+    let mut stream_error = None;
     let mut transport_error = None;
     let mut saw_refusal = false;
     let mut first_token_ms: Option<i64> = None;
@@ -856,7 +856,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         started_at,
         &mut first_token_ms,
         &mut observed_stop_reason,
-        &mut stream_error_code,
+        &mut stream_error,
     );
     // Quality stats need the TTFT of *successful* streams (12-17 A2). The
     // node's release is consumed further down, so capture first-byte here.
@@ -1055,7 +1055,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
                         started_at,
                         &mut first_token_ms,
                         &mut observed_stop_reason,
-                        &mut stream_error_code,
+                        &mut stream_error,
                     );
                     let out_bytes = encode_stream_events(
                         raw_evs,
@@ -1232,7 +1232,7 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
             started_at,
             &mut first_token_ms,
             &mut observed_stop_reason,
-            &mut stream_error_code,
+            &mut stream_error,
         );
         if flush_stream_tail(
             &tx,
@@ -1362,19 +1362,26 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         }
     }
 
+    let stream_error_code = stream_error.as_ref().map(|error| error.code.clone());
     if truncated || saw_error_event {
         let exit_id = lease_guard.exit_id().map(str::to_owned);
-        let _ = lease_guard.release_failure(
-            ReleaseOutcome::Error,
+        // A late 403 still carries account or proxy evidence, even though
+        // downstream output has committed and the turn cannot be replayed.
+        let failure = if let Some(error) = stream_error
+            .filter(|error| target_channel == TargetChannel::GeminiCrag && error.status == 403)
+        {
+            super::PendingAttemptFailure::from_gemini_canonical(error, quota_hdrs)
+                .to_failure_report(exit_id)
+        } else {
             FailureReport {
                 http_status: 502,
                 error_class: ErrorClass::Server5xx,
                 quota_headers: quota_hdrs,
                 exit_id,
                 ..FailureReport::default()
-            },
-            None,
-        );
+            }
+        };
+        let _ = lease_guard.release_failure(ReleaseOutcome::Error, failure, None);
     } else {
         if let (Some(sk), Some(mid)) = (
             resume_session_key_clone.as_deref(),

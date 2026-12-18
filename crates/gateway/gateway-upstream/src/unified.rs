@@ -188,18 +188,18 @@ use billing_and_logging::{
 pub(crate) use failure_and_retry::CLIENT_POOL_RATE_LIMITED_MESSAGE;
 pub use failure_and_retry::summarize_schedule_error;
 use failure_and_retry::{
-    ATTEMPT_ERROR_DETAIL_MAX_BYTES, AttemptDiagnostics, Gemini429StopLossLogCtx,
-    LastAttemptLogSnapshot, MAX_ERROR_SNIPPET_BYTES, PendingAttemptFailure, RawAttemptTelemetry,
-    UnifiedAttemptFailureAction, UnifiedAttemptLogCtx, apply_terminal_upstream_error_relay,
-    classify_retryable_gemini_turn_blocked, correlation_id, extract_readable_upstream_error,
-    flatten_headers_lowercase, gemini_429_flavour_details_json, insert_gemini_429_flavour_details,
-    is_advisor_tool_result_unprocessable_400, is_codex_account_model_unsupported,
-    is_gemini_model_capacity_exhausted, is_invalid_encrypted_content_400,
-    is_unsatisfiable_schema_400, observe_sse_billing_frame, pending_from_pre_commit_sse_error,
-    push_pre_commit_auth_dead_telemetry, release_active_lease_with_failure,
-    render_pending_terminal_response, render_wire_error_response,
-    resolve_unified_pre_commit_failure, selection_notes, should_repair_thinking_signature,
-    truncate_utf8, with_no_retry_header,
+    ATTEMPT_ERROR_DETAIL_MAX_BYTES, AttemptCooldownScope, AttemptDiagnostics,
+    Gemini429StopLossLogCtx, LastAttemptLogSnapshot, MAX_ERROR_SNIPPET_BYTES,
+    PendingAttemptFailure, RawAttemptTelemetry, UnifiedAttemptFailureAction, UnifiedAttemptLogCtx,
+    apply_terminal_upstream_error_relay, classify_retryable_gemini_turn_blocked, correlation_id,
+    extract_readable_upstream_error, flatten_headers_lowercase, gemini_429_flavour_details_json,
+    insert_gemini_429_flavour_details, is_advisor_tool_result_unprocessable_400,
+    is_codex_account_model_unsupported, is_gemini_model_capacity_exhausted,
+    is_invalid_encrypted_content_400, is_unsatisfiable_schema_400, observe_sse_billing_frame,
+    pending_from_pre_commit_sse_error, push_pre_commit_auth_dead_telemetry,
+    release_active_lease_with_failure, render_pending_terminal_response,
+    render_wire_error_response, resolve_unified_pre_commit_failure, selection_notes,
+    should_repair_thinking_signature, truncate_utf8, with_no_retry_header,
 };
 #[cfg(test)]
 use failure_and_retry::{
@@ -1296,6 +1296,12 @@ impl FailoverRunner {
                 .and_then(|v| v.account_id.clone())
                 .unwrap_or_else(|| node.node_id.clone());
             let selection = AttemptDiagnostics {
+                cooldown_scope: Some(AttemptCooldownScope {
+                    node_key: node.node_key.clone(),
+                    model: CompactString::from(sched_model),
+                    model_group: gemini_model_group.clone(),
+                    quota_group: gemini_quota_group.clone(),
+                }),
                 selection_reason: acquired
                     .explain
                     .affinity
@@ -1307,7 +1313,7 @@ impl FailoverRunner {
                 selection_notes_json: selection_notes(&acquired, is_ephemeral_probe),
                 ..Default::default()
             };
-            let attempt_queue_wait_ms = Some(
+            let mut lease_queue_wait_ms = Some(
                 acquired
                     .session_gate_wait_ms
                     .saturating_add(acquired.explain.pool_queue_wait_ms.unwrap_or_default())
@@ -1516,6 +1522,7 @@ impl FailoverRunner {
                 slot_ctx.channel = target_channel;
                 total_hops += 1;
                 hop_in_slot += 1;
+                let attempt_queue_wait_ms = lease_queue_wait_ms.take();
                 let hop_started_at = Instant::now();
                 let hop_started_ms = self.engine().now_ms();
                 if hop_in_slot > 1 {
@@ -1532,19 +1539,9 @@ impl FailoverRunner {
                                         upstream_body: Option<String>|
                  -> UnifiedAttemptLogCtx<'_> {
                     let engine = Arc::clone(self.engine());
-                    let key = node.node_key.clone();
-                    let model = CompactString::from(sched_model);
-                    let model_group = gemini_model_group.clone();
-                    let quota_group = gemini_quota_group.clone();
+                    let scope = diagnostics.cooldown_scope.clone();
                     UnifiedAttemptLogCtx {
-                        cooldown_until: Arc::new(move || {
-                            engine.attempt_cooldown_until(
-                                &key,
-                                &model,
-                                model_group.as_deref(),
-                                quota_group.as_deref(),
-                            )
-                        }),
+                        cooldown_until: Arc::new(move || scope.as_ref()?.lookup(&engine)),
                         log_sink: self.log_sink(),
                         log_enabled: !log_cfg.is_off(),
                         request_id: ctx.request_id.as_str(),
@@ -3094,8 +3091,11 @@ impl FailoverRunner {
                             class.error_class
                         };
                     let pending = PendingAttemptFailure {
-                        scheduler_signature: account_model_unsupported
-                            .then_some(scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE),
+                        scheduler_signature: account_model_unsupported.then(|| {
+                            CompactString::const_new(
+                                scheduler_core::health::ACCOUNT_MODEL_UNSUPPORTED_SIGNATURE,
+                            )
+                        }),
                         canonical: canonical.clone(),
                         error_class: failure_error_class,
                         retry_after_sec: class.retry_after_sec,

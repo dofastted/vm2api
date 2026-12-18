@@ -52,6 +52,22 @@ const proxyUrl = 'socks5h://fixture:private@192.0.2.11:1080'
 const runId = '0123456789abcdef0123456789abcdef'
 const model = 'gemini-4-neon'
 
+test('Gemini review failed unrest keeps local restrictions and reports failure', async () => {
+  const audit = []
+  let writes = 0
+  const scheduler = createGeminiScheduler({
+    logger: { info: (event) => audit.push(event) },
+    slotPrefs: { clearUnschedulable: () => writes++ },
+    schedulerRuntime: {
+      unrestNode: async () => { throw new Error('unavailable') },
+      enqueueTelemetry: () => writes++,
+    },
+  })
+  assert.equal((await scheduler.clearRestriction('gemini-test')).cleared, false)
+  assert.equal(writes, 0)
+  assert.deepEqual(audit, [{ envId: 'gemini-test', reason: 'unrest_failed' }])
+})
+
 test('Gemini health metadata preserves inference locks and audits explicit recovery', async () => {
   const envId = 'gemini-test'
   const node = { node_key: `gemini_env:${envId}`, schedulable: false, unschedulable_reason: 'auth_dead' }

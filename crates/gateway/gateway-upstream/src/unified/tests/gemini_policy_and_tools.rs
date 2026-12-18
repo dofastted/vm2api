@@ -1685,6 +1685,28 @@ pub(super) async fn gemini_model_capacity_exhausted_fails_over_without_ban_and_s
 }
 
 pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks_node() {
+    let denied = PendingAttemptFailure::from_gemini_canonical(
+        CanonicalStreamError {
+            code: "PERMISSION_DENIED".into(),
+            message: "access denied".into(),
+            status: 403,
+            retryable: false,
+            is_context_length_exceeded: false,
+        },
+        None,
+    );
+    let http = classify_gemini_upstream_response(
+        StatusCode::FORBIDDEN,
+        &http::HeaderMap::new(),
+        Some(r#"{"error":{"code":403,"status":"PERMISSION_DENIED","message":"access denied"}}"#),
+        0,
+    );
+    assert_eq!(http.error_class, ErrorClass::AuthError);
+    assert_eq!(
+        denied.to_failure_report(None).error_signature.as_deref(),
+        Some(http.reason.as_str())
+    );
+    assert_eq!(denied.canonical.code, "PERMISSION_DENIED");
     let g1 = scheduler_proto::BackendNodeConfig {
         node_key: CompactString::const_new("gemini_env:g_sse"),
         node_type: NodeType::GeminiEnv,
@@ -1888,6 +1910,7 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         CompactOverflowOver(usize),
         AdmissionUnavailable,
         EnvironmentConflict,
+        PermissionDenied { after_text: bool },
     }
 
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -1970,6 +1993,18 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                         }
                         if path.contains("/genv-a") {
                             match mode {
+                                SlotAMode::PermissionDenied { after_text } => {
+                                    let mut sse = String::new();
+                                    if after_text {
+                                        sse.push_str("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}]}}\n\n");
+                                    }
+                                    sse.push_str("data: {\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"access denied\"}}\n\n");
+                                    return Ok(http::Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "text/event-stream")
+                                        .body(http_body_util::Full::new(Bytes::from(sse)))
+                                        .unwrap());
+                                }
                                 SlotAMode::FirstByteTimeout504 => {
                                     return Ok(http::Response::builder()
                                         .status(StatusCode::GATEWAY_TIMEOUT)
@@ -2438,6 +2473,55 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         assert!(!body.contains("RESOURCE_EXHAUSTED"), "{body}");
         let ban = engine.transient_ban_snapshot("gemini_env:genv-a");
         assert!(ban.0 == 0 && ban.1.is_none(), "{ban:?}");
+    }
+
+    for after_text in [false, true] {
+        *slot_a_mode.lock().unwrap() = SlotAMode::PermissionDenied { after_text };
+        let mut bindings = BTreeMap::new();
+        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+        let (runner, engine, _, _, attempts) = build_runner(bindings, true);
+        let out = runner
+            .execute_unified(make_gem_req("denied", "sess-denied", true))
+            .await
+            .unwrap();
+        if let UnifiedExecutionOutcome::Stream(mut stream) = out {
+            while stream.body_rx.recv().await.is_some() {}
+        }
+        let batch = engine
+            .drain_persistence(scheduler_proto::DrainRequest::default())
+            .unwrap();
+        assert!(
+            batch
+                .credential_health_upserts
+                .iter()
+                .any(|row| row.node_key == "gemini_env:genv-a" && row.code == "reauth"),
+            "after_text={after_text}, attempts={:?}",
+            attempts
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|row| (
+                    &row.error_code,
+                    row.downstream_committed,
+                    row.cooldown_until
+                ))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            batch
+                .penalty_upserts
+                .iter()
+                .any(|row| row.node_key == "gemini_env:genv-a" && row.reason == "auth_error")
+        );
+        let until = engine.node_health_snapshot("gemini_env:genv-a").0;
+        assert!(
+            attempts.lock().unwrap().iter().any(|row| {
+                row.downstream_committed == Some(i32::from(after_text))
+                    && row.cooldown_until == Some(until as i64)
+            }),
+            "after_text={after_text}"
+        );
     }
 
     // The switch must log the cooldown applied by the scheduler before it acquires genv-b.

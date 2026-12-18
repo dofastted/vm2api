@@ -2026,6 +2026,19 @@ pub fn classify_gemini_upstream_response(
     let retry_after_sec =
         parse_retry_after_sec(headers, now_ms).or_else(|| parse_google_retry_after_sec(raw));
 
+    // A proxy can echo an upstream credential error in its own 403 response.
+    // Never let that text install an account lock, including on the SSE path.
+    if code == 403 && is_gemini_proxy_or_transport_text(&text_lower) {
+        return UpstreamHttpClassification {
+            error_class: ErrorClass::Transport,
+            retryable: true,
+            reason: CompactString::const_new("gemini_proxy_error"),
+            html_or_edge_403: true,
+            retry_after_sec,
+            ..Default::default()
+        };
+    }
+
     if is_gemini_refusal_text(&text_lower) {
         return UpstreamHttpClassification {
             error_class: ErrorClass::Refusal,
@@ -2392,7 +2405,10 @@ pub fn apply_upstream_response_telemetry(
     let mode = engine.credential_health_mode_for(&node_key);
     let suppress_wording_ban_lock = mode == scheduler_proto::CredentialHealthMode::Enforce
         && body_snippet.is_some_and(|b| is_wording_only_ban_text(&b.to_ascii_lowercase()));
-    let effective_auth_dead = signals.auth_dead && !suppress_wording_ban_lock;
+    let gemini_proxy_403 = status == StatusCode::FORBIDDEN
+        && node_key.starts_with("gemini_env:")
+        && body_snippet.is_some_and(|b| is_gemini_proxy_or_transport_text(&b.to_ascii_lowercase()));
+    let effective_auth_dead = signals.auth_dead && !suppress_wording_ban_lock && !gemini_proxy_403;
 
     let has_any = util_5h.is_some()
         || util_7d.is_some()
@@ -2821,6 +2837,40 @@ mod tests {
             0,
         );
         assert!(!generic_409.retryable);
+    }
+
+    #[test]
+    fn gemini_review_proxy_403_precedes_credential_text() {
+        let engine = SchedulerEngine::new(scheduler_core::EngineOptions::default());
+        for evidence in [
+            "gemini_auth_failed",
+            "license_invalid",
+            "crag_license_denied",
+            "VALIDATION_REQUIRED",
+            "ACCOUNT_SUSPENDED",
+            "organization has been disabled",
+        ] {
+            let body = format!("proxy error: {evidence}");
+            let class = classify_gemini_upstream_response(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(&body),
+                1000,
+            );
+            assert_eq!(class.error_class, ErrorClass::Transport, "{evidence}");
+            assert!(!class.auth_dead && class.html_or_edge_403);
+            assert!(
+                apply_upstream_response_telemetry(
+                    &engine,
+                    "gemini_env:proxy".into(),
+                    StatusCode::FORBIDDEN,
+                    &HeaderMap::new(),
+                    Some(&body),
+                )
+                .is_none(),
+                "{evidence}"
+            );
+        }
     }
 
     #[test]

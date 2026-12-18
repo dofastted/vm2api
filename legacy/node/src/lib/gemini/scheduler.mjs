@@ -4838,9 +4838,6 @@ export function createGeminiScheduler({
 
     async clearRestriction(envId, { permanentOnly = false, clearBan = false, credentialReplaced = false } = {}) {
       if (!envId) return { cleared: false }
-      if (!permanentOnly) {
-        slotPrefs?.clearUnschedulable?.(envId)
-      }
       const rt = resolveSchedulerRuntime()
       const nodeKey = formatNodeKey('gemini_env', envId)
       if (rt?.unrestNode) {
@@ -4850,13 +4847,19 @@ export function createGeminiScheduler({
           ...(clearBan ? { clearBan: true } : {}),
           ...(credentialReplaced ? { credentialReplaced: true } : {}),
         }
+        let result
         try {
-          await rt.unrestNode(nodeKey, opts)
-          logger.info({ envId, reason: credentialReplaced ? 'credential_replaced' : 'manual_unlock' })
+          result = await rt.unrestNode(nodeKey, opts)
         } catch {
-          logger.info({ envId, reason: 'unrest_failed' })
+          result = { ok: false }
         }
+        if (result?.ok === false || result?.unrested === false) {
+          logger.info({ envId, reason: 'unrest_failed' })
+          return { cleared: false }
+        }
+        logger.info({ envId, reason: credentialReplaced ? 'credential_replaced' : 'manual_unlock' })
       }
+      if (!permanentOnly) slotPrefs?.clearUnschedulable?.(envId)
       // Rolling-upgrade compatibility (Contract C): clear legacy CRAGGemini CooldownRegistry when the
       // active kernel has not advertised `external_scheduler_ssot_v1`.
       if (!permanentOnly && effectiveDirectClient?.hasExternalSchedulerSsot?.(envId) !== true) {

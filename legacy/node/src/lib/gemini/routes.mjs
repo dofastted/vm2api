@@ -6618,6 +6618,8 @@ export function createGeminiPanelHandler({
         const body = await readBody(req, 4096).catch(() => ({}))
         const clearBan = Boolean(body?.clear_ban)
         const actor = actorFromReq(req)
+        const result = await geminiScheduler?.clearRestriction?.(id, { clearBan })
+        if (result?.cleared === false) return fail(503, 'gemini_unrest_failed', '调度器解除限制失败')
         cancelPendingGeminiAutoStop(id, {
           actor,
           reason: 'manual_recover',
@@ -6627,7 +6629,6 @@ export function createGeminiPanelHandler({
         try {
           await callHost('clear-eligibility', { id, verified: false })
         } catch {}
-        await geminiScheduler?.clearRestriction?.(id, { clearBan })
         try {
           const slotId = canonicalSlotId(id, 'gemini')
           if (

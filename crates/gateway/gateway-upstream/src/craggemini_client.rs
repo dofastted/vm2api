@@ -219,36 +219,49 @@ pub struct CragGeminiResponse<Body = CodexBodyStream> {
 struct AdmissionBackoff {
     last_failure: Option<Instant>,
     blocked_until: Option<Instant>,
+    probe_after: Option<Instant>,
 }
 
 impl AdmissionBackoff {
-    fn blocked(&self, now: Instant) -> bool {
-        self.blocked_until.is_some_and(|until| until > now)
+    fn allow(&mut self, now: Instant) -> bool {
+        if self.blocked_until.is_none_or(|until| now >= until) {
+            return true;
+        }
+        // Allow one recovery check halfway through the window. A cancelled
+        // check cannot extend the original deadline.
+        if self.probe_after.is_some_and(|at| now >= at) {
+            self.probe_after = None;
+            return true;
+        }
+        false
     }
 
     fn record(&mut self, started: Instant, timeout: bool) {
         let now = Instant::now();
-        if self.blocked(now) {
+        if self.blocked_until.is_some_and(|until| until > now) {
             return;
         }
-        // Allow one immediate switch after a fast failure. Repeated failures
-        // or a stalled control socket share one bounded backoff across slots.
+        // One timeout must still permit switching environments. The consecutive
+        // failure window allows a second full admission budget plus scheduling.
         let repeated = self
             .last_failure
-            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(1));
-        if !timeout && !repeated {
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(3));
+        if repeated {
+            self.last_failure = None;
+            self.blocked_until = Some(now + Duration::from_millis(500));
+            self.probe_after = Some(now + Duration::from_millis(250));
+        } else {
             self.last_failure = Some(now);
-            return;
         }
-        self.last_failure = None;
-        self.blocked_until = Some(now + Duration::from_millis(500));
-        tracing::warn!(
-            op = "infer-admit",
-            reason = if timeout { "timeout" } else { "unavailable" },
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            backoff_ms = 500,
-            "Gemini host admission backoff"
-        );
+        if timeout || repeated {
+            tracing::warn!(
+                op = "infer-admit",
+                reason = if timeout { "timeout" } else { "unavailable" },
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                backoff_ms = if repeated { 500 } else { 0 },
+                "Gemini host admission failed"
+            );
+        }
     }
 }
 
@@ -1607,9 +1620,7 @@ impl CragGeminiClient {
         let Some(id) = id.filter(|id| !id.is_empty()) else {
             return Err(DENIED);
         };
-        // All local environments share one control socket. A timeout applies to
-        // that socket; an explicit response can vary by environment.
-        if self.admission_backoff.lock().blocked(Instant::now()) {
+        if !self.admission_backoff.lock().allow(Instant::now()) {
             return Err(UNAVAILABLE);
         }
         let (socket, _) = resolve_gemini_host_socket_path(
@@ -1685,7 +1696,7 @@ impl CragGeminiClient {
                 _ => Err(DENIED),
             }
         };
-        let budget = self.connect_timeout.min(Duration::from_secs(1));
+        let budget = self.connect_timeout.min(Duration::from_secs(2));
         let started = Instant::now();
         let result = tokio::time::timeout(budget, check).await;
         if matches!(result, Err(_) | Ok(Err(UNAVAILABLE))) {
@@ -1693,7 +1704,9 @@ impl CragGeminiClient {
                 .lock()
                 .record(started, result.is_err());
         } else {
-            self.admission_backoff.lock().last_failure = None;
+            // A valid response (including an explicit refusal) proves the host
+            // is responsive, even when another in-flight check opened backoff.
+            *self.admission_backoff.lock() = AdmissionBackoff::default();
         }
         result.unwrap_or(Err(UNAVAILABLE))
     }
@@ -3552,6 +3565,15 @@ mod tests {
         };
         let outbound = sample_gemini_outbound("/internal/v1/accounts/env-admit/messages");
 
+        // A single stalled lookup must leave the next environment eligible.
+        *mode.lock() = (StatusCode::NOT_FOUND, "{}");
+        assert_eq!(
+            client.host_admission(Some("first")).await,
+            Err("gemini_admission_unavailable")
+        );
+        *mode.lock() = (StatusCode::OK, r#"{"allowed":true}"#);
+        assert_eq!(client.host_admission(Some("second")).await, Ok(()));
+
         // Only the host's own refusal is `gemini_environment_conflict`; a draining, failing or
         // stalled host is not a verdict on the account.
         let cases = [
@@ -3607,7 +3629,11 @@ mod tests {
                     1,
                     "a timed-out socket must back off"
                 );
-                tokio::time::sleep(Duration::from_millis(550)).await;
+                tokio::time::sleep(Duration::from_millis(260)).await;
+                *mode.lock() = (StatusCode::OK, r#"{"allowed":true}"#);
+                assert_eq!(client.host_admission(Some("probe")).await, Ok(()));
+                assert!(client.admission_backoff.lock().blocked_until.is_none());
+                assert_eq!(client.host_admission(Some("recovered")).await, Ok(()));
             }
         }
         assert!(

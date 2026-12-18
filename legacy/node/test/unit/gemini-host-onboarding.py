@@ -14,6 +14,7 @@ import json
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 from types import SimpleNamespace
@@ -657,6 +658,32 @@ def expect_conflict(call):
     raise AssertionError("gated operation was accepted")
 
 
+def test_admission_during_environment_save():
+    cleared, reading = threading.Event(), threading.Event()
+
+    class InterleavedEnvironment(dict):
+        def clear(self):
+            super().clear()
+            cleared.set()
+            assert reading.wait(2)
+            # Give an unprotected reader time to observe the transient empty dict.
+            time.sleep(0.05)
+
+    with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
+        host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
+        env = InterleavedEnvironment(host.environments[ENV_ID])
+        host.environments[ENV_ID] = env
+        body = {"id": ENV_ID}
+        assert host.request("infer-admit", body)["allowed"]
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            saving = pool.submit(host.save_environment, env, dict(env, concurrency=2))
+            assert cleared.wait(2)
+            reading.set()
+            assert host.request("infer-admit", body)["allowed"]
+            saving.result(timeout=2)
+        assert host.request("infer-admit", body)["allowed"]
+
+
 def test_admission_during_slow_cleanup():
     with tempfile.TemporaryDirectory() as tmp, patch.object(host_mod, "check_root_owned"):
         host = make_host(Path(tmp), {ENV_ID: env_record(ENV_ID, 0)})
@@ -840,6 +867,7 @@ def test_smoke_deadline_includes_session_start_and_headers():
 
 
 if __name__ == "__main__":
+    test_admission_during_environment_save()
     test_admission_during_slow_cleanup()
     test_live_gate_contract_and_attempt_exclusion()
     test_secret_vectors_at_rest_and_on_wire()

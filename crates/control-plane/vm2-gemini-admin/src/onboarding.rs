@@ -424,7 +424,7 @@ impl GeminiPanel {
             .sync_slot_and_lifecycle(&env, &Value::Object(opts));
         self.deps.catalog_sync.sync_discovered_models(&env);
         let sched = self.deps.scheduler.clone();
-        sched.clear_restriction(id).await;
+        sched.credential_replaced(id).await;
         sched.invalidate_catalog_cache();
         self.invalidate_inventory_cache(Some(id));
         sched.sync_config_now("gemini_onboarding_complete").await;
