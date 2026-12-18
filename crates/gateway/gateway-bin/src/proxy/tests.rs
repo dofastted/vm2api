@@ -11,7 +11,18 @@ use super::ws_codec::{
     peek_ws_control_frame_kind, response_interrupt_accepted_frame, ws_http_error_to_frame,
 };
 use super::*;
+use bytes::Bytes;
+use compact_str::CompactString;
+use gateway_ir::CanonicalStreamError;
+use gateway_proto::wire::error_localize::write_error_as;
+use gateway_store::{ApiKeyAuthRecord, BillingDelta, ConcurrencyPermit, UsageLogRow};
+use gateway_upstream::{
+    AgentSessionStreamEvent, AgentSessionTerminalUsage, DebugResponseCapture, LeaseGuard,
+    ResolvedRequestLog,
+};
 use http_body_util::BodyExt;
+use scheduler_proto::{AcquireRequest, ApiKeyScope, ModelFamily};
+use std::time::Instant;
 
 #[test]
 fn is_agent_sessions_request_normalizes_dot_segments_and_rejects_non_canonical_shapes() {
