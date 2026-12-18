@@ -803,7 +803,8 @@ impl FailoverRunner {
                         .set_prompt_cache_key(Some(codex_session_id), force_rebuild_pck);
                 }
                 let upstream_model = outbound.payload.model.clone();
-                let envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                let mut envelope = builder.build_kernel_envelope(draft, slot_ctx, outbound.payload);
+                *hop_request_id = envelope.request_id.as_deref().and_then(correlation_id);
                 let outbound_session_id = session_id_for_log(
                     envelope
                         .session
@@ -816,22 +817,12 @@ impl FailoverRunner {
                     None,
                 );
                 let has_tools = !draft.tools().is_empty() || envelope.body.has_any_tools();
-                let outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
-                    body: serde_json::to_value(&envelope.body).ok(),
-                    body_source: Some(if envelope.body.is_raw_passthrough() {
-                        "passthrough"
-                    } else {
-                        "gateway"
-                    }),
-                    headers: Some(envelope.headers.clone()),
-                    cli_final_headers: None,
-                });
                 let mut attempt_meta = DispatchedAttemptMeta {
                     upstream_model,
                     outbound_session_id,
                     actual_reasoning_effort: reasoning_effort,
                     has_tools,
-                    outbound_capture,
+                    outbound_capture: None,
                     effective_cache_ttl: None,
                     outbound_max_tokens: None,
                     persona_hide: None,
@@ -854,15 +845,25 @@ impl FailoverRunner {
                 let direct_ws_cancel = crate::codex_ws::CancelToken::new();
                 let resp = self
                     .codex_client()
-                    .dispatch_responses_with_cancel(
+                    .dispatch_responses_in_place(
                         vm,
-                        &envelope,
+                        &mut envelope,
                         false,
                         fb_timeout,
                         idle_timeout,
                         Some(direct_ws_cancel.clone()),
                     )
                     .await?;
+                attempt_meta.outbound_capture = capture_outbound.then(|| DebugOutboundCapture {
+                    body: serde_json::to_value(&envelope.body).ok(),
+                    body_source: Some(if envelope.body.is_raw_passthrough() {
+                        "passthrough"
+                    } else {
+                        "gateway"
+                    }),
+                    headers: Some(envelope.headers),
+                    cli_final_headers: None,
+                });
                 let x_codex_transport = resp
                     .headers
                     .get("x-codex-transport")

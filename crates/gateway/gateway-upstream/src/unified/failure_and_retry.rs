@@ -596,10 +596,9 @@ impl AttemptDiagnostics {
     }
 
     pub(super) fn observe_headers(&mut self, headers: &HeaderMap) {
-        self.fallback_id = headers
-            .get("request-id")
-            .and_then(|v| v.to_str().ok())
-            .and_then(correlation_id);
+        self.fallback_id = ["request-id", "x-request-id"]
+            .into_iter()
+            .find_map(|name| correlation_id(headers.get(name)?.to_str().ok()?));
         if let Some(raw) = headers
             .get("x-kin-provider-result")
             .filter(|v| v.len() <= 16 * 1024)

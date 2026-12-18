@@ -1184,7 +1184,6 @@ impl CodexDirectWsHttpTransport {
                         .http_fallback_total
                         .fetch_add(1, Ordering::Relaxed);
                     tracing::debug!(
-                        pool_key = %pool_key,
                         reason = %err,
                         "codex ws pre-send fallback to http sse"
                     );
@@ -1235,11 +1234,17 @@ impl CodexDirectWsHttpTransport {
         let ws_url = responses_ws_url(base_url).map_err(|e| (UpstreamSendState::NotSent, e))?;
         let ws_headers =
             assemble_codex_outbound_headers(envelope, access_token, chatgpt_account_id, true);
+        // A socket keeps the installation sent at upgrade, even after a slot is reconfigured.
+        let installation = ws_headers
+            .iter()
+            .find_map(|(key, value)| (key == "x-codex-installation-id").then_some(value.as_str()))
+            .unwrap_or_default();
+        let socket_key = format!("{pool_key}\0{installation}");
         let budget = portable.then_some(self.pool.config().fast_path_budget);
 
         let acquired = match self
             .pool
-            .acquire_or_connect(pool_key, &ws_url, &ws_headers, budget, cancel.as_ref())
+            .acquire_or_connect(&socket_key, &ws_url, &ws_headers, budget, cancel.as_ref())
             .await
         {
             Ok(FastPathAcquire::Ready { socket, reused }) => (socket, reused),
@@ -1314,6 +1319,9 @@ impl CodexDirectWsHttpTransport {
             // turn: replaying them would overwrite fresher readings (#4496). This turn's reading
             // arrives in-stream as a `codex.rate_limits` frame instead.
             crate::codex_rate_limits::strip_codex_quota_headers(&mut resp_headers);
+            resp_headers.remove("x-request-id");
+            resp_headers.remove("request-id");
+            resp_headers.remove("x-kin-provider-result");
         }
         resp_headers.insert(
             http::header::CONTENT_TYPE,
@@ -1326,7 +1334,6 @@ impl CodexDirectWsHttpTransport {
 
         let (tx, rx) = mpsc::channel::<Result<Bytes, UpstreamStreamError>>(64);
         let pool = self.pool.clone();
-        let pool_key_owned = pool_key.to_owned();
         let metrics = Arc::clone(&self.metrics);
         let idle_timeout = if stream_idle_timeout.is_zero() {
             self.pool.config().stream_idle_timeout
@@ -1440,7 +1447,7 @@ impl CodexDirectWsHttpTransport {
                                     )
                                 )
                             {
-                                pool.park_idle(pool_key_owned, socket).await;
+                                pool.park_idle(socket_key, socket).await;
                             } else {
                                 socket.client.send_close().await;
                             }
@@ -2009,6 +2016,11 @@ mod tests {
             assert!(
                 req_text
                     .to_ascii_lowercase()
+                    .contains("x-codex-installation-id: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+            );
+            assert!(
+                req_text
+                    .to_ascii_lowercase()
                     .contains(&format!("openai-beta: {WEBSOCKET_BETA}")),
                 "missing openai-beta in WS handshake: {req_text}"
             );
@@ -2023,7 +2035,7 @@ mod tests {
                 .unwrap();
             let accept = compute_ws_accept(&key);
             let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nx-codex-primary-used-percent: 12\r\nx-codex-credits-has-credits: true\r\nx-codex-turn-state: opening\r\n\r\n"
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nx-request-id: upgrade-1\r\nx-codex-primary-used-percent: 12\r\nx-codex-credits-has-credits: true\r\nx-codex-turn-state: opening\r\n\r\n"
             );
             sock.write_all(resp.as_bytes()).await.unwrap();
             for turn in 1..=2 {
@@ -2072,6 +2084,7 @@ mod tests {
             "true"
         );
         let b1 = r1.body.collect_bounded(65536).await.unwrap();
+        assert_eq!(r1.headers["x-request-id"], "upgrade-1");
         assert!(String::from_utf8_lossy(&b1).contains("turn-1"));
 
         // Yield briefly so reader task parks the socket back into idle pool.
@@ -2090,6 +2103,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r2.headers.get("x-codex-transport").unwrap(), "ws-reused");
+        assert!(!r2.headers.contains_key("x-request-id"));
         // #4496: a reused socket must not replay the handshake's stale quota reading.
         assert!(r2.headers.get("x-codex-primary-used-percent").is_none());
         assert!(r2.headers.get("x-codex-credits-has-credits").is_none());
@@ -2112,6 +2126,10 @@ mod tests {
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
                 let head = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    head.to_ascii_lowercase()
+                        .contains("x-codex-installation-id: aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+                );
                 if head.starts_with("GET ") {
                     let _ = sock
                         .write_all(b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
