@@ -82,7 +82,24 @@ async fn handle_ws_incoming_message(
             close_ws_with_code(socket, 1003, "Responses WebSocket accepts text frames only").await;
             WsIngressAction::Closed
         }
-        Some(Err(_)) | None => WsIngressAction::Closed,
+        Some(Err(err)) => {
+            let msg_lower = err.to_string().to_ascii_lowercase();
+            warn!(error = %err, "responses websocket ingress error");
+            if msg_lower.contains("too long")
+                || msg_lower.contains("message too big")
+                || msg_lower.contains("capacity")
+                || msg_lower.contains("frame")
+            {
+                close_ws_with_code(
+                    socket,
+                    1009,
+                    "Responses WebSocket frame exceeds request body limit",
+                )
+                .await;
+            }
+            WsIngressAction::Closed
+        }
+        None => WsIngressAction::Closed,
         Some(Ok(WsMessage::Text(utf8))) => {
             let bytes = utf8.as_bytes();
             if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -335,21 +352,28 @@ pub(super) async fn handle_responses_websocket(
     let platforms = to_enabled_target_platforms(state.dataplane_platforms);
     let rate_limiter = state.rate_limiter.clone();
     let max_body_bytes = state.max_body_bytes;
+    let ws_frame_limit = crate::config::resolve_inbound_body_limit_bytes(
+        &dp.fleet_store.routing().raw,
+        max_body_bytes,
+    )
+    .max(max_body_bytes);
 
-    ws.on_upgrade(move |socket| async move {
-        run_responses_ws_session(
-            socket,
-            dp,
-            headers,
-            path,
-            raw_token,
-            rate_limiter,
-            platforms,
-            max_body_bytes,
-            inflight,
-        )
-        .await;
-    })
+    ws.max_frame_size(ws_frame_limit)
+        .max_message_size(ws_frame_limit)
+        .on_upgrade(move |socket| async move {
+            run_responses_ws_session(
+                socket,
+                dp,
+                headers,
+                path,
+                raw_token,
+                rate_limiter,
+                platforms,
+                max_body_bytes,
+                inflight,
+            )
+            .await;
+        })
 }
 
 #[expect(
@@ -476,14 +500,40 @@ async fn run_responses_ws_session(
         let mut ws_chain_session_id = match replay.apply_to_turn(&mut body_map, is_warmup) {
             Ok(sid) => sid,
             Err(err_val) => {
-                if socket
-                    .send(WsMessage::Text(err_val.to_string().into()))
-                    .await
-                    .is_err()
-                {
-                    break;
+                // After a WS reconnect or slot failover, allow explicit `previous_response_id`
+                // to fall back to the process-wide `PreviousResponseStore` (expanded by
+                // `execute_unified`) instead of immediately rejecting with 400.
+                let fallback_prev_id = body_map
+                    .get("previous_response_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(prev_id) = fallback_prev_id {
+                    let prev_store = dp.failover.previous_responses();
+                    if prev_store.contains_fresh(prev_id) {
+                        prev_store
+                            .lookup_session_root(prev_id)
+                            .map(|s| s.to_string())
+                    } else {
+                        if socket
+                            .send(WsMessage::Text(err_val.to_string().into()))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                } else {
+                    if socket
+                        .send(WsMessage::Text(err_val.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
             }
         };
 

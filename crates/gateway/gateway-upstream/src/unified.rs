@@ -4346,6 +4346,7 @@ impl FailoverRunner {
                         let (lease_guard, _) = active_lease.take().expect("active lease present");
                         let _ = lease_guard.commit();
                         let raw_first_byte_ms = started_at.elapsed().as_millis() as i64;
+                        let raw_hop_first_byte_ms = hop_started_at.elapsed().as_millis() as i64;
                         inflight_guard.update_phase(|m| {
                             m.phase = CompactString::const_new("streaming");
                             m.ttft_ms = Some(raw_first_byte_ms);
@@ -4455,6 +4456,7 @@ impl FailoverRunner {
                                 queue_wait_ms_val,
                                 scheduling_ms_val,
                                 raw_first_byte_ms,
+                                raw_hop_first_byte_ms,
                                 client_session_clone,
                                 scheduler_session_clone,
                                 outbound_session_clone,
@@ -4920,6 +4922,7 @@ impl FailoverRunner {
                             up_model_str,
                             log_cfg,
                             started_at,
+                            hop_started_at,
                             conv_logged_vm_id,
                             acct_id_str,
                             conv_logged_usage_account_id,

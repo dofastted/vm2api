@@ -884,6 +884,51 @@ fn ws_connection_replay_handles_explicit_implicit_full_history_and_eviction() {
 }
 
 #[test]
+fn ws_connection_replay_never_self_evicts_oversized_latest_turn_or_duplicates_mutated_full_history()
+{
+    // A single turn larger than max_bytes must remain resolvable instead of self-evicting.
+    let mut replay = WsConnectionReplay::new(4, 128);
+    let big_text = "x".repeat(512);
+    replay.remember(
+        "resp_big",
+        json!([{"type":"message","role":"user","content":big_text}]),
+        vec![
+            json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}),
+        ],
+        None,
+        None,
+        Some("chain_big".to_owned()),
+        false,
+    );
+    assert!(replay.resolve_explicit("resp_big").is_ok());
+
+    // Full resend with slightly modified first item (breaking exact starts_with) still
+    // contains prior assistant turns and must NOT be duplicated by implicit prepending.
+    let mut mutated_full = decode_ws_response_create_frame(
+        br#"{"type":"response.create","model":"gpt-5.4","input":[{"type":"message","role":"user","content":"edited prefix"},{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]},{"type":"message","role":"user","content":"next"}]}"#,
+    )
+    .unwrap();
+    replay.apply_to_turn(&mut mutated_full, false).unwrap();
+    assert_eq!(mutated_full["input"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn body_read_error_distinguishes_length_limit_413_from_stream_reset_400() {
+    let len_err = axum::body::to_bytes(Body::from(vec![b'a'; 64]), 16)
+        .await
+        .expect_err("body exceeding limit must error");
+    let resp_413 = body_read_error_response(WireProtocol::OpenAiResponses, len_err);
+    assert_eq!(resp_413.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    let io_err = axum::Error::new(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "early eof",
+    ));
+    let resp_400 = body_read_error_response(WireProtocol::OpenAiResponses, io_err);
+    assert_eq!(resp_400.status(), StatusCode::BAD_REQUEST);
+}
+
+#[test]
 fn ws_http_error_to_frame_formats_node_error_envelope() {
     let frame = ws_http_error_to_frame(
         429,

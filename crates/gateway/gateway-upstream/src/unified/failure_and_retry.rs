@@ -1374,6 +1374,15 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
             }
             return UnifiedAttemptFailureAction::RetrySameSlot;
         }
+        // When `keep_session_home` retries on transient upstream overload are exhausted, allow
+        // spilling to another healthy candidate instead of hard-failing with 503.
+        if pending.error_class == ErrorClass::Overloaded529
+            && pending.canonical.retryable
+            && distinct_nodes_count < effective_node_cap
+            && now < deadline
+        {
+            return UnifiedAttemptFailureAction::SwitchToNextNode;
+        }
         release_active_lease_with_failure(active_lease, pending, exit_id);
         return UnifiedAttemptFailureAction::ReturnImmediate(render_pending_terminal_response(
             inbound_proto,
@@ -1381,6 +1390,38 @@ pub(super) async fn resolve_unified_pre_commit_failure_inner(
             panel_diagnostics,
             is_pinned_diagnostic,
         ));
+    }
+
+    // Absorb brief OpenAI/Codex upstream overload spikes (`503 server_is_overloaded`) with short
+    // same-slot retries even when `keep_session_home` is off (parity with `handle-codex.mjs`),
+    // while keeping Anthropic `overloaded_error` immediate failover behavior unchanged.
+    let is_codex_overload = matches!(
+        inbound_proto,
+        WireProtocol::OpenAiResponses | WireProtocol::OpenAiChat
+    ) || pending
+        .canonical
+        .code
+        .eq_ignore_ascii_case("server_is_overloaded");
+    let can_overload_same_slot = is_codex_overload
+        && pending.error_class == ErrorClass::Overloaded529
+        && pending.canonical.retryable
+        && pending.retry_same_account
+        && !is_zero_execution_slot_busy(pending.error_class, Some(pending.canonical.code.as_str()))
+        && *home_same_account_retries < eff_cfg.max_same_account_retries.min(2)
+        && hop_ms <= eff_cfg.same_account_retry_max_hop_ms
+        && total_hops < max_attempts
+        && now < deadline;
+    if can_overload_same_slot {
+        *home_same_account_retries += 1;
+        let sleep_ms = eff_cfg.same_account_retry_delay_ms.min(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64,
+        );
+        if sleep_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+        }
+        return UnifiedAttemptFailureAction::RetrySameSlot;
     }
 
     // #4504 follow-up: the wording is identical when NO account can serve the model (retired or
@@ -1769,4 +1810,99 @@ pub(super) fn is_invalid_thinking_signature_400(status: StatusCode, body_text: &
         && body_text
             .to_ascii_lowercase()
             .contains("invalid signature in thinking")
+}
+
+#[cfg(test)]
+mod overload_retry_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn overloaded_529_retries_same_slot_before_switching_when_keep_home_is_off() {
+        let pending = PendingAttemptFailure {
+            canonical: CanonicalStreamError {
+                code: CompactString::const_new("server_is_overloaded"),
+                message: "Our servers are currently overloaded. Please try again later.".to_owned(),
+                status: 503,
+                retryable: true,
+                is_context_length_exceeded: false,
+            },
+            error_class: ErrorClass::Overloaded529,
+            scheduler_signature: None,
+            retry_after_sec: None,
+            quota_headers: None,
+            cooldown_scope: None,
+            retry_same_account: true,
+            wording_only_ban: false,
+            upstream_reason: None,
+            action_url: None,
+            html_or_edge_403: false,
+            quota_exhausted_confirmed: None,
+            auth_dead: false,
+            auth_dead_reason: None,
+        };
+        let mut cfg = FailoverConfig::default();
+        cfg.max_same_account_retries = 3;
+        cfg.same_account_retry_delay_ms = 1;
+        cfg.same_account_retry_max_hop_ms = 10_000;
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(10);
+        let mut retries = 0usize;
+        let mut lease = None;
+
+        // First two transient overloads retry the same slot instead of immediately cooling it.
+        for expected in 1..=2 {
+            let action = resolve_unified_pre_commit_failure_inner(
+                &pending,
+                false,
+                false,
+                true,
+                false,
+                50,
+                expected as u32,
+                expected,
+                12,
+                1,
+                4,
+                0,
+                started,
+                deadline,
+                &cfg,
+                &mut retries,
+                &mut lease,
+                None,
+                WireProtocol::OpenAiResponses,
+            )
+            .await;
+            assert!(matches!(action, UnifiedAttemptFailureAction::RetrySameSlot));
+            assert_eq!(retries, expected);
+        }
+
+        // Third consecutive overload switches to the next node.
+        let third = resolve_unified_pre_commit_failure_inner(
+            &pending,
+            false,
+            false,
+            true,
+            false,
+            50,
+            3,
+            3,
+            12,
+            1,
+            4,
+            0,
+            started,
+            deadline,
+            &cfg,
+            &mut retries,
+            &mut lease,
+            None,
+            WireProtocol::OpenAiResponses,
+        )
+        .await;
+        assert!(matches!(
+            third,
+            UnifiedAttemptFailureAction::SwitchToNextNode
+        ));
+    }
 }

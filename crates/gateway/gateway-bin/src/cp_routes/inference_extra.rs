@@ -271,12 +271,7 @@ pub async fn handle_openai_completions_http(
     let raw_bytes = match axum::body::to_bytes(body, state.max_body_bytes).await {
         Ok(b) => b,
         Err(e) => {
-            let resp = localized_error_response(
-                WireProtocol::OpenAiChat,
-                413,
-                "payload_too_large",
-                format!("request body error: {e}"),
-            );
+            let resp = crate::proxy::body_read_error_response(WireProtocol::OpenAiChat, e);
             return stamp_dataplane_response(resp, Some(WireProtocol::OpenAiChat), req_id.as_str())
                 .await;
         }
@@ -1598,11 +1593,9 @@ async fn read_bounded_decompressed_body(
     let raw = match tokio::time::timeout_at(deadline, axum::body::to_bytes(body, max_bytes)).await {
         Ok(Ok(b)) => b,
         Ok(Err(e)) => {
-            return Err(localized_error_response(
+            return Err(crate::proxy::body_read_error_response(
                 WireProtocol::OpenAiResponses,
-                413,
-                "payload_too_large",
-                format!("request body error: {e}"),
+                e,
             ));
         }
         Err(_) => {

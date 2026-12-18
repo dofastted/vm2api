@@ -110,6 +110,24 @@ impl PreviousResponseStore {
         );
     }
 
+    pub fn contains_fresh(&self, response_id: &str) -> bool {
+        let trimmed = response_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if let Some(entry) = guard.0.get(trimmed) {
+            if now.duration_since(entry.stored_at) <= PREV_RESPONSE_TTL {
+                return true;
+            }
+        }
+        guard.0.remove(trimmed);
+        false
+    }
+
     pub fn lookup_session_root(&self, response_id: &str) -> Option<CompactString> {
         let trimmed = response_id.trim();
         if trimmed.is_empty() {
