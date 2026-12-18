@@ -520,6 +520,7 @@ export function PoolFormDialog({
 
           <form
             noValidate
+            autoComplete='off'
             onSubmit={(e) => {
               e.preventDefault()
               if (!pending) handleSave()
