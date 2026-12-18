@@ -104,6 +104,7 @@ impl FailoverRunner {
         cancel_state.requested_model = facts.requested_model.clone();
         cancel_state.stream = facts.stream;
         cancel_state.session_key = facts.session_key.clone();
+        cancel_state.parsed_inbound = Some(Arc::clone(&parsed_inbound));
         let panel_diagnostics = is_panel_diagnostics_request(&ctx.api_key, &ctx.headers);
 
         // Step 1b: Resolve target model family & origin pool (Fail-Closed on unknown model without bound pool).
