@@ -181,10 +181,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use billing_and_logging::{
-    DispatchedAttemptMeta, ExtraBillingUsage, PreCommitRawSseCancelCtx, UnifiedUsageLogMeta,
-    canonical_logged_usage_account_id, canonical_logged_vm_id, committed_stream_log_outcome,
-    extract_image_tool_model_from_inbound, observe_stream_events_for_log,
-    record_usage_and_billing_standalone, target_channel_auth_method, target_channel_via,
+    BoundedRefusalRecordOutcome, DispatchedAttemptMeta, ExtraBillingUsage,
+    PreCommitRawSseCancelCtx, UnifiedUsageLogMeta, canonical_logged_usage_account_id,
+    canonical_logged_vm_id, committed_stream_log_outcome, extract_image_tool_model_from_inbound,
+    observe_stream_events_for_log, record_usage_and_billing_standalone, target_channel_auth_method,
+    target_channel_via,
 };
 #[cfg(test)]
 pub(crate) use failure_and_retry::CLIENT_POOL_RATE_LIMITED_MESSAGE;
@@ -2656,6 +2657,11 @@ impl FailoverRunner {
                             effective_device_id.clone(),
                             ctx.client_ip.clone(),
                         );
+                        let has_risk_session_id = risk_principal
+                            .session_id
+                            .as_deref()
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty());
                         self.pre_dispatch().remember_upstream_400_replay(
                             Some(ctx.api_key.id.as_str()),
                             inbound_proto.as_str(),
@@ -2689,7 +2695,7 @@ impl FailoverRunner {
                             if verdict.is_policy_refusal && self.pre_dispatch().has_vm2_engine() {
                                 let allow_device_ban = verdict.reason
                                     != "upstream:reasoning_extraction"
-                                    || recorded_ban.as_ref().is_some_and(|b| b.scope == "device");
+                                    || recorded_ban.ban().is_some_and(|b| b.scope == "device");
                                 self.remember_vm2_upstream_refusal_bounded(
                                     inbound_body_json.clone(),
                                     flatten_headers_lowercase(&ctx.headers),
@@ -2706,12 +2712,33 @@ impl FailoverRunner {
                                 .await;
                             }
                             if verdict.block_session {
+                                let (expires_at_ms, session_blocked, device_blocked) =
+                                    match &recorded_ban {
+                                        BoundedRefusalRecordOutcome::Recorded(ban) => (
+                                            ban.expires_at_ms,
+                                            ban.scope == "session",
+                                            ban.scope == "device",
+                                        ),
+                                        BoundedRefusalRecordOutcome::NotBlocked => {
+                                            (None, false, false)
+                                        }
+                                        BoundedRefusalRecordOutcome::Unknown => (
+                                            None,
+                                            has_risk_session_id
+                                                && self
+                                                    .pre_dispatch()
+                                                    .upstream_400_session_block_enabled(
+                                                        verdict.is_policy_refusal,
+                                                    ),
+                                            false,
+                                        ),
+                                    };
                                 let client_msg =
                                     self.pre_dispatch().resolve_upstream_400_client_message(
                                         &verdict.reason,
-                                        recorded_ban.as_ref().and_then(|b| b.expires_at_ms),
-                                        recorded_ban.as_ref().is_some_and(|b| b.scope == "session"),
-                                        recorded_ban.as_ref().is_some_and(|b| b.scope == "device"),
+                                        expires_at_ms,
+                                        session_blocked,
+                                        device_blocked,
                                     );
                                 canonical.code = CompactString::const_new("refusal_guard");
                                 canonical.message = gateway_risk::refusal_copy_for_protocol(

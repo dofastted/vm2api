@@ -502,3 +502,9 @@ async fn craggemini_cancel_billing_stream_and_non_stream() {
 async fn intercept_propagates_across_all_four_usage_log_paths() {
     billing_crag_and_audit::intercept_propagates_across_all_four_usage_log_paths().await;
 }
+
+#[tokio::test]
+async fn upstream_400_copy_distinguishes_unblocked_from_timed_out_risk_store() {
+    failover_and_routing::upstream_400_copy_distinguishes_unblocked_from_timed_out_risk_store()
+        .await;
+}
