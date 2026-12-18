@@ -1798,8 +1798,12 @@ pub(super) async fn run_decoded_stream_task(args: DecodedStreamTaskArgs) {
         let failure = if let Some(error) = stream_error
             .filter(|error| target_channel == TargetChannel::GeminiCrag && error.status == 403)
         {
-            super::PendingAttemptFailure::from_gemini_canonical(error, quota_hdrs)
-                .to_failure_report(exit_id)
+            super::PendingAttemptFailure::from_gemini_canonical(
+                error,
+                quota_hdrs,
+                decoder.gemini_last_error_json(),
+            )
+            .to_failure_report(exit_id)
         } else {
             let mut report = decoded_stream_failure(
                 is_codex_responses_stream(

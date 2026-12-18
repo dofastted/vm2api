@@ -1313,6 +1313,7 @@ pub(super) fn account_side_failures_switch_accounts_and_hide_upstream_text() {
     let gemini_verify = PendingAttemptFailure::from_gemini_canonical(
         mk(403, "permission_denied", "Verify your account to continue."),
         None,
+        None,
     );
     assert_eq!(gemini_verify.client_canonical().status, 503);
     assert!(!gemini_verify.client_canonical().message.contains("Verify"));

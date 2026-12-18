@@ -200,9 +200,7 @@ impl PendingAttemptFailure {
             }
         };
         let is_verify = crate::quota_headers::is_identity_verification_required(&combined);
-        let is_loc = combined.contains("location_unsupported")
-            || combined.contains("unsupported location")
-            || combined.contains("unsupported_region");
+        let is_loc = crate::quota_headers::is_google_location_restriction(&combined);
         let auth_dead = is_verify
             || is_loc
             || (matches!(
@@ -247,12 +245,23 @@ impl PendingAttemptFailure {
     pub(super) fn from_gemini_canonical(
         mut canonical: CanonicalStreamError,
         quota_headers: Option<QuotaHeaders>,
+        error_json: Option<&str>,
     ) -> Self {
-        let class = classify_gemini_canonical_error(
-            canonical.status,
-            canonical.code.as_str(),
-            canonical.message.as_str(),
-        );
+        // PERMISSION_DENIED can carry the only account evidence in details[].reason.
+        // Classify the frame like HTTP without copying its JSON into the wire message.
+        let class = match (canonical.status, error_json) {
+            (403, Some(raw)) => crate::quota_headers::classify_gemini_upstream_response(
+                StatusCode::FORBIDDEN,
+                &HeaderMap::new(),
+                Some(raw),
+                0,
+            ),
+            _ => classify_gemini_canonical_error(
+                canonical.status,
+                canonical.code.as_str(),
+                canonical.message.as_str(),
+            ),
+        };
         if class.error_class == ErrorClass::ContextTooLong {
             canonical.is_context_length_exceeded = true;
         }

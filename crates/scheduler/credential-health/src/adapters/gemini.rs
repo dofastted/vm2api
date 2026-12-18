@@ -30,9 +30,11 @@ fn eligibility(code: &str) -> Option<ReasonCode> {
         "VALIDATION_REQUIRED"
         | "verification_required"
         | "gemini_account_verification_required" => Some(VerifyAccount),
-        "UNSUPPORTED_REGION" | "location_unsupported" | "gemini_location_unsupported" => {
-            Some(LocationUnsupported)
-        }
+        "UNSUPPORTED_REGION"
+        | "LOCATION_NOT_SUPPORTED"
+        | "USER_LOCATION_UNSUPPORTED"
+        | "location_unsupported"
+        | "gemini_location_unsupported" => Some(LocationUnsupported),
         "UNSUPPORTED_CLIENT" | "client_unsupported" | "gemini_client_unsupported" => {
             Some(ClientUnsupported)
         }

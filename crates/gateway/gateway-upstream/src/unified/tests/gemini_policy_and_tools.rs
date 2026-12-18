@@ -1694,6 +1694,7 @@ pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks
             is_context_length_exceeded: false,
         },
         None,
+        None,
     );
     let http = classify_gemini_upstream_response(
         StatusCode::FORBIDDEN,
@@ -1785,6 +1786,7 @@ pub(super) fn http_200_sse_gemini_verification_required_sets_auth_dead_and_locks
             retryable: true,
             is_context_length_exceeded: false,
         },
+        None,
         None,
     );
     assert!(pending.auth_dead);
@@ -1928,6 +1930,13 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum DenialWire {
+        Http,
+        BeforeText,
+        AfterText,
+    }
+
     #[derive(Clone, Copy)]
     enum SlotAMode {
         Ok,
@@ -1937,7 +1946,10 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         CompactOverflowOver(usize),
         AdmissionUnavailable,
         EnvironmentConflict,
-        PermissionDenied { after_text: bool },
+        PermissionDenied {
+            wire: DenialWire,
+            reason: Option<&'static str>,
+        },
     }
 
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -2020,12 +2032,27 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
                         }
                         if path.contains("/genv-a") {
                             match mode {
-                                SlotAMode::PermissionDenied { after_text } => {
+                                SlotAMode::PermissionDenied { wire, reason } => {
+                                    let mut body = json!({"error": {
+                                        "code": 403, "status": "PERMISSION_DENIED", "message": "access denied"
+                                    }});
+                                    if let Some(reason) = reason {
+                                        body["error"]["details"] = json!([{"reason": reason}]);
+                                    }
+                                    if matches!(wire, DenialWire::Http) {
+                                        return Ok(http::Response::builder()
+                                            .status(StatusCode::FORBIDDEN)
+                                            .header("content-type", "application/json")
+                                            .body(http_body_util::Full::new(Bytes::from(
+                                                body.to_string(),
+                                            )))
+                                            .unwrap());
+                                    }
                                     let mut sse = String::new();
-                                    if after_text {
+                                    if matches!(wire, DenialWire::AfterText) {
                                         sse.push_str("data: {\"response\":{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}]}}\n\n");
                                     }
-                                    sse.push_str("data: {\"error\":{\"code\":403,\"status\":\"PERMISSION_DENIED\",\"message\":\"access denied\"}}\n\n");
+                                    sse.push_str(&format!("data: {body}\n\n"));
                                     return Ok(http::Response::builder()
                                         .status(StatusCode::OK)
                                         .header("content-type", "text/event-stream")
@@ -2502,54 +2529,63 @@ pub(super) async fn gemini_turn_503_busy_uncertain_binding_and_empty_stream_acti
         assert!(ban.0 == 0 && ban.1.is_none(), "{ban:?}");
     }
 
-    for after_text in [false, true] {
-        *slot_a_mode.lock().unwrap() = SlotAMode::PermissionDenied { after_text };
-        let mut bindings = BTreeMap::new();
-        bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
-        bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
-        let (runner, engine, _, _, attempts) = build_runner(bindings, true);
-        let out = runner
-            .execute_unified(make_gem_req("denied", "sess-denied", true))
-            .await
-            .unwrap();
-        if let UnifiedExecutionOutcome::Stream(mut stream) = out {
-            while stream.body_rx.recv().await.is_some() {}
-        }
-        let batch = engine
-            .drain_persistence(scheduler_proto::DrainRequest::default())
-            .unwrap();
-        assert!(
-            batch
+    let mut mismatches = Vec::new();
+    for wire in [
+        DenialWire::Http,
+        DenialWire::BeforeText,
+        DenialWire::AfterText,
+    ] {
+        let after_text = matches!(wire, DenialWire::AfterText);
+        for (reason, expected) in [
+            (Some("UNSUPPORTED_REGION"), "location_unsupported"),
+            (Some("LOCATION_NOT_SUPPORTED"), "location_unsupported"),
+            (Some("VALIDATION_REQUIRED"), "verify_account"),
+            (None, "reauth"),
+        ] {
+            *slot_a_mode.lock().unwrap() = SlotAMode::PermissionDenied { wire, reason };
+            let mut bindings = BTreeMap::new();
+            bindings.insert("gemini_env:genv-a".into(), valid_binding("proxy-a"));
+            bindings.insert("gemini_env:genv-b".into(), valid_binding("proxy-b"));
+            let (runner, engine, _, _, attempts) = build_runner(bindings, true);
+            let out = runner
+                .execute_unified(make_gem_req("denied", "sess-denied", true))
+                .await
+                .unwrap();
+            if let UnifiedExecutionOutcome::Stream(mut stream) = out {
+                while stream.body_rx.recv().await.is_some() {}
+            }
+            let batch = engine
+                .drain_persistence(scheduler_proto::DrainRequest::default())
+                .unwrap();
+            let codes: Vec<_> = batch
                 .credential_health_upserts
                 .iter()
-                .any(|row| row.node_key == "gemini_env:genv-a" && row.code == "reauth"),
-            "after_text={after_text}, attempts={:?}",
-            attempts
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|row| (
-                    &row.error_code,
-                    row.downstream_committed,
-                    row.cooldown_until
-                ))
-                .collect::<Vec<_>>()
-        );
-        assert!(
-            batch
-                .penalty_upserts
-                .iter()
-                .any(|row| row.node_key == "gemini_env:genv-a" && row.reason == "auth_error")
-        );
-        let until = engine.node_health_snapshot("gemini_env:genv-a").0;
-        assert!(
-            attempts.lock().unwrap().iter().any(|row| {
-                row.downstream_committed == Some(i32::from(after_text))
-                    && row.cooldown_until == Some(until as i64)
-            }),
-            "after_text={after_text}"
-        );
+                .filter(|row| row.node_key == "gemini_env:genv-a")
+                .map(|row| row.code.to_string())
+                .collect();
+            if codes != [expected] {
+                mismatches.push((wire, reason, expected, codes));
+            }
+            let rows = attempts.lock().unwrap();
+            assert_eq!(
+                rows[0].downstream_committed,
+                Some(i32::from(after_text)),
+                "{wire:?} {reason:?}"
+            );
+            if reason.is_some() {
+                continue;
+            }
+            assert!(
+                batch
+                    .penalty_upserts
+                    .iter()
+                    .any(|row| row.node_key == "gemini_env:genv-a" && row.reason == "auth_error")
+            );
+            let until = engine.node_health_snapshot("gemini_env:genv-a").0;
+            assert_eq!(rows[0].cooldown_until, Some(until as i64), "{wire:?}");
+        }
     }
+    assert!(mismatches.is_empty(), "{mismatches:#?}");
 
     // The switch must log the cooldown applied by the scheduler before it acquires genv-b.
     {

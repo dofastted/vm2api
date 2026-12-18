@@ -1212,6 +1212,13 @@ pub(crate) fn is_wording_only_ban_text(text_lower: &str) -> bool {
         && !is_structured_permanent_ban_code(text_lower)
 }
 
+pub(crate) fn is_google_location_restriction(text_lower: &str) -> bool {
+    text_lower.contains("unsupported_region")
+        || text_lower.contains("location_unsupported")
+        || text_lower.contains("location_not_supported")
+        || text_lower.contains("unsupported location")
+}
+
 pub(crate) fn extract_structured_upstream_reason(text_lower: &str) -> Option<CompactString> {
     if text_lower.contains("validation_required")
         || text_lower.contains("gemini_account_verification_required")
@@ -1230,10 +1237,7 @@ pub(crate) fn extract_structured_upstream_reason(text_lower: &str) -> Option<Com
         || text_lower.contains("account_suspended")
     {
         Some(CompactString::const_new("ACCOUNT_SUSPENDED"))
-    } else if text_lower.contains("unsupported_region")
-        || text_lower.contains("location_unsupported")
-        || text_lower.contains("unsupported location")
-    {
+    } else if is_google_location_restriction(text_lower) {
         Some(CompactString::const_new("UNSUPPORTED_REGION"))
     } else if text_lower.contains("unsupported_client") {
         Some(CompactString::const_new("UNSUPPORTED_CLIENT"))
@@ -1255,8 +1259,7 @@ fn is_google_auth_dead_403(text_lower: &str) -> bool {
         || text_lower.contains("verification_required")
         || text_lower.contains("requires verification")
         || text_lower.contains("verify your account")
-        || text_lower.contains("location_unsupported")
-        || text_lower.contains("unsupported location")
+        || is_google_location_restriction(text_lower)
         || text_lower.contains("reauth_required")
         || text_lower.contains("permission_denied")
 }
@@ -1454,10 +1457,7 @@ pub fn parse_passive_upstream_signals(
     let (auth_dead, auth_dead_reason) = if auth_dead_hit {
         let reason = if is_identity_verification_required(&text_lower) {
             CompactString::const_new("verification_required")
-        } else if text_lower.contains("location_unsupported")
-            || text_lower.contains("unsupported location")
-            || text_lower.contains("unsupported_region")
-        {
+        } else if is_google_location_restriction(&text_lower) {
             CompactString::const_new("location_unsupported")
         } else {
             CompactString::const_new("auth_dead")
@@ -1955,10 +1955,8 @@ fn gemini_auth_reason(text_lower: &str) -> Option<(&'static str, Option<&'static
             Some("VALIDATION_REQUIRED"),
         ));
     }
-    if text_lower.contains("location_unsupported")
-        || text_lower.contains("unsupported_region")
+    if is_google_location_restriction(text_lower)
         || text_lower.contains("unsupported region")
-        || text_lower.contains("unsupported location")
         || text_lower.contains("location is not supported")
         || text_lower.contains("region is not supported")
         || text_lower.contains("not available in your region")
@@ -2900,6 +2898,8 @@ mod tests {
             "Unsupported region",
             "Unsupported location",
             "UNSUPPORTED_REGION",
+            "LOCATION_NOT_SUPPORTED",
+            "USER_LOCATION_UNSUPPORTED",
             "This service is not available in your region.",
         ] {
             let class = classify_gemini_upstream_response(

@@ -3722,6 +3722,7 @@ impl FailoverRunner {
                                 PendingAttemptFailure::from_gemini_canonical(
                                     err,
                                     quota_hdrs.clone(),
+                                    decoder.gemini_last_error_json(),
                                 )
                             } else {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)
@@ -4642,6 +4643,7 @@ impl FailoverRunner {
                                 PendingAttemptFailure::from_gemini_canonical(
                                     err,
                                     quota_hdrs.clone(),
+                                    decoder.gemini_last_error_json(),
                                 )
                             } else {
                                 PendingAttemptFailure::from_canonical(err, quota_hdrs.clone(), true)

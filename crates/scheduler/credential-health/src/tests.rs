@@ -817,6 +817,28 @@ fn gemini_tier_recheck_never_launders_other_credential_faults_or_clears_capacity
 }
 
 #[test]
+fn gemini_structured_location_reason_precedes_generic_403() {
+    for reason in [
+        "UNSUPPORTED_REGION",
+        "LOCATION_NOT_SUPPORTED",
+        "USER_LOCATION_UNSUPPORTED",
+    ] {
+        let obs = gemini::observe(
+            Origin {
+                channel: Channel::GeminiHost,
+                source: Source::Inference,
+                observed_at_ms: 1000,
+            },
+            &serde_json::from_value(serde_json::json!({
+                "http_status": 403, "error_code": "auth_dead", "upstream_reason": reason
+            }))
+            .unwrap(),
+        );
+        assert_eq!(obs.signals[0].code, LocationUnsupported, "{reason}");
+    }
+}
+
+#[test]
 fn gemini_health_auth_failures_require_reauthorization() {
     for code in [
         "upstream_403",
