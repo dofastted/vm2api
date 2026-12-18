@@ -5439,7 +5439,6 @@ mod tests {
 
     #[test]
     fn responses_compaction_survives_stream_and_terminal_replay() {
-        use gateway_proto::wire::ClientStreamEncoder;
         use gateway_proto::wire::openai_responses::OpenAiResponsesStreamEncoder;
 
         for (done, terminal) in [(true, true), (true, false), (false, true)] {
