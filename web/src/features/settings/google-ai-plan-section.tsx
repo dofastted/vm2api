@@ -1284,6 +1284,8 @@ function GoogleAiPlanConfigSectionBody({
       return
     }
 
+    const confirmedServerCfg =
+      pendingSubmitSnapshotRef.current?.draft ?? prevServerCfgRef.current
     saveMutation.mutate({
       payload: {
         enabled: draft.enabled,
@@ -1296,7 +1298,8 @@ function GoogleAiPlanConfigSectionBody({
         system_prompt_mode: draft.system_prompt_mode,
         system_prompt_text: draft.system_prompt_text,
         // Unchanged = keep following Gemini 首字节超时 (gemini.pool.first_byte_timeout_ms).
-        ...(Number(draft.header_timeout_ms) !== serverCfg.header_timeout_ms
+        ...(Number(draft.header_timeout_ms) !==
+        confirmedServerCfg.header_timeout_ms
           ? { header_timeout_ms: Number(draft.header_timeout_ms) || 180_000 }
           : {}),
         stream_idle_timeout_ms: Number(draft.stream_idle_timeout_ms) || 180_000,

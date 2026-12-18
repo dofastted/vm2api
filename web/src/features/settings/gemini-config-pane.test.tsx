@@ -1269,6 +1269,7 @@ describe('GoogleAiPlanConfigSection loading, error, and single-observer guard', 
         user_agent: 'first',
         custom_headers: { 'X-A': 'a' },
       })
+      expect(submittedVars.payload).not.toHaveProperty('header_timeout_ms')
 
       // While PUT is pending, user edits form to "second" and {"X-B":"b"}
       slotFixture.inputs
@@ -1323,6 +1324,93 @@ describe('GoogleAiPlanConfigSection loading, error, and single-observer guard', 
       expect(
         slotFixture.textareas.find((t) => t.id === 'gap-custom-headers')?.value
       ).toBe('{"X-B":"b"}')
+
+      // Second save after 503 preserves dirty header_timeout_ms reverted while PUT #1 was pending.
+      slotFixture.inputs
+        .find((i) => i.id === 'gap-hdr-timeout')
+        ?.onChange?.({ target: { value: '90000' } })
+      renderSection()
+
+      const saveBtn2 = slotFixture.buttonClicks.find(
+        (b) => b.label === '保存官方转发配置'
+      )
+      saveBtn2?.onClick?.()
+      const saveMut2 = slotFixture.mutations.find((m) =>
+        String(m.options.mutationFn).includes('/google-ai-plan/config')
+      )
+      const firstTimeoutVars = saveMut2?.mutateSpy.mock.calls[0]?.[0] as {
+        payload: Record<string, unknown>
+      }
+      expect(firstTimeoutVars.payload.header_timeout_ms).toBe(90_000)
+
+      // Revert back to 180000 while PUT is in flight
+      slotFixture.inputs
+        .find((i) => i.id === 'gap-hdr-timeout')
+        ?.onChange?.({ target: { value: '180000' } })
+      renderSection()
+
+      const returned90kConfig = {
+        ...returnedConfig,
+        header_timeout_ms: 90_000,
+      }
+      saveMut2?.options.onSuccess?.(
+        { ok: true, config: returned90kConfig },
+        firstTimeoutVars,
+        undefined,
+        {} as never
+      )
+
+      // Status GET still fails 503 (query data stays at 180000, prevServerCfgRef holds 90000)
+      slotFixture.googleAiPlanState.isError = true
+      slotFixture.googleAiPlanState.error = new Error('gateway 503')
+      renderSection()
+      expect(
+        slotFixture.inputs.find((i) => i.id === 'gap-hdr-timeout')?.value
+      ).toBe(180_000)
+
+      // Second save must compare against confirmed server snapshot (90000) and send 180000
+      const saveBtn3 = slotFixture.buttonClicks.find(
+        (b) => b.label === '保存官方转发配置'
+      )
+      saveBtn3?.onClick?.()
+      const saveMut3 = slotFixture.mutations.find((m) =>
+        String(m.options.mutationFn).includes('/google-ai-plan/config')
+      )
+      const secondTimeoutVars = saveMut3?.mutateSpy.mock.calls[0]?.[0] as {
+        payload: Record<string, unknown>
+      }
+      expect(secondTimeoutVars.payload.header_timeout_ms).toBe(180_000)
+
+      // Once confirmed at 180000, subsequent save without timeout edits omits header_timeout_ms
+      saveMut3?.options.onSuccess?.(
+        { ok: true, config: returnedConfig },
+        secondTimeoutVars,
+        undefined,
+        {} as never
+      )
+      slotFixture.googleAiPlanState.isError = false
+      slotFixture.googleAiPlanState.error = null
+      slotFixture.googleAiPlanState.dataUpdatedAt = 3
+      slotFixture.googleAiPlanState.data = {
+        ok: true,
+        runtime: 'rust',
+        config: returnedConfig,
+      }
+      renderSection(true)
+      renderSection()
+      const saveBtn4 = slotFixture.buttonClicks.find(
+        (b) => b.label === '保存官方转发配置'
+      )
+      saveBtn4?.onClick?.()
+      const saveMut4 = slotFixture.mutations.find((m) =>
+        String(m.options.mutationFn).includes('/google-ai-plan/config')
+      )
+      const unchangedTimeoutVars = saveMut4?.mutateSpy.mock.calls[0]?.[0] as {
+        payload: Record<string, unknown>
+      }
+      expect(unchangedTimeoutVars.payload).not.toHaveProperty(
+        'header_timeout_ms'
+      )
     } finally {
       slotFixture.hookHarness = null
       slotFixture.googleAiPlanState.isLoading = false
