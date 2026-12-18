@@ -68,7 +68,6 @@ pub(crate) async fn standalone_access_point_panel_api_and_dual_transport_auto_fa
 
     let gap_store = GoogleAiPlanStore::new(data_dir.clone(), None).unwrap();
     gap_store.set_token_url_override(Some(format!("{mock_base}/token")));
-    gap_store.set_token_url_override(Some(format!("{mock_base}/token")));
     gap_store
         .save_credential(
             "env-shared",
