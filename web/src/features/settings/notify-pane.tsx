@@ -996,8 +996,6 @@ export function NotifyPane({
               previewEntries={preview.entries}
               onEnsurePreview={preview.ensurePreview}
               onRefreshPreview={preview.refreshPreview}
-              mutationError={preview.mutationError}
-              mutationPending={preview.mutationPending}
             />
           </div>
         </div>

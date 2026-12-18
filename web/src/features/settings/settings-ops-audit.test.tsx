@@ -542,6 +542,84 @@ describe('P2-12: NotifyPane console placeholder and email SMTP channel', () => {
     expect(previewMap.weekly?.error).toBeNull()
     expect(previewMap.weekly?.pending).toBe(false)
 
+    // Per-template error & pending isolation: weekly 503 never leaks into cached daily, and daily stays refreshable.
+    const dailyPayload = {
+      type: 'daily' as const,
+      title: '日报 #1',
+      html: '<p>daily#1</p>',
+      text: 'daily#1',
+      char_count: 7,
+      max_chars: 4096,
+      chunks: 1,
+      parse_mode: 'HTML' as const,
+    }
+    let isolatedMap: NotifyPreviewMap = {}
+    const dReq1 = startPreviewRequest(isolatedMap, 'daily')
+    isolatedMap = resolvePreviewRequest(
+      dReq1.map,
+      'daily',
+      dReq1.requestId,
+      dailyPayload
+    )
+    const wReq1 = startPreviewRequest(isolatedMap, 'weekly')
+    isolatedMap = rejectPreviewRequest(
+      wReq1.map,
+      'weekly',
+      wReq1.requestId,
+      new Error('HTTP 503 Service Unavailable')
+    )
+
+    const weeklyErrHtml = renderWithClient(
+      <NotifyPreviewCard
+        previewType='weekly'
+        onPreviewTypeChange={() => {}}
+        previewEntries={isolatedMap}
+        onEnsurePreview={() => {}}
+        onRefreshPreview={() => {}}
+      />
+    )
+    expect(weeklyErrHtml).toContain('预览生成失败')
+    expect(weeklyErrHtml).toContain('HTTP 503 Service Unavailable')
+
+    const dailyAfterWeeklyErrHtml = renderWithClient(
+      <NotifyPreviewCard
+        previewType='daily'
+        onPreviewTypeChange={() => {}}
+        previewEntries={isolatedMap}
+        onEnsurePreview={() => {}}
+        onRefreshPreview={() => {}}
+      />
+    )
+    expect(dailyAfterWeeklyErrHtml).toContain('daily#1')
+    expect(dailyAfterWeeklyErrHtml).not.toContain('预览生成失败')
+    expect(dailyAfterWeeklyErrHtml).not.toMatch(/disabled=""[^>]*>.*刷新预览/s)
+
+    // Even when weekly is pending, cached daily remains interactive and refreshable.
+    const wPendingReq = startPreviewRequest(isolatedMap, 'weekly')
+    const dailyWhileWeeklyPendingHtml = renderWithClient(
+      <NotifyPreviewCard
+        previewType='daily'
+        onPreviewTypeChange={() => {}}
+        previewEntries={wPendingReq.map}
+        onEnsurePreview={() => {}}
+        onRefreshPreview={() => {}}
+      />
+    )
+    expect(dailyWhileWeeklyPendingHtml).toContain('daily#1')
+    expect(dailyWhileWeeklyPendingHtml).not.toMatch(
+      /disabled=""[^>]*>.*刷新预览/s
+    )
+    const dReq2 = startPreviewRequest(wPendingReq.map, 'daily')
+    const daily2 = { ...dailyPayload, text: 'daily#2' }
+    const afterDailyRefresh = resolvePreviewRequest(
+      dReq2.map,
+      'daily',
+      dReq2.requestId,
+      daily2
+    )
+    expect(afterDailyRefresh.daily?.data?.text).toBe('daily#2')
+    expect(afterDailyRefresh.weekly?.pending).toBe(true)
+
     const auditWithSelectedHtml = renderWithClient(
       <NotifyAuditTable
         filter=''

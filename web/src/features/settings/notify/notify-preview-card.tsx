@@ -156,8 +156,6 @@ export function useNotifyPreview() {
     entries,
     ensurePreview,
     refreshPreview,
-    mutationError: previewMutation.isError ? previewMutation.error : null,
-    mutationPending: previewMutation.isPending,
   }
 }
 
@@ -168,8 +166,6 @@ type Props = {
   onEnsurePreview?: (type: NotifyPreviewType) => void
   onRefreshPreview?: (type: NotifyPreviewType) => void
   previewCache?: Partial<Record<NotifyPreviewType, NotifyPreviewPayload>>
-  mutationError?: unknown
-  mutationPending?: boolean
 }
 
 export function NotifyPreviewCard({
@@ -179,8 +175,6 @@ export function NotifyPreviewCard({
   onEnsurePreview,
   onRefreshPreview,
   previewCache,
-  mutationError: controlledMutationError,
-  mutationPending: controlledMutationPending,
 }: Props = {}) {
   const local = useNotifyPreview()
 
@@ -191,14 +185,8 @@ export function NotifyPreviewCard({
   const refreshPreview = onRefreshPreview ?? local.refreshPreview
   const entry = entries[previewType]
   const data = entry?.data ?? previewCache?.[previewType] ?? null
-  const isPending = Boolean(
-    controlledEntries
-      ? (entry?.pending ?? controlledMutationPending)
-      : local.mutationPending
-  )
-  const error = controlledEntries
-    ? controlledMutationError
-    : local.mutationError
+  const isPending = Boolean(entry?.pending)
+  const error = entry?.error ?? null
 
   useEffect(() => {
     if (previewCache?.[previewType]) return
