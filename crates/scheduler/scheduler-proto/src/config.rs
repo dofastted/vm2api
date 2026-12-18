@@ -441,6 +441,8 @@ struct AnthropicQuotaPolicyWire {
     #[serde(default)]
     fable_requires_max: Option<bool>,
     #[serde(default)]
+    fable_7d_gate: Option<bool>,
+    #[serde(default)]
     weekly_split: Option<AnthropicWeeklySplitPolicy>,
     #[serde(default)]
     daily_session_gate: Option<AnthropicDailySessionGatePolicy>,
@@ -482,6 +484,9 @@ impl<'de> Deserialize<'de> for AnthropicQuotaPolicy {
         }
         if let Some(v) = wire.fable_requires_max {
             quota.fable_requires_max = v;
+        }
+        if let Some(v) = wire.fable_7d_gate {
+            quota.fable_7d_gate = v;
         }
         if let Some(v) = wire.weekly_split {
             quota.weekly_split = v;
@@ -994,5 +999,21 @@ mod tests {
             serde_json::to_string(&ExcludeReason::CapabilityMismatch).unwrap(),
             "\"capability_mismatch\""
         );
+    }
+
+    #[test]
+    fn fable_7d_gate_is_read_from_nested_and_flat_wire_forms() {
+        use super::AnthropicQuotaPolicy;
+        let default: AnthropicQuotaPolicy = serde_json::from_str("{}").unwrap();
+        assert!(!default.quota.fable_7d_gate);
+        let nested: AnthropicQuotaPolicy =
+            serde_json::from_str(r#"{"quota":{"fable_7d_gate":true}}"#).unwrap();
+        assert!(nested.quota.fable_7d_gate);
+        let flat: AnthropicQuotaPolicy = serde_json::from_str(r#"{"fable_7d_gate":true}"#).unwrap();
+        assert!(flat.quota.fable_7d_gate);
+        let both: AnthropicQuotaPolicy =
+            serde_json::from_str(r#"{"quota":{"fable_7d_gate":false},"fable_7d_gate":true}"#)
+                .unwrap();
+        assert!(both.quota.fable_7d_gate, "flat form wins over nested");
     }
 }

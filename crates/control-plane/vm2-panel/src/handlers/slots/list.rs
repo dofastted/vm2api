@@ -126,6 +126,9 @@ pub struct SlotsService {
     pub oauth: Option<Arc<vm2_oauth::refresh::RefreshCoordinator>>,
     /// Pause between credential import attempts of the import commit (Node: 100 ms).
     pub import_retry_ms: u64,
+    /// `/specs` hand-filled specs and user computer databases (`None`: those routes answer 503
+    /// and `create-options` lists none). Same directory the create path pins from.
+    pub computer_specs: Option<Arc<vm2_slot::identity::custom_spec::ComputerSpecStore>>,
 }
 
 impl SlotsService {
@@ -145,6 +148,7 @@ impl SlotsService {
             cred_runtime: None,
             oauth: None,
             import_retry_ms: 100,
+            computer_specs: None,
         }
     }
 

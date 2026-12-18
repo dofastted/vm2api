@@ -639,6 +639,11 @@ pub fn build_recreated_vm_record(
         "persona_preset",
         "computer_os",
         "target_computer_os",
+        // A slot built from a hand-filled spec / user corpus rebuilds from its pinned copy.
+        "computer_source",
+        "computer_spec_id",
+        "computer_db_id",
+        "computer_spec_snapshot",
         "node_id",
         "owner_user_id",
         "origin",

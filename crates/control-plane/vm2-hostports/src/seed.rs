@@ -619,10 +619,16 @@ pub fn write_slot_seed_files(
         spread(&mut e, over_env);
         Some(JsValue::Object(e))
     };
+    // Claude Code merges these into its process env: `LANG` / `LC_ALL` carry the locale the
+    // guest image can load, `kin-seed.json` below keeps the slot's locale tag.
+    let env_locale = JsValue::from(vm2_slot::kind::guest_safe_locale(
+        &vm2_slot::kind::str_or_empty(vm.get("kernel")),
+        &locale.to_js_string(),
+    ));
     let mut env = build_slot_settings_env(
         &pol,
         timezone.as_ref(),
-        Some(&locale),
+        Some(&env_locale),
         extra.as_ref(),
         suppress,
     );
@@ -998,6 +1004,50 @@ pub async fn initialize_for(
 mod tests {
     use super::*;
     use vm2_slot::identity::projection::FORBIDDEN_PRESET_ENV_KEYS;
+
+    /// `settings.json` `env.LANG` / `env.LC_ALL` (merged into Claude Code's process env)
+    /// carry a locale the guest image compiles; `kin-seed.json` keeps the slot's locale tag.
+    #[test]
+    fn write_slot_seed_files_settings_locale_is_guest_safe() {
+        let tmp = std::env::temp_dir().join(format!(
+            "vm2-seed-locale-{}-{}",
+            std::process::id(),
+            vm2_slot::util::random_hex(4).unwrap()
+        ));
+        let root = tmp.to_string_lossy().to_string();
+        let env = SlotEnv::default();
+        let clock = vm2_slot::util::FixedClock(1_770_000_000_000);
+        let cx = SeedCtx {
+            project_root: &root,
+            env: &env,
+            clock: &clock,
+        };
+        for (kernel, want) in [("debian-12", "C.UTF-8"), ("crag-debian13", "en_US.UTF-8")] {
+            let vm = JsObject::new()
+                .with("id", format!("vm-seed-{kernel}"))
+                .with("kernel", kernel)
+                .with("locale", "en_US.UTF-8");
+            let res = write_slot_seed_files(
+                &cx,
+                &vm,
+                None,
+                &WriteOpts {
+                    existing_settings: Some(JsValue::Object(JsObject::new())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let senv = res.get("settings").and_then(|s| s.get("env")).unwrap();
+            assert_eq!(senv.get("LANG"), Some(&JsValue::from(want)), "{kernel}");
+            assert_eq!(senv.get("LC_ALL"), Some(&JsValue::from(want)), "{kernel}");
+            assert_eq!(
+                res.get("kin_seed").and_then(|s| s.get("locale")),
+                Some(&JsValue::from("en_US.UTF-8")),
+                "{kernel}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 
     #[test]
     fn build_slot_settings_env_strips_all_forbidden_self_probe_keys() {

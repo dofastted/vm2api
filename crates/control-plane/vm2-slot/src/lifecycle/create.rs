@@ -18,6 +18,9 @@
 
 use std::collections::BTreeSet;
 
+use crate::identity::custom_spec::{
+    ComputerSource, ComputerSpecStore, SourceRequest, SpecError, database_empty, database_supports,
+};
 use crate::jscompat_local::json::{JsObject, JsValue, js_trim};
 use crate::kind::{VmKind, is_crag_debian13_kernel, normalize_vm_kind, stamp_vm_kind};
 use crate::machine_spec::{
@@ -140,6 +143,11 @@ pub trait CreateEnv: Send + Sync {
     fn picked_proxy_state(&self, proxy_id: &str, owner: Option<&str>, role: &str) -> Option<bool>;
     /// The machine identity draws.
     fn random(&self) -> &dyn MachineRandom;
+    /// The `/specs` store a non-builtin `computer_source` resolves and pins through. `None` =
+    /// this host cannot build from user specs (the create is refused, never downgraded).
+    fn computer_specs(&self) -> Option<ComputerSpecStore> {
+        None
+    }
 }
 
 /// Who calls (`panelIdentity(req)` + the request flags the route reads).
@@ -208,6 +216,62 @@ pub fn kernel_for_index(i: u64) -> &'static str {
 }
 
 const INVALID_COMPUTER_OS: &str = "computer_os 必须是 macos、linux、windows 或 auto";
+const INVALID_COMPUTER_SOURCE: &str = "computer_source 必须是 builtin、user_db（共享真机数据库，别名 shared_db）、merged_prefer_user 或 custom_spec";
+
+fn spec_error(e: SpecError) -> StepError {
+    StepError::new(e.status, e.code, &e.message)
+}
+
+fn trimmed_id(v: Option<&JsValue>) -> Option<String> {
+    v.and_then(JsValue::as_str)
+        .map(|s| js_trim(s).to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// `computer_source` + `computer_spec_id` (`custom_spec`) / optional `computer_db_id` (database
+/// sources: the shared database, so absent or `shared`) of a create body (absent = builtin).
+pub fn parse_source_request(body: &JsObject) -> Result<SourceRequest, StepError> {
+    let source = match body.get("computer_source") {
+        None | Some(JsValue::Null) => ComputerSource::Builtin,
+        Some(JsValue::String(s)) if js_trim(s).is_empty() => ComputerSource::Builtin,
+        Some(JsValue::String(s)) => ComputerSource::parse(s)
+            .ok_or_else(|| bad(400, "invalid_computer_source", INVALID_COMPUTER_SOURCE))?,
+        Some(_) => return Err(bad(400, "invalid_computer_source", INVALID_COMPUTER_SOURCE)),
+    };
+    let req = SourceRequest {
+        source,
+        db_id: trimmed_id(body.get("computer_db_id")),
+        spec_id: trimmed_id(body.get("computer_spec_id")),
+    };
+    match source {
+        ComputerSource::CustomSpec if req.spec_id.is_none() => Err(bad(
+            400,
+            "computer_spec_required",
+            "所选规格来源需要 computer_spec_id（自定义规格）",
+        )),
+        _ => Ok(req),
+    }
+}
+
+/// Removes a slot's pinned spec copy unless the create got as far as the record.
+struct PinGuard {
+    store: Option<ComputerSpecStore>,
+    id: String,
+}
+
+impl PinGuard {
+    fn disarm(&mut self) {
+        self.store = None;
+    }
+}
+
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        if let Some(s) = &self.store {
+            s.unpin_slot(&self.id);
+        }
+    }
+}
 
 /// The concrete system of an `auto` slot: the 3-OS draw of its account-less
 /// machine profile (`fallbackSeed = id`), so the computer and the profile agree.
@@ -408,7 +472,48 @@ impl BodyFactory<'_> {
             ),
             Some(_) => return Err(bad(400, "invalid_computer_os", INVALID_COMPUTER_OS)),
         };
+        // `computer_source`: builtin (default, unchanged behaviour) or a user spec / database the
+        // caller may see. Resolved before the system so a spec's own `os` decides it.
+        let source_req = parse_source_request(body)?;
+        let custom = source_req.source != ComputerSource::Builtin;
+        let mut source_doc: Option<(ComputerSpecStore, serde_json::Value)> = None;
+        if custom {
+            if codex_create {
+                return Err(bad(
+                    400,
+                    "computer_source_unsupported",
+                    "GPT (Codex) 槽位只使用内置计算机，不支持自定义规格 / 共享真机数据库",
+                ));
+            }
+            let store = self.env.computer_specs().ok_or_else(|| {
+                bad(
+                    503,
+                    "computer_source_unavailable",
+                    "本机未启用自定义规格 / 共享真机数据库",
+                )
+            })?;
+            let doc = store.resolve(&source_req).map_err(spec_error)?;
+            source_doc = Some((store, doc));
+        }
+        let spec_os: Option<&'static str> = source_doc
+            .as_ref()
+            .filter(|_| source_req.source == ComputerSource::CustomSpec)
+            .and_then(|(_, d)| {
+                normalize_computer_os(d.get("os").and_then(serde_json::Value::as_str))
+            });
+        if let (Some(chosen), Some(spec)) = (computer_os_choice, spec_os) {
+            if chosen != "auto" && chosen != spec {
+                return Err(bad(
+                    400,
+                    "computer_os_mismatch",
+                    "模拟计算机系统与所选自定义规格的系统不一致",
+                ));
+            }
+        }
         let computer_os: Option<(&'static str, &'static str)> = (!codex_create).then(|| {
+            if let Some(os) = spec_os {
+                return (os, os);
+            }
             let mode = computer_os_choice
                 .or_else(|| normalize_computer_os(Some(&vm_cfg.default_computer_os)))
                 .unwrap_or(DEFAULT_COMPUTER_OS);
@@ -419,6 +524,13 @@ impl BodyFactory<'_> {
             };
             (mode, target)
         });
+        // `user_db` needs templates for the system; `merged_prefer_user` falls back to the
+        // bundled pool and records that (`computer_spec_snapshot.entries = 0`).
+        if let (Some((_, doc)), Some((_, target))) = (&source_doc, computer_os) {
+            if source_req.source == ComputerSource::UserDb && !database_supports(doc, target) {
+                return Err(spec_error(database_empty(target)));
+            }
+        }
         let requested_node_id = body
             .get("node_id")
             .filter(|v| v.truthy())
@@ -439,6 +551,15 @@ impl BodyFactory<'_> {
                     400,
                     "remote_unsupported",
                     "宿主机模式 Codex 槽位不支持放到集群节点，请改用 docker 运行时",
+                ));
+            }
+            if custom {
+                // Node agents build computers with their own kin-computer and no copy of the
+                // user's spec; refusing beats a builtin computer the caller did not ask for.
+                return Err(bad(
+                    400,
+                    "remote_unsupported",
+                    "集群节点暂不支持自定义规格 / 共享真机数据库，请在本机创建或改用内置真机池",
                 ));
             }
             let Some(cluster_port) = cluster else {
@@ -548,6 +669,19 @@ impl BodyFactory<'_> {
                 crate::slot_code::parse_vm_display_name(body.get("name").unwrap_or(&JsValue::Null))
                     .map_err(|m| bad(400, "invalid_name", m))?;
         }
+        // Pin the chosen spec / corpus for this slot before its computer is built from it.
+        let mut pin_guard = PinGuard {
+            store: None,
+            id: id.to_string(),
+        };
+        let mut source_snapshot: Option<JsValue> = None;
+        if let (Some((store, doc)), Some((_, target))) = (&source_doc, computer_os) {
+            let snap = store
+                .pin_for_slot(id, source_req.source, doc, target, &now_iso)
+                .map_err(spec_error)?;
+            pin_guard.store = Some(ComputerSpecStore::new(store.root()));
+            source_snapshot = Some(crate::json_bridge::from_serde(&snap));
+        }
         let generated: Option<JsObject> = if host_codex_create {
             None
         } else {
@@ -560,6 +694,10 @@ impl BodyFactory<'_> {
             if let Some((_, target)) = computer_os {
                 probe.set("computer_os", target);
                 probe.set("target_computer_os", target);
+            }
+            if let Some(snap) = &source_snapshot {
+                probe.set("computer_source", source_req.source.as_str());
+                probe.set("computer_spec_snapshot", snap.clone());
             }
             Some(self.env.computer_pack(&probe, live).map_err(|(c, m)| {
                 bad(
@@ -716,6 +854,20 @@ impl BodyFactory<'_> {
             vm.set("target_computer_os", target);
             // The profile follows the computer system from the first boot on.
             self.env.ensure_profile(&mut vm);
+        }
+        // Builtin records stay exactly as before (no new keys).
+        if let Some(snap) = &source_snapshot {
+            vm.set("computer_source", source_req.source.as_str());
+            match source_req.source {
+                ComputerSource::CustomSpec => {
+                    vm.set(
+                        "computer_spec_id",
+                        source_req.spec_id.as_deref().unwrap_or(""),
+                    );
+                }
+                _ => vm.set("computer_db_id", crate::identity::custom_spec::SHARED_DB_ID),
+            }
+            vm.set("computer_spec_snapshot", snap.clone());
         }
         if role == "user" {
             let o = owner_of(
@@ -916,6 +1068,7 @@ impl BodyFactory<'_> {
         } else {
             None
         };
+        pin_guard.disarm();
         Ok(BuiltRecord {
             record: vm,
             machine_id,
@@ -1048,8 +1201,15 @@ impl SlotLifecycle {
             .build_with_cluster(&id, idx, &live, self.deps.cluster.as_deref())
             .await?;
         if let Err(e) = self.write(&id, &built.record).await {
-            // Roll back: no record, no exit, id free again.
+            // Roll back: no record, no exit, no pinned spec copy, id free again.
             let _ = std::fs::remove_file(self.deps.store.record_path(&id));
+            if built.record.contains_key("computer_spec_snapshot") {
+                ComputerSpecStore::new(crate::identity::custom_spec::computer_specs_root(
+                    &self.deps.project_root,
+                    &self.deps.env,
+                ))
+                .unpin_slot(&id);
+            }
             self.deps.exit.release_create(&id);
             reservation.release();
             return Err(e);
@@ -1434,12 +1594,14 @@ mod codex_lifecycle_tests {
     struct TestCreateEnv {
         providers: Mutex<Vec<String>>,
         probes: Mutex<Vec<JsObject>>,
+        specs_root: Option<std::path::PathBuf>,
     }
     impl TestCreateEnv {
         fn new() -> Self {
             Self {
                 providers: Mutex::new(Vec::new()),
                 probes: Mutex::new(Vec::new()),
+                specs_root: None,
             }
         }
     }
@@ -1497,6 +1659,9 @@ mod codex_lifecycle_tests {
         }
         fn random(&self) -> &dyn MachineRandom {
             &SystemRandom
+        }
+        fn computer_specs(&self) -> Option<ComputerSpecStore> {
+            self.specs_root.as_ref().map(ComputerSpecStore::new)
         }
     }
 
@@ -2499,5 +2664,296 @@ mod codex_lifecycle_tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // ------------------------------------------------------------ computer_source on create
+
+    async fn build_as(
+        env: &TestCreateEnv,
+        role: &str,
+        user: Option<&str>,
+        body: JsObject,
+    ) -> Result<BuiltRecord, StepError> {
+        let f = BodyFactory {
+            body,
+            routing: JsValue::Object(JsObject::new()),
+            caller: Caller {
+                role: role.into(),
+                user_id: user.map(str::to_string),
+                ..Default::default()
+            },
+            env,
+            now_ms: 1_700_000_000_000,
+            defaults: CreateDefaults::default(),
+        };
+        f.build("vm-a-07", 7, &[]).await
+    }
+
+    #[tokio::test]
+    async fn create_records_each_computer_source_and_keeps_builtin_unchanged() {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-slot-create-src-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4).unwrap()
+        ));
+        let mut env = TestCreateEnv::new();
+        env.specs_root = Some(root.clone());
+        let store = ComputerSpecStore::new(&root);
+        let now = "2026-01-01T00:00:00.000Z";
+        let pc: &str =
+            include_str!("../../tests/fixtures/computer-corpus/pc_dmi_profiles.sample.json");
+        let mac: &str =
+            include_str!("../../tests/fixtures/computer-corpus/macos_machine_profiles.sample.json");
+        // User A fills in a spec; nothing is in the shared database yet.
+        let (spec, _) = store
+            .create_spec(
+                Some("u-a"),
+                &serde_json::json!({ "name": "Dell", "os": "windows", "hardware": {
+                    "manufacturer": "Dell Inc.", "product_name": "OptiPlex 7010",
+                    "cpu_model": "i5-13500", "ram_gb": 16 } }),
+                now,
+            )
+            .unwrap();
+        let id = |v: &serde_json::Value| v["id"].as_str().unwrap().to_string();
+        let s = |o: &JsObject, k: &str| o.get(k).and_then(JsValue::as_str).map(str::to_owned);
+
+        // builtin (absent or explicit) writes none of the new keys and pins nothing.
+        let plain = build_as(&env, "user", Some("u-a"), JsObject::new())
+            .await
+            .unwrap();
+        let explicit = build_as(
+            &env,
+            "user",
+            Some("u-a"),
+            JsObject::new().with("computer_source", "builtin"),
+        )
+        .await
+        .unwrap();
+        for b in [&plain, &explicit] {
+            for k in [
+                "computer_source",
+                "computer_spec_id",
+                "computer_db_id",
+                "computer_spec_snapshot",
+            ] {
+                assert!(b.record.get(k).is_none(), "{k} on a builtin record");
+            }
+        }
+        // Same record shape (random machine draws and the slot counter aside).
+        let keys = |o: &JsObject| o.keys().map(str::to_string).collect::<Vec<_>>();
+        assert_eq!(keys(&plain.record), keys(&explicit.record));
+        assert!(!root.join("slots").exists());
+
+        // The shared database is empty: user_db is a clear 400, merged falls back to builtin and
+        // records that it did.
+        let e = build_as(
+            &env,
+            "user",
+            Some("u-b"),
+            JsObject::new()
+                .with("computer_source", "user_db")
+                .with("computer_os", "linux"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (400, "computer_db_empty"));
+        let built = build_as(
+            &env,
+            "user",
+            Some("u-b"),
+            JsObject::new()
+                .with("computer_source", "merged_prefer_user")
+                .with("computer_os", "linux"),
+        )
+        .await
+        .unwrap();
+        let snap = built.record.get("computer_spec_snapshot").unwrap();
+        assert_eq!(snap.get("entries").and_then(JsValue::as_f64), Some(0.0));
+        assert!(snap.get("file").is_some_and(JsValue::is_null));
+
+        // A imports PC templates and B (another account) imports Mac templates: one database.
+        store
+            .import_database(Some("u-a"), &serde_json::json!({ "content": pc }), now)
+            .unwrap();
+        store
+            .import_database(Some("u-b"), &serde_json::json!({ "content": mac }), now)
+            .unwrap();
+
+        // custom_spec: B builds from A's spec; the spec's own system wins over the default.
+        let built = build_as(
+            &env,
+            "user",
+            Some("u-b"),
+            JsObject::new()
+                .with("computer_source", "custom_spec")
+                .with("computer_spec_id", id(&spec).as_str()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s(&built.record, "computer_source").as_deref(),
+            Some("custom_spec")
+        );
+        assert_eq!(s(&built.record, "computer_spec_id"), Some(id(&spec)));
+        assert_eq!(
+            s(&built.record, "target_computer_os").as_deref(),
+            Some("windows")
+        );
+        let snap = built.record.get("computer_spec_snapshot").unwrap();
+        assert_eq!(
+            snap.get("file").and_then(JsValue::as_str),
+            Some("spec.json")
+        );
+        assert!(root.join("slots/vm-a-07/spec.json").exists());
+        let probe = env.probes.lock().unwrap().last().cloned().unwrap();
+        assert_eq!(s(&probe, "computer_source").as_deref(), Some("custom_spec"));
+        // A conflicting explicit system is refused.
+        let e = build_as(
+            &env,
+            "user",
+            Some("u-a"),
+            JsObject::new()
+                .with("computer_source", "custom_spec")
+                .with("computer_spec_id", id(&spec).as_str())
+                .with("computer_os", "macos"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (400, "computer_os_mismatch"));
+
+        // user_db (and its shared_db alias) / merged_prefer_user against the shared database,
+        // with or without `computer_db_id: "shared"`.
+        let built = build_as(
+            &env,
+            "user",
+            Some("u-a"),
+            JsObject::new()
+                .with("computer_source", "shared_db")
+                .with("computer_os", "macos"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            s(&built.record, "computer_source").as_deref(),
+            Some("user_db")
+        );
+        assert_eq!(
+            s(&built.record, "computer_db_id").as_deref(),
+            Some("shared")
+        );
+        let snap = built.record.get("computer_spec_snapshot").unwrap();
+        assert_eq!(
+            snap.get("corpus_mode").and_then(JsValue::as_str),
+            Some("replace")
+        );
+        assert_eq!(
+            snap.get("file").and_then(JsValue::as_str),
+            Some("macos-corpus.json")
+        );
+        assert!(
+            !root.join("slots/vm-a-07/spec.json").exists(),
+            "the previous pin is replaced"
+        );
+        let built = build_as(
+            &env,
+            "admin",
+            None,
+            JsObject::new()
+                .with("computer_source", "merged_prefer_user")
+                .with("computer_db_id", "shared")
+                .with("computer_os", "linux"),
+        )
+        .await
+        .unwrap();
+        let snap = built.record.get("computer_spec_snapshot").unwrap();
+        assert_eq!(
+            snap.get("corpus_mode").and_then(JsValue::as_str),
+            Some("merge_prefer_custom")
+        );
+        assert_eq!(
+            snap.get("file").and_then(JsValue::as_str),
+            Some("pc-corpus.json")
+        );
+        assert_eq!(snap.get("entries").and_then(JsValue::as_f64), Some(3.0));
+
+        // Validation and placement.
+        for (body, status, code) in [
+            (
+                JsObject::new().with("computer_source", "nope"),
+                400,
+                "invalid_computer_source",
+            ),
+            (
+                JsObject::new().with("computer_source", 1.0),
+                400,
+                "invalid_computer_source",
+            ),
+            (
+                JsObject::new().with("computer_source", "custom_spec"),
+                400,
+                "computer_spec_required",
+            ),
+            (
+                JsObject::new()
+                    .with("computer_source", "user_db")
+                    .with("computer_db_id", "../x"),
+                404,
+                "not_found",
+            ),
+            (
+                JsObject::new()
+                    .with("computer_source", "custom_spec")
+                    .with("computer_spec_id", "../../x"),
+                404,
+                "not_found",
+            ),
+        ] {
+            let e = build_as(&env, "user", Some("u-a"), body).await.unwrap_err();
+            assert_eq!((e.status, e.code.as_str()), (status, code));
+        }
+        let e = build_as(
+            &env,
+            "admin",
+            None,
+            JsObject::new()
+                .with("computer_source", "user_db")
+                .with("computer_os", "linux")
+                .with("node_id", "node-2"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((e.status, e.code.as_str()), (400, "remote_unsupported"));
+        let e = build_as(
+            &env,
+            "admin",
+            None,
+            JsObject::new()
+                .with("platform", "openai")
+                .with("runtime_type", "docker")
+                .with("computer_source", "user_db"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(e.code, "computer_source_unsupported");
+        // A host without the store refuses instead of building a builtin computer.
+        let bare = TestCreateEnv::new();
+        let e = build_as(
+            &bare,
+            "user",
+            Some("u-a"),
+            JsObject::new()
+                .with("computer_source", "custom_spec")
+                .with("computer_spec_id", id(&spec).as_str()),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (e.status, e.code.as_str()),
+            (503, "computer_source_unavailable")
+        );
+        // Emptying the database leaves the pinned copy of the slot (last built: pc) alone.
+        store.clear_database(Some("u-a"), "all", now).unwrap();
+        assert!(root.join("slots/vm-a-07/pc-corpus.json").exists());
+        let _ = std::fs::remove_dir_all(root);
     }
 }

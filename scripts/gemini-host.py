@@ -7365,6 +7365,7 @@ class Host:
         self.state_file = self.directory / "environments.json"
         self.policy_file = self.directory / "runtime-policy.json"
         self.lock = threading.RLock()
+        self._admission_lock = threading.Lock()
         self._spawner = _Spawner()
         self.terminals = {}
         self.runs = {}
@@ -7387,6 +7388,7 @@ class Host:
         self.active_infers = {}
         self.last_inference = {}
         self._maintenance_draining = False
+        self._admission_change = None
         self._active_ops = 0
         self.runtime_policy = self._load_runtime_policy()
         self.network_scope = os.stat("/proc/self/ns/net").st_ino
@@ -10735,8 +10737,11 @@ class Host:
             updated = {**updated, "business_evidence_generation": secrets.token_hex(16)}
         private_json(self.state_file, {**self.environments, env["id"]: updated})
         self.last_inference.pop(env["id"], None)
-        env.clear()
-        env.update(updated)
+        # Keep the object identity used by live workers. Admission must see
+        # either version, never the empty mapping between these two operations.
+        with self._admission_lock:
+            env.clear()
+            env.update(updated)
 
     def _sync_account_meta_into_computer_profile(self, env, *, fallback_account=None):
         cp = env.get("computer_profile")
@@ -14197,10 +14202,7 @@ class Host:
 
     def request(self, operation, body):
         if operation == "infer-admit":
-            with self.lock:
-                self._reject_if_maintenance_draining()
-                self._check_admission_locked(self.environments.get(body.get("id")))
-                return {"allowed": True}
+            return self._infer_admit(body.get("id"))
         if operation == "infer-target":
             return self._resolve_infer_target(body)
         if operation == "usage-probe":
@@ -14237,7 +14239,39 @@ class Host:
             if env_to_warm is not None:
                 self._prewarm_license_cache_unlocked([env_to_warm], allow_swr=False)
         with self.lock:
-            return self._locked_request(operation, body)
+            # These operations can stop a worker before changing auth_state. Writers
+            # are serialized here, so only the affected environment needs a fence.
+            if operation not in ("logout", "delete", "disable", "authorize-rt", "onboarding-reset", "license-clear", "proxy-bind"):
+                return self._locked_request(operation, body)
+            with self._admission_lock:
+                self._admission_change = body.get("id")
+            try:
+                return self._locked_request(operation, body)
+            finally:
+                with self._admission_lock:
+                    self._admission_change = None
+
+    def _infer_admit(self, identifier):
+        # Cleanup can spend 500 ms per worker in health I/O under the global lock.
+        # Sample only the live gates. Reject a concurrent environment replacement or
+        # onboarding reset instead of caching an authorization across requests.
+        started = time.monotonic()
+        try:
+            if not isinstance(identifier, str):
+                raise Failure(409, "gemini_environment_conflict")
+            with self._admission_lock:
+                self._reject_if_maintenance_draining()
+                if self._admission_change == identifier:
+                    raise Failure(409, "gemini_operation_busy")
+                env = self.environments.get(identifier)
+                self._check_admission_locked(env)
+                if self.environments.get(identifier) is not env:
+                    raise Failure(409, "gemini_environment_conflict")
+            return {"allowed": True}
+        finally:
+            elapsed_ms = int((time.monotonic() - started) * 1000)
+            if elapsed_ms >= 100:
+                print(f"Gemini host op=infer-admit reason=slow_admission elapsed_ms={elapsed_ms}", file=sys.stderr)
 
     def _reject_if_maintenance_draining(self):
         if getattr(self, "_maintenance_draining", False):
@@ -14273,7 +14307,8 @@ class Host:
         }
 
     def _maintenance_drain(self, active=True):
-        self._maintenance_draining = bool(active)
+        with self._admission_lock:
+            self._maintenance_draining = bool(active)
         stopped_idle = 0
         if self._maintenance_draining:
             active_infers_map = getattr(self, "active_infers", {}) or {}
@@ -14306,7 +14341,8 @@ class Host:
         }
 
     def _maintenance_interrupt(self):
-        self._maintenance_draining = True
+        with self._admission_lock:
+            self._maintenance_draining = True
         interrupted_infers = 0
         interrupted_runs = 0
         interrupted_terminals = 0

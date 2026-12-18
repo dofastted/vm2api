@@ -105,7 +105,10 @@ impl Usage {
             client: KernelClient::default(),
             crs_mock: rt.crs_mock_flag(),
         });
-        let host = Arc::new(ProbeHostImpl { rt });
+        let host = Arc::new(ProbeHostImpl {
+            rt,
+            codex_quota: std::sync::OnceLock::new(),
+        });
         Arc::new(Self {
             cache: Arc::new(UsageCache::production()),
             active: Arc::new(ActiveUsageQuery::default()),
@@ -404,8 +407,18 @@ impl UsagePorts for ProbePorts {
 
 // ------------------------------------------------------------------------------------------- host
 
+/// `queryOpenaiQuota({ vmId, rotate: true, ... })` for `buildProbeOne`'s GPT branch: the panel's
+/// `openai-quota/refresh` hop (`cp_routes::vm_codex::query_openai_quota_for_slot`), bound once
+/// the routes state exists.
+pub type CodexQuotaQuery = Arc<
+    dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send>>
+        + Send
+        + Sync,
+>;
+
 pub struct ProbeHostImpl {
     pub rt: Arc<P6Runtime>,
+    pub codex_quota: std::sync::OnceLock<CodexQuotaQuery>,
 }
 
 impl ProbeHostImpl {
@@ -874,6 +887,30 @@ impl ProbeHost for ProbeHostImpl {
     fn now_ms(&self) -> i64 {
         now_ms()
     }
+
+    fn is_codex_vm(&self, vm: &Value) -> bool {
+        vm2_schedcfg::codex::is_codex_vm(vm)
+    }
+
+    async fn query_openai_quota(&self, id: &str) -> Value {
+        match self.codex_quota.get() {
+            Some(q) => q(id.to_owned()).await,
+            None => json!({
+                "ok": false,
+                "status": 503,
+                "error": "openai_quota_unwired",
+                "message": "GPT quota probe not attached",
+            }),
+        }
+    }
+
+    fn record_last_probe(&self, id: &str, probe: &Value) {
+        if self.rt.accounts.quota.account(id).is_none() {
+            let row = self.rt.accounts.ensure(id, None, None);
+            self.rt.accounts.quota.load(row);
+        }
+        self.rt.accounts.quota.record_last_probe(id, probe);
+    }
 }
 
 // ------------------------------------------------------------------------------------------- monitor
@@ -888,21 +925,27 @@ impl UsageMonitorHost for MonitorHost {
         let Some(u) = self.usage.upgrade() else {
             return Vec::new();
         };
+        let root = &u.host.rt.slots.project_root;
         u.host
             .rt
             .slots
             .records()
             .iter()
             .map(|o| {
-                vm2_slot::json_bridge::to_serde(&vm2_slot::jscompat_local::json::JsValue::Object(
-                    o.clone(),
-                ))
+                let mut vm = vm2_slot::json_bridge::to_serde(
+                    &vm2_slot::jscompat_local::json::JsValue::Object(o.clone()),
+                );
+                codex_target_presence(root, &mut vm);
+                vm
             })
             .collect()
     }
 
     fn account_for_vm(&self, vm: &Value) -> Option<Value> {
         let u = self.usage.upgrade()?;
+        if vm2_schedcfg::codex::is_codex_vm(vm) {
+            return Some(codex_account_for_usage_probe(vm, now_ms() as f64));
+        }
         for k in [
             vm.get("claude").and_then(|c| c.get("account_uuid")),
             vm.get("account_uuid"),
@@ -929,6 +972,11 @@ impl UsageMonitorHost for MonitorHost {
             return false;
         };
         let id = vm.get("id").and_then(Value::as_str).unwrap_or("");
+        if vm2_schedcfg::codex::is_codex_vm(vm) {
+            // `hasLiveStickyForNode('codex_vm:<id>')`: a pinned Codex slot burns its windows
+            // mid-window, so it needs the same `stale_sec` coverage Claude slots get.
+            return u.host.rt.codex_sticky_active(id);
+        }
         let acct = account
             .and_then(|a| a.get("account_id"))
             .or_else(|| vm.get("claude").and_then(|c| c.get("account_uuid")))
@@ -949,6 +997,123 @@ impl UsageMonitorHost for MonitorHost {
 
     fn ipv6_enabled(&self) -> bool {
         false
+    }
+}
+
+/// `summarizeVm(vm).has_token` / `has_refresh` for a Codex record (the monitor's `listVms` reads
+/// summaries; a raw Codex record keeps its tokens in `codex-credentials.json`, so without this
+/// `isUsageProbeTarget` never selects a GPT slot).
+fn codex_target_presence(project_root: &std::path::Path, vm: &mut Value) {
+    if !vm2_schedcfg::codex::is_codex_vm(vm) {
+        return;
+    }
+    let (has_token, has_refresh) =
+        crate::cp_routes::vm_codex::codex_credential_presence(project_root, vm);
+    if let Some(m) = vm.as_object_mut() {
+        m.insert("has_token".into(), json!(has_token));
+        m.insert("has_refresh".into(), json!(has_refresh));
+    }
+}
+
+/// server.mjs `accountForVm` Codex branch: `{ vm_id, unified: codexUnifiedForUsageProbe(
+/// vm.codex_usage) }` (the summary's `codex_usage` is `buildCodexUsageView(extra || usage)`).
+fn codex_account_for_usage_probe(vm: &Value, now: f64) -> Value {
+    let codex = vm.get("codex");
+    let extra = codex
+        .and_then(|c| c.get("extra"))
+        .filter(|e| e.as_object().is_some_and(|m| !m.is_empty()));
+    let source = extra.or_else(|| codex.and_then(|c| c.get("usage")));
+    json!({
+        "vm_id": vm.get("id").cloned().unwrap_or(Value::Null),
+        "unified": vm2_schedcfg::codex::codex_unified_for_usage_probe(source, now),
+    })
+}
+
+#[cfg(test)]
+mod codex_monitor_tests {
+    use super::*;
+
+    const NOW: i64 = 1_800_000_000_000;
+
+    #[test]
+    fn codex_account_projects_reset_boundaries_and_sample_clock() {
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "codex": { "extra": {
+                "codex_usage_updated_at": "2027-01-15T04:00:00.000Z",
+                "codex_primary_used_percent": 37, "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": "2027-01-15T06:00:00.000Z",
+                "codex_secondary_used_percent": 12, "codex_secondary_window_minutes": 10080,
+                "codex_secondary_reset_at": "2027-01-18T00:00:00.000Z",
+            } },
+        });
+        let acc = codex_account_for_usage_probe(&vm, NOW as f64);
+        assert_eq!(acc["vm_id"], json!("vm-cx"));
+        let u = &acc["unified"];
+        assert_eq!(
+            u["headers"]["sampled_at"],
+            json!("2027-01-15T04:00:00.000Z")
+        );
+        assert_eq!(
+            u["headers"]["5h"]["reset"],
+            json!("2027-01-15T06:00:00.000Z")
+        );
+        assert_eq!(
+            u["headers"]["7d"]["reset"],
+            json!("2027-01-18T00:00:00.000Z")
+        );
+        assert_eq!(u["last_probe"]["at"], json!("2027-01-15T04:00:00.000Z"));
+    }
+
+    #[test]
+    fn codex_slot_with_credentials_file_is_a_usage_probe_target() {
+        let dir = std::env::temp_dir().join(format!("usage-codex-target-{}", std::process::id()));
+        let slot = dir.join("vms").join("vm-cx");
+        std::fs::create_dir_all(&slot).unwrap();
+        std::fs::write(
+            slot.join("codex-credentials.json"),
+            r#"{"accounts":[{"access_token":"a","refresh_token":"r"}]}"#,
+        )
+        .unwrap();
+        let mut vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "status": "running",
+            "proxy": { "id": "px-local" },
+            "codex": {},
+        });
+        assert!(!vm2_oauth::usage_monitor::is_usage_probe_target(&vm, false));
+        codex_target_presence(&dir, &mut vm);
+        assert_eq!(vm["has_token"], json!(true));
+        assert!(vm2_oauth::usage_monitor::is_usage_probe_target(&vm, false));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_slot_past_its_5h_reset_is_due_for_a_probe() {
+        let vm = json!({
+            "id": "vm-cx",
+            "platform": "openai",
+            "codex": { "extra": {
+                "codex_usage_updated_at": "2027-01-15T00:00:00.000Z",
+                "codex_primary_used_percent": 100, "codex_primary_window_minutes": 300,
+                "codex_primary_reset_at": "2027-01-15T03:00:00.000Z",
+                "codex_secondary_used_percent": 12, "codex_secondary_window_minutes": 10080,
+                "codex_secondary_reset_at": "2027-01-18T00:00:00.000Z",
+            } },
+        });
+        let now = vm2_oauth::js::date_parse("2027-01-15T04:00:00.000Z").unwrap() as f64;
+        let acc = codex_account_for_usage_probe(&vm, now);
+        let (due, reason) = vm2_oauth::usage_monitor::is_usage_probe_due(
+            &acc,
+            now,
+            Some(300_000.0),
+            false,
+            Some(&vm),
+        );
+        assert!(due, "{reason}");
+        assert_eq!(reason, "extra_window_elapsed");
     }
 }
 

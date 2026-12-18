@@ -17,7 +17,8 @@ use crate::env::SlotEnv;
 use crate::jscompat_local::json::{self as jsjson, JsObject, JsValue, js_trim};
 use crate::jscompat_local::path as jspath;
 use crate::kind::{
-    DEFAULT_SLOT_USER, ModeOpts, is_kvm_runtime, is_valid_slot_username, slot_home, slot_user,
+    DEFAULT_SLOT_USER, ModeOpts, guest_safe_locale, is_kvm_runtime, is_valid_slot_username,
+    slot_home, slot_user, str_or_empty,
 };
 use crate::machine_profile::valid_timezone;
 
@@ -189,7 +190,10 @@ pub fn sync_slot_identity_timezone_and_preset(
             _ => None,
         }
     });
-    let next = sanitize_slot_preset_object(existing.as_ref(), &zone, &locale, telemetry);
+    // The preset's `LANG` / `LC_ALL` override the guest process env, so they carry the
+    // locale the guest image can load; `locale` (returned below) stays the slot's tag.
+    let env_locale = guest_safe_locale(&str_or_empty(vm.get("kernel")), &locale);
+    let next = sanitize_slot_preset_object(existing.as_ref(), &zone, &env_locale, telemetry);
     let next_raw = format!("{}\n", jsjson::stringify_pretty(&JsValue::Object(next)));
     let preset_changed = prev_raw != next_raw;
     if preset_changed || !Path::new(&preset_path).exists() {
@@ -506,6 +510,65 @@ mod runtime_etc_tests {
                 .unwrap()
                 .is_file()
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The preset's `LANG` / `LC_ALL` follow what the guest image can load (bash warns
+    /// `setlocale: LC_ALL: cannot change locale` otherwise); the slot's locale tag is kept.
+    #[test]
+    fn preset_locale_env_is_guest_safe_and_slot_locale_is_kept() {
+        let root = std::env::temp_dir().join(format!(
+            "vm2-preset-locale-{}-{}",
+            std::process::id(),
+            crate::util::random_hex(4).unwrap()
+        ));
+        let root_s = root.to_string_lossy().to_string();
+        let opts = PresetOpts {
+            zoneinfo_root: Some("/nonexistent-zoneinfo".into()),
+            ..PresetOpts::default()
+        };
+        for (i, (kernel, locale, want)) in [
+            ("debian-12", "en_US.UTF-8", "C.UTF-8"),
+            ("ubuntu-24.04", "en_US.UTF-8", "C.UTF-8"),
+            ("archlinux", "zh_CN.UTF-8", "C.UTF-8"),
+            ("fedora-41", "ja_JP.UTF-8", "C.UTF-8"),
+            ("crag-debian13", "en_US.UTF-8", "en_US.UTF-8"),
+            ("crag-debian13", "ja_JP.UTF-8", "C.UTF-8"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = format!("vm-loc-{i}");
+            let vm = JsValue::Object(
+                JsObject::new()
+                    .with("id", id.as_str())
+                    .with("kernel", kernel)
+                    .with("timezone", "UTC")
+                    .with("locale", locale),
+            );
+            let comp = fingerprint_dir(&root_s, &id);
+            fs::create_dir_all(&comp).unwrap();
+            fs::write(jspath::join(&[&comp, "macos_persona.json"]), "{}").unwrap();
+            let out = sync_slot_identity_timezone_and_preset(&root_s, &vm, &opts);
+            assert_eq!(out.get("locale"), Some(&JsValue::from(locale)), "{kernel}");
+            for rel in [
+                "system/etc/claude-code/managed-settings.d/10-slot-preset.json",
+                "system/Library/Application Support/ClaudeCode/managed-settings.d/10-slot-preset.json",
+            ] {
+                let raw = fs::read_to_string(jspath::join(&[&comp, rel])).unwrap();
+                let env = jsjson::parse(&raw).unwrap().get("env").cloned().unwrap();
+                assert_eq!(
+                    env.get("LANG"),
+                    Some(&JsValue::from(want)),
+                    "{kernel} {rel}"
+                );
+                assert_eq!(
+                    env.get("LC_ALL"),
+                    Some(&JsValue::from(want)),
+                    "{kernel} {rel}"
+                );
+            }
+        }
         let _ = fs::remove_dir_all(&root);
     }
 

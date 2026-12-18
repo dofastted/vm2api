@@ -1,6 +1,7 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
+import { meQueryOptions } from '@/features/auth/queries'
 import { routingQueryOptions } from '@/features/settings/queries'
 import { resolveCreateVmDefaults } from '@/features/vm/create-vm-form'
 import { normalizeVmConfig } from '@/features/vm/machine-spec'
@@ -101,6 +102,8 @@ describe('resolveCreateVmDefaults (Create & Import prefill)', () => {
 describe('SpecsPage slot defaults UI', () => {
   it('renders platform/dataplane, system/environment groups and right-rail summary', () => {
     const qc = new QueryClient()
+    // The global defaults form is the admin view of /specs.
+    qc.setQueryData(meQueryOptions().queryKey, { user: 'admin', role: 'admin' })
     qc.setQueryData(routingQueryOptions().queryKey, {
       vm: {
         default_platform: 'anthropic',

@@ -1986,6 +1986,7 @@ async fn handle_codex_files_upload_inner(
             &parts.headers,
             crate::p2_routes::ActionAcquireSpec {
                 request_id: req_id.clone(),
+                codex_body: None,
                 attempt_no: attempt_idx as u32,
                 model_family: ModelFamily::Openai,
                 protocol: "openai.files",
@@ -2404,6 +2405,7 @@ async fn handle_codex_realtime_create_inner(
             &parts.headers,
             crate::p2_routes::ActionAcquireSpec {
                 request_id: req_id.clone(),
+                codex_body: None,
                 attempt_no: attempt_idx as u32,
                 model_family: ModelFamily::Openai,
                 protocol: "openai.realtime",

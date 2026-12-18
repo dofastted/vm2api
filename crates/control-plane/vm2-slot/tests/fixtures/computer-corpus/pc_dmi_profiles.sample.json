@@ -1,0 +1,275 @@
+[
+ {
+  "profile_id": "Desktop/Dell/OptiPlex/OptiPlex 7010 SFF/D7010SFF",
+  "category": "Desktop",
+  "vendor_key": "dell",
+  "smbios_version": "3.5",
+  "bios": {
+   "Vendor": "Dell Inc.",
+   "Version": "1.11.0",
+   "Release Date": "11/02/2023",
+   "BIOS Revision": "1.11"
+  },
+  "system": {
+   "Manufacturer": "Dell Inc.",
+   "Product Name": "OptiPlex SFF 7010",
+   "Version": "A01",
+   "SKU Number": "0BDF",
+   "Family": "OptiPlex"
+  },
+  "baseboard": {
+   "Manufacturer": "Dell Inc.",
+   "Product Name": "0P03K2",
+   "Version": "A00",
+   "Location In Chassis": "Chassis Interior"
+  },
+  "chassis": {
+   "Manufacturer": "Dell Inc.",
+   "Type": "Low Profile Desktop",
+   "Version": "A01",
+   "SKU Number": "0BDF-SFF"
+  },
+  "processor": {
+   "Socket Designation": "LGA1700",
+   "Manufacturer": "Intel(R) Corporation",
+   "Version": "13th Gen Intel(R) Core(TM) i5-13500",
+   "Part Number": "BX8071513500",
+   "cpu_family_num": 6,
+   "cpu_model_num": 191,
+   "cpu_stepping_num": 2,
+   "core_count_num": 14,
+   "thread_count_num": 20,
+   "max_speed_mhz": 4800,
+   "current_speed_mhz": 2500,
+   "cpuid_vendor": "GenuineIntel",
+   "cpu_model_id": "13th Gen Intel(R) Core(TM) i5-13500"
+  },
+  "mem_array_max_gb": 64,
+  "mem_devices": [
+   {
+    "Size": "16 GB",
+    "Locator": "DIMM1",
+    "Bank Locator": "BANK 0",
+    "Type": "DDR4",
+    "Speed": "3200 MT/s",
+    "Manufacturer": "SK Hynix",
+    "Part Number": "HMAA2GU6CJR8N-XN"
+   },
+   {
+    "Size": "16 GB",
+    "Locator": "DIMM2",
+    "Bank Locator": "BANK 2",
+    "Type": "DDR4",
+    "Speed": "3200 MT/s",
+    "Manufacturer": "SK Hynix",
+    "Part Number": "HMAA2GU6CJR8N-XN"
+   }
+  ],
+  "disk_hint": {
+   "bus": "nvme",
+   "model": "PC801 NVMe SK hynix 512GB",
+   "firmware": "HPS0"
+  },
+  "acpi": {
+   "oem_id": "DELL",
+   "oem_table_id": "CBX3"
+  },
+  "os_release": {
+   "id": "ubuntu",
+   "name": "Ubuntu",
+   "version_id": "24.04",
+   "version": "24.04.2 LTS (Noble Numbat)",
+   "version_codename": "noble",
+   "pretty_name": "Ubuntu 24.04.2 LTS",
+   "id_like": "debian",
+   "home_url": "https://www.ubuntu.com/"
+  },
+  "kernel_profile": {
+   "release": "6.8.0-57-generic",
+   "version": "#59-Ubuntu SMP PREEMPT_DYNAMIC Sat Mar 15 17:40:59 UTC 2025",
+   "proc_mid": "(buildd@lcy02-amd64-087) (x86_64-linux-gnu-gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42)"
+  }
+ },
+ {
+  "profile_id": "Mini Pc/Dell/OptiPlex/OptiPlex 3090 Micro/D3090MFF",
+  "category": "Mini PC",
+  "vendor_key": "dell",
+  "smbios_version": "3.3",
+  "bios": {
+   "Vendor": "Dell Inc.",
+   "Version": "2.14.0",
+   "Release Date": "08/15/2023",
+   "BIOS Revision": "2.14"
+  },
+  "system": {
+   "Manufacturer": "Dell Inc.",
+   "Product Name": "OptiPlex 3090 Micro",
+   "Version": "A00",
+   "SKU Number": "0A61",
+   "Family": "OptiPlex"
+  },
+  "baseboard": {
+   "Manufacturer": "Dell Inc.",
+   "Product Name": "0H4J7C",
+   "Version": "A00",
+   "Location In Chassis": "System Board"
+  },
+  "chassis": {
+   "Manufacturer": "Dell Inc.",
+   "Type": "Mini PC",
+   "Version": "A00",
+   "SKU Number": "0A61-MFF"
+  },
+  "processor": {
+   "Socket Designation": "LGA1200",
+   "Manufacturer": "Intel(R) Corporation",
+   "Version": "Intel(R) Core(TM) i5-10500T CPU @ 2.30GHz",
+   "Part Number": "CM8070104290311",
+   "cpu_family_num": 6,
+   "cpu_model_num": 165,
+   "cpu_stepping_num": 3,
+   "core_count_num": 6,
+   "thread_count_num": 12,
+   "max_speed_mhz": 3800,
+   "current_speed_mhz": 2300,
+   "cpuid_vendor": "GenuineIntel",
+   "cpu_model_id": "Intel(R) Core(TM) i5-10500T CPU @ 2.30GHz"
+  },
+  "mem_array_max_gb": 64,
+  "mem_devices": [
+   {
+    "Size": "8 GB",
+    "Locator": "DIMM A",
+    "Bank Locator": "BANK 0",
+    "Type": "DDR4",
+    "Speed": "2666 MT/s",
+    "Manufacturer": "Micron",
+    "Part Number": "8ATF1G64HZ-3G2J1"
+   },
+   {
+    "Size": "8 GB",
+    "Locator": "DIMM B",
+    "Bank Locator": "BANK 2",
+    "Type": "DDR4",
+    "Speed": "2666 MT/s",
+    "Manufacturer": "Micron",
+    "Part Number": "8ATF1G64HZ-3G2J1"
+   }
+  ],
+  "disk_hint": {
+   "bus": "nvme",
+   "model": "KBG40ZNS256G NVMe KIOXIA 256GB",
+   "firmware": "10410105"
+  },
+  "acpi": {
+   "oem_id": "DELL",
+   "oem_table_id": "CBX3"
+  },
+  "os_release": {
+   "id": "ubuntu",
+   "name": "Ubuntu",
+   "version_id": "24.04",
+   "version": "24.04.1 LTS (Noble Numbat)",
+   "version_codename": "noble",
+   "pretty_name": "Ubuntu 24.04.1 LTS",
+   "id_like": "debian",
+   "home_url": "https://www.ubuntu.com/"
+  },
+  "kernel_profile": {
+   "release": "6.11.0-19-generic",
+   "version": "#19-Ubuntu SMP PREEMPT_DYNAMIC Fri Feb 14 13:18:22 UTC 2025",
+   "proc_mid": "(buildd@lcy02-amd64-043) (x86_64-linux-gnu-gcc-13 (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0, GNU ld (GNU Binutils for Ubuntu) 2.42)"
+  }
+ },
+ {
+  "profile_id": "Workstation/Dell/Precision/Precision 3660 Tower/DP3660T",
+  "category": "Workstation",
+  "vendor_key": "dell",
+  "smbios_version": "3.5",
+  "bios": {
+   "Vendor": "Dell Inc.",
+   "Version": "2.12.1",
+   "Release Date": "12/18/2023",
+   "BIOS Revision": "2.12"
+  },
+  "system": {
+   "Manufacturer": "Dell Inc.",
+   "Product Name": "Precision 3660",
+   "Version": "A02",
+   "SKU Number": "0B27",
+   "Family": "Precision"
+  },
+  "baseboard": {
+   "Manufacturer": "Dell Inc.",
+   "Product Name": "0PR88G",
+   "Version": "A01",
+   "Location In Chassis": "Mainboard Bay"
+  },
+  "chassis": {
+   "Manufacturer": "Dell Inc.",
+   "Type": "Tower",
+   "Version": "A02",
+   "SKU Number": "0B27-TWR"
+  },
+  "processor": {
+   "Socket Designation": "LGA1700",
+   "Manufacturer": "Intel(R) Corporation",
+   "Version": "13th Gen Intel(R) Core(TM) i7-13700K",
+   "Part Number": "BX8071513700K",
+   "cpu_family_num": 6,
+   "cpu_model_num": 183,
+   "cpu_stepping_num": 1,
+   "core_count_num": 16,
+   "thread_count_num": 24,
+   "max_speed_mhz": 5400,
+   "current_speed_mhz": 3400,
+   "cpuid_vendor": "GenuineIntel",
+   "cpu_model_id": "13th Gen Intel(R) Core(TM) i7-13700K"
+  },
+  "mem_array_max_gb": 128,
+  "mem_devices": [
+   {
+    "Size": "32 GB",
+    "Locator": "DIMM1",
+    "Bank Locator": "BANK 0",
+    "Type": "DDR5",
+    "Speed": "4800 MT/s",
+    "Manufacturer": "Samsung",
+    "Part Number": "M323R4GA3BB0-CQKOD"
+   },
+   {
+    "Size": "32 GB",
+    "Locator": "DIMM2",
+    "Bank Locator": "BANK 2",
+    "Type": "DDR5",
+    "Speed": "4800 MT/s",
+    "Manufacturer": "Samsung",
+    "Part Number": "M323R4GA3BB0-CQKOD"
+   }
+  ],
+  "disk_hint": {
+   "bus": "nvme",
+   "model": "PM9A1 NVMe Samsung 1024GB",
+   "firmware": "GXA7801Q"
+  },
+  "acpi": {
+   "oem_id": "DELL",
+   "oem_table_id": "CBX3"
+  },
+  "os_release": {
+   "id": "ubuntu",
+   "name": "Ubuntu",
+   "version_id": "22.04",
+   "version": "22.04.5 LTS (Jammy Jellyfish)",
+   "version_codename": "jammy",
+   "pretty_name": "Ubuntu 22.04.5 LTS",
+   "id_like": "debian",
+   "home_url": "https://www.ubuntu.com/"
+  },
+  "kernel_profile": {
+   "release": "6.8.0-52-generic",
+   "version": "#53~22.04.1-Ubuntu SMP PREEMPT_DYNAMIC Wed Jan 15 19:18 UTC",
+   "proc_mid": "(buildd@lcy02-amd64-061) (x86_64-linux-gnu-gcc-12 (Ubuntu 12.3.0-1ubuntu1~22.04) 12.3.0, GNU ld (GNU Binutils for Ubuntu) 2.38)"
+  }
+ }
+]

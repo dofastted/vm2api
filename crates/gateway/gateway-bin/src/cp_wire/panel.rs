@@ -1292,6 +1292,15 @@ pub fn build(i: PanelInputs<'_>) -> PanelParts {
     }));
     i.p6r.attach(&mut slots_svc);
     slots_svc.monitor_runtime = Some(i.monitors.clone());
+    // `/specs` user specs and databases: the same directory the create path pins from.
+    slots_svc.computer_specs = Some(Arc::new(
+        vm2_slot::identity::custom_spec::ComputerSpecStore::new(
+            vm2_slot::identity::custom_spec::computer_specs_root(
+                &i.slots.identity.project_root,
+                &i.slots.identity.env,
+            ),
+        ),
+    ));
     let slots_svc = Arc::new(slots_svc);
 
     // P8 CRAG subscription, licenses, kernels, and shop (Claude + Gemini).

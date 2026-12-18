@@ -40,6 +40,7 @@ pub(super) struct PreDispatchIngressState {
     pub(super) gap_config: GoogleAiPlanConfig,
     pub(super) origin_pool_id: PoolId,
     pub(super) effective_device_id: Option<CompactString>,
+    pub(super) machine_id: Option<CompactString>,
     pub(super) inbound_body_json_arc: Option<Arc<Value>>,
     pub(super) caller_identity: Option<Arc<CcIdentity>>,
     pub(super) effective_pre_session_id: Option<CompactString>,
@@ -105,6 +106,7 @@ impl FailoverRunner {
         cancel_state.requested_model = facts.requested_model.clone();
         cancel_state.stream = facts.stream;
         cancel_state.session_key = facts.session_key.clone();
+        cancel_state.parsed_inbound = Some(Arc::clone(&parsed_inbound));
         let panel_diagnostics = is_panel_diagnostics_request(&ctx.api_key, &ctx.headers);
 
         // Step 1b: Resolve target model family & origin pool (Fail-Closed on unknown model without bound pool).
@@ -504,6 +506,16 @@ impl FailoverRunner {
                     effective_device_id = Some(CompactString::from(dev));
                 }
             }
+        }
+        let mut machine_id = None;
+        if model_family == ModelFamily::Openai {
+            let identity = crate::CodexInboundIdentity::resolve(
+                &ctx.headers,
+                parsed_inbound.raw_json().unwrap_or(&Value::Null),
+                effective_device_id.as_deref(),
+            );
+            effective_device_id = identity.device_id;
+            machine_id = identity.machine_id;
         }
 
         // Step 1c1d: When global `health_probe.cache_default` is enabled, short-circuit probes
@@ -1076,11 +1088,12 @@ impl FailoverRunner {
             extract_inbound_parent_session_id(&ctx.headers, inbound_body_json);
         let is_anthropic_count_tokens =
             ctx.endpoint_kind == InboundEndpointKind::AnthropicCountTokens;
+        let machine_id = machine_id.or_else(|| effective_device_id.clone());
         let sched_identity = resolve_unified_scheduler_identity(
             ctx,
             &facts,
             &origin_pool_id,
-            effective_device_id.as_ref(),
+            machine_id.as_ref(),
             inbound_body_json,
             inbound_parent_session_id.as_ref(),
             is_anthropic_count_tokens,
@@ -1199,6 +1212,7 @@ impl FailoverRunner {
                 gap_config,
                 origin_pool_id,
                 effective_device_id,
+                machine_id,
                 inbound_body_json_arc,
                 caller_identity,
                 effective_pre_session_id,

@@ -3845,6 +3845,7 @@ export function createGeminiScheduler({
   streamSilenceGraceMs = STREAM_SILENCE_GRACE_MS,
   thinkingCommitGraceMs: defaultThinkingCommitGraceMs = undefined,
   listCacheTtlMs = callHost === callGeminiHost ? 2000 : 0,
+  logger = { info: (entry) => console.info(JSON.stringify(entry)) },
   directClient = undefined,
   initialEnvironments = null,
   now = () => Date.now(),
@@ -4696,89 +4697,15 @@ export function createGeminiScheduler({
     return node.permanent_unschedulable === true
   }
 
-  /**
-   * Lift recoverable cooldowns after a healthy account check. A permanently banned account still
-   * answers passive metadata/quota checks with `state: 'ok'`, and active quota (`quota_exhausted` /
-   * `rate_limit_429`) or runtime inference (`http_5xx` / `timeout`) cooldowns must not be wiped by
-   * a passive metadata poll; preserve them until natural expiry, real inference recovery, or
-   * explicit operator unrest, while still allowing verified `auth_error` (e.g. `VALIDATION_REQUIRED`
-   * after verification) to recover.
-   */
-  async function unrestAfterHealthyCheck(envId) {
+  // A metadata snapshot cannot prove inference recovery. Even a scoped unrest
+  // can race a new data-plane lock between the snapshot and the admin RPC.
+  async function auditHealthyCheck(envId) {
     const node = await readAuthoritativeLiveNode(envId)
-    if (!node || node.permanent_unschedulable === true) return
-    const unschedReason = String(node.unschedulable_reason || '')
-      .trim()
-      .toLowerCase()
-    const unavailReasons = Array.isArray(node.unavailable_reasons)
-      ? node.unavailable_reasons.map((r) =>
-          String(r || '')
-            .trim()
-            .toLowerCase(),
-        )
-      : []
-    if (
-      unschedReason === 'account_tos_disabled' ||
-      unschedReason === 'account_suspended' ||
-      unavailReasons.includes('permanent_ban')
-    ) {
-      return
-    }
-    const tsNow = now()
-    const cooldownReason = String(node.node_cooldown_reason || node.cooldown_reason || '')
-      .trim()
-      .toLowerCase()
-    const cooldownLeftMs = Number(node.cooldown_left_ms) || 0
-    const cooldownUntilMs = Number(node.node_cooldown_until_ms || node.cooldown_until_ms) || 0
-    const nodeCooldownActive = cooldownLeftMs > 0 || (cooldownUntilMs > 0 && cooldownUntilMs > tsNow)
-    const isProtectedNodeCooldown =
-      cooldownReason === 'quota_exhausted' ||
-      cooldownReason === 'rate_limit_429' ||
-      cooldownReason === 'timeout' ||
-      cooldownReason.startsWith('http_5')
-    if (isProtectedNodeCooldown && (nodeCooldownActive || Number(node.sink_seq) > 0)) {
-      return
-    }
-    const activeModelCooldowns = Array.isArray(node.model_cooldowns)
-      ? node.model_cooldowns.filter(
-          (entry) => entry && (Number(entry.cooldown_left_ms) > 0 || Number(entry.cooldown_until_ms) > tsNow),
-        )
-      : []
-    const hasProtectedModelCooldown =
-      activeModelCooldowns.some((entry) => {
-        const r = String(entry.reason || '').trim()
-        return r === 'quota_exhausted' || r === 'rate_limit_429'
-      }) ||
-      (activeModelCooldowns.length === 0 && Number(node.active_model_cooldowns) > 0)
-    const rt = resolveSchedulerRuntime()
-    if (!rt?.unrestNode) return
-    const nodeKey = formatNodeKey('gemini_env', envId)
-    const isAuthDeadLocked =
-      node.schedulable === false && (unschedReason === 'auth_dead' || unavailReasons.includes('auth_dead'))
-    if (hasProtectedModelCooldown) {
-      // Preserve active family/group 429 & `quota_exhausted` cooldowns; only lift non-quota node/model faults
-      // or a stale dataplane `auth_dead` lock after a healthy metadata check.
-      if (isAuthDeadLocked || ((nodeCooldownActive || Number(node.sink_seq) > 0) && !isProtectedNodeCooldown)) {
-        await rt.unrestNode(nodeKey, { modelScope: '*', clearDbPenalties: true })
-      }
-      for (const entry of activeModelCooldowns) {
-        const r = String(entry.reason || '').trim()
-        if (r !== 'quota_exhausted' && r !== 'rate_limit_429' && entry.model_scope) {
-          await rt.unrestNode(nodeKey, { modelScope: String(entry.model_scope), clearDbPenalties: true })
-        }
-      }
-      return
-    }
-    if (
-      node.availability_state === 'available' &&
-      !isAuthDeadLocked &&
-      !nodeCooldownActive &&
-      !(Number(node.sink_seq) > 0) &&
-      activeModelCooldowns.length === 0
-    ) {
-      return
-    }
-    await rt.unrestNode(nodeKey, { clearDbPenalties: true })
+    if (!node) return
+    const reasons = [node.unschedulable_reason, node.node_cooldown_reason, node.cooldown_reason]
+    if (Array.isArray(node.unavailable_reasons)) reasons.push(...node.unavailable_reasons)
+    const reason = ['auth_dead', 'auth_error', 'reauth_required'].find((code) => reasons.includes(code))
+    if (reason) logger.info({ envId, reason })
   }
 
   return {
@@ -4909,11 +4836,8 @@ export function createGeminiScheduler({
       return { restriction: null, circuit: null, liveUnschedulable: null, modelCooldowns, liveNode: live }
     },
 
-    async clearRestriction(envId, { permanentOnly = false, clearBan = false } = {}) {
+    async clearRestriction(envId, { permanentOnly = false, clearBan = false, credentialReplaced = false } = {}) {
       if (!envId) return { cleared: false }
-      if (!permanentOnly) {
-        slotPrefs?.clearUnschedulable?.(envId)
-      }
       const rt = resolveSchedulerRuntime()
       const nodeKey = formatNodeKey('gemini_env', envId)
       if (rt?.unrestNode) {
@@ -4921,11 +4845,21 @@ export function createGeminiScheduler({
           clearDbPenalties: true,
           ...(permanentOnly ? { permanentOnly: true } : {}),
           ...(clearBan ? { clearBan: true } : {}),
+          ...(credentialReplaced ? { credentialReplaced: true } : {}),
         }
+        let result
         try {
-          await rt.unrestNode(nodeKey, opts)
-        } catch {}
+          result = await rt.unrestNode(nodeKey, opts)
+        } catch {
+          result = { ok: false }
+        }
+        if (result?.ok === false || result?.unrested === false) {
+          logger.info({ envId, reason: 'unrest_failed' })
+          return { cleared: false }
+        }
+        logger.info({ envId, reason: credentialReplaced ? 'credential_replaced' : 'manual_unlock' })
       }
+      if (!permanentOnly) slotPrefs?.clearUnschedulable?.(envId)
       // Rolling-upgrade compatibility (Contract C): clear legacy CRAGGemini CooldownRegistry when the
       // active kernel has not advertised `external_scheduler_ssot_v1`.
       if (!permanentOnly && effectiveDirectClient?.hasExternalSchedulerSsot?.(envId) !== true) {
@@ -5032,7 +4966,8 @@ export function createGeminiScheduler({
       }
       const rt = resolveSchedulerRuntime()
       rt?.invalidateGeminiEnvsCache?.()
-      if (healthy && !prefBlocks) void unrestAfterHealthyCheck(envId).catch(() => {})
+      if (healthy && !prefBlocks)
+        void auditHealthyCheck(envId).catch(() => logger.info({ envId, reason: 'snapshot_failed' }))
       const prevKeys = lastPushedQuotaKeys.get(envId) || null
       const models = idx >= 0 ? lastEnvironments[idx]?.models || [] : []
       const modelGroupQuotas = buildGeminiModelGroupQuotas(projected, ts, { models, prevKeys })

@@ -366,6 +366,65 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
     assert_eq!(attempts[0].ttft_ms, Some(320));
     assert_eq!(attempts[0].latency_ms, Some(1600));
 
+    let until = test_engine.now_ms() + 120_000;
+    test_engine.hydrate_persisted_state(
+        &[],
+        &[scheduler_proto::NodePenaltyDto {
+            node_key: "gemini_env:gemini-1".into(),
+            node_id: "gemini-1".into(),
+            node_type: NodeType::GeminiEnv,
+            model_scope: "*".into(),
+            reason: "auth_error".into(),
+            cooldown_until_ms: until,
+            permanent: false,
+            ladder_step: 1,
+            updated_at_ms: test_engine.now_ms(),
+        }],
+        &[],
+    );
+    record_usage_and_billing_standalone(
+        Some(&test_engine),
+        &auth_store,
+        &log_sink_dyn,
+        &price_catalog,
+        None,
+        &gemini_ctx,
+        None,
+        "gemini-3.1-pro",
+        "gemini-3.1-pro-high",
+        "gemini:gemini-1",
+        "acct-gem-1",
+        TargetChannel::GeminiCrag,
+        &gateway_ir::FlatUsage::default(),
+        &ExtraBillingUsage::default(),
+        true,
+        None,
+        false,
+        None,
+        1100,
+        None,
+        UnifiedUsageLogMeta {
+            final_state: "incomplete",
+            error_code: Some("upstream_stream_error".into()),
+            diagnostics: AttemptDiagnostics {
+                cooldown_scope: Some(AttemptCooldownScope {
+                    node_key: "gemini_env:gemini-1".into(),
+                    model: "gemini-3.1-pro".into(),
+                    model_group: None,
+                    quota_group: Some("gemini".into()),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(
+        log_sink.take_attempt_rows()[0].cooldown_until,
+        Some(until as i64)
+    );
+    log_sink.take_usage_rows();
+
     // Pre-commit switch failure also emits a structured request_attempts row.
     let pending = PendingAttemptFailure {
         scheduler_signature: None,
@@ -390,6 +449,7 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         auth_dead_reason: None,
     };
     let fail_ctx = UnifiedAttemptLogCtx {
+        cooldown_until: Arc::new(|| Some(1_790_000_005_450)),
         log_sink: &log_sink_dyn,
         log_enabled: true,
         request_id: "req-failover-1",
@@ -416,11 +476,13 @@ pub(super) async fn usage_log_row_parity_across_crag_uds_codex_uds_and_craggemin
         450,
         &pending,
         &UnifiedAttemptFailureAction::SwitchToNextNode,
+        None,
     );
     let fail_attempts = log_sink.take_attempt_rows();
     assert_eq!(fail_attempts.len(), 1);
     assert_eq!(fail_attempts[0].request_id, "req-failover-1");
     assert_eq!(fail_attempts[0].upstream_status, Some(529));
+    assert_eq!(fail_attempts[0].cooldown_until, Some(1_790_000_005_450));
     assert_eq!(fail_attempts[0].action.as_deref(), Some("switch"));
     assert_eq!(fail_attempts[0].downstream_committed, Some(0));
     assert_eq!(
@@ -2901,4 +2963,1099 @@ pub(super) async fn record_usage_and_billing_writes_image_columns_and_upstream_s
     assert!(row.image_cost.unwrap_or(0.0) > 0.0);
     assert_eq!(row.service_tier.as_deref(), Some("fast"));
     assert_eq!(row.upstream_service_tier.as_deref(), Some("priority"));
+}
+
+pub(super) fn raw_attempt_telemetry_extracts_usage_after_comment_or_id_prefix_lines() {
+    let mut telemetry = RawAttemptTelemetry::default();
+    let mut diagnostics = AttemptDiagnostics::default();
+    let stream = concat!(
+        ": keepalive\n",
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_prefixed\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"usage\":{\"input_tokens\":777,\"output_tokens\":1,\"cache_read_input_tokens\":222,\"cache_creation_input_tokens\":111}}}\n\n",
+        "id: 42\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":88}}\n\n",
+    );
+    telemetry.observe(stream.as_bytes(), &mut diagnostics);
+    telemetry.finish(&mut diagnostics);
+
+    assert_eq!(telemetry.observed_usage.input_tokens, Some(777));
+    assert_eq!(telemetry.observed_usage.output_tokens, Some(88));
+    assert_eq!(telemetry.observed_usage.cache_read_input_tokens, Some(222));
+    assert_eq!(
+        telemetry.observed_usage.cache_creation_input_tokens,
+        Some(111)
+    );
+    assert_eq!(telemetry.observed_stop_reason.as_deref(), Some("end_turn"));
+}
+
+pub(super) async fn client_cancel_drop_guard_bills_with_persona_hide_and_honors_reset_and_finalize()
+{
+    use scheduler_core::EngineOptions;
+
+    let engine = Arc::new(SchedulerEngine::new(EngineOptions::default()));
+    let log_sink = Arc::new(CaptureLogSink::new());
+    let log_sink_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
+    let auth_store = Arc::new(CaptureBillingAuthStore::new());
+    let auth_store_dyn: Arc<dyn gateway_store::AuthStore> = auth_store.clone();
+    let price_catalog = Arc::new(crate::pricing::PriceCatalog::new());
+
+    let ctx = UnifiedRequestContext {
+        request_id: CompactString::const_new("req-guard-hide-1"),
+        api_key: gateway_store::ApiKeyAuthRecord {
+            id: CompactString::const_new("key-guard-1"),
+            owner_id: Some(CompactString::const_new("user-guard-1")),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        },
+        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+        method: "POST".to_owned(),
+        path: "/v1/messages".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from_static(b"{}"),
+        client_ip: Some(CompactString::const_new("127.0.0.1")),
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+
+    // 1. Observed usage + persona_hide deducted & billed on Drop.
+    {
+        let mut g = ClientCancelDropGuard::new(
+            Arc::clone(&engine),
+            Arc::clone(&log_sink_dyn),
+            None,
+            &ctx,
+            Instant::now(),
+        )
+        .with_billing(
+            Arc::clone(&auth_store_dyn),
+            Arc::clone(&price_catalog),
+            None,
+        );
+        let st = g.state_mut();
+        st.dispatched = true;
+        st.requested_model = "claude-sonnet-4-6".to_owned();
+        st.upstream_model = Some("claude-sonnet-4-6".to_owned());
+        st.via_str = Some("crag-uds");
+        st.target_channel = Some(TargetChannel::CcNativeCrag);
+        st.persona_hide = Some(PersonaHideConfig {
+            input_hide: 50,
+            cache_hide: 100,
+            min_input_tokens: 1,
+            cache_ttl: "1h".to_owned(),
+            ..Default::default()
+        });
+        st.observe_usage(&FlatUsage {
+            input_tokens: Some(1_050),
+            output_tokens: Some(10),
+            cache_read_input_tokens: Some(500),
+            ..Default::default()
+        });
+    }
+    let rows = log_sink.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, Some(499));
+    assert_eq!(rows[0].input_tokens, 1_000);
+    assert_eq!(rows[0].output_tokens, 10);
+    assert_eq!(rows[0].cache_read_tokens, 400);
+    assert!(rows[0].total_cost.unwrap_or(0.0) > 0.0);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let deltas = loop {
+        let d = auth_store.take_deltas();
+        if !d.is_empty() || tokio::time::Instant::now() >= deadline {
+            break d;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].tokens_in, 1_000);
+    assert_eq!(deltas[0].cache_read, 400);
+
+    // 2. reset_attempt_observed_billing clears stale usage after retry/failover -> 0 billed.
+    {
+        let mut g = ClientCancelDropGuard::new(
+            Arc::clone(&engine),
+            Arc::clone(&log_sink_dyn),
+            None,
+            &ctx,
+            Instant::now(),
+        )
+        .with_billing(
+            Arc::clone(&auth_store_dyn),
+            Arc::clone(&price_catalog),
+            None,
+        );
+        let st = g.state_mut();
+        st.dispatched = true;
+        st.requested_model = "claude-sonnet-4-6".to_owned();
+        st.upstream_model = Some("claude-sonnet-4-6".to_owned());
+        st.via_str = Some("crag-uds");
+        st.target_channel = Some(TargetChannel::CcNativeCrag);
+        st.observe_usage(&FlatUsage {
+            input_tokens: Some(999),
+            ..Default::default()
+        });
+        st.reset_attempt_observed_billing();
+    }
+    let rows = log_sink.take_usage_rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].input_tokens, 0);
+    assert_eq!(rows[0].total_cost, None);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(auth_store.take_deltas().is_empty());
+
+    // 3. mark_finalized prevents duplicate 499 / double-billing if dropped after 200 commit.
+    {
+        let mut g = ClientCancelDropGuard::new(
+            Arc::clone(&engine),
+            Arc::clone(&log_sink_dyn),
+            None,
+            &ctx,
+            Instant::now(),
+        )
+        .with_billing(
+            Arc::clone(&auth_store_dyn),
+            Arc::clone(&price_catalog),
+            None,
+        );
+        let st = g.state_mut();
+        st.dispatched = true;
+        st.requested_model = "claude-sonnet-4-6".to_owned();
+        st.upstream_model = Some("claude-sonnet-4-6".to_owned());
+        st.via_str = Some("crag-uds");
+        st.target_channel = Some(TargetChannel::CcNativeCrag);
+        st.observe_usage(&FlatUsage {
+            input_tokens: Some(500),
+            ..Default::default()
+        });
+        st.mark_finalized();
+    }
+    assert!(log_sink.take_usage_rows().is_empty());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(auth_store.take_deltas().is_empty());
+}
+
+pub(super) async fn crag_uds_cancel_billing_non_stream_native_and_decoded_and_pre_commit_verified()
+{
+    use http_body_util::{BodyExt, StreamBody};
+    use hyper::body::Frame;
+    use hyper::server::conn::http1 as srv_http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use scheduler_core::{EngineOptions, ManualClock};
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, MemberRole, NodeCapacityConfig,
+        PoolConfig, PoolMemberConfig, Provider, Role, SystemPromptMode, WeightTierMode,
+    };
+
+    struct AllowLicense;
+    impl gateway_risk::CragLicenseVerifier for AllowLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    struct TempFileDrop(std::path::PathBuf);
+    impl Drop for TempFileDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    struct CancelVmFleet {
+        vm: gateway_store::VmRuntimeRecord,
+    }
+    impl FleetSnapshotStore for CancelVmFleet {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot {
+                raw: json!({
+                    "compatibility": { "claude_code_only": false },
+                    "failover": { "stream_keepalive_ms": 120 }
+                }),
+                ..Default::default()
+            })
+        }
+        fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            (self.vm.vm_id.as_str() == id).then(|| Arc::new(self.vm.clone()))
+        }
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            vec![Arc::new(self.vm.clone())]
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<Arc<str>, gateway_store::StoreError> {
+            Ok(Arc::from("uds-cancel-tok"))
+        }
+    }
+
+    let uds_path =
+        std::env::temp_dir().join(format!("crag-cancel-bill-{}.sock", uuid::Uuid::new_v4()));
+    let _ = std::fs::remove_file(&uds_path);
+    let _uds_guard = TempFileDrop(uds_path.clone());
+    let uds_listener = tokio::net::UnixListener::bind(&uds_path).unwrap();
+
+    // Queue of per-request SSE chunks to emit before pausing indefinitely.
+    let next_chunks: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<Bytes>>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let chunk_sent_notify = Arc::new(tokio::sync::Notify::new());
+    let next_chunks_srv = Arc::clone(&next_chunks);
+    let chunk_sent_srv = Arc::clone(&chunk_sent_notify);
+
+    let uds_handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = uds_listener.accept().await {
+            let queue = Arc::clone(&next_chunks_srv);
+            let sent = Arc::clone(&chunk_sent_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                    let queue = Arc::clone(&queue);
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        let _ = req.into_body().collect().await;
+                        let chunks = queue.lock().unwrap().pop_front().unwrap_or_default();
+                        let (tx, rx) = mpsc::channel::<Bytes>(8);
+                        tokio::spawn(async move {
+                            for chunk in chunks {
+                                if tx.send(chunk).await.is_err() {
+                                    return;
+                                }
+                            }
+                            sent.notify_one();
+                            // Hold stream open until client drops connection.
+                            tx.closed().await;
+                        });
+                        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|b| {
+                                (
+                                    Ok::<Frame<Bytes>, std::convert::Infallible>(Frame::data(b)),
+                                    rx,
+                                )
+                            })
+                        });
+                        Ok::<_, std::convert::Infallible>(
+                            http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "text/event-stream")
+                                .body(StreamBody::new(body_stream))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = srv_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let build_runner = |delivery_mode: SseMode| {
+        let clock = Arc::new(ManualClock::new(40_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::ClaudeVm]);
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-crag-cancel"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("claude_vm:vm-crag-cancel"),
+                    node_type: NodeType::ClaudeVm,
+                    node_id: CompactString::const_new("vm-crag-cancel"),
+                    provider: Provider::Anthropic,
+                    protocol: Some(CompactString::const_new("anthropic")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 8,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_claude__"),
+                    system_prompt_mode: SystemPromptMode::Passthrough,
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("claude_vm:vm-crag-cancel"),
+                        node_type: NodeType::ClaudeVm,
+                        node_id: CompactString::const_new("vm-crag-cancel"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(CancelVmFleet {
+            vm: gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("vm-crag-cancel"),
+                node_key: NodeKey::from("claude_vm:vm-crag-cancel"),
+                account_id: Some(CompactString::const_new("acct-crag-cancel")),
+                dataplane: CompactString::const_new("crag"),
+                kernel_socket: Some(uds_path.clone()),
+                worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+                status: CompactString::const_new("running"),
+                ..Default::default()
+            },
+        });
+        let auth_store = Arc::new(CaptureBillingAuthStore::new());
+        let auth_dyn: Arc<dyn gateway_store::AuthStore> = auth_store.clone();
+        let log_sink = Arc::new(CaptureLogSink::new());
+        let log_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
+        let crag_client = Arc::new(crate::crag_uds::CragUdsClient::new(
+            std::env::temp_dir(),
+            Arc::clone(&fleet),
+            Arc::new(AllowLicense),
+        ));
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            auth_dyn,
+            fleet,
+            log_dyn,
+            Arc::new(QaAllowAllGate),
+            crag_client,
+            Arc::new(crate::api_direct::ApiDirectClient::default()),
+            FailoverConfig {
+                delivery_mode,
+                native_handoff_v1: false,
+                stream_channel_capacity: 8,
+                max_accounts_per_request: 1,
+                max_same_account_retries: 0,
+                ..Default::default()
+            },
+        );
+        (runner, engine, auth_store, log_sink)
+    };
+
+    let make_req = |req_id: &str, body: Value| UnifiedRequestContext {
+        request_id: CompactString::from(req_id),
+        endpoint_kind: InboundEndpointKind::AnthropicMessages,
+        method: "POST".to_owned(),
+        path: "/v1/messages".to_owned(),
+        headers: HeaderMap::new(),
+        raw_body: Bytes::from(serde_json::to_vec(&body).unwrap()),
+        api_key: gateway_store::ApiKeyAuthRecord {
+            id: CompactString::const_new("key-crag-cancel"),
+            owner_id: Some(CompactString::const_new("user-crag-cancel")),
+            status: CompactString::const_new("active"),
+            rate_multiplier: 1.0,
+            ..Default::default()
+        },
+        client_ip: Some(CompactString::const_new("127.0.0.1")),
+        device_id: None,
+        enabled_platforms: EnabledTargetPlatforms::all(),
+    };
+
+    let wait_for_delta = |auth_store: &Arc<CaptureBillingAuthStore>| {
+        let store = Arc::clone(auth_store);
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let deltas = store.take_deltas();
+                if !deltas.is_empty() {
+                    return deltas;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Vec::new();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+
+    // Case A: crag-uds non-stream native Anthropic cancelled after message_start + delta.
+    {
+        next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
+            concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ns_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":1500,\"output_tokens\":1,\"cache_read_input_tokens\":4000,\"cache_creation_input_tokens\":600,\"cache_creation\":{\"ephemeral_5m_input_tokens\":200,\"ephemeral_1h_input_tokens\":400},\"service_tier\":\"standard\"}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+            )
+            .as_bytes(),
+        )]);
+        let (runner, _engine, auth_store, log_sink) = build_runner(SseMode::Realtime);
+        let req = make_req(
+            "req-crag-ns-native-cancel",
+            json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 64000,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        );
+        let mut fut = Box::pin(runner.execute_unified(req));
+        tokio::select! {
+            res = &mut fut => panic!("non-stream mock stayed open, should not complete: {:?}", res.err()),
+            _ = async {
+                chunk_sent_notify.notified().await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            } => {}
+        }
+        // Drop the in-flight future to simulate client disconnect mid-generation.
+        drop(fut);
+
+        let rows = log_sink.take_usage_rows();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.status, Some(499));
+        assert_eq!(row.final_state.as_deref(), Some("cancelled"));
+        assert_eq!(row.error_code.as_deref(), Some("client_cancelled"));
+        assert_eq!(row.via.as_deref(), Some("crag-uds"));
+        assert_eq!(row.stream, Some(0));
+        assert_eq!(row.input_tokens, 1_500);
+        assert_eq!(row.output_tokens, 1);
+        assert_eq!(row.cache_read_tokens, 4_000);
+        assert_eq!(row.cache_creation_tokens, Some(600));
+        assert_eq!(row.cache_creation_5m_tokens, 200);
+        assert_eq!(row.cache_creation_1h_tokens, 400);
+        assert!(row.total_cost.unwrap_or(0.0) > 0.0);
+        let deltas = wait_for_delta(&auth_store).await;
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].tokens_in, 1_500);
+        assert_eq!(deltas[0].tokens_out, 1);
+        assert_eq!(deltas[0].cache_read, 4_000);
+        assert_eq!(deltas[0].cache_write, 600);
+    }
+
+    // Case B: crag-uds streaming pre-commit cancel in SseMode::Verified after message_start + message_delta.
+    {
+        next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
+            concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ver_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":2200,\"output_tokens\":1,\"cache_read_input_tokens\":8000}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":45}}\n\n",
+            )
+            .as_bytes(),
+        )]);
+        let (runner, _engine, auth_store, log_sink) = build_runner(SseMode::Verified);
+        let req = make_req(
+            "req-crag-verified-precommit-cancel",
+            json!({
+                "model": "claude-sonnet-4-6",
+                "stream": true,
+                "max_tokens": 64000,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        );
+        let mut fut = Box::pin(runner.execute_unified(req));
+        tokio::select! {
+            res = &mut fut => panic!("verified pre-commit mock stayed open, should not complete: {:?}", res.err()),
+            _ = async {
+                chunk_sent_notify.notified().await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            } => {}
+        }
+        drop(fut);
+
+        let rows = log_sink.take_usage_rows();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.status, Some(499));
+        assert_eq!(row.final_state.as_deref(), Some("cancelled"));
+        assert_eq!(row.via.as_deref(), Some("crag-uds"));
+        assert_eq!(row.stream, Some(1));
+        assert_eq!(row.input_tokens, 2_200);
+        assert_eq!(row.output_tokens, 45);
+        assert_eq!(row.cache_read_tokens, 8_000);
+        assert!(row.total_cost.unwrap_or(0.0) > 0.0);
+        let deltas = wait_for_delta(&auth_store).await;
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].tokens_in, 2_200);
+        assert_eq!(deltas[0].tokens_out, 45);
+        assert_eq!(deltas[0].cache_read, 8_000);
+    }
+
+    // Case C: crag-uds non-stream decoded/collected path (stop_sequences activates ClientOutputLimiter,
+    // bypassing native_anthropic_nonstream_eligible) cancelled mid-SSE.
+    {
+        next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
+            concat!(
+                "event: message_start\n",
+                "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_dec_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-sonnet-4-6\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":900,\"output_tokens\":1,\"cache_read_input_tokens\":300}}}\n\n",
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n",
+            )
+            .as_bytes(),
+        )]);
+        let (runner, _engine, auth_store, log_sink) = build_runner(SseMode::Realtime);
+        let req = make_req(
+            "req-crag-ns-decoded-cancel",
+            json!({
+                "model": "claude-sonnet-4-6",
+                "stream": false,
+                "max_tokens": 256,
+                "stop_sequences": ["DONE"],
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        );
+        let mut fut = Box::pin(runner.execute_unified(req));
+        tokio::select! {
+            res = &mut fut => panic!("decoded non-stream mock stayed open, should not complete: {:?}", res.err()),
+            _ = async {
+                chunk_sent_notify.notified().await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            } => {}
+        }
+        drop(fut);
+
+        let rows = log_sink.take_usage_rows();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.status, Some(499));
+        assert_eq!(row.final_state.as_deref(), Some("cancelled"));
+        assert_eq!(row.via.as_deref(), Some("crag-uds"));
+        assert_eq!(row.input_tokens, 900);
+        assert_eq!(row.output_tokens, 1);
+        assert_eq!(row.cache_read_tokens, 300);
+        assert!(row.total_cost.unwrap_or(0.0) > 0.0);
+        let deltas = wait_for_delta(&auth_store).await;
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].tokens_in, 900);
+        assert_eq!(deltas[0].tokens_out, 1);
+        assert_eq!(deltas[0].cache_read, 300);
+    }
+
+    // Case D: crag-uds pre-commit cancel BEFORE any usage arrives -> MUST NOT fabricate tokens or bill.
+    {
+        next_chunks
+            .lock()
+            .unwrap()
+            .push_back(vec![Bytes::from_static(
+                b"event: ping\ndata: {\"type\":\"ping\"}\n\n",
+            )]);
+        let (runner, _engine, auth_store, log_sink) = build_runner(SseMode::Realtime);
+        let req = make_req(
+            "req-crag-precommit-no-usage-cancel",
+            json!({
+                "model": "claude-sonnet-4-6",
+                "stream": true,
+                "max_tokens": 64000,
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+        );
+        let mut fut = Box::pin(runner.execute_unified(req));
+        tokio::select! {
+            res = &mut fut => panic!("ping-only mock stayed open, should not complete: {:?}", res.err()),
+            _ = async {
+                chunk_sent_notify.notified().await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            } => {}
+        }
+        drop(fut);
+
+        let rows = log_sink.take_usage_rows();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, Some(499));
+        assert_eq!(rows[0].input_tokens, 0);
+        assert_eq!(rows[0].output_tokens, 0);
+        assert_eq!(rows[0].total_cost, None);
+        assert_eq!(rows[0].actual_cost, None);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(auth_store.take_deltas().is_empty());
+    }
+
+    uds_handle.abort();
+}
+
+pub(super) async fn craggemini_cancel_billing_stream_and_non_stream() {
+    use http_body_util::{BodyExt, Full, StreamBody};
+    use hyper::body::Frame;
+    use hyper::server::conn::http1 as srv_http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use scheduler_core::{EngineOptions, ManualClock};
+    use scheduler_proto::{
+        BackendNodeConfig, BootstrapRequest, ConfigSnapshot, GeminiTurnBinding, MemberRole,
+        NodeCapacityConfig, PoolConfig, PoolMemberConfig, Provider, Role, WeightTierMode,
+    };
+
+    struct AllowLicense;
+    impl gateway_risk::CragLicenseVerifier for AllowLicense {
+        fn check_slot(
+            &self,
+            _: &std::path::Path,
+            _: &gateway_store::VmRuntimeRecord,
+            _: i64,
+        ) -> gateway_risk::CragLicenseVerdict {
+            gateway_risk::CragLicenseVerdict::Allowed
+        }
+    }
+
+    struct TempDirDrop(std::path::PathBuf);
+    impl Drop for TempDirDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct GemCancelFleet {
+        vm: gateway_store::VmRuntimeRecord,
+    }
+    impl FleetSnapshotStore for GemCancelFleet {
+        fn routing(&self) -> Arc<gateway_store::RoutingSnapshot> {
+            Arc::new(gateway_store::RoutingSnapshot {
+                raw: json!({
+                    "failover": { "stream_keepalive_ms": 120 }
+                }),
+                ..Default::default()
+            })
+        }
+        fn get_vm(&self, id: &str) -> Option<Arc<gateway_store::VmRuntimeRecord>> {
+            (self.vm.vm_id.as_str() == id).then(|| Arc::new(self.vm.clone()))
+        }
+        fn list_vms(&self) -> Vec<Arc<gateway_store::VmRuntimeRecord>> {
+            vec![Arc::new(self.vm.clone())]
+        }
+        fn get_api_endpoint(&self, _: &str) -> Option<Arc<ApiEndpointRecord>> {
+            None
+        }
+        fn read_token_cached(
+            &self,
+            _: &std::path::Path,
+        ) -> Result<Arc<str>, gateway_store::StoreError> {
+            Ok(Arc::from("gem-cancel-tok"))
+        }
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("craggemini-cancel-bill-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _tmp_guard = TempDirDrop(tmp_dir.clone());
+    let sock_path = tmp_dir.join("craggemini.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+    let next_chunks: Arc<std::sync::Mutex<std::collections::VecDeque<Vec<Bytes>>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let chunk_sent_notify = Arc::new(tokio::sync::Notify::new());
+    let next_chunks_srv = Arc::clone(&next_chunks);
+    let chunk_sent_srv = Arc::clone(&chunk_sent_notify);
+
+    let srv_handle = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let queue = Arc::clone(&next_chunks_srv);
+            let sent = Arc::clone(&chunk_sent_srv);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: http::Request<hyper::body::Incoming>| {
+                    let queue = Arc::clone(&queue);
+                    let sent = Arc::clone(&sent);
+                    async move {
+                        let path = req.uri().path().to_owned();
+                        let _ = req.into_body().collect().await;
+                        if path == "/infer-admit" {
+                            let resp = http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(
+                                    Full::new(Bytes::from_static(br#"{"allowed":true}"#))
+                                        .map_err(|never| match never {})
+                                        .boxed(),
+                                )
+                                .unwrap();
+                            return Ok::<_, std::convert::Infallible>(resp);
+                        }
+                        if path.starts_with("/infer-target") {
+                            let resp = http::Response::builder()
+                                .status(StatusCode::NOT_FOUND)
+                                .header("content-type", "application/json")
+                                .body(
+                                    Full::new(Bytes::from_static(br#"{"direct":false}"#))
+                                        .map_err(|never| match never {})
+                                        .boxed(),
+                                )
+                                .unwrap();
+                            return Ok::<_, std::convert::Infallible>(resp);
+                        }
+                        if path.ends_with("/cancel") {
+                            let resp = http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(
+                                    Full::new(Bytes::from_static(br#"{"cancelled":true}"#))
+                                        .map_err(|never| match never {})
+                                        .boxed(),
+                                )
+                                .unwrap();
+                            return Ok::<_, std::convert::Infallible>(resp);
+                        }
+                        if path == "/internal/health" {
+                            let resp = http::Response::builder()
+                                .status(StatusCode::OK)
+                                .header("content-type", "application/json")
+                                .body(
+                                    Full::new(Bytes::from_static(br#"{"ok":true}"#))
+                                        .map_err(|never| match never {})
+                                        .boxed(),
+                                )
+                                .unwrap();
+                            return Ok::<_, std::convert::Infallible>(resp);
+                        }
+                        let chunks = queue.lock().unwrap().pop_front().unwrap_or_default();
+                        let (tx, rx) = mpsc::channel::<Bytes>(8);
+                        tokio::spawn(async move {
+                            for chunk in chunks {
+                                if tx.send(chunk).await.is_err() {
+                                    return;
+                                }
+                            }
+                            sent.notify_one();
+                            tx.closed().await;
+                        });
+                        let body_stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|b| {
+                                (
+                                    Ok::<Frame<Bytes>, std::convert::Infallible>(Frame::data(b)),
+                                    rx,
+                                )
+                            })
+                        });
+                        let resp = http::Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(
+                                StreamBody::new(body_stream)
+                                    .map_err(|never| match never {})
+                                    .boxed(),
+                            )
+                            .unwrap();
+                        Ok::<_, std::convert::Infallible>(resp)
+                    }
+                });
+                let _ = srv_http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let build_runner = || {
+        let clock = Arc::new(ManualClock::new(50_000));
+        let engine = Arc::new(SchedulerEngine::with_clock(
+            EngineOptions::default(),
+            Arc::clone(&clock) as Arc<dyn scheduler_core::Clock>,
+        ));
+        engine.set_dataplane_owned_node_types(&[NodeType::GeminiEnv]);
+        let mut bindings = BTreeMap::new();
+        bindings.insert(
+            NodeKey::from("gemini_env:genv-cancel"),
+            GeminiTurnBinding {
+                api_key: false,
+                resources: vec![crate::gemini_turn::digest("proxy:proxy-1")],
+            },
+        );
+        engine.bootstrap(BootstrapRequest {
+            controller_epoch: CompactString::const_new("ep-gem-cancel"),
+            role: Role::Leader,
+            config_version: Some(1),
+            config_snapshot: ConfigSnapshot {
+                config_version: 1,
+                nodes: vec![BackendNodeConfig {
+                    node_key: NodeKey::from("gemini_env:genv-cancel"),
+                    node_type: NodeType::GeminiEnv,
+                    node_id: CompactString::const_new("genv-cancel"),
+                    provider: Provider::Google,
+                    protocol: Some(CompactString::const_new("gemini")),
+                    owner_id: None,
+                    plan_tier: None,
+                    weight_tier_mode: WeightTierMode::Manual,
+                    weight_tier: 1,
+                    auto_weight_tier: None,
+                    sub_weight: 10,
+                    supported_models: vec![],
+                    capacity: NodeCapacityConfig {
+                        max_concurrency: 8,
+                        ..Default::default()
+                    },
+                    enabled: true,
+                    temp_unschedulable_until_ms: None,
+                    temp_unschedulable_reason: None,
+                    quota_override: None,
+                    model_allowlist: vec![],
+                    active_hours_window: None,
+                    account_session_key: None,
+                    has_spendable_credits: None,
+                    codex_credits_expires_at_ms: None,
+                    codex_credits_balance: None,
+                }],
+                gemini_turn_bindings: bindings,
+                pools: vec![PoolConfig {
+                    id: CompactString::const_new("__virtual_gemini__"),
+                    members: vec![PoolMemberConfig {
+                        node_key: NodeKey::from("gemini_env:genv-cancel"),
+                        node_type: NodeType::GeminiEnv,
+                        node_id: CompactString::const_new("genv-cancel"),
+                        enabled: true,
+                        member_role: MemberRole::Active,
+                        weight_tier_override: None,
+                        sub_weight_override: None,
+                        prompt_mask_override: None,
+                        member_order: 1,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let fleet: Arc<dyn FleetSnapshotStore> = Arc::new(GemCancelFleet {
+            vm: gateway_store::VmRuntimeRecord {
+                vm_id: CompactString::const_new("genv-cancel"),
+                node_key: NodeKey::from("gemini_env:genv-cancel"),
+                account_id: Some(CompactString::const_new("gem-acct-1")),
+                proxy_id: Some(CompactString::const_new("proxy-1")),
+                kernel_socket: Some(sock_path.clone()),
+                worker_token_file: Some(std::path::PathBuf::from("/virtual/tok")),
+                status: CompactString::const_new("running"),
+                ..Default::default()
+            },
+        });
+        let api_direct = Arc::new(crate::api_direct::ApiDirectClient::new(
+            Duration::from_secs(5),
+        ));
+        let gemini_client = Arc::new(
+            crate::craggemini_client::CragGeminiClient::new(
+                tmp_dir.clone(),
+                Arc::clone(&fleet),
+                Arc::clone(&api_direct),
+            )
+            .with_host_socket(sock_path.clone())
+            .with_craggemini_socket(sock_path.clone()),
+        );
+        let auth_store = Arc::new(CaptureBillingAuthStore::new());
+        let auth_dyn: Arc<dyn gateway_store::AuthStore> = auth_store.clone();
+        let log_sink = Arc::new(CaptureLogSink::new());
+        let log_dyn: Arc<dyn gateway_store::LogSink> = log_sink.clone();
+        let runner = FailoverRunner::with_config(
+            Arc::clone(&engine),
+            auth_dyn,
+            Arc::clone(&fleet),
+            log_dyn,
+            Arc::new(QaAllowAllGate),
+            Arc::new(crate::crag_uds::CragUdsClient::new(
+                tmp_dir.clone(),
+                fleet,
+                Arc::new(AllowLicense),
+            )),
+            api_direct,
+            FailoverConfig {
+                max_accounts_per_request: 1,
+                max_same_account_retries: 0,
+                ..Default::default()
+            },
+        )
+        .with_gemini_client(gemini_client);
+        (runner, engine, auth_store, log_sink)
+    };
+
+    let make_gem_req = |req_id: &str, stream: bool| {
+        let path = if stream {
+            "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        } else {
+            "/v1beta/models/gemini-2.5-pro:generateContent"
+        };
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("content-type", HeaderValue::from_static("application/json"));
+        UnifiedRequestContext {
+            request_id: CompactString::from(req_id),
+            endpoint_kind: InboundEndpointKind::Gemini {
+                path_and_query: path.to_owned(),
+            },
+            method: "POST".to_owned(),
+            path: path.to_owned(),
+            headers: hdrs,
+            raw_body: Bytes::from(
+                serde_json::to_vec(&json!({
+                    "contents": [{"role": "user", "parts": [{"text": "hello"}]}]
+                }))
+                .unwrap(),
+            ),
+            api_key: gateway_store::ApiKeyAuthRecord {
+                id: CompactString::const_new("key-gem-cancel"),
+                owner_id: Some(CompactString::const_new("user-gem-cancel")),
+                status: CompactString::const_new("active"),
+                allowed_pool_ids: vec![CompactString::const_new("__virtual_gemini__")],
+                rate_multiplier: 1.0,
+                ..Default::default()
+            },
+            client_ip: Some(CompactString::const_new("127.0.0.1")),
+            device_id: None,
+            enabled_platforms: EnabledTargetPlatforms::all(),
+        }
+    };
+
+    let wait_for_usage = |log_sink: &Arc<CaptureLogSink>| {
+        let sink = Arc::clone(log_sink);
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let rows = sink.take_usage_rows();
+                if !rows.is_empty() {
+                    return rows;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Vec::new();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+
+    let wait_for_delta = |auth_store: &Arc<CaptureBillingAuthStore>| {
+        let store = Arc::clone(auth_store);
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                let deltas = store.take_deltas();
+                if !deltas.is_empty() {
+                    return deltas;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Vec::new();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    };
+
+    // Case A: craggemini non-stream cancelled mid-SSE after usageMetadata arrived.
+    {
+        next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
+            b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1200,\"cachedContentTokenCount\":400,\"candidatesTokenCount\":30,\"thoughtsTokenCount\":20,\"totalTokenCount\":1250}}\n\n",
+        )]);
+        let (runner, _engine, auth_store, log_sink) = build_runner();
+        let mut fut = Box::pin(runner.execute_unified(make_gem_req("req-gem-ns-cancel", false)));
+        tokio::select! {
+            res = &mut fut => panic!("gem non-stream mock stayed open, should not complete: {:?}", res.err()),
+            _ = async {
+                chunk_sent_notify.notified().await;
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            } => {}
+        }
+        drop(fut);
+
+        let rows = wait_for_usage(&log_sink).await;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.status, Some(499));
+        assert_eq!(row.final_state.as_deref(), Some("cancelled"));
+        assert_eq!(row.error_code.as_deref(), Some("client_cancelled"));
+        assert_eq!(row.via.as_deref(), Some("craggemini"));
+        assert_eq!(row.stream, Some(0));
+        assert_eq!(row.input_tokens, 800);
+        assert_eq!(row.output_tokens, 50);
+        assert_eq!(row.cache_read_tokens, 400);
+        assert!(row.total_cost.unwrap_or(0.0) > 0.0);
+        let deltas = wait_for_delta(&auth_store).await;
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].tokens_in, 800);
+        assert_eq!(deltas[0].tokens_out, 50);
+        assert_eq!(deltas[0].cache_read, 400);
+    }
+
+    // Case B: craggemini streaming post-commit cancel after intermediate usageMetadata.
+    {
+        next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
+            b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"chunk1\"}]}}],\"usageMetadata\":{\"promptTokenCount\":1000,\"cachedContentTokenCount\":250,\"candidatesTokenCount\":15,\"thoughtsTokenCount\":10,\"totalTokenCount\":1025}}\n\n",
+        )]);
+        let (runner, _engine, auth_store, log_sink) = build_runner();
+        let outcome = runner
+            .execute_unified(make_gem_req("req-gem-stream-usage-cancel", true))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut stream_resp) = outcome else {
+            panic!("expected stream response");
+        };
+        let first = tokio::time::timeout(Duration::from_secs(2), stream_resp.body_rx.recv())
+            .await
+            .unwrap();
+        assert!(first.is_some());
+        drop(stream_resp.body_rx);
+
+        let rows = wait_for_usage(&log_sink).await;
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.status, Some(499));
+        assert_eq!(row.final_state.as_deref(), Some("cancelled"));
+        assert_eq!(row.via.as_deref(), Some("craggemini"));
+        assert_eq!(row.stream, Some(1));
+        assert_eq!(row.input_tokens, 750);
+        assert_eq!(row.output_tokens, 25);
+        assert_eq!(row.cache_read_tokens, 250);
+        assert!(row.total_cost.unwrap_or(0.0) > 0.0);
+        let deltas = wait_for_delta(&auth_store).await;
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].tokens_in, 750);
+        assert_eq!(deltas[0].tokens_out, 25);
+        assert_eq!(deltas[0].cache_read, 250);
+    }
+
+    // Case C: craggemini streaming post-commit cancel with NO usageMetadata yet -> 0 tokens, no fabrication.
+    {
+        next_chunks.lock().unwrap().push_back(vec![Bytes::from_static(
+            b"data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"no-usage-yet\"}]}}]}\n\n",
+        )]);
+        let (runner, _engine, auth_store, log_sink) = build_runner();
+        let outcome = runner
+            .execute_unified(make_gem_req("req-gem-stream-no-usage-cancel", true))
+            .await
+            .unwrap();
+        let UnifiedExecutionOutcome::Stream(mut stream_resp) = outcome else {
+            panic!("expected stream response");
+        };
+        let first = tokio::time::timeout(Duration::from_secs(2), stream_resp.body_rx.recv())
+            .await
+            .unwrap();
+        assert!(first.is_some());
+        drop(stream_resp.body_rx);
+
+        let rows = wait_for_usage(&log_sink).await;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, Some(499));
+        assert_eq!(rows[0].via.as_deref(), Some("craggemini"));
+        assert_eq!(rows[0].input_tokens, 0);
+        assert_eq!(rows[0].output_tokens, 0);
+        assert_eq!(rows[0].total_cost, None);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(auth_store.take_deltas().is_empty());
+    }
+
+    srv_handle.abort();
 }
