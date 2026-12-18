@@ -2353,6 +2353,7 @@ mod tests {
             &wham_payload(probed_at, Some(100.0), Some(100.0), Some((true, false))),
             probed_at as i64,
             CLOCK_T0 as i64,
+            None,
         );
         let vm = vm_after.expect("vm.json written");
         assert_eq!(vm["codex"]["credits"]["has_credits"], json!(true));
@@ -2406,6 +2407,7 @@ mod tests {
             &wham_payload(first, Some(100.0), Some(100.0), Some((true, false))),
             first as i64,
             CLOCK_T0 as i64,
+            None,
         );
         clock.advance_ms(1_000);
         let mut traffic = codex_rate_limit_headers("100", "100");
@@ -2420,6 +2422,7 @@ mod tests {
             &wham_payload(second, Some(100.0), Some(100.0), None),
             second as i64,
             CLOCK_T0 as i64,
+            None,
         );
         push_persisted_quota_reading(&engine, "vm-test", &usage, None, second as i64);
         let vm = vm_after.expect("vm.json written");
@@ -2459,6 +2462,7 @@ mod tests {
             &wham_payload(probed_at, Some(100.0), Some(40.0), None),
             probed_at as i64,
             CLOCK_T0 as i64,
+            None,
         );
         let vm = vm_after.expect("vm.json written");
         std::fs::remove_dir_all(&root).ok();
@@ -2502,21 +2506,24 @@ mod tests {
         );
         let (engine, _clock) = boot_codex_engine_with_clock();
         let first = CLOCK_T0 - 120_000;
-        let (_, _, usage) = crate::cp_routes::vm_codex::persist_probe_answer_for_test(
+        let (_, first_row, usage) = crate::cp_routes::vm_codex::persist_probe_answer_for_test(
             &store,
             "vm-test",
             &wham_payload(first, Some(100.0), Some(40.0), None),
             first as i64,
             CLOCK_T0 as i64,
+            None,
         );
         push_persisted_quota_reading(&engine, "vm-test", &usage, None, first as i64);
         let second = CLOCK_T0 - 60_000;
+        // The second answer's row upsert lands on the row the first answer wrote.
         let (vm_after, row, usage) = crate::cp_routes::vm_codex::persist_probe_answer_for_test(
             &store,
             "vm-test",
             &wham_payload(second, None, Some(50.0), None),
             second as i64,
             CLOCK_T0 as i64,
+            Some(&first_row),
         );
         push_persisted_quota_reading(&engine, "vm-test", &usage, None, second as i64);
         let node = live_node(&engine);
@@ -2591,6 +2598,64 @@ mod tests {
 
         assert_eq!(live_node(&engine).quota_util_5h_pct, 30.0);
         assert!(!gate_reached(&engine));
+    }
+
+    /// P2-1 (#4635 review): a sample time stored as a numeric-milliseconds string (older writers
+    /// stringify epoch ms) was seeded before #4635; since then the seed finds no datable reading
+    /// and seeds nothing.
+    #[test]
+    fn restart_seed_accepts_a_numeric_millisecond_sample_time() {
+        let engine = boot_codex_engine();
+        let now = engine.now_ms();
+        let mut vm = persisted_codex_vm("vm-test", now - 60_000, 52.0, 27.0);
+        vm["codex"]["extra"]["codex_usage_updated_at"] = json!((now - 60_000).to_string());
+        vm["codex"].as_object_mut().unwrap().remove("usage");
+
+        let seeded = seed_scheduler_from_codex_slots(&engine, [(vm, None)], now as i64);
+
+        assert_eq!(seeded, 1);
+        let node = live_node(&engine);
+        assert_eq!(
+            (node.quota_util_5h_pct, node.quota_util_7d_pct),
+            (52.0, 27.0)
+        );
+    }
+
+    /// P2-2 (#4635 review): vm.json holds a reading stamped a day ahead (skewed clock). A normal
+    /// probe a minute later must still be written to disk; the skewed time counts as "now".
+    #[test]
+    fn a_future_stamped_vm_record_does_not_block_a_later_probe_write() {
+        let (root, store) = temp_vm_store("p22-future-disk");
+        write_vm(
+            &root,
+            &json!({ "id": "vm-test", "platform": "openai", "status": "running", "codex": {} }),
+        );
+        let skewed = CLOCK_T0 + 86_400_000;
+        crate::cp_routes::vm_codex::persist_probe_answer_for_test(
+            &store,
+            "vm-test",
+            &wham_payload(skewed, Some(100.0), Some(40.0), None),
+            skewed as i64,
+            CLOCK_T0 as i64,
+            None,
+        );
+        let later = CLOCK_T0 + 60_000;
+
+        crate::cp_routes::vm_codex::persist_probe_answer_for_test(
+            &store,
+            "vm-test",
+            &wham_payload(later, Some(30.0), Some(12.0), None),
+            later as i64,
+            later as i64,
+            None,
+        );
+
+        let on_disk = read_vm(&root, "vm-test");
+        std::fs::remove_dir_all(&root).ok();
+        assert_eq!(
+            on_disk["codex"]["extra"]["codex_5h_used_percent"].as_f64(),
+            Some(30.0)
+        );
     }
 
     /// Slots the scheduler does not know, and non-Codex records, are skipped.

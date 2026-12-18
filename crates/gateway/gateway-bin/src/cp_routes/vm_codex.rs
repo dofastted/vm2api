@@ -1187,8 +1187,9 @@ pub(crate) fn persist_probe_answer_for_test(
     usage_payload: &Value,
     sampled_at_ms: i64,
     wall_now_ms: i64,
+    existing_row: Option<&CodexSlotRuntimeRecord>,
 ) -> (Option<Value>, CodexSlotRuntimeRecord, Value) {
-    let _ = wall_now_ms;
+    let _ = (wall_now_ms, existing_row);
     let rate_limit = usage_payload
         .get("rate_limit")
         .cloned()
