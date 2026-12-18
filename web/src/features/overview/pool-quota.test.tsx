@@ -20,6 +20,9 @@ describe('overview pool quota', () => {
     expect(html).toContain('title="paid · 已用 42% · 全周期总消耗 $33.50"')
     expect(html).toContain('title="paid · 未探测 · 全周期总消耗 $33.50"')
     expect(html).toContain('title="zero · 已用 0%"')
+    expect(html).toContain('scaleY(')
+    expect(html).toContain('motion-reduce:transition-none')
+    expect(html).not.toContain('transition-[height]')
   })
 
   it('uses Fable empty wording only for Fable and credential wording for 5h/7d', () => {

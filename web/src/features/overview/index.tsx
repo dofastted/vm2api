@@ -1,3 +1,4 @@
+import { useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { VIEW_DESCRIPTIONS, VIEW_TITLES } from '@/config/nav'
@@ -41,6 +42,8 @@ import { geminiSlot } from '@/features/vm/gemini-slot'
 
 type AlertTone = 'caution' | 'warn' | 'bad'
 
+const EMPTY_VMS: Vm[] = []
+
 function AlertChip({
   t,
   to,
@@ -78,27 +81,42 @@ export function OverviewPage() {
     refetchInterval: false,
   })
   const d = dash.data || {}
-  const vms: Vm[] = d.vms || []
+  const vms: Vm[] = d.vms ?? EMPTY_VMS
   const summary = (d.summary || {}) as Record<string, unknown>
   const gstat = (d.gateway_stats || {}) as Record<string, unknown>
-  const running = vms.filter(vmRunning).length
-  const withToken = vms.filter((v) => v.has_token).length
-  const available = vms.filter((v) => v.has_token && accountUsable(v)).length
-  const noToken = vms.filter((v) => !v.has_token).length
+  const { running, withToken, available, noToken, buckets, score, fableCool } =
+    useMemo(() => {
+      const now = Date.now()
+      return {
+        running: vms.filter(vmRunning).length,
+        withToken: vms.filter((v) => v.has_token).length,
+        available: vms.filter((v) => v.has_token && accountUsable(v)).length,
+        noToken: vms.filter((v) => !v.has_token).length,
+        buckets: vmBuckets(vms),
+        score: healthScore(vms),
+        fableCool: vms.filter(
+          (v) => v.fable_cooldown_until && Number(v.fable_cooldown_until) > now
+        ).length,
+      }
+    }, [vms])
   const tokensIn = Number(summary.tokens_in ?? 0)
   const tokensOut = Number(summary.tokens_out ?? 0)
   const reqs = Number(summary.requests ?? 0)
   const peak5 = pct(summary.peak_5h)
   const errs = Number(gstat.errors || 0)
-  const buckets = vmBuckets(vms)
-  const geminiSlots: Vm[] =
-    isAdmin && gemini.data?.available
-      ? gemini.data.environments.map((environment) =>
-          geminiSlot(environment, gemini.data)
-        )
-      : []
-  const poolCounts = mainPoolCounts([...vms, ...geminiSlots])
-  const score = healthScore(vms)
+  const geminiSlots = useMemo<Vm[]>(
+    () =>
+      isAdmin && gemini.data?.available
+        ? gemini.data.environments.map((environment) =>
+            geminiSlot(environment, gemini.data)
+          )
+        : EMPTY_VMS,
+    [isAdmin, gemini.data]
+  )
+  const poolCounts = useMemo(
+    () => mainPoolCounts([...vms, ...geminiSlots]),
+    [vms, geminiSlots]
+  )
   const cacheHitRate = summary.cache_hit_rate as number | null | undefined
   const cachePct =
     cacheHitRate != null
@@ -113,9 +131,6 @@ export function OverviewPage() {
   const ops: OpsWindow | undefined = d.ops
   const serverMuted = d.muted_error_classes
 
-  const fableCool = vms.filter(
-    (v) => v.fable_cooldown_until && Number(v.fable_cooldown_until) > Date.now()
-  ).length
   const alerts: {
     t: string
     to: '/import' | '/cluster' | '/overview' | '/logs' | '/vm'

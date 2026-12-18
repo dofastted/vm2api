@@ -18,14 +18,17 @@ function HostRow({
   value: number
   valueText: string
 }) {
+  const ratio = Number.isFinite(value)
+    ? Math.max(0, Math.min(1, value / 100))
+    : 0
   return (
     <div className='flex items-center gap-2.5 text-[11.5px] text-muted-foreground'>
       <span className='w-7 shrink-0'>{label}</span>
       <div className='h-1.5 flex-1 overflow-hidden rounded-full bg-muted'>
         <div
-          className='h-full rounded-full transition-[width] duration-200'
+          className='h-full w-full origin-left rounded-full transition-transform duration-200 motion-reduce:transition-none'
           style={{
-            width: `${Math.min(100, value)}%`,
+            transform: `scaleX(${ratio})`,
             background: barColor(value),
           }}
         />

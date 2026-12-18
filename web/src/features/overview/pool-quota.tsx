@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import type { Vm } from '@/types/panel-vm'
 import { statusColorForPct } from '@/lib/fable-status'
 import { fmtCountdown, fmtUsd } from '@/lib/format'
@@ -37,6 +37,7 @@ function SegBar({
       />
     )
   }
+  const scale = Math.max(0, Math.min(1, usedPct / 100))
   return (
     <i
       title={`${name} · 已用 ${usedPct.toFixed(0)}%${cost}`}
@@ -44,9 +45,9 @@ function SegBar({
       style={{ maxWidth: 18 }}
     >
       <i
-        className='absolute inset-x-0 bottom-0 block transition-[height] duration-700 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none'
+        className='absolute inset-x-0 bottom-0 block h-full origin-bottom transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] motion-reduce:transition-none'
         style={{
-          height: live ? `${usedPct}%` : '0%',
+          transform: `scaleY(${live ? scale : 0})`,
           background: statusColorForPct(usedPct),
           transitionDelay: `${delayMs}ms`,
         }}
@@ -133,7 +134,7 @@ function WindowCell({
                     : s.name
                 }
                 live={live}
-                delayMs={Math.min(i * 30, 420)}
+                delayMs={Math.min(i * 5, 50)}
               />
             ))}
           </div>
@@ -155,7 +156,7 @@ function WindowCell({
  * 竖条一凭证一段、按已用降序——风险集中在最左侧，值班扫一眼即得。
  */
 export function PoolQuota({ vms }: { vms: Vm[] }) {
-  const { windows, eligible, withToken } = poolQuota(vms)
+  const { windows, eligible, withToken } = useMemo(() => poolQuota(vms), [vms])
   const now = useNow()
   // 首帧后再放开高度，让分段条从 0 涨到实际用量；数据刷新时同一 transition 平滑跟随。
   const [live, setLive] = useState(false)
