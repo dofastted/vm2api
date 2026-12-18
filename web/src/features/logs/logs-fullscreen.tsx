@@ -163,7 +163,13 @@ export function LogsFullscreen({
             />
             <Metric
               label='平均响应时间'
-              value={formatResponseTime(data?.todayAvgDurationMs ?? null)}
+              value={
+                overview.isError && !data
+                  ? '概览加载失败'
+                  : data
+                    ? formatResponseTime(data.todayAvgDurationMs ?? null)
+                    : '—'
+              }
               last
             />
           </div>

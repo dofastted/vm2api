@@ -55,8 +55,15 @@ const mockState = vi.hoisted(() => ({
   capturedRowHeight: null as number | null,
   infiniteResult: null as null | Record<string, unknown>,
   activeSessionsResult: {
-    data: undefined as ActiveSessionsData | undefined,
+    data: undefined,
     isLoading: false,
+    isError: false,
+    error: null,
+  } as {
+    data: ActiveSessionsData | undefined
+    isLoading: boolean
+    isError?: boolean
+    error?: Error | null
   },
   lastUseQueryOptions: null as null | Record<string, unknown>,
   capturedItemKeys: [] as Array<string | number>,
@@ -964,6 +971,51 @@ describe('ActiveSessionsList auto-refresh control and in_progress rendering', ()
     expect(html).toContain('bob')
     expect(html).toContain('carol')
     expect(html).toContain('dave')
+  })
+
+  it('renders error state instead of empty state when active sessions load fails without stale data', () => {
+    mockState.activeSessionsResult = {
+      data: undefined,
+      isLoading: false,
+      isError: true,
+      error: new Error('network down'),
+    }
+    const collapsedError = renderToStaticMarkup(
+      <ActiveSessionsList autoRefreshEnabled onSelectSession={() => {}} />
+    )
+    expect(collapsedError).toContain('活跃 Session 加载失败')
+    expect(collapsedError).not.toContain('0 个 Session')
+
+    const expandedError = renderToStaticMarkup(
+      <ActiveSessionsList
+        autoRefreshEnabled
+        defaultOpen
+        onSelectSession={() => {}}
+      />
+    )
+    expect(expandedError).toContain('活跃 Session 加载失败：network down')
+    expect(expandedError).not.toContain('暂无活跃 Session')
+
+    mockState.activeSessionsResult = {
+      data: {
+        minutes: 5,
+        total: 1,
+        oneOffTotal: 0,
+        sessions: [makeSession({ sessionId: 'sess-ok', userName: 'alice' })],
+      },
+      isLoading: false,
+      isError: true,
+      error: new Error('transient refresh error'),
+    }
+    const staleHtml = renderToStaticMarkup(
+      <ActiveSessionsList
+        autoRefreshEnabled
+        defaultOpen
+        onSelectSession={() => {}}
+      />
+    )
+    expect(staleHtml).toContain('alice')
+    expect(staleHtml).not.toContain('活跃 Session 加载失败')
   })
 })
 
