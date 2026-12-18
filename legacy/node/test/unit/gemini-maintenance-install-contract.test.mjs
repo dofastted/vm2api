@@ -201,7 +201,7 @@ shutil.which = lambda _: None
 def record_execution(argv, **kwargs):
     assert argv[1:] == ['--version'], argv
     (fixture / 'executed').write_text(str(argv[0]))
-    return SimpleNamespace(returncode=0, stdout='1.7.0\\n')
+    return SimpleNamespace(returncode=0, stdout='1.6.0\\n')
 subprocess.run = record_execution
 `
     const result = spawnSync(
@@ -214,7 +214,7 @@ subprocess.run = record_execution
     assert.equal(fs.existsSync(path.join(dest, 'executed')), trusted, 'untrusted agy must never execute')
     assert.equal(
       JSON.parse(fs.readFileSync(path.join(bundle, 'catalog.json')))[0].cli_version,
-      trusted ? '1.7.0' : 'latest',
+      trusted ? '1.6.0' : 'latest',
     )
     if (!trusted) assert.match(result.stderr, /Gemini agy version unknown:/)
   })
@@ -233,10 +233,10 @@ def load_mod(name, rel):
     return mod
 
 host_mod = load_mod('gemini_host_contract', 'scripts/gemini-host.py')
-assert host_mod.MIN_AGY_VERSION == '1.5.20', host_mod.MIN_AGY_VERSION
-assert host_mod.agy_version_meets_min('1.5.20') is True
-assert host_mod.agy_version_meets_min('1.5.21') is True
-assert host_mod.agy_version_meets_min('1.5.9') is False
+assert host_mod.MIN_AGY_VERSION == '1.6.0', host_mod.MIN_AGY_VERSION
+assert host_mod.agy_version_meets_min('1.6.0') is True
+assert host_mod.agy_version_meets_min('1.6.1') is True
+assert host_mod.agy_version_meets_min('1.5.31') is False
 
 # ControlHandler.send_json_error accepts validation_url without TypeError and emits it in JSON
 captured = {}
@@ -259,8 +259,8 @@ assert body['validation_url'] == 'https://forms.gle/test123', body
 
 maint_mod = load_mod('gemini_maint_contract', 'scripts/gemini-maintenance.py')
 patch_mod = load_mod('gemini_agy_patch_contract', 'scripts/gemini_agy_patch.py')
-assert patch_mod.AGY_DEFAULT_VERSION == '1.5.27'
-assert list(patch_mod.AGY_SUPPORTED) == ['1.5.31', '1.5.27', '1.5.20']
+assert patch_mod.AGY_DEFAULT_VERSION == '1.6.0'
+assert list(patch_mod.AGY_SUPPORTED) == ['1.6.0', '1.5.31', '1.5.27', '1.5.20']
 assert maint_mod.classify_agy.__module__ == host_mod.classify_agy.__module__ == 'gemini_agy_patch'
 import tempfile
 with tempfile.TemporaryDirectory(prefix='maint-drift-') as td:

@@ -236,9 +236,10 @@ def _run_remote_tag_case(sha_map_override=None, *, pubkey_bytes=b"test-pubkey-pe
     }
     pubkey_pin = {"size": len(pubkey_bytes), "sha256": _sha256_hex(pubkey_bytes)}
 
-    pin, _, _, patched = _agy_fixture("1.5.20", agy_bytes)
-    default_pin, archive, _, default_patched = _agy_fixture("1.5.27")
-    with _using_pins(default_pin, pin):
+    pin, archive_20, _, patched = _agy_fixture("1.5.20", agy_bytes)
+    legacy_pin, archive_legacy, _, legacy_patched = _agy_fixture("1.5.27")
+    default_pin, archive_default, _, default_patched = _agy_fixture(impl.AGY_DEFAULT_VERSION)
+    with _using_pins(default_pin, legacy_pin, pin):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             parent = root / "private"
@@ -250,7 +251,11 @@ def _run_remote_tag_case(sha_map_override=None, *, pubkey_bytes=b"test-pubkey-pe
             dest = parent / "staged"
             verified_calls = []
             local = root / "agy.tar.gz"
-            local.write_bytes(archive)
+            local.write_bytes({
+                "1.5.20": archive_20,
+                "1.5.27": archive_legacy,
+                impl.AGY_DEFAULT_VERSION: archive_default,
+            }.get(agy_version, archive_default))
 
             def _verify(stage, version):
                 verified_calls.append((sorted(p.name for p in stage.iterdir()), version))
@@ -266,7 +271,12 @@ def _run_remote_tag_case(sha_map_override=None, *, pubkey_bytes=b"test-pubkey-pe
                 verify=_verify,
                 patch_agy=_patch_fixture,
             )
-            expected = default_patched if agy_version == "1.5.27" else patched
+            expected = {
+                None: patched,
+                "1.5.20": patched,
+                "1.5.27": legacy_patched,
+                impl.AGY_DEFAULT_VERSION: default_patched,
+            }.get(agy_version, patched)
             assert (dest / "agy").read_bytes() == expected
             return result, sorted(p.name for p in dest.iterdir()), verified_calls
 
@@ -281,7 +291,7 @@ def test_prepare_remote_tag_accepts_manifest_without_self_digest():
 
 
 def test_prepare_remote_tag_matches_explicit_version_or_installs_local_archive():
-    for version in ("1.5.20", "1.5.27"):
+    for version in ("1.5.20", "1.5.27", impl.AGY_DEFAULT_VERSION):
         _run_remote_tag_case(agy_version=version)
 
 
@@ -319,12 +329,13 @@ def test_prepare_remote_tag_rejects_mismatched_pubkey_or_invalid_agy():
 
 
 def test_install_pinned_agy_defaults_and_only_fetches_pinned_url():
-    pin, archive, _, patched = _agy_fixture("1.5.27")
+    version = impl.AGY_DEFAULT_VERSION
+    pin, archive, _, patched = _agy_fixture(version)
     opener = _FakeOpener({pin["url"]: archive})
     with _using_pins(pin), tempfile.TemporaryDirectory() as tmp:
         dest = Path(tmp) / "agy"
         dest.write_bytes(b"old agy")
-        assert impl.install_pinned_agy(dest, opener=opener, patch_agy=_patch_fixture) == "1.5.27"
+        assert impl.install_pinned_agy(dest, opener=opener, patch_agy=_patch_fixture) == version
         assert dest.read_bytes() == patched
         assert dest.stat().st_mode & 0o777 == 0o755
         assert opener.requests == [pin["url"]]
@@ -332,7 +343,8 @@ def test_install_pinned_agy_defaults_and_only_fetches_pinned_url():
 
 
 def test_pinned_agy_download_retries_transient_failure_with_same_url():
-    pin, archive, _, patched = _agy_fixture("1.5.27")
+    version = impl.AGY_DEFAULT_VERSION
+    pin, archive, _, patched = _agy_fixture(version)
 
     class RetryOpener(_FakeOpener):
         def open(self, request, timeout=60):
@@ -350,8 +362,8 @@ def test_pinned_agy_download_retries_transient_failure_with_same_url():
 
 
 def test_agy_only_cli_uses_requested_version_and_offline_archive():
-    default_pin, _, _, _ = _agy_fixture("1.5.27")
-    for requested in ("1.5.20", "1.5.31"):
+    default_pin, _, _, _ = _agy_fixture(impl.AGY_DEFAULT_VERSION)
+    for requested in ("1.5.20", "1.5.31", impl.AGY_DEFAULT_VERSION):
         pin, archive, _, patched = _agy_fixture(requested)
         with _using_pins(default_pin, pin), tempfile.TemporaryDirectory() as tmp:
             dest = Path(tmp) / "agy"
@@ -430,7 +442,8 @@ def test_payload_cli_passes_agy_options_to_all_prepare_paths():
 
 def test_install_pinned_agy_rejects_unregistered_version_and_invalid_dest():
     pin, archive, _, patched = _agy_fixture("1.5.27")
-    with _using_pins(pin), tempfile.TemporaryDirectory() as tmp:
+    default_pin, _, _, _ = _agy_fixture(impl.AGY_DEFAULT_VERSION)
+    with _using_pins(default_pin, pin), tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         dest = root / "agy"
         dest.write_bytes(patched)
@@ -466,7 +479,7 @@ def _assert_install_rejects_pin_change(changes, message, *, offline):
         before = dest.stat()
         opener = _FakeOpener({pin["url"]: archive} if not offline else {})
         try:
-            impl.install_pinned_agy(dest, archive=local if offline else None, opener=opener, patch_agy=_patch_fixture)
+            impl.install_pinned_agy(dest, pin["version"], archive=local if offline else None, opener=opener, patch_agy=_patch_fixture)
         except (RuntimeError, ValueError) as error:
             assert message in str(error), str(error)
         else:
@@ -506,7 +519,7 @@ def test_agy_version_probe_mismatch_preserves_dest():
         dest = Path(tmp) / "agy"
         dest.write_bytes(b"old agy")
         try:
-            impl.install_pinned_agy(dest, opener=opener, patch_agy=_patch_fixture)
+            impl.install_pinned_agy(dest, pin["version"], opener=opener, patch_agy=_patch_fixture)
         except RuntimeError as error:
             assert "does not match pin" in str(error), str(error)
         else:
@@ -535,17 +548,18 @@ def test_prepare_pinned_reuses_only_supported_matching_agy():
     }
     assets_by_url = {f"{release_url}/{name}": raw for name, raw in native_bytes.items()}
     pin, archive, raw, patched = _agy_fixture("1.5.20")
-    default_pin, default_archive, _, default_patched = _agy_fixture("1.5.27")
+    legacy_pin, legacy_archive, _, legacy_patched = _agy_fixture("1.5.27")
+    default_pin, default_archive, _, default_patched = _agy_fixture(impl.AGY_DEFAULT_VERSION)
     cases = (
         (None, raw, 0o644, patched, None),
         (None, patched, 0o644, patched, None),
         ("1.5.20", raw, 0o644, patched, None),
-        ("1.5.27", raw, 0o644, default_patched, default_pin["url"]),
+        ("1.5.27", raw, 0o644, legacy_patched, legacy_pin["url"]),
         ("1.5.20", b"unsupported", 0o644, patched, pin["url"]),
         (None, b"unsupported", 0o644, default_patched, default_pin["url"]),
         (None, raw, 0o666, default_patched, default_pin["url"]),
     )
-    with _using_pins(default_pin, pin):
+    with _using_pins(default_pin, legacy_pin, pin):
         for requested, source, mode, expected, download_url in cases:
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -554,7 +568,10 @@ def test_prepare_pinned_reuses_only_supported_matching_agy():
                 os.chmod(reuse_agy, mode)
                 dest = root / "pinned-dest"
                 opener = _FakeOpener({
-                    **assets_by_url, pin["url"]: archive, default_pin["url"]: default_archive,
+                    **assets_by_url,
+                    pin["url"]: archive,
+                    legacy_pin["url"]: legacy_archive,
+                    default_pin["url"]: default_archive,
                 })
                 verified = []
                 impl.prepare(
@@ -571,7 +588,8 @@ def test_prepare_pinned_reuses_only_supported_matching_agy():
 
 def test_prepare_downloaded_agy_cache_can_be_reused_offline():
     """A fresh default cache must pass the next prepare without any downloads."""
-    pin, archive_bytes, _, patched = _agy_fixture("1.5.27")
+    version = impl.AGY_DEFAULT_VERSION
+    pin, archive_bytes, _, patched = _agy_fixture(version)
     release_url = RELEASE_PREFIX + "payload-2026.11.30-gemini-0.5.7"
     native_bytes = {name: name.encode("ascii") for name in impl.NATIVE_ASSETS}
     pins = {

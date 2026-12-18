@@ -4,7 +4,7 @@ Linux amd64 的 vm2api 支持使用运营者自行保管的本地签名载荷准
 
 ## 本地载荷安装与激活
 
-1. 在有 `systemd` 的 Linux amd64 宿主使用 `deploy/install.sh prepare-gemini --gemini-payload-source DIR` 指定自行保管的本地签名载荷，CRAGGemini 双 Profile 兼容 Antigravity CLI `1.5.20` 与 `1.5.27`（`calibrated_agy_version: 1.5.27`，`min_agy_version: 1.5.20` 支撑滚动零停机升级）。安装器验签后原子安装到 `share/gemini/current`。未提供本地来源时，安装或升级会提示使用该参数，不再从公开 Release 下载 Gemini 载荷。
+1. 在有 `systemd` 的 Linux amd64 宿主使用 `deploy/install.sh prepare-gemini --gemini-payload-source DIR` 指定自行保管的本地签名载荷。CRAGGemini `0.6.49` 将 `min_agy_version` 与 `calibrated_agy_version` 绑定到 `1.6.0`；vm2api 的新安装默认使用官方 Antigravity CLI `1.6.0`，既有签名载荷仍按各自 manifest 的最低版本校验。安装器验签后原子安装到 `share/gemini/current`。未提供本地来源时，安装或升级会提示使用该参数，不新增公开下载 tag 或默认下载记录。
 2. 面板显示「已安装，等待兑换」或进入订阅模式后，可在「订阅 CRAG」或「导入 → Gemini」兑换宿主级叠加凭证 `CRAGR1.…`（兑换后在环境「账号」页绑定/释放 CRAGGemini 席位），或兼容旧版清单兑换码 `CGG1-…`。激活绑定到宿主安装或宿主标识；错误码不会解锁，服务重启保留激活。明文码不入库、不持久化。激活不代替 Google 授权，也不会自动把账号加入调度。
 3. Google OAuth、常驻推理和交互终端还需要 `ip`、`nft`、`setpriv`、支持非特权用户命名空间的 `bwrap`、vm2api 自带的 `kin-egress`、IPv4 转发和绑定的 SOCKS5 代理；交互终端（及回退 TUI 启动路径）还需 `openvt`（kbd）和可分配的 Linux 虚拟控制台。常驻 OAuth 推理采用 CRAGGemini 进程池模式（按环境 `max_concurrency` 分配独立 PTY 槽位并共享同一隔离网络命名空间租约），不再每回合抢占宿主虚拟控制台；预留服务配置中的 UID/GID 区间与 `198.18.252.0/27`，不要为此开放直连或调整全局转发策略。
 4. 安装器不覆盖已有载荷（包括旧 `rc.1`），也不覆盖 `/etc/vm2api` 的手工信任设置。本地载荷使用 `prepare-gemini --gemini-payload-source DIR`，并在 `/etc/vm2api/gemini-ed25519.pub` 配置该载荷的受信公钥；已有手工兑换校验配置仍适用。载荷源目录及其父路径须由 root 所有且不可由非 root 写入，不可放在 `/tmp`。
@@ -100,7 +100,7 @@ Antigravity 每个环境同一时间只允许一个活跃回合。使用共享 R
 
 缺少子进程退出记录时，日志会退回输出 `wrapper=openvt` 在清理前观测到的退出码或信号；如果当时仍在运行则明确标记 `running_before_cleanup`，不把清理发送的 SIGKILL 当成原故障。
 
-历史 `0.3.0-rc.*` 说明：`0.3.0-rc.3` 为早期引入 Code Assist CCPA 响应捕获修复（`369c209`）时的历史候选基线（当时配套 `agy 1.5.9` 摘要），当前仅使用运营者自行保管的本地签名载荷，支持 `agy 1.5.20` + `1.5.27` 双 Profile 并存（`src/config/agy-acp-spec.json` 标定 `1.5.27`）。既有签名清单的验签兼容仍保留；不同签名清单仍需匹配的兑换校验文件，使用同一发行公钥并不代表可继承旧清单的激活。
+历史 `0.3.0-rc.*` 说明：`0.3.0-rc.3` 为早期引入 Code Assist CCPA 响应捕获修复（`369c209`）时的历史候选基线（当时配套 `agy 1.5.9` 摘要）。新 CRAGGemini `0.6.49` 的 ACP spec 最低与标定版本均为 `1.6.0`；vm2api 保留旧 agy 校验记录供旧载荷维护，但新安装默认选择 `1.6.0`。既有签名清单的验签兼容仍保留；不同签名清单仍需匹配的兑换校验文件，使用同一发行公钥并不代表可继承旧清单的激活。
 
 后续 `agy` 版本升级工作流（可重复离线标定）：
 1. 在内核仓库（`antigravity-cli-proxy`）运行 `python3 scripts/calibrate-agy.py --fetch-latest --patch-script /path/to/vm2api/scripts/gemini_agy_patch.py --emit-rust`（或 `--agy-bin <path>`），自动校验官方清单 SHA-512、解析 `.gopclntab` 与 Go `abi.Type` 偏移、验证 4 字节资格补丁唯一命中并生成新版本 `AgyHooksProfile`。
